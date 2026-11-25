@@ -4518,6 +4518,24 @@ class TaskTool(BaseTool):
             cancel_error = last_error if cancel_reason == "guardian_denials" else "cancelled"
             record = None
             retained = sub_state.reply.strip() or "".join(summary_parts).strip()
+            active_session = retirement.session or (
+                runtime.subagent_session(subagent_id) if runtime is not None else None
+            )
+            if (
+                active_session is not None
+                and not active_session.closed
+                and active_session.code_store is not None
+            ):
+                try:
+                    await await_task_despite_cancellation(
+                        asyncio.ensure_future(active_session.code_store.interrupt_active_cells())
+                    )
+                except Exception:
+                    logger.warning(
+                        "Subagent %s active code cell interruption did not finish",
+                        subagent_id,
+                        exc_info=True,
+                    )
             try:
                 worktree_note = await _cleanup_worktree()
                 if worktree_note:

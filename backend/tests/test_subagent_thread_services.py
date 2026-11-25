@@ -304,21 +304,8 @@ async def test_old_cell_evidence_keeps_its_turn_and_does_not_change_the_resumed_
             {"target": child_id, "message": "Continue this same child thread."}, case.context)
         assert not followup.is_error, followup.content
         await asyncio.wait_for(model.new_turn.wait(), 10)
-        interrupted = case.workers[-1]
-        assert case.runtime.cancel_subagent_task(child_id, reason="interrupt only the new turn") == "cancelled"
-        await asyncio.gather(interrupted, return_exceptions=True)
-        assert case.runtime.get_subagent(child_id).status == "cancelled"
-        assert process_tool.process.returncode is None and not cell.cancel.is_set()
-        facts = [event.to_dict() for event in case.runtime.execution_journal(child_id).read_events()]
-        assert not any(event["event_type"] == "tool_result"
-            and event["payload"]["tool_call_id"] in cell.pending_tools for event in facts)
-        model.new_turn = asyncio.Event()
-        followup = await FollowupTaskTool().execute(
-            {"target": child_id, "message": "Continue after interrupting only the intervening turn."}, case.context)
-        assert not followup.is_error, followup.content
-        await asyncio.wait_for(model.new_turn.wait(), 10)
         current = case.runtime.get_subagent(child_id)
-        assert current.mailbox_epoch == old.mailbox_epoch + 2 and current.status == "running"
+        assert current.mailbox_epoch == old.mailbox_epoch + 1 and current.status == "running"
         before = (current.current_tool, current.waiting_on, current.last_progress_at, current.model)
         (case.workspace / "release").write_text("finish original cell", encoding="utf-8")
         await asyncio.wait_for(asyncio.shield(cell.task), 10)
@@ -336,12 +323,125 @@ async def test_old_cell_evidence_keeps_its_turn_and_does_not_change_the_resumed_
             and event["payload"].get("call_source", {}).get("cell_id") == cell.id)
         assert result["payload"]["turn_id"] == old_turn
         current = case.runtime.get_subagent(child_id)
-        assert current.status == "running" and current.mailbox_epoch == old.mailbox_epoch + 2
+        assert current.status == "running" and current.mailbox_epoch == old.mailbox_epoch + 1
         assert (current.current_tool, current.waiting_on, current.last_progress_at, current.model) == before
     finally:
         release.set()
         model.finish_turn.set()
         await asyncio.gather(*case.workers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_subagent_cancel_interrupts_previous_turn_code_cells_without_affecting_other_children(
+    tmp_path, monkeypatch
+):
+    from backend.agent.runtime import AgentRuntime
+    from backend.tests import test_subagent_startup_lifecycle as startup
+    from backend.tests.test_code_cell_thread_lifetime import ProcessTool
+    from backend.tests.test_ws_subagent_ownership import Session
+    from backend.tools.file_tools import WriteFileTool
+    from backend.ws.handlers.misc import handle_subagent_cancel
+
+    def isolated_runtime(**kwargs):
+        return AgentRuntime(
+            metrics_file=tmp_path / "runtime/metrics.jsonl",
+            swarm_store_dir=tmp_path / "runtime/swarm",
+            enable_lease_heartbeat=False,
+        )
+
+    monkeypatch.setattr(startup, "AgentRuntime", isolated_runtime)
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(tmp_path / "state"))
+    generator = startup.startup_case.__wrapped__(tmp_path, monkeypatch)
+    case = await anext(generator)
+    other_release = asyncio.Event()
+    other_task = None
+    process = ProcessTool()
+    model = _ChildCellModel(
+        "await tools.held_process({}); "
+        "text((await tools.write_file({file_path:'late-child-write.txt',content:'owned old child effect'})).content);"
+    )
+    try:
+        (case.workspace / ".git").mkdir(exist_ok=True)
+        model.before_final = process.started
+        case.tool._llm_provider = model
+        registry = case.context.tool_registry
+        for entry in (process, ToolExecTool(), WriteFileTool()):
+            registry.register(entry)
+        case.context.metadata[SESSION_TOOLSET_POLICY_METADATA_KEY] = ToolsetPolicy.from_iterables(
+            enabled_toolsets=(), enabled_tools=["task", "tool_exec", "held_process", "write_file"],
+        )
+        current = replace(case.context.permission, sandbox_mode="danger-full-access")
+        case.context.permission = current
+        case.context.run_context.permission_context_provider = lambda: current
+
+        child_id, first = await _launch(case, "foreground")
+        assert first.status == "completed", first.content
+        resident = case.runtime.subagent_session(child_id)
+        cell, = resident.code_store.cells.values()
+        assert process.process.returncode is None
+
+        other_session = AgentSession(
+            llm=model,
+            tool_registry=registry,
+            artifact_store=case.tool._artifact_store,
+            permission_checker=resident.permission_checker,
+            agent_settings=AgentSettings(max_iterations=2),
+            token_budget=resident.token_budget,
+        )
+        other_started = asyncio.Event()
+
+        async def hold_other_cell():
+            other_started.set()
+            await other_release.wait()
+
+        other_task = asyncio.create_task(hold_other_cell(), name="sibling-cell-worker")
+        other_session.code_store.cells["other-cell"] = type(cell)(
+            id="other-cell",
+            parent=cell.parent,
+            code="// sibling subagent cell",
+            allowed_names=frozenset(),
+            catalog=[],
+            registry=cell.registry,
+            policy=cell.policy,
+            task=other_task,
+        )
+        await asyncio.wait_for(other_started.wait(), 5)
+
+        followup = await FollowupTaskTool().execute(
+            {"target": child_id, "message": "Continue while original cell remains owned."}, case.context,
+        )
+        assert not followup.is_error, followup.content
+        await asyncio.wait_for(model.new_turn.wait(), 10)
+
+        monkeypatch.setattr("backend.agent.runtime.default_runtime", lambda: case.runtime)
+        control_session = Session(
+            case.workspace,
+            conversation_id=case.context.conversation_id,
+            session_id=case.context.session_id,
+        )
+        await handle_subagent_cancel(control_session, {"subagent_id": child_id})
+        await asyncio.wait_for(case.runtime.wait_for_subagent_execution(child_id), 10)
+
+        stopped = case.runtime.get_subagent(child_id)
+        assert stopped.status == "cancelled"
+        assert cell.task.done() and cell.status == "cancelled"
+        assert process.process.returncode is not None and process.finished.is_set()
+        assert resident.code_store.live_tool_calls() == {}
+        assert resident.code_store.pending_tasks() == set()
+        assert not other_task.done()
+
+        (case.workspace / "release").write_text("release old child", encoding="utf-8")
+        await asyncio.sleep(0.05)
+        assert not (case.workspace / "late-child-write.txt").exists()
+    finally:
+        other_release.set()
+        if other_task is not None:
+            await asyncio.gather(other_task, return_exceptions=True)
+        (case.workspace / "release").write_text("cleanup", encoding="utf-8")
+        model.finish_turn.set()
+        await asyncio.gather(*case.workers, return_exceptions=True)
+        await case.runtime.aclose(release_lease=True)
+        await generator.aclose()
 
 
 @pytest.mark.asyncio
