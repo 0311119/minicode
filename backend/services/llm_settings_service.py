@@ -62,12 +62,17 @@ async def update_llm_settings(
         raise LLMSettingsServiceError(str(exc), status_code=409) from exc
     try:
         config = None
+        revoked_endpoints: list[str] = []
 
         def reload_config() -> None:
             nonlocal config
-            config = reload_application_config(load_config, invalidate=True)
+            config = reload_application_config(load_config, revoke_destinations=revoked_endpoints)
 
-        saved = save_llm_settings(request.model_dump(exclude_unset=True), after_publish=reload_config)
+        saved = save_llm_settings(
+            request.model_dump(exclude_unset=True),
+            after_publish=reload_config,
+            revoked_endpoints=revoked_endpoints,
+        )
     except SettingsError as exc:
         raise LLMSettingsServiceError(str(exc), status_code=400) from exc
     return SettingsMutationResult(saved, config=config)
@@ -95,12 +100,17 @@ async def delete_provider_history(
         raise LLMSettingsServiceError(str(exc), status_code=409) from exc
     try:
         config = None
+        revoked_endpoints: list[str] = []
 
         def reload_config() -> None:
             nonlocal config
-            config = reload_application_config(load_config, invalidate=True)
+            config = reload_application_config(load_config, revoke_destinations=revoked_endpoints)
 
-        saved = delete_llm_provider_history(request.model_dump(exclude_unset=True), after_publish=reload_config)
+        saved = delete_llm_provider_history(
+            request.model_dump(exclude_unset=True),
+            after_publish=reload_config,
+            revoked_endpoints=revoked_endpoints,
+        )
     except SettingsError as exc:
         raise LLMSettingsServiceError(str(exc), status_code=404) from exc
     return SettingsMutationResult(saved, config=config)

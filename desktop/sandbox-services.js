@@ -30,9 +30,28 @@ function registerSandboxSchemes(protocol) {
 }
 
 const originOf = url => `${url.protocol}//${url.host}`;
+const safeParseUrl = value => {
+  if (typeof value !== "string" || !value) return null;
+  try { return new URL(value); } catch { return null; }
+};
 const sameDocument = (left, right) => {
-  const a = new URL(left), b = new URL(right);
-  return a.protocol === b.protocol && a.host === b.host && a.pathname === b.pathname && a.search === b.search;
+  const a = safeParseUrl(left), b = safeParseUrl(right);
+  return a !== null && b !== null && a.protocol === b.protocol && a.host === b.host
+    && a.pathname === b.pathname && a.search === b.search;
+};
+const parseViewInstanceId = value => {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value === "string" && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+};
+const visualizationInitIdFromUrl = value => {
+  const url = safeParseUrl(value);
+  if (!url || url.protocol !== `${VISUALIZATION_SCHEME}:`) return null;
+  const initId = new URLSearchParams(url.hash.replace(/^#/, "")).get("initId");
+  return initId && /^[A-Za-z0-9_-]{1,128}$/.test(initId) ? initId : null;
 };
 const validPortNames = names => Array.isArray(names) && names.every(name => typeof name === "string")
   && new Set(names).size === names.length && REQUIRED_PORTS.every(name => names.includes(name))
@@ -159,13 +178,25 @@ function createSandboxServices({ session, ipcMain, logger, clock = () => perform
     return { id, sandboxId, initId, src: surface.src, origin: surface.origin, partition };
   }
 
+  const removePending = (sessionObj, target) => {
+    const queue = pendingGuests.get(sessionObj);
+    if (!queue) return false;
+    const index = queue.indexOf(target);
+    if (index < 0) return false;
+    queue.splice(index, 1);
+    clearTimeout(target.timer);
+    if (queue.length === 0) pendingGuests.delete(sessionObj);
+    return true;
+  };
+
   function release(ownerId, id) {
     const surface = surfaces.get(id);
     if (surface?.ownerId !== ownerId) return;
     surfaces.delete(id);
-    for (const [token, pending] of pendingGuests) if (pending.surface === surface) {
-      clearTimeout(pending.timer);
-      pendingGuests.delete(token);
+    const queue = pendingGuests.get(surface.session);
+    if (!queue) return;
+    for (let i = queue.length - 1; i >= 0; i--) {
+      if (queue[i].surface === surface) removePending(surface.session, queue[i]);
     }
   }
 
@@ -182,20 +213,30 @@ function createSandboxServices({ session, ipcMain, logger, clock = () => perform
   function attachOwner(owner) {
     if (owners.has(owner.id)) return;
     owners.set(owner.id, owner);
-    owner.on("will-attach-webview", (event, preferences, parameters) => {
+    const onWillAttachWebview = (event, preferences, parameters) => {
       const surface = [...surfaces.values()].find(entry => entry.ownerId === owner.id
         && entry.src === parameters.src && entry.partition === parameters.partition);
-      if (!surface) { event.preventDefault(); return; }
-      const token = randomUUID();
-      const timer = setTimeout(() => {
-        pendingGuests.delete(token);
-        logger(`sandbox.attach_expired ${JSON.stringify({ ownerId: owner.id, surfaceId: surface.id })}`);
+      const viewInstanceId = parseViewInstanceId(parameters.instanceId);
+      if (!surface || viewInstanceId === null) {
+        if (surface) {
+          logger(`sandbox.attach_rejected ${JSON.stringify({ ownerId: owner.id, surfaceId: surface.id, reason: "invalid_view_instance_id" })}`);
+        }
+        event.preventDefault();
+        return;
+      }
+      const pendingEntry = { viewInstanceId, owner, surface, timer: null };
+      pendingEntry.timer = setTimeout(() => {
+        if (removePending(surface.session, pendingEntry)) {
+          logger(`sandbox.attach_expired ${JSON.stringify({ ownerId: owner.id, surfaceId: surface.id })}`);
+        }
       }, 30_000);
-      pendingGuests.set(token, { owner, surface, timer });
+      pendingEntry.timer.unref?.();
+      const queue = pendingGuests.get(surface.session) ?? [];
+      queue.push(pendingEntry);
+      pendingGuests.set(surface.session, queue);
       preferences.preload = path.join(__dirname, surface.kind === "mcp" ? "mcp-app-preload.js" : "visualization-preload.js");
       preferences.session = surface.session;
       preferences.partition = surface.partition;
-      preferences.additionalArguments = [`--minicode-sandbox-owner-token=${token}`];
       preferences.contextIsolation = true;
       preferences.nodeIntegration = false;
       preferences.nodeIntegrationInSubFrames = false;
@@ -204,17 +245,27 @@ function createSandboxServices({ session, ipcMain, logger, clock = () => perform
       preferences.webSecurity = true;
       preferences.allowRunningInsecureContent = false;
       preferences.disableDialogs = true;
-    });
-    owner.on("did-attach-webview", (_event, guest) => {
-      const argument = guest.getLastWebPreferences().additionalArguments.find(value => value.startsWith("--minicode-sandbox-owner-token="));
-      const token = argument?.slice("--minicode-sandbox-owner-token=".length);
-      const pending = pendingGuests.get(token);
-      if (!pending || pending.owner !== owner || pending.surface.session !== guest.session) {
+    };
+    const onDidAttachWebview = (_event, guest) => {
+      const viewInstanceId = parseViewInstanceId(guest.viewInstanceId);
+      const guestUrl = typeof guest.getURL === "function" ? String(guest.getURL() || "") : "";
+      const guestInitId = visualizationInitIdFromUrl(guestUrl);
+      const queue = pendingGuests.get(guest.session);
+      const index = viewInstanceId === null || !queue ? -1 : queue.findIndex(entry => (
+        entry.owner === owner
+        && entry.owner.id === owner.id
+        && entry.viewInstanceId === viewInstanceId
+        && surfaces.has(entry.surface.id)
+        && (entry.surface.kind === "visualization"
+          ? (guestInitId === null || entry.surface.initId === guestInitId) && (!guestUrl || sameDocument(entry.surface.src, guestUrl))
+          : !guestUrl || sameDocument(entry.surface.src, guestUrl))
+      ));
+      const pending = index >= 0 ? queue[index] : null;
+      if (pending) removePending(guest.session, pending);
+      if (!pending || guests.has(guest.id)) {
         logger(`sandbox.attach_unmatched ${JSON.stringify({ ownerId: owner.id, guestId: guest.id })}`);
         return;
       }
-      clearTimeout(pending.timer);
-      pendingGuests.delete(token);
       const { surface } = pending;
       const bound = { owner, guest, surface, initialized: false };
       guests.set(guest.id, bound);
@@ -228,18 +279,25 @@ function createSandboxServices({ session, ipcMain, logger, clock = () => perform
       guest.setWindowOpenHandler(() => ({ action: "deny" }));
       guest.on("will-navigate", (event, target) => { if (!sameDocument(surface.src, event.url ?? target)) event.preventDefault(); });
       guest.on("will-frame-navigate", event => {
+        const protocol = safeParseUrl(event.url)?.protocol;
         const allowed = event.isMainFrame ? sameDocument(surface.src, event.url)
-          : ["about:", "blob:", "data:", "http:", "https:"].includes(new URL(event.url).protocol);
+          : protocol !== undefined && ["about:", "blob:", "data:", "http:", "https:"].includes(protocol);
         if (!allowed) event.preventDefault();
       });
       guest.on("will-redirect", (event, target) => {
         const url = event.url ?? target;
-        if (event.isMainFrame ? !sameDocument(surface.src, url)
-          : !["about:", "blob:", "data:", "http:", "https:"].includes(new URL(url).protocol)) event.preventDefault();
+        const protocol = safeParseUrl(url)?.protocol;
+        const allowed = event.isMainFrame ? sameDocument(surface.src, url)
+          : protocol !== undefined && ["about:", "blob:", "data:", "http:", "https:"].includes(protocol);
+        if (!allowed) event.preventDefault();
       });
       guest.once("destroyed", () => { guests.delete(guest.id); userActivations.delete(guest); });
-    });
+    };
+    owner.on("will-attach-webview", onWillAttachWebview);
+    owner.on("did-attach-webview", onDidAttachWebview);
     owner.once("destroyed", () => {
+      owner.removeListener?.("will-attach-webview", onWillAttachWebview);
+      owner.removeListener?.("did-attach-webview", onDidAttachWebview);
       owners.delete(owner.id);
       for (const [id, surface] of surfaces) if (surface.ownerId === owner.id) release(owner.id, id);
     });

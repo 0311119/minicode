@@ -15,6 +15,7 @@ let persistTimer = null;
 let writeChain = Promise.resolve();
 let generation = 0;
 let writeRevision = 0;
+let currentState = { file: "", committedRevision: 0, lastSyncedPayload: null };
 
 function clearPersistTimer() {
   if (!persistTimer) return;
@@ -42,6 +43,22 @@ function serializeVisits(list) {
   return `${JSON.stringify(list)}\n`;
 }
 
+function commitSyncSnapshot(nextVisits, nextRevision) {
+  clearPersistTimer();
+  const payload = serializeVisits(nextVisits);
+  if (historyFile) {
+    atomicWriteTextSync(historyFile, payload);
+  }
+  visits = nextVisits;
+  rebuildIndex();
+  writeRevision = nextRevision;
+  if (historyFile) {
+    currentState.committedRevision = Math.max(currentState.committedRevision, nextRevision);
+    currentState.lastSyncedPayload = payload;
+  }
+  dirty = false;
+}
+
 function flushSync() {
   clearPersistTimer();
   if (!dirty || !historyFile) return false;
@@ -50,7 +67,10 @@ function flushSync() {
     return false;
   }
   const revision = writeRevision;
-  atomicWriteTextSync(historyFile, serializeVisits(visits));
+  const payload = serializeVisits(visits);
+  atomicWriteTextSync(historyFile, payload);
+  currentState.committedRevision = Math.max(currentState.committedRevision, revision);
+  currentState.lastSyncedPayload = payload;
   if (revision === writeRevision) dirty = false;
   return true;
 }
@@ -61,6 +81,7 @@ async function flush() {
     await writeChain;
     return false;
   }
+  const opState = currentState;
   const targetFile = historyFile;
   const opGen = generation;
   const revision = writeRevision;
@@ -72,22 +93,42 @@ async function flush() {
   }
   const payload = serializeVisits(visits);
   const writeOp = async () => {
-    if (opGen !== generation || !parentExists(targetFile)) return;
+    if (opGen !== generation || revision <= opState.committedRevision || !parentExists(targetFile)) return;
     const tempFile = path.join(dir, `.${path.basename(targetFile)}.${process.pid}.${opGen}.${revision}.tmp`);
     try {
       await fs.promises.writeFile(tempFile, payload, "utf8");
-      if (opGen !== generation || !parentExists(targetFile)) {
+      if (opGen !== generation || revision <= opState.committedRevision || !parentExists(targetFile)) {
         await fs.promises.rm(tempFile, { force: true }).catch(() => {});
         return;
       }
       await fs.promises.rename(tempFile, targetFile);
+      if (opGen === generation && (revision < opState.committedRevision || revision < writeRevision)) {
+        // A newer synchronous quit flush or later mutation committed while
+        // this older rename was in flight; restore the latest snapshot now.
+        if (parentExists(targetFile)) {
+          const latestRevision = writeRevision;
+          const latestPayload = serializeVisits(visits);
+          atomicWriteTextSync(targetFile, latestPayload);
+          opState.committedRevision = Math.max(opState.committedRevision, latestRevision);
+          opState.lastSyncedPayload = latestPayload;
+          if (latestRevision === writeRevision) dirty = false;
+        }
+        return;
+      }
+      if (opGen !== generation && revision < opState.committedRevision && opState.lastSyncedPayload !== null && parentExists(targetFile)) {
+        atomicWriteTextSync(targetFile, opState.lastSyncedPayload);
+        return;
+      }
+      opState.committedRevision = Math.max(opState.committedRevision, revision);
       if (opGen === generation && revision === writeRevision) dirty = false;
-    } catch {
+    } catch (error) {
       await fs.promises.rm(tempFile, { force: true }).catch(() => {});
+      throw error;
     }
   };
-  writeChain = writeChain.then(writeOp, writeOp);
-  await writeChain;
+  const opPromise = writeChain.then(writeOp, writeOp);
+  writeChain = opPromise.catch(() => {});
+  await opPromise;
   return true;
 }
 
@@ -97,7 +138,7 @@ function schedulePersist() {
   clearPersistTimer();
   persistTimer = setTimeout(() => {
     persistTimer = null;
-    void flush();
+    void flush().catch(() => {});
   }, PERSIST_DEBOUNCE_MS);
   persistTimer.unref?.();
 }
@@ -111,6 +152,7 @@ function init(file) {
   }
   generation++;
   historyFile = file;
+  currentState = { file, committedRevision: 0, lastSyncedPayload: null };
   visits = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : [];
   rebuildIndex();
 }
@@ -141,16 +183,13 @@ function search({ text = "", source = "all" } = {}) {
 function remove(ids) {
   const selectedDays = new Set(visits.filter((visit) => ids.includes(visit.id))
     .map((visit) => `${visit.url}\0${new Date(visit.visitTime).toDateString()}`));
-  visits = visits.filter((visit) => !selectedDays.has(`${visit.url}\0${new Date(visit.visitTime).toDateString()}`));
-  rebuildIndex();
-  schedulePersist();
+  const nextVisits = visits.filter((visit) => !selectedDays.has(`${visit.url}\0${new Date(visit.visitTime).toDateString()}`));
+  commitSyncSnapshot(nextVisits, writeRevision + 1);
   return true;
 }
 
 function clear() {
-  visits = [];
-  visitById.clear();
-  schedulePersist();
+  commitSyncSnapshot([], writeRevision + 1);
   return true;
 }
 

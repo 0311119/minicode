@@ -193,3 +193,236 @@ test("preload relays only the child frame and keeps host-to-app messages inside 
   receive({}, message);
   assert.deepEqual(sent, [[message, "http://mcp-app-real.localhost:8799"]]);
 });
+
+test("sandbox-services binds visualization and mcp guests via viewInstanceId without additionalArguments", () => {
+  const { createSandboxServices } = require("./sandbox-services");
+  const { MessageChannel } = require("node:worker_threads");
+
+  function createSessionFactory() {
+    const byPartition = new Map();
+    return {
+      byPartition,
+      fromPartition(partition) {
+        if (byPartition.has(partition)) return byPartition.get(partition);
+        const s = {
+          partition,
+          listeners: {},
+          on(event, handler) { this.listeners[event] = handler; },
+          protocol: { handle(_scheme, handler) { this.handleRequest = handler; } },
+          webRequest: { onBeforeRequest(handler) { this.checkRequest = handler; } },
+          setPermissionRequestHandler(handler) { this.permission = handler; },
+          setPermissionCheckHandler(handler) { this.checkPermission = handler; },
+          async clearData() {},
+        };
+        byPartition.set(partition, s);
+        return s;
+      },
+    };
+  }
+
+  const logs = [];
+  const ipcListeners = new Map();
+  const ipcMain = { on(channel, handler) { ipcListeners.set(channel, handler); } };
+  let now = 1000;
+  const session = createSessionFactory();
+  const services = createSandboxServices({ session, ipcMain, logger: msg => logs.push(msg), clock: () => now });
+  const owner = new EventEmitter();
+  owner.id = 91;
+  owner.isDestroyed = () => false;
+  const posted = [];
+  owner.postMessage = (channel, payload, ports) => posted.push({ channel, payload, ports });
+  services.attachOwner(owner);
+
+  const viz = services.visualizations.prepare(owner.id, {
+    sandboxId: "sb-1", initId: "init-1", scopeId: "thread-1", locale: "zh-CN",
+  });
+  const vizPrefs = {};
+  let vizPrevented = false;
+  owner.emit("will-attach-webview", { preventDefault() { vizPrevented = true; } }, vizPrefs, {
+    src: viz.src, partition: viz.partition, instanceId: 7,
+  });
+  assert.equal(vizPrevented, false);
+  assert.equal("additionalArguments" in vizPrefs, false);
+
+  const vizGuest = new EventEmitter();
+  vizGuest.id = 501;
+  vizGuest.viewInstanceId = 7;
+  vizGuest.session = vizPrefs.session;
+  vizGuest.mainFrame = {};
+  vizGuest.getLastWebPreferences = () => ({ contextIsolation: true, sandbox: true }); // real Electron has no additionalArguments
+  vizGuest.getURL = () => ""; // real Electron has empty getURL() during did-attach-webview
+  vizGuest.setWindowOpenHandler = () => {};
+  owner.emit("did-attach-webview", {}, vizGuest);
+
+  const vizSession = session.byPartition.get(viz.partition);
+  let vizReqOutcome;
+  vizSession.webRequest.checkRequest(
+    { url: viz.src, resourceType: "mainFrame", webContentsId: vizGuest.id },
+    value => { vizReqOutcome = value; },
+  );
+  assert.deepEqual(vizReqOutcome, { cancel: false });
+
+  const { port1, port2 } = new MessageChannel();
+  ipcListeners.get("minicode:visualization:guest-init")(
+    { sender: vizGuest, senderFrame: vizGuest.mainFrame, ports: [port1] },
+    {
+      type: "init",
+      origin: viz.origin,
+      initId: viz.initId,
+      portNames: [
+        "navigate", "notifyMcpAppsHostContext", "notifyMcpAppsToolCancelled",
+        "notifyMcpAppsToolInput", "notifyMcpAppsToolResult", "requestMcpAppsResourceTeardown",
+        "runWidgetCode", "setAdditionalGlobals", "setSafeArea", "setTheme", "setWidgetData", "setWidgetView",
+      ],
+    },
+  );
+  // 12 required ports + 1 main port => mismatched count; verify exact length required (13 ports)
+  assert.equal(posted.length, 0);
+  const channels = Array.from({ length: 12 }, () => new MessageChannel());
+  const ports = [port2, ...channels.map(c => c.port1)];
+  ipcListeners.get("minicode:visualization:guest-init")(
+    { sender: vizGuest, senderFrame: vizGuest.mainFrame, ports },
+    {
+      type: "init",
+      origin: viz.origin,
+      initId: viz.initId,
+      portNames: [
+        "navigate", "notifyMcpAppsHostContext", "notifyMcpAppsToolCancelled",
+        "notifyMcpAppsToolInput", "notifyMcpAppsToolResult", "requestMcpAppsResourceTeardown",
+        "runWidgetCode", "setAdditionalGlobals", "setSafeArea", "setTheme", "setWidgetData", "setWidgetView",
+      ],
+    },
+  );
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].payload.sandboxId, "sb-1");
+  assert.equal(posted[0].ports.length, 13);
+  port1.close(); port2.close();
+  for (const c of channels) { c.port1.close(); c.port2.close(); }
+
+  vizGuest.emit("before-mouse-event", {}, { type: "mouseDown" });
+  assert.equal(services.visualizations.consumeUserGesture(owner.id, { sandboxId: "sb-1", initId: "init-1" }), true);
+  assert.equal(services.visualizations.consumeUserGesture(owner.id, { sandboxId: "sb-1", initId: "init-1" }), false);
+
+  // Reject missing instanceId, wrong viewInstanceId, and released surface
+  let invalidPrevented = false;
+  owner.emit("will-attach-webview", { preventDefault() { invalidPrevented = true; } }, {}, {
+    src: viz.src, partition: viz.partition,
+  });
+  assert.equal(invalidPrevented, true);
+
+  const wrongGuest = new EventEmitter();
+  wrongGuest.id = 502; wrongGuest.viewInstanceId = 999; wrongGuest.session = vizPrefs.session;
+  wrongGuest.getURL = () => ""; wrongGuest.setWindowOpenHandler = () => {};
+  owner.emit("did-attach-webview", {}, wrongGuest);
+  assert.ok(logs.some(line => line.includes("sandbox.attach_unmatched")));
+
+  // MCP surface attach works on same service too
+  const frameUrl = `http://mcp-app-${"b".repeat(48)}.localhost:8799/mcp-app/frame/token_99`;
+  const mcp = services.mcpAppSandbox.prepare(owner.id, frameUrl, "http://127.0.0.1:8799");
+  const mcpPrefs = {};
+  owner.emit("will-attach-webview", { preventDefault() { assert.fail("unexpected preventDefault"); } }, mcpPrefs, {
+    src: mcp.src, partition: mcp.partition, instanceId: 8,
+  });
+  const mcpGuest = new EventEmitter();
+  mcpGuest.id = 601; mcpGuest.viewInstanceId = 8; mcpGuest.session = mcpPrefs.session;
+  mcpGuest.getURL = () => ""; mcpGuest.setWindowOpenHandler = () => {};
+  owner.emit("did-attach-webview", {}, mcpGuest);
+  let mcpReqOutcome;
+  mcpPrefs.session.webRequest.checkRequest(
+    { url: mcp.src, resourceType: "mainFrame", webContentsId: mcpGuest.id },
+    value => { mcpReqOutcome = value; },
+  );
+  assert.deepEqual(mcpReqOutcome, { cancel: false });
+});
+
+test("real Electron 43.8.6 process attaches visualization and mcp webviews without exceptions", async (t) => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { spawn } = require("node:child_process");
+  const { once } = require("node:events");
+  const electronPath = require("electron");
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-electron-sandbox-attach-"));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const reportFile = path.join(tempDir, "report.json");
+  const probeFile = path.join(tempDir, "probe.cjs");
+  fs.writeFileSync(probeFile, `
+const fs = require('node:fs');
+const path = require('node:path');
+const { app, BrowserWindow, session, protocol, ipcMain } = require('electron');
+const { createSandboxServices, registerSandboxSchemes } = require(${JSON.stringify(require.resolve("./sandbox-services"))});
+
+const report = { exceptions: [], logs: [], attached: 0, finished: [], failed: [] };
+const writeReport = () => fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify(report, null, 2));
+process.on('uncaughtException', err => { report.exceptions.push(err.message); writeReport(); });
+app.setPath('userData', ${JSON.stringify(path.join(tempDir, "profile"))});
+registerSandboxSchemes(protocol);
+
+app.whenReady().then(async () => {
+  const services = createSandboxServices({
+    session,
+    ipcMain,
+    logger: msg => { report.logs.push(msg); writeReport(); },
+  });
+  const win = new BrowserWindow({
+    show: false,
+    webPreferences: { webviewTag: true, contextIsolation: true, nodeIntegration: false },
+  });
+  services.attachOwner(win.webContents);
+  const donePromise = new Promise(resolve => {
+    win.webContents.on('did-attach-webview', (_e, guest) => {
+      report.attached += 1;
+      guest.on('did-finish-load', () => {
+        report.finished.push(guest.getURL());
+        writeReport();
+        if (report.finished.length >= 2) resolve();
+      });
+      guest.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+        if (isMainFrame) report.failed.push({ code, desc, url });
+      });
+    });
+  });
+  await win.loadURL('data:text/html,<html><body>Sandbox Attach Integration Test</body></html>');
+  const viz = services.visualizations.prepare(win.webContents.id, {
+    sandboxId: 'electron-viz', initId: 'electron-init', scopeId: 'electron-thread', locale: 'zh-CN',
+  });
+  const mcp = services.mcpAppSandbox.prepare(win.webContents.id,
+    'http://mcp-app-' + 'a'.repeat(48) + '.localhost:56999/mcp-app/frame/audit',
+    'http://127.0.0.1:56999');
+  await win.webContents.executeJavaScript(\`
+    for (const item of \${JSON.stringify([viz, mcp])}) {
+      const wv = document.createElement('webview');
+      wv.setAttribute('partition', item.partition);
+      wv.setAttribute('src', item.src);
+      document.body.appendChild(wv);
+    }
+  \`);
+  await Promise.race([donePromise, new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 10000))]);
+  writeReport();
+  win.destroy();
+  app.quit();
+}).catch(err => {
+  report.exceptions.push(err.message);
+  writeReport();
+  app.exit(1);
+});
+`, "utf8");
+
+  const env = { ...process.env, ELECTRON_ENABLE_LOGGING: "1" };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const electronArgs = ["--disable-gpu"];
+  if (process.platform !== "win32") electronArgs.push("--no-sandbox");
+  electronArgs.push(probeFile);
+  const child = spawn(electronPath, electronArgs, { cwd: __dirname, env, stdio: ["ignore", "pipe", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", chunk => { stderr += chunk.toString(); });
+  const [code] = await once(child, "close");
+  const report = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+  assert.equal(code, 0, `Electron exited ${code}: ${JSON.stringify(report)} stderr=${stderr}`);
+  assert.deepEqual(report.exceptions, []);
+  assert.equal(report.logs.some(msg => msg.includes("attach_unmatched")), false, JSON.stringify(report.logs));
+  assert.equal(report.attached, 2);
+  assert.equal(report.finished.length, 2, JSON.stringify(report));
+  assert.equal(report.failed.length, 0, JSON.stringify(report.failed));
+});

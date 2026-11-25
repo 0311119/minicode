@@ -157,3 +157,95 @@ def test_global_agents_without_legacy_retains_empty_delete_behavior(tmp_path, mo
     assert canonical.read_text() == "Guidance"
     assert routes_llm.update_personalization_settings_api(PersonalizationUpdateRequest(instructions=""), Response())["exists"] is False
     assert not canonical.exists()
+
+
+@pytest.mark.asyncio
+async def test_user_instructions_refresh_within_same_turn_on_update_clear_and_read_error(tmp_path, monkeypatch, caplog):
+    import logging
+    from backend.agent import environment_prompt
+    from backend.agent.context import ContextBuilder
+    from backend.agent.run_context import RunContext
+    from backend.agent.state import AgentState
+    from backend.agent.environment_selection import TurnEnvironmentSnapshot
+    from backend.llm.base import LLMMessage
+    from backend.permissions.context import PermissionContext, ToolExecutionContext
+
+    user_dir = tmp_path / "user"
+    user_dir.mkdir()
+    user_file = user_dir / "AGENTS.md"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(routes_llm, "USER_INSTRUCTIONS_FILE", user_file)
+    monkeypatch.setattr(instruction_discovery, "get_minicode_config_home_dir", lambda: user_dir)
+    monkeypatch.setattr(instruction_discovery, "_get_managed_minicode_dir", lambda: tmp_path / "managed")
+    instruction_discovery.clear_guideline_cache()
+
+    project_calls = []
+
+    async def fake_load_project_docs(snapshot, **_kwargs):
+        project_calls.append(snapshot)
+        return environment_prompt.EnvironmentProjectInstructions(text="PROJECT_STATIC_GUIDANCE", directory=str(workspace))
+
+    monkeypatch.setattr(environment_prompt, "load_environment_project_instructions", fake_load_project_docs)
+    snapshot = TurnEnvironmentSnapshot()
+    builder = ContextBuilder(workspace_root=workspace)
+    run_context = RunContext(turn_environments=snapshot)
+    builder.bind_tool_context(ToolExecutionContext(
+        permission=PermissionContext(conversation_id="conv-refresh", workspace_root=workspace),
+        run_context=run_context,
+        conversation_id="conv-refresh",
+        workspace_root=workspace,
+    ))
+
+    routes_llm.update_personalization_settings_api(PersonalizationUpdateRequest(instructions="R8_PERSONAL_OLD"), Response())
+    state = AgentState(user_message="Inspect task", workspace_root=workspace)
+    step1 = await builder.build("Inspect task", state)
+    assert len(project_calls) == 1
+    fragments1 = [m for m in step1 if m.role == "user" and "# AGENTS.md instructions" in str(m.content)]
+    assert len(fragments1) == 1
+    assert "R8_PERSONAL_OLD" in fragments1[0].content
+    assert "PROJECT_STATIC_GUIDANCE" in fragments1[0].content
+
+    builder._history_store.append(LLMMessage(role="assistant", content="Calling tool"))
+    builder._history_store.append(LLMMessage(role="user", content="Tool output"))
+
+    routes_llm.update_personalization_settings_api(PersonalizationUpdateRequest(instructions="R8_PERSONAL_NEW"), Response())
+    step2 = await builder.build(state)
+    assert len(project_calls) == 1, "Same-turn snapshot must keep project docs cached"
+    fragments2 = [m for m in step2 if m.role == "user" and "# AGENTS.md instructions" in str(m.content)]
+    assert len(fragments2) == 1
+    assert "R8_PERSONAL_NEW" in fragments2[0].content
+    assert "R8_PERSONAL_OLD" not in fragments2[0].content
+    assert "PROJECT_STATIC_GUIDANCE" in fragments2[0].content
+    assert any(m.role == "user" and "Inspect task" in m.content for m in step2)
+
+    routes_llm.update_personalization_settings_api(PersonalizationUpdateRequest(instructions=""), Response())
+    step3 = await builder.build(state)
+    fragments3 = [m for m in step3 if m.role == "user" and "# AGENTS.md instructions" in str(m.content)]
+    assert len(fragments3) == 1
+    assert "R8_PERSONAL_NEW" not in fragments3[0].content
+    assert "PROJECT_STATIC_GUIDANCE" in fragments3[0].content
+
+    routes_llm.update_personalization_settings_api(PersonalizationUpdateRequest(instructions="R8_LAST_GOOD"), Response())
+    step4 = await builder.build(state)
+    assert "R8_LAST_GOOD" in "\n".join(m.content for m in step4 if m.role == "user")
+
+    # Simulate unreadable user instruction block (e.g., chmod 000 handled inside _read_blocks)
+    try:
+        user_file.chmod(0o000)
+        instruction_discovery.clear_guideline_cache()
+        with caplog.at_level(logging.WARNING):
+            step4_unreadable = await builder.build(state)
+        fragments4u = [m for m in step4_unreadable if m.role == "user" and "# AGENTS.md instructions" in str(m.content)]
+        assert len(fragments4u) == 1 and "R8_LAST_GOOD" in fragments4u[0].content
+        assert any("Retaining last successful host user instructions" in record.message for record in caplog.records)
+    finally:
+        user_file.chmod(0o600)
+
+    monkeypatch.setattr(instruction_discovery, "load_project_guidelines", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("injected read failure")))
+    with caplog.at_level(logging.WARNING):
+        step5 = await builder.build(state)
+    fragments5 = [m for m in step5 if m.role == "user" and "# AGENTS.md instructions" in str(m.content)]
+    assert len(fragments5) == 1
+    assert "R8_LAST_GOOD" in fragments5[0].content
+    assert any("Failed to load host user/managed instructions" in record.message for record in caplog.records)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import gzip
+import os
 from pathlib import Path
 import ssl
 from types import SimpleNamespace
@@ -418,6 +419,182 @@ async def test_settings_discovery_keeps_policy_denial_as_a_non_retryable_permiss
         discovered = await llm_provider_service.refresh_llm_models(request)
         assert discovered["failure_kind"] == "application_network_policy" and not discovered["retryable"]
         assert "destination denied" in discovered["message"]
+    finally:
+        controller.invalidate()
+        release_application_network_owner(controller)
+
+
+def _setup_isolated_llm_settings(monkeypatch, tmp_path: Path):
+    import backend.config as config_mod
+    import backend.config_helpers as helpers_mod
+    import backend.config_providers as providers_mod
+    from backend.vault.store import EnvVault
+
+    for name in list(os.environ):
+        if name.startswith(("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "CUSTOM_API_KEY",
+                            "MINICODE_OPENAI_IMAGE_API_KEY", "MINICODE_ANTHROPIC_IMAGE_API_KEY",
+                            "MINICODE_CUSTOM_IMAGE_API_KEY")) or name in {
+            "OPENAI_BASE_URL", "ANTHROPIC_BASE_URL", "CUSTOM_BASE_URL",
+        }:
+            monkeypatch.delenv(name)
+    settings_file = tmp_path / "settings.json"
+    vault = EnvVault(tmp_path / "vault.json")
+    text_scope, image_scope = {}, {}
+    for module in (config_mod, helpers_mod, providers_mod):
+        monkeypatch.setattr(module, "SETTINGS_FILE", settings_file)
+        monkeypatch.setattr(module, "_RUNTIME_API_KEY_SCOPES", text_scope)
+        monkeypatch.setattr(module, "_RUNTIME_IMAGE_API_KEY_SCOPES", image_scope)
+    monkeypatch.setattr("backend.vault.EnvVault", lambda: vault)
+    values: dict[str, str] = {}
+    monkeypatch.setattr("keyring.get_password", lambda _service, name: values.get(name))
+    monkeypatch.setattr("keyring.set_password", lambda _service, name, val: values.__setitem__(name, val))
+    monkeypatch.setattr("keyring.delete_password", lambda _service, name: values.pop(name, None))
+    return config_mod, settings_file
+
+
+@pytest.mark.asyncio
+async def test_llm_settings_noop_and_inactive_save_preserve_active_permits(monkeypatch, tmp_path):
+    from backend.api.models import LLMSettingsUpdateRequest
+    from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+    from backend.services import llm_settings_service
+
+    config_mod, settings_file = _setup_isolated_llm_settings(monkeypatch, tmp_path)
+    active_url = "https://active-provider.invalid/v1"
+    other_url = "https://other-provider.invalid/v1"
+    settings_file.write_text(json.dumps({
+        "llm": {
+            "provider": "custom",
+            "openai": {"display_name": "OpenAI", "base_url": "https://openai-inactive.invalid/v1", "model": "gpt-5"},
+            "custom": {"display_name": "Active Custom", "base_url": active_url, "wire_api": "responses", "model": "fixture-model"},
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(config_mod, "load_config_layer_stack", lambda **_kwargs: ConfigLayerStack(
+        layers=(ConfigLayer(ConfigLayerSource("user"), json.loads(settings_file.read_text(encoding="utf-8"))),),
+        requirements=requirements({}),
+    ))
+    monkeypatch.setattr(llm_settings_service, "load_config", config_mod.load_config)
+
+    async def allow_hook(**_kwargs):
+        return None
+
+    controller = ApplicationNetworkController()
+    bind_application_network_owner(controller)
+    try:
+        controller.load_config(config_mod.load_config)
+        initial_revision = controller.revision
+        policy = controller.policy.for_current_generation()
+        http_permit = policy.acquire(f"{active_url}/responses")
+        ws_permit = policy.acquire(f"wss://active-provider.invalid/v1/responses")
+        other_permit = policy.acquire(f"{other_url}/chat/completions")
+
+        await llm_settings_service.update_llm_settings(
+            LLMSettingsUpdateRequest.model_validate({
+                "openai": {"display_name": "Edited Inactive Only"},
+                "confirm_sensitive_change": True,
+            }),
+            settings_file=settings_file,
+            config_change_hook=allow_hook,
+        )
+        assert controller.revision == initial_revision
+        for permit in (http_permit, ws_permit, other_permit):
+            permit.check()
+
+        saved_custom = json.loads(settings_file.read_text(encoding="utf-8"))["llm"]["custom"]
+        await llm_settings_service.update_llm_settings(
+            LLMSettingsUpdateRequest.model_validate({
+                "provider": "custom",
+                "custom": {**saved_custom, "model": "fixture-model-v2"},
+                "confirm_sensitive_change": True,
+            }),
+            settings_file=settings_file,
+            config_change_hook=allow_hook,
+        )
+        assert controller.revision == initial_revision
+        for permit in (http_permit, ws_permit, other_permit):
+            permit.check()
+    finally:
+        controller.invalidate()
+        release_application_network_owner(controller)
+
+
+@pytest.mark.asyncio
+async def test_llm_settings_credential_rotation_deletion_and_policy_tightening_revoke_scoped_permits(monkeypatch, tmp_path):
+    from backend.api.models import LLMProviderHistoryDeleteRequest, LLMSettingsUpdateRequest
+    from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+    from backend.services import llm_settings_service
+
+    config_mod, settings_file = _setup_isolated_llm_settings(monkeypatch, tmp_path)
+    primary_url = "https://primary.invalid/v1"
+    secondary_url = "https://secondary.invalid/v1"
+    history_entry = {"provider": "custom", "base_url": primary_url, "wire_api": "responses", "model": "fixture-model"}
+    retained_entry = {"provider": "custom", "base_url": secondary_url, "wire_api": "responses", "model": "retained-model"}
+    settings_file.write_text(json.dumps({
+        "llm": {
+            "provider": "custom",
+            "custom": history_entry,
+            "provider_history": [history_entry, retained_entry],
+        },
+    }), encoding="utf-8")
+    current_requirements = {"value": requirements({})}
+    monkeypatch.setattr(config_mod, "load_config_layer_stack", lambda **_kwargs: ConfigLayerStack(
+        layers=(ConfigLayer(ConfigLayerSource("user"), json.loads(settings_file.read_text(encoding="utf-8"))),),
+        requirements=current_requirements["value"],
+    ))
+    monkeypatch.setattr(llm_settings_service, "load_config", config_mod.load_config)
+
+    async def allow_hook(**_kwargs):
+        return None
+
+    controller = ApplicationNetworkController()
+    bind_application_network_owner(controller)
+    try:
+        controller.load_config(config_mod.load_config)
+        initial_revision = controller.revision
+        policy = controller.policy.for_current_generation()
+        primary_permit = policy.acquire(f"{primary_url}/responses")
+        secondary_permit = policy.acquire(f"{secondary_url}/responses")
+
+        await llm_settings_service.update_llm_settings(
+            LLMSettingsUpdateRequest.model_validate({
+                "provider": "custom",
+                "custom": {**history_entry, "api_key": "sk-rotated-credential"},
+                "confirm_sensitive_change": True,
+            }),
+            settings_file=settings_file,
+            config_change_hook=allow_hook,
+        )
+        assert controller.revision == initial_revision
+        with pytest.raises(ApplicationNetworkDenied, match="revoked"):
+            primary_permit.check()
+        secondary_permit.check()
+
+        primary_permit_2 = controller.policy.for_current_generation().acquire("wss://primary.invalid/v1/responses")
+        await llm_settings_service.delete_provider_history(
+            LLMProviderHistoryDeleteRequest(
+                provider="custom", base_url=primary_url, wire_api="responses",
+                model="fixture-model", clear_api_key=True, confirm_sensitive_change=True,
+            ),
+            settings_file=settings_file,
+            config_change_hook=allow_hook,
+        )
+        assert controller.revision == initial_revision
+        with pytest.raises(ApplicationNetworkDenied, match="revoked"):
+            primary_permit_2.check()
+        secondary_permit.check()
+
+        current_requirements["value"] = requirements({"application": {"network": {"domains": {"secondary.invalid": "allow"}}}})
+        denied_permit = controller.policy.for_current_generation().acquire("https://disallowed.invalid/v1/responses")
+        await llm_settings_service.update_llm_settings(
+            LLMSettingsUpdateRequest.model_validate({
+                "openai": {"display_name": "Policy Reload Trigger"},
+                "confirm_sensitive_change": True,
+            }),
+            settings_file=settings_file,
+            config_change_hook=allow_hook,
+        )
+        with pytest.raises(ApplicationNetworkDenied, match="revoked"):
+            denied_permit.check()
+        secondary_permit.check()
     finally:
         controller.invalidate()
         release_application_network_owner(controller)

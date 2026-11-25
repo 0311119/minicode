@@ -366,8 +366,25 @@ def get_models_source(
 
 
 
+def _effective_provider_endpoint(provider: str, base_url: str) -> str:
+    endpoint = str(base_url or "").strip()
+    if endpoint:
+        return endpoint
+    normalized = _normalize_provider(provider)
+    if normalized == "openai":
+        return "https://api.openai.com/v1"
+    if normalized == "anthropic":
+        return "https://api.anthropic.com"
+    return ""
+
+
 @_serialized_settings_update
-def save_llm_settings(payload: dict[str, Any], *, after_publish: Callable[[], None] | None = None) -> dict[str, Any]:
+def save_llm_settings(
+    payload: dict[str, Any],
+    *,
+    after_publish: Callable[[], None] | None = None,
+    revoked_endpoints: list[str] | None = None,
+) -> dict[str, Any]:
     settings_data = _load_settings_json()
     settings_data.pop("prompt_persona", None)
     raw_llm = settings_data.get("llm")
@@ -716,23 +733,41 @@ def save_llm_settings(payload: dict[str, Any], *, after_publish: Callable[[], No
     upserted_providers: set[str] = set()
     credential_changes = {}
     scope_changes = []
-    for section_provider, updates, section in (
-        ("openai", openai_updates, next_openai),
-        ("anthropic", anthropic_updates, next_anthropic),
-        ("custom", custom_updates, next_custom),
+    for section_provider, updates, section, current_section in (
+        ("openai", openai_updates, next_openai, current_openai),
+        ("anthropic", anthropic_updates, next_anthropic, current_anthropic),
+        ("custom", custom_updates, next_custom, current_custom),
     ):
         if updates:
+            section_endpoint = _effective_provider_endpoint(section_provider, str(section["base_url"]))
+            current_endpoint = _effective_provider_endpoint(section_provider, str(current_section["base_url"]))
             api_key = str(updates.get("api_key") or "").strip()
             if _is_api_key_replacement(api_key):
+                existing_key = _provider_api_key_for_base_url(section_provider, str(section["base_url"]))
+                if revoked_endpoints is not None and section_endpoint and api_key != existing_key:
+                    revoked_endpoints.append(section_endpoint)
                 changes, scope_change = _credential_changes(section_provider, api_key, str(section["base_url"]))
                 credential_changes.update(changes)
                 if scope_change is not None:
                     scope_changes.append(scope_change)
             image_key = str(updates.get("image_api_key") or "").strip()
             if _is_api_key_replacement(image_key):
+                image_endpoint = _effective_provider_endpoint(section_provider, str(section["image_base_url"]))
+                existing_image_key = _image_api_key_for_base_url(section_provider, str(section["image_base_url"]))
+                if revoked_endpoints is not None and image_endpoint and image_key != existing_image_key:
+                    revoked_endpoints.append(image_endpoint)
                 changes, scope_change = _credential_changes(section_provider, image_key, str(section["image_base_url"]), image=True)
                 credential_changes.update(changes)
                 scope_changes.append(scope_change)
+            if revoked_endpoints is not None and (
+                dict(section.get("headers") or {}) != dict(current_section.get("default_headers") or ())
+                or section.get("auth_header") != current_section.get("auth_header")
+                or section.get("proxy_mode") != current_section.get("proxy_mode")
+                or section.get("aws") != current_section.get("aws")
+            ):
+                for affected in (current_endpoint, section_endpoint):
+                    if affected and affected not in revoked_endpoints:
+                        revoked_endpoints.append(affected)
             _upsert_llm_history(settings_data, section_provider, section)
             upserted_providers.add(section_provider)
     active_section = {

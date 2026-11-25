@@ -124,12 +124,15 @@ async def setup_bedrock(request: BedrockSetupRequest):
         "headers": previous["default_headers"] if previous_aws is not None else {}}}
     published = None
     config = None
+    revoked_endpoints: list[str] = []
+    if credential is not None or previous_aws != aws or previous.get("base_url") != endpoint:
+        revoked_endpoints = [url for url in (previous.get("base_url"), endpoint) if url]
     def persist():
         nonlocal published, config
         def reload():
             nonlocal config
-            config = reload_application_config(load_config, invalidate=True)
-        published = save_llm_settings(payload, after_publish=reload)
+            config = reload_application_config(load_config, revoke_destinations=revoked_endpoints)
+        published = save_llm_settings(payload, after_publish=reload, revoked_endpoints=revoked_endpoints)
     if credential is not None:
         key = "minicode-bedrock-" + hashlib.sha256(endpoint.encode()).hexdigest() + "-" + uuid4().hex
         aws["credential_id"] = key

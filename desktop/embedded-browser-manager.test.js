@@ -224,3 +224,159 @@ test("allowed downloads never overwrite an existing filename", () => {
 
   assert.equal(availableDownloadPathIn(root, "../report.pdf"), path.join(root, "report (2).pdf"));
 });
+
+test("download removal and bulk clear preserve records on write failure for retry without deleting downloaded files", async (t) => {
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-download-retry-"));
+  t.after(() => { try { fs.chmodSync(root, 0o700); } catch {} });
+  const settingsFile = path.join(root, "browser-settings.json");
+  const downloadsFile = path.join(root, "browser-downloads.json");
+  const downloadedFile = path.join(root, "artifact.txt");
+  fs.writeFileSync(downloadedFile, "payload", "utf8");
+  const record = {
+    id: "dl-retry-1",
+    filename: "artifact.txt",
+    url: "https://example.com/artifact.txt",
+    path: downloadedFile,
+    conversationId: "conv-1",
+    windowInstanceId: "win-1",
+    state: "completed",
+    receivedBytes: 7,
+    totalBytes: 7,
+    startedAt: 1000,
+  };
+  fs.writeFileSync(downloadsFile, JSON.stringify([record]), "utf8");
+  const events = [];
+  const win = { isDestroyed: () => false, webContents: { send: (...args) => events.push(args) } };
+  const manager = require("./embedded-browser-manager");
+  manager.init({ browserSettingsPath: settingsFile, getMainWindows: () => [win] });
+  assert.equal(manager.listDownloads().length, 1);
+
+  fs.chmodSync(root, 0o500);
+  await assert.rejects(() => manager.runDownloadAction({ action: "remove", id: record.id }), /EACCES|permission|operation not permitted/i);
+  await assert.rejects(() => manager.clearBrowsingData(["downloads"]), /EACCES|permission|operation not permitted/i);
+  const vm = require("node:vm");
+  const historyBox = { exports: {} };
+  const historyPath = path.join(root, "browser-history.json");
+  const histFilename = require.resolve("./browser-history");
+  vm.runInNewContext(fs.readFileSync(histFilename, "utf8"), {
+    module: historyBox, exports: historyBox.exports,
+    require: name => (name === "./utils" ? require("./utils") : require(name)),
+    __dirname: path.dirname(histFilename), __filename: histFilename, process, console, Buffer, URL, setTimeout, clearTimeout,
+  }, { filename: histFilename });
+  fs.chmodSync(root, 0o700);
+  historyBox.exports.init(historyPath);
+  historyBox.exports.recordVisit("https://clear-check.example/", "Clear Check", "user");
+  historyBox.exports.flushSync();
+  manager.init({ browserHistory: historyBox.exports });
+  fs.chmodSync(root, 0o500);
+  await assert.rejects(() => manager.clearBrowsingData(["history"]), /EACCES|permission|operation not permitted/i);
+  fs.chmodSync(root, 0o700);
+  assert.equal(historyBox.exports.search().length, 1);
+
+  assert.equal(events.length, 0);
+  assert.equal(manager.listDownloads().length, 1);
+  assert.equal(JSON.parse(fs.readFileSync(downloadsFile, "utf8")).length, 1);
+
+  await manager.runDownloadAction({ action: "remove", id: record.id });
+  assert.equal(manager.listDownloads().length, 0);
+  assert.equal(JSON.parse(fs.readFileSync(downloadsFile, "utf8")).length, 0);
+  assert.equal(fs.readFileSync(downloadedFile, "utf8"), "payload");
+  assert.equal(events.at(-1)[0], "minicode:embeddedBrowser:downloadsChanged");
+  assert.equal(events.at(-1)[1].length, 0);
+
+  await manager.clearBrowsingData(["history"]);
+  assert.equal(historyBox.exports.search().length, 0);
+  assert.equal(JSON.parse(fs.readFileSync(historyPath, "utf8")).length, 0);
+});
+
+test("history removal and clear fail durably on permission error and survive retry after restart", async (t) => {
+  const vm = require("node:vm");
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-history-durable-"));
+  t.after(() => { try { fs.chmodSync(root, 0o700); } catch {} });
+  const historyPath = path.join(root, "browser-history.json");
+
+  function loadHistory(fsOverride = fs) {
+    const filename = require.resolve("./browser-history");
+    const box = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(filename, "utf8"), {
+      module: box, exports: box.exports,
+      require: name => (name === "node:fs" ? fsOverride : name === "./utils" ? require("./utils") : require(name)),
+      __dirname: path.dirname(filename), __filename: filename, process, console, Buffer, URL, setTimeout, clearTimeout,
+    }, { filename });
+    return box.exports;
+  }
+
+  const history = loadHistory();
+  history.init(historyPath);
+  const first = history.recordVisit("https://history.example/a", "First", "user");
+  const second = history.recordVisit("https://history.example/b", "Second", "agent");
+  assert.equal(await history.flush(), true);
+
+  fs.chmodSync(root, 0o500);
+  assert.throws(() => history.remove([first]), /EACCES|permission|operation not permitted/i);
+  assert.equal(history.search().length, 2);
+  assert.throws(() => history.clear(), /EACCES|permission|operation not permitted/i);
+  assert.equal(history.search().length, 2);
+  history.recordVisit("https://history.example/c", "Pending Debounce", "user");
+  await assert.rejects(() => history.flush(), /EACCES|permission|operation not permitted/i);
+  fs.chmodSync(root, 0o700);
+
+  history.remove([first]);
+  assert.deepEqual(history.search().map(item => item.id).includes(first), false);
+  const reopenedAfterRemove = loadHistory();
+  reopenedAfterRemove.init(historyPath);
+  assert.equal(reopenedAfterRemove.search().some(item => item.id === first), false);
+
+  history.clear();
+  const reopenedAfterClear = loadHistory();
+  reopenedAfterClear.init(historyPath);
+  assert.equal(reopenedAfterClear.search().length, 0);
+  assert.equal(second !== first, true);
+});
+
+test("history synchronous quit flush cannot be overwritten by an older paused async rename", async () => {
+  const vm = require("node:vm");
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-history-order-"));
+  const file = path.join(root, "ordered-history.json");
+
+  let releaseRename;
+  let renameEntered;
+  const gate = new Promise(resolve => { releaseRename = resolve; });
+  const entered = new Promise(resolve => { renameEntered = resolve; });
+  const hookedFs = Object.create(fs);
+  Object.defineProperty(hookedFs, "promises", {
+    value: {
+      ...fs.promises,
+      async rename(...args) {
+        renameEntered();
+        await gate;
+        return fs.promises.rename(...args);
+      },
+    },
+  });
+
+  const filename = require.resolve("./browser-history");
+  const box = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(filename, "utf8"), {
+    module: box, exports: box.exports,
+    require: name => (name === "node:fs" ? hookedFs : name === "./utils" ? require("./utils") : require(name)),
+    __dirname: path.dirname(filename), __filename: filename, process, console, Buffer, URL, setTimeout, clearTimeout,
+  }, { filename });
+
+  const history = box.exports;
+  history.init(file);
+  history.recordVisit("https://ordered.example/1", "Older Visit", "user");
+  const olderFlush = history.flush();
+  await entered;
+
+  history.recordVisit("https://ordered.example/2", "Latest Before Quit", "user");
+  assert.equal(history.flushSync(), true);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).length, 2);
+
+  releaseRename();
+  await olderFlush;
+  const afterOldRename = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(afterOldRename.length, 2);
+  assert.equal(afterOldRename[0].title, "Latest Before Quit");
+  assert.equal(await history.flush(), false);
+});

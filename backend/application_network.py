@@ -22,6 +22,26 @@ from backend.async_cleanup import to_thread_cancel_safe
 from websockets.asyncio.client import connect as WebSocketConnect
 
 
+def _destination_endpoint_key(destination: str | None) -> tuple[str, int | None] | None:
+    if not destination or not isinstance(destination, str):
+        return None
+    url = urlsplit(destination.strip())
+    host = (url.hostname or "").removesuffix(".").lower()
+    if not host:
+        return None
+    scheme = url.scheme.lower()
+    try:
+        port = url.port
+    except ValueError:
+        return None
+    if port is None:
+        if scheme in {"https", "wss"}:
+            port = 443
+        elif scheme in {"http", "ws"}:
+            port = 80
+    return (host, port)
+
+
 class ApplicationNetworkDenied(PermissionError):
     def __init__(self, reason: str):
         self.reason = reason
@@ -169,7 +189,26 @@ class ApplicationNetworkController:
             if not permit.revocation.done():
                 permit.revocation.set_result(None)
 
-    def load_config(self, loader, *, invalidate=False):
+    def revoke_destinations(self, destinations) -> int:
+        targets = {
+            key
+            for destination in destinations
+            if (key := _destination_endpoint_key(destination)) is not None
+        }
+        if not targets:
+            return 0
+        revoked = 0
+        with self.lock:
+            for permit in self.permits:
+                if (
+                    _destination_endpoint_key(permit.destination) in targets
+                    and not permit.revocation.done()
+                ):
+                    permit.revocation.set_result(None)
+                    revoked += 1
+        return revoked
+
+    def load_config(self, loader, *, invalidate=False, revoke_destinations=()):
         with self.reload_lock:
             generation = self.invalidate() if invalidate else self.revision
             try:
@@ -181,6 +220,8 @@ class ApplicationNetworkController:
             except Exception:
                 self.unavailable(generation)
                 raise
+            if revoke_destinations:
+                self.revoke_destinations(revoke_destinations)
             config.application_network_policy = ApplicationNetworkPolicy(self, generation)
             return config
 
@@ -205,8 +246,8 @@ def application_network_policy():
     return _owner.policy.for_current_generation() if _owner is not None else ApplicationNetworkPolicy()
 
 
-def reload_application_config(loader, *, invalidate=False):
-    return _owner.load_config(loader, invalidate=invalidate) if _owner is not None else loader()
+def reload_application_config(loader, *, invalidate=False, revoke_destinations=()):
+    return _owner.load_config(loader, invalidate=invalidate, revoke_destinations=revoke_destinations) if _owner is not None else loader()
 
 
 class _ResponseStream(httpx.AsyncByteStream):

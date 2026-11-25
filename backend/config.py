@@ -533,7 +533,12 @@ def _history_entry_matches_delete(entry: dict[str, Any], target: dict[str, Any])
 
 
 @_serialized_settings_update
-def delete_llm_provider_history(payload: dict[str, Any], *, after_publish: Callable[[], None] | None = None) -> dict[str, Any]:
+def delete_llm_provider_history(
+    payload: dict[str, Any],
+    *,
+    after_publish: Callable[[], None] | None = None,
+    revoked_endpoints: list[str] | None = None,
+) -> dict[str, Any]:
     settings_data = _load_settings_json()
     llm_data = settings_data.setdefault("llm", {})
     raw_history = llm_data.get("provider_history", [])
@@ -584,11 +589,19 @@ def delete_llm_provider_history(payload: dict[str, Any], *, after_publish: Calla
             changes, scopes = _credential_deletions(entry_provider, entry_base_url)
             credential_changes.update(changes)
             scope_changes.extend(scopes)
+            if revoked_endpoints is not None and changes:
+                from backend.config_providers import _effective_provider_endpoint
+
+                endpoint = _effective_provider_endpoint(entry_provider, entry_base_url)
+                if endpoint and endpoint not in revoked_endpoints:
+                    revoked_endpoints.append(endpoint)
             image_base_url = str(entry.get("image_base_url") or "").strip()
             if image_base_url and (entry_provider, _provider_key_scope(image_base_url)) not in retained_image_scopes:
                 changes, scopes = _credential_deletions(entry_provider, image_base_url, image=True)
                 credential_changes.update(changes)
                 scope_changes.extend(scopes)
+                if revoked_endpoints is not None and changes and image_base_url not in revoked_endpoints:
+                    revoked_endpoints.append(image_base_url)
 
     return _commit_credential_changes(credential_changes, scope_changes, settings_data, after_publish)
 

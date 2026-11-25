@@ -86,7 +86,7 @@ function listDownloads() {
       fileExists: fs.existsSync(record.path) };
   });
 }
-function saveDownloads() { atomicWriteTextSync(downloadsPath(), JSON.stringify(downloadRecords)); }
+function saveDownloads(records = downloadRecords) { atomicWriteTextSync(downloadsPath(), JSON.stringify(records)); }
 function publishDownloads() {
   for (const window of getMainWindows()) window.webContents.send("minicode:embeddedBrowser:downloadsChanged", listDownloads());
 }
@@ -174,11 +174,16 @@ async function runDownloadAction({ action, id }) {
     if (!item) throw new Error("Download is no longer active");
     item[action]();
     if (action !== "cancel") {
-      record.state = item.isPaused() ? "paused" : item.getState();
-      record.path = item.getSavePath();
-      record.filename = path.basename(record.path);
-      record.receivedBytes = item.getReceivedBytes();
-      saveDownloads();
+      const updatedRecord = {
+        ...record,
+        state: item.isPaused() ? "paused" : item.getState(),
+        path: item.getSavePath(),
+        filename: path.basename(item.getSavePath()),
+        receivedBytes: item.getReceivedBytes(),
+      };
+      const nextRecords = downloadRecords.map(entry => (entry.id === id ? updatedRecord : entry));
+      saveDownloads(nextRecords);
+      Object.assign(record, updatedRecord);
       publishDownloads();
     }
     return "";
@@ -187,8 +192,9 @@ async function runDownloadAction({ action, id }) {
   if (action === "reveal") { shell.showItemInFolder(record.path); return ""; }
   if (action === "remove") {
     if (downloadItems.has(id)) throw new Error("Cancel the active download before removing its history");
-    downloadRecords = downloadRecords.filter(item => item.id !== id);
-    saveDownloads();
+    const nextRecords = downloadRecords.filter(item => item.id !== id);
+    saveDownloads(nextRecords);
+    downloadRecords = nextRecords;
     publishDownloads();
     return "";
   }
@@ -1650,14 +1656,22 @@ async function clearBrowsingData(dataTypes = ["cookies", "siteData", "cache", "d
   if (!Array.isArray(dataTypes) || dataTypes.some(type => !["cookies", "siteData", "cache", "downloads", "history"].includes(type))) {
     throw new Error("Unsupported browser data type.");
   }
-  const browserSession = session.fromPartition(DEFAULT_PARTITION);
   const storages = [];
   if (dataTypes.includes("cookies")) storages.push("cookies");
   if (dataTypes.includes("siteData")) storages.push("filesystem", "indexdb", "localstorage", "serviceworkers", "cachestorage");
-  if (storages.length) await browserSession.clearStorageData({ storages });
-  if (dataTypes.includes("cache")) await browserSession.clearCache();
-  if (dataTypes.includes("history")) browserHistory.clear();
-  if (dataTypes.includes("downloads")) { listDownloads(); downloadRecords = downloadRecords.filter(record => downloadItems.has(record.id)); saveDownloads(); publishDownloads(); }
+  if (storages.length || dataTypes.includes("cache")) {
+    const browserSession = session.fromPartition(DEFAULT_PARTITION);
+    if (storages.length) await browserSession.clearStorageData({ storages });
+    if (dataTypes.includes("cache")) await browserSession.clearCache();
+  }
+  if (dataTypes.includes("history")) await browserHistory.clear();
+  if (dataTypes.includes("downloads")) {
+    listDownloads();
+    const nextRecords = downloadRecords.filter(record => downloadItems.has(record.id));
+    saveDownloads(nextRecords);
+    downloadRecords = nextRecords;
+    publishDownloads();
+  }
   return true;
 }
 

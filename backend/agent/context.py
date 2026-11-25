@@ -172,8 +172,11 @@ def clone_context_builder(builder: "ContextBuilder", *, copy_history: bool = Tru
     cloned._async_compaction_execution = None
     cloned._git_status_authority = None
     cloned._prepared_environment_snapshot = None
+    cloned._environment_project_doc_text = ""
     cloned._environment_project_guidelines = ""
     cloned._environment_project_directory = None
+    cloned._last_host_user_instructions = ""
+    cloned._has_loaded_host_user_instructions = False
     cloned._request_usage_accepted = False
     return cloned
 
@@ -730,8 +733,11 @@ class ContextBuilder:
         self._worktree_preference_context = ""
         self._tool_execution_context: ToolExecutionContext | None = None
         self._prepared_environment_snapshot = None
+        self._environment_project_doc_text = ""
         self._environment_project_guidelines = ""
         self._environment_project_directory = None
+        self._last_host_user_instructions = ""
+        self._has_loaded_host_user_instructions = False
         self._exec_policy_owner: Any | None = None
         self._guideline_load_reason = "session_start"
         self._project_root_markers: tuple[str, ...] | None = None
@@ -788,6 +794,7 @@ class ContextBuilder:
         self._extension_system_prompt_override = None
         self._prepared_environment_snapshot = None
         self._git_status_authority = None
+        self._environment_project_doc_text = ""
         self._environment_project_guidelines = ""
         self._environment_project_directory = None
 
@@ -1972,26 +1979,65 @@ class ContextBuilder:
 
     async def _ensure_environment_project_instructions(self) -> None:
         snapshot = self._execution_environment_snapshot()
-        if snapshot is None or self._prepared_environment_snapshot is snapshot:
+        if snapshot is None:
             return
         from backend.agent.environment_prompt import load_environment_project_instructions
-        from backend.agent.instruction_discovery import load_project_guidelines
+        from backend.agent.instruction_discovery import (
+            clear_guideline_cache,
+            load_project_guidelines,
+        )
         from backend.async_cleanup import to_thread_cancel_safe
 
-        # Host user/managed instructions are explicit controller configuration;
-        # project documents belong to the captured executor filesystem.
-        user = await to_thread_cancel_safe(load_project_guidelines, None,
-            hook_manager=self._hook_manager, load_reason=self._guideline_load_reason)
-        project = await load_environment_project_instructions(snapshot,
-            project_root_markers=self._project_root_markers,
-            fallback_filenames=self._project_doc_fallback_filenames,
-            max_bytes=self._project_doc_max_bytes if self._project_doc_max_bytes is not None else 32 * 1024)
-        self._environment_project_guidelines = "\n\n--- project-doc ---\n\n".join(part for part in (user, project.text) if part)
-        self._environment_project_directory = project.directory
-        self._prepared_environment_snapshot = snapshot
+        load_reason = self._guideline_load_reason
         self._guideline_load_reason = "session_start"
-        self._prepared_prompt_parts = None
-        self._prepared_prompt_state = None
+        if load_reason == "compact":
+            clear_guideline_cache()
+
+        # Host user/managed instructions are explicit controller configuration and
+        # must refresh every step (Codex agents_md_manager.refresh); project
+        # documents belong to the captured executor snapshot.
+        try:
+            user = await to_thread_cancel_safe(
+                load_project_guidelines,
+                None,
+                hook_manager=self._hook_manager,
+                load_reason=load_reason,
+            )
+        except (OSError, UnicodeDecodeError) as exc:
+            logger.warning("Failed to load host user/managed instructions: %s", exc)
+            user = self._last_host_user_instructions
+        else:
+            if (
+                self._has_loaded_host_user_instructions
+                and self._last_host_user_instructions
+                and "[This instruction file exists but could not be read (" in user
+            ):
+                logger.warning("Retaining last successful host user instructions after read failure.")
+                user = self._last_host_user_instructions
+            else:
+                self._last_host_user_instructions = user
+                self._has_loaded_host_user_instructions = True
+
+        snapshot_changed = self._prepared_environment_snapshot is not snapshot
+        if snapshot_changed:
+            project = await load_environment_project_instructions(
+                snapshot,
+                project_root_markers=self._project_root_markers,
+                fallback_filenames=self._project_doc_fallback_filenames,
+                max_bytes=self._project_doc_max_bytes if self._project_doc_max_bytes is not None else 32 * 1024,
+            )
+            self._environment_project_doc_text = project.text
+            self._environment_project_directory = project.directory
+            self._prepared_environment_snapshot = snapshot
+
+        previous_guidelines = self._environment_project_guidelines
+        next_guidelines = "\n\n--- project-doc ---\n\n".join(
+            part for part in (user, self._environment_project_doc_text) if part
+        )
+        if snapshot_changed or next_guidelines != previous_guidelines:
+            self._environment_project_guidelines = next_guidelines
+            self._prepared_prompt_parts = None
+            self._prepared_prompt_state = None
 
     async def _ensure_worktree_preference_context(self, workspace_root: Path | None) -> None:
         from backend.async_cleanup import to_thread_cancel_safe
@@ -4607,8 +4653,11 @@ class ContextBuilder:
         self._executor_observed_files.clear()
         self._compaction_count = 0
         self._prepared_environment_snapshot = None
+        self._environment_project_doc_text = ""
         self._environment_project_guidelines = ""
         self._environment_project_directory = None
+        self._last_host_user_instructions = ""
+        self._has_loaded_host_user_instructions = False
         self._turn_admissions.clear()
         self._turn_context_items.clear()
         self._reference_context_item = None
