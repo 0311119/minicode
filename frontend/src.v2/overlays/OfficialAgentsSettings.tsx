@@ -550,7 +550,7 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
           {!operationPending && connectionFeedback && !connectionError && (
             <p className="official-agent-feedback" data-tone={connectionFeedback.tone} role="status">{connectionFeedback.text}</p>
           )}
-          {connection.runtime.available && !authenticated && state !== "ready" && provider?.login_mode === "terminal" && loginCommand && (
+          {connection.runtime.available && !authenticated && state !== "ready" && (provider?.login_mode === "terminal" || (provider?.login_mode === "native" && !connection.auth.methods?.length)) && loginCommand && (
             <div className="official-agent-operation">
               <p>{tr("在终端运行以下命令，然后验证连接。")}</p>
               <code>{loginCommand}</code>

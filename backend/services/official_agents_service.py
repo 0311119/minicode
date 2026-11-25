@@ -31,15 +31,37 @@ PROVIDERS = {
     "codex": {"name": "Codex", "command": "codex", "protocol": "codex", "args": ["app-server"], "login_mode": "browser", "runtime_kind": "cli", "supports_multi_account": True, "channel_label": "codex CLI · 浏览器授权", "installation_url": "https://developers.openai.com/codex/cli/"},
     "claude": {"name": "Claude Code", "command": "claude", "protocol": "claude", "args": [], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "claude auth login", "installation_url": "https://claude.com/product/claude-code"},
     "cursor": {"name": "Cursor", "command": "node", "protocol": "cursor", "args": [], "login_mode": "browser", "runtime_kind": "sdk", "supports_multi_account": True, "channel_label": "官方 SDK · 浏览器授权", "installation_url": "https://cursor.com/docs/api/sdk/typescript"},
+    "antigravity": {"name": "Antigravity", "command": "agy", "protocol": "acp", "args": [], "login_mode": "browser", "runtime_kind": "cli", "supports_multi_account": True, "can_install_managed": True, "channel_label": "官方托管 CLI (ACP) · Google 授权", "installation_url": "https://antigravity.google/docs/getting-started"},
+    "qoder": {"name": "Qoder", "command": "qoder", "command_aliases": ("qodercli",), "protocol": "acp", "args": ["--acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "qoder", "channel_label": "ACP CLI · 支持一键安装", "login_command": "qoder login", "installation_url": "https://qoder.com"},
+    "codebuddy": {"name": "CodeBuddy", "command": "codebuddy", "command_aliases": ("codebuddy-code",), "protocol": "acp", "args": ["--acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "codebuddy-code", "channel_label": "ACP CLI · 支持一键安装", "login_command": "codebuddy（启动后完成登录）", "installation_url": "https://www.codebuddy.cn/cli/"},
+    "kimi": {"name": "Kimi Code", "command": "kimi", "protocol": "acp", "args": ["acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "kimi-code", "channel_label": "ACP CLI · 支持一键安装", "login_command": "kimi login", "installation_url": "https://moonshotai.github.io/kimi-code/"},
+    "qwen": {"name": "Qwen Code", "command": "qwen", "protocol": "acp", "args": ["--acp", "--experimental-skills"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "qwen-code", "channel_label": "ACP CLI · 支持一键安装", "login_command": "qwen（启动后选择登录）", "installation_url": "https://qwenlm.github.io/qwen-code-docs/en/users/overview"},
+    "minimax": {"name": "MiniMax Code", "command": "code-acp", "protocol": "acp", "args": ["acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "minimax-code", "channel_label": "ACP CLI · 支持一键安装", "login_command": "按提示完成 MiniMax 登录或配置 API Key", "installation_url": "https://agent.minimax.io"},
+    "glm": {"name": "GLM Agent", "command": "glm-acp-agent", "protocol": "acp", "args": [], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "glm-acp-agent", "channel_label": "ACP CLI · 支持一键安装", "login_command": "配置智谱 API Key 后验证连接", "installation_url": "https://github.com/stefandevo/glm-acp-agent"},
+    "gemini": {"name": "Gemini CLI", "command": "gemini", "protocol": "acp", "args": ["--acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "gemini", "channel_label": "ACP CLI · 支持一键安装", "login_command": "gemini（启动后完成 Google 登录）", "installation_url": "https://geminicli.com"},
+    "copilot": {"name": "GitHub Copilot", "command": "copilot", "protocol": "acp", "args": ["--acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "github-copilot-cli", "channel_label": "ACP CLI · 支持一键安装", "login_command": "copilot（启动后使用 /login）", "installation_url": "https://github.com/features/copilot/cli/"},
+    "cline": {"name": "Cline", "command": "cline", "protocol": "acp", "args": ["--acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "cline", "channel_label": "ACP CLI · 支持一键安装", "login_command": "cline auth", "installation_url": "https://cline.bot/cli"},
+    "kilo": {"name": "Kilo", "command": "kilo", "command_aliases": ("kilocode",), "protocol": "acp", "args": ["acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "kilo", "channel_label": "ACP CLI · 支持一键安装", "login_command": "kilo auth", "installation_url": "https://kilo.ai/"},
+    "goose": {"name": "goose", "command": "goose", "protocol": "acp", "args": ["acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "goose", "channel_label": "ACP CLI · 支持一键安装", "login_command": "goose configure", "installation_url": "https://block.github.io/goose/"},
+    "mistral": {"name": "Mistral Vibe", "command": "vibe-acp", "command_aliases": ("vibe",), "protocol": "acp", "args": [], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "mistral-vibe", "channel_label": "ACP CLI · 支持一键安装", "login_command": "vibe --setup", "installation_url": "https://mistral.ai/products/vibe"},
+    "droid": {"name": "Factory Droid", "command": "droid", "protocol": "acp", "args": ["exec", "--output-format", "acp-daemon"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "factory-droid", "channel_label": "ACP CLI · 支持一键安装", "login_command": "droid login", "installation_url": "https://factory.ai/product/cli"},
+    "auggie": {"name": "Auggie CLI", "command": "auggie", "protocol": "acp", "args": ["--acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "auggie", "channel_label": "ACP CLI · 支持一键安装", "login_command": "auggie login", "installation_url": "https://www.augmentcode.com/"},
+    "amp": {"name": "Amp", "command": "amp-acp", "command_aliases": ("amp",), "protocol": "acp", "args": [], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "amp-acp", "channel_label": "ACP CLI · 支持一键安装", "login_command": "amp login", "installation_url": "https://github.com/tao12345666333/amp-acp"},
+    "junie": {"name": "Junie", "command": "junie", "protocol": "acp", "args": ["--acp=true"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "junie", "channel_label": "ACP CLI · 支持一键安装", "login_command": "按提示完成 JetBrains 登录", "installation_url": "https://junie.jetbrains.com"},
+    "devin": {"name": "Devin", "command": "devin", "protocol": "acp", "args": ["acp"], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "can_install_managed": True, "registry_agent_id": "devin", "channel_label": "ACP CLI · 支持一键安装", "login_command": "devin login", "installation_url": "https://docs.devin.ai/cli"},
     "grok": {"name": "Grok Build", "command": "grok", "protocol": "acp", "args": ["--permission-mode", "default", "agent", "stdio"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "grok login", "installation_url": "https://x.ai/cli"},
     "kiro": {"name": "Kiro", "command": "kiro-cli", "protocol": "acp", "args": ["acp", "--agent-engine=v3", "--auth-method=cli"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "kiro-cli login", "installation_url": "https://kiro.dev/docs/cli/"},
     "opencode": {"name": "OpenCode", "command": "opencode", "protocol": "opencode", "args": [], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "opencode auth login", "installation_url": "https://opencode.ai"},
     "pi": {"name": "Pi", "command": "pi", "protocol": "pi", "args": ["--mode", "rpc", "--no-session"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "pi（启动后使用 /login）", "installation_url": "https://pi.dev"},
-    "antigravity": {"name": "Antigravity", "command": "agy", "protocol": "acp", "args": [], "login_mode": "browser", "runtime_kind": "cli", "supports_multi_account": True, "can_install_managed": True, "channel_label": "官方托管 CLI (ACP) · Google 授权", "installation_url": "https://antigravity.google/docs/getting-started"},
     "muse": {"name": "Muse Code", "command": "muse", "protocol": "muse", "args": [], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "muse login", "installation_url": "https://dev.meta.ai/docs/muse-code"},
     "fx": {"name": "fx", "command": "fx", "protocol": "acp", "args": ["acp"], "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "本机 CLI · 终端登录", "login_command": "fx login", "installation_url": "https://fx.sh"},
     "acp": {"name": "ACP 智能体", "command": "", "protocol": "acp", "args": [], "login_mode": "native", "runtime_kind": "cli", "supports_multi_account": False, "channel_label": "ACP CLI · 原生认证", "login_command": "按所选 ACP 智能体的官方说明登录", "installation_url": "https://agentclientprotocol.com/"},
 }
+
+
+def _is_native_acp(provider: str) -> bool:
+    meta = PROVIDERS.get(provider) or {}
+    return meta.get("protocol") == "acp" and meta.get("login_mode") == "native"
 _REMOVED_ENV = {
     "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_WIRE_API", "OPENAI_REASONING_EFFORT",
     "CODEX_API_KEY", "CODEX_HOME", "CODEX_MANAGED_BY_NPM",
@@ -201,7 +223,7 @@ class OfficialAgentsService:
         quota = quota_entry.get("quota") if isinstance(quota_entry, dict) else None
         supports_logout = (
             bool(cached.get("auth_logout_supported", False))
-            if row["provider"] == "acp"
+            if _is_native_acp(row["provider"])
             else row["provider"] in {"codex", "cursor", "antigravity"}
         )
         registry_agent_id = row.get("registry_agent_id")
@@ -271,18 +293,18 @@ class OfficialAgentsService:
         if arguments and provider != "acp":
             raise OfficialAgentError("仅自定义 ACP 智能体接受额外启动参数。")
         registry_install = payload.get("registry_install", current.get("registry_install"))
-        if registry_install is not None and (provider != "acp" or not re.fullmatch(r"[a-f0-9]{32}", str(registry_install))):
+        if registry_install is not None and (not _is_native_acp(provider) or not re.fullmatch(r"[a-f0-9]{32}", str(registry_install))):
             raise OfficialAgentError("ACP 安装记录无效。")
         registry_agent_id = payload.get("registry_agent_id", current.get("registry_agent_id"))
         if registry_agent_id is not None:
-            if provider != "acp":
+            if not _is_native_acp(provider):
                 raise OfficialAgentError("仅 ACP 智能体接受目录标识。")
             registry_agent_id = _text(registry_agent_id, "ACP 目录标识", limit=128)
             if not registry_agent_id or not re.fullmatch(r"[a-z0-9][a-z0-9._-]*", registry_agent_id):
                 raise OfficialAgentError("ACP 目录标识无效。")
         auth_method_id = payload.get("auth_method_id", current.get("auth_method_id"))
         if auth_method_id is not None:
-            if provider != "acp": raise OfficialAgentError("仅 ACP 智能体接受原生认证方式。")
+            if not _is_native_acp(provider): raise OfficialAgentError("仅 ACP 智能体接受原生认证方式。")
             auth_method_id = _text(auth_method_id, "认证方式", limit=128)
             if not auth_method_id: raise OfficialAgentError("认证方式不能为空。")
         if current and (binary_path != current["binary_path"] or arguments != current.get("arguments", [])):
@@ -479,8 +501,25 @@ class OfficialAgentsService:
             if managed:
                 return managed
             return shutil.which("agy") or shutil.which("antigravity")
-        command = PROVIDERS[row["provider"]]["command"]
-        return shutil.which(command) if command else None
+        meta = PROVIDERS[row["provider"]]
+        commands = [meta["command"], *meta.get("command_aliases", ())]
+        from backend.services.official_agent_registry import _augmented_path
+        aug_path = _augmented_path(os.environ)
+        for command in commands:
+            if not command:
+                continue
+            try:
+                found = shutil.which(command) or shutil.which(command, path=aug_path)
+            except TypeError:
+                found = shutil.which(command)
+            if found:
+                return found
+        registry_agent_id = meta.get("registry_agent_id")
+        if registry_agent_id:
+            installed = self.registry.resolve_installed_binary(registry_agent_id)
+            if installed:
+                return installed[1]
+        return None
 
     def connection_launch_spec(self, connection_id: str, cwd: str | Path | None = None) -> dict:
         row = self.get_connection_config(connection_id)
@@ -518,11 +557,23 @@ class OfficialAgentsService:
             args = list(PROVIDERS[row["provider"]]["args"])
             if row["provider"] == "acp":
                 args.extend(row.get("arguments", []))
+            if _is_native_acp(row["provider"]):
                 from backend.services.official_agent_registry import _augmented_path
                 path_key = next((key for key in environment if key.lower() == "path"), "PATH")
                 environment[path_key] = _augmented_path(environment)
-                if row.get("registry_install"):
-                    environment.update(self.registry.launch_environment(row["registry_install"], binary))
+                install_id = row.get("registry_install")
+                if not install_id and row["provider"] != "acp":
+                    registry_agent_id = PROVIDERS[row["provider"]].get("registry_agent_id")
+                    if registry_agent_id:
+                        resolved = self.registry.resolve_installed_binary(registry_agent_id)
+                        if resolved and resolved[1] == binary:
+                            install_id = resolved[0]
+                if install_id:
+                    environment.update(self.registry.launch_environment(install_id, binary))
+                    if row["provider"] != "acp":
+                        receipt_args = self.registry.receipt_launch_args(install_id, binary)
+                        if receipt_args is not None:
+                            args = receipt_args
         workspace = Path(cwd) if cwd is not None else profile / "setup"
         if cwd is None:
             workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -610,7 +661,7 @@ class OfficialAgentsService:
         elif connect and not connection["can_run"]:
             methods = connection["auth"].get("methods", [])
             login_command = connection["auth"].get("login_command")
-            if connection["provider"] != "acp" and login_command:
+            if not _is_native_acp(connection["provider"]) and login_command:
                 message = f"请在本机终端运行 {login_command}，完成后刷新连接。"
             elif any(method["type"] == "agent" for method in methods):
                 message = "请选择此智能体实际提供的登录方式继续登录。"
@@ -618,6 +669,8 @@ class OfficialAgentsService:
                 message = "请在本机终端按此智能体提供的命令完成登录，完成后刷新连接。"
             elif any(method["type"] == "env_var" for method in methods):
                 message = "请按此智能体的原生凭据说明设置所需环境变量，完成后刷新连接。"
+            elif connection["provider"] != "acp" and login_command:
+                message = f"请在本机终端运行 {login_command}，完成后刷新连接。"
             else:
                 message = "此智能体尚未确认登录，请按官方说明完成登录后刷新连接。"
             changes.update(status="requires_action", message=message)
@@ -634,7 +687,7 @@ class OfficialAgentsService:
                 raise OfficialAgentError("该智能体暂不支持一键安装托管运行时。", 409)
             if kind == "login" and PROVIDERS[row["provider"]].get("login_mode") not in {"browser", "native"}:
                 raise OfficialAgentError("请在本机终端运行 " + PROVIDERS[row["provider"]]["login_command"] + "，完成后刷新连接。", 409)
-            if kind == "login" and row["provider"] == "acp":
+            if kind == "login" and _is_native_acp(row["provider"]):
                 methods = self._snapshots.get(connection_id, {}).get("auth_methods", [])
                 if method_id is None:
                     usable = [method for method in methods if method["type"] == "agent"]
@@ -680,41 +733,95 @@ class OfficialAgentsService:
         try:
             row = self.get_connection_config(connection_id)
             if kind == "install":
-                if row["provider"] != "antigravity":
-                    raise OfficialAgentError("该智能体暂不支持一键安装托管运行时。", 409)
-                from backend.services.antigravity_installer import install_managed_antigravity
-                async with asyncio.timeout(1800):
-                    installed = await install_managed_antigravity(
-                        self.state_dir,
-                        on_progress=lambda message: self._operation(connection_id, operation_id, message=message),
+                if row["provider"] == "antigravity":
+                    from backend.services.antigravity_installer import install_managed_antigravity
+                    async with asyncio.timeout(1800):
+                        installed = await install_managed_antigravity(
+                            self.state_dir,
+                            on_progress=lambda message: self._operation(connection_id, operation_id, message=message),
+                        )
+                    if row.get("binary_path"):
+                        configured_path = Path(row["binary_path"]).expanduser()
+                        if not (configured_path.is_file() and os.access(configured_path, os.X_OK)):
+                            with file_mutation_locks([self.config_path]):
+                                rows = self._read()
+                                self._write([{**item, "binary_path": ""} if item["id"] == connection_id else item for item in rows])
+                    self._publish(
+                        connection_id,
+                        runtime={
+                            "available": True,
+                            "version": installed["version"],
+                            "path": installed["path"],
+                            "installation_url": PROVIDERS[row["provider"]]["installation_url"],
+                        },
+                        error=None,
                     )
-                if row.get("binary_path"):
-                    configured_path = Path(row["binary_path"]).expanduser()
-                    if not (configured_path.is_file() and os.access(configured_path, os.X_OK)):
-                        with file_mutation_locks([self.config_path]):
-                            rows = self._read()
-                            self._write([{**item, "binary_path": ""} if item["id"] == connection_id else item for item in rows])
+                    self._operation(
+                        connection_id,
+                        operation_id,
+                        message=f"正在校验 Antigravity {installed['version']} 连接…",
+                    )
+                    try:
+                        async with asyncio.timeout(12):
+                            async with self._client(connection_id) as client:
+                                self._operation_clients[connection_id] = client
+                                self._capture_version(connection_id, client)
+                                await self._antigravity_refresh(connection_id, client)
+                        self._finish_operation(connection_id, operation_id, connect=False)
+                    except Exception:
+                        self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None, probe_succeeded=False)
+                        self._operation(
+                            connection_id,
+                            operation_id,
+                            status="completed",
+                            authorization_url=None,
+                            requires_code=False,
+                            requires_consent=False,
+                            message=f"Antigravity {installed['version']} 已安装，请点击“登录”完成 Google 授权。",
+                        )
+                    return
+
+                registry_agent_id = PROVIDERS[row["provider"]].get("registry_agent_id")
+                if not registry_agent_id:
+                    raise OfficialAgentError("该智能体暂不支持一键安装托管运行时。", 409)
+                installed = await self.registry.install_package(
+                    registry_agent_id,
+                    on_progress=lambda message: self._operation(connection_id, operation_id, message=message),
+                )
+                with file_mutation_locks([self.config_path]):
+                    rows = self._read()
+                    self._write([
+                        {
+                            **item,
+                            "binary_path": installed["command"],
+                            "registry_install": installed["install_id"],
+                        }
+                        if item["id"] == connection_id else item
+                        for item in rows
+                    ])
                 self._publish(
                     connection_id,
                     runtime={
                         "available": True,
                         "version": installed["version"],
-                        "path": installed["path"],
+                        "path": installed["command"],
                         "installation_url": PROVIDERS[row["provider"]]["installation_url"],
                     },
                     error=None,
                 )
+                provider_name = PROVIDERS[row["provider"]]["name"]
                 self._operation(
                     connection_id,
                     operation_id,
-                    message=f"正在校验 Antigravity {installed['version']} 连接…",
+                    message=f"正在校验 {provider_name} {installed['version']} 连接…",
                 )
                 try:
-                    async with asyncio.timeout(12):
+                    async with asyncio.timeout(15):
                         async with self._client(connection_id) as client:
                             self._operation_clients[connection_id] = client
                             self._capture_version(connection_id, client)
-                            await self._antigravity_refresh(connection_id, client)
+                            self._capture_auth_methods(connection_id, client)
+                            await self._other_refresh(connection_id, client)
                     self._finish_operation(connection_id, operation_id, connect=False)
                 except Exception:
                     self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None, probe_succeeded=False)
@@ -725,7 +832,7 @@ class OfficialAgentsService:
                         authorization_url=None,
                         requires_code=False,
                         requires_consent=False,
-                        message=f"Antigravity {installed['version']} 已安装，请点击“登录”完成 Google 授权。",
+                        message=f"{provider_name} {installed['version']} 已安装，请按提示完成登录后验证连接。",
                     )
                 return
             binary = self._resolve_binary(row)
@@ -751,7 +858,7 @@ class OfficialAgentsService:
                     return
                 if row["provider"] == "antigravity" and kind == "login":
                     await self._antigravity_login(connection_id, operation_id)
-                async with self._client(connection_id, auth_setup=kind == "login" and row["provider"] == "acp") as client:
+                async with self._client(connection_id, auth_setup=kind == "login" and _is_native_acp(row["provider"])) as client:
                     self._operation_clients[connection_id] = client
                     self._capture_version(connection_id, client)
                     if row["provider"] == "codex":
@@ -765,15 +872,22 @@ class OfficialAgentsService:
                     elif row["provider"] == "antigravity":
                         await self._antigravity_refresh(connection_id, client)
                     else:
-                        if row["provider"] == "acp":
+                        if _is_native_acp(row["provider"]):
                             self._capture_auth_methods(connection_id, client)
                             if kind == "login":
+                                if connect and row["provider"] != "acp":
+                                    await self._other_refresh(connection_id, client)
+                                    auth_status = (self._snapshots.get(connection_id, {}).get("auth") or {}).get("status")
+                                    if auth_status != "signed_out" and not self._snapshots.get(connection_id, {}).get("error"):
+                                        self._finish_operation(connection_id, operation_id, connect=False)
+                                        return
                                 if connect:
                                     usable = [method for method in self._snapshots[connection_id]["auth_methods"] if method["type"] == "agent"]
                                     preferred = next((method for method in usable if method["id"] == row.get("auth_method_id")), None)
                                     method_id = preferred["id"] if preferred else usable[0]["id"] if len(usable) == 1 else None
                                     if method_id is None:
-                                        await self._other_refresh(connection_id, client)
+                                        if row["provider"] == "acp":
+                                            await self._other_refresh(connection_id, client)
                                         self._finish_operation(connection_id, operation_id, connect=True)
                                         return
                                 await self._acp_login(connection_id, operation_id, client, method_id)
@@ -1092,7 +1206,7 @@ class OfficialAgentsService:
             except Exception as exc:
                 if (
                     getattr(exc, "code", None) == -32000
-                    and row["provider"] == "acp"
+                    and _is_native_acp(row["provider"])
                     and row.get("auth_method_id")
                     and any(
                         method.get("id") == row["auth_method_id"] and method.get("type") == "agent"
@@ -1123,7 +1237,7 @@ class OfficialAgentsService:
             if (
                 getattr(exc, "code", None) == -32000
                 or (row["provider"] == "grok" and any(token in msg for token in ("unauthenticated", "auth", "login", "token", "credential")))
-                or (row["provider"] == "acp" and any(token in msg for token in acp_auth_tokens))
+                or (_is_native_acp(row["provider"]) and any(token in msg for token in acp_auth_tokens))
             ):
                 self._publish(connection_id, auth={"status": "signed_out"}, models=[], error=None)
                 return
@@ -1386,7 +1500,7 @@ class OfficialAgentsService:
     async def logout(self, connection_id: str) -> dict:
         async with self._lock(connection_id):
             row = self.get_connection_config(connection_id)
-            if row["provider"] not in {"codex", "antigravity", "cursor", "acp"}:
+            if row["provider"] not in {"codex", "antigravity", "cursor"} and not _is_native_acp(row["provider"]):
                 raise OfficialAgentError("请使用该智能体的官方终端退出登录，再刷新连接状态。", 409)
             await self._cancel_current(connection_id)
             await self._stop_sessions(connection_id)

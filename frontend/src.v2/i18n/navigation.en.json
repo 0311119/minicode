@@ -259,5 +259,8 @@
   "ACP 智能体目录…": "ACP agent directory…",
   "Qoder · CodeBuddy · Kimi 等": "Qoder · CodeBuddy · Kimi & more",
   "复制变量名": "Copy env vars",
-  "已复制环境变量": "Copied environment variable names"
+  "已复制环境变量": "Copied environment variable names",
+  "ACP CLI · 支持一键安装": "ACP CLI · One-click install",
+  "已启动 {name} 运行时安装": "Started installing {name} runtime",
+  "本机未检测到 CLI，可点击下方一键安装运行时，或手动安装后重新检测。": "CLI not found locally. Install the runtime below or install manually and re-check."
 }

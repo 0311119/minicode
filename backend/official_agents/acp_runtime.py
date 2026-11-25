@@ -44,7 +44,7 @@ async def run_acp(spec, *, prompt, model, session_id, emit, approve, save_sessio
         try:
             result = await open_session()
         except AgentProtocolError as error:
-            if error.code != -32000 or spec.get("provider") != "acp":
+            if error.code != -32000 or spec.get("protocol", "acp") != "acp" or spec.get("provider") in {"antigravity", "grok"}:
                 raise
             # ACP authentication may be process-local even with stored native
             # credentials. Reapply the previously selected method once.

@@ -38,19 +38,26 @@ const brands: Record<string, { asset: string; color?: boolean }> = {
   pi: { asset: piIcon },
   muse: { asset: metaIcon, color: true },
   qoder: { asset: qoderIcon, color: true },
+  codebuddy: { asset: codebuddyIcon, color: true },
   "codebuddy-code": { asset: codebuddyIcon, color: true },
   "kimi-code": { asset: kimiIcon, color: true },
   kimi: { asset: kimiIcon, color: true },
+  qwen: { asset: qwenIcon, color: true },
   "qwen-code": { asset: qwenIcon, color: true },
+  minimax: { asset: minimaxIcon, color: true },
   "minimax-code": { asset: minimaxIcon, color: true },
+  glm: { asset: zhipuIcon, color: true },
   "glm-acp-agent": { asset: zhipuIcon, color: true },
   gemini: { asset: geminiCliIcon, color: true },
+  copilot: { asset: githubCopilotIcon },
   "github-copilot-cli": { asset: githubCopilotIcon },
   cline: { asset: clineIcon },
   goose: { asset: gooseIcon },
   kilo: { asset: kilocodeIcon },
+  mistral: { asset: mistralIcon, color: true },
   "mistral-vibe": { asset: mistralIcon, color: true },
   devin: { asset: devinIcon, color: true },
+  amp: { asset: ampIcon, color: true },
   "amp-acp": { asset: ampIcon, color: true },
   junie: { asset: junieIcon, color: true },
   bob: { asset: ibmIcon },
@@ -69,6 +76,9 @@ const brandAliases: Record<string, string> = {
   "opencode-v2": "opencode",
   "pi-acp": "pi",
   "muse-code": "muse",
+  "factory-droid": "droid",
+  "factory droid": "droid",
+  "auggie cli": "auggie",
 };
 
 const nameKeywordToBrand: readonly [string, string][] = [
@@ -86,6 +96,9 @@ const nameKeywordToBrand: readonly [string, string][] = [
   ["kilo", "kilo"],
   ["mistral", "mistral-vibe"],
   ["vibe", "mistral-vibe"],
+  ["factory", "droid"],
+  ["droid", "droid"],
+  ["auggie", "auggie"],
   ["devin", "devin"],
   ["amp", "amp-acp"],
   ["junie", "junie"],
@@ -119,6 +132,21 @@ function renderCustomBrandVector(key: string, size: number) {
         <path d="M4.5 11.5h5.2" />
         <path d="M13.5 11.5l5.5 6.5" />
         <path d="M19 11.5l-5.5 6.5" />
+      </svg>
+    );
+  }
+  if (key === "droid") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <rect x={4.5} y={4.5} width={15} height={15} rx={3.5} />
+        <path d="M12 8v8M8 12h8" />
+      </svg>
+    );
+  }
+  if (key === "auggie") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.85} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d="M12 3.5l2.4 5.9 6.1.6-4.6 4.1 1.4 6-5.3-3.2-5.3 3.2 1.4-6-4.6-4.1 6.1-.6z" />
       </svg>
     );
   }

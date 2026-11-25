@@ -68,7 +68,11 @@ async def settle(service, connection_id):
 async def test_catalog_configuration_and_rest_are_independent_of_conversations(tmp_path, monkeypatch):
     service, connection_id = await create_service(tmp_path, monkeypatch)
     assert {row["id"] for row in service.list_connections()["providers"]} == {
-        "codex", "claude", "cursor", "grok", "kiro", "opencode", "pi", "antigravity", "muse", "fx", "acp"}
+        "codex", "claude", "cursor", "antigravity",
+        "qoder", "codebuddy", "kimi", "qwen", "minimax", "glm", "gemini", "copilot",
+        "cline", "kilo", "goose", "mistral", "droid", "auggie", "amp", "junie", "devin",
+        "grok", "kiro", "opencode", "pi", "muse", "fx", "acp",
+    }
     from backend.api import routes_official_agents
     monkeypatch.setattr(routes_official_agents, "get_official_agents_service", lambda: service)
     app = FastAPI()

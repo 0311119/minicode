@@ -441,7 +441,13 @@ export function ProfileAccountMenu({
     clearVerifyFeedback(connection?.id);
     const updated = connection ? await installRuntime(connection.id) : await installProviderRuntime(providerId);
     if (updated) {
-      pushToast(t("已启动 Antigravity 托管运行时安装"), "info");
+      const providerName = providers.find(item => item.id === providerId)?.name || providerId;
+      pushToast(
+        providerId === "antigravity"
+          ? t("已启动 Antigravity 托管运行时安装")
+          : t("已启动 {name} 运行时安装", { name: providerName }),
+        "info",
+      );
       enterDetail(providerId, updated.id, true);
     }
   };
@@ -703,19 +709,6 @@ export function ProfileAccountMenu({
         })}
       </div>
       {renderSeparator("sep-accounts-bottom")}
-      <button type="button" tabIndex={-1} role="menuitem" className="mc-menu-item mc-account-nav-row"
-        onClick={() => { closeMenu(false); openModelsAcpDirectory(); }}>
-        <span className="mc-menu-content">
-          <span aria-hidden="true" className="mc-menu-leading-icon shrink-0" style={{ display: "inline-flex", width: 16, alignItems: "center", justifyContent: "center" }}>
-            <OfficialAccountIcon provider="acp" name="ACP" size={16} />
-          </span>
-          <span className="mc-account-menu-name-wrap">
-            <span className="mc-account-menu-name">{t("ACP 智能体目录…")}</span>
-            <span className="mc-account-menu-sub">{t("Qoder · CodeBuddy · Kimi 等")}</span>
-          </span>
-        </span>
-        <ChevronRight size={14} className="mc-account-chevron" aria-hidden="true" />
-      </button>
       <button type="button" tabIndex={-1} role="menuitem" className="mc-menu-item mc-account-nav-row" onClick={openModelsPage}>
         <span className="mc-menu-content">
           <span aria-hidden="true" className="mc-menu-leading-icon shrink-0" style={{ display: "inline-flex", width: 16, alignItems: "center", justifyContent: "center" }}>
@@ -950,7 +943,9 @@ export function ProfileAccountMenu({
               </div>
               <p className="mc-account-detail-note">
                 {t(canInstallManaged
-                  ? "请先点击下方按钮一键安装官方托管 CLI，安装后直接授权登录即可；与桌面端应用账号完全隔离。"
+                  ? (providerId === "antigravity"
+                    ? "请先点击下方按钮一键安装官方托管 CLI，安装后直接授权登录即可；与桌面端应用账号完全隔离。"
+                    : "本机未检测到 CLI，可点击下方一键安装运行时，或手动安装后重新检测。")
                   : "本机未检测到 CLI，安装后点击重新检测即可。")}
               </p>
               {canInstallManaged && (

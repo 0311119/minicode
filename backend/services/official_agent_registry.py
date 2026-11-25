@@ -40,6 +40,24 @@ BUILTIN_PROVIDER_BY_REGISTRY_ID: dict[str, str] = {
     "opencode-v2": "opencode",
     "pi-acp": "pi",
     "muse-code": "muse",
+    "qoder": "qoder",
+    "codebuddy-code": "codebuddy",
+    "kimi-code": "kimi",
+    "kimi": "kimi",
+    "qwen-code": "qwen",
+    "minimax-code": "minimax",
+    "glm-acp-agent": "glm",
+    "gemini": "gemini",
+    "github-copilot-cli": "copilot",
+    "cline": "cline",
+    "kilo": "kilo",
+    "goose": "goose",
+    "mistral-vibe": "mistral",
+    "factory-droid": "droid",
+    "auggie": "auggie",
+    "amp-acp": "amp",
+    "junie": "junie",
+    "devin": "devin",
 }
 LOCAL_BINARY_CANDIDATES: dict[str, tuple[str, ...]] = {
     "qoder": ("qoder", "qodercli"),
@@ -424,12 +442,14 @@ class OfficialAgentRegistry:
             raise ValueError("executable outside managed installation")
         return executable
 
-    async def install(self, agent_id, service):
+    async def install_package(self, agent_id: str, *, on_progress=None) -> dict:
         if self._closed: raise OfficialAgentError("ACP 安装服务已关闭。", 503)
         task = asyncio.current_task()
         self._tasks.add(task)
         try:
             async with self._install_locks.setdefault(agent_id, asyncio.Lock()), asyncio.timeout(1200):
+                if on_progress:
+                    on_progress("正在读取 ACP 安装信息…")
                 agent = next((a for a in await self.catalog(refresh=True) if a["id"] == agent_id), None)
                 if agent is None: raise OfficialAgentError("ACP 目录中找不到该智能体。", 404)
                 kind, entry, reason = self.distribution(agent)
@@ -440,6 +460,8 @@ class OfficialAgentRegistry:
                 receipt_path = self.root / "receipts" / (install_id + ".json")
                 try:
                     if kind == "binary":
+                        if on_progress:
+                            on_progress(f"正在下载 {agent['name']} {agent['version']}…")
                         archive = directory / "download"
                         checksum = await self._download(entry["archive"], archive, MAX_ARCHIVE)
                         if entry.get("sha256") and checksum != entry["sha256"]: raise OfficialAgentError("ACP 分发包 SHA-256 校验失败，未安装。", 502)
@@ -462,6 +484,8 @@ class OfficialAgentRegistry:
                         if not executable.is_file(): raise ValueError("missing executable")
                         executable.chmod(executable.stat().st_mode | stat.S_IXUSR)
                     else:
+                        if on_progress:
+                            on_progress(f"正在安装 {agent['name']} {agent['version']}…")
                         executable = await self._package(agent, kind, entry, directory)
                     receipt = {"id": install_id, "agent_id": agent["id"], "version": agent["version"],
                         "distribution": kind, "command": str(executable), "args": entry["args"], "env": entry["env"],
@@ -469,8 +493,15 @@ class OfficialAgentRegistry:
                         **({"computed_sha256": checksum} if kind == "binary" else {})}
                     receipt_path.parent.mkdir(parents=True, exist_ok=True)
                     atomic_write_text(receipt_path, json.dumps(receipt, ensure_ascii=False) + "\n")
-                    return await service.create({"provider": "acp", "name": agent["name"][:100], "binary_path": str(executable),
-                        "arguments": entry["args"], "registry_install": install_id, "registry_agent_id": agent["id"]})
+                    return {
+                        "install_id": install_id,
+                        "agent_id": agent["id"],
+                        "name": agent["name"],
+                        "version": agent["version"],
+                        "command": str(executable),
+                        "args": entry["args"],
+                        "env": entry["env"],
+                    }
                 except BaseException:
                     receipt_path.unlink(missing_ok=True)
                     await run_blocking_io(shutil.rmtree, directory, ignore_errors=True)
@@ -483,6 +514,56 @@ class OfficialAgentRegistry:
             raise OfficialAgentError("ACP 安装失败；未添加连接。请检查分发包或包管理器。", 502) from exc
         finally:
             self._tasks.discard(task)
+
+    async def install(self, agent_id, service):
+        installed = await self.install_package(agent_id)
+        try:
+            return await service.create({
+                "provider": "acp",
+                "name": installed["name"][:100],
+                "binary_path": installed["command"],
+                "arguments": installed["args"],
+                "registry_install": installed["install_id"],
+                "registry_agent_id": installed["agent_id"],
+            })
+        except BaseException:
+            (self.root / "receipts" / (installed["install_id"] + ".json")).unlink(missing_ok=True)
+            await run_blocking_io(shutil.rmtree, self.root / "installs" / installed["install_id"], ignore_errors=True)
+            raise
+
+    def resolve_installed_binary(self, agent_id: str) -> tuple[str, str] | None:
+        receipts_dir = self.root / "receipts"
+        if not receipts_dir.is_dir():
+            return None
+        files = sorted(receipts_dir.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        for receipt_path in files:
+            install_id = receipt_path.stem
+            if not re.fullmatch(r"[a-f0-9]{32}", install_id):
+                continue
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if receipt.get("agent_id") != agent_id:
+                    continue
+                command = receipt.get("command")
+                if not isinstance(command, str) or not command:
+                    continue
+                candidate = Path(command)
+                if candidate.is_file() and os.access(candidate, os.X_OK) and candidate.resolve().is_relative_to((self.root / "installs" / install_id).resolve()):
+                    return install_id, str(candidate)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        return None
+
+    def receipt_launch_args(self, install_id: str, command: str) -> list[str] | None:
+        if not re.fullmatch(r"[a-f0-9]{32}", install_id):
+            return None
+        try:
+            receipt = json.loads((self.root / "receipts" / (install_id + ".json")).read_text(encoding="utf-8"))
+            if receipt.get("command") != command or not Path(command).resolve().is_relative_to((self.root / "installs" / install_id).resolve()):
+                return None
+            return list(_arguments(receipt)["args"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     async def connect_local(self, agent_id: str, service):
         if self._closed: raise OfficialAgentError("ACP 安装服务已关闭。", 503)
