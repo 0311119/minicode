@@ -4,6 +4,7 @@ import type { PendingApproval, PendingDiffReview } from "../stores/types";
 import { composerDraftOf, composerWorkspaceKey, emptyComposerDraft, isComposerConversationDeleted } from "../stores/composer-drafts";
 import { selectPendingDraftUserMessage } from "../stores/conversation-drafts";
 import { captureCommittedUserMessage, capturePendingUserMessageQueueUpdate } from "./sendChatMessage";
+import { hydrateGuardianApprovedReviews } from "./guardianApprovalState";
 import { subagentModelPatch } from "../lib/subagent-model";
 import type {
   ConversationListEvent,
@@ -574,6 +575,11 @@ const hydrateConversationAgentState = (
   conversationId: string,
   conversation: ConversationPayload | null | undefined,
 ) => {
+  const rawApproved = conversation?.context_snapshot?.guardian_approved_review_ids;
+  if (Array.isArray(rawApproved)) {
+    const approvedIds = rawApproved.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+    if (approvedIds.length > 0) hydrateGuardianApprovedReviews(conversationId, approvedIds);
+  }
   const agentState = agentStateFromSnapshot(conversation, conversationId);
   const contextLedger = contextLedgerFromSnapshot(conversation);
   if (useAppStore.getState().conversationId === conversationId) {

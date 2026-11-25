@@ -6,9 +6,12 @@ import type { CommandResultEvent } from "../protocol/events";
 import type { ChatMessage } from "../stores/types";
 import { useAppStore } from "../stores";
 import * as outbox from "../protocol/ws-outbox";
+import type { ServerEvent } from "../protocol/events";
+import type { StreamBuffer } from "../lib/stream-buffer";
 import { GuardianManualApproval } from "./cells/GuardianManualApproval";
 import { GuardianApprovalMenu } from "../composer/GuardianApprovalMenu";
-import { approveGuardianDeniedAction, guardianApprovalState, recentGuardianDenials } from "./guardianApprovalState";
+import { approveGuardianDeniedAction, guardianApprovalState, hydrateGuardianApprovedReviews, recentGuardianDenials } from "./guardianApprovalState";
+import { handleSessionEvent } from "./sessionEvents";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 const review = (id: string): GuardianAssessment => ({ id, status: "denied", turn_id: "turn", started_at_ms: 1000,
@@ -87,5 +90,47 @@ describe("Source manual denied-action approval", () => {
     expect(useAppStore.getState().draft).toBe("/approve");
     expect(send).toHaveBeenCalledTimes(1);
     expect(recentGuardianDenials(owner).some(item => item.id === "11")).toBe(false);
+  });
+
+  it("hydrates persisted manual approvals on cold history load so approved denials stay resolved while unapproved ones remain actionable", () => {
+    const owner = "cold-history-hydration-owner";
+    const approvedItem = review("already-approved");
+    const pendingItem = review("still-unapproved");
+    const streamBuffer = { push: vi.fn(), flush: vi.fn(), destroy: vi.fn() } as unknown as StreamBuffer;
+
+    handleSessionEvent({
+      type: "conversation.switched",
+      conversation_id: owner,
+      conversation: {
+        id: owner,
+        title: "Reloaded chat",
+        transcript: [{
+          id: "answer-reloaded",
+          role: "assistant",
+          turn_id: "turn",
+          content: "",
+          timestamp: 1000,
+          terminal_status: "completed",
+          blocks: [
+            { type: "guardian_assessment", review: approvedItem },
+            { type: "guardian_assessment", review: pendingItem },
+          ],
+        }],
+        context_snapshot: { guardian_approved_review_ids: [approvedItem.id] },
+      },
+      messages: [],
+    } as unknown as ServerEvent, { textStreamBuffer: streamBuffer, thinkingStreamBuffer: streamBuffer });
+
+    expect(guardianApprovalState(owner).approved.has(approvedItem.id)).toBe(true);
+    expect(recentGuardianDenials(owner).map(item => item.id)).toEqual([pendingItem.id]);
+
+    render(<>
+      <GuardianManualApproval conversationId={owner} review={approvedItem} />
+      <GuardianManualApproval conversationId={owner} review={pendingItem} />
+    </>);
+    expect(screen.getAllByRole("button", { name: "批准" })).toHaveLength(1);
+
+    hydrateGuardianApprovedReviews(owner, [approvedItem.id]);
+    expect(guardianApprovalState(owner).approved.size).toBe(1);
   });
 });

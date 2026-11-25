@@ -14,6 +14,7 @@ from backend.workspace.executor_service import not_found
 
 
 logger = logging.getLogger(__name__)
+MAX_CONCURRENT_ANCESTOR_PROBES = 256
 
 
 @dataclass(frozen=True)
@@ -152,19 +153,32 @@ async def load_environment_project_instructions(snapshot, *, project_root_marker
                 cursor = cursor.parent
                 directories.append(cursor)
             directories = list(reversed(directories)) if root is not None else [cwd]
-            paths = []
-            for directory in directories:
-                for name in names:
-                    candidate = directory.joinpath(name)
-                    try:
-                        metadata = await filesystem.get_metadata(candidate.uri, sandbox=sandbox)
-                    except (OSError, ExecutorRpcError) as error:
-                        if not_found(error):
-                            continue
-                        raise
-                    if metadata["isFile"]:
-                        paths.append(candidate)
-                        break
+            semaphore = asyncio.Semaphore(MAX_CONCURRENT_ANCESTOR_PROBES)
+
+            async def probe_directory(directory: ExecutorPath) -> ExecutorPath | None:
+                async with semaphore:
+                    for name in names:
+                        candidate = directory.joinpath(name)
+                        try:
+                            metadata = await filesystem.get_metadata(candidate.uri, sandbox=sandbox)
+                        except (OSError, ExecutorRpcError) as error:
+                            if not_found(error):
+                                continue
+                            raise
+                        if metadata["isFile"]:
+                            return candidate
+                    return None
+
+            probe_tasks = [asyncio.create_task(probe_directory(directory)) for directory in directories]
+            try:
+                probed = await asyncio.gather(*probe_tasks)
+            except BaseException:
+                for task in probe_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*probe_tasks, return_exceptions=True)
+                raise
+            paths = [candidate for candidate in probed if candidate is not None]
             entries = []
             for path in paths:
                 if environment_remaining == 0:

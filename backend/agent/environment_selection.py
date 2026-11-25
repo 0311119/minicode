@@ -364,6 +364,23 @@ class FailedTurnEnvironment:
 TurnEnvironmentState = TurnEnvironment | StartingTurnEnvironment | FailedTurnEnvironment
 
 
+def _environment_readiness_key(item: TurnEnvironmentState) -> tuple[Any, ...]:
+    selection = item.selection
+    base = (
+        selection.environment_id,
+        selection.cwd,
+        selection.workspace_roots,
+        selection.runtime_workspace_roots,
+        selection.unavailable_runtime_workspace_roots,
+        item.config_origin,
+    )
+    if isinstance(item, TurnEnvironment):
+        return ("ready", *base, id(item.environment), item.config)
+    if isinstance(item, StartingTurnEnvironment):
+        return ("starting", *base, id(item.environment), selection.config.kind)
+    return ("failed", *base, item.error)
+
+
 def _state(captured: _CapturedEnvironment | FailedTurnEnvironment) -> TurnEnvironmentState:
     if isinstance(captured, FailedTurnEnvironment):
         return captured
@@ -435,6 +452,14 @@ class TurnEnvironmentSnapshot:
             selected_capability_roots=self.selected_capability_roots,
             runtime_workspace_roots=self.runtime_workspace_roots,
             unavailable_runtime_workspace_roots=self.unavailable_runtime_workspace_roots)
+
+    def readiness_signature(self) -> tuple[Any, ...]:
+        return (
+            tuple(_environment_readiness_key(item) for item in self.environments),
+            self.selected_capability_roots,
+            self.runtime_workspace_roots,
+            self.unavailable_runtime_workspace_roots,
+        )
 
     def clone(self) -> TurnEnvironmentSnapshot:
         captured = tuple(item.clone() if isinstance(item, _CapturedEnvironment) else item for item in self._captured)
@@ -840,6 +865,31 @@ class ThreadEnvironments:
                 return
             raise ValueError(f"environment `{selection.environment_id}` is not selected on this thread with the requested workspace")
         await self.update_selections((*current[:index], replace(current[index], config=state), *current[index + 1:]))
+
+    def readiness_signature(self) -> tuple[Any, ...]:
+        if self.closed:
+            return ()
+        keys = tuple(
+            _environment_readiness_key(
+                _state(
+                    _CapturedEnvironment(
+                        item.selection,
+                        item.config_origin,
+                        item.lease,
+                        item.resolution,
+                        item.owner_config_result,
+                        item.lease.environment.selected_capability_roots(),
+                    )
+                )
+            )
+            for item in self._bindings
+        )
+        return (
+            keys,
+            self.selected_capability_roots,
+            self.runtime_workspace_roots,
+            self.unavailable_runtime_workspace_roots,
+        )
 
     def snapshot_now(self) -> TurnEnvironmentSnapshot:
         if self.closed:

@@ -893,6 +893,10 @@ class MemoryGenerationCoordinator:
             atomic_write_text(raw_path, raw_memories)
         return raw_memories
 
+    def _diff_target_args(self, root: Path) -> tuple[str, ...]:
+        result = self._git("rev-parse", "--verify", "HEAD", check=False, cwd=root)
+        return ("HEAD",) if result.returncode == 0 else ()
+
     def _workspace_diff(self, memory_root: Path | None = None) -> str:
         root = self.memory_root if memory_root is None else memory_root
         diff_path = resolve_memory_path(root, PHASE2_WORKSPACE_DIFF_FILE)
@@ -901,6 +905,8 @@ class MemoryGenerationCoordinator:
         self._git("add", "-N", "--", ".", check=False, cwd=root)
         result = self._git(
             "diff",
+            *self._diff_target_args(root),
+            "--no-renames",
             "--no-ext-diff",
             "--no-color",
             "--",
@@ -917,7 +923,22 @@ class MemoryGenerationCoordinator:
 
     def _workspace_changes(self, memory_root: Path | None = None) -> list[tuple[str, str]]:
         root = self.memory_root if memory_root is None else memory_root
-        result = self._git("diff", "--name-status", "--no-ext-diff", "--no-color", check=False, cwd=root)
+        diff_path = resolve_memory_path(root, PHASE2_WORKSPACE_DIFF_FILE)
+        if diff_path.exists():
+            diff_path.unlink()
+        self._git("add", "-N", "--", ".", check=False, cwd=root)
+        result = self._git(
+            "diff",
+            *self._diff_target_args(root),
+            "--name-status",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-color",
+            "--",
+            ".",
+            check=False,
+            cwd=root,
+        )
         changes: list[tuple[str, str]] = []
         for line in (result.stdout or "").splitlines():
             status, _, path = line.partition("\t")

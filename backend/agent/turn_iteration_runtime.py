@@ -196,12 +196,24 @@ class TurnIterationRuntime:
             # iteration; reuse the prepared surface while the turn is the same.
             prepared = run_context.environment_capabilities
             prepared_turn = str(self.metadata.get("turn_id") or "")
+            thread_environments = run_context.thread_environments
+            if thread_environments is None and run_context.environment_thread_runtime is not None:
+                thread_environments = run_context.environment_thread_runtime.thread_environments
+            environment_readiness_changed = (
+                run_context.turn_environments is None
+                or (
+                    thread_environments is not None
+                    and not thread_environments.closed
+                    and thread_environments.readiness_signature() != run_context.turn_environments.readiness_signature()
+                )
+            )
             reuse_prepared = (
                 prepared is not None
                 and run_context.network_step is not None
                 and prepared_turn != ""
                 and getattr(run_context, "environment_prepared_turn_id", "") == prepared_turn
                 and not plugin_dirty
+                and not environment_readiness_changed
             )
             if not reuse_prepared:
                 prepared = await refresh_run_environment_capabilities(run_context,

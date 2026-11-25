@@ -135,3 +135,20 @@ async def test_cancellation_after_dispatch_preserves_actual_durable_and_live_man
     await task
     assert host.denied_action("review")["manually_approved"] is True
     assert repository.get_conversation(thread.id).context_snapshot["guardian_evidence"]["review_ledger"]["review"]["manually_approved"] is True
+
+
+@pytest.mark.asyncio
+async def test_manual_approval_projects_approved_review_ids_in_public_snapshot_and_stays_idempotent(tmp_path):
+    from backend.conversations.public_projection import project_public_conversation
+
+    session, _repository, _host, thread, event = case(tmp_path)
+    await handle_approve_guardian_denied_action(session, {"threadId": thread.id, "conversation_id": thread.id, "event": event})
+
+    cold_repo = ConversationRepository(tmp_path / "conversations")
+    view = cold_repo.get_conversation_view(thread.id)
+    assert view is not None
+    assert view["context_snapshot"]["guardian_approved_review_ids"] == ["review"]
+    assert "guardian_evidence" not in view["context_snapshot"]
+
+    reprojected = project_public_conversation({"id": thread.id, "context_snapshot": view["context_snapshot"]}, include_transcript=False)
+    assert reprojected["context_snapshot"]["guardian_approved_review_ids"] == ["review"]

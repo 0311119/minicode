@@ -6405,6 +6405,10 @@ class SessionAgentRunnerMixin:
                     turn_state.record_process_item(event.data)
                 elif event.type == "agent.item.delta":
                     turn_state.record_process_delta(event.data)
+                elif event.type == "guardian_assessment":
+                    turn_state.record_guardian_assessment(event.data)
+                elif event.type == "guardian_warning":
+                    turn_state.record_guardian_warning(event.data)
                 elif event.type == "agent.run.completed":
                     # Buffer the durable completion so lifecycle, transcript,
                     # and DONE share one immutable terminal status.

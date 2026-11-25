@@ -379,3 +379,183 @@ async def test_owner_ready_retains_exact_requirements_shape_and_thread_draft_has
     stack = ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file="owned-config.json"),
         {"exec_policy": {"prefix_rules": [{"decision": "allow"}]}}),))
     assert thread_environment_defaults(PermissionContext(), stack).common.exec_policy is None
+
+
+@pytest.mark.asyncio
+async def test_turn_iteration_runtime_refreshes_same_turn_when_pending_environment_becomes_ready_and_reuses_unchanged(
+    tmp_path, monkeypatch,
+):
+    from types import SimpleNamespace
+    from backend.agent.context import ContextBuilder
+    from backend.agent.run_context import RunContext
+    from backend.agent.state import AgentState
+    from backend.agent.turn_iteration_runtime import TurnIterationRuntime
+    from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+    from backend.feature_flags import FeatureFlags
+    from backend.permissions.checker import PermissionChecker
+    from backend.config import PermissionSettings
+    from backend.permissions.context import ToolExecutionContext
+    from backend.tools.registry import ToolRegistry
+    from backend.tools.toolsets import ToolsetPolicy
+    import backend.agent.environment_runtime as env_runtime
+
+    dir_a, dir_b, cfg_dir = tmp_path / "dir_a", tmp_path / "dir_b", tmp_path / "mgr"
+    cfg_dir.mkdir()
+    for folder, marker in ((dir_a, "ENV_A_READY_AGENTS"), (dir_b, "ENV_B_BECAME_READY_AGENTS")):
+        folder.mkdir()
+        (folder / ".git").mkdir()
+        (folder / "AGENTS.md").write_text(marker, encoding="utf-8")
+
+    peer_meta = tmp_path / "peer_with_meta.py"
+    peer_meta.write_text(
+        PEER.read_text(encoding="utf-8").replace(
+            '    if method == "fs/readFile":\n',
+            '    if method == "fs/getMetadata":\n'
+            '        target = path(params["path"])\n'
+            '        if not target.exists():\n'
+            '            raise FileNotFoundError(str(target))\n'
+            '        return {"isFile": target.is_file(), "isDirectory": target.is_dir(), "isSymlink": target.is_symlink()}\n'
+            '    if method == "fs/readFile":\n',
+        ).replace(
+            '    except Exception as error:\n'
+            '        send({"id": message.get("id"), "error": {"code": -32000, "message": str(error)}})',
+            '    except FileNotFoundError as error:\n'
+            '        send({"id": message.get("id"), "error": {"code": -32004, "message": str(error)}})\n'
+            '    except Exception as error:\n'
+            '        send({"id": message.get("id"), "error": {"code": -32000, "message": str(error)}})',
+        ),
+        encoding="utf-8",
+    )
+    configure(cfg_dir, [
+        {"id": "other", "program": sys.executable, "args": [str(peer_meta)], "cwd": str(dir_a)},
+        {"id": "test", "program": sys.executable, "args": [str(peer_meta)], "cwd": str(dir_b)},
+    ], default="other")
+    defaults = ThreadEnvironmentDefaults(
+        EnvironmentConfig(PermissionProfile.disabled(), (dir_a.as_uri(),), sandbox_mode="danger-full-access"),
+        "disabled",
+    )
+
+    async with EnvironmentManager(cfg_dir) as manager:
+        async with ThreadEnvironments(manager, defaults, resolve_config=env_runtime.resolve_environment_config) as owner:
+            sel_a = TurnEnvironmentSelection.from_request(
+                TurnEnvironmentRequest("other", dir_a.as_uri(), (dir_a.as_uri(),), EnvironmentConfigState.from_thread())
+            )
+            sel_b = TurnEnvironmentSelection.from_request(
+                TurnEnvironmentRequest("test", dir_b.as_uri(), (dir_b.as_uri(),), EnvironmentConfigState.pending())
+            )
+            await owner.update_selections((sel_a, sel_b))
+
+            llm = SimpleNamespace(
+                _settings=SimpleNamespace(
+                    supports_search_tool=False,
+                    model="test-model",
+                    provider="custom",
+                    context_window=100_000,
+                ),
+                supports_hosted_web_search=lambda: False,
+                hosted_web_search_supports_cached=lambda: False,
+                supports_session_prewarm=False,
+            )
+            run_context = RunContext()
+            run_context.environment_manager = manager
+            run_context.thread_environments = owner
+            run_context.session_source = "other"
+            run_context.exec_policy_owner = SimpleNamespace(sources=())
+            stack = ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file=str(tmp_path / "cfg.json")), {}),))
+            run_context.model_execution = SimpleNamespace(
+                llm=llm,
+                model_info=None,
+                model_runtime=None,
+                provider="custom",
+                model="test-model",
+                thinking_level="",
+                config=SimpleNamespace(
+                    config_layer_stack=stack,
+                    feature_flags=FeatureFlags({}),
+                    mcp_optional_startup_grace_ms=50,
+                    llm=SimpleNamespace(supports_search_tool=False, api_key="test"),
+                    token_budget=SimpleNamespace(total=100_000, reserved_response_tokens=1_000),
+                ),
+            )
+
+            real_refresh = env_runtime.refresh_run_environment_capabilities
+            refresh_calls: list[list[str]] = []
+
+            async def spied_refresh(*args, **kwargs):
+                prepared = await real_refresh(*args, **kwargs)
+                refresh_calls.append([env.selection.environment_id for env in run_context.turn_environments.turn_environments()])
+                return prepared
+
+            monkeypatch.setattr(env_runtime, "refresh_run_environment_capabilities", spied_refresh)
+            monkeypatch.setattr("backend.network.runtime.prepare_environment_network_step", lambda **_kwargs: asyncio.sleep(0, result=SimpleNamespace()))
+            monkeypatch.setattr("backend.mcp.node_repl.register_node_companion", lambda *_a, **_kw: asyncio.sleep(0))
+            monkeypatch.setattr("backend.mcp.cua_repl.register_cua_companion", lambda *_a, **_kw: asyncio.sleep(0))
+            monkeypatch.setattr("backend.agent.shell_version.shell_version_for_environment", lambda *_a, **_kw: asyncio.sleep(0, result="zsh"))
+            monkeypatch.setattr("backend.tools.plugin_install.bind_plugin_install_tools", lambda *_a, **_kw: asyncio.sleep(0))
+            monkeypatch.setattr("backend.agent.turn_iteration_runtime.derive_turn_tool_schema_state", lambda **_kwargs: SimpleNamespace(
+                tool_schemas=[], tool_names=[], runtime_guidance="", deferred_tools_prompt_block="", model_catalog=None))
+            monkeypatch.setattr("backend.agent.turn_iteration_runtime.effective_toolset_policy", lambda **_kw: ToolsetPolicy())
+            monkeypatch.setattr("backend.tools.environment_policy.policy_for_environment_snapshot", lambda p, *_a, **_kw: p)
+
+            registry = ToolRegistry()
+            tool_ctx = ToolExecutionContext(conversation_id="conv_env_1", turn_id="turn_same", permission=PermissionContext(), run_context=run_context)
+            context = ContextBuilder(workspace_root=dir_a)
+            context.bind_tool_context(tool_ctx)
+            context.bind_llm(llm)
+            context.auto_compaction_disabled = True
+            state = AgentState(user_message="Continue", workspace_root=dir_a)
+            turn_kernel = SimpleNamespace(
+                refresh_live_permission_context=lambda: None,
+                take_boundary_input=lambda **_kw: asyncio.sleep(0, result=SimpleNamespace(consumed_steer=None, has_new_input=False)),
+                run_record=SimpleNamespace(agent_path="/root"),
+            )
+            runtime = TurnIterationRuntime(
+                context=context,
+                state=state,
+                llm=llm,
+                tool_registry=registry,
+                permission_checker=PermissionChecker(PermissionSettings(), workspace_root=dir_a),
+                tool_context=tool_ctx,
+                turn_kernel=turn_kernel,
+                metadata={"turn_id": "turn_same"},
+                workspace_root=dir_a,
+                mcp_catalog=lambda _reg: asyncio.sleep(0, result=(1, {})),
+                active_toolset_policy_factory=lambda *, permission_context: ToolsetPolicy(),
+                populate_prompt_context=lambda **_kw: None,
+                run_record=turn_kernel.run_record,
+            )
+
+            try:
+                # Step 1: initial turn preparation captures "other" Ready and "test" Pending/starting.
+                await runtime.prepare(previous_tool_schema_state=None, initial_turn_pending=False, pending_turn_context=[])
+                assert refresh_calls == [["other"]]
+                await context._ensure_environment_project_instructions()
+                assert "ENV_A_READY_AGENTS" in context._environment_project_doc_text
+                assert "ENV_B_BECAME_READY_AGENTS" not in context._environment_project_doc_text
+
+                # Step 2: no environment change -> reuses prepared capabilities without redundant refresh.
+                await runtime.prepare(previous_tool_schema_state=None, initial_turn_pending=False, pending_turn_context=[])
+                assert len(refresh_calls) == 1
+
+                # B finishes starting mid-turn while remaining on the exact same turn_id ("turn_same").
+                ready_b_cfg = replace(defaults.common, workspace_roots=(dir_b.as_uri(),))
+                await owner.environment_ready(
+                    TurnEnvironmentSelection.from_request(TurnEnvironmentRequest("test", dir_b.as_uri(), (dir_b.as_uri(),))),
+                    ready_b_cfg,
+                )
+
+                # Step 3: same turn sees readiness change, refreshes snapshot & captures B's AGENTS.md!
+                await runtime.prepare(previous_tool_schema_state=None, initial_turn_pending=False, pending_turn_context=[])
+                assert refresh_calls == [["other"], ["other", "test"]]
+                assert not run_context.turn_environments.starting()
+                await context._ensure_environment_project_instructions()
+                assert "ENV_A_READY_AGENTS" in context._environment_project_doc_text
+                assert "ENV_B_BECAME_READY_AGENTS" in context._environment_project_doc_text
+
+                # Step 4: after refresh settled, subsequent unchanged step reuses again.
+                await runtime.prepare(previous_tool_schema_state=None, initial_turn_pending=False, pending_turn_context=[])
+                assert len(refresh_calls) == 2
+            finally:
+                await run_context.close_environment_snapshots()
+                if run_context.environment_retirement_tasks:
+                    await asyncio.gather(*tuple(run_context.environment_retirement_tasks), return_exceptions=True)

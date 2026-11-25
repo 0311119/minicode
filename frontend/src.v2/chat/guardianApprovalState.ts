@@ -11,6 +11,22 @@ const subscribe = (listener: () => void) => { listeners.add(listener); return ()
 export const guardianApprovalState = (conversationId: string): ApprovalState => states.get(conversationId) ?? empty;
 function publish(conversationId: string, state: ApprovalState): void { states.set(conversationId, state); listeners.forEach(listener => listener()); }
 
+export function hydrateGuardianApprovedReviews(conversationId: string, reviewIds: readonly string[]): void {
+  if (!conversationId || !reviewIds.length) return;
+  const current = guardianApprovalState(conversationId);
+  const nextApproved = new Set(current.approved);
+  let changed = false;
+  for (const rawId of reviewIds) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (id && !nextApproved.has(id)) {
+      nextApproved.add(id);
+      changed = true;
+    }
+  }
+  if (!changed) return;
+  publish(conversationId, { ...current, approved: nextApproved });
+}
+
 /** One in-flight operation and a set of recorded review IDs per thread. */
 export function useGuardianApprovalState(conversationId: string): ApprovalState {
   return useSyncExternalStore(subscribe, () => guardianApprovalState(conversationId));

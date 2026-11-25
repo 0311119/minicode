@@ -788,6 +788,25 @@ def _project_context_snapshot(value: Any) -> dict[str, Any]:
                     block.pop("type", None)
                     safe_state["agentProgress"].append(block)
         projected["ui_agent_state"] = safe_state
+    approved_review_ids: set[str] = set()
+    existing_approved = source.get("guardian_approved_review_ids")
+    if isinstance(existing_approved, list):
+        for raw_id in existing_approved:
+            review_id = public_text(raw_id, max_chars=256, single_line=True)
+            if review_id:
+                approved_review_ids.add(review_id)
+    guardian_evidence = source.get("guardian_evidence")
+    if isinstance(guardian_evidence, Mapping):
+        ledger = guardian_evidence.get("review_ledger")
+        if isinstance(ledger, Mapping):
+            for entry in ledger.values():
+                if not isinstance(entry, Mapping) or entry.get("manually_approved") is not True:
+                    continue
+                review_id = public_text(entry.get("review_id"), max_chars=256, single_line=True)
+                if review_id:
+                    approved_review_ids.add(review_id)
+    if approved_review_ids:
+        projected["guardian_approved_review_ids"] = sorted(approved_review_ids)[:512]
     return projected
 
 

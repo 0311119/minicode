@@ -283,3 +283,104 @@ async def test_environment_hook_deadline_covers_start_write_and_body_and_retains
                 await asyncio.gather(*tuple(delayed_env.client.cleanup_tasks), return_exceptions=True)
         assert not delayed_env.client.processes
         assert not (host.workspace / "completed").exists() if stage != "ok" else True
+
+
+@pytest.mark.asyncio
+async def test_ancestor_project_instruction_probes_run_concurrently_in_root_to_cwd_order(tmp_path):
+    import asyncio
+    import time
+    from types import SimpleNamespace
+    from backend.agent.environment_selection import EnvironmentConfig, EnvironmentConfigState, TurnEnvironment, TurnEnvironmentRequest, TurnEnvironmentSelection
+    from backend.sandbox.policy import PermissionProfile
+
+    repo = tmp_path / "repo"
+    cursor = repo
+    expected_layers: list[str] = []
+    (repo / ".git").mkdir(parents=True)
+    for depth in range(13):
+        if depth > 0:
+            cursor = cursor / f"dir_{depth}"
+            cursor.mkdir()
+        if depth == 5:
+            (cursor / "AGENTS.override.md").write_text(f"OVERRIDE_L{depth}", encoding="utf-8")
+            (cursor / "AGENTS.md").write_text(f"SHADOWED_L{depth}", encoding="utf-8")
+            expected_layers.append(f"OVERRIDE_L{depth}")
+        else:
+            (cursor / "AGENTS.md").write_text(f"LAYER_{depth}", encoding="utf-8")
+            expected_layers.append(f"LAYER_{depth}")
+
+    from pathlib import Path
+    from backend.workspace.executor_paths import ExecutorPath
+    from backend.workspace.executor_service import ExecutorRpcError
+
+    active_probes = 0
+    max_in_flight = 0
+
+    class _ConcurrentFS:
+        async def get_metadata(self, uri: str, sandbox=None):
+            nonlocal active_probes, max_in_flight
+            active_probes += 1
+            max_in_flight = max(max_in_flight, active_probes)
+            try:
+                await asyncio.sleep(0.04)
+                local = Path(ExecutorPath.parse(uri).native)
+                if not local.exists():
+                    raise ExecutorRpcError(-32004, "No such file or directory")
+                return {"isFile": local.is_file(), "isDirectory": local.is_dir()}
+            finally:
+                active_probes -= 1
+
+        async def read_file(self, uri: str, sandbox=None):
+            local = Path(ExecutorPath.parse(uri).native)
+            return local.read_bytes()
+
+    cwd_uri = cursor.as_uri()
+    req = TurnEnvironmentRequest("local", cwd_uri, (cwd_uri,), EnvironmentConfigState.ready(
+        EnvironmentConfig(PermissionProfile.disabled(), (cwd_uri,), sandbox_mode="danger-full-access")))
+    selection = TurnEnvironmentSelection.from_request(req)
+    scope = SimpleNamespace(platform_os=None, has_full_disk_read_access=lambda: True)
+
+    class _Snap:
+        def turn_environments(self):
+            return (SimpleNamespace(selection=selection, permission_scope=scope, environment=SimpleNamespace(filesystem=_ConcurrentFS())),)
+
+    started = time.monotonic()
+    instructions = await load_environment_project_instructions(_Snap())
+    elapsed = time.monotonic() - started
+
+    assert max_in_flight >= 8, f"expected concurrent ancestor probes, got max_in_flight={max_in_flight}"
+    assert elapsed < 0.65, f"expected bounded concurrent duration, took {elapsed:.3f}s"
+    assert instructions.text.split("\n\n") == expected_layers
+    assert "SHADOWED_L5" not in instructions.text
+
+    # Failure during concurrent probe cancels and drains remaining sibling tasks cleanly.
+    call_count = 0
+    leaked_tasks: list[asyncio.Task[object]] = []
+
+    class _FailingFS(_ConcurrentFS):
+        async def get_metadata(self, uri: str, sandbox=None):
+            nonlocal call_count
+            call_count += 1
+            if "AGENTS.override.md" in uri and call_count > 1:
+                if "dir_3" in uri:
+                    raise ExecutorRpcError(-32000, "unexpected transport failure")
+                await asyncio.sleep(0.2)
+            return await super().get_metadata(uri, sandbox=sandbox)
+
+    sandbox_scope = SimpleNamespace(
+        platform_os=None,
+        has_full_disk_read_access=lambda: False,
+        sandbox_context=lambda: {"permissions": {"type": "read-only"}},
+    )
+
+    class _FailSnap:
+        def turn_environments(self):
+            return (SimpleNamespace(selection=selection, permission_scope=sandbox_scope, environment=SimpleNamespace(filesystem=_FailingFS())),)
+
+    before_tasks = set(asyncio.all_tasks())
+    with pytest.raises(ExecutorRpcError, match="unexpected transport failure"):
+        await load_environment_project_instructions(_FailSnap())
+    await asyncio.sleep(0)
+    after_tasks = set(asyncio.all_tasks()) - before_tasks
+    leaked_tasks.extend(task for task in after_tasks if not task.done())
+    assert not leaked_tasks

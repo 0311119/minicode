@@ -16,6 +16,20 @@ from backend.secret_redaction import redact_secrets
 COMMAND_OUTPUT_PREVIEW_LIMIT = 60_000
 FINAL_TEXT_SOURCES = {'model_final', 'reply', 'partial'}
 _TEXT_PARTS = '_text_parts'
+_GUARDIAN_ASSESSMENT_KEYS = (
+    'id',
+    'target_item_id',
+    'turn_id',
+    'started_at_ms',
+    'completed_at_ms',
+    'status',
+    'action',
+    'risk_level',
+    'user_authorization',
+    'rationale',
+    'decision_source',
+    'review_reason',
+)
 
 
 def materialize_content_block(block: dict[str, Any]) -> dict[str, Any]:
@@ -838,6 +852,39 @@ class AgentTurnState:
             added.append(dict(citation))
         return added
 
+    def record_guardian_assessment(self, data: dict[str, Any]) -> None:
+        review = {
+            key: deepcopy(data[key]) if isinstance(data[key], (dict, list)) else data[key]
+            for key in _GUARDIAN_ASSESSMENT_KEYS
+            if key in data
+        }
+        review_id = str(review.get('id') or '').strip()
+        if not review_id:
+            return
+        block = {'type': 'guardian_assessment', 'review': review}
+        for index, existing in enumerate(self._blocks):
+            if existing.get('type') != 'guardian_assessment':
+                continue
+            previous = existing.get('review')
+            if not isinstance(previous, dict) or str(previous.get('id') or '').strip() != review_id:
+                continue
+            if previous.get('status') != 'in_progress' and review.get('status') == 'in_progress':
+                return
+            self._blocks[index] = block
+            return
+        self._blocks.append(block)
+
+    def record_guardian_warning(self, data: dict[str, Any]) -> None:
+        message = str(data.get('message') or '')
+        turn_id = str(data.get('turn_id') or data.get('turnId') or '')
+        if not message or not turn_id:
+            return
+        block: dict[str, Any] = {'type': 'guardian_warning', 'message': message, 'turnId': turn_id}
+        if 'interruption' in data and isinstance(data.get('interruption'), bool):
+            block['interruption'] = data['interruption']
+        if block not in self._blocks:
+            self._blocks.append(block)
+
     def record_done(self, data: dict[str, Any]) -> dict[str, int]:
         usage = data.get('usage') if isinstance(data.get('usage'), dict) else {}
         self._usage = dict(usage)
@@ -899,6 +946,16 @@ class AgentTurnState:
                         record.setdefault('terminationReason', 'missing_tool_result')
                     record['finishedAt'] = self._now_ms()
                 next_block['record'] = record
+            elif (
+                terminal_status != 'partial'
+                and next_block.get('type') == 'guardian_assessment'
+                and isinstance(next_block.get('review'), dict)
+            ):
+                review = dict(next_block['review'])
+                if review.get('status') == 'in_progress':
+                    review['status'] = 'aborted'
+                    review.setdefault('completed_at_ms', self._now_ms())
+                next_block['review'] = review
             blocks.append(next_block)
         return blocks
 

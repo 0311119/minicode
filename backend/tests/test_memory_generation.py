@@ -606,3 +606,116 @@ async def test_v1_phase1_serializes_real_tool_args_results_blocks_and_pending_sa
     assert "BLOCKS_ONLY_PATH.py" in prompt_payload
     assert "BLOCKS_ONLY_FILE_SUMMARY" in prompt_payload
     assert "call-blocks-only-3" in prompt_payload
+
+
+@pytest.mark.skipif(not Path(".git").exists(), reason="requires git")
+def test_v2_source_disable_and_sole_deletion_emit_delete_diff_and_trigger_consolidation(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from backend.memory.generation import PHASE2_WORKSPACE_DIFF_FILE
+    from backend.memory.settings import MemorySettings, MemoryVersion
+
+    memory_root = tmp_path / "memory"
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", memory_root)
+    monkeypatch.setattr("backend.memory.generation.PHASE2_SUCCESS_COOLDOWN_SECONDS", 0)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    conversations_dir = tmp_path / "conversations"
+    repo_writer = ConversationRepository(conversations_dir)
+    stale_time = _iso(int(time.time()) - 7 * 60 * 60)
+    sources = {
+        "conv_forget111111": "FACT_TO_FORGET revoked source memory",
+        "conv_keep222222": "FACT_TO_KEEP retained source memory",
+    }
+    for conv_id, content in sources.items():
+        record = repo_writer.create_conversation(conversation_id=conv_id, workspace_root=str(workspace))
+        record.transcript = [
+            {"id": f"u-{conv_id}", "role": "user", "content": content},
+            {"id": f"a-{conv_id}", "role": "assistant", "content": f"Stored {content}."},
+        ]
+        repo_writer.save_conversation(record)
+        manifest_path = repo_writer._manifest_path_for(conv_id)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["metadata"]["updated_at"] = stale_time
+        manifest["metadata"]["content_updated_at"] = stale_time
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    class _FakeV2LLM:
+        async def simple_chat(self, messages: list[Any], *, max_tokens: int | None = None) -> str:
+            text = json.dumps([item.content for item in messages], ensure_ascii=False)
+            fact = "FACT_TO_FORGET" if "FACT_TO_FORGET" in text else "FACT_TO_KEEP"
+            slug = "forget" if fact == "FACT_TO_FORGET" else "keep"
+            return json.dumps({"rollout_summary": f"Summary for {fact}", "rollout_slug": slug})
+
+    observed_diffs: list[str] = []
+    commit_without_changes_calls = 0
+
+    async def consolidate(**kwargs: Any) -> None:
+        root = Path(kwargs["memory_root"])
+        observed_diffs.append((root / PHASE2_WORKSPACE_DIFF_FILE).read_text(encoding="utf-8"))
+        summaries = sorted(path.read_text(encoding="utf-8") for path in (root / "rollout_summaries").glob("*.md"))
+        retained_facts = [fact for fact in ("FACT_TO_FORGET", "FACT_TO_KEEP") if any(fact in s for s in summaries)]
+        bullet_block = "\n".join(f"- {fact}" for fact in retained_facts) or "- None"
+        (root / "memory_summary.md").write_text(
+            "v1\n\n"
+            "## User Profile\n- Profile\n\n"
+            "## User preferences\n"
+            f"{bullet_block}\n\n"
+            "## General Tips\n- None\n\n"
+            "## What's in Memory\n"
+            f"{bullet_block}\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr("backend.memory.generation.run_memory_consolidation_agent", consolidate)
+
+    repo = ConversationRepository(conversations_dir)
+    coordinator = MemoryGenerationCoordinator(
+        repository=repo,
+        llm=_FakeV2LLM(),
+        workspace_root=workspace,
+        settings=MemorySettings(version=MemoryVersion.V2),
+    )
+    original_no_change = coordinator._commit_phase2_without_changes
+
+    def count_no_change(*args: Any, **kwargs: Any) -> bool:
+        nonlocal commit_without_changes_calls
+        commit_without_changes_calls += 1
+        return original_no_change(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator, "_commit_phase2_without_changes", count_no_change)
+
+    asyncio.run(coordinator.run_startup(current_conversation_id="conv_current999999"))
+    assert len(observed_diffs) == 1
+    live_root = coordinator.memory_root
+    initial_summary = (live_root / "memory_summary.md").read_text(encoding="utf-8")
+    assert "FACT_TO_FORGET" in initial_summary and "FACT_TO_KEEP" in initial_summary
+
+    # Disable one source while keeping the other: pure deletion must reach Phase 2 diff & agent.
+    assert repo.update_memory_mode("conv_forget111111", "disabled") is not None
+    asyncio.run(coordinator._run_phase2())
+    assert len(observed_diffs) == 2
+    assert commit_without_changes_calls == 0
+    assert "\n- D rollout_summaries/" in observed_diffs[1]
+    assert "deleted file mode" in observed_diffs[1] and "FACT_TO_FORGET" in observed_diffs[1]
+    after_partial = (live_root / "memory_summary.md").read_text(encoding="utf-8")
+    assert "FACT_TO_FORGET" not in after_partial and "FACT_TO_KEEP" in after_partial
+
+    # Delete the sole remaining source: pure deletion must again emit D diff and clear summary.
+    assert repo.delete_conversation("conv_keep222222") is True
+    asyncio.run(coordinator._run_phase2())
+    assert len(observed_diffs) == 3
+    assert commit_without_changes_calls == 0
+    assert "\n- D rollout_summaries/" in observed_diffs[2]
+    assert "FACT_TO_KEEP" in observed_diffs[2]
+    after_sole = (live_root / "memory_summary.md").read_text(encoding="utf-8")
+    assert "FACT_TO_FORGET" not in after_sole and "FACT_TO_KEEP" not in after_sole
+    assert list((live_root / "rollout_summaries").glob("*.md")) == []
+
+    # Subsequent unchanged Phase 2 once baseline matches empty workspace uses no-change commit.
+    asyncio.run(coordinator._run_phase2())
+    assert len(observed_diffs) == 3
+    assert commit_without_changes_calls == 1
