@@ -553,6 +553,8 @@ button.mc-chat-context-source:hover::before,
   overflow: hidden;
 }
 
+.mc-chat-context-source > .mc-conversation-resource-leading[data-provided-url="true"] { color: inherit; }
+
 .mc-chat-context-source > span:first-child img {
   display: block;
   width: 100%;

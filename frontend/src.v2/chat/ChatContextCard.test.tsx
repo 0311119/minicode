@@ -526,6 +526,20 @@ describe("ChatContextCard", () => {
 
   });
 
+  it("identifies the provided URL currentColor artwork without retinting an admitted attachment or changing its web target", () => {
+    const { container } = render(<ChatContextCard />);
+    const source = screen.getByRole("button", { name: "打开来源：Layout guide" });
+    const leading = source.querySelector(".mc-conversation-resource-leading")!;
+    expect(leading.getAttribute("data-provided-url")).toBe("true");
+    expect(leading.querySelector("svg")?.getAttribute("width")).toBe("18");
+    expect(leading.querySelector("path")?.getAttribute("fill")).toBe("currentColor");
+    const attachment = screen.getByText("layout-reference.png").closest(".mc-chat-context-source")!;
+    expect(attachment.querySelector(".mc-conversation-resource-leading")?.hasAttribute("data-provided-url")).toBe(false);
+    expect(container.querySelectorAll('[data-provided-url="true"]')).toHaveLength(1);
+    fireEvent.click(source);
+    expect(useAppStore.getState()).toMatchObject({ rightStackTab: "browser", rightPanelOpen: true, livePreviewUrl: null });
+  });
+
   it("does not render an empty context card without a conversation and shows environment + empty sources for plain-text chats", () => {
     useAppStore.setState({ conversationId: null, workspaceGit: null, messages: [], subagents: [], backgroundTasks: [], terminalSessions: [], workingDirectory: "" });
     const { container, rerender } = render(<ChatContextCard />);

@@ -96,7 +96,8 @@ export function ConversationResourceRow({ item, output = false, details = false 
   const meta = item.kind === "mcp" ? item.provider?.delayMinutes ? tr("延迟 {v0} 分钟", { v0: item.provider.delayMinutes }) : undefined
     : item.kind === "url" ? item.activities?.includes("provided") ? undefined : item.url : item.path || item.label;
   const className = details ? "mc-conversation-source-detail-heading" : "mc-chat-context-source";
-  const contents = <><span className="mc-conversation-resource-leading"><ConversationResourceArtwork item={item} /></span>
+  const contents = <><span className="mc-conversation-resource-leading" data-provided-url={item.kind === "url" && item.activities?.includes("provided") ? "true" : undefined}>
+    <ConversationResourceArtwork item={item} /></span>
     <span className={details ? "mc-conversation-source-detail-label" : "mc-chat-context-source-content"}>
       <span>{label}</span>{details && meta && <small>{meta}</small>}
     </span></>;

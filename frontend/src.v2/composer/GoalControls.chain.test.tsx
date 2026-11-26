@@ -1,6 +1,8 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { FooterRow } from "./FooterRow";
 import { GoalBar } from "./GoalBar";
 import { GoalPanel } from "../panels/GoalPanel";
@@ -13,6 +15,7 @@ import { translate } from "../i18n";
 import { emptyConversationWorkbenchState } from "../stores/ui-slice";
 import type { CommandResultEvent, ServerEvent } from "../protocol/events";
 import { handleSessionEvent } from "../chat/sessionEvents";
+const goalStyles = readFileSync(resolve(process.cwd(), "src.v2/composer/goal.css"), "utf8");
 
 const wsState = vi.hoisted(() => ({ current: null as { sessionId: string } | null }));
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: vi.fn(() => ({
@@ -348,6 +351,38 @@ it("edits in the actual goal panel, reverts locally, and saves through the owner
   expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({ conversation_id: owner, action: "set", text: "Updated objective" }), "goal");
   expect(useAppStore.getState().activeGoal?.text).toBe("Updated objective");
   expect(close).not.toHaveBeenCalled();
+});
+
+it("limits the primary Save hover treatment to a valid nonbusy editor while retaining its real receipt and owner", async () => {
+  const goal = { text: "Saved objective", status: "active" };
+  useAppStore.setState({ activeGoal: goal });
+  prepareGoalEditor(owner, goal);
+  const { container } = render(<div id="root"><style>{goalStyles}</style><GoalPanel active onClose={vi.fn()} /></div>);
+  const save = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+  const style = container.querySelector("style")!;
+  const hoverMedia = Array.from(style.sheet!.cssRules).find(rule => "cssRules" in rule && /hover\s*:\s*hover/.test(rule.cssText)) as CSSMediaRule;
+  expect(hoverMedia).toBeDefined();
+  const hoverRule = Array.from(hoverMedia.cssRules).find(rule => "selectorText" in rule && String(rule.selectorText).includes(".goal-panel-save")) as CSSStyleRule;
+  expect(hoverRule).toBeDefined();
+  expect(hoverRule.style.background).toBe("var(--codex-background-primary-solid-hover)");
+  // CSSOM checks the guard; actual hover color and compositing are measured in Chromium.
+  const eligibleSelector = hoverRule.selectorText.replace(":hover", "");
+  expect(save.matches(eligibleSelector)).toBe(false);
+  expect(getComputedStyle(save).height).toBe("28px");
+  await fillGoalEditor(screen.getByRole("textbox", { name: "目标" }), "Updated objective");
+  expect(save.matches(eligibleSelector)).toBe(true);
+  save.setAttribute("aria-disabled", "true");
+  expect(save.matches(eligibleSelector)).toBe(false);
+  save.removeAttribute("aria-disabled");
+  let resolveSave!: (result: CommandResultEvent) => void;
+  vi.mocked(sendClientCommandAwaitResult).mockImplementationOnce(() => new Promise(resolve => { resolveSave = resolve; }));
+  fireEvent.click(save);
+  await waitFor(() => expect(save.getAttribute("aria-busy")).toBe("true"));
+  expect(save.matches(eligibleSelector)).toBe(false);
+  await act(async () => resolveSave(reply(owner, "Updated objective")));
+  await waitFor(() => expect(readGoalEditor(owner)?.busy).toBeNull());
+  expect(save.disabled).toBe(true);
+  expect(useAppStore.getState()).toMatchObject({ conversationId: owner, draft: "Keep the original draft", activeGoal: { text: "Updated objective" } });
 });
 
 it("keeps an unsaved goal editor draft when the source objective changes and its tab closes", async () => {

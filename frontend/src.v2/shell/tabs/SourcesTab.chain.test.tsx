@@ -1,12 +1,16 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolCallRecord } from "../../lib/tool-call-reducer";
 import type { McpToolResult } from "../../protocol/mcp-tool-result";
 import { useAppStore } from "../../stores";
 import type { ChatMessage } from "../../stores/types";
 import * as clipboard from "../../lib/clipboard";
 import * as preview from "../../chat/openAttachmentPreview";
+import { ConversationResourceRow } from "../../chat/ConversationResourceRow";
+import { ConversationResourcesSection } from "../../chat/ConversationResourcesSection";
+import { collectConversationResourceProvenance, type ConversationResourceItem } from "../../chat/conversationSources";
+import { applyTextScale, applyTheme } from "../../stores/shared-helpers";
 import { SourcesTab } from "./SourcesTab";
 import { McpSourceCallDetails } from "./sources/McpSourceCallDetails";
 
@@ -152,5 +156,241 @@ describe("returned audio lifetime", () => {
     expect(audio.getAttribute("src")).toBeNull();
     expect(load).toHaveBeenCalledTimes(2);
     expect(revoke.mock.calls).toEqual([["blob:validated-1"], ["blob:validated-2"]]);
+  });
+});
+
+const mountSourcesApplicationStyles = async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const sourceRoot = resolve(process.cwd(), "src.v2");
+  const main = readFileSync(resolve(sourceRoot, "main.tsx"), "utf8");
+  const imports = Array.from(main.matchAll(/^import\s+["']([^"']+\.css)["'];/gm), match => match[1]);
+  const owners = ["chat/ChatContextCard.css", "shell/tabs/SourcesTab.css", "components/ProcessDisclosureChevron.css"];
+  const style = document.createElement("style");
+  // Use the owner sheets with the real application import chain. JSDOM has
+  // no pointer hit testing or layout; project the declared hover/focus states
+  // here and leave physical hit areas and keyboard defaults to Chromium.
+  style.textContent = [...owners, ...imports].map(file => readFileSync(resolve(sourceRoot, file), "utf8")).join("\n")
+    .replace(/@media\s*\(hover:\s*hover\)/g, "@media all")
+    .replace(/:hover\b/g, "[data-source-css-hover]")
+    .replace(/:focus-visible\b/g, "[data-source-css-focus]");
+  document.head.appendChild(style);
+  return style;
+};
+
+const sourceComputedValue = (element: Element, property: string): string => {
+  const lookup = (name: string): string => {
+    for (let current: Element | null = element; current; current = current.parentElement) {
+      const value = getComputedStyle(current).getPropertyValue(name).trim();
+      if (value) return value;
+    }
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  };
+  const substitute = (source: string, seen = new Set<string>()): string => {
+    let result = source;
+    for (let start = result.indexOf("var("); start >= 0; start = result.indexOf("var(")) {
+      let depth = 1, end = start + 4, comma = -1;
+      for (; end < result.length && depth; end++) {
+        if (result[end] === "(") depth++;
+        else if (result[end] === ")") depth--;
+        else if (result[end] === "," && depth === 1 && comma < 0) comma = end;
+      }
+      const name = result.slice(start + 4, comma < 0 ? end - 1 : comma).trim();
+      const fallback = comma < 0 ? "" : result.slice(comma + 1, end - 1).trim();
+      const value = seen.has(name) ? fallback : lookup(name) || fallback;
+      result = result.slice(0, start) + substitute(value, new Set([...seen, name])) + result.slice(end);
+    }
+    return result;
+  };
+  let value = "";
+  for (let current: Element | null = element; current && !value; current = current.parentElement) {
+    const candidate = getComputedStyle(current).getPropertyValue(property).trim();
+    if (candidate !== "inherit" && candidate !== "unset") value = candidate;
+  }
+  return substitute(value).trim();
+};
+
+type SourceTheme = "light" | "dark" | "custom";
+const paintSourceTheme = (theme: SourceTheme) => {
+  applyTheme(theme === "dark" ? "dark" : "light", {
+    appearanceColors: { light: null, dark: null }, appearanceThemes: { light: null, dark: null },
+  });
+  if (theme === "custom") {
+    document.documentElement.style.setProperty("--text-primary", "#314159");
+    document.documentElement.style.setProperty("--text-secondary", "#719181");
+    document.documentElement.style.setProperty("--text-muted", "#cabcde");
+    document.documentElement.style.setProperty("--border-focus", "#dfa100");
+  }
+};
+
+describe("Sources presentation through the production stylesheet chain", () => {
+  let styles: HTMLStyleElement;
+  let savedHtmlStyle = "";
+  let savedBodyStyle = "";
+  let savedTheme: string | null = null;
+  let savedWindowType: string | null = null;
+  beforeAll(async () => { styles = await mountSourcesApplicationStyles(); });
+  afterAll(() => styles.remove());
+  beforeEach(() => {
+    savedHtmlStyle = document.documentElement.style.cssText;
+    savedBodyStyle = document.body.style.cssText;
+    savedTheme = document.documentElement.getAttribute("data-theme");
+    savedWindowType = document.documentElement.getAttribute("data-minicode-window-type");
+    document.documentElement.style.fontSize = "16px";
+    document.documentElement.setAttribute("data-minicode-window-type", "electron");
+    applyTextScale(1);
+    localStorage.removeItem("minicode.thread-summary-panel-section-expanded-sources");
+  });
+  afterEach(() => {
+    document.documentElement.style.cssText = savedHtmlStyle;
+    document.body.style.cssText = savedBodyStyle;
+    for (const [key, value] of [["data-theme", savedTheme], ["data-minicode-window-type", savedWindowType]]) {
+      if (value === null) document.documentElement.removeAttribute(key!);
+      else document.documentElement.setAttribute(key!, value!);
+    }
+  });
+
+  it.each(["light", "dark", "custom"] as const)("inherits only provided URL artwork from its owning %s summary/details row", theme => {
+    paintSourceTheme(theme);
+    const input: ChatMessage = { id: "provided", role: "user", timestamp: 1, content: "[Provided URL](https://provided.test/docs)",
+      contextRefs: [{ kind: "file", name: "target.ts", path: "src/target.ts", workspaceRoot: "/captured" }] };
+    const messages = [input, message("answer", [call("one", { content: [{ type: "text", text: "Actual result" }] })])];
+    const { sources } = collectConversationResourceProvenance(messages, { conversationId: "owner", workspaceRoot: "/captured" });
+    setSources(messages);
+    const ordinaryUrl: ConversationResourceItem = { id: "read-url", label: "Read URL", url: "https://read.test/docs", detail: "Read URL",
+      kind: "url", source: "url", messageId: "answer", references: [], activities: ["read"] };
+    const { container } = render(<div id="root">
+      <ConversationResourcesSection section="sources" items={sources} conversationId="owner" />
+      <SourcesTab conversationId="owner" />
+      <ConversationResourceRow item={ordinaryUrl} />
+      <ConversationResourceRow item={ordinaryUrl} details />
+    </div>);
+    const summary = container.querySelector('.mc-chat-context-source[title="https://provided.test/docs"]')!;
+    const details = container.querySelector('.mc-conversation-source-detail-heading[title="https://provided.test/docs"]')!;
+    for (const [row, token] of [[summary, "--text-secondary"], [details, "--text-primary"]] as const) {
+      const leading = row.querySelector(".mc-conversation-resource-leading")!;
+      const svg = leading.querySelector("svg")!;
+      expect(leading.getAttribute("data-provided-url")).toBe("true");
+      expect(svg.getAttribute("width")).toBe("18");
+      expect(svg.querySelector("path")?.getAttribute("fill")).toBe("currentColor");
+      expect(sourceComputedValue(row, "color")).toBe(sourceComputedValue(row, token));
+      for (const state of [null, "data-source-css-hover", "data-source-css-focus"]) {
+        if (state) row.setAttribute(state, "");
+        expect(sourceComputedValue(leading, "color")).toBe(sourceComputedValue(row, "color"));
+        if (state) row.removeAttribute(state);
+      }
+    }
+    const untouched = [...container.querySelectorAll(".mc-conversation-resource-leading")]
+      .filter(leading => leading.getAttribute("data-provided-url") !== "true");
+    expect(untouched.length).toBeGreaterThanOrEqual(4);
+    for (const leading of untouched) expect(sourceComputedValue(leading, "color")).toBe(sourceComputedValue(leading, "--text-muted"));
+    expect(sourceComputedValue(details.querySelector(".mc-conversation-source-detail-label > span")!, "font-weight")).toBe("500");
+    expect(sourceComputedValue(details.querySelector(".mc-conversation-source-detail-label > span")!, "font-size")).toBe("13px");
+  });
+
+  it.each([1, 2])("keeps %i genuine MCP results under an intrinsic header with 12px body padding and no collapsed residue", count => {
+    paintSourceTheme("light");
+    const messages = Array.from({ length: count }, (_, i) => message(`answer-${i}`, [call(`call-${i}`, { content: [{ type: "text", text: `Genuine result ${i}` }] })]));
+    setSources(messages);
+    const { container } = render(<div id="root"><SourcesTab conversationId="owner" /></div>);
+    const header = screen.getByRole("button", { name: `read ${count} 次` });
+    expect(header.getAttribute("type")).toBe("button");
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(getComputedStyle(header).display).toBe("inline-flex");
+    expect(getComputedStyle(header).width).toBe("auto");
+    expect(getComputedStyle(header).maxWidth).toBe("100%");
+    expect(getComputedStyle(header).gap).toBe("4px");
+    fireEvent.click(header);
+    const body = container.querySelector(".mc-conversation-source-call-body")!;
+    expect(getComputedStyle(body).paddingTop).toBe("12px");
+    expect(getComputedStyle(body.closest(".mc-conversation-source-detail-content")!).paddingInlineStart).toBe("24px");
+    expect(body.getAttribute("aria-hidden")).toBe("false");
+    expect([...body.querySelectorAll("[data-call-id]")].map(node => node.getAttribute("data-call-id"))).toEqual(Array.from({ length: count }, (_, i) => `call-${count - 1 - i}`));
+    expect(screen.getAllByRole("button", { name: "显示原始工具调用输出" })).toHaveLength(count);
+    expect(useAppStore.getState().draft).toBe("Unsaved draft");
+    fireEvent.click(header);
+    expect(header.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".mc-conversation-source-call-body")).toBeNull();
+    expect(container.querySelector("[data-call-id]")).toBeNull();
+    fireEvent.click(header);
+    for (let i = 0; i < count; i++) expect(screen.getByText(`Genuine result ${i}`)).toBeTruthy();
+  });
+
+  it.each(["light", "dark", "custom"] as const)("uses tertiary-to-default hover and arrow-only keyboard focus for %s single/repeated MCP summaries", theme => {
+    paintSourceTheme(theme);
+    setSources([message("one", [call("read", { content: [{ type: "text", text: "Read body" }] })]),
+      message("two", [call("write-one", { content: [{ type: "text", text: "First write" }] }, "write"),
+        call("write-two", { content: [{ type: "text", text: "Second write" }] }, "write")])]);
+    render(<div id="root"><SourcesTab conversationId="owner" /></div>);
+    for (const name of ["read 1 次", "write 2 次"]) {
+      const header = screen.getByRole("button", { name });
+      const summary = header.querySelector("span")!;
+      const arrow = header.querySelector("svg")!;
+      expect(sourceComputedValue(summary, "font-size")).toBe("13px");
+      expect(sourceComputedValue(summary, "line-height")).toBe("20px");
+      expect(sourceComputedValue(summary, "color")).toBe(sourceComputedValue(summary, "--text-muted"));
+      expect(arrow.getAttribute("width")).toBe("14");
+      expect(arrow.getAttribute("height")).toBe("14");
+      expect(getComputedStyle(arrow).opacity).toBe("0");
+      header.setAttribute("data-source-css-hover", "");
+      expect(sourceComputedValue(summary, "color")).toBe(sourceComputedValue(summary, "--text-primary"));
+      expect(getComputedStyle(arrow).opacity).toBe("1");
+      expect(sourceComputedValue(arrow, "color")).toBe(sourceComputedValue(arrow, "--text-muted"));
+      header.removeAttribute("data-source-css-hover");
+      header.focus();
+      header.setAttribute("data-source-css-focus", "");
+      expect(document.activeElement).toBe(header);
+      expect(sourceComputedValue(summary, "color")).toBe(sourceComputedValue(summary, "--text-muted"));
+      expect(sourceComputedValue(arrow, "color")).toBe(sourceComputedValue(arrow, "--text-primary"));
+      expect(getComputedStyle(arrow).opacity).toBe("1");
+      expect(getComputedStyle(header).outline).toBe("none");
+      expect(sourceComputedValue(header, "box-shadow")).toBe(`inset 0 0 0 2px ${sourceComputedValue(header, "--border-focus")}`);
+      header.removeAttribute("data-source-css-focus");
+      fireEvent.click(header);
+      expect(getComputedStyle(arrow).transform).toBe("rotate(90deg)");
+      expect(getComputedStyle(arrow).opacity).toBe("1");
+      expect(sourceComputedValue(summary, "color")).toBe(sourceComputedValue(summary, "--text-muted"));
+      fireEvent.click(header);
+      expect(getComputedStyle(arrow).transform).toBe("rotate(0deg)");
+    }
+  });
+
+  it.each([1, 2])("truncates a long %i-call MCP tool summary inside its available width without shrinking the arrow", count => {
+    paintSourceTheme("light");
+    const tool = "long_actual_tool_".repeat(12);
+    setSources([message("long", Array.from({ length: count }, (_, i) => call(`long-${i}`, { content: [{ type: "text", text: `Result ${i}` }] }, tool)))]);
+    render(<div id="root" style={{ width: 240 }}><SourcesTab conversationId="owner" /></div>);
+    const header = screen.getByRole("button", { name: `${tool} ${count} 次` });
+    const summary = header.querySelector("span")!;
+    expect(summary.textContent).toBe(`${tool} ${count} 次`);
+    expect(getComputedStyle(header).width).toBe("auto");
+    expect(getComputedStyle(header).maxWidth).toBe("100%");
+    expect(Number.parseFloat(getComputedStyle(summary).minWidth)).toBe(0);
+    expect(getComputedStyle(summary).flexGrow).toBe("1");
+    expect(getComputedStyle(summary).overflow).toBe("hidden");
+    expect(getComputedStyle(summary).whiteSpace).toBe("nowrap");
+    expect(getComputedStyle(summary).textOverflow).toBe("ellipsis");
+    expect(getComputedStyle(header.querySelector("svg")!).flexShrink).toBe("0");
+  });
+
+  it("leaves real Web search count/link disclosures on their existing surface and preserves their returned targets", () => {
+    paintSourceTheme("light");
+    const records: ToolCallRecord[] = [{ id: "search", name: "search_web", args: { query: "Actual query" }, status: "success", startedAt: 1,
+      resultKind: "search", activityKind: "webSearch" },
+      { id: "fetch", name: "fetch_web", args: {}, status: "success", startedAt: 1, resultKind: "web", evidenceType: "fetched", sourceUrl: "https://actual.test/report" }];
+    setSources([message("web", records)]);
+    const { container } = render(<div id="root"><SourcesTab conversationId="owner" /></div>);
+    for (const name of ["搜索了 1 次", "打开了 1 个网页"]) {
+      const header = screen.getByRole("button", { name });
+      expect(header.parentElement!.hasAttribute("data-source-kind")).toBe(false);
+      expect(getComputedStyle(header).width).toBe("100%");
+      expect(sourceComputedValue(header.querySelector("span")!, "color")).toBe(sourceComputedValue(header, "--text-secondary"));
+      header.setAttribute("data-source-css-hover", "");
+      expect(sourceComputedValue(header.querySelector("span")!, "color")).toBe(sourceComputedValue(header, "--text-secondary"));
+      fireEvent.click(header);
+      expect(getComputedStyle(header.parentElement!.querySelector(".mc-conversation-source-call-body")!).paddingTop).toBe("8px");
+    }
+    expect(screen.getByText("Actual query")).toBeTruthy();
+    expect(container.querySelector('.mc-conversation-source-web-link[title="https://actual.test/report"]')).toBeTruthy();
   });
 });

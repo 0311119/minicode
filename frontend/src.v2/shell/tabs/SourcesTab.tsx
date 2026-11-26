@@ -16,10 +16,12 @@ const activityLabels: Record<NonNullable<ConversationResourceItem["activities"]>
   provided: "在对话中提供", read: "聊天期间读取", created: "聊天期间创建", updated: "聊天期间更新",
 };
 
-function SourceDisclosure({ summary, children, singleMcpCall = false }: { summary: ReactNode; children: ReactNode; singleMcpCall?: boolean }) {
+function SourceDisclosure({ summary, children, singleMcpCall = false, sourceKind }: {
+  summary: ReactNode; children: ReactNode; singleMcpCall?: boolean; sourceKind?: "mcp";
+}) {
   const [expanded, setExpanded] = useState(false);
   const disclosure = useProcessDisclosure(expanded);
-  return <div className={`mc-conversation-source-call${singleMcpCall ? " mc-conversation-source-mcp-single" : ""}`}>
+  return <div className={`mc-conversation-source-call${singleMcpCall ? " mc-conversation-source-mcp-single" : ""}`} data-source-kind={sourceKind}>
     <button type="button" className="mc-conversation-source-call-disclosure" aria-expanded={expanded} onClick={() => setExpanded(value => !value)}>
       <span>{summary}</span><ProcessDisclosureChevron expanded={expanded} />
     </button>
@@ -38,7 +40,7 @@ function McpSourceDetails({ item, messages, conversationId }: { item: Conversati
     calls.push(call); activities.set(name, calls);
   }
   return <ul className="mc-conversation-source-detail-list">{[...activities].map(([name, calls]) => <li key={name}>
-    <SourceDisclosure singleMcpCall={calls.length === 1} summary={calls.length === 1 ? tr("{v0} 1 次", { v0: name }) : tr("{v0} {v1} 次", { v0: name, v1: calls.length })}>
+    <SourceDisclosure sourceKind="mcp" singleMcpCall={calls.length === 1} summary={calls.length === 1 ? tr("{v0} 1 次", { v0: name }) : tr("{v0} {v1} 次", { v0: name, v1: calls.length })}>
       {calls.length === 1 ? <McpSourceCallDetails record={calls[0].record} conversationId={conversationId} />
         : <ul className="mc-conversation-source-call-list">{calls.map(call => <li key={call.key}>
           <McpSourceCallDetails record={call.record} conversationId={conversationId} />

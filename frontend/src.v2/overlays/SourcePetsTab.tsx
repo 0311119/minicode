@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowUpRight, MoreHorizontal, RefreshCw, X } from "../lib/icons";
 import { desktop, type DesktopPet, type DesktopPetState } from "../desktop/runtime";
@@ -19,20 +19,39 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
   const [customizing, setCustomizing] = useState(false);
+  const subscriptionVersion = useRef(0);
+  const broadcastVersion = useRef(0);
+  const selected = state?.pets.find(pet => pet.id === state.selectedPetId);
   useEffect(() => {
+    if (!selected) setCustomizing(false);
+  }, [selected?.id]);
+  useEffect(() => {
+    subscriptionVersion.current += 1;
+    setBusy(false);
     if (!active || !api) return;
     let current = true;
     let receivedState = false;
     setLoading(true); setError("");
-    const unsubscribe = api.onStateChanged(next => { receivedState = true; if (current) setState(next); });
+    const unsubscribe = api.onStateChanged(next => {
+      if (!current) return;
+      receivedState = true;
+      broadcastVersion.current += 1;
+      setState(next);
+    });
     void api.getState().then(next => { if (current && !receivedState) setState(next); }).catch(reason => { if (current) setError(String(reason)); }).finally(() => { if (current) setLoading(false); });
-    return () => { current = false; unsubscribe(); };
+    return () => { current = false; subscriptionVersion.current += 1; unsubscribe(); };
   }, [active, api]);
   const run = async (operation: () => Promise<DesktopPetState | void>) => {
+    if (!active || !api) return;
+    const subscription = subscriptionVersion.current;
+    const broadcast = broadcastVersion.current;
     setBusy(true); setError("");
-    try { const next = await operation(); if (next !== undefined) setState(next); }
-    catch (reason) { setError(String(reason)); }
-    finally { setBusy(false); }
+    try {
+      const next = await operation();
+      if (next !== undefined && subscription === subscriptionVersion.current && broadcast === broadcastVersion.current) setState(next);
+    }
+    catch (reason) { if (subscription === subscriptionVersion.current) setError(String(reason)); }
+    finally { if (subscription === subscriptionVersion.current) setBusy(false); }
   };
   const create = async () => {
     setCreating(true); setError("");
@@ -47,16 +66,15 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
     <span className="settings-pet-card-name">{pet.displayName}</span><span className="settings-pet-card-description">{pet.description}</span>
   </button>;
   if (!api) return <p className="settings-page-note">{t("Mini 仅可在桌面端使用。")}</p>;
-  const selected = state?.pets.find(pet => pet.id === state.selectedPetId);
-  const showMiniButton = <button type="button" className="settings-action-button" disabled={busy || loading || !state} onClick={() => void run(() => api.update({ petVisible: true }))}>{t("显示 Mini")}</button>;
+  const showMiniButton = <button type="button" className="settings-action-button" disabled={busy || loading || !state} onClick={() => void run(() => api.toggleMini())}>{t(state?.miniOpen ? "隐藏 Mini" : "显示 Mini")}</button>;
   return <>
     {toolbarHost ? (active && createPortal(showMiniButton, toolbarHost)) : <div className="settings-pets-intro"><p className="settings-page-note">{t("Mini 管理聊天并显示需要关注的事项")}</p>{showMiniButton}</div>}
-    {state && <div className="settings-card settings-pet-preview">
-      <div className="settings-pet-preview-scene" aria-hidden="true" style={{ height: selected ? Math.ceil(state.size * 208 / 192) + 56 : 96 }}>
-        {selected && <PetSprite pet={selected} size={state.size} active={active} reducedMotion={state.reducedMotion} />}
+    {state && selected && <div className="settings-card settings-pet-preview">
+      <div className="settings-pet-preview-scene" aria-hidden="true" style={{ height: Math.ceil(state.size * 208 / 192) + 56 }}>
+        <PetSprite pet={selected} size={state.size} active={active} reducedMotion={state.reducedMotion} />
         <PetMiniBar />
       </div>
-      <button type="button" className="settings-action-button settings-pet-customize" disabled={!selected} onClick={() => setCustomizing(true)}>{t("自定义")}</button>
+      <button type="button" className="settings-action-button settings-pet-customize" onClick={() => setCustomizing(true)}>{t("自定义")}</button>
     </div>}
     <section className="settings-group settings-pets-group">
       <div className="settings-pets-heading"><h3 className="settings-group-title">{t("我的虚拟宠物")}</h3>
@@ -78,7 +96,7 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
         {state.issues.map(issue => <p className="settings-pets-issue" key={issue} role="alert">{issue}</p>)}
       </>}
     </section>
-    {active && customizing && state && <PetCustomizeDialog size={state.size} busy={busy} onClose={() => setCustomizing(false)} onSize={size => void run(() => api.update({ size }))} />}
+    {active && customizing && state && selected && <PetCustomizeDialog size={state.size} busy={busy} onClose={() => setCustomizing(false)} onSize={size => void run(() => api.update({ size }))} />}
   </>;
 }
 
@@ -96,7 +114,7 @@ function PetCustomizeDialog({ size, busy, onClose, onSize }: { size: number; bus
       <div className="settings-pet-size-row">
         <div className="settings-pet-size-copy"><label htmlFor="minicode-pet-size">{t("虚拟宠物大小")}</label><span>{t("调整虚拟宠物大小")}</span></div>
         <div className="settings-pet-size-control"><input id="minicode-pet-size" className="settings-pet-size" type="range" min={80} max={224} step={1} value={size} aria-label={t("虚拟宠物大小")}
-          style={{ background: `linear-gradient(to right, var(--text-primary) ${(size - 80) / 144 * 100}%, var(--border-subtle) ${(size - 80) / 144 * 100}%)` }}
+          style={{ background: `linear-gradient(to right, var(--accent-primary) ${(size - 80) / 144 * 100}%, var(--border-subtle) ${(size - 80) / 144 * 100}%)` }}
           disabled={busy} onChange={event => onSize(Number(event.currentTarget.value))} />
           <button type="button" className="settings-action-button" disabled={busy || size === 112} onClick={() => onSize(112)}>{t("重置")}</button>
         </div>
