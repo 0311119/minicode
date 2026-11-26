@@ -1,3 +1,5 @@
+import asyncio
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -332,3 +334,184 @@ async def test_new_session_observes_cleanup_pending_stops_cold_orphan_and_reject
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=10)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group ownership recovery")
+@pytest.mark.asyncio
+async def test_persisted_exited_leader_same_pgid_descendant_reports_pending_and_stops_cleanly(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+    from backend.api import _state, routes_chat
+    from backend.terminal.task_persistence import (
+        get_process_group_id,
+        get_process_session_id,
+        get_process_start_time,
+        is_process_alive,
+    )
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(tmp_path))
+    ready_file = tmp_path / "leader.ready"
+    child_ready_file = tmp_path / "child.ready"
+    release_file = tmp_path / "leader.release"
+    desc_script = tmp_path / "_descendant_worker.py"
+    desc_script.write_text(
+        "\n".join(
+            [
+                "import pathlib, signal, sys, time",
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+                "pathlib.Path(sys.argv[1]).write_text('ok\\n', encoding='utf-8')",
+                "time.sleep(60)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spawner_script = tmp_path / "_spawner_worker.py"
+    spawner_script.write_text(
+        "\n".join(
+            [
+                "import os, pathlib, subprocess, sys, time",
+                "desc_script, ready_path, child_ready_path, release_path = (",
+                "    sys.argv[1],",
+                "    pathlib.Path(sys.argv[2]),",
+                "    pathlib.Path(sys.argv[3]),",
+                "    pathlib.Path(sys.argv[4]),",
+                ")",
+                "child = subprocess.Popen([sys.executable, desc_script, str(child_ready_path)])",
+                "d = time.monotonic() + 5.0",
+                "while not child_ready_path.exists() and time.monotonic() < d:",
+                "    time.sleep(0.01)",
+                "ready_path.write_text(f'{os.getpid()},{child.pid}\\n', encoding='utf-8')",
+                "while not release_path.exists() and time.monotonic() < d:",
+                "    time.sleep(0.01)",
+                "os._exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(spawner_script), str(desc_script), str(ready_file), str(child_ready_file), str(release_file)],
+        start_new_session=True,
+    )
+    tracked_pids: list[int] = [proc.pid]
+    try:
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists() or not ready_file.read_text(encoding="utf-8").endswith("\n"):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Exited-leader fixture did not become ready")
+            time.sleep(0.01)
+        leader_pid, child_pid = map(int, ready_file.read_text(encoding="utf-8").strip().split(","))
+        tracked_pids.append(child_pid)
+        leader_start = get_process_start_time(leader_pid)
+        pgid = get_process_group_id(leader_pid)
+        psid = get_process_session_id(leader_pid, expected_pgid=pgid)
+        save_task(
+            "dead-session",
+            "bg_leader_gone",
+            "sleep 60",
+            "exited leader with live descendant",
+            str(tmp_path),
+            leader_pid,
+            10.0,
+            60_000,
+            status="running",
+            conversation_id="conv-a",
+            process_start_time=leader_start,
+            process_group_id=pgid,
+            process_session_id=psid,
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+        )
+        release_file.write_text("exit\n", encoding="utf-8")
+        proc.wait(timeout=5)
+        assert is_process_alive(leader_pid) is False
+        assert is_process_alive(child_pid) is True
+        log_path = get_task_output_path("dead-session", "conv-a", "bg_leader_gone")
+        log_path.write_text("exited leader output\n", encoding="utf-8")
+
+        emitted: list[list] = []
+
+        async def emit_recovered(tasks):
+            emitted.append(list(tasks))
+            return []
+
+        summary_repo = SimpleNamespace(
+            get_conversation_summary=lambda identifier: SimpleNamespace(
+                id=identifier,
+                archived=False,
+                workspace_root="",
+            ) if identifier == "conv-a" else None,
+        )
+        new_session = SimpleNamespace(
+            session_id="new-session",
+            active_conversation_id="conv-a",
+            background_manager=BackgroundCommandManager(session_id="new-session"),
+            conversation_repo=summary_repo,
+            resolve_requested_workspace=lambda path: path,
+            session_lifecycle=SimpleNamespace(
+                current_workspace_root=lambda: None,
+                workspace_root=None,
+                _emit_recovered_background_tasks=emit_recovered,
+            ),
+        )
+        monkeypatch.setattr(
+            _state,
+            "ws_manager",
+            SimpleNamespace(
+                get_session=lambda identifier: new_session if identifier == "new-session" else None,
+                resource_sessions=lambda: (new_session,),
+            ),
+        )
+
+        detail_before = await routes_chat.background_command(
+            "conv-a",
+            "bg_leader_gone",
+            session_id="new-session",
+            cursor=0,
+            max_chars=20000,
+        )
+        assert detail_before["status"] == "unknown"
+        assert detail_before["managed"] is False
+        assert detail_before["cleanup_pending"] is True
+
+        stopped_first = await routes_chat.stop_background_command(
+            "conv-a",
+            "bg_leader_gone",
+            session_id="new-session",
+        )
+        assert stopped_first["stopped"] is True
+        assert stopped_first["cleanup_pending"] is False
+        assert len(emitted) == 1 and emitted[0][0].task_id == "bg_leader_gone"
+
+        wait_deadline = time.monotonic() + 5.0
+        while is_process_alive(child_pid) is not False and time.monotonic() < wait_deadline:
+            await asyncio.sleep(0.02)
+        assert is_process_alive(child_pid) is False
+
+        stopped_second = await routes_chat.stop_background_command(
+            "conv-a",
+            "bg_leader_gone",
+            session_id="new-session",
+        )
+        assert stopped_second["stopped"] is False
+        assert stopped_second["cleanup_pending"] is False
+    finally:
+        release_file.write_text("exit\n", encoding="utf-8")
+        for pid in tracked_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass

@@ -101,6 +101,8 @@ class BackgroundCommand:
     output_write_error: str = field(default="", repr=False)
     pid: int | None = field(default=None, repr=False)
     process_start_time: float | None = field(default=None, repr=False)
+    process_group_id: int | None = field(default=None, repr=False)
+    process_session_id: int | None = field(default=None, repr=False)
     cleanup_pending: bool = False
     cleanup_reason: str = ""
     cleanup_requested_at: float | None = None
@@ -535,11 +537,20 @@ class BackgroundCommandManager:
                     await self._on_started(bg_cmd)
 
             async def _process_started(pid: int) -> None:
-                from backend.terminal.task_persistence import get_process_start_time
+                from backend.terminal.task_persistence import (
+                    get_process_group_id,
+                    get_process_session_id,
+                    get_process_start_time,
+                )
 
                 bg_cmd.pid = pid
                 bg_cmd.startup_ready.set()
                 bg_cmd.process_start_time = get_process_start_time(pid)
+                bg_cmd.process_group_id = get_process_group_id(pid)
+                bg_cmd.process_session_id = get_process_session_id(
+                    pid,
+                    expected_pgid=bg_cmd.process_group_id,
+                )
                 bg_cmd.transition(phase="running", status="running")
                 # Update persisted task only after the OS process exists.
                 if self._session_id and pid:
@@ -560,6 +571,8 @@ class BackgroundCommandManager:
                         environment_id=bg_cmd.environment_id, executor_remote=bg_cmd.executor_remote,
                         executor_process_id=bg_cmd.executor_process_id, executor_session_id=bg_cmd.executor_session_id,
                         process_start_time=bg_cmd.process_start_time,
+                        process_group_id=bg_cmd.process_group_id,
+                        process_session_id=bg_cmd.process_session_id,
                         **runner.container_ownership,
                     )
                 if self._on_started and bg_cmd.backgrounded:
@@ -785,6 +798,8 @@ class BackgroundCommandManager:
                     executor_process_id=bg_cmd.executor_process_id, executor_session_id=bg_cmd.executor_session_id,
                     network_audit=bg_cmd.network_audit,
                     process_start_time=bg_cmd.process_start_time,
+                    process_group_id=bg_cmd.process_group_id,
+                    process_session_id=bg_cmd.process_session_id,
                     cleanup_pending=True,
                     cleanup_reason=bg_cmd.cleanup_reason,
                     cleanup_requested_at=bg_cmd.cleanup_requested_at,
@@ -842,18 +857,34 @@ class BackgroundCommandManager:
         conversation_id: str, task_id: str, parent_run_id: str, reason: str,
     ) -> BackgroundCommand:
         """Keep a foreground command's unfinished cleanup in the existing owner."""
-        from backend.terminal.task_persistence import get_process_start_time
+        from backend.terminal.task_persistence import (
+            _list_process_group_pids,
+            get_process_group_id,
+            get_process_session_id,
+            get_process_start_time,
+        )
 
         process = runner.process
         command_id = f"bg_{uuid.uuid4().hex[:8]}"
         now = time.time()
+        pid = process.pid if process is not None else None
+        pgid = get_process_group_id(pid)
+        if pgid is None and os.name != "nt" and pid is not None and pid > 0:
+            try:
+                if pid != os.getpgid(os.getpid()) and _list_process_group_pids(pid):
+                    pgid = pid
+            except OSError:
+                pass
+        psid = get_process_session_id(pid, expected_pgid=pgid) if pgid is not None else None
         bg_cmd = BackgroundCommand(
             command_id=command_id, command=command, cwd=cwd,
             conversation_id=conversation_id, owner_task_id=task_id,
             parent_run_id=parent_run_id, status="interrupted",
             started_at=now, completed_at=now, runner=runner,
-            pid=process.pid if process is not None else None,
-            process_start_time=get_process_start_time(process.pid) if process is not None else None,
+            pid=pid,
+            process_start_time=get_process_start_time(pid) if pid is not None else None,
+            process_group_id=pgid,
+            process_session_id=psid,
             cleanup_pending=True, cleanup_reason=reason, cleanup_requested_at=now,
             environment_id=runner.policy.scope.environment_id if isinstance(runner, ExecutorCommandRunner) else "local",
             executor_remote=isinstance(runner, ExecutorCommandRunner) and runner.policy.attachment.is_remote,
@@ -1155,6 +1186,8 @@ class BackgroundCommandManager:
                             executor_process_id=cmd.executor_process_id, executor_session_id=cmd.executor_session_id,
                             network_audit=cmd.network_audit,
                             process_start_time=cmd.process_start_time,
+                            process_group_id=cmd.process_group_id,
+                            process_session_id=cmd.process_session_id,
                             cleanup_pending=True,
                             cleanup_reason=cmd.cleanup_reason,
                             cleanup_requested_at=cmd.cleanup_requested_at,

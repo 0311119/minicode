@@ -384,3 +384,70 @@ it("retains manual context windows and behavior across live model discovery, sur
   await waitFor(() => expect(refreshBodies).toHaveLength(4));
   expect((refreshBodies[3].custom as { model_metadata: Record<string, unknown> }).model_metadata).toEqual({});
 });
+
+it("blocks malformed IPv6 and embedded credential endpoint URLs across save and discovery", async () => {
+  const payload: LLMSettingsPayload = {
+    provider: "custom",
+    active_model: "local-model",
+    custom: {
+      display_name: "Local gateway",
+      base_url: "http://127.0.0.1:9123/v1",
+      model: "local-model",
+      available_models: ["local-model"],
+      wire_api: "chat",
+      auth_header: false,
+    },
+    provider_history: [],
+  };
+  vi.mocked(fetchWithTimeout).mockImplementation(async (_url, options) => {
+    const request = JSON.parse(String(options?.body ?? "{}"));
+    return new Response(JSON.stringify({ provider: "custom", custom: request.custom, active_model: request.custom.model }), { status: 200 });
+  });
+
+  render(<ProviderTab selectedProvider="custom" settingsPayload={payload} settingsPayloadRef={{ current: payload }} onProviderChange={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+
+  const endpointInput = screen.getByRole("textbox", { name: "接口地址" });
+  const discoverButton = screen.getByRole("button", { name: "获取模型列表" }) as HTMLButtonElement;
+  const saveButton = screen.getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+
+  fireEvent.change(endpointInput, { target: { value: "http://[::1" } });
+  expect(screen.getByRole("alert").textContent).toContain("接口地址必须是以 http:// 或 https:// 开头的有效 URL。");
+  expect(endpointInput.getAttribute("aria-invalid")).toBe("true");
+  expect(discoverButton.disabled).toBe(true);
+  expect(saveButton.disabled).toBe(true);
+  fireEvent.click(saveButton);
+  fireEvent.click(discoverButton);
+  expect(fetchWithTimeout).not.toHaveBeenCalled();
+
+  for (const credUrl of [
+    "http://audit:fake@127.0.0.1:9123/v1",
+    "http://audit@127.0.0.1:9123/v1",
+    "http://@127.0.0.1:9123/v1",
+  ]) {
+    fireEvent.change(endpointInput, { target: { value: credUrl } });
+    expect(screen.getByRole("alert").textContent).toContain("接口地址不能包含用户名或密码");
+    expect(endpointInput.getAttribute("aria-invalid")).toBe("true");
+    expect(discoverButton.disabled).toBe(true);
+    expect(saveButton.disabled).toBe(true);
+    fireEvent.click(saveButton);
+    fireEvent.click(discoverButton);
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  }
+
+  // Path '@' and valid bracketed IPv6 endpoints remain permitted.
+  fireEvent.change(endpointInput, { target: { value: "https://example.com/@org/v1" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(discoverButton.disabled).toBe(false);
+  expect(saveButton.disabled).toBe(false);
+
+  fireEvent.change(endpointInput, { target: { value: "http://[::1]:9123/v1" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(endpointInput.hasAttribute("aria-invalid")).toBe(false);
+  expect(discoverButton.disabled).toBe(false);
+  expect(saveButton.disabled).toBe(false);
+
+  fireEvent.click(saveButton);
+  await waitFor(() => expect(fetchWithTimeout).toHaveBeenCalledOnce());
+  expect(JSON.parse(String(vi.mocked(fetchWithTimeout).mock.calls[0][1]?.body)).custom.base_url).toBe("http://[::1]:9123/v1");
+});

@@ -325,9 +325,16 @@ async def refresh_llm_models(
         headers = _request_headers(request.anthropic, current)
         auth_header = _request_auth_header(request.anthropic, current)
         base_url = _request_text_value(request.anthropic, current, "base_url", blank_is_value=True)
-        api_key = (
-            request.anthropic.api_key.strip()
-            or resolve_provider_api_key_for_base_url("anthropic", base_url)
+        discovery_failure: dict[str, Any] = {}
+        if base_url:
+            try:
+                validate_provider_base_url(base_url, field_name="Base URL")
+            except SettingsError as exc:
+                discovery_failure = _invalid_base_url_discovery_failure(str(exc))
+        api_key = request.anthropic.api_key.strip() or (
+            resolve_provider_api_key_for_base_url("anthropic", base_url)
+            if not discovery_failure
+            else ""
         )
         current_model = _request_text_value(request.anthropic, current, "model", blank_is_value=True)
         provider_id = "anthropic"
@@ -336,12 +343,6 @@ async def refresh_llm_models(
         source = "manual"
         source_message = ""
         manual_models = _manual_models_from_payload(request.anthropic)
-        discovery_failure: dict[str, Any] = {}
-        if base_url:
-            try:
-                validate_provider_base_url(base_url, field_name="Base URL")
-            except SettingsError as exc:
-                discovery_failure = _invalid_base_url_discovery_failure(str(exc))
         if not discovery_failure and auth_header and not api_key.strip():
             discovery_failure = _model_discovery_failure(
                 provider_id,
@@ -421,7 +422,17 @@ async def refresh_llm_models(
     headers = _request_headers(incoming, current)
     auth_header = _request_auth_header(incoming, current)
     base_url = _request_text_value(incoming, current, "base_url", blank_is_value=True)
-    api_key = incoming.api_key.strip() or resolve_provider_api_key_for_base_url(provider, base_url)
+    discovery_failure: dict[str, Any] = {}
+    if base_url:
+        try:
+            validate_provider_base_url(base_url, field_name="Base URL")
+        except SettingsError as exc:
+            discovery_failure = _invalid_base_url_discovery_failure(str(exc))
+    api_key = incoming.api_key.strip() or (
+        resolve_provider_api_key_for_base_url(provider, base_url)
+        if not discovery_failure
+        else ""
+    )
     current_model = _request_text_value(incoming, current, "model", blank_is_value=True)
     raw_wire_api = str(getattr(incoming, "wire_api", "") or current.get("wire_api", "") or "").strip().lower()
     wire_api = normalize_custom_wire_api(base_url, raw_wire_api, str(current.get("wire_api", "chat")))
@@ -432,12 +443,6 @@ async def refresh_llm_models(
     source = "manual"
     source_message = ""
     manual_models = _manual_models_from_payload(incoming)
-    discovery_failure: dict[str, Any] = {}
-    if base_url:
-        try:
-            validate_provider_base_url(base_url, field_name="Base URL")
-        except SettingsError as exc:
-            discovery_failure = _invalid_base_url_discovery_failure(str(exc))
     # A wire protocol is not a model-vendor assertion. Custom Messages
     # gateways may expose arbitrary model ids, so never inject/filter Claude
     # models merely because wire_api=anthropic.

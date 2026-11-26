@@ -67,6 +67,9 @@ const validateProviderBaseUrl = (value: string, tr: Translate): string => {
     if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
       return tr("接口地址必须是以 http:// 或 https:// 开头的有效 URL。");
     }
+    if (parsed.username || parsed.password || /^https?:\/\/[^/?#]*@/i.test(trimmed)) {
+      return tr("接口地址不能包含用户名或密码，请使用独立的 API 密钥或请求头。");
+    }
     return "";
   } catch {
     return tr("接口地址必须是以 http:// 或 https:// 开头的有效 URL。");

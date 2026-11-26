@@ -10,13 +10,16 @@ startup, scans for orphaned tasks and:
 Minimal implementation — no full process restore, just state tracking.
 """
 
+import errno
 import json
 import logging
 import os
 import psutil
+import sys
 import threading
 import time
 from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,7 @@ from backend.atomic_io import atomic_write_text, file_mutation_locks
 from backend.runtime_paths import agent_runtime_root
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 
 @dataclass
@@ -43,6 +47,8 @@ class PersistedTaskState:
     owner_task_id: str = ""
     parent_run_id: str = ""
     process_start_time: float | None = None
+    process_group_id: int | None = None
+    process_session_id: int | None = None
     owner_pid: int | None = None
     owner_start_time: float | None = None
     cleanup_pending: bool = False
@@ -73,6 +79,158 @@ class OwnedTaskCleanupReport:
         return not self.pending_task_ids and not self.errors
 
 
+def _recovery_index_path(base_dir: Path | None = None) -> Path:
+    return agent_runtime_root(base_dir) / "background_tasks" / "_recovery_index.json"
+
+
+def _is_active_task_record(status: str | None, cleanup_pending: Any) -> bool:
+    return str(status or "") == "running" or bool(cleanup_pending)
+
+
+def _load_recovery_index_unlocked(index_path: Path) -> dict[str, Any]:
+    empty: dict[str, Any] = {"version": 1, "sessions": {}}
+    if not index_path.is_file():
+        return empty
+    try:
+        raw = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return empty
+    if not isinstance(raw, dict) or raw.get("version") != 1:
+        return empty
+    raw_sessions = raw.get("sessions")
+    if not isinstance(raw_sessions, dict):
+        return empty
+    sessions: dict[str, dict[str, Any]] = {}
+    for sid, entry in raw_sessions.items():
+        if not isinstance(sid, str) or not isinstance(entry, dict):
+            continue
+        try:
+            validate_storage_id(sid, field_name="session_id")
+        except ValueError:
+            continue
+        mtime_ns = entry.get("mtime_ns")
+        if type(mtime_ns) is not int:
+            mtime_ns = -1
+        dirty = bool(entry.get("dirty", False)) or mtime_ns < 0
+        raw_active = entry.get("active")
+        active: dict[str, str] = {}
+        if isinstance(raw_active, dict):
+            for tid, cid in raw_active.items():
+                if isinstance(tid, str) and isinstance(cid, str):
+                    active[tid] = cid
+        else:
+            dirty = True
+            mtime_ns = -1
+        sessions[sid] = {"mtime_ns": mtime_ns, "dirty": dirty, "active": active}
+    return {"version": 1, "sessions": sessions}
+
+
+def _write_recovery_index_unlocked(index_path: Path, index_data: dict[str, Any]) -> None:
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_text(index_path, json.dumps(index_data, separators=(",", ":")))
+
+
+def _record_index_mutation(
+    clean_session_id: str,
+    clean_task_id: str,
+    active_conversation_id: str | None,
+    *,
+    base_dir: Path | None,
+    tasks_dir: Path,
+    dir_existed: bool,
+    pre_mtime_ns: int | None,
+    post_mtime_ns: int | None,
+) -> None:
+    try:
+        index_path = _recovery_index_path(base_dir)
+        if not index_path.parent.exists():
+            return
+        with file_mutation_locks([index_path]):
+            index_data = _load_recovery_index_unlocked(index_path)
+            sessions = index_data["sessions"]
+            entry = sessions.get(clean_session_id)
+            try:
+                current_mtime_ns: int | None = tasks_dir.stat().st_mtime_ns
+            except OSError:
+                current_mtime_ns = None
+            if entry is None:
+                clean_new_dir = (
+                    not dir_existed
+                    and post_mtime_ns is not None
+                    and current_mtime_ns == post_mtime_ns
+                )
+                entry = {
+                    "mtime_ns": post_mtime_ns if clean_new_dir else -1,
+                    "dirty": not clean_new_dir,
+                    "active": {},
+                }
+                sessions[clean_session_id] = entry
+            elif (
+                not entry.get("dirty")
+                and pre_mtime_ns is not None
+                and entry.get("mtime_ns") == pre_mtime_ns
+                and post_mtime_ns is not None
+                and current_mtime_ns == post_mtime_ns
+            ):
+                entry["mtime_ns"] = post_mtime_ns
+            else:
+                entry["dirty"] = True
+                entry["mtime_ns"] = -1
+            if active_conversation_id is not None:
+                entry["active"][clean_task_id] = active_conversation_id
+            else:
+                entry["active"].pop(clean_task_id, None)
+            _write_recovery_index_unlocked(index_path, index_data)
+    except Exception as exc:
+        logger.debug(
+            "Failed to update background recovery index for %s/%s: %s",
+            clean_session_id,
+            clean_task_id,
+            exc,
+        )
+
+
+def _scan_session_active_tasks(session_dir: Path) -> tuple[dict[str, str], int]:
+    """Scan one changed or unindexed session directory without per-file FileLocks."""
+    try:
+        mtime_before = session_dir.stat().st_mtime_ns
+    except OSError:
+        return {}, -1
+    active: dict[str, str] = {}
+    try:
+        with os.scandir(session_dir) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    raw = Path(entry.path).read_bytes()
+                    if b"running" not in raw and b"true" not in raw and b"\\u" not in raw:
+                        continue
+                    data = json.loads(raw.decode("utf-8"))
+                    saved = PersistedTaskState(**data)
+                except Exception as exc:
+                    logger.warning(
+                        "Skipping unreadable persisted background task %s: %s",
+                        entry.path,
+                        exc,
+                    )
+                    continue
+                if _is_active_task_record(saved.status, saved.cleanup_pending):
+                    active[saved.task_id] = str(saved.conversation_id or "")
+    except OSError as exc:
+        logger.warning("Skipping unreadable background task session directory %s: %s", session_dir, exc)
+        return {}, -1
+    try:
+        mtime_after = session_dir.stat().st_mtime_ns
+    except OSError:
+        return active, -1
+    if mtime_after != mtime_before:
+        return active, -1
+    return active, mtime_after
+
+
 def get_tasks_dir(session_id: str, base_dir: Path | None = None) -> Path:
     """Return the isolated background-task directory for a session."""
     clean_session_id = validate_storage_id(session_id, field_name="session_id")
@@ -96,6 +254,8 @@ def save_task(
     owner_task_id: str = "",
     parent_run_id: str = "",
     process_start_time: float | None = None,
+    process_group_id: int | None | object = _UNSET,
+    process_session_id: int | None | object = _UNSET,
     owner_pid: int | None = None,
     owner_start_time: float | None = None,
     cleanup_pending: bool = False,
@@ -112,8 +272,34 @@ def save_task(
     network_audit: list[dict] | None = None,
 ) -> Path:
     """Save task state to disk."""
+    clean_session_id = validate_storage_id(session_id, field_name="session_id")
     clean_task_id = validate_storage_id(task_id, field_name="task_id")
     resolved_owner_pid = os.getpid() if owner_pid is None else owner_pid
+    resolved_process_start_time = (
+        process_start_time
+        if process_start_time is not None
+        else get_process_start_time(pid)
+    )
+    if process_group_id is _UNSET:
+        can_probe_group = pid is not None and (
+            process_start_time is None
+            or process_identity_matches(pid, resolved_process_start_time) is True
+        )
+        resolved_process_group_id: int | None = (
+            get_process_group_id(pid, owner_pid=resolved_owner_pid)
+            if can_probe_group
+            else None
+        )
+    else:
+        resolved_process_group_id = process_group_id  # type: ignore[assignment]
+    if process_session_id is _UNSET:
+        resolved_process_session_id: int | None = (
+            get_process_session_id(pid, expected_pgid=resolved_process_group_id)
+            if resolved_process_group_id is not None
+            else None
+        )
+    else:
+        resolved_process_session_id = process_session_id  # type: ignore[assignment]
     state = PersistedTaskState(
         task_id=task_id,
         command=command,
@@ -126,11 +312,9 @@ def save_task(
         conversation_id=str(conversation_id or ""),
         owner_task_id=str(owner_task_id or ""),
         parent_run_id=str(parent_run_id or ""),
-        process_start_time=(
-            process_start_time
-            if process_start_time is not None
-            else get_process_start_time(pid)
-        ),
+        process_start_time=resolved_process_start_time,
+        process_group_id=resolved_process_group_id,
+        process_session_id=resolved_process_session_id,
         owner_pid=resolved_owner_pid,
         owner_start_time=(
             owner_start_time
@@ -148,10 +332,37 @@ def save_task(
         executor_process_id=executor_process_id, executor_session_id=executor_session_id,
         network_audit=list(network_audit or ()),
     )
-    tasks_dir = get_tasks_dir(session_id, base_dir)
+    dir_existed = (agent_runtime_root(base_dir) / "background_tasks" / clean_session_id).exists()
+    tasks_dir = get_tasks_dir(clean_session_id, base_dir)
     task_path = tasks_dir / f"{clean_task_id}.json"
+    pre_mtime_ns: int | None = None
+    post_mtime_ns: int | None = None
     with file_mutation_locks([task_path]):
+        if dir_existed:
+            try:
+                pre_mtime_ns = tasks_dir.stat().st_mtime_ns
+            except OSError:
+                pre_mtime_ns = None
         atomic_write_text(task_path, json.dumps(asdict(state), indent=2))
+        try:
+            post_mtime_ns = tasks_dir.stat().st_mtime_ns
+        except OSError:
+            post_mtime_ns = None
+    active_conv_id = (
+        state.conversation_id
+        if _is_active_task_record(state.status, state.cleanup_pending)
+        else None
+    )
+    _record_index_mutation(
+        clean_session_id,
+        clean_task_id,
+        active_conv_id,
+        base_dir=base_dir,
+        tasks_dir=tasks_dir,
+        dir_existed=dir_existed,
+        pre_mtime_ns=pre_mtime_ns,
+        post_mtime_ns=post_mtime_ns,
+    )
     logger.debug(f"Task persisted: {task_path}")
     return task_path
 
@@ -221,13 +432,41 @@ def find_persisted_task_for_conversation(
 
 def delete_task(session_id: str, task_id: str, base_dir: Path | None = None) -> None:
     """Delete task state file."""
+    clean_session_id = validate_storage_id(session_id, field_name="session_id")
     clean_task_id = validate_storage_id(task_id, field_name="task_id")
-    tasks_dir = get_tasks_dir(session_id, base_dir)
+    tasks_root = agent_runtime_root(base_dir) / "background_tasks"
+    dir_existed = (tasks_root / clean_session_id).exists()
+    if not dir_existed:
+        return
+    tasks_dir = get_tasks_dir(clean_session_id, base_dir)
     task_path = tasks_dir / f"{clean_task_id}.json"
+    deleted = False
+    pre_mtime_ns: int | None = None
+    post_mtime_ns: int | None = None
     with file_mutation_locks([task_path]):
         if task_path.exists():
+            try:
+                pre_mtime_ns = tasks_dir.stat().st_mtime_ns
+            except OSError:
+                pre_mtime_ns = None
             task_path.unlink()
+            deleted = True
+            try:
+                post_mtime_ns = tasks_dir.stat().st_mtime_ns
+            except OSError:
+                post_mtime_ns = None
             logger.debug(f"Task deleted: {task_path}")
+    if deleted:
+        _record_index_mutation(
+            clean_session_id,
+            clean_task_id,
+            None,
+            base_dir=base_dir,
+            tasks_dir=tasks_dir,
+            dir_existed=True,
+            pre_mtime_ns=pre_mtime_ns,
+            post_mtime_ns=post_mtime_ns,
+        )
 
 
 def list_persisted_tasks(session_id: str, base_dir: Path | None = None) -> list[PersistedTaskState]:
@@ -257,7 +496,7 @@ def is_process_alive(pid: int | None) -> bool | None:
         return False
     try:
         proc = psutil.Process(pid)
-        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
+        return proc.status() != psutil.STATUS_ZOMBIE
     except psutil.AccessDenied:
         return None
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
@@ -278,7 +517,10 @@ def process_identity_matches(pid: int | None, expected_start_time: float | None)
     if pid is None or expected_start_time is None:
         return False
     try:
-        actual = float(psutil.Process(pid).create_time())
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        actual = float(proc.create_time())
     except psutil.AccessDenied:
         return None
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
@@ -286,44 +528,314 @@ def process_identity_matches(pid: int | None, expected_start_time: float | None)
     return abs(actual - expected_start_time) < 0.01
 
 
+def get_process_group_id(pid: int | None, *, owner_pid: int | None = None) -> int | None:
+    """Return the dedicated POSIX PGID when ``pid`` leads its own process group."""
+    if os.name == "nt" or pid is None or isinstance(pid, bool) or pid <= 0:
+        return None
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return None
+    if pgid != pid:
+        return None
+    try:
+        if pgid == os.getpgid(os.getpid()):
+            return None
+    except OSError:
+        pass
+    if owner_pid is not None and not isinstance(owner_pid, bool) and owner_pid > 0:
+        try:
+            if pgid == os.getpgid(owner_pid):
+                return None
+        except OSError:
+            pass
+    return pgid
+
+
+def get_process_session_id(pid: int | None, *, expected_pgid: int | None = None) -> int | None:
+    """Return the dedicated POSIX session ID when ``pid`` leads its own session."""
+    if (
+        os.name == "nt"
+        or not hasattr(os, "getsid")
+        or pid is None
+        or isinstance(pid, bool)
+        or pid <= 0
+    ):
+        return None
+    try:
+        sid = os.getsid(pid)
+    except OSError:
+        return None
+    if sid != pid or (expected_pgid is not None and sid != expected_pgid):
+        return None
+    try:
+        if sid == os.getsid(os.getpid()):
+            return None
+    except OSError:
+        pass
+    return sid
+
+
+def _list_process_group_pids(pgid: int) -> list[int] | None:
+    if os.name == "nt" or pgid <= 0:
+        return []
+    if sys.platform == "darwin":
+        from backend.subprocesses import _macos_process_group_members
+
+        try:
+            return _macos_process_group_members(pgid)
+        except ProcessLookupError:
+            return []
+        except PermissionError:
+            return None
+        except OSError as exc:
+            if exc.errno == errno.ESRCH:
+                return []
+            return None
+    members: list[int] = []
+    try:
+        for proc in psutil.process_iter(["pid"]):
+            candidate_pid = getattr(proc, "pid", None)
+            if not candidate_pid or candidate_pid <= 0:
+                continue
+            try:
+                if os.getpgid(int(candidate_pid)) == pgid:
+                    members.append(int(candidate_pid))
+            except (ProcessLookupError, psutil.NoSuchProcess):
+                continue
+            except (PermissionError, psutil.AccessDenied, OSError):
+                continue
+    except (PermissionError, psutil.AccessDenied):
+        return None
+    return members
+
+
+def _fenced_group_members(
+    task: PersistedTaskState,
+    *,
+    allow_implicit_pid_group: bool = False,
+) -> tuple[list[psutil.Process] | None, bool]:
+    """Return fenced live members of ``task``'s process group and legacy-group flag."""
+    if os.name == "nt":
+        return [], False
+    explicit = task.process_group_id is not None
+    pgid = (
+        task.process_group_id
+        if explicit
+        else (
+            task.pid
+            if allow_implicit_pid_group
+            and task.pid is not None
+            and task.process_start_time is not None
+            else None
+        )
+    )
+    if pgid is None or pgid <= 0:
+        return [], False
+    try:
+        if pgid == os.getpgid(os.getpid()):
+            return [], False
+    except OSError:
+        pass
+    if task.pid is not None and pgid == task.pid:
+        leader_alive = is_process_alive(task.pid)
+        if leader_alive is None:
+            return None, False
+        if leader_alive is True:
+            if task.process_start_time is None:
+                return [], False
+            leader_matches = process_identity_matches(task.pid, task.process_start_time)
+            if leader_matches is None:
+                return None, False
+            if leader_matches is False:
+                return [], False
+
+    member_pids = _list_process_group_pids(pgid)
+    if member_pids is None:
+        return None, False
+
+    self_pid = os.getpid()
+    matched: list[psutil.Process] = []
+    seen_pids: set[int] = set()
+    for raw_member_pid in member_pids:
+        member_pid = int(raw_member_pid)
+        if member_pid in seen_pids:
+            continue
+        seen_pids.add(member_pid)
+        if member_pid <= 0 or member_pid == self_pid or member_pid == task.owner_pid:
+            continue
+        try:
+            if os.getpgid(member_pid) != pgid:
+                continue
+        except ProcessLookupError:
+            continue
+        except PermissionError:
+            return None, False
+        except OSError:
+            continue
+        if explicit and task.process_session_id is not None and hasattr(os, "getsid"):
+            try:
+                if os.getsid(member_pid) != task.process_session_id:
+                    continue
+            except ProcessLookupError:
+                continue
+            except PermissionError:
+                return None, False
+            except OSError:
+                continue
+        try:
+            proc = psutil.Process(member_pid)
+            if proc.status() == psutil.STATUS_ZOMBIE:
+                continue
+            actual_start = float(proc.create_time())
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        except psutil.AccessDenied:
+            return None, False
+        if task.process_start_time is not None:
+            if member_pid == task.pid:
+                if abs(actual_start - task.process_start_time) >= 0.01:
+                    continue
+            elif actual_start < task.process_start_time - 0.5:
+                continue
+        matched.append(proc)
+
+    if matched and not explicit:
+        return matched, True
+    return matched, False
+
+
+def _collect_owned_processes(task: PersistedTaskState) -> list[psutil.Process] | None:
+    """Collect live fenced descendants/group members plus live leader (leader last)."""
+    by_pid: dict[int, psutil.Process] = {}
+    leader_pid = task.pid
+    leader_match = process_identity_matches(leader_pid, task.process_start_time)
+    if leader_match is None:
+        return None
+    if leader_match is True and leader_pid is not None:
+        try:
+            leader = psutil.Process(int(leader_pid))
+            for desc in leader.children(recursive=True):
+                if desc.status() != psutil.STATUS_ZOMBIE:
+                    by_pid.setdefault(desc.pid, desc)
+            if leader.status() != psutil.STATUS_ZOMBIE:
+                by_pid.setdefault(leader.pid, leader)
+        except psutil.AccessDenied:
+            return None
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            pass
+        if task.process_group_id is None and os.name != "nt":
+            live_pgid = get_process_group_id(int(leader_pid), owner_pid=task.owner_pid)
+            if live_pgid is not None:
+                implicit_members, _ = _fenced_group_members(
+                    PersistedTaskState(**{**asdict(task), "process_group_id": live_pgid}),
+                    allow_implicit_pid_group=False,
+                )
+                if implicit_members is None:
+                    return None
+                for member in implicit_members:
+                    by_pid.setdefault(member.pid, member)
+    if task.process_group_id is not None:
+        group_members, _ = _fenced_group_members(task, allow_implicit_pid_group=False)
+        if group_members is None:
+            return None
+        for member in group_members:
+            by_pid.setdefault(member.pid, member)
+    ordered = [proc for pid, proc in by_pid.items() if pid != leader_pid]
+    if leader_pid is not None and leader_pid in by_pid:
+        ordered.append(by_pid[leader_pid])
+    return ordered
+
+
 def child_is_live(task: PersistedTaskState) -> bool | None:
-    """Whether the recorded child still runs, tolerating legacy records.
+    """Whether the recorded child or its fenced group descendants still run.
 
     A record written before process fencing has no ``process_start_time``, so
     identity cannot be proven. Such a PID must still count as live: reporting it
     as gone would claim a cleanup that never happened.
     """
-    if task.pid is None:
+    if task.pid is None and task.process_group_id is None:
         return False
-    if task.process_start_time is not None:
-        return process_identity_matches(task.pid, task.process_start_time)
-    return is_process_alive(task.pid)
+    if task.pid is not None:
+        direct_live = (
+            process_identity_matches(task.pid, task.process_start_time)
+            if task.process_start_time is not None
+            else is_process_alive(task.pid)
+        )
+        if direct_live is None or direct_live is True:
+            return direct_live
+    members, _ = _fenced_group_members(task, allow_implicit_pid_group=True)
+    if members is None:
+        return None
+    return bool(members)
 
 
 def _terminate_owned_process(task: PersistedTaskState) -> bool:
-    """Terminate the fenced process tree and report whether it fully exited."""
-    identity_matches = process_identity_matches(task.pid, task.process_start_time)
-    if identity_matches is None:
+    """Terminate the fenced process tree/group and report whether it fully exited."""
+    leader_match = process_identity_matches(task.pid, task.process_start_time)
+    if leader_match is None:
         return False
-    if not identity_matches:
-        if task.pid is not None and task.process_start_time is None:
-            return is_process_alive(task.pid) is False
+    if not leader_match and task.pid is not None and task.process_start_time is None:
+        return is_process_alive(task.pid) is False
+    if task.process_group_id is None and leader_match is not True:
+        legacy_members, legacy_unproven = _fenced_group_members(
+            task,
+            allow_implicit_pid_group=True,
+        )
+        if legacy_members is None or legacy_unproven:
+            return False
+        return True
+    targets = _collect_owned_processes(task)
+    if targets is None:
+        return False
+    if not targets:
         return True
     try:
-        process = psutil.Process(int(task.pid))
-        descendants = process.children(recursive=True)
-        for child in reversed(descendants):
-            child.terminate()
-        process.terminate()
-        _, alive = psutil.wait_procs([*descendants, process], timeout=3)
-        for candidate in alive:
-            candidate.kill()
-        _, remaining = psutil.wait_procs(alive, timeout=1)
-        return not remaining
+        for candidate in targets:
+            with suppress(psutil.NoSuchProcess, psutil.ZombieProcess):
+                candidate.terminate()
+        _, alive = psutil.wait_procs(targets, timeout=3)
+        survivors = _collect_owned_processes(task)
+        if survivors is None:
+            return False
+        kill_deadline = time.monotonic() + 1.0
+        while alive or survivors:
+            pending_by_pid: dict[int, psutil.Process] = {}
+            for proc in (*alive, *survivors):
+                pending_by_pid[proc.pid] = proc
+            if not pending_by_pid:
+                break
+            for candidate in pending_by_pid.values():
+                with suppress(psutil.NoSuchProcess, psutil.ZombieProcess):
+                    candidate.kill()
+            _, remaining = psutil.wait_procs(list(pending_by_pid.values()), timeout=0.2)
+            survivors = _collect_owned_processes(task)
+            if survivors is None:
+                return False
+            alive = remaining
+            if not alive and not survivors:
+                break
+            if time.monotonic() >= kill_deadline:
+                return False
+        final_leader_alive = is_process_alive(task.pid)
+        if final_leader_alive is None:
+            return False
+        if final_leader_alive is True:
+            final_leader_match = process_identity_matches(task.pid, task.process_start_time)
+            if final_leader_match is not False:
+                return False
+        final_survivors = _collect_owned_processes(task)
+        return final_survivors == []
     except psutil.AccessDenied:
         return False
     except (psutil.NoSuchProcess, psutil.ZombieProcess):
-        return process_identity_matches(task.pid, task.process_start_time) is False
+        final_leader_alive = is_process_alive(task.pid)
+        if final_leader_alive is None:
+            return False
+        if final_leader_alive is True and process_identity_matches(task.pid, task.process_start_time) is not False:
+            return False
+        final_survivors = _collect_owned_processes(task)
+        return final_survivors == []
 
 
 _TASK_RECONCILE_LOCKS_GUARD = threading.Lock()
@@ -368,7 +880,7 @@ def _reconcile_orphaned_task_locked(
                 # claim it; otherwise the owner or the child must be gone.
                 legacy_record
                 or owner_alive is not True
-                or (task.pid is not None and child_alive is not True)
+                or ((task.pid is not None or task.process_group_id is not None) and child_alive is not True)
             )
         )
         if not orphaned_record:
@@ -400,9 +912,23 @@ def _reconcile_orphaned_task_locked(
         cleanup_completed = False
         cleanup_reason = "legacy_process_identity_unavailable"
     elif not legacy_record and child_alive:
-        cleanup_completed = _terminate_owned_process(task)
-        if not cleanup_completed:
-            cleanup_reason = "owned_process_survived_reaper"
+        leader_matches = process_identity_matches(task.pid, task.process_start_time)
+        legacy_unproven_group = False
+        if task.process_group_id is None and leader_matches is not True:
+            legacy_members, legacy_unproven_group = _fenced_group_members(
+                task,
+                allow_implicit_pid_group=True,
+            )
+            if legacy_members is None:
+                cleanup_completed = False
+                cleanup_reason = "process_identity_unavailable"
+        if cleanup_completed and legacy_unproven_group:
+            cleanup_completed = False
+            cleanup_reason = "legacy_process_group_identity_unavailable"
+        elif cleanup_completed:
+            cleanup_completed = _terminate_owned_process(task)
+            if not cleanup_completed:
+                cleanup_reason = "owned_process_survived_reaper"
     if task.container_ref and owner_alive is not None and child_alive is not None:
         from backend.sandbox.runner import cleanup_owned_container
 
@@ -430,6 +956,8 @@ def _reconcile_orphaned_task_locked(
         executor_session_id=task.executor_session_id,
         network_audit=task.network_audit,
         process_start_time=task.process_start_time,
+        process_group_id=task.process_group_id,
+        process_session_id=task.process_session_id,
         owner_pid=task.owner_pid,
         owner_start_time=task.owner_start_time,
         cleanup_pending=not cleanup_completed,
@@ -500,34 +1028,67 @@ def cleanup_orphaned_tasks_for_conversation(
     tasks_root = agent_runtime_root(base_dir) / "background_tasks"
     if not tasks_root.exists():
         return []
-    orphaned: list[PersistedTaskState] = []
-    for child in sorted(tasks_root.iterdir(), key=lambda entry: entry.name):
-        if not child.is_dir():
-            continue
+
+    index_path = _recovery_index_path(base_dir)
+    candidates: list[tuple[str, str]] = []
+    with file_mutation_locks([index_path]):
+        index_data = _load_recovery_index_unlocked(index_path)
+        sessions = index_data["sessions"]
+        live_session_ids: set[str] = set()
+        session_dirs: list[tuple[str, Path, int]] = []
+        dirty_index = False
         try:
-            validate_storage_id(child.name, field_name="session_id")
-        except ValueError:
-            continue
-        for task_file in sorted(child.glob("*.json")):
-            try:
-                with file_mutation_locks([task_file]):
-                    data = json.loads(task_file.read_text(encoding="utf-8"))
-                saved = PersistedTaskState(**data)
-            except Exception as exc:
-                logger.warning("Skipping unreadable persisted background task %s: %s", task_file, exc)
-                continue
-            if saved.conversation_id != clean_conversation_id:
-                continue
-            if not (saved.status == "running" or saved.cleanup_pending):
-                continue
-            recovered = _reconcile_orphaned_task(
-                child.name,
-                saved.task_id,
-                base_dir=base_dir,
-                require_dead_owner=True,
-            )
-            if recovered is not None:
-                orphaned.append(recovered)
+            with os.scandir(tasks_root) as entries:
+                for entry in entries:
+                    try:
+                        if not entry.is_dir():
+                            continue
+                        validate_storage_id(entry.name, field_name="session_id")
+                        mtime_ns = entry.stat().st_mtime_ns
+                    except (OSError, ValueError):
+                        continue
+                    live_session_ids.add(entry.name)
+                    session_dirs.append((entry.name, Path(entry.path), mtime_ns))
+        except OSError:
+            return []
+
+        for stale_sid in [sid for sid in sessions if sid not in live_session_ids]:
+            sessions.pop(stale_sid, None)
+            dirty_index = True
+
+        for sid, session_dir, dir_mtime_ns in sorted(session_dirs, key=lambda item: item[0]):
+            cached = sessions.get(sid)
+            if (
+                cached is not None
+                and not cached.get("dirty")
+                and cached.get("mtime_ns") == dir_mtime_ns
+            ):
+                active_map = cached["active"]
+            else:
+                active_map, scanned_mtime_ns = _scan_session_active_tasks(session_dir)
+                sessions[sid] = {
+                    "mtime_ns": scanned_mtime_ns,
+                    "dirty": scanned_mtime_ns < 0,
+                    "active": active_map,
+                }
+                dirty_index = True
+            for tid, cid in sorted(active_map.items()):
+                if cid == clean_conversation_id:
+                    candidates.append((sid, tid))
+
+        if dirty_index or not index_path.is_file():
+            _write_recovery_index_unlocked(index_path, index_data)
+
+    orphaned: list[PersistedTaskState] = []
+    for sid, tid in candidates:
+        recovered = _reconcile_orphaned_task(
+            sid,
+            tid,
+            base_dir=base_dir,
+            require_dead_owner=True,
+        )
+        if recovered is not None:
+            orphaned.append(recovered)
     return orphaned
 
 
@@ -621,10 +1182,27 @@ def reconcile_owned_tasks(
             # authorize termination.
             pending.append(task.task_id)
             continue
-        if child_alive and not process_identity_matches(task.pid, task.process_start_time):
-            # The PID is live but its start-time identity was never recorded, so
-            # killing it could hit an unrelated process after PID reuse. Report
-            # the unfinished cleanup instead of claiming one.
+        leader_matches = process_identity_matches(task.pid, task.process_start_time)
+        if leader_matches is None:
+            pending.append(task.task_id)
+            continue
+        legacy_unproven_group = False
+        if task.process_group_id is None and leader_matches is not True:
+            legacy_members, legacy_unproven_group = _fenced_group_members(
+                task,
+                allow_implicit_pid_group=True,
+            )
+            if legacy_members is None:
+                pending.append(task.task_id)
+                continue
+        if child_alive and (
+            task.process_start_time is None
+            or legacy_unproven_group
+            or (not leader_matches and task.process_group_id is None)
+        ):
+            # The PID/group still has live descendants without strong enough
+            # fencing to authorize termination. Report unfinished cleanup
+            # instead of claiming one.
             pending.append(task.task_id)
             continue
 
@@ -660,6 +1238,8 @@ def reconcile_owned_tasks(
                 executor_session_id=task.executor_session_id,
                 network_audit=task.network_audit,
                 process_start_time=task.process_start_time,
+                process_group_id=task.process_group_id,
+                process_session_id=task.process_session_id,
                 owner_pid=task.owner_pid,
                 owner_start_time=task.owner_start_time,
                 cleanup_pending=not cleanup_completed,

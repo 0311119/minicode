@@ -762,3 +762,483 @@ def test_reconcile_persisted_task_reports_cleanup_stopped_pending_foreign_live_a
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=10)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process group ownership recovery")
+def test_background_recovery_reaps_exited_leader_same_pgid_descendants_and_fences_legacy_or_reused_pgid(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    from backend.terminal.task_persistence import (
+        child_is_live,
+        get_process_group_id,
+        get_process_session_id,
+        is_process_alive,
+    )
+
+    desc_script = tmp_path / "_descendant_worker.py"
+    desc_script.write_text(
+        "\n".join(
+            [
+                "import pathlib, signal, sys, time",
+                "ready_path = pathlib.Path(sys.argv[1])",
+                "if sys.argv[2] == '1':",
+                "    signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+                "ready_path.write_text('ready\\n', encoding='utf-8')",
+                "time.sleep(60)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    spawner_script = tmp_path / "_spawner_worker.py"
+    spawner_script.write_text(
+        "\n".join(
+            [
+                "import os, pathlib, subprocess, sys, time",
+                "desc_script, ready_path, child_ready_path, release_path, ignore_term = (",
+                "    sys.argv[1],",
+                "    pathlib.Path(sys.argv[2]),",
+                "    pathlib.Path(sys.argv[3]),",
+                "    pathlib.Path(sys.argv[4]),",
+                "    sys.argv[5],",
+                ")",
+                "child = subprocess.Popen([sys.executable, desc_script, str(child_ready_path), ignore_term])",
+                "deadline = time.monotonic() + 5.0",
+                "while not child_ready_path.exists() and time.monotonic() < deadline:",
+                "    time.sleep(0.01)",
+                "ready_path.write_text(f'{os.getpid()},{child.pid}\\n', encoding='utf-8')",
+                "while not release_path.exists() and time.monotonic() < deadline:",
+                "    time.sleep(0.01)",
+                "os._exit(0)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    spawned_procs: list[subprocess.Popen] = []
+    tracked_pids: list[int] = []
+
+    def spawn_exited_leader_pair(name: str, *, ignore_term: bool) -> tuple[int, float, int, int | None, int | None, int]:
+        ready_file = tmp_path / f"{name}.ready"
+        child_ready_file = tmp_path / f"{name}.child_ready"
+        release_file = tmp_path / f"{name}.release"
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(spawner_script),
+                str(desc_script),
+                str(ready_file),
+                str(child_ready_file),
+                str(release_file),
+                "1" if ignore_term else "0",
+            ],
+            start_new_session=True,
+        )
+        spawned_procs.append(proc)
+        deadline = time.monotonic() + 5.0
+        while not ready_file.exists() or not ready_file.read_text(encoding="utf-8").endswith("\n"):
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Spawner {name} did not become ready")
+            time.sleep(0.01)
+        leader_pid_str, child_pid_str = ready_file.read_text(encoding="utf-8").strip().split(",")
+        leader_pid = int(leader_pid_str)
+        child_pid = int(child_pid_str)
+        tracked_pids.extend([leader_pid, child_pid])
+        leader_start = get_process_start_time(leader_pid)
+        assert leader_start is not None
+        pgid = get_process_group_id(leader_pid)
+        psid = get_process_session_id(leader_pid, expected_pgid=pgid)
+        assert pgid == leader_pid and psid == leader_pid
+        return leader_pid, leader_start, child_pid, pgid, psid, id(release_file)
+
+    def wait_pid_gone(pid: int, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if is_process_alive(pid) is False:
+                return True
+            time.sleep(0.02)
+        return is_process_alive(pid) is False
+
+    try:
+        # 1. Leader exits normally via os._exit(0), leaving SIGTERM-ignoring child in same PGID; conv-b stays isolated.
+        lead_a, start_a, child_a, pgid_a, sid_a, _ = spawn_exited_leader_pair("a", ignore_term=True)
+        lead_b, start_b, child_b, pgid_b, sid_b, _ = spawn_exited_leader_pair("b", ignore_term=False)
+        save_task(
+            session_id="sess-pgid-a",
+            task_id="bg-exited-leader-a",
+            command="leader exit group test",
+            description="group a",
+            cwd=str(tmp_path),
+            pid=lead_a,
+            process_start_time=start_a,
+            process_group_id=pgid_a,
+            process_session_id=sid_a,
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+        save_task(
+            session_id="sess-pgid-b",
+            task_id="bg-exited-leader-b",
+            command="leader exit group b",
+            description="group b",
+            cwd=str(tmp_path),
+            pid=lead_b,
+            process_start_time=start_b,
+            process_group_id=pgid_b,
+            process_session_id=sid_b,
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-b",
+            base_dir=tmp_path,
+        )
+        (tmp_path / "a.release").write_text("go", encoding="utf-8")
+        (tmp_path / "b.release").write_text("go", encoding="utf-8")
+        spawned_procs[0].wait(timeout=5)
+        spawned_procs[1].wait(timeout=5)
+        assert is_process_alive(lead_a) is False and is_process_alive(child_a) is True
+        assert is_process_alive(lead_b) is False and is_process_alive(child_b) is True
+
+        pre_state_a = load_task("sess-pgid-a", "bg-exited-leader-a", base_dir=tmp_path)
+        assert pre_state_a is not None and child_is_live(pre_state_a) is True
+
+        recovered_a = cleanup_orphaned_tasks_for_conversation("conv-a", base_dir=tmp_path)
+        assert len(recovered_a) == 1
+        assert recovered_a[0].task_id == "bg-exited-leader-a"
+        assert recovered_a[0].status == "interrupted"
+        assert recovered_a[0].cleanup_pending is False
+        assert recovered_a[0].cleanup_completed_at is not None
+        assert wait_pid_gone(child_a) is True
+        assert is_process_alive(child_b) is True
+
+        # Idempotent subsequent reconcile reports stopped=False.
+        idempotent_task, stopped_again, foreign_again = reconcile_persisted_task(
+            "sess-pgid-a",
+            "bg-exited-leader-a",
+            base_dir=tmp_path,
+        )
+        assert idempotent_task is not None and stopped_again is False and foreign_again is False
+
+        # 2. Failed initial reap keeps cleanup_pending=True; retry reconcile kills descendant and completes.
+        lead_r, start_r, child_r, pgid_r, sid_r, _ = spawn_exited_leader_pair("retry", ignore_term=False)
+        save_task(
+            session_id="sess-pgid-retry",
+            task_id="bg-exited-retry",
+            command="retry group",
+            description="retry group",
+            cwd=str(tmp_path),
+            pid=lead_r,
+            process_start_time=start_r,
+            process_group_id=pgid_r,
+            process_session_id=sid_r,
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-retry",
+            base_dir=tmp_path,
+        )
+        (tmp_path / "retry.release").write_text("go", encoding="utf-8")
+        spawned_procs[2].wait(timeout=5)
+        monkeypatch.setattr("backend.terminal.task_persistence._terminate_owned_process", lambda _task: False)
+        first_retry = cleanup_orphaned_tasks_for_conversation("conv-retry", base_dir=tmp_path)
+        assert len(first_retry) == 1 and first_retry[0].cleanup_pending is True
+        assert first_retry[0].cleanup_completed_at is None
+        assert is_process_alive(child_r) is True
+
+        monkeypatch.undo()
+        done_retry, stopped_retry, foreign_retry = reconcile_persisted_task(
+            "sess-pgid-retry",
+            "bg-exited-retry",
+            base_dir=tmp_path,
+        )
+        assert done_retry is not None and done_retry.cleanup_pending is False
+        assert done_retry.cleanup_completed_at is not None
+        assert stopped_retry is True and foreign_retry is False
+        assert wait_pid_gone(child_r) is True
+        again_retry, stopped_retry_2, _ = reconcile_persisted_task(
+            "sess-pgid-retry",
+            "bg-exited-retry",
+            base_dir=tmp_path,
+        )
+        assert again_retry is not None and stopped_retry_2 is False
+
+        # 3. Record missing persisted process_group_id must NOT blindly kill descendants and stays cleanup_pending=True.
+        lead_leg, start_leg, child_leg, _, _, _ = spawn_exited_leader_pair("legacy", ignore_term=False)
+        save_task(
+            session_id="sess-legacy-pgid",
+            task_id="bg-legacy-no-pgid",
+            command="legacy without pgid",
+            description="legacy",
+            cwd=str(tmp_path),
+            pid=lead_leg,
+            process_start_time=start_leg,
+            process_group_id=None,
+            process_session_id=None,
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-legacy",
+            base_dir=tmp_path,
+        )
+        (tmp_path / "legacy.release").write_text("go", encoding="utf-8")
+        spawned_procs[3].wait(timeout=5)
+        recovered_leg = cleanup_orphaned_tasks_for_conversation("conv-legacy", base_dir=tmp_path)
+        assert len(recovered_leg) == 1
+        assert recovered_leg[0].cleanup_pending is True
+        assert recovered_leg[0].cleanup_reason == "legacy_process_group_identity_unavailable"
+        assert recovered_leg[0].cleanup_completed_at is None
+        assert is_process_alive(child_leg) is True
+
+        # 4. Reused PID/PGID fence: unrelated new session-leader process group with mismatched start_time is untouched.
+        reused_ready = tmp_path / "reused.ready"
+        reused_child_ready = tmp_path / "reused.child_ready"
+        reused_script = tmp_path / "_reused_worker.py"
+        reused_script.write_text(
+            "\n".join(
+                [
+                    "import os, pathlib, subprocess, sys, time",
+                    "desc_script, ready_path, child_ready_path = (",
+                    "    sys.argv[1],",
+                    "    pathlib.Path(sys.argv[2]),",
+                    "    pathlib.Path(sys.argv[3]),",
+                    ")",
+                    "c = subprocess.Popen([sys.executable, desc_script, str(child_ready_path), '0'])",
+                    "d = time.monotonic() + 5.0",
+                    "while not child_ready_path.exists() and time.monotonic() < d:",
+                    "    time.sleep(0.01)",
+                    "ready_path.write_text(f'{os.getpid()},{c.pid}\\n', encoding='utf-8')",
+                    "time.sleep(60)",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        reused_proc = subprocess.Popen(
+            [sys.executable, str(reused_script), str(desc_script), str(reused_ready), str(reused_child_ready)],
+            start_new_session=True,
+        )
+        spawned_procs.append(reused_proc)
+        deadline = time.monotonic() + 5.0
+        while not reused_ready.exists() or not reused_ready.read_text(encoding="utf-8").endswith("\n"):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Reused PGID process did not start")
+            time.sleep(0.01)
+        reused_lead_pid, reused_child_pid = map(int, reused_ready.read_text(encoding="utf-8").strip().split(","))
+        tracked_pids.extend([reused_lead_pid, reused_child_pid])
+        reused_actual_start = get_process_start_time(reused_lead_pid)
+        assert reused_actual_start is not None
+        save_task(
+            session_id="sess-reused-pgid",
+            task_id="bg-reused-pgid",
+            command="stale reused pgid",
+            description="reused pgid",
+            cwd=str(tmp_path),
+            pid=reused_lead_pid,
+            process_start_time=reused_actual_start - 25.0,
+            process_group_id=reused_lead_pid,
+            process_session_id=reused_lead_pid,
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-reuse",
+            base_dir=tmp_path,
+        )
+        recovered_reuse = cleanup_orphaned_tasks_for_conversation("conv-reuse", base_dir=tmp_path)
+        assert len(recovered_reuse) == 1
+        assert recovered_reuse[0].status == "interrupted"
+        assert recovered_reuse[0].cleanup_pending is False
+        assert is_process_alive(reused_lead_pid) is True
+        assert is_process_alive(reused_child_pid) is True
+    finally:
+        for rel_name in ("a.release", "b.release", "retry.release", "legacy.release"):
+            (tmp_path / rel_name).write_text("go", encoding="utf-8")
+        for pid in tracked_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        for proc in spawned_procs:
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+
+
+def test_cleanup_orphaned_tasks_for_conversation_scales_without_rescanning_settled_history(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from dataclasses import asdict
+    from backend.runtime_paths import agent_runtime_root
+    import backend.terminal.task_persistence as task_persistence
+    from backend.terminal.task_persistence import PersistedTaskState, is_process_alive
+
+    tasks_root = agent_runtime_root(tmp_path) / "background_tasks"
+    tasks_root.mkdir(parents=True)
+    # Seed 1000 settled history files across 20 external session folders (50 each).
+    for bucket in range(20):
+        folder = tasks_root / f"r41-history-{bucket:05d}"
+        folder.mkdir()
+        for idx in range(50):
+            global_idx = bucket * 50 + idx
+            record = PersistedTaskState(
+                task_id=f"fixture-{global_idx}",
+                command="echo settled",
+                description="settled",
+                cwd=str(tmp_path),
+                pid=None,
+                started_at=10.0,
+                timeout_ms=1000,
+                status="interrupted",
+                conversation_id=f"unrelated-history-{global_idx % 20}",
+                owner_pid=None,
+                owner_start_time=None,
+                process_start_time=None,
+                cleanup_pending=False,
+                cleanup_reason="background_owner_exited",
+                cleanup_requested_at=11.0,
+                cleanup_completed_at=12.0,
+            )
+            (folder / f"fixture-{global_idx}.json").write_text(
+                json.dumps(asdict(record)),
+                encoding="utf-8",
+            )
+
+    orphan_a = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    orphan_b = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    foreign_live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    late_orphan = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        save_task(
+            session_id="sess-orphan-a",
+            task_id="bg-orphan-a",
+            command="sleep 60",
+            description="target orphan",
+            cwd=str(tmp_path),
+            pid=orphan_a.pid,
+            process_start_time=get_process_start_time(orphan_a.pid),
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+        save_task(
+            session_id="sess-orphan-b",
+            task_id="bg-orphan-b",
+            command="sleep 60",
+            description="other conv orphan",
+            cwd=str(tmp_path),
+            pid=orphan_b.pid,
+            process_start_time=get_process_start_time(orphan_b.pid),
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-b",
+            base_dir=tmp_path,
+        )
+        save_task(
+            session_id="sess-foreign-live",
+            task_id="bg-foreign-live",
+            command="sleep 60",
+            description="foreign live owner",
+            cwd=str(tmp_path),
+            pid=foreign_live.pid,
+            process_start_time=get_process_start_time(foreign_live.pid),
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+
+        # First run builds index over existing unindexed directories and reaps conv-a's orphan.
+        first_recovered = cleanup_orphaned_tasks_for_conversation("conv-a", base_dir=tmp_path)
+        assert [item.task_id for item in first_recovered] == ["bg-orphan-a"]
+        orphan_a.wait(timeout=10)
+        assert orphan_b.poll() is None
+        assert foreign_live.poll() is None
+
+        # Subsequent switches across conversations must NOT rescan or load any of the settled history files.
+        scanned_dirs: list[str] = []
+        loaded_pairs: list[tuple[str, str]] = []
+        real_scan = task_persistence._scan_session_active_tasks
+        real_load = task_persistence.load_task
+
+        def spy_scan(session_dir):
+            scanned_dirs.append(session_dir.name)
+            return real_scan(session_dir)
+
+        def spy_load(session_id: str, task_id: str, base_dir=None):
+            loaded_pairs.append((session_id, task_id))
+            return real_load(session_id, task_id, base_dir=base_dir)
+
+        monkeypatch.setattr(task_persistence, "_scan_session_active_tasks", spy_scan)
+        monkeypatch.setattr(task_persistence, "load_task", spy_load)
+
+        assert cleanup_orphaned_tasks_for_conversation("conv-other", base_dir=tmp_path) == []
+        # conv-a still has only foreign_live (owned by current alive process -> reconcile skipped after 1 load check or zero scan)
+        scanned_dirs.clear()
+        loaded_pairs.clear()
+        assert cleanup_orphaned_tasks_for_conversation("conv-other", base_dir=tmp_path) == []
+        assert scanned_dirs == []
+        assert loaded_pairs == []
+
+        # Switching to conv-a never scans any of the 20 settled history directories.
+        assert cleanup_orphaned_tasks_for_conversation("conv-a", base_dir=tmp_path) == []
+        assert scanned_dirs == []
+        assert loaded_pairs == [("sess-foreign-live", "bg-foreign-live")]
+
+        # Directly dropping a new orphan file bypassing save_task changes only that directory's mtime_ns;
+        # next recovery self-heals by scanning ONLY that 1 changed directory.
+        scanned_dirs.clear()
+        loaded_pairs.clear()
+        target_bucket = tasks_root / "r41-history-00000"
+        prev_mtime = target_bucket.stat().st_mtime_ns
+        late_record = PersistedTaskState(
+            task_id="bg-late-orphan",
+            command="sleep 60",
+            description="late orphan",
+            cwd=str(tmp_path),
+            pid=late_orphan.pid,
+            process_start_time=get_process_start_time(late_orphan.pid),
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            status="running",
+            conversation_id="conv-a",
+        )
+        (target_bucket / "bg-late-orphan.json").write_text(
+            json.dumps(asdict(late_record)),
+            encoding="utf-8",
+        )
+        if target_bucket.stat().st_mtime_ns == prev_mtime:
+            now_ns = time.time_ns()
+            os.utime(target_bucket, ns=(now_ns, max(now_ns, prev_mtime + 1_000_000)))
+
+        late_recovered = cleanup_orphaned_tasks_for_conversation("conv-a", base_dir=tmp_path)
+        assert [item.task_id for item in late_recovered] == ["bg-late-orphan"]
+        assert scanned_dirs == ["r41-history-00000"]
+        assert is_process_alive(late_orphan.pid) is False
+        assert orphan_b.poll() is None
+    finally:
+        for proc in (orphan_a, orphan_b, foreign_live, late_orphan):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)

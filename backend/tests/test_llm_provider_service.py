@@ -682,3 +682,126 @@ def test_live_model_refresh_preserves_manual_context_window_and_exposes_conflict
 
     result_other = asyncio.run(llm_provider_service.refresh_llm_models(req_other_endpoint, fetch_openai_models=discover_other))
     assert result_other["model_metadata"] == {}
+
+
+def test_provider_settings_and_discovery_reject_malformed_ipv6_and_embedded_credentials(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+    from backend.api import routes_llm
+    from backend.config import SettingsError, get_llm_settings_payload, save_llm_settings
+
+    save_llm_settings({
+        "provider": "custom",
+        "custom": {
+            "base_url": "https://valid-saved.example/v1",
+            "api_key": "valid-key",
+            "model": "valid-model",
+            "available_models": ["valid-model"],
+            "wire_api": "chat",
+        },
+        "openai": {
+            "base_url": "https://api.openai.com/v1",
+            "model": "gpt-5",
+            "available_models": ["gpt-5"],
+            "wire_api": "responses",
+        },
+        "anthropic": {
+            "base_url": "https://api.anthropic.com",
+            "model": "claude-sonnet-4-6",
+            "available_models": ["claude-sonnet-4-6"],
+        },
+    })
+    before = get_llm_settings_payload(include_api_keys=True)
+
+    called = False
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(routes_llm, "_fetch_openai_compatible_models", fail_if_called)
+    monkeypatch.setattr(routes_llm, "_fetch_anthropic_models", fail_if_called)
+
+    cases = [
+        ("http://[::1", "http:// or https://"),
+        ("http://[not-ipv6]/v1", "http:// or https://"),
+        ("https://[127.0.0.1]/v1", "http:// or https://"),
+        ("http://audit:fake@127.0.0.1:9123/v1", "embedded credentials"),
+        ("http://audit@127.0.0.1:9123/v1", "embedded credentials"),
+        ("http://:fake@127.0.0.1:9123/v1", "embedded credentials"),
+        ("http://@127.0.0.1:9123/v1", "embedded credentials"),
+    ]
+    for bad_url, error_fragment in cases:
+        for provider_name, extra in (
+            ("custom", {"wire_api": "chat"}),
+            ("openai", {"wire_api": "responses"}),
+            ("anthropic", {}),
+        ):
+            section_payload = {
+                "base_url": bad_url,
+                "model": "valid-model",
+                "available_models": ["valid-model"],
+                **extra,
+            }
+            with pytest.raises(SettingsError, match=error_fragment):
+                save_llm_settings({"provider": provider_name, provider_name: section_payload})
+            assert get_llm_settings_payload(include_api_keys=True) == before
+
+            req = LLMSettingsUpdateRequest.model_validate({
+                "provider": provider_name,
+                "confirm_sensitive_change": True,
+                provider_name: section_payload,
+            })
+            with pytest.raises(HTTPException) as put_exc:
+                asyncio.run(routes_llm.update_llm_settings_api(req))
+            assert put_exc.value.status_code == 400
+            assert error_fragment in str(put_exc.value.detail)
+            assert get_llm_settings_payload(include_api_keys=True) == before
+
+            discovery = asyncio.run(llm_provider_service.refresh_llm_models(
+                req,
+                fetch_openai_models=fail_if_called,
+                fetch_anthropic_models=fail_if_called,
+            ))
+            assert discovery["source"] == "manual"
+            assert discovery["failure_kind"] == "configuration_error"
+            assert discovery["retryable"] is False
+            assert error_fragment in str(discovery.get("message") or "")
+
+            api_discovery = asyncio.run(routes_llm.refresh_llm_models_api(req))
+            assert api_discovery.source == "manual"
+            assert api_discovery.failure_kind == "configuration_error"
+            assert api_discovery.retryable is False
+            assert not called
+
+    # Positive controls: bracketed IPv6 and path '@' remain permitted.
+    async def ok_openai(*_args, **_kwargs):
+        return ["local-model"]
+
+    monkeypatch.setattr(routes_llm, "_fetch_openai_compatible_models", ok_openai)
+    for good_url in ("http://[::1]:9123/v1", "https://example.com/@org/v1"):
+        saved = save_llm_settings({
+            "provider": "custom",
+            "custom": {
+                "base_url": good_url,
+                "model": "local-model",
+                "available_models": ["local-model"],
+                "wire_api": "chat",
+            },
+        })
+        assert saved["custom"]["base_url"] == good_url
+        req_good = LLMSettingsUpdateRequest.model_validate({
+            "provider": "custom",
+            "custom": {
+                "base_url": good_url,
+                "model": "local-model",
+                "available_models": ["local-model"],
+                "wire_api": "chat",
+            },
+        })
+        good_refresh = asyncio.run(routes_llm.refresh_llm_models_api(req_good))
+        assert good_refresh.source == "live"
+        assert good_refresh.models == ["local-model"]

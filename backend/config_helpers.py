@@ -27,6 +27,7 @@ from urllib.parse import (
     urlsplit,
     urlunsplit,
 )
+import ipaddress
 import json
 import os
 import threading
@@ -216,15 +217,23 @@ def _normalized_provider_base_url(
     raw = str(base_url or "").strip()
     if not raw:
         return ""
-    parsed = urlsplit(raw)
-    if parsed.scheme and parsed.netloc:
-        path = parsed.path.rstrip("/")
+    try:
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme
+        netloc = parsed.netloc
+        path_value = parsed.path
+    except ValueError:
+        scheme = ""
+        netloc = ""
+        path_value = ""
+    if scheme and netloc:
+        path = path_value.rstrip("/")
         if collapse_root_v1 and path.lower() in {"", "/v1"}:
             path = ""
         return urlunsplit(
             (
-                parsed.scheme.lower(),
-                parsed.netloc.lower(),
+                scheme.lower(),
+                netloc.lower(),
                 path,
                 "",
                 "",
@@ -254,8 +263,12 @@ def _provider_key_scope(base_url: str) -> str:
 def _legacy_provider_key_scope(base_url: str) -> str:
     """Reproduce the pre-normalization scope for transparent migration."""
 
-    parsed = urlsplit(str(base_url or "").strip())
-    identity = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+    raw = str(base_url or "").strip()
+    try:
+        parsed = urlsplit(raw)
+        identity = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{parsed.path.rstrip('/')}"
+    except ValueError:
+        identity = raw.split("#", 1)[0].split("?", 1)[0].rstrip("/").lower()
     if not identity.strip(":/"):
         return ""
     import hashlib
@@ -270,7 +283,15 @@ def _provider_key_base_url_candidates(base_url: str) -> tuple[str, ...]:
     if not raw:
         return ()
     exact = _normalized_provider_base_url(raw, collapse_root_v1=False)
-    parsed = urlsplit(exact)
+    try:
+        parsed = urlsplit(exact)
+        scheme = parsed.scheme
+        netloc = parsed.netloc
+        path_lower = parsed.path.lower()
+    except ValueError:
+        scheme = ""
+        netloc = ""
+        path_lower = ""
     candidates: list[str] = []
 
     def append(value: str) -> None:
@@ -278,8 +299,8 @@ def _provider_key_base_url_candidates(base_url: str) -> tuple[str, ...]:
         if normalized and normalized not in candidates:
             candidates.append(normalized)
 
-    if parsed.scheme and parsed.netloc and parsed.path.lower() in {"", "/v1"}:
-        origin = urlunsplit((parsed.scheme, parsed.netloc, "", "", ""))
+    if scheme and netloc and path_lower in {"", "/v1"}:
+        origin = urlunsplit((scheme, netloc, "", "", ""))
         append(origin)
         append(f"{origin}/v1")
     else:
@@ -1692,9 +1713,26 @@ def validate_provider_base_url(
         return ""
     if any(ch.isspace() or ord(ch) < 32 for ch in raw):
         raise SettingsError(f"{field_name} must be a valid http:// or https:// URL with a host.")
-    parts = urlsplit(raw)
-    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname or not parts.netloc:
+    try:
+        parts = urlsplit(raw)
+        scheme = parts.scheme.lower()
+        netloc = parts.netloc
+        hostname = parts.hostname
+        username = parts.username
+        password = parts.password
+    except ValueError as exc:
+        raise SettingsError(f"{field_name} must be a valid http:// or https:// URL with a host.") from exc
+    if scheme not in {"http", "https"} or not hostname or not netloc:
         raise SettingsError(f"{field_name} must be a valid http:// or https:// URL with a host.")
+    if username is not None or password is not None or "@" in netloc:
+        raise SettingsError(f"{field_name} must not contain embedded credentials (username or password).")
+    if netloc.startswith("["):
+        try:
+            addr = ipaddress.ip_address(hostname.split("%", 1)[0])
+        except ValueError as exc:
+            raise SettingsError(f"{field_name} must be a valid http:// or https:// URL with a host.") from exc
+        if addr.version != 6:
+            raise SettingsError(f"{field_name} must be a valid http:// or https:// URL with a host.")
     try:
         _ = parts.port
     except ValueError as exc:
@@ -1707,7 +1745,10 @@ def _normalize_openai_base_url(base_url: str) -> str:
     if not base_url:
         return base_url
 
-    parts = urlsplit(base_url)
+    try:
+        parts = urlsplit(base_url)
+    except ValueError:
+        return base_url
     path = parts.path.rstrip("/")
     if path:
         return urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
