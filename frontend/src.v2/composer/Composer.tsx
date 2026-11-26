@@ -215,7 +215,15 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
   const commentState = useSyncExternalStore(subscribeDiffComments, () => readDiffCommentState(commentScope));
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const editorKeyRef = useRef(editorKey);
+  editorKeyRef.current = editorKey;
+  const historyScope = useMemo(
+    () => ({ conversationId, workspaceRoot: workingDirectory }),
+    [conversationId, workingDirectory],
+  );
   const inputSelectionRef = useRef<ComposerSelection>({ start: draft.length, end: draft.length });
+  const historyReturnOwnerRef = useRef<string | null>(null);
+  const historyReturnSelectionRef = useRef<ComposerSelection | null>(null);
   const [selectionRequest, setSelectionRequest] = useState<ComposerSelection>();
   const [referenceInsertion, setReferenceInsertion] = useState<{ owner: string; request: ComposerReferenceInsertion }>();
   const inlineReferences = useMemo(() => [...selectedMentions.filter((reference): reference is Exclude<typeof reference, { kind: "browser_annotation" }> => reference.kind !== "browser_annotation"),
@@ -252,6 +260,8 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     historyCursorRef.current = -1;
     historySavedDraftRef.current = "";
     historySavedDocumentRef.current = undefined;
+    historyReturnOwnerRef.current = null;
+    historyReturnSelectionRef.current = null;
     setHistoryOpen(false);
     setSelectionRequest(undefined);
     setReferenceInsertion(undefined);
@@ -374,14 +384,53 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
   const commandModeActive = Boolean(activeSlashCommand && !slashPanelOpen);
 
   const openPromptHistory = useCallback(() => {
+    historyReturnOwnerRef.current = editorKeyRef.current;
+    const currentDraftLength = useAppStore.getState().draft.length;
+    historyReturnSelectionRef.current = inputSelectionRef.current
+      ? {
+          start: Math.min(inputSelectionRef.current.start, currentDraftLength),
+          end: Math.min(inputSelectionRef.current.end, currentDraftLength),
+        }
+      : { start: currentDraftLength, end: currentDraftLength };
     setReviewOwner(owner => owner ? { ...owner, dismissed: true } : undefined);
     closeSlashPanel();
     closeMentionPanel();
     setSkillPanelOpen(false);
     setMenuFilter("");
-    setHistoryItems(readPromptHistory(workingDirectory));
+    setHistoryItems(readPromptHistory(historyScope));
     setHistoryOpen(true);
-  }, [closeMentionPanel, closeSlashPanel, workingDirectory]);
+  }, [closeMentionPanel, closeSlashPanel, historyScope]);
+
+  const closePromptHistory = useCallback((restoreFocus = false) => {
+    setHistoryOpen(false);
+    const returnOwner = historyReturnOwnerRef.current;
+    const returnSelection = historyReturnSelectionRef.current;
+    historyReturnOwnerRef.current = null;
+    historyReturnSelectionRef.current = null;
+    if (!restoreFocus || returnOwner !== editorKeyRef.current) return;
+    const state = useAppStore.getState();
+    if (
+      state.pendingApproval
+      || state.pendingAskUser
+      || state.pendingDiffReview
+      || state.settingsOpen
+      || state.commandPaletteOpen
+      || hasBlockingComposerPrompt(state)
+    ) {
+      return;
+    }
+    const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+    const focusInOverlayOrDetached = !activeEl
+      || activeEl === document.body
+      || activeEl === document.documentElement
+      || (activeEl instanceof Element && Boolean(activeEl.closest(".prompt-history-overlay")))
+      || (activeEl instanceof Node && Boolean(containerRef.current?.contains(activeEl)));
+    if (!focusInOverlayOrDetached) return;
+    const maxOffset = state.draft.length;
+    const start = returnSelection ? Math.min(returnSelection.start, maxOffset) : maxOffset;
+    const end = returnSelection ? Math.min(returnSelection.end, maxOffset) : maxOffset;
+    setSelectionRequest({ start, end });
+  }, []);
 
   useEffect(() => {
     window.addEventListener("composer:history-search", openPromptHistory);
@@ -390,7 +439,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
 
   const recallHistory = useCallback(
     (direction: "up" | "down"): string | { value: string; document?: RichComposerDocument } | null => {
-      const items = readPromptHistory(workingDirectory);
+      const items = readPromptHistory(historyScope);
       if (items.length === 0) return null;
       const cursor = historyCursorRef.current;
       if (direction === "up") {
@@ -409,7 +458,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       historyCursorRef.current = next;
       return next === -1 ? { value: historySavedDraftRef.current, document: historySavedDocumentRef.current } : items[next];
     },
-    [workingDirectory],
+    [historyScope],
   );
 
   const escapeInterrupt = useCallback((): boolean => {
@@ -605,7 +654,6 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     const originalView = { ...state, activeConversationDraftId: draftId, conversationId: originalOwner, workingDirectory: workspace };
     if (sameOwner && (draftId || workspaceRootsEqual(state.workingDirectory, workspace))
       && composerFingerprint(originalView, readDiffCommentState(getDiffCommentScope(currentOwner || draftId, workspace)).comments, command) === fingerprint) {
-      if (historyContent?.trim()) appendPromptHistory(workspace, historyContent);
       resetComposer();
       // Materializing a blank conversation adopts the submitted composer into
       // its workbench before the user_message is sent. Once the transport has
@@ -914,6 +962,32 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
         draftRetained = true;
       }
     };
+    let historyRecorded = false;
+    const recordSubmittedPromptHistory = (allowFallbackScope = false) => {
+      if (historyRecorded || !finalContent.trim()) return;
+      const currentState = useAppStore.getState();
+      const draftContext = capturedDraft.draftId ? currentState.conversationDrafts[capturedDraft.draftId] : undefined;
+      const resolvedOwner = String(
+        admittedConversationId
+        || draftContext?.conversationId
+        || conversationAtSend
+        || "",
+      ).trim();
+      if (!resolvedOwner && !allowFallbackScope) return;
+      const ownerConversation = resolvedOwner
+        ? currentState.conversations.find((item) => item.id === resolvedOwner)
+        : undefined;
+      const resolvedWorkspace =
+        ownerConversation?.workspaceRoot
+        || (resolvedOwner && currentState.conversationId === resolvedOwner ? currentState.workingDirectory : "")
+        || draftContext?.executionCwd
+        || workspaceAtSend;
+      historyRecorded = true;
+      appendPromptHistory(
+        { conversationId: resolvedOwner || null, workspaceRoot: resolvedWorkspace },
+        finalContent,
+      );
+    };
     let sent = false;
     try { sent = await sendUserMessage(finalContent, readyAttachments, {
       attachmentRefs,
@@ -946,6 +1020,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       onSubmitted: () => {
         locallySubmitted = true;
         if (!draftClaim) consumeDraft();
+        recordSubmittedPromptHistory(false);
         clearPreparingMessage();
         completeSubmission(editorKey, submittedOperation);
       },
@@ -964,6 +1039,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       });
     }
     if (!sent) return;
+    recordSubmittedPromptHistory(true);
     completeRetainedInputEdit(submittedUserMessageId);
     if (accepted.result?.data?.native_completion === "completed") {
       clearSubmittedInput(capturedComposer.draft, conversationAtSend, workspaceAtSend, capturedDraft.command, admittedConversationId, capturedDraft.draftId);
@@ -1033,11 +1109,11 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     setReferenceInsertion(undefined);
     if (reviewOwner && v !== reviewOwner.input) setReviewOwner(undefined);
     if (guardianApprovalOwner && v !== guardianApprovalOwner.input) setGuardianApprovalOwner(undefined);
-    if (historyOpen) setHistoryOpen(false);
+    if (historyOpen) closePromptHistory(false);
     // Reset the history-recall cursor whenever the draft changes for a reason
     // other than a recall fill, so the next ArrowUp starts from the live draft.
     if (historyCursorRef.current !== -1 && v !== historySavedDraftRef.current) {
-      const items = readPromptHistory(workingDirectory);
+      const items = readPromptHistory(historyScope);
       if (v !== items[historyCursorRef.current]) historyCursorRef.current = -1;
     }
     if (rich) {
@@ -1336,14 +1412,15 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
         open={historyOpen && !hasPendingApproval}
         items={historyItems}
         placement={minimal ? "below" : "above"}
-        onClose={() => setHistoryOpen(false)}
+        onClose={() => closePromptHistory(true)}
         onSelect={(prompt) => {
+          closePromptHistory(false);
           const selection = { start: prompt.length, end: prompt.length };
           handleChange(prompt, selection);
           setSelectionRequest(selection);
         }}
         onClear={() => {
-          clearPromptHistory(workingDirectory);
+          clearPromptHistory(historyScope);
           setHistoryItems([]);
         }}
       />

@@ -5,6 +5,7 @@ import {
   PROMPT_HISTORY_LIMIT,
   appendPromptHistory,
   clearPromptHistory,
+  promptHistoryScopeKey,
   promptHistoryWorkspaceKey,
   readPromptHistory,
 } from "./prompt-history";
@@ -34,5 +35,30 @@ describe("prompt history", () => {
   it("normalizes Windows workspace keys case-insensitively", () => {
     expect(promptHistoryWorkspaceKey("C:\\Desktop\\MiniCode"))
       .toBe(promptHistoryWorkspaceKey("c:/desktop/minicode/"));
+  });
+
+  it("isolates read, append, and clear per conversation within the same workspace and falls back when unowned", () => {
+    const scopeA = { conversationId: "conv-A", workspaceRoot: "C:\\Project" };
+    const scopeAWorktree = { conversationId: "conv-A", workspaceRoot: "C:\\Project\\.minicode\\worktrees\\conv_a" };
+    const scopeB = { conversationId: "conv-B", workspaceRoot: "C:\\Project" };
+    const draftScope = { conversationId: null, workspaceRoot: "C:\\Project" };
+    const globalScope = { conversationId: "", workspaceRoot: "" };
+
+    expect(promptHistoryScopeKey(scopeA)).toBe("conv:conv-A");
+    expect(promptHistoryScopeKey(scopeAWorktree)).toBe("conv:conv-A");
+    expect(promptHistoryScopeKey(scopeB)).toBe("conv:conv-B");
+    expect(promptHistoryScopeKey(draftScope)).toBe(promptHistoryWorkspaceKey("C:\\Project"));
+    expect(promptHistoryScopeKey(globalScope)).toBe("global");
+
+    appendPromptHistory(scopeA, "prompt from A");
+    appendPromptHistory(scopeB, "prompt from B");
+    expect(readPromptHistory(scopeA)).toEqual(["prompt from A"]);
+    expect(readPromptHistory(scopeAWorktree)).toEqual(["prompt from A"]);
+    expect(readPromptHistory(scopeB)).toEqual(["prompt from B"]);
+    expect(readPromptHistory(draftScope)).toEqual([]);
+
+    clearPromptHistory(scopeB);
+    expect(readPromptHistory(scopeB)).toEqual([]);
+    expect(readPromptHistory(scopeA)).toEqual(["prompt from A"]);
   });
 });

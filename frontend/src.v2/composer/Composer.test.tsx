@@ -135,7 +135,7 @@ beforeEach(() => useAppStore.setState({ composerPlainTextMode: true }));
 vi.mock("./RichComposerEditor", async () => ({ RichComposerEditor: (await import("../../test/literal-composer-editor")).LiteralComposerEditor }));
 
 import { Composer } from "./Composer";
-import { appendPromptHistory } from "./prompt-history";
+import { appendPromptHistory, readPromptHistory } from "./prompt-history";
 
 const originalGetAnimations = Object.getOwnPropertyDescriptor(Element.prototype, "getAnimations");
 
@@ -1265,7 +1265,7 @@ describe("Composer goal bar", () => {
 
   it("opens workspace prompt history from the global Ctrl+R event and restores a prompt", async () => {
     const workspace = "C:\\Desktop\\MiniCode";
-    appendPromptHistory(workspace, "inspect the queue ordering");
+    appendPromptHistory({ conversationId: "conv-history", workspaceRoot: workspace }, "inspect the queue ordering");
     useAppStore.setState({
       conversationId: "conv-history",
       workingDirectory: workspace,
@@ -1365,5 +1365,97 @@ describe("Composer goal bar", () => {
       message_id: "assistant-running",
     }, "interrupt", { silent: true });
     expect(useAppStore.getState().isStreaming).toBe(true);
+  });
+
+  it("records the first prompt of a projectless new chat under its materialized conversation instead of global, even across owner switches", async () => {
+    localStorage.clear();
+    const originalMaterialize = useAppStore.getState().materializeConversationDraft;
+    let resolveMaterialize!: (id: string | null) => void;
+    const materializeMock = vi.fn(() => new Promise<string | null>((resolve) => {
+      resolveMaterialize = resolve;
+    }));
+    let finishAdmission!: (sent: boolean) => void;
+    let capturedOptions: SendChatMessageOptions | undefined;
+    mocks.sendChatMessage.mockImplementationOnce(
+      (options: SendChatMessageOptions) => new Promise<boolean>((resolve) => {
+        capturedOptions = options;
+        finishAdmission = resolve;
+      }),
+    );
+
+    useAppStore.setState({
+      conversationId: null,
+      activeConversationDraftId: null,
+      workingDirectory: "",
+      appMode: "chat",
+      draft: "FIRST_PROJECTLESS_PROMPT",
+      currentModel: "gpt-5",
+      isConnected: true,
+      isStreaming: false,
+      slashPanelOpen: false,
+      mentionPanelOpen: false,
+      attachments: [],
+      selectedSkills: [],
+      conversations: [],
+      materializeConversationDraft: materializeMock,
+    });
+
+    try {
+      render(<Composer />);
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(materializeMock).toHaveBeenCalledTimes(1));
+
+      // Before materialization resolves (onPreparing has already consumed the draft), nothing is written to global.
+      expect(readPromptHistory("")).toEqual([]);
+
+      // User switches to another chat B while materialization & admission are in flight.
+      act(() => {
+        useAppStore.setState({
+          conversationId: "conv-other",
+          workingDirectory: "/tmp/other-project",
+          conversations: [
+            { id: "conv-mat-1", title: "Materialized", workspaceRoot: "/tmp/mat-ws", updatedAt: "now" },
+            { id: "conv-other", title: "Other", workspaceRoot: "/tmp/other-project", updatedAt: "now" },
+          ],
+        });
+      });
+
+      await act(async () => { resolveMaterialize("conv-mat-1"); });
+      await waitFor(() => expect(capturedOptions).toBeTruthy());
+
+      capturedOptions!.onSubmitted?.();
+      capturedOptions!.onAdmission?.({ type: "command.result", level: "success", message: "", data: { conversation_id: "conv-mat-1" } } as unknown as CommandResultEvent);
+      await act(async () => { finishAdmission(true); });
+
+      expect(readPromptHistory("")).toEqual([]);
+      expect(readPromptHistory({ conversationId: "conv-other", workspaceRoot: "/tmp/other-project" })).toEqual([]);
+      expect(readPromptHistory({ conversationId: "conv-mat-1", workspaceRoot: "/tmp/mat-ws" })).toEqual(["FIRST_PROJECTLESS_PROMPT"]);
+      expect(readPromptHistory({ conversationId: "conv-mat-1", workspaceRoot: "" })).toEqual(["FIRST_PROJECTLESS_PROMPT"]);
+
+      // Rejected submission must not write prompt history.
+      materializeMock.mockResolvedValueOnce("conv-mat-2");
+      mocks.sendChatMessage.mockImplementationOnce(async (options: SendChatMessageOptions) => {
+        options.onRejected?.("network rejected");
+        return false;
+      });
+      act(() => {
+        useAppStore.setState({
+          conversationId: null,
+          activeConversationDraftId: null,
+          conversationDrafts: {},
+          homeConversationDraftIds: {},
+          workspaceComposerDrafts: {},
+          workingDirectory: "",
+          currentModel: "gpt-5",
+          draft: "FAILED_FIRST_PROMPT",
+        });
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(mocks.sendChatMessage).toHaveBeenCalledTimes(2));
+      expect(readPromptHistory("")).toEqual([]);
+      expect(readPromptHistory({ conversationId: "conv-mat-2", workspaceRoot: "" })).toEqual([]);
+    } finally {
+      useAppStore.setState({ materializeConversationDraft: originalMaterialize });
+    }
   });
 });

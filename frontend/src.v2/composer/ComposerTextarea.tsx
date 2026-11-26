@@ -181,7 +181,13 @@ export const ComposerTextarea = ({
   };
 
   const handleKeyDown = (e: KeyboardEvent | React.KeyboardEvent) => {
-    if (composingRef.current || ("nativeEvent" in e ? e.nativeEvent.isComposing : e.isComposing) || e.keyCode === 229) return;
+    const isComposingEvent = Boolean(
+      composingRef.current
+      || ("nativeEvent" in e ? e.nativeEvent.isComposing : e.isComposing)
+      || (e as unknown as { isComposing?: boolean }).isComposing
+      || e.keyCode === 229,
+    );
+    if (isComposingEvent) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "r") {
       e.preventDefault();
       e.stopPropagation();
@@ -204,9 +210,12 @@ export const ComposerTextarea = ({
       }
     }
     // ArrowUp/ArrowDown prompt-history recall. Only when the caret is on the
-    // first/last line so arrows still navigate multi-line text; skipped during
-    // IME composition.
-    if ((e.key === "ArrowUp" || e.key === "ArrowDown") && onRecallHistory) {
+    // first/last line without modifier keys or active IME composition.
+    if (
+      (e.key === "ArrowUp" || e.key === "ArrowDown")
+      && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
+      && onRecallHistory
+    ) {
       const el = ref.current!;
       const caret = el.selectionStart;
       const collapsed = caret === el.selectionEnd;
