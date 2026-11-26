@@ -944,7 +944,9 @@ def _granted_path_allows_operation(context: PermissionContext, path: str, operat
 
     return permission_profile_allows_path(
         context.additional_permissions, path,
-        cwd=Path(context.workspace_root), workspace_root=context.workspace_root,
+        cwd=Path(context.workspace_root) if context.workspace_root is not None else None,
+        workspace_root=context.workspace_root,
+        environment_scope=context.environment_scope,
         write=operation == "write",
     )
 
@@ -2127,7 +2129,7 @@ class PermissionChecker:
                              and (context is None or context.allow_unsandboxed_commands))
                             or (tool_name in {"run_command", "apply_patch"}
                                 and context is not None
-                                and context.workspace_root is not None
+                                and (context.workspace_root is not None or context.environment_scope is not None)
                                 and _granted_path_allows_operation(context, str(file_path), operation))
                         ),
                     )

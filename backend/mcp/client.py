@@ -1002,6 +1002,8 @@ class MCPClient:
         self._app_borrowers = 0
         self._app_close_requested = False
         self._disconnect_notified = False
+        self._disconnect_error: BaseException | None = None
+        self._disconnect_drained_tasks: set[asyncio.Task[Any]] = set()
         self._cleanup_pending = False
         self._cleanup_reason = ""
         self._cleanup_requested_at: float | None = None
@@ -1012,6 +1014,7 @@ class MCPClient:
         self._http_get_session_id: Callable[[], str | None] | None = None
         self._http_expired_generations: set[int] = set()
         self._http_404_requests: set[tuple[int, Any]] = set()
+        self._http_error_responses: dict[tuple[int, Any], str] = {}
         self._http_dispatched_requests: set[tuple[int, Any]] = set()
         self._http_counted_inflight: set[tuple[int, Any]] = set()
         self._http_inflight_post_counts: dict[int, int] = {}
@@ -1082,6 +1085,7 @@ class MCPClient:
 
     async def _start_sdk_lifecycle(self, *, timeout: float) -> None:
         self._loop = asyncio.get_running_loop()
+        self._disconnect_error = None
         ready: asyncio.Future[None] = self._loop.create_future()
         self._close_event = asyncio.Event()
         self._pending_http_generation = (
@@ -1198,6 +1202,7 @@ class MCPClient:
                 raise
             else:
                 self._connected = False
+                self._disconnect_error = mapped
                 logger.warning("[MCP:%s] session ended: %s", self.server_name, mapped)
                 await self._notify_disconnect()
         finally:
@@ -1221,12 +1226,8 @@ class MCPClient:
         return True
 
     @staticmethod
-    def _extract_session_post_request_id(request: Any) -> Any:
-        if (
-            request is None
-            or request.method.upper() != "POST"
-            or not bool(request.headers.get("mcp-session-id"))
-        ):
+    def _extract_post_request_id(request: Any) -> Any:
+        if request is None or request.method.upper() != "POST":
             return None
         try:
             payload = json.loads(request.content)
@@ -1241,6 +1242,12 @@ class MCPClient:
             except ValueError:
                 return rid
         return rid
+
+    @staticmethod
+    def _extract_session_post_request_id(request: Any) -> Any:
+        if request is None or not bool(request.headers.get("mcp-session-id")):
+            return None
+        return MCPClient._extract_post_request_id(request)
 
     def _wrap_http_client_factory(
         self,
@@ -1266,6 +1273,7 @@ class MCPClient:
 
                 async def _observe_http_response(response: httpx.Response) -> None:
                     rid = self._extract_session_post_request_id(response.request)
+                    post_rid = rid if rid is not None else self._extract_post_request_id(response.request)
                     if response.status_code == 404 and (
                         response.request is not None
                         and response.request.method.upper() == "POST"
@@ -1274,6 +1282,37 @@ class MCPClient:
                         self._http_expired_generations.add(generation)
                         if rid is not None:
                             self._http_404_requests.add((generation, rid))
+                    elif (
+                        post_rid is not None
+                        and response.status_code >= 400
+                        and response.status_code not in {401, 403, 404}
+                    ):
+                        summary = f"HTTP {response.status_code}"
+                        reason = str(response.reason_phrase or "").strip()
+                        if reason:
+                            summary = f"{summary} {reason}"
+                        chunks: list[bytes] = []
+                        total = 0
+                        with suppress(Exception):
+                            async for chunk in response.aiter_bytes():
+                                if not chunk:
+                                    continue
+                                remaining = 2048 - total
+                                if remaining <= 0:
+                                    break
+                                chunks.append(chunk[:remaining])
+                                total += min(len(chunk), remaining)
+                                if total >= 2048:
+                                    break
+                        if chunks:
+                            body_text = sanitize_untrusted_unicode(
+                                b"".join(chunks).decode("utf-8", errors="replace").strip()
+                            )
+                            if len(body_text) > 512:
+                                body_text = body_text[:512] + "..."
+                            if body_text:
+                                summary = f"{summary}: {body_text}"
+                        self._http_error_responses[(generation, post_rid)] = summary
                     if rid is not None:
                         key = (generation, rid)
                         if key in self._http_counted_inflight:
@@ -1666,7 +1705,35 @@ class MCPClient:
             finally:
                 self._http_recovering = False
 
-    async def _request(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _format_dispatched_transport_error(
+        self,
+        *,
+        generation: int | None = None,
+        request_id: Any = None,
+        fallback_error: BaseException | None = None,
+    ) -> ConnectionError:
+        key = (generation, request_id) if generation is not None and request_id is not None else None
+        http_summary = self._http_error_responses.get(key) if key is not None else None
+        detail = http_summary or (str(fallback_error).strip() if fallback_error is not None else "")
+        if not detail:
+            detail = f"MCP server '{self.server_name}' disconnected during request"
+        dispatched = key is not None and (
+            key in self._http_dispatched_requests or key in self._http_error_responses
+        )
+        if dispatched:
+            detail = (
+                f"{detail}. The request was already dispatched to the server, "
+                "so its execution outcome and side effects are unknown and it was not automatically retried."
+            )
+        return ConnectionError(detail)
+
+    async def _request(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        request_meta_sink: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         task = asyncio.current_task()
         self._active_request_tasks.add(task)
         try:
@@ -1688,6 +1755,9 @@ class MCPClient:
                         )
                     timeout_override = remaining
                 id_sink: list[Any] = []
+                if request_meta_sink is not None:
+                    request_meta_sink["generation"] = generation
+                    request_meta_sink["id_sink"] = id_sink
                 sink_token = _current_request_id_sink.set(id_sink)
                 try:
                     return await self._send_request(method, params, timeout_override=timeout_override)
@@ -1718,6 +1788,21 @@ class MCPClient:
                         )
                         if (confirmed_404 or never_dispatched) and self._connected:
                             continue
+                    if (
+                        self._transport == MCPTransport.HTTP
+                        and not self._closing
+                        and not isinstance(exc, MCPAuthenticationError)
+                        and self._is_http_connection_close_error(exc)
+                        and (
+                            (request_id is not None and (generation, request_id) in self._http_error_responses)
+                            or self._disconnect_error is not None
+                        )
+                    ):
+                        raise self._format_dispatched_transport_error(
+                            generation=generation,
+                            request_id=request_id,
+                            fallback_error=self._disconnect_error or exc,
+                        ) from exc
                     raise
                 finally:
                     _current_request_id_sink.reset(sink_token)
@@ -1983,14 +2068,17 @@ class MCPClient:
         request_task: asyncio.Task[dict[str, Any]] | None = None
         cancel_task: asyncio.Task[bool] | None = None
         owner_token = _request_owner.set(dict(request_owner) if request_owner else None)
+        cancel_event = (
+            request_owner.get("cancel_event")
+            if isinstance(request_owner, dict)
+            else None
+        )
+        attempt_meta: dict[str, Any] = {}
         try:
             try:
-                cancel_event = (
-                    request_owner.get("cancel_event")
-                    if isinstance(request_owner, dict)
-                    else None
+                request_task = asyncio.create_task(
+                    self._request("tools/call", params, request_meta_sink=attempt_meta)
                 )
-                request_task = asyncio.create_task(self._request("tools/call", params))
                 self._active_request_tasks.add(request_task)
                 if request_owner is not None and request_owner.get("mcp_app_invocation_id"):
                     self._app_request_tasks.add(request_task)
@@ -2018,6 +2106,21 @@ class MCPClient:
                 else:
                     result = await request_task
             except asyncio.CancelledError:
+                current_task = asyncio.current_task()
+                outer_cancelled = current_task is not None and current_task.cancelling() > 0
+                user_cancelled = isinstance(cancel_event, asyncio.Event) and cancel_event.is_set()
+                gen = attempt_meta.get("generation")
+                id_sink = attempt_meta.get("id_sink") or ()
+                rid = id_sink[-1] if id_sink else None
+                has_http_error = gen is not None and rid is not None and (gen, rid) in self._http_error_responses
+                if not outer_cancelled and not user_cancelled and (self._disconnect_error is not None or has_http_error):
+                    return self._tool_exception(
+                        self._format_dispatched_transport_error(
+                            generation=gen,
+                            request_id=rid,
+                            fallback_error=self._disconnect_error,
+                        )
+                    )
                 raise
             except Exception as exc:
                 return self._tool_exception(exc)
@@ -2073,30 +2176,51 @@ class MCPClient:
         )
         request_task: asyncio.Task[Any] | None = None
         cancel_task: asyncio.Task[bool] | None = None
+        current_task = asyncio.current_task()
         try:
-            if isinstance(cancel_event, asyncio.Event):
-                request_task = asyncio.create_task(operation())
-                self._active_request_tasks.add(request_task)
-                if effective_owner is not None and effective_owner.get("mcp_app_invocation_id"):
-                    self._app_request_tasks.add(request_task)
-                    request_task.add_done_callback(self._app_request_tasks.discard)
-                request_task.add_done_callback(self._active_request_tasks.discard)
-                request_task.add_done_callback(lambda _task: self._active_tool_request_owners.pop(owner_key, None))
-                cancel_task = asyncio.create_task(cancel_event.wait())
-                done, _ = await asyncio.wait(
-                    {request_task, cancel_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                if cancel_task in done and cancel_event.is_set():
-                    await cancel_and_drain(
-                        [request_task],
-                        timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
-                        label=f"MCP resource request {self.server_name}/{operation_label}",
+            try:
+                if isinstance(cancel_event, asyncio.Event):
+                    request_task = asyncio.create_task(operation())
+                    self._active_request_tasks.add(request_task)
+                    if effective_owner is not None and effective_owner.get("mcp_app_invocation_id"):
+                        self._app_request_tasks.add(request_task)
+                        request_task.add_done_callback(self._app_request_tasks.discard)
+                    request_task.add_done_callback(self._active_request_tasks.discard)
+                    request_task.add_done_callback(lambda _task: self._active_tool_request_owners.pop(owner_key, None))
+                    cancel_task = asyncio.create_task(cancel_event.wait())
+                    done, _ = await asyncio.wait(
+                        {request_task, cancel_task},
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                    raise asyncio.CancelledError
-                return request_task.result()
-            return await operation()
+                    if cancel_task in done and cancel_event.is_set():
+                        await cancel_and_drain(
+                            [request_task],
+                            timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,
+                            label=f"MCP resource request {self.server_name}/{operation_label}",
+                        )
+                        raise asyncio.CancelledError
+                    return request_task.result()
+                return await operation()
+            except asyncio.CancelledError:
+                user_cancelled = isinstance(cancel_event, asyncio.Event) and cancel_event.is_set()
+                drained_by_disconnect = (
+                    current_task is not None and current_task in self._disconnect_drained_tasks
+                )
+                if drained_by_disconnect and current_task is not None:
+                    self._disconnect_drained_tasks.discard(current_task)
+                    current_task.uncancel()
+                outer_cancelled = current_task is not None and current_task.cancelling() > 0
+                if (
+                    not outer_cancelled
+                    and not user_cancelled
+                    and self._disconnect_error is not None
+                    and (isinstance(cancel_event, asyncio.Event) or drained_by_disconnect)
+                ):
+                    raise self._disconnect_error
+                raise
         finally:
+            if current_task is not None:
+                self._disconnect_drained_tasks.discard(current_task)
             _request_owner.reset(owner_token)
             if cancel_task is not None and not cancel_task.done():
                 cancel_task.cancel()
@@ -2429,10 +2553,13 @@ class MCPClient:
 
     async def _sdk_message_handler(self, message: Any) -> None:
         if isinstance(message, Exception):
-            self._mark_disconnected()
-            raise ConnectionError(
+            err = ConnectionError(
                 f"MCP server '{self.server_name}' transport message failed: {message}"
-            ) from message
+            )
+            if self._disconnect_error is None:
+                self._disconnect_error = err
+            self._mark_disconnected()
+            raise err from message
         notification = getattr(message, "root", None)
         if isinstance(notification, types.ResourceUpdatedNotification):
             params = _model_dict(notification.params)
@@ -2536,6 +2663,8 @@ class MCPClient:
         # Drain active requests before closing their transport lifecycle.
         request_tasks = set(self._active_request_tasks)
         if request_tasks:
+            if self._disconnect_error is not None:
+                self._disconnect_drained_tasks.update(request_tasks)
             receipt = await cancel_and_drain_receipt(
                 request_tasks,
                 timeout=CANCELLATION_DRAIN_TIMEOUT_SECONDS,

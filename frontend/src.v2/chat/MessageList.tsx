@@ -88,15 +88,58 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   } | null>(null);
 
   // Defer settled transcript updates to keep composer input responsive.
-  // Owner changes and history commits use the current transcript immediately.
-  const deferredTranscript = useDeferredValue(useMemo(
-    () => ({ conversationId, workspaceRoot: workingDirectory, messages: ownedMessages }),
+  // Owner changes, committed turn progression, and history commits use the current transcript immediately.
+  const transcriptVersionRef = useRef(0);
+  const committedTranscriptRef = useRef<{
+    conversationId: string | null;
+    workspaceRoot: string;
+    version: number;
+  } | null>(null);
+  const currentTranscript = useMemo(
+    () => ({
+      conversationId,
+      workspaceRoot: workingDirectory,
+      messages: ownedMessages,
+      version: ++transcriptVersionRef.current,
+    }),
     [conversationId, ownedMessages, workingDirectory],
-  ));
-  const displayMessages = isStreaming || pendingDraftMessage || retainedDraftInputs.length || messages.at(-1)?.role === "user" || sourceMessage || revealTarget || historyScrollRef.current
+  );
+  const deferredTranscript = useDeferredValue(currentTranscript);
+  const currentTailMessage = ownedMessages.at(-1);
+  const deferredTailMessage = deferredTranscript.messages.at(-1);
+  const committedTranscript = committedTranscriptRef.current;
+  const deferredBehindCurrent = deferredTranscript !== currentTranscript && (
+    (committedTranscript !== null
+      && committedTranscript.conversationId === conversationId
+      && committedTranscript.workspaceRoot === workingDirectory
+      && deferredTranscript.version < committedTranscript.version)
+    || deferredTranscript.messages.length !== ownedMessages.length
+    || deferredTranscript.messages[0]?.id !== ownedMessages[0]?.id
+    || deferredTailMessage?.id !== currentTailMessage?.id
+    || deferredTailMessage?.terminalStatus !== currentTailMessage?.terminalStatus
+    || deferredTailMessage?.isStreaming !== currentTailMessage?.isStreaming
+  );
+  const useImmediateTranscript = Boolean(
+    isStreaming
+    || pendingDraftMessage
+    || retainedDraftInputs.length
+    || messages.at(-1)?.role === "user"
+    || sourceMessage
+    || revealTarget
+    || historyScrollRef.current
     || deferredTranscript.conversationId !== conversationId
     || deferredTranscript.workspaceRoot !== workingDirectory
-    ? ownedMessages : deferredTranscript.messages;
+    || deferredBehindCurrent
+  );
+  const displayedTranscript = useImmediateTranscript ? currentTranscript : deferredTranscript;
+  const displayMessages = displayedTranscript.messages;
+  useLayoutEffect(() => {
+    committedTranscriptRef.current = {
+      conversationId,
+      workspaceRoot: workingDirectory,
+      version: displayedTranscript.version,
+    };
+  }, [conversationId, displayedTranscript.version, workingDirectory]);
   // Queue filtering is performed by the turn projector while it scans only
   // the visible recent window.  Filtering the full transcript here made every
   // streaming token copy an otherwise unchanged multi-thousand-message array.

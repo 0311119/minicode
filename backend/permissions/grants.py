@@ -363,17 +363,56 @@ def permission_context_with_grants(permission: PermissionContext, context: ToolE
         strict_auto_review=context.permission_grants.strict_auto_review_enabled(context.turn_id))
 
 
-def permission_profile_allows_path(profile: AdditionalPermissionProfile | None, path: str | Path, *, cwd: Path, workspace_root: Path | None, write: bool = False) -> bool:
+def permission_profile_allows_path(
+    profile: AdditionalPermissionProfile | None,
+    path: str | Path,
+    *,
+    cwd: Path | ExecutorPath | None = None,
+    workspace_root: Path | ExecutorPath | None = None,
+    environment_scope: Any | None = None,
+    write: bool = False,
+) -> bool:
     if profile is None or profile.file_system is None:
         return False
+    if environment_scope is not None:
+        from backend.permissions.environment_scope import EnvironmentPermissionScope
+
+        scope = EnvironmentPermissionScope(
+            "grants",
+            PermissionProfile.managed(
+                FileSystemSandboxPolicy.restricted(
+                    profile.file_system.entries,
+                    glob_scan_max_depth=profile.file_system.glob_scan_max_depth,
+                )
+            ),
+            environment_scope.cwd_uri,
+            environment_scope.workspace_root_uris,
+            environment_scope.platform_os,
+            user_home_uri=environment_scope.user_home_uri,
+            temporary_directory_uris=environment_scope.temporary_directory_uris,
+        )
+        access = scope.resolve_access(path if isinstance(path, ExecutorPath) else str(path))
+        return access.can_write if write else access.can_read
     if isinstance(cwd, ExecutorPath):
         from backend.permissions.environment_scope import EnvironmentPermissionScope
 
-        scope = EnvironmentPermissionScope("grants", PermissionProfile.managed(FileSystemSandboxPolicy.restricted(
-            profile.file_system.entries, glob_scan_max_depth=profile.file_system.glob_scan_max_depth)),
-            cwd.uri, (workspace_root.uri,) if workspace_root is not None else (), cwd.platform_os)
-        access = scope.resolve_access(str(path))
+        root_uris = (workspace_root.uri,) if isinstance(workspace_root, ExecutorPath) else ()
+        scope = EnvironmentPermissionScope(
+            "grants",
+            PermissionProfile.managed(
+                FileSystemSandboxPolicy.restricted(
+                    profile.file_system.entries,
+                    glob_scan_max_depth=profile.file_system.glob_scan_max_depth,
+                )
+            ),
+            cwd.uri,
+            root_uris,
+            cwd.platform_os,
+        )
+        access = scope.resolve_access(path if isinstance(path, ExecutorPath) else str(path))
         return access.can_write if write else access.can_read
+    if cwd is None:
+        return False
     roots = (workspace_root,) if workspace_root is not None else ()
     access = _resolved_fs(profile.file_system, cwd, roots).resolve_access(_resolve_legacy_path(os.fspath(path), cwd))
     return access.can_write if write else access.can_read

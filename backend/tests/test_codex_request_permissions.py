@@ -345,3 +345,208 @@ def test_foreground_hook_uses_same_model_output_truncation_preview(tmp_path):
     assert result.runtime_metadata["hook_output"] == result.artifact_preview
     assert "Exit code:" not in result.runtime_metadata["hook_output"]
     assert "Output view limited" not in result.runtime_metadata["hook_output"]
+
+
+def test_uri_grant_authorizes_apply_patch_in_primary_environment_without_reapproval(tmp_path):
+    from backend.permissions.environment_scope import EnvironmentPermissionScope
+    from backend.permissions.grants import PermissionGrantStore
+    from backend.sandbox.policy import FileSystemSpecialPath, SandboxEnforcement
+
+    async def scenario():
+        root = tmp_path.resolve()
+        workspace = root / "workspace"
+        outside = root / "outside"
+        secret_sub = outside / "secret"
+        unrequested = root / "unrequested"
+        workspace.mkdir()
+        outside.mkdir()
+        secret_sub.mkdir()
+        unrequested.mkdir()
+
+        scope = EnvironmentPermissionScope(
+            "local",
+            PermissionProfile.managed(
+                FileSystemSandboxPolicy.restricted([
+                    FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.READ),
+                    FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.PROJECT_ROOTS), FileSystemAccessMode.WRITE),
+                ])
+            ),
+            workspace.as_uri(),
+            (workspace.as_uri(),),
+            "macos",
+        )
+        assert SandboxEnforcement.MANAGED is scope.permission_profile.enforcement
+
+        grants = PermissionGrantStore()
+        grants.begin_turn("turn-1")
+
+        async def emit(*_args):
+            pass
+
+        async def approve_turn(call_id):
+            assert call_id == "perm-turn"
+            return {
+                "action": "approve",
+                "permissions": {"file_system": {"write": [str(outside), str(unrequested)]}},
+                "scope": "turn",
+            }
+
+        ctx = ToolExecutionContext(
+            PermissionContext(
+                mode="confirm",
+                approval_policy="on-request",
+                workspace_root=workspace,
+                conversation_id="owner-a",
+                environment_scope=scope,
+            ),
+            workspace_root=workspace,
+            conversation_id="owner-a",
+            session_id="session-1",
+            turn_id="turn-1",
+            tool_call_id="perm-turn",
+            environment_id="local",
+            permission_grants=grants,
+            emit_event=emit,
+            approval_handler=approve_turn,
+        )
+        turn_req = await RequestPermissionsTool().execute(
+            {"permissions": {"file_system": {
+                "entries": [
+                    {"path": {"type": "path", "path": str(outside)}, "access": "write"},
+                    {"path": {"type": "path", "path": str(secret_sub)}, "access": "deny"},
+                ],
+            }}},
+            ctx,
+        )
+        assert not turn_req.is_error, turn_req.content
+        assert not (grants.granted("local", "turn-1").file_system is None)
+        assert not (unrequested / "x.py").exists()
+
+        checker = PermissionChecker(permission_settings_from_config({}), workspace)
+        apply_tool = ApplyPatchTool()
+        turn_perm = permission_context_with_grants(ctx.permission, ctx)
+        ctx.permission = turn_perm
+
+        # Grant stores file:// URIs in file_system entries; check_permission + checker must recognize them.
+        assert all(str(e.path.value).startswith("file://") for e in turn_perm.additional_permissions.file_system.entries if e.path.kind == "path")
+
+        outside_patch = {"patch": "*** Begin Patch\n*** Add File: ../outside/approved.py\n+ok = True\n*** End Patch"}
+        decision = checker.evaluate("apply_patch", outside_patch, context=turn_perm, tool=apply_tool)
+        assert decision.decision == "allow"
+        assert decision.permission_level == PermissionLevel.AUTO
+
+        applied = await apply_tool.execute(outside_patch, ctx)
+        assert not applied.is_error, applied.content
+        assert (outside / "approved.py").read_text(encoding="utf-8") == "ok = True\n"
+
+        # Child deny and clipped unrequested path remain blocked/requiring review.
+        secret_patch = {"patch": "*** Begin Patch\n*** Add File: ../outside/secret/leaked.py\n+no\n*** End Patch"}
+        secret_decision = checker.evaluate("apply_patch", secret_patch, context=turn_perm, tool=apply_tool)
+        assert secret_decision.decision != "allow"
+
+        mixed_patch = {"patch": "*** Begin Patch\n*** Add File: ../outside/good.py\n+1\n*** Add File: ../unrequested/bad.py\n+2\n*** End Patch"}
+        mixed_decision = checker.evaluate("apply_patch", mixed_patch, context=turn_perm, tool=apply_tool)
+        assert mixed_decision.decision != "allow"
+
+        # Strict auto review retains CONFIRM instead of silently downgrading to AUTO.
+        strict_perm = replace(turn_perm, strict_auto_review=True)
+        strict_decision = checker.evaluate("apply_patch", outside_patch, context=strict_perm, tool=apply_tool)
+        assert strict_decision.decision == "ask"
+        assert strict_decision.permission_level == PermissionLevel.CONFIRM
+
+        # Explicit user static rule retains approval requirement even under a valid URI grant.
+        explicit_checker = PermissionChecker(
+            permission_settings_from_config({"permissions": {"require_diff_review": ["apply_patch"]}}),
+            workspace,
+        )
+        explicit_decision = explicit_checker.evaluate("apply_patch", outside_patch, context=turn_perm, tool=apply_tool)
+        assert explicit_decision.decision == "ask"
+        assert explicit_decision.matched_rule_source == "static_policy"
+
+        # Turn grant expires on end_turn.
+        grants.end_turn("turn-1")
+        grants.begin_turn("turn-2")
+        ctx.turn_id = "turn-2"
+        after_end = permission_context_with_grants(
+            PermissionContext(
+                mode="confirm",
+                approval_policy="on-request",
+                workspace_root=workspace,
+                conversation_id="owner-a",
+                environment_scope=scope,
+            ),
+            ctx,
+        )
+        assert apply_tool.check_permission(outside_patch, after_end) is None
+        after_end_eval = checker.evaluate("apply_patch", outside_patch, context=after_end, tool=apply_tool)
+        assert after_end_eval.decision == "deny" and not after_end_eval.capability_allowed
+
+        # In an unrestricted environment (no filesystem write cap), expiring turn grant falls back to diff_review 'ask'
+        # instead of staying AUTO, while valid URI grant still bypasses secondary approval cleanly.
+        unrestricted_scope = EnvironmentPermissionScope(
+            "local",
+            PermissionProfile.managed(FileSystemSandboxPolicy.unrestricted()),
+            workspace.as_uri(),
+            (workspace.as_uri(),),
+            "macos",
+        )
+        assert checker.evaluate(
+            "apply_patch",
+            outside_patch,
+            context=PermissionContext(
+                mode="confirm",
+                approval_policy="on-request",
+                workspace_root=workspace,
+                conversation_id="owner-a",
+                environment_scope=unrestricted_scope,
+                additional_permissions=turn_perm.additional_permissions,
+            ),
+            tool=apply_tool,
+        ).decision == "allow"
+        assert checker.evaluate(
+            "apply_patch",
+            outside_patch,
+            context=PermissionContext(
+                mode="confirm",
+                approval_policy="on-request",
+                workspace_root=workspace,
+                conversation_id="owner-a",
+                environment_scope=unrestricted_scope,
+            ),
+            tool=apply_tool,
+        ).decision == "ask"
+
+        # Session grant covers both current turn and subsequent turns on the same environment/owner.
+        async def approve_session(call_id):
+            assert call_id == "perm-session"
+            return {"action": "approve", "permissions": {"file_system": {"write": [str(outside)]}}, "scope": "session"}
+
+        ctx.tool_call_id = "perm-session"
+        ctx.approval_handler = approve_session
+        session_req = await RequestPermissionsTool().execute(
+            {"permissions": {"file_system": {"write": ["../outside"]}}},
+            ctx,
+        )
+        assert not session_req.is_error, session_req.content
+        grants.end_turn("turn-2")
+        grants.begin_turn("turn-3")
+        ctx.turn_id = "turn-3"
+        next_turn_perm = permission_context_with_grants(after_end, ctx)
+        ctx.permission = next_turn_perm
+
+        next_patch = {"patch": "*** Begin Patch\n*** Add File: ../outside/next_turn.py\n+next = True\n*** End Patch"}
+        next_decision = checker.evaluate("apply_patch", next_patch, context=next_turn_perm, tool=apply_tool)
+        assert next_decision.decision == "allow"
+        applied_next = await apply_tool.execute(next_patch, ctx)
+        assert not applied_next.is_error, applied_next.content
+        assert (outside / "next_turn.py").read_text(encoding="utf-8") == "next = True\n"
+
+        # Different environment cannot borrow local session grant.
+        remote_ctx = replace(ctx, environment_id="remote")
+        assert current_granted_permissions(remote_ctx).is_empty
+        remote_perm = permission_context_with_grants(after_end, remote_ctx)
+        assert apply_tool.check_permission(next_patch, remote_perm) is None
+        remote_eval = checker.evaluate("apply_patch", next_patch, context=remote_perm, tool=apply_tool)
+        assert remote_eval.decision == "deny" and not remote_eval.capability_allowed
+
+    asyncio.run(scenario())

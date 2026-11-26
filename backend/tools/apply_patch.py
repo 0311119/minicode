@@ -90,21 +90,24 @@ class ApplyPatchTool(BaseTool):
         return context is None or context.mode != "plan"
 
     def check_permission(self, args=None, context=None):
-        if context is None or context.workspace_root is None:
+        if context is None or (context.workspace_root is None and context.environment_scope is None):
             return None
         paths = self.get_workspace_paths(args)
         if paths and all(permission_profile_allows_path(
             context.additional_permissions, path,
-            cwd=context.workspace_root, workspace_root=context.workspace_root, write=True,
+            cwd=context.workspace_root, workspace_root=context.workspace_root,
+            environment_scope=context.environment_scope, write=True,
         ) for path in paths):
             return PermissionLevel.CONFIRM if context.strict_auto_review else PermissionLevel.AUTO
         return None
 
     @staticmethod
     def _resolve_patch_path(raw_path: str, context: ToolExecutionContext | None, bypass_mode: bool) -> Path:
-        granted_write = context is not None and context.workspace_root is not None and permission_profile_allows_path(
+        scope = context.permission.environment_scope if context is not None else None
+        granted_write = context is not None and (context.workspace_root is not None or scope is not None) and permission_profile_allows_path(
             current_granted_permissions(context), raw_path,
-            cwd=context.workspace_root, workspace_root=context.workspace_root, write=True,
+            cwd=context.workspace_root, workspace_root=context.workspace_root,
+            environment_scope=scope, write=True,
         )
         return _resolve_path(raw_path, context, allow_workspace_escape=bypass_mode or granted_write)
 

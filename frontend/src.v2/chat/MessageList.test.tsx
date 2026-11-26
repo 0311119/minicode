@@ -1,9 +1,11 @@
 /* @vitest-environment jsdom */
 
+import { Profiler, startTransition, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import type { ChatMessage } from "../stores/types";
+import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
 import { MessageList } from "./MessageList";
 import { handleDiffEvent } from "./diffEvents";
 import { hydrateMessages } from "./transcriptHydration";
@@ -1040,6 +1042,195 @@ describe("MessageList cell UI", () => {
       vi.unstubAllGlobals();
       if (originalHidden) Object.defineProperty(document, "hidden", originalHidden);
       else delete (document as { hidden?: boolean }).hidden;
+    }
+  });
+
+  it("never reverts a newly committed or completed turn to a stale deferred transcript snapshot", async () => {
+    const view = render(<MessageList />);
+    try {
+      expect(screen.getByText("请检查聊天 UI 输出。")).toBeTruthy();
+
+      const turn2User: ChatMessage = {
+        id: "r35-turn2-user",
+        role: "user",
+        content: "Second turn after layout",
+        artifacts: [],
+        timestamp: 10,
+      };
+      const turn2Streaming: ChatMessage = {
+        id: "r35-turn2-assistant",
+        role: "assistant",
+        content: "R35_START",
+        blocks: [{ type: "text", itemId: "r35-final", content: "R35_START", source: "model_final", status: "streaming", isStreaming: true }],
+        artifacts: [],
+        timestamp: 11,
+        isStreaming: true,
+      };
+      const turn2Completed: ChatMessage = {
+        ...turn2Streaming,
+        content: "R35_START ... R35_COMPLETE",
+        blocks: [{ type: "text", itemId: "r35-final", content: "R35_START ... R35_COMPLETE", source: "model_final", status: "completed", isStreaming: false }],
+        isStreaming: false,
+        terminalStatus: "completed",
+      };
+
+      // Simulate streaming followed immediately by settled completion on the same owner.
+      act(() => {
+        useAppStore.setState({
+          messages: [...conversationMessages, turn2User, turn2Streaming],
+          isStreaming: true,
+        });
+      });
+      // First mount of a new user message awaits async useLocalUserMessageFormat resolution (IndexedDB).
+      expect(await screen.findByText("Second turn after layout")).toBeTruthy();
+
+      act(() => {
+        useAppStore.setState({
+          messages: [...conversationMessages, turn2User, turn2Completed],
+          isStreaming: false,
+        });
+      });
+      // Settling must synchronously keep both the user message and final reply with zero stale revert.
+      expect(screen.getByText("Second turn after layout")).toBeTruthy();
+      expect(screen.getByText("R35_START ... R35_COMPLETE")).toBeTruthy();
+
+      // Ordinary subsequent turn without re-entering streaming must also commit immediately.
+      const turn3User: ChatMessage = {
+        id: "r35-turn3-user",
+        role: "user",
+        content: "Third turn without reload",
+        artifacts: [],
+        timestamp: 12,
+      };
+      const turn3Assistant: ChatMessage = {
+        id: "r35-turn3-assistant",
+        role: "assistant",
+        content: "R35_THIRD_COMPLETE",
+        blocks: [{ type: "text", itemId: "r35-final-3", content: "R35_THIRD_COMPLETE", source: "model_final", status: "completed", isStreaming: false }],
+        artifacts: [],
+        timestamp: 13,
+        isStreaming: false,
+        terminalStatus: "completed",
+      };
+      act(() => {
+        useAppStore.setState({
+          messages: [...conversationMessages, turn2User, turn2Completed, turn3User, turn3Assistant],
+          isStreaming: false,
+        });
+      });
+      expect(screen.getByText("R35_THIRD_COMPLETE")).toBeTruthy();
+      expect(await screen.findByText("Third turn without reload")).toBeTruthy();
+
+      // Switch to owner B and back to owner A without leaking turns between owners.
+      const ownerAMessages = useAppStore.getState().messages;
+      const ownerBMessages: ChatMessage[] = [
+        { id: "owner-b-user", role: "user", content: "Owner B message", artifacts: [], timestamp: 20 },
+        { id: "owner-b-assistant", role: "assistant", content: "Owner B reply", artifacts: [], timestamp: 21, isStreaming: false, terminalStatus: "completed" },
+      ];
+      act(() => {
+        useAppStore.setState(state => ({
+          conversationId: "conv-message-list-other",
+          conversations: [
+            ...state.conversations,
+            { id: "conv-message-list-other", title: "Other", updatedAt: "2026-01-01T00:00:01.000Z" },
+          ],
+          messages: ownerBMessages,
+          isStreaming: false,
+        }));
+      });
+      expect(screen.queryByText("R35_THIRD_COMPLETE")).toBeNull();
+      expect(await screen.findByText("Owner B message")).toBeTruthy();
+
+      act(() => {
+        useAppStore.setState({
+          conversationId: "conv-message-list-test",
+          messages: ownerAMessages,
+          isStreaming: false,
+        });
+      });
+      expect(screen.getByText("R35_THIRD_COMPLETE")).toBeTruthy();
+      expect(screen.queryByText("Owner B message")).toBeNull();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  it("does not starve MessageList transcript updates when mounted alongside ImagePreviewWorkspace for a completed image", async () => {
+    let previewRenderCount = 0;
+    const PreviewAndTranscript = () => {
+      const [tick, setTick] = useState(0);
+      return (
+        <div>
+          <Profiler id="image-preview" onRender={() => { previewRenderCount += 1; }}>
+            <ImagePreviewWorkspace
+              presentation="panel"
+              item={{
+                id: "img-portrait",
+                src: "data:image/png;base64,iVBORw0KGgo=",
+                alt: "portrait.png",
+                title: "portrait.png",
+                mediaType: "image/png",
+              }}
+            />
+          </Profiler>
+          <button type="button" onClick={() => startTransition(() => setTick(v => v + 1))}>
+            tick-{tick}
+          </button>
+          <MessageList />
+        </div>
+      );
+    };
+
+    const view = render(<PreviewAndTranscript />);
+    try {
+      const img = view.container.querySelector("img.mc-image-preview-image") as HTMLImageElement | null;
+      expect(img).toBeTruthy();
+      Object.defineProperties(img!, {
+        complete: { configurable: true, get: () => true },
+        naturalWidth: { configurable: true, get: () => 400 },
+        naturalHeight: { configurable: true, get: () => 1000 },
+      });
+
+      const rendersBeforeLoad = previewRenderCount;
+      await act(async () => {
+        fireEvent.load(img!);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      });
+      // Previously, useEffect([naturalSize]) unconditionally called setNaturalSize with a fresh object,
+      // looping forever in urgent DefaultLane and starving deferred transcript updates.
+      expect(previewRenderCount - rendersBeforeLoad).toBeLessThan(8);
+
+      const user2: ChatMessage = { id: "panel-u2", role: "user", content: "After panel image preview", artifacts: [], timestamp: 30 };
+      const assistant2Stream: ChatMessage = {
+        id: "panel-a2",
+        role: "assistant",
+        content: "Stream chunk",
+        blocks: [{ type: "text", itemId: "panel-a2-final", content: "Stream chunk", source: "model_final", status: "streaming", isStreaming: true }],
+        artifacts: [],
+        timestamp: 31,
+        isStreaming: true,
+      };
+      const assistant2Done: ChatMessage = {
+        ...assistant2Stream,
+        content: "Completed after panel image preview",
+        blocks: [{ type: "text", itemId: "panel-a2-final", content: "Completed after panel image preview", source: "model_final", status: "completed", isStreaming: false }],
+        isStreaming: false,
+        terminalStatus: "completed",
+      };
+
+      act(() => {
+        useAppStore.setState({ messages: [...conversationMessages, user2, assistant2Stream], isStreaming: true });
+      });
+      expect(await screen.findByText("After panel image preview")).toBeTruthy();
+
+      await act(async () => {
+        useAppStore.setState({ messages: [...conversationMessages, user2, assistant2Done], isStreaming: false });
+        await new Promise(resolve => setTimeout(resolve, 20));
+      });
+      expect(screen.getByText("After panel image preview")).toBeTruthy();
+      expect(screen.getByText("Completed after panel image preview")).toBeTruthy();
+    } finally {
+      view.unmount();
     }
   });
 });

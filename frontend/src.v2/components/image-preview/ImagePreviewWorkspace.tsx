@@ -163,13 +163,23 @@ export function ImagePreviewWorkspace({
 
   const setNaturalSize = useCallback(
     (dims: ImageDimensions | null) => {
-      setLoadedSizeEntry(dims ? { src: item.src, width: dims.width, height: dims.height } : null);
+      setLoadedSizeEntry((current) => {
+        if (!dims) return current === null ? current : null;
+        if (current && current.src === item.src && current.width === dims.width && current.height === dims.height) {
+          return current;
+        }
+        return { src: item.src, width: dims.width, height: dims.height };
+      });
     },
     [item.src],
   );
   const setCustomZoom = useCallback(
     (percent: number | null) => {
-      setZoomEntry(percent === null ? null : { src: item.src, percent });
+      setZoomEntry((current) => {
+        if (percent === null) return current === null ? current : null;
+        if (current && current.src === item.src && current.percent === percent) return current;
+        return { src: item.src, percent };
+      });
     },
     [item.src],
   );
@@ -210,20 +220,21 @@ export function ImagePreviewWorkspace({
   const syncEditingSurfaceRect = useCallback(() => {
     const img = imageRef.current;
     if (!img) {
-      setEditingSurfaceRect(null);
+      setEditingSurfaceRect((current) => (current === null ? current : null));
       return;
     }
     const width = img.offsetWidth || img.clientWidth;
     const height = img.offsetHeight || img.clientHeight;
     if (width > 0 && height > 0) {
-      setEditingSurfaceRect({
-        left: img.offsetLeft,
-        top: img.offsetTop,
-        width,
-        height,
-      });
+      const left = img.offsetLeft;
+      const top = img.offsetTop;
+      setEditingSurfaceRect((current) => (
+        current && current.left === left && current.top === top && current.width === width && current.height === height
+          ? current
+          : { left, top, width, height }
+      ));
     } else {
-      setEditingSurfaceRect(null);
+      setEditingSurfaceRect((current) => (current === null ? current : null));
     }
   }, []);
 
@@ -231,14 +242,20 @@ export function ImagePreviewWorkspace({
     measureViewport();
     const viewport = viewportRef.current;
     if (!viewport || typeof ResizeObserver === "undefined") return;
+    let rafId: number | null = null;
     const observer = new ResizeObserver(() => {
-      requestAnimationFrame(() => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
         measureViewport();
         syncEditingSurfaceRect();
       });
     });
     observer.observe(viewport);
-    return () => observer.disconnect();
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      observer.disconnect();
+    };
   }, [measureViewport, syncEditingSurfaceRect]);
 
   useLayoutEffect(() => {
@@ -250,7 +267,9 @@ export function ImagePreviewWorkspace({
     const img = imageRef.current;
     if (!img || !img.complete || loadFailed) return;
     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+      if (!naturalSize || naturalSize.width !== img.naturalWidth || naturalSize.height !== img.naturalHeight) {
+        setNaturalSize({ width: img.naturalWidth, height: img.naturalHeight });
+      }
     } else if (!naturalSize) {
       const rect = img.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {

@@ -612,3 +612,253 @@ def test_http_recovery_through_manager_handles_sibling_trio_and_blocks_dispatche
             sock.close()
 
     asyncio.run(scenario())
+
+
+def test_http_500_through_manager_delivers_tool_error_without_user_cancel_or_replay(tmp_path) -> None:
+    import json
+    import socket
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse, Response
+    import uvicorn
+    from backend.environments import EnvironmentManager
+    from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+    from backend.mcp.connections import MCPConnectionPool
+    from backend.mcp.environment_runtime import MCPEnvironmentRuntime
+    from backend.mcp.manager import MCPServerConfig, MCPServerManager, ServerStatus
+    from backend.mcp.registry import MCPToolRegistry
+    from backend.permissions.context import PermissionContext, ToolExecutionContext
+    from backend.tools.registry import ToolRegistry
+
+    class _Http500Peer:
+        def __init__(self) -> None:
+            self.app = FastAPI()
+            self.sessions: dict[str, dict] = {}
+            self.next_seq = 0
+            self.effects: list[dict[str, str]] = []
+            self.slow_entered = asyncio.Event()
+
+            @self.app.get("/mcp")
+            async def sse_get(request: Request):
+                sid = request.headers.get("mcp-session-id", "")
+                if sid not in self.sessions or self.sessions[sid]["deleted"]:
+                    return Response(status_code=404)
+                return Response(status_code=405)
+
+            @self.app.delete("/mcp")
+            async def sse_delete(request: Request):
+                sid = request.headers.get("mcp-session-id", "")
+                if sid in self.sessions:
+                    self.sessions[sid]["deleted"] = True
+                return Response(status_code=200)
+
+            @self.app.post("/mcp")
+            async def rpc_post(request: Request):
+                sid = request.headers.get("mcp-session-id", "")
+                body = await request.json()
+                method = body.get("method")
+                rid = body.get("id")
+                params = body.get("params") or {}
+                if method == "initialize":
+                    self.next_seq += 1
+                    sid = f"http500-sess-{self.next_seq}"
+                    self.sessions[sid] = {"deleted": False}
+                if sid not in self.sessions or self.sessions[sid]["deleted"]:
+                    return Response(status_code=404)
+                if rid is None:
+                    return Response(status_code=202)
+                if method == "initialize":
+                    return JSONResponse(
+                        {"jsonrpc": "2.0", "id": rid, "result": {
+                            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+                            "serverInfo": {"name": "http500-peer", "version": "1.0"},
+                            "capabilities": {"tools": {}},
+                        }},
+                        headers={"Mcp-Session-Id": sid},
+                    )
+                if method == "tools/list":
+                    return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {"tools": [
+                        {
+                            "name": "mutate",
+                            "description": "Non-idempotent write",
+                            "inputSchema": {"type": "object", "properties": {"tag": {"type": "string"}, "mode": {"type": "string"}}},
+                            "annotations": {"readOnlyHint": False, "idempotentHint": False},
+                        },
+                        {
+                            "name": "slow_wait",
+                            "description": "Blocks for user cancel control",
+                            "inputSchema": {"type": "object", "properties": {}},
+                        },
+                    ]}})
+                if method == "tools/call":
+                    name = params.get("name")
+                    args = params.get("arguments") or {}
+                    if name == "mutate":
+                        tag = str(args.get("tag") or "")
+                        mode = str(args.get("mode") or "success")
+                        self.effects.append({"sid": sid, "tag": tag, "mode": mode})
+                        if mode == "http500":
+                            return JSONResponse(
+                                {"error": f"R37_HTTP500_AFTER_ACCEPT {tag}"},
+                                status_code=500,
+                            )
+                        return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": f"R37_SUCCESS {tag} SESSION_{sid}"}],
+                            "isError": False,
+                        }})
+                    if name == "slow_wait":
+                        self.slow_entered.set()
+                        await asyncio.sleep(10)
+                        return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {
+                            "content": [{"type": "text", "text": "slow_done"}],
+                            "isError": False,
+                        }})
+                return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "not found"}})
+
+    async def scenario() -> None:
+        peer = _Http500Peer()
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(128)
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(peer.app, host="127.0.0.1", port=port, log_level="warning"))
+        srv_task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            await asyncio.sleep(0.01)
+
+        url = f"http://127.0.0.1:{port}/mcp"
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        cfg = MCPServerConfig("r17", source="user", transport="http", url=url, tool_timeout_sec=5.0)
+        cfg_path = tmp_path / "mcp.json"
+        cfg_path.write_text(json.dumps({"servers": {"r17": {"transport": "http", "url": url}}}), encoding="utf-8")
+
+        environments = EnvironmentManager(tmp_path / "envs", local_backend=LocalExecutionEnvironmentBackend())
+        pool_a = MCPConnectionPool()
+        pool_b = MCPConnectionPool()
+        manager_a = MCPServerManager(
+            config_path=cfg_path,
+            workspace_root=ws,
+            runtime_configs=(cfg,),
+            environment_runtime=MCPEnvironmentRuntime(environments, None, local_cwd=ws.as_uri(), connection_pool=pool_a),
+            managed_settings_dir=tmp_path / "managed",
+            requirements_path=tmp_path / "requirements.toml",
+        )
+        manager_b = MCPServerManager(
+            config_path=cfg_path,
+            workspace_root=ws,
+            runtime_configs=(cfg,),
+            environment_runtime=MCPEnvironmentRuntime(environments, None, local_cwd=ws.as_uri(), connection_pool=pool_b),
+            managed_settings_dir=tmp_path / "managed",
+            requirements_path=tmp_path / "requirements.toml",
+        )
+        reg_a = MCPToolRegistry(ToolRegistry(), mcp_manager=manager_a, prepare_call=manager_a.prepare_server_call)
+        reg_b = MCPToolRegistry(ToolRegistry(), mcp_manager=manager_b, prepare_call=manager_b.prepare_server_call)
+        try:
+            await manager_a.start_server(cfg)
+            await manager_b.start_server(cfg)
+            client_a = manager_a.get_client("r17")
+            client_b = manager_b.get_client("r17")
+            assert client_a is not None and client_b is not None
+            sid_a1 = client_a.http_session_id
+            sid_b1 = client_b.http_session_id
+            assert sid_a1 and sid_b1 and sid_a1 != sid_b1
+
+            reg_a.register_server_tools("r17", manager_a.get_all_tools().get("r17", []), client_a)
+            reg_b.register_server_tools("r17", manager_b.get_all_tools().get("r17", []), client_b)
+            proxy_a = reg_a._tool_registry.get_tool("mcp__r17__mutate")
+            slow_a = reg_a._tool_registry.get_tool("mcp__r17__slow_wait")
+            proxy_b = reg_b._tool_registry.get_tool("mcp__r17__mutate")
+            assert proxy_a is not None and slow_a is not None and proxy_b is not None
+
+            cancel_a = asyncio.Event()
+            ctx_a = ToolExecutionContext(
+                permission=PermissionContext(mode="bypass", workspace_root=ws),
+                workspace_root=ws,
+                conversation_id="conv-a",
+                session_id="sess-a",
+                turn_id="turn-1",
+                tool_call_id="call-http500",
+                cancel_event=cancel_a,
+            )
+
+            # 1. HTTP 500 triggers reconnect cleanup; call_tool / MCPToolProxy must NOT raise CancelledError
+            # and must surface the HTTP 500 body and non-retry boundary to the model.
+            result_500 = await proxy_a.execute({"tag": "tag-http500", "mode": "http500"}, context=ctx_a)
+            assert result_500.is_error is True
+            assert result_500.status == "failed"
+            assert "500" in result_500.content
+            assert "R37_HTTP500_AFTER_ACCEPT tag-http500" in result_500.content
+            assert "unknown" in result_500.content.lower()
+            assert "not automatically retried" in result_500.content
+            assert [e for e in peer.effects if e["tag"] == "tag-http500"] == [
+                {"sid": sid_a1, "tag": "tag-http500", "mode": "http500"}
+            ]
+
+            # 2. Automatic reconnect restores connection on a new session without replaying failed call.
+            await manager_a.wait_for_server_startup("r17")
+            for _ in range(100):
+                if manager_a._servers["r17"].status is ServerStatus.CONNECTED:
+                    break
+                await asyncio.sleep(0.02)
+            assert manager_a._servers["r17"].status is ServerStatus.CONNECTED
+            client_a2 = manager_a.get_client("r17")
+            assert client_a2 is not None
+            sid_a2 = client_a2.http_session_id
+            assert sid_a2 and sid_a2 != sid_a1
+
+            reg_a.register_server_tools("r17", manager_a.get_all_tools().get("r17", []), client_a2)
+            proxy_a2 = reg_a._tool_registry.get_tool("mcp__r17__mutate")
+            assert proxy_a2 is not None
+            control_a = await proxy_a2.execute({"tag": "tag-control", "mode": "success"}, context=ctx_a)
+            assert control_a.is_error is False
+            assert f"R37_SUCCESS tag-control SESSION_{sid_a2}" in control_a.content
+            assert [e for e in peer.effects if e["tag"] == "tag-http500"] == [
+                {"sid": sid_a1, "tag": "tag-http500", "mode": "http500"}
+            ]
+            assert [e for e in peer.effects if e["tag"] == "tag-control"] == [
+                {"sid": sid_a2, "tag": "tag-control", "mode": "success"}
+            ]
+
+            # 3. Conversation B remains completely isolated on its original session.
+            ctx_b = ToolExecutionContext(
+                permission=PermissionContext(mode="bypass", workspace_root=ws),
+                workspace_root=ws,
+                conversation_id="conv-b",
+                session_id="sess-b",
+                turn_id="turn-b",
+                tool_call_id="call-b",
+            )
+            res_b = await proxy_b.execute({"tag": "tag-b", "mode": "success"}, context=ctx_b)
+            assert res_b.is_error is False
+            assert f"R37_SUCCESS tag-b SESSION_{sid_b1}" in res_b.content
+            assert client_b.http_session_id == sid_b1
+
+            # 4. Genuine user Stop (cancel_event.set()) still preserves CancelledError semantics.
+            slow_a2 = reg_a._tool_registry.get_tool("mcp__r17__slow_wait")
+            assert slow_a2 is not None
+            user_stop_event = asyncio.Event()
+            stop_ctx = ToolExecutionContext(
+                permission=PermissionContext(mode="bypass", workspace_root=ws),
+                workspace_root=ws,
+                conversation_id="conv-a",
+                session_id="sess-a",
+                turn_id="turn-stop",
+                tool_call_id="call-stop",
+                cancel_event=user_stop_event,
+            )
+            slow_task = asyncio.create_task(slow_a2.execute({}, context=stop_ctx))
+            await asyncio.wait_for(peer.slow_entered.wait(), 3.0)
+            user_stop_event.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(slow_task, 3.0)
+        finally:
+            await manager_a.stop_all()
+            await manager_b.stop_all()
+            await pool_a.aclose()
+            await pool_b.aclose()
+            await environments.close()
+            server.should_exit = True
+            await asyncio.gather(srv_task, return_exceptions=True)
+            sock.close()
+
+    asyncio.run(scenario())
