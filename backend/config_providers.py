@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from typing import (
     Any,
+    Literal,
     Mapping,
     Callable,
 )
@@ -28,6 +29,7 @@ from backend.config_helpers import (
     _coerce_model_labels,
     _coerce_model_list,
     _coerce_model_metadata,
+    _get_llm_section,
     _history_identity,
     _history_profile_identity,
     _image_api_key_for_base_url,
@@ -227,6 +229,18 @@ def _next_model_metadata(
     return {}
 
 
+def _resolve_url_validation_mode(
+    raw_mode: Any,
+    current_section: Mapping[str, Any],
+) -> Literal["create", "edit"]:
+    normalized = str(raw_mode or "").strip().lower()
+    if normalized == "create":
+        return "create"
+    if normalized == "edit":
+        return "edit"
+    return "edit" if str(current_section.get("base_url") or "").strip() else "create"
+
+
 def _next_image_settings(
     provider: str,
     updates: Mapping[str, Any],
@@ -399,14 +413,18 @@ def save_llm_settings(
     raw_provider = payload.get("provider")
     provider = _normalize_provider(str(raw_provider or get_llm_provider(settings_data)))
 
+    raw_llm = _get_llm_section(settings_data)
+    raw_validation_mode = payload.get("validation_mode")
     raw_openai = payload.get("openai", {})
     openai_updates = raw_openai if isinstance(raw_openai, dict) else {}
     openai_base_url = str(openai_updates.get("base_url", current_openai["base_url"])).strip()
     if "base_url" in openai_updates:
+        raw_saved_openai = raw_llm.get("openai") if isinstance(raw_llm.get("openai"), dict) else {}
         validate_provider_base_url(
             openai_base_url,
             field_name="OpenAI base URL",
             required=False,
+            mode=_resolve_url_validation_mode(raw_validation_mode, raw_saved_openai),
         )
     openai_model = str(openai_updates.get("model", current_openai["model"])).strip()
     openai_capabilities_match = (
@@ -522,10 +540,12 @@ def save_llm_settings(
     anthropic_updates = raw_anthropic if isinstance(raw_anthropic, dict) else {}
     anthropic_base_url = str(anthropic_updates.get("base_url", current_anthropic["base_url"])).strip()
     if "base_url" in anthropic_updates:
+        raw_saved_anthropic = raw_llm.get("anthropic") if isinstance(raw_llm.get("anthropic"), dict) else {}
         validate_provider_base_url(
             anthropic_base_url,
             field_name="Anthropic base URL",
             required=False,
+            mode=_resolve_url_validation_mode(raw_validation_mode, raw_saved_anthropic),
         )
     anthropic_model = str(anthropic_updates.get("model", current_anthropic["model"])).strip()
     next_anthropic_model = anthropic_model or current_anthropic["model"]
@@ -590,18 +610,22 @@ def save_llm_settings(
     custom_updates = raw_custom if isinstance(raw_custom, dict) else {}
     custom_base_url = str(custom_updates.get("base_url", current_custom["base_url"])).strip()
     has_aws_config = bool(custom_updates.get("aws") or current_custom.get("aws"))
+    raw_saved_custom = raw_llm.get("custom") if isinstance(raw_llm.get("custom"), dict) else {}
+    custom_validation_mode = _resolve_url_validation_mode(raw_validation_mode, raw_saved_custom)
     if "base_url" in custom_updates:
         if custom_base_url:
             validate_provider_base_url(
                 custom_base_url,
                 field_name="Custom provider base URL",
                 required=True,
+                mode=custom_validation_mode,
             )
         elif provider == "custom" and not has_aws_config:
             validate_provider_base_url(
                 "",
                 field_name="Custom provider base URL",
                 required=True,
+                mode=custom_validation_mode,
             )
     custom_model = str(custom_updates.get("model", current_custom["model"])).strip()
     custom_wire_api = normalize_custom_wire_api(

@@ -3542,6 +3542,7 @@ class AgentRuntime:
         sender_mailbox_epoch: int | None = None,
         recipient_mailbox_epoch: int | None = None,
         delivery_mode: Literal["queue_only", "trigger_turn"] = "trigger_turn",
+        content_kind: str = "",
         notify_parent: bool = True,
     ) -> SwarmMessageRecord:
         from backend.agent.mailbox_delivery import is_structured_protocol_message
@@ -3643,6 +3644,7 @@ class AgentRuntime:
                     "recipient_mailbox_epoch": resolved_recipient_epoch,
                     "recipient_mailbox_epochs": broadcast_epochs,
                     "delivery_mode": delivery_mode,
+                    "content_kind": str(content_kind or ""),
                 }, require_worktree_admission=not is_structured_protocol_message(SwarmMessageRecord(
                     message_id=message_id, sender_id=sender_id, recipient_id=effective_recipient_id,
                     content=content)))

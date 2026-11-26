@@ -451,3 +451,116 @@ it("blocks malformed IPv6 and embedded credential endpoint URLs across save and 
   await waitFor(() => expect(fetchWithTimeout).toHaveBeenCalledOnce());
   expect(JSON.parse(String(vi.mocked(fetchWithTimeout).mock.calls[0][1]?.body)).custom.base_url).toBe("http://[::1]:9123/v1");
 });
+
+it("blocks query and fragment suffixes on create while allowing query edits with explicit validation_mode", async () => {
+  const payload: LLMSettingsPayload = {
+    provider: "custom",
+    active_model: "local-model",
+    custom: {
+      display_name: "Local gateway",
+      base_url: "http://127.0.0.1:54048/origin-query/v1",
+      model: "local-model",
+      available_models: ["local-model"],
+      wire_api: "chat",
+      auth_header: false,
+    },
+    provider_history: [],
+  };
+
+  const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url, options) => {
+    const method = String(options?.method ?? "GET");
+    const body = JSON.parse(String(options?.body ?? "{}")) as Record<string, unknown>;
+    requests.push({ url: String(url), method, body });
+    if (String(url).includes("/api/llm/models/refresh")) {
+      return new Response(JSON.stringify({ provider: "custom", source: "live", models: ["r43-model"], selected_model: "r43-model" }), { status: 200 });
+    }
+    const custom = body.custom as Record<string, unknown>;
+    return new Response(JSON.stringify({ provider: "custom", custom, active_model: custom.model, provider_history: [] }), { status: 200 });
+  });
+
+  render(<ProviderTab selectedProvider="custom" settingsPayload={payload} settingsPayloadRef={{ current: payload }} onProviderChange={vi.fn()} />);
+
+  // 1. Create mode rejects any query (?) or fragment (#), including trailing empty delimiters.
+  fireEvent.click(screen.getByRole("button", { name: "添加提供商", exact: true }));
+  const createUrlInput = screen.getByRole("textbox", { name: "接口地址" });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  const createModelInput = screen.getByPlaceholderText("实际请求模型 ID");
+  fireEvent.change(createModelInput, { target: { value: "r43-model" } });
+  fireEvent.blur(createModelInput);
+  const createDiscover = screen.getByRole("button", { name: "获取模型列表" }) as HTMLButtonElement;
+  const createSave = screen.getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+
+  for (const blocked of [
+    "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY#R43_FRAGMENT",
+    "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY",
+    "http://127.0.0.1:54048/origin-query/v1?",
+    "http://127.0.0.1:54048/origin-query/v1#",
+    "http://127.0.0.1:54048/origin-query/v1#R43_FRAGMENT",
+    "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY#",
+  ]) {
+    fireEvent.change(createUrlInput, { target: { value: blocked } });
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(createUrlInput.getAttribute("aria-invalid")).toBe("true");
+    expect(createDiscover.disabled).toBe(true);
+    expect(createSave.disabled).toBe(true);
+    fireEvent.click(createDiscover);
+    fireEvent.click(createSave);
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  }
+
+  fireEvent.change(createUrlInput, { target: { value: "http://127.0.0.1:54048/origin-query/v1" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(createDiscover.disabled).toBe(false);
+  expect(createSave.disabled).toBe(false);
+
+  fireEvent.click(createDiscover);
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].body.validation_mode).toBe("create");
+
+  fireEvent.click(createSave);
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[1].method).toBe("PUT");
+  expect(requests[1].body.validation_mode).toBe("create");
+  expect((requests[1].body.custom as { base_url: string }).base_url).toBe("http://127.0.0.1:54048/origin-query/v1");
+
+  // 2. Edit mode still blocks non-empty fragments while allowing query strings and trailing empty #.
+  await waitFor(() => expect(screen.getByRole("button", { name: "编辑 Local gateway" }).getAttribute("aria-expanded")).toBe("false"));
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+  const editUrlInput = screen.getByRole("textbox", { name: "接口地址" });
+  const editDiscover = screen.getByRole("button", { name: "获取模型列表" }) as HTMLButtonElement;
+  const editSave = screen.getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+
+  for (const blockedEdit of [
+    "http://127.0.0.1:54048/origin-query/v1#R43_FRAGMENT",
+    "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY#R43_FRAGMENT",
+  ]) {
+    fireEvent.change(editUrlInput, { target: { value: blockedEdit } });
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(editUrlInput.getAttribute("aria-invalid")).toBe("true");
+    expect(editDiscover.disabled).toBe(true);
+    expect(editSave.disabled).toBe(true);
+  }
+
+  for (const allowedEdit of [
+    "http://127.0.0.1:54048/origin-query/v1?",
+    "http://127.0.0.1:54048/origin-query/v1#",
+    "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY",
+  ]) {
+    fireEvent.change(editUrlInput, { target: { value: allowedEdit } });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(editDiscover.disabled).toBe(false);
+    expect(editSave.disabled).toBe(false);
+  }
+
+  fireEvent.click(editDiscover);
+  await waitFor(() => expect(requests).toHaveLength(3));
+  expect(requests[2].body.validation_mode).toBe("edit");
+  expect((requests[2].body.custom as { base_url: string }).base_url).toBe("http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY");
+
+  fireEvent.click(editSave);
+  await waitFor(() => expect(requests).toHaveLength(4));
+  expect(requests[3].method).toBe("PUT");
+  expect(requests[3].body.validation_mode).toBe("edit");
+  expect((requests[3].body.custom as { base_url: string }).base_url).toBe("http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY");
+});

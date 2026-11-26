@@ -64,6 +64,7 @@ class PostContent(PostMetadata):
 
 class ChannelSummary(WireRecord):
     channel_name: str
+    description: str | None = None
     created_at: AwareDatetime
     created_by: str
     message_count: NonNegativeInt

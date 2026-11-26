@@ -252,13 +252,13 @@ def _extract_model_discovery(payload: Any) -> ModelDiscovery:
 
 
 def _build_openai_models_url(base_url: str) -> str:
-    root = base_url.strip().rstrip("/")
+    root = base_url.strip()
     if not root:
         return ""
 
     parsed = urlsplit(root)
     if not parsed.scheme or not parsed.netloc:
-        return f"{root}/models"
+        return f"{root.rstrip('/')}/models"
 
     path = parsed.path.rstrip("/")
     if path.endswith("/models"):
@@ -268,7 +268,30 @@ def _build_openai_models_url(base_url: str) -> str:
     else:
         next_path = f"{path}/models"
 
-    return urlunsplit((parsed.scheme, parsed.netloc, next_path, "", ""))
+    return urlunsplit((parsed.scheme, parsed.netloc, next_path, parsed.query, ""))
+
+
+def _build_anthropic_models_url(base_url: str) -> str:
+    root = base_url.strip()
+    if not root:
+        return "https://api.anthropic.com/v1/models"
+
+    parsed = urlsplit(root)
+    if not parsed.scheme or not parsed.netloc:
+        endpoint = root.rstrip("/")
+        if not endpoint.endswith("/v1"):
+            endpoint = f"{endpoint}/v1"
+        return f"{endpoint}/models"
+
+    path = parsed.path.rstrip("/")
+    if path.endswith("/models"):
+        next_path = path
+    elif path.endswith("/v1"):
+        next_path = f"{path}/models"
+    else:
+        next_path = f"{path}/v1/models" if path else "/v1/models"
+
+    return urlunsplit((parsed.scheme, parsed.netloc, next_path, parsed.query, ""))
 
 
 
@@ -376,13 +399,11 @@ async def _fetch_anthropic_models(
     auth_header: bool,
     proxy_mode: str = "inherit",
 ) -> list[str]:
-    endpoint = base_url.rstrip("/") if base_url.strip() else "https://api.anthropic.com/v1"
-    if not endpoint.endswith("/v1"):
-        endpoint = f"{endpoint}/v1"
-    async with application_http_client(f"{endpoint}/models", proxy_mode=proxy_mode,
+    models_url = _build_anthropic_models_url(base_url)
+    async with application_http_client(models_url, proxy_mode=proxy_mode,
         timeout=10.0, follow_redirects=False) as client:
         response = await client.get(
-            f"{endpoint}/models",
+            models_url,
             headers=_provider_request_headers(
                 api_key=api_key,
                 headers=headers,

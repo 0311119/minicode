@@ -1095,6 +1095,7 @@ class FileSwarmStore:
                 "task_id": str(payload.get("task_id") or ""),
                 "summary": str(payload.get("summary") or "")[:200],
                 "delivery_mode": payload.get("delivery_mode", "trigger_turn"),
+                "content_kind": str(payload.get("content_kind") or ""),
                 "sender_mailbox_epoch": max(0, int(payload.get("sender_mailbox_epoch") or 0)),
                 "recipient_mailbox_epoch": max(0, int(payload.get("recipient_mailbox_epoch") or 0)),
                 "recipient_mailbox_epochs": {

@@ -297,6 +297,7 @@ class SwarmMessageRecord:
     seq: int = 0
     # Messages written before this field existed always woke idle recipients.
     delivery_mode: Literal["queue_only", "trigger_turn"] = "trigger_turn"
+    content_kind: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -484,6 +485,7 @@ def _swarm_message_from_dict(data: dict[str, Any]) -> SwarmMessageRecord:
         created_at=int(data.get("created_at") or epoch_ms()),
         seq=int(data.get("seq") or 0),
         delivery_mode=data.get("delivery_mode", "trigger_turn"),
+        content_kind=str(data.get("content_kind") or ""),
     )
 
 

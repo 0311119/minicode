@@ -56,7 +56,13 @@ const credentialEndpointIdentity = (value: string): string => {
   }
 };
 
-const validateProviderBaseUrl = (value: string, tr: Translate): string => {
+type ProviderUrlValidationMode = "create" | "edit";
+
+const validateProviderBaseUrl = (
+  value: string,
+  tr: Translate,
+  mode: ProviderUrlValidationMode = "create",
+): string => {
   const trimmed = value.trim();
   if (!trimmed) return "";
   if (/[\s\u0000-\u001f]/.test(trimmed) || !/^https?:\/\/[^/?#]/i.test(trimmed)) {
@@ -69,6 +75,12 @@ const validateProviderBaseUrl = (value: string, tr: Translate): string => {
     }
     if (parsed.username || parsed.password || /^https?:\/\/[^/?#]*@/i.test(trimmed)) {
       return tr("接口地址不能包含用户名或密码，请使用独立的 API 密钥或请求头。");
+    }
+    if (mode === "create" && /^[^#]*\?/u.test(parsed.href)) {
+      return tr("新建提供商的接口地址不能包含查询参数（?）。");
+    }
+    if (parsed.hash || (mode === "create" && parsed.href.includes("#"))) {
+      return tr("接口地址不能包含片段标识（#）。");
     }
     return "";
   } catch {
@@ -262,7 +274,10 @@ export const ProviderTab = ({
   const showFixedAnthropicFormat = backendProvider(provider) === "anthropic";
   const configuredModelList = availableModelList.filter((item) => item.trim() && !isDraftModelId(item));
   const hasIncompleteModelMapping = availableModelList.some(isDraftModelId);
-  const baseUrlError = !isBedrockProvider && providerConfig.hasBaseUrl ? validateProviderBaseUrl(baseUrl, tr) : "";
+  const providerUrlValidationMode: ProviderUrlValidationMode = providerView === "detail" && detailKey.current === "new" ? "create" : "edit";
+  const baseUrlError = !isBedrockProvider && providerConfig.hasBaseUrl
+    ? validateProviderBaseUrl(baseUrl, tr, providerUrlValidationMode)
+    : "";
   const hasValidBaseUrl = !baseUrlError;
   const hasRequiredBaseUrl = provider !== "custom" || Boolean(baseUrl.trim());
   const hasRequiredModel = configuredModelList.length > 0;
@@ -738,7 +753,7 @@ export const ProviderTab = ({
 
   const payload = (
     draft = draftFromState(),
-    options: { activate?: boolean; includeProvider?: boolean; metadataIdsFilter?: Set<string> } = {},
+    options: { activate?: boolean; includeProvider?: boolean; metadataIdsFilter?: Set<string>; validationMode?: ProviderUrlValidationMode } = {},
   ) => {
     const bp = backendProvider(draft.provider);
     const wireApi = effectiveCustomWireApi(draft.provider, draft.baseUrl, draft.customWireApi);
@@ -794,6 +809,7 @@ export const ProviderTab = ({
     };
     return {
       confirm_sensitive_change: true,
+      ...(options.validationMode ? { validation_mode: options.validationMode } : {}),
       ...(options.activate || options.includeProvider ? { provider: bp } : {}),
       [bp]: section,
     };
@@ -802,7 +818,10 @@ export const ProviderTab = ({
   const saveProvider = async (draft = draftFromState(), options: { activate?: boolean; quiet?: boolean } = {}) => {
     const draftIsBedrock = draft.provider === "custom" && !!draft.aws && credentialEndpointIdentity(draft.baseUrl) === draft.awsEndpoint;
     const draftHasBaseUrl = PROVIDERS.find((item) => item.id === draft.provider)?.hasBaseUrl ?? false;
-    const draftBaseUrlError = !draftIsBedrock && draftHasBaseUrl ? validateProviderBaseUrl(draft.baseUrl, tr) : "";
+    const validationMode: ProviderUrlValidationMode = options.activate
+      ? "edit"
+      : (detailKey.current === "new" ? "create" : "edit");
+    const draftBaseUrlError = !draftIsBedrock && draftHasBaseUrl ? validateProviderBaseUrl(draft.baseUrl, tr, validationMode) : "";
     if (draftBaseUrlError) {
       if (!options.activate) {
         setSaveError(draftBaseUrlError);
@@ -828,7 +847,7 @@ export const ProviderTab = ({
       const res = await fetchWithTimeout(`${apiBase()}/api/llm/settings`, {
         method: "PUT",
         headers: authHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify(payload(draft, { activate: options.activate })),
+        body: JSON.stringify(payload(draft, { activate: options.activate, validationMode })),
       }, { timeoutMessage: tr("保存提供商配置超时，请重试。") });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -1146,6 +1165,7 @@ export const ProviderTab = ({
         body: JSON.stringify(
           payload(undefined, {
             includeProvider: true,
+            validationMode: providerUrlValidationMode,
             ...(endpointChangedFromSaved ? { metadataIdsFilter: manualEditsSnapshot } : {}),
           }),
         ),

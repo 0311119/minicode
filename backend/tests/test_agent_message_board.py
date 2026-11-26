@@ -164,12 +164,32 @@ async def test_notification_is_current_turn_assistant_fragment_without_idle_queu
     assert restored[0].role == "assistant" and restored[0].content_kind == "agent_message_board.notification"
     assert not restored[0].is_user_input and not builder.guardian_evidence.snapshot().transcript
     kernel.defer_mailbox_to_next_turn()
-    await call(case, "post", {"channel_name": "updates", "text": "late", "agents_to_notify": ["/root/worker", "/root/idle"]})
+    late = await call(case, "post", {"channel_name": "updates", "text": "late", "agents_to_notify": ["/root/worker", "/root/idle"]})
     assert not running.run_context.turn_input_queue.has_message_board_notifications()
+    worker_queued = case.runtime.list_swarm_messages(participant_id="child-worker", conversation_id="tree-thread")
+    assert len(worker_queued) == 1
+    assert worker_queued[0].delivery_mode == "queue_only"
+    assert worker_queued[0].content_kind == "agent_message_board.notification"
+    assert late["message_id"] in worker_queued[0].content
     running.run_context.turn_input_queue.begin_turn("next-real-turn")
     assert not running.run_context.turn_input_queue.take_message_board_notifications()
-    assert case.runtime.list_swarm_messages(participant_id="child-idle", conversation_id="tree-thread") == []
+    from backend.agent.mailbox_delivery import inject_subagent_mailbox_updates
+    next_ctx = ContextBuilder()
+    injected = await inject_subagent_mailbox_updates(
+        ctx=next_ctx,
+        state=AgentState(user_message="next"),
+        metadata={**running.metadata, "agent_mode": "subagent", "run_id": "next-real-turn", "turn_id": "next-real-turn"},
+        conversation_id="tree-thread",
+        run_context=running.run_context,
+    )
+    assert injected == 1
+    next_history = next_ctx._history
+    assert any(msg.role == "assistant" and msg.content_kind == "agent_message_board.notification" and late["message_id"] in msg.content for msg in next_history)
+    idle_queued = case.runtime.list_swarm_messages(participant_id="child-idle", conversation_id="tree-thread")
+    assert len(idle_queued) == 2
+    assert all(msg.delivery_mode == "queue_only" and msg.content_kind == "agent_message_board.notification" for msg in idle_queued)
     assert "child-idle" not in case.runtime._subagent_mailbox_turns
+    assert case.runtime.list_swarm_messages(participant_id="parent", conversation_id="tree-thread") == []
 
 
 @pytest.mark.asyncio
@@ -374,3 +394,345 @@ async def test_real_source_v2_background_child_passes_receiving_profile_and_boar
     finally:
         await case.runtime.aclose(release_lease=True)
         await artifacts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_create_channel_description_utf8_byte_limit_migration_and_cold_restore(tmp_path):
+    for backend in ("in_memory", "local"):
+        root_dir = tmp_path / backend
+        case = make_case(root_dir, backend=backend)
+        try:
+            # Omitting description keeps wire shape compatible (no "description" key).
+            plain = await call(case, "create_channel", {"channel_name": "plain"})
+            assert "description" not in plain
+
+            # 512 UTF-8 bytes multibyte boundary succeeds and respects subscribe=false.
+            exact_512 = ("中" * 170) + "ab"
+            assert len(exact_512.encode("utf-8")) == 512
+            created = await call(case, "create_channel", {
+                "channel_name": "described",
+                "description": exact_512,
+                "subscribe": False,
+            })
+            assert created["description"] == exact_512
+            listed = await call(case, "get_channels", {"query": "described"})
+            assert listed["results"][0]["description"] == exact_512
+
+            database = case.runtime.message_boards.open("tree-thread", backend)
+            with database.transaction(write=False) as db:
+                assert db.execute("SELECT COUNT(*) FROM subscriptions WHERE agent='/root' AND target LIKE '%described%'").fetchone()[0] == 0
+            other, _ = child(case)
+            await call(case, "post", {"channel_name": "described", "text": "Should not notify root"}, context=other)
+            assert case.runtime.list_swarm_messages(participant_id="parent", conversation_id="tree-thread") == []
+
+            # 513 UTF-8 bytes (only 171 characters) and 513 ASCII bytes are rejected before any DB write.
+            too_long_mb = "中" * 171
+            assert len(too_long_mb) == 171 and len(too_long_mb.encode("utf-8")) == 513
+            for bad_name, bad_desc in (("bad_mb", too_long_mb), ("bad_ascii", "a" * 513)):
+                rejected = await run_tool(
+                    ToolCallEvent(f"reject-{bad_name}", "create_channel", {
+                        "channel_name": bad_name,
+                        "description": bad_desc,
+                    }),
+                    case.registry,
+                    case.root,
+                )
+                assert rejected.is_error and "512 UTF-8 bytes" in rejected.content
+            channels = await call(case, "get_channels", {})
+            assert {item["channel_name"] for item in channels["results"]} == {"plain", "described"}
+        finally:
+            await case.runtime.aclose(release_lease=True)
+
+    # Local backend cold restore and legacy SQLite migration without description column.
+    reopened_case = make_case(tmp_path / "local", backend="local", run_id="main-b")
+    try:
+        listed = await call(reopened_case, "get_channels", {"query": "described"})
+        assert listed["results"][0]["description"] == ("中" * 170) + "ab"
+    finally:
+        await reopened_case.runtime.aclose(release_lease=True)
+
+    import sqlite3
+    legacy_dir = tmp_path / "legacy"
+    legacy_db_path = legacy_dir / "agent_message_board_1.sqlite"
+    # Verify legacy table without description column migrates cleanly when opened.
+    legacy_db_path.parent.mkdir(parents=True, exist_ok=True)
+    if legacy_db_path.exists():
+        legacy_db_path.unlink()
+    conn = sqlite3.connect(str(legacy_db_path))
+    conn.executescript("""
+    CREATE TABLE deleted_boards (board TEXT PRIMARY KEY NOT NULL);
+    CREATE TABLE channels (
+     board TEXT NOT NULL, name TEXT NOT NULL, name_search TEXT NOT NULL,
+     created_at TEXT NOT NULL, timestamp INTEGER NOT NULL, author TEXT NOT NULL,
+     PRIMARY KEY(board,name));
+    INSERT INTO channels(board, name, name_search, created_at, timestamp, author)
+     VALUES('tree-thread', 'legacy_chan', 'legacy_chan', '2026-01-01T00:00:00Z', 1, '/root');
+    CREATE TABLE posts (
+     seq INTEGER PRIMARY KEY AUTOINCREMENT, board TEXT NOT NULL, id TEXT NOT NULL,
+     channel TEXT NOT NULL, root TEXT NOT NULL, author TEXT NOT NULL, timestamp INTEGER NOT NULL,
+     body_search TEXT NOT NULL, payload TEXT NOT NULL, request_id TEXT NOT NULL, request TEXT NOT NULL,
+     UNIQUE(board,id), UNIQUE(board,request_id));
+    CREATE TABLE subscriptions (
+     board TEXT NOT NULL, target TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY(board,target,agent));
+    CREATE TABLE subscription_opt_outs (
+     board TEXT NOT NULL, target TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY(board,target,agent));
+    """)
+    conn.commit()
+    conn.close()
+    migrated = make_case(legacy_dir, backend="local", run_id="main-legacy")
+    try:
+        old_channels = await call(migrated, "get_channels", {"query": "legacy_chan"})
+        assert len(old_channels["results"]) == 1 and "description" not in old_channels["results"][0]
+        res = await call(migrated, "create_channel", {"channel_name": "migrated", "description": "R40 purpose 设计"})
+        assert res["description"] == "R40 purpose 设计"
+    finally:
+        await migrated.runtime.aclose(release_lease=True)
+
+
+@pytest.mark.asyncio
+async def test_idle_root_and_child_receive_queued_board_notice_once_on_next_turn(tmp_path):
+    from backend.agent.loop import run_agent_loop
+    from backend.agent.mailbox_delivery import inject_subagent_mailbox_updates
+    from backend.agent.turn_input import TurnInputQueue
+
+    class BoardLoopModel(RecordingModel):
+        def __init__(self):
+            super().__init__()
+            self.scripted: list[list[ToolCallEvent]] = []
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            self.calls.append((list(messages), tools))
+            pending_calls = self.scripted.pop(0) if self.scripted else []
+            if pending_calls:
+                yield StreamEvent(StreamEventType.TOOL_CALL, tool_calls=pending_calls)
+                yield StreamEvent(StreamEventType.DONE, finish_reason="tool_calls")
+            else:
+                yield StreamEvent(StreamEventType.TEXT_CHUNK, content="ROOT_OR_CHILD_DONE", phase="final_answer")
+                yield StreamEvent(StreamEventType.DONE, finish_reason="stop")
+
+    for backend in ("in_memory", "local"):
+        base = tmp_path / f"idle-{backend}"
+        model = BoardLoopModel()
+        case = make_case(base, backend=backend, model=model)
+        artifacts = ArtifactStore(storage_dir=base / "artifacts")
+        checker = PermissionChecker(PermissionSettings(), workspace_root=base)
+
+        def build_worker_context(current_runtime, current_snapshot, subagent_record) -> ToolExecutionContext:
+            subagent_id = subagent_record.subagent_id
+            profile = AgentExecutionProfile(delivery="background", message_coordination=True, constrained_async_surface=True)
+            policy = effective_toolset_policy(base_policy=subagent_toolset_policy(execution_profile=profile),
+                tool_registry=case.registry, disabled_tools=set(), requires_explicit_workspace=False, workspace_root=base,
+                permission_mode="bypass", tool_mode="direct", model_execution=current_snapshot)
+            return replace(
+                case.root,
+                turn_id=subagent_id,
+                permission=replace(checker.build_context(mode="bypass"), source=f"subagent:{subagent_id}"),
+                model_execution=current_snapshot,
+                metadata={
+                    "agent_id": subagent_id,
+                    "agent_mode": "subagent",
+                    "agent_path": subagent_record.agent_path,
+                    "mailbox_epoch": subagent_record.mailbox_epoch,
+                    "run_id": subagent_id,
+                    "turn_id": subagent_id,
+                    "_agent_execution_profile": profile,
+                    "_toolset_policy": policy,
+                },
+                run_context=RunContext(agent_runtime=current_runtime, model_execution=current_snapshot, is_subagent=True, multi_agent_version="v2"),
+            )
+
+        try:
+            # 1. Root runs Turn 1 via real TurnKernel + run_agent_loop, creates & subscribes channel, then goes idle.
+            root_ctx_turn1 = ContextBuilder()
+            state1 = AgentState(user_message="Create channel", conversation_id="tree-thread")
+            rc1 = RunContext(agent_runtime=case.runtime, model_execution=case.snapshot, multi_agent_version="v2")
+            meta1 = {"run_id": "root-turn-1", "turn_id": "root-turn-1", "conversation_id": "tree-thread"}
+            record1 = case.runtime.start_run(run_id="root-turn-1", conversation_id="tree-thread")
+            kernel1 = TurnKernel(runtime=case.runtime, run_record=record1, metadata=meta1, emit_event=None,
+                initial_user_message="Create channel", state=state1, run_context=rc1)
+            model.scripted = [
+                [ToolCallEvent("t1-create", "create_channel", {"channel_name": "design"})],
+                [],
+            ]
+            async for _ in run_agent_loop(
+                "Create channel",
+                model,
+                case.registry,
+                artifacts,
+                checker,
+                agent_settings=case.config.agent,
+                context_builder=root_ctx_turn1,
+                state=state1,
+                permission_context=checker.build_context(mode="bypass"),
+                metadata=meta1,
+                run_context=rc1,
+                turn_kernel=kernel1,
+            ):
+                pass
+            kernel1.complete_run_record("completed")
+            assert ("tree-thread", "/root") not in case.runtime.message_boards.active
+
+            # 2. Child executes post while root is idle -> notice queues without waking root.
+            worker = case.runtime.start_subagent(
+                subagent_id="child-worker",
+                parent_run_id="root-turn-1",
+                agent_type="general",
+                task_id="worker",
+                agent_path_segment="worker",
+                background=True,
+            )
+            worker_context = build_worker_context(case.runtime, case.snapshot, worker)
+            posted = await call(case, "post", {"channel_name": "design", "text": "Worker idle board decision"}, context=worker_context)
+            assert case.runtime.list_parent_notifications(conversation_id="tree-thread", status="pending") == []
+            queued = case.runtime.list_swarm_messages(participant_id="parent", conversation_id="tree-thread")
+            assert len(queued) == 1
+            assert queued[0].delivery_mode == "queue_only"
+            assert queued[0].content_kind == "agent_message_board.notification"
+            assert posted["message_id"] in queued[0].content
+            case.runtime.complete_subagent(worker.subagent_id, agent_path=worker.agent_path, mailbox_epoch=worker.mailbox_epoch)
+
+            # Foreign conversation remains isolated.
+            foreign = make_case(base / "foreign", backend="in_memory")
+            try:
+                assert foreign.runtime.list_swarm_messages(participant_id="parent", conversation_id="other-thread") == []
+            finally:
+                await foreign.runtime.aclose(release_lease=True)
+
+            # For local backend, close & reopen AgentRuntime before Turn 2 to cover cold recovery of queued notice.
+            if backend == "local":
+                await case.runtime.aclose(release_lease=True)
+                case.runtime = AgentRuntime(metrics_file=base / "metrics.jsonl", swarm_store_dir=base / "swarm", enable_lease_heartbeat=False)
+                case.runtime.configure_subagent_limit("tree-thread", 4, source_v2=True)
+                case.snapshot = replace(case.snapshot, llm=model)
+
+            # 3. Root starts Turn 2 via real TurnKernel + run_agent_loop -> model sees CHANNEL_POST notice exactly once.
+            model.calls.clear()
+            root_ctx_turn2 = ContextBuilder()
+            state2 = AgentState(user_message="Continue root turn 2", conversation_id="tree-thread")
+            rc2 = RunContext(agent_runtime=case.runtime, model_execution=case.snapshot, multi_agent_version="v2")
+            meta2 = {"run_id": "root-turn-2", "turn_id": "root-turn-2", "conversation_id": "tree-thread"}
+            record2 = case.runtime.start_run(run_id="root-turn-2", conversation_id="tree-thread")
+            kernel2 = TurnKernel(runtime=case.runtime, run_record=record2, metadata=meta2, emit_event=None,
+                initial_user_message="Continue root turn 2", state=state2, run_context=rc2)
+            model.scripted = [[]]
+            async for _ in run_agent_loop(
+                "Continue root turn 2",
+                model,
+                case.registry,
+                artifacts,
+                checker,
+                agent_settings=case.config.agent,
+                context_builder=root_ctx_turn2,
+                state=state2,
+                permission_context=checker.build_context(mode="bypass"),
+                metadata=meta2,
+                run_context=rc2,
+                turn_kernel=kernel2,
+            ):
+                pass
+            kernel2.complete_run_record("completed")
+            turn2_messages, _ = model.calls[0]
+            board_notices = [
+                msg for msg in turn2_messages
+                if msg.role == "assistant" and msg.content_kind == "agent_message_board.notification"
+            ]
+            assert len(board_notices) == 1
+            assert "Message Type: CHANNEL_POST" in board_notices[0].content
+            assert posted["message_id"] in board_notices[0].content
+            assert "Worker idle board decision" in board_notices[0].content
+
+            # 4. Turn 3 must NOT re-inject the already acknowledged notice.
+            model.calls.clear()
+            root_ctx_turn3 = ContextBuilder()
+            state3 = AgentState(user_message="Continue root turn 3", conversation_id="tree-thread")
+            rc3 = RunContext(agent_runtime=case.runtime, model_execution=case.snapshot, multi_agent_version="v2")
+            meta3 = {"run_id": "root-turn-3", "turn_id": "root-turn-3", "conversation_id": "tree-thread"}
+            record3 = case.runtime.start_run(run_id="root-turn-3", conversation_id="tree-thread")
+            kernel3 = TurnKernel(runtime=case.runtime, run_record=record3, metadata=meta3, emit_event=None,
+                initial_user_message="Continue root turn 3", state=state3, run_context=rc3)
+            model.scripted = [[]]
+            async for _ in run_agent_loop(
+                "Continue root turn 3",
+                model,
+                case.registry,
+                artifacts,
+                checker,
+                agent_settings=case.config.agent,
+                context_builder=root_ctx_turn3,
+                state=state3,
+                permission_context=checker.build_context(mode="bypass"),
+                metadata=meta3,
+                run_context=rc3,
+                turn_kernel=kernel3,
+            ):
+                pass
+            kernel3.complete_run_record("completed")
+            turn3_messages, _ = model.calls[0]
+            assert not any(msg.content_kind == "agent_message_board.notification" for msg in turn3_messages)
+
+            # 5. Unsubscribing stops subsequent queued idle notices.
+            case.runtime.start_run(run_id="root-turn-4", conversation_id="tree-thread")
+            root_unsub_ctx = replace(
+                case.root,
+                turn_id="root-turn-4",
+                model_execution=case.snapshot,
+                metadata={**case.root.metadata, "run_id": "root-turn-4", "turn_id": "root-turn-4"},
+                run_context=RunContext(agent_runtime=case.runtime, model_execution=case.snapshot, multi_agent_version="v2"),
+            )
+            await call(case, "unsubscribe", {"channel_name": "design"}, context=root_unsub_ctx)
+            case.runtime.complete_run("root-turn-4", "completed")
+            worker2 = case.runtime.start_subagent(
+                subagent_id=worker.subagent_id,
+                parent_run_id="root-turn-4",
+                agent_type="general",
+                task_id="worker",
+                agent_path_segment="worker",
+                background=True,
+            )
+            worker_context2 = build_worker_context(case.runtime, case.snapshot, worker2)
+            unsub_post = await call(case, "post", {"channel_name": "design", "text": "After unsubscribe"}, context=worker_context2)
+            parent_msgs = case.runtime.list_swarm_messages(participant_id="parent", conversation_id="tree-thread")
+            assert all(unsub_post["message_id"] not in msg.content for msg in parent_msgs)
+            case.runtime.complete_subagent(worker2.subagent_id, agent_path=worker2.agent_path, mailbox_epoch=worker2.mailbox_epoch)
+
+            # 6. Idle completed subagent also queues notice at next mailbox_epoch and receives it on resume.
+            case.runtime.start_run(run_id="root-turn-5", conversation_id="tree-thread")
+            root_turn5_ctx = replace(
+                case.root,
+                turn_id="root-turn-5",
+                model_execution=case.snapshot,
+                metadata={**case.root.metadata, "run_id": "root-turn-5", "turn_id": "root-turn-5"},
+                run_context=RunContext(agent_runtime=case.runtime, model_execution=case.snapshot, multi_agent_version="v2"),
+            )
+            await call(case, "subscribe", {"channel_name": "design", "target_agent": "/root/worker"}, context=root_turn5_ctx)
+            child_post = await call(case, "post", {"channel_name": "design", "text": "For sleeping worker"}, context=root_turn5_ctx)
+            assert worker.subagent_id not in case.runtime._subagent_mailbox_turns
+            resumed_worker = case.runtime.start_subagent(
+                subagent_id=worker.subagent_id,
+                parent_run_id="root-turn-5",
+                agent_type="general",
+                task_id="worker",
+                agent_path_segment="worker",
+                background=True,
+            )
+            worker_rc = RunContext(agent_runtime=case.runtime, model_execution=case.snapshot, is_subagent=True, multi_agent_version="v2", turn_input_queue=TurnInputQueue())
+            worker_rc.turn_input_queue.begin_turn(worker.subagent_id)
+            worker_ctx = ContextBuilder()
+            worker_injected = await inject_subagent_mailbox_updates(
+                ctx=worker_ctx,
+                state=AgentState(user_message="wake"),
+                metadata={
+                    "agent_id": worker.subagent_id,
+                    "agent_mode": "subagent",
+                    "run_id": worker.subagent_id,
+                    "turn_id": worker.subagent_id,
+                    "mailbox_epoch": resumed_worker.mailbox_epoch,
+                },
+                conversation_id="tree-thread",
+                run_context=worker_rc,
+            )
+            assert worker_injected == 1
+            assert any(child_post["message_id"] in msg.content and msg.content_kind == "agent_message_board.notification" for msg in worker_ctx._history)
+        finally:
+            await case.runtime.aclose(release_lease=True)
+            await artifacts.aclose()

@@ -18,11 +18,12 @@ from backend.ids import new_uuid7
 
 logger = logging.getLogger(__name__)
 SUPPORTED_BOARD_BACKENDS = frozenset({"in_memory", "local", "remote"})
+MAX_CHANNEL_DESCRIPTION_BYTES = 512
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS deleted_boards (board TEXT PRIMARY KEY NOT NULL);
 CREATE TABLE IF NOT EXISTS channels (
  board TEXT NOT NULL, name TEXT NOT NULL, name_search TEXT NOT NULL,
- created_at TEXT NOT NULL, timestamp INTEGER NOT NULL, author TEXT NOT NULL,
+ description TEXT, created_at TEXT NOT NULL, timestamp INTEGER NOT NULL, author TEXT NOT NULL,
  PRIMARY KEY(board,name));
 CREATE TABLE IF NOT EXISTS posts (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, board TEXT NOT NULL, id TEXT NOT NULL,
@@ -41,6 +42,16 @@ CREATE TABLE IF NOT EXISTS subscription_opt_outs (
 
 class MessageBoardError(ValueError):
     pass
+
+
+def validate_channel_description(description: Any) -> str | None:
+    if description is None:
+        return None
+    if not isinstance(description, str):
+        raise MessageBoardError("channel description must be a string")
+    if len(description.encode("utf-8")) > MAX_CHANNEL_DESCRIPTION_BYTES:
+        raise MessageBoardError(f"channel description must be at most {MAX_CHANNEL_DESCRIPTION_BYTES} UTF-8 bytes")
+    return description
 
 
 def encode(value: Any) -> str:
@@ -95,6 +106,9 @@ class BoardDatabase:
         self.connection = sqlite3.connect(str(path) if path is not None else ":memory:", check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.executescript(SCHEMA)
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(channels)")}
+        if "description" not in columns:
+            self.connection.execute("ALTER TABLE channels ADD COLUMN description TEXT")
         self.lock = RLock()
 
     @contextmanager
@@ -163,6 +177,28 @@ class MessageBoards:
             return False
         return active.queue.deliver_message_board_notification(notification(post),
             expected_turn_id=expected_turn_id if expected_turn_id is not None else active.turn_id)
+
+    def deliver_or_queue(self, actor: "BoardActor", target_path: str, target_id: str, post: dict) -> bool:
+        """Deliver to an active turn, or enqueue in the shared mailbox for idle/next-turn delivery."""
+        if self.notify(actor.tree, target_path, target_id, post):
+            return True
+        recipient_id = "parent" if target_path == "/root" else target_id
+        sender_subagent = actor.runtime.get_subagent(actor.actor_id)
+        sender_epoch = int(sender_subagent.mailbox_epoch or 0) if sender_subagent is not None else 0
+        actor.runtime.send_swarm_message(
+            sender_id=actor.actor_id,
+            recipient_id=recipient_id,
+            content=notification(post),
+            author_agent_path=actor.path,
+            recipient_agent_path=target_path,
+            conversation_id=actor.tree,
+            sender_mailbox_epoch=sender_epoch,
+            recipient_mailbox_epoch=0 if recipient_id == "parent" else None,
+            delivery_mode="queue_only",
+            notify_parent=False,
+            content_kind="agent_message_board.notification",
+        )
+        return True
 
     def delete_tree(self, tree: str) -> None:
         database = self.memory.pop(tree, None)
@@ -254,8 +290,11 @@ class AgentMessageBoard:
             raise MessageBoardError("channel not found in this board")
         count = db.execute("SELECT COUNT(*) FROM posts WHERE board=? AND channel=?", (self.tree, name)).fetchone()[0]
         last = db.execute("SELECT id FROM posts WHERE board=? AND channel=? ORDER BY timestamp DESC,seq DESC LIMIT 1", (self.tree, name)).fetchone()
-        return {"channel_name": name, "created_at": channel["created_at"], "created_by": channel["author"],
+        summary = {"channel_name": name, "created_at": channel["created_at"], "created_by": channel["author"],
             "message_count": count, "last_message_id": last[0] if last else None}
+        if "description" in channel.keys() and channel["description"] is not None:
+            summary["description"] = channel["description"]
+        return summary
 
     def _load_post(self, db, message_id: str, *, root: bool = False):
         row = db.execute("SELECT * FROM posts WHERE board=? AND id=?", (self.tree, _uuid(message_id))).fetchone()
@@ -265,13 +304,15 @@ class AgentMessageBoard:
             raise MessageBoardError("thread_id must identify a top-level post")
         return row
 
-    def _insert_channel(self, db, name: str, now: datetime) -> None:
+    def _insert_channel(self, db, name: str, now: datetime, description: Any = None) -> None:
         if not name or len(name.encode()) > 128 or name.strip() != name or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name):
             raise MessageBoardError("channel names must contain 1–128 bytes without edge whitespace or control characters")
+        validated_description = validate_channel_description(description)
         if db.execute("SELECT 1 FROM channels WHERE board=? AND name=?", (self.tree, name)).fetchone():
             raise MessageBoardError("channel already exists")
-        db.execute("INSERT INTO channels VALUES(?,?,?,?,?,?)", (self.tree, name, name.casefold(), now.isoformat().replace("+00:00", "Z"),
-            int(now.timestamp() * 1_000_000), self.actor.path))
+        db.execute("INSERT INTO channels(board,name,name_search,description,created_at,timestamp,author) VALUES(?,?,?,?,?,?,?)", (
+            self.tree, name, name.casefold(), validated_description,
+            now.isoformat().replace("+00:00", "Z"), int(now.timestamp() * 1_000_000), self.actor.path))
 
     def _auto_subscribe(self, db, target: str, path: str) -> None:
         db.execute("INSERT OR IGNORE INTO subscriptions SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM subscription_opt_outs WHERE board=?1 AND target=?2 AND agent=?3)",
@@ -284,7 +325,7 @@ class AgentMessageBoard:
                 raise MessageBoardError("message board has been permanently deleted")
             if name == "create_channel":
                 channel = args["channel_name"]
-                self._insert_channel(db, channel, datetime.now(timezone.utc))
+                self._insert_channel(db, channel, datetime.now(timezone.utc), description=args.get("description"))
                 if args.get("subscribe", True):
                     self._auto_subscribe(db, encode(["channel", channel]), self.actor.path)
                 return self._channel(db, channel), [], None

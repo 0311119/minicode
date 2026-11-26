@@ -441,6 +441,16 @@ def mailbox_agent_input_messages(messages: list[Any]) -> list[dict[str, Any]]:
     inputs = []
     legacy = []
     for message in messages:
+        if getattr(message, "content_kind", "") == "agent_message_board.notification":
+            if legacy:
+                inputs.append({"content": format_subagent_mailbox_injection(legacy), "provider_items": []})
+                legacy = []
+            inputs.append({
+                "content": message.content,
+                "provider_items": [],
+                "content_kind": "agent_message_board.notification",
+            })
+            continue
         if getattr(message, "author_agent_path", ""):
             if legacy:
                 inputs.append({"content": format_subagent_mailbox_injection(legacy), "provider_items": []})
@@ -600,7 +610,9 @@ async def inject_subagent_mailbox_updates(
         if before_inject is not None:
             before_inject()
         for model_input in mailbox_agent_input_messages(messages):
-            if model_input["provider_items"]:
+            if model_input.get("content_kind") == "agent_message_board.notification":
+                ctx.append_message_board_notification(model_input["content"])
+            elif model_input["provider_items"]:
                 ctx.append_agent_input_messages([model_input])
             else:
                 ctx.append_user(model_input["content"])

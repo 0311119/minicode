@@ -805,3 +805,199 @@ def test_provider_settings_and_discovery_reject_malformed_ipv6_and_embedded_cred
         good_refresh = asyncio.run(routes_llm.refresh_llm_models_api(req_good))
         assert good_refresh.source == "live"
         assert good_refresh.models == ["local-model"]
+
+
+def test_provider_url_query_and_fragment_create_vs_edit_and_discovery_preservation(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+    from backend import config_helpers
+    from backend.api import routes_llm
+    from backend.config import SettingsError, get_llm_settings_payload, save_llm_settings
+
+    config_helpers.SETTINGS_FILE.write_text("{}", encoding="utf-8")
+    before_bytes = config_helpers.SETTINGS_FILE.read_bytes()
+    called = False
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(routes_llm, "_fetch_openai_compatible_models", fail_if_called)
+    monkeypatch.setattr(routes_llm, "_fetch_anthropic_models", fail_if_called)
+
+    create_rejected_urls = [
+        "http://127.0.0.1:54048/origin-query/v1?region=r43",
+        "http://127.0.0.1:54048/origin-query/v1?",
+        "http://127.0.0.1:54048/origin-query/v1#r43",
+        "http://127.0.0.1:54048/origin-query/v1#",
+        "http://127.0.0.1:54048/origin-query/v1?region=r43#r43",
+    ]
+    for bad_url in create_rejected_urls:
+        for provider_name, extra in (
+            ("custom", {"wire_api": "chat"}),
+            ("openai", {"wire_api": "responses"}),
+            ("anthropic", {}),
+        ):
+            section_payload = {
+                "base_url": bad_url,
+                "model": "valid-model",
+                "available_models": ["valid-model"],
+                **extra,
+            }
+            with pytest.raises(SettingsError):
+                save_llm_settings({"provider": provider_name, provider_name: section_payload})
+            assert config_helpers.SETTINGS_FILE.read_bytes() == before_bytes
+
+            req = LLMSettingsUpdateRequest.model_validate({
+                "provider": provider_name,
+                "confirm_sensitive_change": True,
+                "validation_mode": "create",
+                provider_name: section_payload,
+            })
+            with pytest.raises(HTTPException) as put_exc:
+                asyncio.run(routes_llm.update_llm_settings_api(req))
+            assert put_exc.value.status_code == 400
+            assert config_helpers.SETTINGS_FILE.read_bytes() == before_bytes
+
+            api_discovery = asyncio.run(routes_llm.refresh_llm_models_api(req))
+            assert api_discovery.source == "manual"
+            assert api_discovery.failure_kind == "configuration_error"
+            assert api_discovery.retryable is False
+            assert not called
+
+    # Seed clean endpoints so subsequent edit-mode validation preserves query strings.
+    save_llm_settings({
+        "provider": "custom",
+        "custom": {
+            "base_url": "http://127.0.0.1:54048/origin-query/v1",
+            "model": "valid-model",
+            "available_models": ["valid-model"],
+            "wire_api": "chat",
+        },
+        "openai": {
+            "base_url": "http://127.0.0.1:54048/openai/v1",
+            "model": "gpt-5",
+            "available_models": ["gpt-5"],
+            "wire_api": "responses",
+        },
+        "anthropic": {
+            "base_url": "http://127.0.0.1:54048/anthropic",
+            "model": "claude-sonnet-4-6",
+            "available_models": ["claude-sonnet-4-6"],
+        },
+    })
+    before_edit = get_llm_settings_payload(include_api_keys=True)
+
+    # Non-empty fragments remain forbidden even in edit mode.
+    for frag_url in (
+        "http://127.0.0.1:54048/origin-query/v1#R43_FRAGMENT",
+        "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY#R43_FRAGMENT",
+    ):
+        req_frag = LLMSettingsUpdateRequest.model_validate({
+            "provider": "custom",
+            "confirm_sensitive_change": True,
+            "validation_mode": "edit",
+            "custom": {
+                "base_url": frag_url,
+                "model": "valid-model",
+                "available_models": ["valid-model"],
+                "wire_api": "chat",
+            },
+        })
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(routes_llm.update_llm_settings_api(req_frag))
+        assert exc.value.status_code == 400
+        assert get_llm_settings_payload(include_api_keys=True) == before_edit
+        refresh_frag = asyncio.run(routes_llm.refresh_llm_models_api(req_frag))
+        assert refresh_frag.failure_kind == "configuration_error"
+        assert not called
+
+    # Explicit create mode still blocks query/fragment even when a saved endpoint already exists.
+    req_explicit_create = LLMSettingsUpdateRequest.model_validate({
+        "provider": "custom",
+        "confirm_sensitive_change": True,
+        "validation_mode": "create",
+        "custom": {
+            "base_url": "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY",
+            "model": "valid-model",
+            "available_models": ["valid-model"],
+            "wire_api": "chat",
+        },
+    })
+    with pytest.raises(HTTPException) as exc_create:
+        asyncio.run(routes_llm.update_llm_settings_api(req_explicit_create))
+    assert exc_create.value.status_code == 400
+    assert get_llm_settings_payload(include_api_keys=True) == before_edit
+
+    # Edit mode saves queries and trailing empty '#' without stripping query, and outbound discovery retains ?query.
+    monkeypatch.undo()
+    outbound_urls: list[str] = []
+
+    class _FakeResponse:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {"data": [{"id": "r43-model"}]}
+
+    class _FakeClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return None
+
+        async def get(self, url: str, **_kwargs):
+            outbound_urls.append(url)
+            return _FakeResponse()
+
+    monkeypatch.setattr(
+        llm_provider_helpers,
+        "application_http_client",
+        lambda *_args, **_kwargs: _FakeClient(),
+    )
+
+    for provider_name, url_input, expected_saved, expected_get, extra in (
+        (
+            "custom",
+            "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY#",
+            "http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY",
+            "http://127.0.0.1:54048/origin-query/v1/models?region=R43_QUERY",
+            {"wire_api": "chat"},
+        ),
+        (
+            "openai",
+            "http://127.0.0.1:54048?region=R43_QUERY",
+            "http://127.0.0.1:54048/v1?region=R43_QUERY",
+            "http://127.0.0.1:54048/v1/models?region=R43_QUERY",
+            {"wire_api": "responses"},
+        ),
+        (
+            "anthropic",
+            "http://127.0.0.1:54048/anthropic?region=R43_QUERY",
+            "http://127.0.0.1:54048/anthropic?region=R43_QUERY",
+            "http://127.0.0.1:54048/anthropic/v1/models?region=R43_QUERY",
+            {},
+        ),
+    ):
+        req_edit = LLMSettingsUpdateRequest.model_validate({
+            "provider": provider_name,
+            "confirm_sensitive_change": True,
+            "validation_mode": "edit",
+            provider_name: {
+                "base_url": url_input,
+                "model": "valid-model",
+                "available_models": ["valid-model"],
+                **extra,
+            },
+        })
+        saved_payload = asyncio.run(routes_llm.update_llm_settings_api(req_edit))
+        assert saved_payload[provider_name]["base_url"] == expected_saved
+        refresh_ok = asyncio.run(routes_llm.refresh_llm_models_api(req_edit))
+        assert refresh_ok.source == "live"
+        assert "r43-model" in refresh_ok.models
+        assert outbound_urls[-1] == expected_get
+        assert "#" not in outbound_urls[-1]

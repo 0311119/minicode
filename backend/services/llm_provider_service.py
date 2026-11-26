@@ -12,7 +12,7 @@ from backend.config import (
     normalize_custom_wire_api,
     resolve_provider_api_key_for_base_url,
 )
-from backend.config_helpers import SettingsError, validate_provider_base_url
+from backend.config_helpers import SettingsError, _get_llm_section, _load_settings_json, validate_provider_base_url
 from backend.llm.provider_contracts import normalize_model_limit
 from backend.llm.reasoning_effort import normalize_reasoning_effort, reasoning_effort_levels
 from backend.llm.proxy_policy import normalize_provider_proxy_mode
@@ -319,8 +319,17 @@ async def refresh_llm_models(
     """Discover candidates for a provider draft without changing saved settings."""
     provider = _normalize_provider_value(request.provider)
 
+    raw_validation_mode = str(getattr(request, "validation_mode", None) or "").strip().lower()
+    raw_llm = _get_llm_section(_load_settings_json())
+
     if provider == "anthropic":
         current = get_anthropic_settings()
+        raw_saved = raw_llm.get("anthropic") if isinstance(raw_llm.get("anthropic"), dict) else {}
+        validation_mode = (
+            raw_validation_mode
+            if raw_validation_mode in {"create", "edit"}
+            else ("edit" if str(raw_saved.get("base_url") or "").strip() else "create")
+        )
         proxy_mode = _request_proxy_mode(request.anthropic, current)
         headers = _request_headers(request.anthropic, current)
         auth_header = _request_auth_header(request.anthropic, current)
@@ -328,7 +337,7 @@ async def refresh_llm_models(
         discovery_failure: dict[str, Any] = {}
         if base_url:
             try:
-                validate_provider_base_url(base_url, field_name="Base URL")
+                validate_provider_base_url(base_url, field_name="Base URL", mode=validation_mode)
             except SettingsError as exc:
                 discovery_failure = _invalid_base_url_discovery_failure(str(exc))
         api_key = request.anthropic.api_key.strip() or (
@@ -417,6 +426,12 @@ async def refresh_llm_models(
         return payload
 
     current = get_custom_settings() if provider == "custom" else get_openai_settings()
+    raw_saved = raw_llm.get(provider) if isinstance(raw_llm.get(provider), dict) else {}
+    validation_mode = (
+        raw_validation_mode
+        if raw_validation_mode in {"create", "edit"}
+        else ("edit" if str(raw_saved.get("base_url") or "").strip() else "create")
+    )
     incoming = request.custom if provider == "custom" else request.openai
     proxy_mode = _request_proxy_mode(incoming, current)
     headers = _request_headers(incoming, current)
@@ -425,7 +440,7 @@ async def refresh_llm_models(
     discovery_failure: dict[str, Any] = {}
     if base_url:
         try:
-            validate_provider_base_url(base_url, field_name="Base URL")
+            validate_provider_base_url(base_url, field_name="Base URL", mode=validation_mode)
         except SettingsError as exc:
             discovery_failure = _invalid_base_url_discovery_failure(str(exc))
     api_key = incoming.api_key.strip() or (

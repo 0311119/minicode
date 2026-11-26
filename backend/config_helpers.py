@@ -20,6 +20,7 @@ from functools import wraps
 from pathlib import Path
 from typing import (
     Any,
+    Literal,
     Mapping,
     TYPE_CHECKING,
 )
@@ -1704,6 +1705,7 @@ def validate_provider_base_url(
     *,
     field_name: str = "Base URL",
     required: bool = False,
+    mode: Literal["create", "edit"] = "edit",
 ) -> str:
     """Validate an HTTP(S) provider endpoint before saving or fetching models."""
     raw = str(base_url or "").strip()
@@ -1737,6 +1739,11 @@ def validate_provider_base_url(
         _ = parts.port
     except ValueError as exc:
         raise SettingsError(f"{field_name} has an invalid port.") from exc
+    before_fragment = raw.split("#", 1)[0]
+    if mode == "create" and "?" in before_fragment:
+        raise SettingsError(f"{field_name} must not contain query parameters (?) when creating a provider.")
+    if parts.fragment or (mode == "create" and "#" in raw):
+        raise SettingsError(f"{field_name} must not contain a URL fragment (#).")
     return raw
 
 

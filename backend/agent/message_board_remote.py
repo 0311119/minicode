@@ -12,7 +12,7 @@ import httpx
 from httpx_sse import SSEError
 from pydantic import BaseModel, ConfigDict, SecretStr, TypeAdapter, ValidationError
 
-from backend.agent.message_board import BoardActor, MessageBoardError, _uuid, encode, notification
+from backend.agent.message_board import BoardActor, MessageBoardError, _uuid, encode, notification, validate_channel_description
 from backend.agent.message_board_remote_protocol import (
     MAX_BODY, MAX_RESPONSE, BoardNotification, ChannelSummary, Failure, Page,
     PostContent, PostMetadata, PostPreview, SubscriptionState, ThreadPage,
@@ -119,7 +119,14 @@ class RemoteAgentMessageBoard:
         page = {"cursor": args.get("cursor"), "limit": limit}
         direction = "NewestFirst" if args.get("recent_first", True) else "OldestFirst"
         if name == "create_channel":
-            return name, {"channel_name": args["channel_name"], "subscription": "Subscribe" if args.get("subscribe", True) else "Unsubscribe"}
+            params = {
+                "channel_name": args["channel_name"],
+                "subscription": "Subscribe" if args.get("subscribe", True) else "Unsubscribe",
+            }
+            description = validate_channel_description(args.get("description"))
+            if description is not None:
+                params["description"] = description
+            return name, params
         if name == "get_channels":
             return "list_channels", {"query": args.get("query"), "direction": direction, "page": page}
         if name == "list_threads":
@@ -167,7 +174,14 @@ class RemoteAgentMessageBoard:
                 # Source permits a committed post to be replayed after its clock fails.
         result = await self._request("POST", "/call", model=_RESULTS[method],
             payload={"caller": str(self.caller), "timestamp": timestamp, "method": method, "params": params})
-        return result.model_dump(mode="json"), [], None
+        dumped = result.model_dump(mode="json")
+        if method == "create_channel" and dumped.get("description") is None:
+            dumped.pop("description", None)
+        elif method == "get_channels":
+            for item in dumped.get("results") or ():
+                if isinstance(item, dict) and item.get("description") is None:
+                    item.pop("description", None)
+        return dumped, [], None
 
     async def notifications(self, turn_id: str, on_ready):
         async with AsyncExitStack() as stack:

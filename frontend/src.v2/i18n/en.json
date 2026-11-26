@@ -926,6 +926,8 @@
   "请先填写接口地址": "Enter an endpoint first",
   "接口地址必须是以 http:// 或 https:// 开头的有效 URL。": "Endpoint must be a valid http:// or https:// URL.",
   "接口地址不能包含用户名或密码，请使用独立的 API 密钥或请求头。": "Endpoint URL must not include embedded credentials; use API key or headers instead.",
+  "新建提供商的接口地址不能包含查询参数（?）。": "Endpoint URL for a new provider must not contain query parameters (?).",
+  "接口地址不能包含片段标识（#）。": "Endpoint URL must not contain a fragment identifier (#).",
   "服务端报告 {v0}，已保留手动值": "Server reported {v0}; kept manual value",
   "采用 {v0}": "Use {v0}",
   "正在获取…": "Loading…",

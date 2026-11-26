@@ -212,6 +212,7 @@ class LLMSettingsUpdateRequest(BaseModel):
     anthropic: AnthropicSettingsPayload = Field(default_factory=AnthropicSettingsPayload)
     custom: CustomSettingsPayload = Field(default_factory=CustomSettingsPayload)
     confirm_sensitive_change: bool = False
+    validation_mode: Literal["create", "edit"] | None = None
 
 
 class LLMProviderHistoryDeleteRequest(BaseModel):
