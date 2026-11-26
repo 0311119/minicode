@@ -60,6 +60,7 @@ import { enterComposerGoalMode, isGoalConsumableAttachment, isGoalSelectionRefer
 import { hasRichComposerContent, inlineComposerReferences, type RichComposerDocument } from "./rich-composer-document";
 import { composerSkillReference, type ComposerReferenceInsertion, type InlineComposerReference } from "./composer-references";
 import { formatComposerAppshots, useAppshotComposer } from "../desktop/appshots";
+import type { ComposerContextSuggestion, ComposerInputHandle, RichComposerInputHandle } from "./RichComposerEditor";
 
 let initialCatalogRequested = false;
 const CodeReviewMenu = lazy(() => import("./CodeReviewMenu").then(module => ({ default: module.CodeReviewMenu })));
@@ -222,6 +223,34 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     [conversationId, workingDirectory],
   );
   const inputSelectionRef = useRef<ComposerSelection>({ start: draft.length, end: draft.length });
+  const inputHandleRef = useRef<ComposerInputHandle | null>(null);
+  const contextSuggestionOwner = `${editorKey}:${workingDirectory}`;
+  const contextSuggestionOwnerRef = useRef(contextSuggestionOwner);
+  contextSuggestionOwnerRef.current = contextSuggestionOwner;
+  const contextSuggestionRef = useRef<{ owner: string; state: ComposerContextSuggestion } | null>(null);
+  const [contextSuggestionState, setContextSuggestionState] = useState<{ owner: string; state: ComposerContextSuggestion } | null>(null);
+  const contextSuggestion = contextSuggestionState?.owner === contextSuggestionOwner ? contextSuggestionState.state : null;
+  const contextInput = () => inputHandleRef.current as RichComposerInputHandle | null;
+  const closeContextSuggestions = (restoreFocus = false) => {
+    contextInput()?.closeContextSuggestions?.();
+    contextSuggestionRef.current = null; setContextSuggestionState(null);
+    if (restoreFocus) inputHandleRef.current?.focus({ preventScroll: true });
+  };
+  const handleContextSuggestionChange = (state: ComposerContextSuggestion | null) => {
+    if (contextSuggestionOwner !== contextSuggestionOwnerRef.current) return;
+    const owned = state ? { owner: contextSuggestionOwner, state } : null;
+    contextSuggestionRef.current = owned; setContextSuggestionState(owned);
+    if (state) {
+      closeSlashPanel(); setSkillPanelOpen(false);
+      if (state.activation === "synthetic") { closeMentionPanel(); setMenuFilter(""); }
+      else { openMentionPanel(); setMenuFilter(`@${state.query}`); }
+    }
+  };
+  const toggleContextSuggestions = (forceOpen = false) => {
+    if (hasPendingApproval || pendingConversationSwitchId || planImplementation) return;
+    closeSlashPanel(); closeMentionPanel(); setSkillPanelOpen(false); setMenuFilter("");
+    contextInput()?.toggleContextSuggestions?.(forceOpen);
+  };
   const historyReturnOwnerRef = useRef<string | null>(null);
   const historyReturnSelectionRef = useRef<ComposerSelection | null>(null);
   const [selectionRequest, setSelectionRequest] = useState<ComposerSelection>();
@@ -266,6 +295,18 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     setSelectionRequest(undefined);
     setReferenceInsertion(undefined);
   }, [editorKey]);
+  useEffect(() => {
+    closeContextSuggestions();
+  }, [contextSuggestionOwner]);
+  useEffect(() => useAppStore.subscribe((state, previous) => {
+    if (state.conversationId !== previous.conversationId || state.activeConversationDraftId !== previous.activeConversationDraftId
+      || state.workingDirectory !== previous.workingDirectory || state.pendingConversationSwitchId !== previous.pendingConversationSwitchId) {
+      closeContextSuggestions();
+    }
+  }), []);
+  useEffect(() => {
+    if (hasPendingApproval || pendingConversationSwitchId || planImplementation) closeContextSuggestions();
+  }, [hasPendingApproval, pendingConversationSwitchId, planImplementation]);
   const hasReadyAttachment = useAppStore((s) => s.attachments.some((a) => a.status === "ready"));
   const hasReadyGoalAttachment = useAppStore((s) => s.attachments.some(
     (a) => a.status === "ready" && isGoalConsumableAttachment(a),
@@ -1133,6 +1174,13 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     if (document && (document.selection?.start !== selection.start || document.selection?.end !== selection.end)) {
       useAppStore.setState({ richDraft: { ...document, selection } });
     }
+    const suggestion = contextSuggestionRef.current?.owner === contextSuggestionOwner ? contextSuggestionRef.current.state : null;
+    if (suggestion) {
+      closeSlashPanel(); setSkillPanelOpen(false);
+      if (suggestion.activation === "synthetic") { closeMentionPanel(); setMenuFilter(""); }
+      else { openMentionPanel(); setMenuFilter(`@${suggestion.query}`); }
+      return;
+    }
     if (reviewOwner && v === reviewOwner.input) return;
     if (selection.composing || selection.start !== selection.end) {
       closeMentionPanel(); closeSlashPanel(); setSkillPanelOpen(false); setMenuFilter(""); return;
@@ -1169,6 +1217,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
 
   const handleMenuSelect = (value: string, reference?: InlineComposerReference) => {
     if (!value) {
+      closeContextSuggestions();
       closeSlashPanel();
       closeMentionPanel();
       setSkillPanelOpen(false);
@@ -1177,9 +1226,12 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     }
 
     const selectedToken = composerTokenAtSelection(draft, inputSelectionRef.current);
-    const insertReference = (reference: InlineComposerReference, selection = selectedToken
+    const suggestion = contextSuggestionRef.current?.owner === contextSuggestionOwner ? contextSuggestionRef.current.state : null;
+    const insertReference = (reference: InlineComposerReference, selection = suggestion
+      ? { start: suggestion.replacementRange.from, end: suggestion.replacementRange.to } : selectedToken
       ? { start: selectedToken.start, end: selectedToken.end } : inputSelectionRef.current) => {
       setReferenceInsertion({ owner: editorKey, request: { reference, selection } });
+      closeContextSuggestions();
       setMentionResults([]); closeMentionPanel(); closeSlashPanel(); setSkillPanelOpen(false); setMenuFilter("");
     };
     if (skillPanelOpen) {
@@ -1241,8 +1293,8 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
       }
       closeSlashPanel();
       setMenuFilter("");
-    } else if (mentionPanelOpen) {
-      if (reference?.kind === "url") { insertReference(reference); return; }
+    } else if (mentionPanelOpen || suggestion) {
+      if (reference) { insertReference(reference); return; }
       const encodedPlugin = value.match(/^plugin:(.+)$/)?.[1];
       if (encodedPlugin) {
         const configName = decodeURIComponent(encodedPlugin);
@@ -1258,7 +1310,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
         return;
       }
       const typed = value.match(/^(file|folder):(.*)$/);
-      const rawPath = appendComposerTokenAnchor(typed ? typed[2] : value, selectedToken?.value ?? "");
+      const rawPath = appendComposerTokenAnchor(typed ? typed[2] : value, suggestion?.query ?? selectedToken?.value ?? "");
       const kind = typed?.[1] === "folder" || rawPath.endsWith("/") || rawPath.endsWith("\\") ? "folder" : "file";
       const name = rawPath.split(/[/\\]/).filter(Boolean).pop() || rawPath;
 
@@ -1273,6 +1325,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     const onClickOutside = (e: MouseEvent) => {
       if (!containerRef.current) return;
       if (!containerRef.current.contains(e.target as Node)) {
+        closeContextSuggestions();
         closeSlashPanel();
         closeMentionPanel();
         setSkillPanelOpen(false);
@@ -1281,7 +1334,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     };
     document.addEventListener("mousedown", onClickOutside);
     return () => document.removeEventListener("mousedown", onClickOutside);
-  }, [closeSlashPanel, closeMentionPanel]);
+  }, [closeSlashPanel, closeMentionPanel, contextSuggestionOwner]);
 
   // Request full command/skill lists once; websocket reconnect already refreshes
   // command metadata, so repeated Composer remounts should not spam the backend.
@@ -1364,11 +1417,13 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
         value={draft}
         onChange={handleChange}
         onSelectionChange={refreshInputMenus}
+        inputHandleRef={inputHandleRef}
+        onContextSuggestionChange={handleContextSuggestionChange}
         selectionRequest={selectionRequest}
         onSubmit={submit}
         onAlternateSubmit={submitAlternateFollowUp}
         isResponseInProgress={isStreaming}
-        menuOpen={Boolean(reviewOwner && !reviewOwner.dismissed) || slashPanelOpen || mentionPanelOpen || skillPanelOpen || historyOpen}
+        menuOpen={Boolean(contextSuggestion) || Boolean(reviewOwner && !reviewOwner.dismissed) || slashPanelOpen || mentionPanelOpen || skillPanelOpen || historyOpen}
         onHistorySearch={openPromptHistory}
         onDropFiles={handleComposerFiles}
         minimal={minimal}
@@ -1394,6 +1449,9 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
         filter={menuFilter}
         onSelect={handleMenuSelect}
         placement={minimal ? "below" : "above"}
+        ownerKey={contextSuggestionOwner}
+        source={contextSuggestion?.source}
+        composing={contextSuggestion?.composing}
       />
       {reviewOwner && !reviewOwner.dismissed && !pendingConversationSwitchId && <Suspense fallback={null}><CodeReviewMenu owner={reviewOwner} pending={submitting || reviewPermissionPending || !isConnected || !currentModel}
         onClose={dismissCodeReview} onSelect={startCodeReview} /></Suspense>}
@@ -1407,6 +1465,10 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
         onStop={stopRun}
         compact={codeLayout}
         minimal={minimal}
+        contextSuggestions={{ state: contextSuggestion?.activation === "synthetic" ? contextSuggestion : null,
+          ownerKey: contextSuggestionOwner, toggle: toggleContextSuggestions, close: closeContextSuggestions,
+          clear: () => contextInput()?.clearContextSuggestion?.(), select: handleMenuSelect,
+          setSource: source => contextInput()?.setContextSuggestionSource?.(source) }}
       />
       <PromptHistoryOverlay
         open={historyOpen && !hasPendingApproval}

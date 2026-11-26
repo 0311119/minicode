@@ -24,6 +24,10 @@ vi.mock("../protocol/workspace", () => ({
 
 import { useAppStore } from "../stores";
 import { MenuOverlay } from "./MenuOverlay";
+import { ProjectScopePicker } from "./ProjectScopePicker";
+import { FooterRow } from "./FooterRow";
+import { ComposerAddMenu } from "./ComposerAddMenu";
+import { applyTextScale, applyTheme } from "../stores/shared-helpers";
 import { __clearMentionFileCacheForTests } from "./mentionCache";
 import { pluginAssetResourceUrlWithToken } from "../protocol/api";
 
@@ -474,5 +478,341 @@ describe("MenuOverlay mentions", () => {
     expect(screen.getByRole("option", { name: /browser/ })).toBeTruthy();
     expect(screen.getByRole("option", { name: /openai-docs/ })).toBeTruthy();
     expect(screen.queryByRole("option", { name: /cmd-29/ })).toBeNull();
+  });
+});
+
+
+type ComposerStyleOptions = { width?: number; superellipse?: boolean };
+
+const mountComposerApplicationStyles = async ({ width = 760, superellipse = false }: ComposerStyleOptions = {}) => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { default: postcss } = await import("postcss");
+  const { default: tailwindcss } = await import("tailwindcss");
+  const sourceRoot = resolve(process.cwd(), "src.v2");
+  const main = readFileSync(resolve(sourceRoot, "main.tsx"), "utf8");
+  const imports = Array.from(main.matchAll(/^import\s+["']([^"']+\.css)["'];/gm), match => match[1]);
+  const utility = await postcss([tailwindcss({
+    content: [{ raw: '<div class="relative"></div>', extension: "html" }], corePlugins: { preflight: false },
+  })]).process("@tailwind utilities;", { from: undefined });
+  const style = document.createElement("style");
+  // Keep actual application CSS and the generated utility in the observed
+  // production order. JSDOM has no container layout or pointer hit testing;
+  // select its CSSOM container branches for this fixture's declared width.
+  style.textContent = imports.map(file => readFileSync(resolve(sourceRoot, file), "utf8")).join("\n") + "\n" + utility.css;
+  document.head.appendChild(style);
+  const projectRules = (rules: CSSRuleList): string => Array.from(rules, rule => {
+    const group = rule as CSSRule & { cssRules?: CSSRuleList; conditionText?: string };
+    const kind = rule.constructor.name;
+    if (!group.cssRules || kind === "CSSStyleRule") return rule.cssText;
+    if (kind === "CSSContainerRule") {
+      const condition = group.conditionText ?? "";
+      const maxWidth = condition.match(/^composer\s+\(max-width:\s*(\d+)px\)$/);
+      if (maxWidth) return width <= Number(maxWidth[1]) ? projectRules(group.cssRules) : "";
+    }
+    if (kind === "CSSSupportsRule" && group.conditionText === "(corner-shape: superellipse(1.5))") {
+      return superellipse ? projectRules(group.cssRules) : "";
+    }
+    const header = kind === "CSSMediaRule" && group.conditionText === "(hover: hover)"
+      ? "@media all " : rule.cssText.slice(0, rule.cssText.indexOf("{"));
+    return `${header}{${projectRules(group.cssRules)}}`;
+  }).join("\n");
+  style.textContent = projectRules(style.sheet!.cssRules)
+    .replace(/:hover\b/g, "[data-css-hover]")
+    .replace(/:focus-visible\b/g, "[data-css-focus-visible]");
+  return style;
+};
+
+const composerComputedValue = (element: Element, property: string): string => {
+  const lookup = (name: string): string => {
+    for (let current: Element | null = element; current; current = current.parentElement) {
+      const value = getComputedStyle(current).getPropertyValue(name).trim();
+      if (value) return value;
+    }
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  };
+  const substitute = (source: string, seen = new Set<string>()): string => {
+    let result = source;
+    for (let start = result.indexOf("var("); start >= 0; start = result.indexOf("var(")) {
+      let depth = 1, end = start + 4, comma = -1;
+      for (; end < result.length && depth; end++) {
+        if (result[end] === "(") depth++;
+        else if (result[end] === ")") depth--;
+        else if (result[end] === "," && depth === 1 && comma < 0) comma = end;
+      }
+      const name = result.slice(start + 4, comma < 0 ? end - 1 : comma).trim();
+      const fallback = comma < 0 ? "" : result.slice(comma + 1, end - 1).trim();
+      const value = seen.has(name) ? fallback : lookup(name) || fallback;
+      const nested = substitute(value, new Set([...seen, name]));
+      result = result.slice(0, start) + nested + result.slice(end);
+    }
+    return result;
+  };
+  let current: Element | null = element;
+  let value = "";
+  while (current && !value) {
+    const candidate = getComputedStyle(current).getPropertyValue(property).trim();
+    if (candidate !== "inherit" && candidate !== "unset") value = candidate;
+    current = current.parentElement;
+  }
+  return substitute(value).trim();
+};
+
+const composerLength = (element: Element, property: string): number => {
+  const value = composerComputedValue(element, property);
+  const product = value.match(/^calc\(\s*([\d.]+)px\s*\*\s*([\d.]+)\s*\)$/);
+  const ratio = value.match(/^calc\(\s*([\d.]+)\s*\/\s*([\d.]+)\s*\)$/);
+  const unitless = value.match(/^calc\(\s*([\d.]+)\s*\)$/);
+  if (unitless && property === "line-height") return Number(unitless[1]) * composerLength(element, "font-size");
+  if (ratio) return Number(ratio[1]) / Number(ratio[2]) * composerLength(element, "font-size");
+  return product ? Number(product[1]) * Number(product[2]) : Number.parseFloat(value);
+};
+
+const paintComposerTheme = (theme: "light" | "dark") => applyTheme(theme, {
+  appearanceColors: { light: null, dark: null }, appearanceThemes: { light: null, dark: null },
+});
+
+describe("composer native surfaces after the production stylesheet chain", () => {
+  let previousStore: ReturnType<typeof useAppStore.getState>;
+  let previousRootStyle: string;
+  let previousBodyStyle: string;
+  let previousTheme: string | null;
+  let previousWindowType: string | null;
+  beforeEach(() => {
+    previousStore = useAppStore.getState();
+    previousRootStyle = document.documentElement.style.cssText;
+    previousBodyStyle = document.body.style.cssText;
+    previousTheme = document.documentElement.getAttribute("data-theme");
+    previousWindowType = document.documentElement.getAttribute("data-minicode-window-type");
+    document.documentElement.setAttribute("data-minicode-window-type", "electron");
+    vi.useRealTimers();
+    isDesktop.mockReturnValue(true);
+    fsListTree.mockReset().mockResolvedValue([]);
+    fsSearchFiles.mockReset().mockResolvedValue([]);
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ plugins: [] })));
+    __clearMentionFileCacheForTests();
+    useAppStore.setState({
+      workingDirectory: "C:/UI-project", appMode: "cowork", conversations: [], conversationId: null,
+      activeConversationDraftId: null, pendingConversationSwitchId: null, pendingConversationCreateId: null,
+      composerDraftsReady: true, draft: "Unsent UI draft", workspaceGit: null, messages: [],
+      recentWorkspaces: [{ path: "C:/UI-project", name: "UI 项目" }, { path: "C:/UI-long", name: "用于检查字号与宽度的长中文项目名称" }],
+      selectedSkills: [], availableSkills: [], slashCommands: [], contextUsage: null, isConnected: false,
+      permissionMode: "auto", agentMode: "build", isStreaming: false, reducedMotion: true,
+      currentModel: "gpt-5", modelsSource: "live", availableModels: ["gpt-5"],
+      runtimeSession: null, runtimeCapabilities: { permission: { available_modes: ["confirm", "auto", "bypass"] } },
+      prMonitor: null, prStatusIssue: null,
+    });
+    paintComposerTheme("light");
+    applyTextScale(1);
+  });
+  afterEach(() => {
+    cleanup();
+    useAppStore.setState(previousStore);
+    document.documentElement.style.cssText = previousRootStyle;
+    document.body.style.cssText = previousBodyStyle;
+    for (const [name, value] of [["data-theme", previousTheme], ["data-minicode-window-type", previousWindowType]] as const) {
+      if (value === null) document.documentElement.removeAttribute(name);
+      else document.documentElement.setAttribute(name, value);
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it.each(["light", "dark"] as const)("uses the 28px project trigger and an independent clear slot in %s", async theme => {
+    const style = await mountComposerApplicationStyles({ superellipse: true });
+    paintComposerTheme(theme);
+    try {
+      const view = render(<div id="root"><div className="composer-container" style={{ width: 760 }}><ProjectScopePicker /></div></div>);
+      const trigger = screen.getByRole("button", { name: "选择项目" });
+      const wrapper = trigger.parentElement!;
+      const clear = wrapper.querySelector<HTMLButtonElement>("[data-clear-selector-button]")!;
+      expect(clear.getAttribute("aria-label")).toBe("不在项目中工作");
+      const icon = trigger.querySelector("[data-clear-selector-icon]")!;
+      expect(composerLength(trigger, "font-size")).toBe(13);
+      expect(composerComputedValue(trigger, "font-weight")).toBe("430");
+      expect(composerLength(trigger, "line-height")).toBe(18);
+      expect(getComputedStyle(trigger).height).toBe("28px");
+      expect(getComputedStyle(trigger).padding).toBe("0px 8px");
+      expect(getComputedStyle(trigger).gap).toBe("6px");
+      expect(getComputedStyle(trigger).maxWidth).toBe("224px");
+      expect(getComputedStyle(clear).width).toBe("28px");
+      expect(getComputedStyle(clear).height).toBe("28px");
+      expect(getComputedStyle(clear).position).toBe("absolute");
+      expect(getComputedStyle(clear.parentElement!).position).toBe("static");
+      expect(getComputedStyle(clear).opacity).toBe("0");
+      expect(getComputedStyle(clear).pointerEvents).toBe("none");
+      wrapper.setAttribute("data-css-hover", "");
+      fireEvent.pointerEnter(wrapper);
+      expect(getComputedStyle(clear).opacity).toBe("1");
+      expect(getComputedStyle(clear).pointerEvents).toBe("auto");
+      expect(getComputedStyle(icon).opacity).toBe("0");
+      expect(getComputedStyle(trigger).background).toBe("var(--composer-ghost-hover)");
+      expect(composerComputedValue(trigger, "background")).toMatch(theme === "light" ? /\/\s*\.055\)/ : /\/\s*\.08\)/);
+      wrapper.removeAttribute("data-css-hover");
+      fireEvent.pointerLeave(wrapper);
+      expect(getComputedStyle(icon).opacity).toBe("1");
+      expect(getComputedStyle(clear).opacity).toBe("0");
+      fireEvent.click(trigger);
+      const menu = screen.getByRole("dialog", { name: "选择项目" });
+      const row = screen.getByRole("button", { name: "用于检查字号与宽度的长中文项目名称" });
+      expect(menu.parentElement).toBe(document.body);
+      expect(getComputedStyle(menu).position).toBe("fixed");
+      expect(getComputedStyle(menu).bottom).toBe("auto");
+      expect(getComputedStyle(menu).right).toBe("auto");
+      expect(getComputedStyle(menu).minWidth).toBe("260px");
+      expect(getComputedStyle(menu).maxWidth).toBe(`${window.innerWidth - 16}px`);
+      expect(getComputedStyle(menu).backdropFilter).toBe("blur(8px)");
+      expect(getComputedStyle(menu).borderTopWidth).toBe("0px");
+      expect(composerLength(menu, "border-radius")).toBe(20);
+      expect(composerLength(row, "border-radius")).toBe(15);
+      expect(composerLength(row, "font-size")).toBe(13);
+      expect(composerLength(row, "line-height")).toBeCloseTo(13 * 1.25 / .875, 4);
+      expect(getComputedStyle(row).padding).toBe("5px 8px");
+      expect(getComputedStyle(icon).opacity).toBe("1");
+      expect(getComputedStyle(clear).opacity).toBe("0");
+      fireEvent.keyDown(screen.getByRole("textbox", { name: "搜索项目" }), { key: "ArrowDown" });
+      expect(document.activeElement?.getAttribute("aria-pressed")).toBe("true");
+      const focusedRow = document.activeElement!;
+      focusedRow.setAttribute("data-css-focus-visible", "");
+      expect(getComputedStyle(focusedRow).outline).toBe("none");
+      expect(composerComputedValue(focusedRow, "background")).toMatch(theme === "light" ? /\/\s*\.055\)/ : /\/\s*\.08\)/);
+      fireEvent.keyDown(menu, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "选择项目" })).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+      expect(view.container.querySelectorAll(".composer-project-trigger-wrapper")).toHaveLength(1);
+    } finally { style.remove(); }
+  });
+
+  it.each([
+    { width: 760, host: "electron", visible: true }, { width: 475, host: "electron", visible: false },
+    { width: 301, host: "web", visible: true }, { width: 300, host: "web", visible: false },
+  ])("keeps the folder slot when clear is unavailable at $width px on $host", async ({ width, host, visible }) => {
+    const style = await mountComposerApplicationStyles({ width });
+    document.documentElement.setAttribute("data-minicode-window-type", host);
+    try {
+      render(<div id="root"><div className="composer-container" style={{ width }}><ProjectScopePicker /></div></div>);
+      const trigger = screen.getByRole("button", { name: "选择项目" });
+      const wrapper = trigger.parentElement!;
+      const clear = wrapper.querySelector<HTMLButtonElement>("[data-clear-selector-button]")!;
+      expect(clear.getAttribute("aria-label")).toBe("不在项目中工作");
+      wrapper.setAttribute("data-css-hover", "");
+      expect(getComputedStyle(clear).display === "none").toBe(!visible);
+      expect(getComputedStyle(trigger.querySelector("[data-clear-selector-icon]")!).opacity).toBe(visible ? "0" : "1");
+    } finally { style.remove(); }
+  });
+
+  it.each(["light", "dark"] as const)("shares 13px file/folder typography and real keyboard highlighting in %s", async theme => {
+    const style = await mountComposerApplicationStyles();
+    paintComposerTheme(theme);
+    fsSearchFiles.mockResolvedValue([
+      { name: "UI长中文文件名称.ts", path: "src/UI长中文文件名称.ts", kind: "file" },
+      { name: "UI目录", path: "src/UI目录/", kind: "folder" },
+    ]);
+    const select = vi.fn();
+    try {
+      render(<div id="root"><MenuOverlay open kind="mention" filter="@UI" onSelect={select} /></div>);
+      const options = await screen.findAllByRole("option");
+      expect(options).toHaveLength(2);
+      const header = screen.getByText("文件", { selector: ".composer-menu-section-label" });
+      for (const item of [...options, header]) {
+        expect(composerLength(item, "font-size")).toBe(13);
+        expect(composerLength(item, "line-height")).toBeCloseTo(13 * 1.25 / .875, 4);
+        expect(composerComputedValue(item, "font-weight")).toBe("430");
+      }
+      expect(getComputedStyle(header).padding).toBe("4px 8px");
+      expect(getComputedStyle(options[0]).padding).toBe("5px 8px");
+      expect(getComputedStyle(options[0]).gap).toBe("6px");
+      expect(options[0].querySelector("svg")?.getAttribute("width")).toBe("16");
+      expect(getComputedStyle(options[0]).opacity).toBe("1");
+      expect(Number(getComputedStyle(options[1]).opacity)).toBe(.75);
+      fireEvent.keyDown(document, { key: "ArrowDown" });
+      expect(options[1].getAttribute("aria-selected")).toBe("true");
+      expect(getComputedStyle(options[1]).opacity).toBe("1");
+      expect(Number(getComputedStyle(options[0]).opacity)).toBe(.75);
+      applyTextScale(1.2);
+      expect(composerLength(options[1], "font-size")).toBe(16);
+      expect(composerLength(header, "font-size")).toBe(16);
+      applyTextScale(1);
+      fireEvent.keyDown(document, { key: "Enter" });
+      expect(select).toHaveBeenCalledWith("folder:src/UI目录/");
+      expect(fsSearchFiles).toHaveBeenCalledWith("C:/UI-project", "UI", 10, "all");
+    } finally { style.remove(); }
+  });
+
+  it.each(["light", "dark"] as const)("renders the add caller as one solid suggestion surface in %s", async theme => {
+    const style = await mountComposerApplicationStyles({ superellipse: true });
+    paintComposerTheme(theme);
+    const owner = document.createElement("textarea");
+    owner.value = "Unsent UI draft";
+    document.body.appendChild(owner);
+    owner.focus();
+    const close = vi.fn();
+    try {
+      render(<div id="root"><div className="composer-container"><ComposerAddMenu workspaceRoot="C:/UI-project"
+        planMode={false} planAvailable showGoal goalAvailable={false} onFiles={vi.fn()} onGoal={vi.fn()} onPlan={vi.fn()}
+        onPlugin={vi.fn()} onClose={close} /></div></div>);
+      const menu = screen.getByRole("menu", { name: "添加内容" });
+      menu.closest(".composer-container")!.prepend(owner);
+      owner.focus();
+      expect(menu.matches(".composer-menu-list.composer-add-menu")).toBe(true);
+      expect(document.querySelectorAll(".composer-add-menu")).toHaveLength(1);
+      expect(getComputedStyle(menu).position).toBe("relative");
+      expect(getComputedStyle(menu.parentElement!).position).toBe("absolute");
+      expect(getComputedStyle(menu).boxShadow).toBe("none");
+      expect(getComputedStyle(menu).backdropFilter).toBe("none");
+      // JSDOM cannot expand a border shorthand that includes a custom color.
+      // Read the final matched CSSOM declaration; Chromium checks its geometry.
+      const borders = Array.from(style.sheet!.cssRules).flatMap(rule => {
+        const candidate = rule as CSSStyleRule;
+        if (!candidate.selectorText) return [];
+        const border = candidate.style.getPropertyValue("border");
+        if (!border) return [];
+        try { return menu.matches(candidate.selectorText) ? [border] : []; }
+        catch { return []; } // Browser pseudo-element rules cannot match this element.
+      });
+      expect(borders.at(-1)).toBe("1px solid var(--codex-border-default)");
+      expect(composerLength(menu, "border-radius")).toBe(20);
+      expect(screen.queryByText("添加", { selector: ".composer-menu-section-label" })).toBeNull();
+      const goal = screen.getByRole("menuitem", { name: /目标/ });
+      const plan = screen.getByRole("menuitem", { name: /计划模式/ });
+      for (const item of [goal, plan]) {
+        expect(composerLength(item, "font-size")).toBe(13);
+        expect(composerLength(item, "line-height")).toBeCloseTo(13 * 1.25 / .875, 4);
+        expect(composerComputedValue(item, "font-weight")).toBe("430");
+        expect(getComputedStyle(item).padding).toBe("5px 8px");
+      }
+      expect(Number(getComputedStyle(goal).opacity)).toBe(.5);
+      expect(Number(getComputedStyle(plan).opacity)).toBe(.75);
+      expect(composerLength(plan, "border-radius")).toBe(15);
+      fireEvent.mouseEnter(plan);
+      expect(getComputedStyle(plan).opacity).toBe("1");
+      expect(getComputedStyle(plan).background).toBe("var(--composer-ghost-hover)");
+      expect(composerComputedValue(plan, "background")).toMatch(theme === "light" ? /\/\s*\.055\)/ : /\/\s*\.08\)/);
+      document.documentElement.style.setProperty("--app-color-background-button-secondary-hover", "rgba(12, 34, 56, 0.18)");
+      expect(composerComputedValue(plan, "background").replace(/\s/g, "")).toBe("rgba(12,34,56,0.18)");
+      fireEvent.keyDown(owner, { key: "Escape" });
+      expect(close).toHaveBeenCalledWith(false);
+      expect(owner.value).toBe("Unsent UI draft");
+    } finally { owner.remove(); style.remove(); }
+  });
+
+  it.each([760, 480, 320])("keeps the actual permission menu anchored to the footer at $0 px after the late relative utility", async width => {
+    const style = await mountComposerApplicationStyles({ width });
+    try {
+      render(<div id="root"><div className="composer-container" style={{ width }}><FooterRow sendState="disabled" onSend={vi.fn()} /></div></div>);
+      const trigger = screen.getByRole("button", { name: "更改权限" });
+      const picker = trigger.parentElement!;
+      expect(picker.classList.contains("relative")).toBe(true);
+      fireEvent.click(trigger);
+      const menu = screen.getByRole("listbox", { name: "更改权限" });
+      expect(getComputedStyle(picker).position).toBe(width <= 480 ? "static" : "relative");
+      expect(getComputedStyle(trigger).height).toBe("28px");
+      expect(screen.getAllByRole("option").map(option => option.getAttribute("aria-label"))).toEqual(["请求批准", "完全访问"]);
+      expect(menu.textContent).toContain("编辑外部文件和使用互联网时始终询问");
+      expect(composerComputedValue(menu, "min-width")).toBe(width <= 480 ? "0px" : "320px");
+      fireEvent.keyDown(menu, { key: "Escape" });
+      expect(screen.queryByRole("listbox", { name: "更改权限" })).toBeNull();
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+    } finally { style.remove(); }
   });
 });

@@ -1,6 +1,6 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { EditorState, Plugin, TextSelection, type Command } from "prosemirror-state";
+import { EditorState, Plugin, PluginKey, TextSelection, type Command } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
 import { Fragment, Slice } from "prosemirror-model";
 import { baseKeymap, chainCommands, createParagraphNear, exitCode, liftEmptyBlock, newlineInCode, splitBlock, toggleMark } from "prosemirror-commands";
@@ -29,7 +29,61 @@ export interface ComposerInputHandle {
 }
 export interface RichComposerInputHandle extends ComposerInputHandle {
   appendPromptText(text: string): void;
+  toggleContextSuggestions(forceOpen?: boolean): void;
+  closeContextSuggestions(): void;
+  clearContextSuggestion(): void;
+  setContextSuggestionSource(source: ComposerSuggestionSource | null): void;
 }
+export type ComposerSuggestionSource = "files" | "plugins" | "threads";
+export interface ComposerContextSuggestion {
+  activation: "synthetic" | "typed";
+  query: string;
+  queryRange: { from: number; to: number };
+  replacementRange: { from: number; to: number };
+  source: ComposerSuggestionSource | null;
+  composing: boolean;
+}
+interface TrackedContextSuggestion {
+  activation: "synthetic" | "typed";
+  from: number;
+  to: number;
+  query: string;
+  source: ComposerSuggestionSource | null;
+}
+type ContextSuggestionAction = { type: "open-synthetic"; from: number } | { type: "close" }
+  | { type: "set-source"; source: ComposerSuggestionSource | null };
+const contextSuggestionKey = new PluginKey<TrackedContextSuggestion | null>("composer-context-suggestion");
+const contextSuggestionPlugin = new Plugin<TrackedContextSuggestion | null>({
+  key: contextSuggestionKey,
+  state: {
+    init: () => null,
+    apply(transaction, previous, _oldState, state) {
+      const action = transaction.getMeta(contextSuggestionKey) as ContextSuggestionAction | undefined;
+      if (action?.type === "close") return null;
+      if (action?.type === "open-synthetic") return { activation: "synthetic", from: action.from, to: action.from, query: "", source: null };
+      if (!previous) return null;
+      if (!transaction.docChanged && !transaction.selectionSet && !action) return previous;
+      // TYyY maps the anchor to its left and the query end to its right.
+      const anchor = transaction.mapping.mapResult(previous.from, previous.activation === "typed" ? 1 : -1);
+      const from = anchor.pos, queryFrom = previous.activation === "typed" ? from + 1 : from;
+      if (action?.type === "set-source") return { ...previous, from, to: queryFrom, query: "", source: action.source };
+      if (!state.selection.empty || state.selection.from < queryFrom
+        || previous.activation === "typed" && (anchor.deleted || state.doc.textBetween(from, queryFrom) !== "@")) return null;
+      const { $from } = state.selection;
+      const before = $from.parent.textBetween(0, $from.parentOffset, "\n", "\n");
+      const typed = before.match(/(?:^|\s)@([^\s@]*)$/u);
+      if (!previous.source && typed) {
+        const typedFrom = state.selection.from - typed[1].length - 1;
+        if (typedFrom >= from) return { activation: "typed", from: typedFrom, to: state.selection.from, query: typed[1], source: null };
+      }
+      const otherTyped = before.match(/(?:^|\s)([$/][\p{L}\p{N}\p{M}.:_/\\-]*)$/u);
+      if (!previous.source && otherTyped && state.selection.from - otherTyped[1].length >= from) return null;
+      // Ordinary synthetic mentions intentionally extend to a forward-moved caret.
+      const to = state.selection.from, query = state.doc.textBetween(queryFrom, to, "\n", "\n");
+      return query.includes("\n") ? null : { ...previous, from, to, query };
+    },
+  },
+});
 interface Props {
   value: string;
   document?: RichComposerDocument;
@@ -52,6 +106,7 @@ interface Props {
   onPaste(event: ClipboardEvent): void;
   onDrop(event: DragEvent): void;
   onCompositionChange(composing: boolean): void;
+  onContextSuggestionChange?(suggestion: ComposerContextSuggestion | null): void;
 }
 
 const splitList: Command = (state, dispatch) => splitListItem(schema.nodes.list_item,
@@ -127,6 +182,7 @@ function plugins(placeholder: () => string, plainTextMode: boolean, editorHistor
     keydownHandler(baseKeymap),
   ];
   return [
+    contextSuggestionPlugin,
     ...plainTextMode ? [] : [inputRules({ rules: [
       wrappingInputRule(/^\s*([-+*])\s$/, schema.nodes.bullet_list),
       wrappingInputRule(/^(\d+)\.\s$/, schema.nodes.ordered_list, match => ({ order: Number(match[1]) })),
@@ -210,6 +266,16 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
     committedDocument.current = document;
     latest.current.onChange(document.markdown, readSelection(), document);
   };
+  const publishContextSuggestion = () => {
+    const view = viewRef.current!, suggestion = contextSuggestionKey.getState(view.state);
+    if (!suggestion) { latest.current.onContextSuggestionChange?.(null); return; }
+    const from = markdownOffset(view.state.doc, suggestion.from, plainTextMode.current);
+    const to = markdownOffset(view.state.doc, suggestion.to, plainTextMode.current);
+    latest.current.onContextSuggestionChange?.({ activation: suggestion.activation, query: suggestion.query,
+      replacementRange: { from, to }, queryRange: { from: suggestion.activation === "typed"
+        ? markdownOffset(view.state.doc, suggestion.from + 1, plainTextMode.current) : from, to },
+      source: suggestion.source, composing: composing.current });
+  };
   const synchronizeView = () => {
     const view = viewRef.current!, current = latest.current;
     if (view.composing || composing.current) return;
@@ -223,6 +289,7 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
           document.resolve(documentPosition(document, selection.end, plainTextMode.current))) : TextSelection.atEnd(document) }));
       committed.current = current.value;
       committedDocument.current = current.document;
+      publishContextSuggestion();
     }
     if (current.plainTextMode !== plainTextMode.current) {
       const selection = readSelection();
@@ -270,6 +337,37 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
   };
   useImperativeHandle<ComposerInputHandle, RichComposerInputHandle>(ref, () => ({
     focus: () => viewRef.current!.focus(),
+    toggleContextSuggestions(forceOpen = false) {
+      const view = viewRef.current!, active = contextSuggestionKey.getState(view.state);
+      if (!forceOpen && active?.activation === "synthetic") {
+        view.dispatch(view.state.tr.setMeta(contextSuggestionKey, { type: "close" } satisfies ContextSuggestionAction));
+      } else {
+        const transaction = view.state.tr;
+        if (!transaction.selection.empty) transaction.setSelection(TextSelection.between(
+          transaction.doc.resolve(transaction.selection.from), transaction.doc.resolve(transaction.selection.from), -1));
+        view.dispatch(transaction.setMeta(contextSuggestionKey, { type: "open-synthetic", from: transaction.selection.from } satisfies ContextSuggestionAction));
+      }
+      view.focus();
+    },
+    closeContextSuggestions() {
+      const view = viewRef.current!;
+      if (contextSuggestionKey.getState(view.state)) view.dispatch(view.state.tr.setMeta(contextSuggestionKey, { type: "close" } satisfies ContextSuggestionAction));
+    },
+    clearContextSuggestion() {
+      const view = viewRef.current!, suggestion = contextSuggestionKey.getState(view.state);
+      if (!suggestion) return;
+      const transaction = view.state.tr.insertText("", suggestion.from, suggestion.to);
+      transaction.setSelection(TextSelection.between(transaction.doc.resolve(suggestion.from), transaction.doc.resolve(suggestion.from), -1));
+      view.dispatch(transaction.setMeta(contextSuggestionKey, { type: "close" } satisfies ContextSuggestionAction));
+    },
+    setContextSuggestionSource(source) {
+      const view = viewRef.current!, suggestion = contextSuggestionKey.getState(view.state);
+      if (!suggestion) return;
+      const queryFrom = suggestion.activation === "typed" ? suggestion.from + 1 : suggestion.from;
+      view.dispatch(view.state.tr.insertText("", queryFrom, suggestion.to)
+        .setMeta(contextSuggestionKey, { type: "set-source", source } satisfies ContextSuggestionAction));
+      view.focus();
+    },
     appendPromptText(text) {
       const prompt = text.trimStart();
       if (!prompt.length) return;
@@ -315,6 +413,7 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
         class: "composer-textarea composer-rich-text ProseMirror", spellcheck: "true" },
       dispatchTransaction(transaction) {
         view.updateState(view.state.apply(transaction));
+        publishContextSuggestion();
         if (transaction.docChanged) publishDocument();
         else if (transaction.selectionSet) latest.current.onSelectionChange(committed.current, readSelection());
       },
@@ -372,9 +471,9 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
         focus() { latest.current.onFocusChange(true); return false; },
         blur() { latest.current.onFocusChange(false); return false; },
         drop(_view, event) { latest.current.onDrop(event); return event.defaultPrevented; },
-        compositionstart() { composing.current = true; latest.current.onCompositionChange(true); return false; },
+        compositionstart() { composing.current = true; publishContextSuggestion(); latest.current.onCompositionChange(true); return false; },
         compositionend() {
-          composing.current = false; latest.current.onCompositionChange(false);
+          composing.current = false; publishContextSuggestion(); latest.current.onCompositionChange(false);
           // ProseMirror flushes the final composition records after this handler.
           clearTimeout(compositionEndTimer.current);
           compositionEndTimer.current = setTimeout(synchronizeView, 0);

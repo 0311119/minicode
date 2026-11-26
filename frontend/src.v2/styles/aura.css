@@ -53,8 +53,7 @@
 
 /* ── Glass popups ──────────────────────────────────────── */
 
-.context-menu-surface,
-.mc-dropdown-menu.composer-add-menu {
+.context-menu-surface {
   background: color-mix(in oklab, var(--menu-surface) 92%, transparent);
   backdrop-filter: blur(12px);
   box-shadow:

@@ -5,13 +5,28 @@ import { FooterRow } from "./FooterRow";
 import { useAppStore } from "../stores";
 // These cases exercise the supported literal-input mode. Rich editing has its own document/IME suite.
 beforeEach(() => useAppStore.setState({ composerPlainTextMode: true, composerDraftsReady: true }));
-vi.mock("./RichComposerEditor", async () => ({ RichComposerEditor: (await import("../../test/literal-composer-editor")).LiteralComposerEditor }));
+vi.mock("./RichComposerEditor", async load => {
+  const actual = await load<typeof import("./RichComposerEditor")>();
+  const { LiteralComposerEditor } = await import("../../test/literal-composer-editor");
+  const { forwardRef } = await import("react");
+  return { ...actual, RichComposerEditor: forwardRef<import("./RichComposerEditor").ComposerInputHandle,
+    React.ComponentProps<typeof actual.RichComposerEditor>>((props, ref) => remote.actualEditor
+      ? <actual.RichComposerEditor {...props} ref={ref} />
+      : <LiteralComposerEditor {...props} ref={ref as React.Ref<HTMLTextAreaElement>} />) };
+});
 
 import { sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { ComposerAddMenu } from "./ComposerAddMenu";
 import { ComposerTextarea } from "./ComposerTextarea";
 import { pluginAssetResourceUrlWithToken } from "../protocol/api";
-const remote = vi.hoisted(() => ({ pick: vi.fn(), upload: vi.fn(), list: vi.fn(), desktop: false, nativePick: vi.fn(), addPicked: vi.fn() }));
+import { Composer } from "./Composer";
+import { EditorView } from "prosemirror-view";
+import { TextSelection } from "prosemirror-state";
+import { documentPosition } from "./rich-composer-document";
+import { __clearMentionFileCacheForTests } from "./mentionCache";
+import { composerSuggestionMatcher, rankComposerSuggestions } from "./composer-suggestion-match";
+const remote = vi.hoisted(() => ({ pick: vi.fn(), upload: vi.fn(), list: vi.fn(), desktop: false, nativePick: vi.fn(), addPicked: vi.fn(),
+  actualEditor: false, tree: vi.fn(), search: vi.fn() }));
 
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => null }));
 vi.mock("../protocol/ws-outbox", () => ({
@@ -28,14 +43,21 @@ vi.mock("../desktop/runtime", () => {
     get: async () => null, onChanged: () => () => {},
   } };
   return { isDesktop: () => remote.desktop, desktop: () => remote.desktop ? nativeDesktop : undefined,
-    pickDirectory: vi.fn(), remoteDirectoryEntries: remote.list };
+    pickDirectory: vi.fn(), remoteDirectoryEntries: remote.list,
+    fsListTree: vi.fn(async () => ({ files: [] })), fsSearchFiles: vi.fn(async () => ({ files: [] })) };
 });
+vi.mock("../protocol/workspace", () => ({
+  listWorkspaceTree: remote.tree, searchWorkspaceFiles: remote.search,
+}));
 vi.mock("../overlays/RemoteFilePicker", () => ({ showRemoteFilePicker: remote.pick }));
 vi.mock("./uploads", () => ({ uploadComposerFiles: vi.fn(), uploadComposerRemoteFiles: remote.upload, addPickedComposerAttachments: remote.addPicked }));
 
 beforeEach(() => {
   remote.pick.mockReset(); remote.upload.mockReset(); remote.list.mockReset();
   remote.desktop = false; remote.nativePick.mockReset(); remote.addPicked.mockReset();
+  remote.actualEditor = false;
+  remote.tree.mockReset().mockResolvedValue({ children: [] }); remote.search.mockReset().mockResolvedValue([]);
+  __clearMentionFileCacheForTests();
   vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({plugins:[
     {id:"notes@personal",name:"notes",displayName:"Notes",marketplace:"personal",enabled:true},
     {id:"disabled@personal",name:"disabled",marketplace:"personal",enabled:false},
@@ -46,7 +68,7 @@ beforeEach(() => {
     pendingApproval:null, approvalQueue:[], activeGoal:null, prMonitor:null, prStatusIssue:null });
   useAppStore.setState({ goalMode: false });
 });
-afterEach(() => { cleanup(); delete window.__MINICODE_RUNTIME__; vi.clearAllMocks(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); delete window.__MINICODE_RUNTIME__; vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 
 const bindRemote = () => {
   window.__MINICODE_RUNTIME__ = { remoteHost: { id: "ssh-owner", displayName: "Remote", kind: "ssh", platform: "linux", home: "/home/dev", generation: "generation-1" } };
@@ -167,7 +189,7 @@ it("keeps a newer local picker active after an aborted remote chooser settles", 
 it("adds the actual plugin registration to context without replacing a draft", async () => {
   render(<FooterRow sendState="idle" onSend={() => {}} />);
   fireEvent.click(screen.getByRole("button",{name:"添加文件等内容"}));
-  const plugin=await screen.findByRole("menuitem",{name:"Notes"});
+  const plugin=await screen.findByRole("menuitem",{name:/^Notes(?:\s|$)/});
   expect(screen.queryByRole("menuitem",{name:"disabled"})).toBeNull();
   fireEvent.click(plugin);
   expect(useAppStore.getState().selectedMentions).toMatchObject([{kind:"plugin",configName:"notes@personal",path:"plugin://notes@personal"}]);
@@ -181,7 +203,7 @@ it("uses the same declared composer icon and full selection metadata in the add 
   useAppStore.setState({ resolvedTheme: "dark" });
   render(<FooterRow sendState="idle" onSend={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "添加文件等内容" }));
-  const item = await screen.findByRole("menuitem", { name: "电脑" });
+  const item = await screen.findByRole("menuitem", { name: /^电脑(?:\s|$)/ });
   expect(item.querySelector("img")?.getAttribute("src")).toBe(pluginAssetResourceUrlWithToken(plugin.path, "composer", undefined, "C:/menu-project"));
   fireEvent.click(item);
   expect(useAppStore.getState().selectedMentions).toMatchObject([{ name: "电脑", configName: plugin.id, pluginPath: plugin.path, iconVariant: "composer" }]);
@@ -250,7 +272,8 @@ it("keeps composer focus while suggestion arrows loop and Enter activates the hi
   expect(fireEvent.mouseDown(trigger)).toBe(false);
   fireEvent.click(trigger);
   const first = screen.getByRole("menuitem", { name: "文件和文件夹" });
-  const last = await screen.findByRole("menuitem", { name: /Notes/ });
+  await screen.findByRole("menuitem", { name: /Notes/ });
+  const last = screen.getAllByRole("menuitem").filter(item => !(item as HTMLButtonElement).disabled).at(-1)!;
   expect(document.activeElement).toBe(composer);
   expect(fireEvent.keyDown(composer, { key: "ArrowUp" })).toBe(false);
   expect(last.getAttribute("data-highlighted")).toBe("true");
@@ -286,7 +309,9 @@ it("skips disabled actions and leaves typing and Space to the composer rather th
   expect(first.getAttribute("data-highlighted")).toBe("true");
   expect(plan).not.toHaveBeenCalled();
   expect(close).not.toHaveBeenCalled();
-  fireEvent.keyDown(window, { key: "ArrowDown" });
+  for (let index = 0; index < screen.getAllByRole("menuitem").length && item.getAttribute("data-highlighted") !== "true"; index++) {
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+  }
   expect(item.getAttribute("data-highlighted")).toBe("true");
   fireEvent.keyDown(window, { key: "Enter" });
   expect(plan).toHaveBeenCalledOnce();
@@ -346,4 +371,206 @@ it("omits the plugin section heading when no plugin is enabled", async () => {
   await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
   expect(screen.getByRole("menuitem", { name: /文件和文件夹/ })).toBeTruthy();
   expect(screen.queryByText("插件")).toBeNull();
+});
+
+// Unlike the literal workflow fixtures above, these cases use Composer → FooterRow
+// → MenuOverlay and the actual ProseMirror transaction/selection implementation.
+const queryComposer = (draft: string, appMode: "code" | "cowork" = "code") => {
+  remote.actualEditor = true;
+  const rect = new DOMRect(0, 0, 640, 90);
+  Object.defineProperty(Range.prototype, "getClientRects", { configurable: true, value: () => [rect] });
+  Object.defineProperty(Range.prototype, "getBoundingClientRect", { configurable: true, value: () => rect });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(rect);
+  vi.spyOn(window, "scrollBy").mockImplementation(() => {});
+  const dispatch = vi.spyOn(EditorView.prototype, "dispatch");
+  useAppStore.setState({ composerPlainTextMode: false, draft, richDraft: undefined, appMode,
+    isConnected: true, isStreaming: false, runtimeSession: null, messages: [], conversations: [],
+    selectedSkills: [], availableSkills: [], attachments: [], quotedMessage: null,
+    slashPanelOpen: false, mentionPanelOpen: false, slashCommands: [], sendShortcut: "enter",
+    pendingAskUser: null, askUserQueue: [], pendingDiffReview: null, diffReviewQueue: [] });
+  render(<Composer />);
+  const input = screen.getByRole("textbox", { name: "消息输入" });
+  const view = dispatch.mock.contexts.find(candidate => candidate.dom === input)!;
+  expect(view).toBeInstanceOf(EditorView);
+  const caret = (start: number, end = start) => act(() => view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc,
+    documentPosition(view.state.doc, start, false), documentPosition(view.state.doc, end, false)))));
+  const insert = (text: string) => act(() => view.dispatch(view.state.tr.insertText(text)));
+  const open = () => {
+    const trigger = screen.getByRole("button", { name: "添加文件等内容" });
+    fireEvent.mouseDown(trigger); fireEvent.click(trigger);
+    expect(document.activeElement).toBe(input);
+    return screen.getByRole("menu", { name: "添加内容" });
+  };
+  return { input, view, caret, insert, open };
+};
+
+it.each(["code", "cowork"] as const)("filters a real %s synthetic query without deleting the collapsed original selection, then clears only the chosen action range", async mode => {
+  const original = "prefix untouched suffix";
+  const { input, view, caret, insert, open } = queryComposer(original, mode);
+  caret(7, 16);
+  const menu = open();
+  expect(view.state.selection.empty).toBe(true);
+  expect(view.state.selection.from).toBe(documentPosition(view.state.doc, 7, false));
+  expect(useAppStore.getState().draft).toBe(original);
+  insert("计划");
+  expect(menu.getAttribute("data-query")).toBe("计划");
+  expect(screen.getAllByRole("menuitem").map(item => item.getAttribute("data-add-menu-item"))).toEqual(["plan"]);
+  expect(useAppStore.getState().draft).toBe("prefix 计划untouched suffix");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(useAppStore.getState().draft).toBe(original);
+  expect(useAppStore.getState().agentMode).toBe("plan");
+  expect(sendClientCommandAwaitResult).toHaveBeenCalledWith(expect.objectContaining({
+    type: "conversation.agent_mode.set", conversation_id: "menu-owner", agent_mode: "plan",
+  }), "conversation.agent_mode.set");
+});
+
+it("maps synthetic anchors through earlier edits, extends to a forward caret, and closes before the anchor without altering text", () => {
+  const { view, caret, insert, open } = queryComposer("prefix  suffix");
+  caret(7); const menu = open(); insert("Plan");
+  expect(menu.getAttribute("data-query")).toBe("Plan");
+  act(() => view.dispatch(view.state.tr.insertText("AA", 1, 1)));
+  expect(menu.getAttribute("data-query")).toBe("Plan");
+  expect(useAppStore.getState().draft).toBe("AAprefix Plan suffix");
+  caret("AAprefix Plan suffix".length);
+  expect(menu.getAttribute("data-query")).toBe("Plan suffix");
+  caret(8);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(useAppStore.getState().draft).toBe("AAprefix Plan suffix");
+});
+
+it.each(["/previous", "$previous", "@previous"])("keeps a synthetic query opened after the older %s token", prefix => {
+  const { insert, open } = queryComposer(prefix);
+  const menu = open(); insert("Z");
+  expect(menu.getAttribute("data-query")).toBe("Z");
+  expect(screen.getByRole("menu", { name: "添加内容" })).toBe(menu);
+  expect(useAppStore.getState().draft).toBe(`${prefix}Z`);
+});
+
+it.each(["newline", "selection"])("retires the real synthetic range after a %s transaction and keeps the authored draft", mode => {
+  const { view, caret, insert, open } = queryComposer("keep ");
+  open(); insert("query");
+  if (mode === "newline") act(() => view.dispatch(view.state.tr.split(view.state.selection.from)));
+  else caret(0, 1);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(useAppStore.getState().draft).toBe(mode === "newline" ? "keep query\n" : "keep query");
+});
+
+it("restores empty suggestions after deletion and never executes a stale first action for zero results or IME Enter", async () => {
+  const { input, view, insert, open } = queryComposer("keep ");
+  const menu = open(); insert("计划");
+  expect(screen.getAllByRole("menuitem").map(item => item.getAttribute("data-add-menu-item"))).toEqual(["plan"]);
+  act(() => view.dispatch(view.state.tr.delete(view.state.selection.from - 2, view.state.selection.from)));
+  expect(menu.getAttribute("data-query")).toBe("");
+  expect(screen.getByRole("menuitem", { name: "文件和文件夹" })).toBeTruthy();
+  insert("zz-no-matching-source");
+  await screen.findByText("未找到文件或插件");
+  expect(screen.queryAllByRole("menuitem")).toHaveLength(0);
+  const draft = useAppStore.getState().draft;
+  expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
+  expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+  expect(screen.queryAllByRole("menuitem")).toHaveLength(0);
+  expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "user_message" }));
+  expect(useAppStore.getState().draft).toBe(draft);
+  fireEvent.compositionStart(input);
+  expect(fireEvent.keyDown(input, { key: "Enter", isComposing: true, keyCode: 229 })).toBe(true);
+  fireEvent.compositionEnd(input);
+  fireEvent.keyDown(input, { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(useAppStore.getState().draft).toBe(draft);
+  expect(document.activeElement).toBe(input);
+});
+
+it("queries the current workspace and replaces the synthetic file range with one structured reference while retaining suffix and line anchors", async () => {
+  remote.search.mockResolvedValue([{ name: "输入.ts", path: "C:/menu-project/src/输入.ts", kind: "file" }]);
+  const { input, view, caret, insert, open } = queryComposer("review  after");
+  caret(7); open(); insert("输入#L4-L8");
+  const item = await screen.findByRole("menuitem", { name: /输入\.ts/ });
+  expect(remote.search).toHaveBeenCalledWith("C:/menu-project", "输入", 10, "all");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(item.isConnected).toBe(false);
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(useAppStore.getState().selectedMentions).toMatchObject([{ kind: "file", path: "C:/menu-project/src/输入.ts#4-8",
+    workspaceRoot: "C:/menu-project" }]);
+  expect(input.querySelector("p")!.textContent).toBe("review 输入.ts#4-8  after");
+  expect(view.state.doc.firstChild!.content.content.filter(node => node.type.name === "context_mention")).toHaveLength(1);
+  expect(useAppStore.getState().draft).toContain("[输入.ts#4-8](C:/menu-project/src/输入.ts#4-8)");
+});
+
+it("retires synthetic context immediately across A-to-B-to-A and ignores an older file-source response", async () => {
+  let finish!: (value: Array<{ name: string; path: string; kind: string }>) => void;
+  remote.search.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const { input, insert, open } = queryComposer("keep ");
+  open(); insert("owned-file");
+  await waitFor(() => expect(remote.search).toHaveBeenCalledOnce());
+  act(() => {
+    useAppStore.setState({ conversationId: "other" });
+    useAppStore.setState({ conversationId: "menu-owner" });
+  });
+  expect(screen.queryByRole("menu")).toBeNull();
+  await act(async () => finish([{ name: "stale.txt", path: "C:/old/stale.txt", kind: "file" }]));
+  expect(screen.queryByRole("menuitem", { name: /stale/ })).toBeNull();
+  expect(useAppStore.getState().selectedMentions).toEqual([]);
+  expect(useAppStore.getState().draft).toBe("keep owned-file");
+  expect(document.activeElement).toBe(input);
+});
+
+it("invalidates the old query before a new source result arrives and reuses the current workspace query cache", async () => {
+  let finishOld!: (value: Array<{ name: string; path: string; kind: string }>) => void;
+  remote.search.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+    .mockResolvedValueOnce([{ name: "current.txt", path: "C:/menu-project/current.txt", kind: "file" }]);
+  const { input, view, insert, open } = queryComposer("keep ");
+  const menu = open(); insert("first-query");
+  expect(remote.search).not.toHaveBeenCalled();
+  await waitFor(() => expect(remote.search).toHaveBeenCalledOnce());
+  act(() => view.dispatch(view.state.tr.insertText("current-query", 6, view.state.selection.from)));
+  expect(menu.getAttribute("data-query")).toBe("current-query");
+  await screen.findByRole("menuitem", { name: /current\.txt/ });
+  await act(async () => finishOld([{ name: "stale.txt", path: "C:/old/stale.txt", kind: "file" }]));
+  expect(screen.queryByRole("menuitem", { name: /stale\.txt/ })).toBeNull();
+  expect(remote.search).toHaveBeenCalledTimes(2);
+  fireEvent.keyDown(input, { key: "Escape" });
+  act(() => view.dispatch(view.state.tr.delete(6, view.state.selection.from)));
+  open(); insert("current-query");
+  await screen.findByRole("menuitem", { name: /current\.txt/ });
+  expect(remote.search).toHaveBeenCalledTimes(2);
+});
+
+it("preserves the highlighted work action by key when an asynchronous plugin section changes its index", async () => {
+  let finish!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn(url => String(url).includes("/api/plugins")
+    ? new Promise<Response>(resolve => { finish = resolve; }) : Promise.resolve(Response.json({ plugins: [] }))));
+  const { input, open } = queryComposer("keep ", "cowork");
+  open();
+  const plan = screen.getByRole("menuitem", { name: /^计划模式/ });
+  fireEvent.mouseMove(plan);
+  expect(plan.getAttribute("data-highlighted")).toBe("true");
+  await act(async () => finish(Response.json({ plugins: [{ id: "notes@personal", name: "notes", displayName: "Notes", enabled: true }] })));
+  await screen.findByRole("menuitem", { name: /^Notes/ });
+  expect(plan.getAttribute("data-highlighted")).toBe("true");
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(useAppStore.getState().agentMode).toBe("plan");
+  expect(useAppStore.getState().selectedMentions).toEqual([]);
+});
+
+it.each([
+  ["tsts", "tests.ts", 0], ["fb", "FooBar.ts", 109891], ["fBar", "foo_bar", 110013],
+  ["src/main", "main.ts", 110023], ["src/main", "src/main.ts", 110029],
+  ["src\\main", "src/other-main.ts", 109803], ["计划", "计划模式", 110026],
+] as const)("matches the sealed native iiZm score for %s / %s", (query, name, score) => {
+  expect(composerSuggestionMatcher(query)(name)).toBe(score);
+});
+
+it("keeps code and work native source ordering distinct, including work plugin actions and exact query matches", () => {
+  const item = (key: string, label: string) => ({ key, label, value: key });
+  const sections = [{ id: "plugins", items: [item("plugin:p", "Notes")] },
+    { id: "files", queryMatchMode: "source-ranked" as const, items: [item("file:server", "server-ranked.ts")] }];
+  const actions = [item("context-action:pick-local-files", "文件和文件夹"), item("command:plan", "计划模式"),
+    item("command:sketch", "Sketch")];
+  const keys = (mode: "code" | "work", query = "") => rankComposerSuggestions(sections, query, actions, mode)
+    .flatMap(section => section.items.map(entry => entry.key));
+  expect(keys("code")).toEqual(["context-action:pick-local-files", "command:plan", "command:sketch", "plugin:p", "file:server"]);
+  expect(keys("work")).toEqual(["context-action:pick-local-files", "command:sketch", "plugin:p", "command:plan", "file:server"]);
+  expect(keys("work", "计划模式")).toEqual(["command:plan", "file:server"]);
 });

@@ -176,10 +176,15 @@ describe("ComposerTextarea paste-to-attachment", () => {
     const submit = vi.fn();
     render(<ComposerTextarea value="$review" onChange={vi.fn()} onSubmit={submit} menuOpen />);
     const input = screen.getByRole("textbox");
-    expect(fireEvent.keyDown(input, { key: "Enter" })).toBe(false);
-    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
-    for (const gesture of [{ key: "Enter", shiftKey: true }, { key: "Enter", altKey: true }, { key: "Tab", shiftKey: true }]) {
+    for (const key of ["ArrowUp", "ArrowDown", "Enter", "Escape"]) {
+      expect(fireEvent.keyDown(input, { key })).toBe(false);
+    }
+    for (const gesture of [{ key: "Tab" }, { key: "Enter", shiftKey: true }, { key: "Enter", altKey: true }, { key: "Tab", shiftKey: true }]) {
       expect(fireEvent.keyDown(input, gesture)).toBe(true);
+    }
+    for (const key of ["ArrowUp", "ArrowDown", "Enter", "Escape", "Tab"]) {
+      expect(fireEvent.keyDown(input, { key, isComposing: true })).toBe(true);
+      expect(fireEvent.keyDown(input, { key, keyCode: 229 })).toBe(true);
     }
     expect(submit).not.toHaveBeenCalled();
     expect(fireEvent.keyDown(input, { key: "Enter", ctrlKey: true })).toBe(false);

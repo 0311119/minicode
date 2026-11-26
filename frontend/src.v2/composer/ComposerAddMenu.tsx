@@ -1,12 +1,14 @@
 import { useI18n } from "../i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import { PromptSourceIcon } from "../lib/prompt-source-icons";
-import { useComposerPlugins } from "./useComposerPlugins";
-import { ComposerReferenceIcon } from "./ComposerReferenceIcon";
-import { composerPluginReference } from "./composer-references";
+import { useAppStore } from "../stores";
+import { MenuOverlay, type ComposerMenuLeadingItem } from "./MenuOverlay";
+import type { InlineComposerReference } from "./composer-references";
+import type { ComposerSuggestionSource } from "./RichComposerEditor";
 import type { PluginContextRef } from "../stores/types";
 
-export function ComposerAddMenu({ workspaceRoot, planMode, planAvailable, showGoal, goalAvailable, onFiles, onRemoteFiles, onGoal, onPlan, onPlugin, onClose }: {
+export function ComposerAddMenu({ workspaceRoot, planMode, planAvailable, showGoal, goalAvailable, onFiles, onRemoteFiles, onGoal, onPlan, onPlugin, onClose,
+  query = "", source, composing = false, ownerKey, placement = "above", onSelectContext, onClearSuggestion, onSourceChange }: {
   workspaceRoot: string;
   planMode: boolean;
   planAvailable: boolean;
@@ -18,9 +20,16 @@ export function ComposerAddMenu({ workspaceRoot, planMode, planAvailable, showGo
   onPlan: () => void;
   onPlugin: (reference: PluginContextRef) => void;
   onClose: (restoreFocus: boolean) => void;
+  query?: string;
+  source?: ComposerSuggestionSource | null;
+  composing?: boolean;
+  ownerKey?: string;
+  placement?: "above" | "below";
+  onSelectContext?: (value: string, reference?: InlineComposerReference) => void;
+  onClearSuggestion?: () => void;
+  onSourceChange?: (source: ComposerSuggestionSource | null) => void;
 }) {
   const { t: tr } = useI18n();
-  const { plugins, loading, error } = useComposerPlugins(true, workspaceRoot);
   const menu = useRef<HTMLDivElement>(null);
   const focusOwner = useRef(document.activeElement);
   const closing = useRef(false);
@@ -31,53 +40,45 @@ export function ComposerAddMenu({ workspaceRoot, planMode, planAvailable, showGo
     if (restoreFocus) window.dispatchEvent(new Event("composer:focus"));
     return true;
   };
-  const [highlighted, setHighlighted] = useState("files");
   useEffect(() => {
-    const root = menu.current!;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.isComposing || event.defaultPrevented || closing.current) return;
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(true); return; }
-      const buttons = Array.from(root.querySelectorAll<HTMLButtonElement>('button[role="menuitem"]:not(:disabled)'));
-      const current = buttons.findIndex(button => button.dataset.addMenuItem === highlighted);
-      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-        event.preventDefault(); event.stopPropagation();
-        const next = current < 0 ? event.key === "ArrowDown" ? 0 : buttons.length - 1
-          : (current + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length;
-        setHighlighted(buttons[next].dataset.addMenuItem!);
-        buttons[next].scrollIntoView({ block: "nearest" });
-      } else if (event.key === "Enter" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-        event.preventDefault(); event.stopPropagation(); buttons[current < 0 ? 0 : current].click();
-      }
-    };
     const handleFocus = (event: FocusEvent) => {
-      if (event.target !== focusOwner.current && !root.contains(event.target as Node)) close(false);
+      if (event.target !== focusOwner.current && !menu.current?.contains(event.target as Node)) close(false);
     };
-    window.addEventListener("keydown", handleKeyDown, true);
     document.addEventListener("focusin", handleFocus);
-    return () => { window.removeEventListener("keydown", handleKeyDown, true); document.removeEventListener("focusin", handleFocus); };
-  }, [highlighted, onClose]);
-  const choose = (action: () => void) => { if (close(true)) action(); };
-  const enabledPlugins = plugins.filter(plugin => plugin.enabled && plugin.id);
-  return <div ref={menu} className="mc-dropdown-menu composer-add-menu" role="menu" aria-label={tr("添加内容")}
-    onMouseDown={event => { if ((event.target as Element).closest('button[role="menuitem"]')) event.preventDefault(); }}>
-    <div className="composer-menu-heading">{tr("添加")}</div>
-    <button type="button" role="menuitem" data-add-menu-item="files" data-highlighted={highlighted === "files" || undefined} aria-current={highlighted === "files" || undefined}
-      onMouseMove={() => setHighlighted("files")} onClick={() => choose(onFiles)}><PromptSourceIcon icon="paperclip" /><span>{tr("文件和文件夹")}</span></button>
-    {onRemoteFiles && <button type="button" role="menuitem" data-add-menu-item="remote-files" data-highlighted={highlighted === "remote-files" || undefined} aria-current={highlighted === "remote-files" || undefined}
-      onMouseMove={() => setHighlighted("remote-files")} onClick={() => choose(onRemoteFiles)}><PromptSourceIcon icon="paperclip" /><span>{tr("添加远程文件")}</span></button>}
-    {showGoal && <button type="button" role="menuitem" disabled={!goalAvailable} data-add-menu-item="goal" data-highlighted={goalAvailable && highlighted === "goal" || undefined} aria-current={goalAvailable && highlighted === "goal" || undefined}
-      onMouseMove={() => { if (goalAvailable) setHighlighted("goal"); }} onClick={() => choose(onGoal)}><PromptSourceIcon icon="target" /><span>{tr("目标")}</span><small>{tr("设置持续追求的目标")}</small></button>}
-    <button type="button" role="menuitem" disabled={!planAvailable} data-add-menu-item="plan" data-highlighted={planAvailable && highlighted === "plan" || undefined} aria-current={planAvailable && highlighted === "plan" || undefined}
-      onMouseMove={() => { if (planAvailable) setHighlighted("plan"); }} onClick={() => choose(onPlan)}><PromptSourceIcon icon="lightbulb" /><span>{tr("计划模式")}</span><small>{planMode ? tr("关闭计划模式") : tr("开启计划模式")}</small></button>
-    {(loading || error || enabledPlugins.length > 0) && <div className="composer-add-section"><span>{tr("插件")}</span></div>}
-    {loading && <div className="composer-add-status" role="status">{tr("正在读取插件…")}</div>}
-    {error && <div className="composer-add-status" role="alert">{error}</div>}
-    {enabledPlugins.map(plugin => {
-      const reference = composerPluginReference(plugin, { computerUse: tr("电脑") });
-      return <button key={plugin.id} type="button" role="menuitem" data-add-menu-item={plugin.id}
-      data-highlighted={highlighted === plugin.id || undefined} aria-current={highlighted === plugin.id || undefined}
-      onMouseMove={() => setHighlighted(plugin.id)} onClick={() => choose(() => onPlugin(reference))}>
-      <ComposerReferenceIcon reference={reference} workspaceRoot={workspaceRoot} /><span>{reference.name}</span><small>{plugin.shortDescription || plugin.description}</small>
-    </button>; })}
+    return () => document.removeEventListener("focusin", handleFocus);
+  }, [onClose]);
+  const choose = (action: () => void) => {
+    if (closing.current) return;
+    // L03S/eFVb clearReplacementRange before executing an action.
+    onClearSuggestion?.();
+    if (close(true)) action();
+  };
+  const leadingItems: ComposerMenuLeadingItem[] = source ? [] : [
+    { type: "action", key: "context-action:pick-local-files", id: "files", label: tr("文件和文件夹"),
+      searchTerms: ["files", "folders"], icon: <PromptSourceIcon icon="paperclip" />, action: onFiles },
+    ...onRemoteFiles ? [{ type: "action" as const, key: "context-action:pick-remote-files", id: "remote-files", label: tr("添加远程文件"),
+      searchTerms: ["remote files"], icon: <PromptSourceIcon icon="paperclip" />, action: onRemoteFiles }] : [],
+    ...showGoal ? [{ type: "action" as const, key: "command:goal", id: "goal", label: tr("目标"), detail: tr("设置持续追求的目标"),
+      searchTerms: ["goal"], icon: <PromptSourceIcon icon="target" />, disabled: !goalAvailable, action: onGoal }] : [],
+    { type: "action", key: "command:plan", id: "plan", label: tr("计划模式"), detail: planMode ? tr("关闭计划模式") : tr("开启计划模式"),
+      searchTerms: ["plan"], icon: <PromptSourceIcon icon="lightbulb" />, disabled: !planAvailable, action: onPlan },
+  ];
+  const selectContext = (value: string, reference?: InlineComposerReference) => {
+    if (!value) { close(true); return; }
+    if (closing.current) return;
+    if (onSelectContext) {
+      // insertMention consumes the replacement range, including a typed trigger.
+      onSelectContext(value, reference);
+      close(true);
+    } else if (reference?.kind === "plugin") choose(() => onPlugin(reference));
+    else if (reference && reference.kind !== "skill") choose(() => useAppStore.getState().addSelectedMention(reference));
+  };
+  return <div ref={menu}>
+    <MenuOverlay open kind="mention" variant="add" filter={query} source={source} ownerKey={ownerKey}
+      workspaceRoot={workspaceRoot} placement={placement} composing={composing} leadingItems={leadingItems}
+      onSelect={selectContext} onLeadingItemSelect={item => {
+        if (item.type === "submenu") onSourceChange?.(item.source);
+        else choose(item.action);
+      }} />
   </div>;
 }

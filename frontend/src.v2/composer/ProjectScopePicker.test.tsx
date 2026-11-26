@@ -1,15 +1,66 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { useAppStore } from "../stores";
+import { useAppStore, waitComposerDraftRecovery } from "../stores";
+import { emptyComposerDraft } from "../stores/composer-drafts";
+import { fetchDraftModelSelection, type DraftModelSelection } from "../protocol/api";
 import { activateWorkspaceFolder, openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { isDesktop } from "../desktop/runtime";
+import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { ProjectScopePicker } from "./ProjectScopePicker";
 vi.mock("../workspace/openWorkspaceFolder",()=>({activateWorkspaceFolder:vi.fn(async()=>"C:/selected"),openWorkspaceFolder:vi.fn()}));
 vi.mock("../desktop/runtime",async()=>({...await vi.importActual<typeof import("../desktop/runtime")>("../desktop/runtime"),isDesktop:vi.fn(()=>true)}));
+vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(), fetchDraftModelSelection: vi.fn() }));
 const originalCreate = useAppStore.getState().createConversation;
-beforeEach(()=>useAppStore.setState({workspaceGit:null,conversations:[],conversationId:"scope-owner",workingDirectory:"C:/first",draft:"Preserve this task",recentWorkspaces:[{path:"C:/first"},{path:"C:/selected"}]}));
-afterEach(()=>{cleanup();vi.clearAllMocks();useAppStore.setState({createConversation:originalCreate});});
+const originalStartDraft = useAppStore.getState().startConversationDraft;
+const originalRuntime = window.__MINICODE_RUNTIME__;
+const restoreGeometry: Array<() => void> = [];
+const setViewportProperty = (key: "innerWidth" | "innerHeight" | "visualViewport", value: unknown) => {
+  const previous = Object.getOwnPropertyDescriptor(window, key);
+  Object.defineProperty(window, key, { configurable: true, writable: true, value });
+  restoreGeometry.push(() => { if (previous) Object.defineProperty(window, key, previous); else delete (window as unknown as Record<string, unknown>)[key]; });
+};
+const projectRect = (rect: { left: number; top: number; width: number; height: number }) => ({
+  ...rect, x: rect.left, y: rect.top, right: rect.left + rect.width, bottom: rect.top + rect.height, toJSON: () => rect,
+}) as DOMRect;
+const installProjectGeometry = (width = 520, height = 720) => {
+  const anchor = { left: 128, top: 600, width: 104, height: 28 };
+  setViewportProperty("innerWidth", width); setViewportProperty("innerHeight", height); setViewportProperty("visualViewport", undefined);
+  const originalRect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+    if (this.matches(".composer-project-trigger")) return projectRect(anchor);
+    return originalRect.call(this);
+  });
+  const originalWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth")!.get!;
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function () {
+    return this.matches(".composer-project-menu") ? Math.min(260, window.innerWidth - 16) : originalWidth.call(this);
+  });
+  const originalHeight = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!.get!;
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function () {
+    return this.matches(".composer-project-menu") ? 220 : originalHeight.call(this);
+  });
+  return anchor;
+};
+const selection = (workspaceRoot: string): DraftModelSelection => ({
+  provider: "custom", current_model: "fixture", model: "fixture", available_models: ["fixture"], models_source: "configured",
+  available_permission_modes: ["confirm", "auto", "bypass"], feature_flags: {}, composer_commands: [],
+  config_version: "fixture", config_cwd: workspaceRoot,
+});
+beforeEach(async () => {
+  await waitComposerDraftRecovery();
+  window.__MINICODE_RUNTIME__ = originalRuntime;
+  vi.mocked(isDesktop).mockReturnValue(true);
+  vi.mocked(fetchDraftModelSelection).mockImplementation(async workspaceRoot => selection(workspaceRoot));
+  useAppStore.setState({
+    ...emptyComposerDraft(), createConversation: originalCreate, startConversationDraft: originalStartDraft,
+    appMode: "code", workspaceGit: null, conversations: [], conversationId: "scope-owner", activeConversationDraftId: null,
+    conversationDrafts: {}, homeConversationDraftIds: {}, workspaceComposerDrafts: {}, conversationWorkbenchStates: {},
+    conversationAgentStates: {}, conversationMessages: {}, conversationStreaming: {}, sideChats: {}, messages: [],
+    pendingConversationSwitchId: null, pendingConversationCreateId: null, editorTabs: [], activeTabPath: null, activeEditorPath: null,
+    workingDirectory: "C:/first", draft: "Preserve this task", recentWorkspaces: [{ path: "C:/first" }, { path: "C:/selected" }],
+  });
+});
+afterEach(()=>{cleanup();vi.restoreAllMocks();vi.clearAllMocks();restoreGeometry.splice(0).reverse().forEach(restore => restore());window.__MINICODE_RUNTIME__=originalRuntime;useAppStore.setState({createConversation:originalCreate,startConversationDraft:originalStartDraft});});
 
 it("uses the named project's current source after its original identity folder was removed",()=>{
   useAppStore.setState({workingDirectory:"C:/first",recentWorkspaces:[{path:"C:/first",name:"Named research",sourceFolders:["C:/replacement"],named:true}]});
@@ -86,7 +137,7 @@ it("opens named project creation and starts a projectless conversation without e
   expect(useAppStore.getState().projectEditTarget).toBe("create");
   expect(openWorkspaceFolder).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button",{name:"选择项目"}));
-  fireEvent.click(screen.getByRole("button",{name:"不在项目中工作"}));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button",{name:"不在项目中工作"}));
   expect(create).toHaveBeenCalledWith({bindWorkspace:false,appMode:"cowork"});
   expect(useAppStore.getState().draft).toBe("Preserve this task");
 });
@@ -110,4 +161,336 @@ it("omits a local desktop claim in a browser and reads matching persisted thread
   act(()=>useAppStore.setState({workingDirectory:""}));
   expect(screen.queryByRole("button",{name:/查看分支/})).toBeNull();
   vi.mocked(isDesktop).mockReturnValue(true);
+});
+
+it("describes the selected project and anchors its menu to the capsule after the local cowork location", () => {
+  useAppStore.setState({ appMode: "cowork", conversationId: null, recentWorkspaces: [{ path: "C:/first", name: "较长的中文项目名称" }] });
+  const { container } = render(<ProjectScopePicker />);
+  const trigger = screen.getByRole("button", { name: "选择项目" });
+  expect(document.getElementById(trigger.getAttribute("aria-describedby")!)?.textContent).toBe("较长的中文项目名称");
+  expect(trigger.querySelector('[data-clear-selector-icon]')?.getAttribute("width")).toBe("16");
+  expect(trigger.getAttribute("data-composer-navigation-target")).toBe("workspace-project");
+  const location = container.querySelector(".composer-scope-location")!;
+  const wrapper = trigger.parentElement!;
+  expect(location.parentElement?.firstElementChild).toBe(location);
+  expect(location.nextElementSibling).toBe(wrapper);
+  fireEvent.click(trigger);
+  expect(screen.getByRole("dialog").parentElement).toBe(document.body);
+  expect(screen.getByRole("dialog").id).toBe(trigger.getAttribute("aria-controls"));
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "搜索项目" }), { key: "ArrowDown" });
+  const selected = within(screen.getByRole("dialog")).getByRole("button", { name: "较长的中文项目名称" });
+  expect(document.activeElement).toBe(selected);
+  expect(selected.getAttribute("aria-pressed")).toBe("true");
+  fireEvent.keyDown(selected, { key: "Escape" });
+  expect(document.activeElement).toBe(trigger);
+});
+
+it("clears through a separate named control without opening the picker or replacing the current draft", () => {
+  const startDraft = vi.fn(() => "projectless-draft");
+  useAppStore.setState({ startConversationDraft: startDraft, appMode: "cowork", conversationId: null });
+  const projects = useAppStore.getState().recentWorkspaces;
+  const { container } = render(<ProjectScopePicker />);
+  const trigger = screen.getByRole("button", { name: "选择项目" });
+  const clear = screen.getByRole("button", { name: "不在项目中工作" });
+  const wrapper = container.querySelector(".composer-project-trigger-wrapper")!;
+  expect(trigger.contains(clear)).toBe(false);
+  expect(clear.tabIndex).toBe(-1);
+  expect(clear.getAttribute("data-clear-selector-button")).toBe("");
+  fireEvent.pointerEnter(wrapper, { pointerType: "mouse" });
+  fireEvent.pointerDown(clear, { pointerType: "mouse" });
+  expect(wrapper.hasAttribute("data-clear-selector-available")).toBe(true);
+  fireEvent.click(clear);
+  expect(startDraft).toHaveBeenCalledExactlyOnceWith({ bindWorkspace: false, appMode: "cowork" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  expect(useAppStore.getState().draft).toBe("Preserve this task");
+  expect(useAppStore.getState().recentWorkspaces).toEqual(projects);
+});
+
+it("suppresses clear after a trigger pointer-down and while the menu is open, restoring it after pointer leave", () => {
+  const startDraft = vi.fn(() => "projectless-draft");
+  useAppStore.setState({ startConversationDraft: startDraft });
+  const { container } = render(<ProjectScopePicker />);
+  const wrapper = container.querySelector(".composer-project-trigger-wrapper")!;
+  const trigger = screen.getByRole("button", { name: "选择项目" });
+  const clear = screen.getByRole("button", { name: "不在项目中工作" }) as HTMLButtonElement;
+  expect(clear.disabled).toBe(false);
+  fireEvent.pointerDown(trigger, { pointerType: "mouse" });
+  expect(clear.disabled).toBe(true);
+  expect(wrapper.hasAttribute("data-clear-selector-available")).toBe(false);
+  fireEvent.click(clear);
+  expect(startDraft).not.toHaveBeenCalled();
+  fireEvent.pointerLeave(wrapper, { pointerType: "mouse" });
+  expect(clear.disabled).toBe(false);
+  fireEvent.click(trigger);
+  expect(clear.disabled).toBe(true);
+  fireEvent.pointerEnter(wrapper, { pointerType: "mouse" });
+  expect(clear.disabled).toBe(true);
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "搜索项目" }), { key: "Escape" });
+  expect(clear.disabled).toBe(false);
+  expect(document.activeElement).toBe(trigger);
+});
+
+it("shows the native clear label tooltip only while the independent clear action is available", async () => {
+  render(<ProjectScopePicker />);
+  const clear = screen.getByRole("button", { name: "不在项目中工作" });
+  fireEvent.pointerEnter(clear.parentElement!, { pointerType: "mouse", buttons: 0 });
+  await waitFor(() => expect(document.querySelector(".mc-tip-bubble")?.textContent).toBe("不在项目中工作"));
+  fireEvent.click(screen.getByRole("button", { name: "选择项目" }));
+  expect(document.querySelector(".mc-tip-bubble")).toBeNull();
+  fireEvent.pointerEnter(clear.parentElement!, { pointerType: "mouse", buttons: 0 });
+  expect(document.querySelector(".mc-tip-bubble")).toBeNull();
+});
+
+it("shows a read-only local cowork location before the project even when no project is selected", () => {
+  useAppStore.setState({ appMode: "cowork", conversationId: null, workingDirectory: "" });
+  const { container } = render(<ProjectScopePicker />);
+  const location = container.querySelector(".composer-scope-location") as HTMLElement;
+  expect(location.textContent).toBe("此计算机");
+  expect(location.getAttribute("role")).toBeNull();
+  expect(location.hasAttribute("tabindex")).toBe(false);
+  expect(location.hasAttribute("aria-haspopup")).toBe(false);
+  expect(location.nextElementSibling?.contains(screen.getByRole("button", { name: "选择项目" }))).toBe(true);
+  expect(screen.queryByRole("button", { name: "不在项目中工作" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "选择项目" }));
+  expect(within(screen.getByRole("dialog")).getByRole("button", { name: "不在项目中工作" }).getAttribute("aria-pressed")).toBe("true");
+});
+
+it.each(["code", "cowork"] as const)("keeps the existing %s thread location branch separate from a new local cowork chat", appMode => {
+  useAppStore.setState({ appMode, conversationId: "scope-owner" });
+  const { container } = render(<ProjectScopePicker />);
+  const location = container.querySelector(".composer-scope-location")!;
+  expect(location.textContent).toBe("本地");
+  expect(location.previousElementSibling?.contains(screen.getByRole("button", { name: "选择项目" }))).toBe(true);
+  expect(screen.queryByText("此计算机")).toBeNull();
+});
+
+it("retains a matching worktree branch and ignores a foreign worktree when choosing the local home label", () => {
+  useAppStore.setState({ appMode: "cowork", conversationId: null, workspaceGit: { currentPath: "c:/FIRST", isWorktree: true } });
+  const { container } = render(<ProjectScopePicker />);
+  expect(container.querySelector(".composer-scope-location")?.textContent).toBe("工作树");
+  expect(screen.queryByText("此计算机")).toBeNull();
+  act(() => useAppStore.setState({ workspaceGit: { currentPath: "C:/foreign", isWorktree: true } }));
+  expect(container.querySelector(".composer-scope-location")?.textContent).toBe("此计算机");
+});
+
+it("uses persisted matching worktree metadata without rewriting it as a new cowork local target", () => {
+  useAppStore.setState({ appMode: "cowork", workingDirectory: "C:/worktree", workspaceGit: null, conversations: [{
+    id: "scope-owner", title: "Worktree", updatedAt: "2026-11-26", workspaceRoot: "C:/first", worktreePath: "c:/WORKTREE",
+    projectId: "C:/first", gitBranch: "feature/worktree",
+  }] });
+  const { container } = render(<ProjectScopePicker />);
+  expect(container.querySelector(".composer-scope-location")?.textContent).toBe("工作树");
+  expect(screen.queryByText("此计算机")).toBeNull();
+  expect(screen.getByRole("button", { name: "查看分支 feature/worktree" })).toBeTruthy();
+});
+
+it.each(["code", "cowork"] as const)("does not label a remote %s host as local execution", appMode => {
+  window.__MINICODE_RUNTIME__ = { ...originalRuntime, remoteHost: {
+    id: "u7-remote", displayName: "Remote lab", kind: "ssh", platform: "linux", home: "/home/lab", generation: "1",
+  } };
+  useAppStore.setState({ appMode, conversationId: null, workingDirectory: "/home/lab/project", recentWorkspaces: [{ path: "/home/lab/project" }] });
+  const { container } = render(<ProjectScopePicker />);
+  expect(container.querySelector(".composer-scope-location")).toBeNull();
+  expect(screen.getByRole("button", { name: "选择项目" }).textContent).toBe("project");
+  expect(screen.queryByRole("button", { name: "此计算机" })).toBeNull();
+});
+
+it("does not claim a local cowork execution location in a browser", () => {
+  vi.mocked(isDesktop).mockReturnValue(false);
+  useAppStore.setState({ appMode: "cowork", conversationId: null, workingDirectory: "" });
+  const { container } = render(<ProjectScopePicker />);
+  expect(container.querySelector(".composer-scope-location")).toBeNull();
+});
+
+it("keeps IME Escape and navigation inside project search instead of dismissing or choosing a project", () => {
+  render(<ProjectScopePicker />);
+  fireEvent.click(screen.getByRole("button", { name: "选择项目" }));
+  const search = screen.getByRole("textbox", { name: "搜索项目" });
+  fireEvent.keyDown(search, { key: "Escape", isComposing: true });
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  fireEvent.keyDown(search, { key: "ArrowDown", keyCode: 229 });
+  expect(document.activeElement).toBe(search);
+  fireEvent.keyDown(search, { key: "ArrowDown" });
+  expect(document.activeElement).toBe(within(screen.getByRole("dialog")).getByRole("button", { name: "first" }));
+});
+
+it("retains the real project and projectless draft owners through clear, project return and clear again", async () => {
+  useAppStore.setState({ appMode: "cowork", conversationId: null });
+  const projectId = useAppStore.getState().startConversationDraft({ bindWorkspace: true, workspaceRoot: "C:/first", appMode: "cowork" });
+  await waitFor(() => expect(useAppStore.getState().conversationDrafts[projectId].selectionLoading).toBe(false));
+  expect(useAppStore.getState().draft).toBe("Preserve this task");
+  const projects = useAppStore.getState().recentWorkspaces;
+  const { container } = render(<ProjectScopePicker />);
+  fireEvent.pointerEnter(container.querySelector(".composer-project-trigger-wrapper")!, { pointerType: "mouse" });
+  fireEvent.click(screen.getByRole("button", { name: "不在项目中工作" }));
+  const projectlessId = useAppStore.getState().activeConversationDraftId!;
+  expect(projectlessId).not.toBe(projectId);
+  expect(useAppStore.getState()).toMatchObject({ conversationId: null, workingDirectory: "", appMode: "cowork" });
+  expect(useAppStore.getState().workspaceComposerDrafts[projectId].draft).toBe("Preserve this task");
+  expect(useAppStore.getState().recentWorkspaces).toEqual(projects);
+  await waitFor(() => expect(useAppStore.getState().conversationDrafts[projectlessId].selectionLoading).toBe(false));
+  act(() => useAppStore.getState().setDraft("Independent projectless draft"));
+  fireEvent.click(screen.getByRole("button", { name: "选择项目" }));
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "first" }));
+  expect(useAppStore.getState().activeConversationDraftId).toBe(projectId);
+  expect(useAppStore.getState().draft).toBe("Preserve this task");
+  expect(useAppStore.getState().workspaceComposerDrafts[projectlessId].draft).toBe("Independent projectless draft");
+  expect(activateWorkspaceFolder).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "不在项目中工作" }));
+  expect(useAppStore.getState().activeConversationDraftId).toBe(projectlessId);
+  expect(useAppStore.getState().draft).toBe("Independent projectless draft");
+  expect(useAppStore.getState().workingDirectory).toBe("");
+  expect(container.querySelector(".composer-project-scope")?.firstElementChild?.textContent).toBe("此计算机");
+});
+
+it.each([300, 280, 240])("portals the project menu past a clipping pane and keeps it in a %ipx viewport", viewportWidth => {
+  installProjectGeometry(viewportWidth, 680);
+  const { container } = render(<div style={{ width: "280px", overflow: "hidden" }}><ProjectScopePicker /></div>);
+  const trigger = screen.getByRole("button", { name: "选择项目" });
+  fireEvent.click(trigger);
+  const dialog = screen.getByRole("dialog");
+  expect(container.contains(dialog)).toBe(false);
+  expect(dialog.parentElement).toBe(document.body);
+  expect(dialog.style.position).toBe("fixed");
+  expect(dialog.style.bottom).toBe("auto");
+  expect(dialog.style.right).toBe("auto");
+  expect(dialog.style.maxWidth).toBe(`${viewportWidth - 16}px`);
+  expect(dialog.style.minWidth).toBe(`${Math.min(260, viewportWidth - 16)}px`);
+  const left = Number.parseFloat(dialog.style.left);
+  expect(left).toBeGreaterThanOrEqual(6);
+  expect(left + Math.min(260, viewportWidth - 16)).toBeLessThanOrEqual(viewportWidth - 6);
+  expect(dialog.style.top).toBe("375px");
+  expect(dialog.getAttribute("data-side")).toBe("top");
+  expect(dialog.style.getPropertyValue("--mc-menu-origin")).toBe("bottom left");
+  expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索项目" }));
+  expect(useAppStore.getState().draft).toBe("Preserve this task");
+});
+
+it("keeps search, roving keyboard focus and outside dismissal inside the portaled surface", () => {
+  installProjectGeometry();
+  render(<div style={{ overflow: "hidden" }}><ProjectScopePicker /><button type="button">Other control</button></div>);
+  const trigger = screen.getByRole("button", { name: "选择项目" });
+  fireEvent.click(trigger);
+  const search = screen.getByRole("textbox", { name: "搜索项目" });
+  fireEvent.mouseDown(search);
+  fireEvent.change(search, { target: { value: "selected" } });
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  fireEvent.keyDown(search, { key: "ArrowDown" });
+  const result = within(screen.getByRole("dialog")).getByRole("button", { name: "selected" });
+  expect(document.activeElement).toBe(result);
+  fireEvent.mouseDown(result);
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  fireEvent.keyDown(result, { key: "End" });
+  expect(document.activeElement).toBe(within(screen.getByRole("dialog")).getByRole("button", { name: "不在项目中工作" }));
+  fireEvent.keyDown(document.activeElement!, { key: "Home" });
+  expect(document.activeElement).toBe(result);
+  fireEvent.keyDown(result, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
+  fireEvent.click(trigger);
+  const other = screen.getByRole("button", { name: "Other control" });
+  act(() => other.focus()); fireEvent.mouseDown(other);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(other);
+  expect(activateWorkspaceFolder).not.toHaveBeenCalled();
+});
+
+it("follows its actual capsule on ancestor scrolling, resize and observed pane layout changes", () => {
+  const anchor = installProjectGeometry();
+  const focusVisibility: string[] = [];
+  const originalFocus = HTMLInputElement.prototype.focus;
+  const focus = vi.spyOn(HTMLInputElement.prototype, "focus").mockImplementation(function (this: HTMLInputElement, options) {
+    // jsdom cannot enforce hidden-element focusability; verify the timing here,
+    // and let the Chromium audit verify actual keyboard focus and Escape.
+    focusVisibility.push(this.closest<HTMLElement>(".composer-project-menu")?.style.visibility ?? "missing");
+    originalFocus.call(this, options);
+  });
+  const observed: Element[] = [];
+  const disconnect = vi.fn();
+  let notify = () => {};
+  const previousObserver = globalThis.ResizeObserver;
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(callback: ResizeObserverCallback) { notify = () => callback([], this as unknown as ResizeObserver); }
+    observe(element: Element) { observed.push(element); }
+    disconnect() { disconnect(); }
+  });
+  restoreGeometry.push(() => { globalThis.ResizeObserver = previousObserver; });
+  const view = render(<div data-testid="scroll-host"><ProjectScopePicker /></div>);
+  const trigger = screen.getByRole("button", { name: "选择项目" });
+  fireEvent.click(trigger);
+  const dialog = screen.getByRole("dialog");
+  const search = screen.getByRole("textbox", { name: "搜索项目" });
+  expect(document.activeElement).toBe(search);
+  expect(focus).toHaveBeenCalledExactlyOnceWith({ preventScroll: true });
+  expect(focusVisibility).toEqual([""]);
+  fireEvent.change(search, { target: { value: "first" } });
+  fireEvent.keyDown(search, { key: "ArrowDown" });
+  const result = within(dialog).getByRole("button", { name: "first" });
+  expect(document.activeElement).toBe(result);
+  expect(observed).toContain(trigger);
+  expect(observed).toContain(dialog);
+  expect(observed).toContain(trigger.closest(".composer-project-scope"));
+  expect(dialog.style.left).toBe("128px");
+  anchor.left = 80; anchor.top = 520;
+  fireEvent.scroll(screen.getByTestId("scroll-host"));
+  expect(dialog.style.left).toBe("80px");
+  expect(dialog.style.top).toBe("295px");
+  setViewportProperty("innerWidth", 280);
+  fireEvent.resize(window);
+  expect(dialog.style.left).toBe("14px");
+  expect(dialog.style.maxWidth).toBe("264px");
+  anchor.left = 10; anchor.top = 80;
+  act(() => notify());
+  expect(dialog.style.left).toBe("10px");
+  expect(dialog.style.top).toBe("113px");
+  expect(dialog.getAttribute("data-side")).toBe("bottom");
+  expect(dialog.style.getPropertyValue("--mc-menu-origin")).toBe("top left");
+  expect((search as HTMLInputElement).value).toBe("first");
+  expect(document.activeElement).toBe(result);
+  expect(focus).toHaveBeenCalledTimes(1);
+  view.unmount();
+  expect(disconnect).toHaveBeenCalledTimes(1);
+});
+
+it("uses the visual viewport boundary and native explicit overlay side without moving the draft owner", () => {
+  const anchor = installProjectGeometry(960, 720);
+  anchor.left = 320; anchor.top = 160;
+  const viewport = Object.assign(new EventTarget(), { offsetLeft: 24, offsetTop: 40, width: 280, height: 480 });
+  setViewportProperty("visualViewport", viewport);
+  render(<div data-dropdown-overlay-side="bottom"><ProjectScopePicker /></div>);
+  fireEvent.click(screen.getByRole("button", { name: "选择项目" }));
+  const dialog = screen.getByRole("dialog");
+  expect(dialog.style.left).toBe("38px");
+  expect(dialog.style.top).toBe("193px");
+  expect(dialog.style.maxWidth).toBe("264px");
+  expect(dialog.getAttribute("data-side")).toBe("bottom");
+  viewport.offsetLeft = 10; viewport.width = 240;
+  act(() => viewport.dispatchEvent(new Event("resize")));
+  expect(dialog.style.left).toBe("20px");
+  expect(dialog.style.minWidth).toBe("224px");
+  expect(dialog.style.maxWidth).toBe("224px");
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "scope-owner", draft: "Preserve this task" });
+});
+
+it("closes the body portal when its retained owner hides and ignores hidden open commands", () => {
+  const panel = (visible: boolean) => <PanelVisibilityContext.Provider value={visible}><ProjectScopePicker /><button type="button">Next panel</button></PanelVisibilityContext.Provider>;
+  const view = render(panel(true));
+  const trigger = screen.getByRole("button", { name: "选择项目" });
+  fireEvent.click(trigger);
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  const nextPanel = screen.getByRole("button", { name: "Next panel" });
+  act(() => nextPanel.focus());
+  view.rerender(panel(false));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  expect(document.activeElement).toBe(nextPanel);
+  act(() => window.dispatchEvent(new CustomEvent("composer:open-project-picker")));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  view.rerender(panel(true));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  act(() => window.dispatchEvent(new CustomEvent("composer:open-project-picker")));
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索项目" }));
+  expect(useAppStore.getState().draft).toBe("Preserve this task");
 });

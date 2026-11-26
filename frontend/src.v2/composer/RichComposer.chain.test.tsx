@@ -12,12 +12,14 @@ import { composerReferenceMarkdown, type InlineComposerReference } from "./compo
 import { pluginAssetResourceUrlWithToken } from "../protocol/api";
 import { EditorView } from "prosemirror-view";
 import * as contextActions from "../chat/contextReferenceActions";
+import type { ComposerContextSuggestion, RichComposerInputHandle } from "./RichComposerEditor";
 
 const mocks = vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", { configurable: true,
     value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
   return { send: vi.fn(async (_options: Record<string, unknown>) => true), toast: vi.fn(), upload: vi.fn() };
 });
+
 vi.mock("../chat/sendChatMessage", () => ({ sendChatMessage: mocks.send }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: mocks.toast }));
 vi.mock("./contextPayload", () => ({ buildContextPayload: async () => "",
@@ -524,4 +526,50 @@ it.each([false, true])("Enter clears the real rich editor while first-conversati
   } finally {
     useAppStore.setState({ materializeConversationDraft: materialize });
   }
+});
+
+function ContextSuggestionHarness({ handle, onSuggestion }: { handle: { current: RichComposerInputHandle | null };
+  onSuggestion: (state: ComposerContextSuggestion | null) => void }) {
+  const draft = useAppStore(state => state.draft), document = useAppStore(state => state.richDraft);
+  return <ComposerTextarea rich value={draft} richDocument={document} inputHandleRef={handle}
+    onContextSuggestionChange={onSuggestion} onSubmit={submit}
+    onChange={(value, _selection, rich) => useAppStore.getState().setDraft(value, rich)} />;
+}
+
+it.each(["synthetic", "typed"] as const)("uses distinct %s query and replacement ranges when changing source, retaining any typed trigger until action selection", activation => {
+  useAppStore.setState({ draft: "pre  suffix", richDraft: undefined });
+  const handle = { current: null as RichComposerInputHandle | null }, onSuggestion = vi.fn();
+  render(<ContextSuggestionHarness handle={handle} onSuggestion={onSuggestion} />);
+  const input = screen.getByRole("textbox");
+  act(() => { handle.current!.setSelectionRange(4, 4); handle.current!.toggleContextSuggestions(); });
+  paste(input, activation === "typed" ? "@files" : "files");
+  const state = onSuggestion.mock.lastCall![0] as ComposerContextSuggestion;
+  expect(state).toMatchObject({ activation, query: "files", replacementRange: { from: 4, to: activation === "typed" ? 10 : 9 },
+    queryRange: { from: activation === "typed" ? 5 : 4, to: activation === "typed" ? 10 : 9 } });
+  act(() => handle.current!.setContextSuggestionSource("files"));
+  expect(useAppStore.getState().draft).toBe(activation === "typed" ? "pre @ suffix" : "pre  suffix");
+  expect(onSuggestion.mock.lastCall![0]).toMatchObject({ activation, query: "", source: "files" });
+  paste(input, "next");
+  expect(onSuggestion.mock.lastCall![0]).toMatchObject({ query: "next", source: "files" });
+  act(() => handle.current!.clearContextSuggestion());
+  expect(useAppStore.getState().draft).toBe("pre  suffix");
+  expect(onSuggestion.mock.lastCall![0]).toBeNull();
+  expect(document.activeElement).toBe(input);
+});
+
+it("reports composition state without consuming IME Enter and keeps a closed context closed after focus", () => {
+  useAppStore.setState({ draft: "keep ", richDraft: undefined });
+  const handle = { current: null as RichComposerInputHandle | null }, onSuggestion = vi.fn();
+  render(<ContextSuggestionHarness handle={handle} onSuggestion={onSuggestion} />);
+  const input = screen.getByRole("textbox");
+  act(() => handle.current!.toggleContextSuggestions());
+  fireEvent.compositionStart(input);
+  expect(onSuggestion.mock.lastCall![0]).toMatchObject({ composing: true });
+  expect(fireEvent.keyDown(input, { key: "Enter", keyCode: 229, isComposing: true })).toBe(true);
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.compositionEnd(input);
+  expect(onSuggestion.mock.lastCall![0]).toMatchObject({ composing: false });
+  act(() => { handle.current!.closeContextSuggestions(); handle.current!.focus(); });
+  expect(onSuggestion.mock.lastCall![0]).toBeNull();
+  expect(useAppStore.getState().draft).toBe("keep ");
 });

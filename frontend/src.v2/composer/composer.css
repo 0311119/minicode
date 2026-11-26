@@ -52,30 +52,82 @@
 .composer-project-scope {
   position: absolute;
   inset-inline: 14px;
-  top: -38px;
-  height: 38px;
+  top: -28px;
+  height: 28px;
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 0 8px;
   background: var(--surface-soft);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: 18px;
 }
 .composer-project-scope > button,
-.composer-project-menu button { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; min-width: 0; text-align: left; }
+.composer-project-trigger,
+.composer-project-menu button { display: flex; align-items: center; gap: 6px; border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; min-width: 0; text-align: left; }
 .composer-project-scope > button > span,
+.composer-project-label,
 .composer-project-menu button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.composer-project-scope > button { max-width: 40%; border-radius: var(--radius-full); }
-.composer-project-scope > button:hover,
-.composer-project-scope > button[aria-expanded="true"] { background: var(--workbench-active); }
-.composer-scope-location { display: inline-flex; align-items: center; gap: 8px; padding: 7px 9px; white-space: nowrap; }
+.composer-project-trigger-wrapper {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 224px;
+  border-radius: var(--radius-full);
+}
+.composer-project-trigger-wrapper > .mc-tip { position: static; }
+.composer-project-trigger {
+  height: 28px;
+  max-width: 224px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-full);
+  color: var(--text-primary);
+}
+.composer-project-scope > button { height: 28px; padding: 0 8px; border-radius: var(--radius-full); }
+.composer-project-trigger:is(:hover, [aria-expanded="true"]),
+.composer-project-trigger-wrapper[data-clear-selector-available]:hover > .composer-project-trigger,
+.composer-project-scope > button:hover { background: var(--composer-ghost-hover); }
+.composer-project-clear {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full);
+  background: transparent;
+  color: var(--text-tertiary);
+  opacity: 0;
+  pointer-events: none;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.composer-project-trigger-wrapper[data-clear-selector-available]:hover .composer-project-clear,
+.composer-project-clear:focus-visible { opacity: 1; pointer-events: auto; }
+.composer-project-trigger-wrapper[data-clear-selector-available]:is(:hover, :has(.composer-project-clear:focus-visible)) [data-clear-selector-icon] { opacity: 0; }
+.composer-project-clear:hover { color: var(--text-primary); }
+.composer-project-clear:focus { outline: none; }
+#root .composer-project-clear:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--focus-ring); }
+.composer-project-icon { opacity: 1; }
+.composer-scope-location { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; white-space: nowrap; }
 .composer-project-scope > .composer-scope-branch { flex: 0 1 auto; max-width: 50%; color: var(--text-secondary); }
 .composer-project-scope svg { flex-shrink: 0; }
-.mc-dropdown-menu.composer-project-menu { position: absolute; left: 6px; bottom: 100%; width: min(260px, calc(100vw - 32px)); max-height: min(340px, 60dvh); display: flex; flex-direction: column; padding: 4px; border-radius: var(--radius-lg); z-index: var(--z-dropdown); --mc-menu-origin: bottom left; }
-.composer-project-menu button { width: 100%; min-height: 28px; padding-block: 4px; border-radius: var(--radius-xl); }
+.mc-dropdown-menu.composer-project-menu { position: absolute; left: 0; bottom: calc(100% + 5px); width: max-content; min-width: min(260px, calc(100vw - 16px)); max-width: calc(100vw - 16px); max-height: min(350px, calc(100vh - 16px)); display: flex; flex-direction: column; padding: 4px; z-index: var(--z-dropdown); --mc-menu-origin: bottom left; }
+.composer-project-menu button { width: 100%; min-height: 0; padding: 5px 8px; border-radius: var(--radius-md); font-size: var(--text-sm); line-height: calc(1.25 / .875); }
 .composer-project-menu button:hover,
-.composer-project-menu button:focus-visible,
-.composer-project-actions > button[aria-pressed="true"] { background: var(--workbench-active); }
+.composer-project-menu button:focus { background: var(--composer-ghost-hover); }
+.composer-project-menu button:focus-visible { outline: none; }
+.composer-project-menu button > svg:not(.composer-project-selected) { opacity: .75; }
+.composer-project-menu button:is(:hover, :focus) > svg:not(.composer-project-selected) { opacity: 1; }
 .composer-project-menu > label { display: flex; align-items: center; gap: 7px; flex-shrink: 0; padding: 8px 10px 11px; margin: 0 5px 4px; border-bottom: 1px solid var(--border-subtle); }
 .composer-project-menu input { min-width: 0; width: 100%; padding: 0; border: 0; outline: 0; background: transparent; color: inherit; font: inherit; }
 .composer-project-selected { margin-left: auto; flex-shrink: 0; color: var(--text-secondary); }
@@ -85,12 +137,13 @@
 .composer-add-menu {
   position: absolute;
   inset-inline: 0;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + 4px);
   max-height: min(420px, 65vh);
   overflow-y: auto;
-  padding: 8px;
+  padding: 4px;
   z-index: var(--z-dropdown);
 }
+.composer-menu-list.composer-add-menu { position: relative; inset: auto; }
 .composer-add-menu > button,
 .composer-add-file-choices > button {
   display: flex;
@@ -114,7 +167,7 @@
 .composer-add-file-choices { padding-left: 27px; }
 .composer-add-menu > button:disabled { opacity: .5; cursor: default; }
 .composer-add-menu small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font: inherit; }
-.composer-add-section { display: flex; justify-content: space-between; align-items: center; padding: 12px 10px 5px; color: var(--text-muted); }
+.composer-add-section { display: flex; justify-content: space-between; align-items: center; padding: 4px 8px; color: var(--text-tertiary); font-size: var(--text-sm); font-weight: var(--font-ui-weight); line-height: calc(1.25 / .875); }
 .composer-add-section > button { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }
 .composer-add-status { display: flex; gap: 8px; padding: 7px 10px; color: var(--text-muted); }
 .composer-add-status > button { border: 0; background: transparent; color: inherit; cursor: pointer; }
@@ -1246,9 +1299,11 @@
 }
 
 .composer-menu-heading {
-  padding: 8px 9px 6px;
-  color: var(--text-muted);
-  font-size: var(--text-xs);
+  padding: 4px 8px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: calc(1.25 / .875);
 }
 
 .composer-menu-choice-icon {
@@ -1332,21 +1387,35 @@
 }
 
 /* ========== Picker menu list ========== */
-/* Not part of polish's shared dropdown surface group, so it keeps its own
- * card look; item active/selected states are polish-owned. */
 .composer-menu-list {
-  background: var(--surface-raised);
-  border-color: var(--border-subtle);
-  border-radius: var(--radius-lg);
-  box-shadow: 0 8px 24px color-mix(in oklch, black 10%, transparent);
+  width: 100%;
+  padding: 4px;
 }
 
 .composer-menu-section-label {
+  padding: 4px 8px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: calc(1.25 / .875);
   letter-spacing: 0;
+  text-transform: none;
+  background: var(--codex-surface-elevated-secondary);
 }
 
-.composer-menu-item {
-  border: 1px solid transparent;
+.composer-menu-list .composer-menu-item {
+  gap: 6px;
+  min-height: 0;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: calc(1.25 / .875);
+  opacity: .75;
 }
 
 /* ========== Prompt history popover ========== */
@@ -1569,7 +1638,7 @@
     --composer-menu-min-width: 0px;
   }
 
-  .composer-permission-picker {
+  .composer-footer .composer-permission-picker {
     position: static;
   }
 
@@ -1590,6 +1659,16 @@
   .composer-permission-btn > svg:last-child {
     display: none;
   }
+}
+
+@container composer (max-width: 475px) {
+  [data-minicode-window-type="electron"] .composer-project-clear { display: none; }
+  [data-minicode-window-type="electron"] .composer-project-trigger-wrapper[data-clear-selector-available]:is(:hover, :has(.composer-project-clear:focus-visible)) [data-clear-selector-icon] { opacity: 1; }
+}
+
+@container composer (max-width: 300px) {
+  .composer-project-clear { display: none; }
+  .composer-project-trigger-wrapper[data-clear-selector-available]:is(:hover, :has(.composer-project-clear:focus-visible)) [data-clear-selector-icon] { opacity: 1; }
 }
 
 @container composer (max-width: 400px) {

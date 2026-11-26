@@ -1,11 +1,11 @@
 import { useI18n } from "../i18n";
 import { X } from "../lib/icons";
 import { BrandIcon } from "../components/BrandIcon";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, type MutableRefObject } from "react";
 import { buildPastedTextFile, shouldAttachPastedText } from "./pastedText";
 import { useAppStore } from "../stores";
 import type { ComposerSelection } from "./inputSelection";
-import { RichComposerEditor, type ComposerInputHandle, type RichComposerInputHandle } from "./RichComposerEditor";
+import { RichComposerEditor, type ComposerContextSuggestion, type ComposerInputHandle, type RichComposerInputHandle } from "./RichComposerEditor";
 import type { RichComposerDocument } from "./rich-composer-document";
 import type { ComposerReferenceInsertion, InlineComposerReference } from "./composer-references";
 import { usePanelVisible } from "../shell/panelVisibility";
@@ -21,6 +21,8 @@ interface Props {
   referenceInsertion?: ComposerReferenceInsertion;
   workspaceRoot?: string;
   onSelectionChange?: (v: string, selection: ComposerSelection) => void;
+  inputHandleRef?: MutableRefObject<ComposerInputHandle | null>;
+  onContextSuggestionChange?: (suggestion: ComposerContextSuggestion | null) => void;
   selectionRequest?: ComposerSelection;
   onSubmit: () => void | Promise<void>;
   onAlternateSubmit?: () => void | Promise<void>;
@@ -75,6 +77,8 @@ export const ComposerTextarea = ({
   references,
   referenceInsertion,
   workspaceRoot,
+  inputHandleRef,
+  onContextSuggestionChange,
 }: Props) => {
   const { t: tr } = useI18n();
   const draftsReady = useAppStore(state => state.composerDraftsReady);
@@ -195,7 +199,7 @@ export const ComposerTextarea = ({
       return;
     }
     if (menuOpen && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey
-      && ["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) {
+      && ["ArrowDown", "ArrowUp", "Enter", "Escape"].includes(e.key)) {
       e.preventDefault();
       return;
     }
@@ -273,7 +277,7 @@ export const ComposerTextarea = ({
   const textarea = (
     <textarea
       disabled={!draftsReady}
-      ref={node => { ref.current = node; }}
+      ref={node => { ref.current = node; if (inputHandleRef) inputHandleRef.current = node; }}
       data-composer-input
       data-enter-behavior={sendShortcut === "mod-enter" ? "cmdAlways" : sendShortcut}
       aria-label={ariaLabel ?? tr("消息输入")}
@@ -338,7 +342,7 @@ export const ComposerTextarea = ({
           </span>
         ))}
       </div>}
-      {rich ? <RichComposerEditor key={documentKey} ref={ref} value={value} document={richDocument} disabled={!draftsReady} plainTextMode={plainTextMode}
+      {rich ? <RichComposerEditor key={documentKey} ref={node => { ref.current = node; if (inputHandleRef) inputHandleRef.current = node; }} value={value} document={richDocument} disabled={!draftsReady} plainTextMode={plainTextMode}
         references={references} referenceInsertion={referenceInsertion} workspaceRoot={workspaceRoot} conversationId={conversationId}
         placeholder={placeholder ?? tr("随心输入")} ariaLabel={ariaLabel ?? tr("消息输入")}
         enterBehavior={sendShortcut === "mod-enter" ? "cmdAlways" : sendShortcut}
@@ -346,6 +350,7 @@ export const ComposerTextarea = ({
         onFocusChange={focused => { focusedRef.current = focused; }}
         onChange={(next, selection, document) => { selectionMemory.current = selection; onChange(next, selection, document); }}
         onSelectionChange={rememberSelection}
+        onContextSuggestionChange={onContextSuggestionChange}
         onKeyDown={handleKeyDown} onPaste={handlePaste} onDrop={handleDrop}
         onCompositionChange={composing => {
           composingRef.current = composing;

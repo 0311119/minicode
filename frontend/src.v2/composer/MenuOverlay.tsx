@@ -3,7 +3,7 @@ import { Archive, AtSign, BarChart3, Box, Brain, Bug, Cpu, DollarSign, Download,
   Gauge, History, Info, Layers, ListChecks, MessageCirclePlus, Paperclip,
   Puzzle, RefreshCw, ShieldAlert, ShieldCheck, Target, Trash2 } from "../lib/icons";
 import { fileIcon } from "../lib/file-icons";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { isDesktop, fsListTree, fsSearchFiles } from "../desktop/runtime";
 import { useAppStore } from "../stores";
 import { listWorkspaceTree, searchWorkspaceFiles } from "../protocol/workspace";
@@ -17,6 +17,20 @@ import { ComposerReferenceIcon } from "./ComposerReferenceIcon";
 import { composerPluginReference, type InlineComposerReference } from "./composer-references";
 import type { ConversationMeta, SlashCommand } from "../stores/types";
 import { ContextUsageGlyph, projectContextUsage } from "../shell/UsageRing";
+import { rankComposerSuggestions, type ComposerSuggestionCandidate, type ComposerSuggestionSection } from "./composer-suggestion-match";
+import type { ComposerSuggestionSource } from "./RichComposerEditor";
+import { appendComposerTokenAnchor } from "./inputSelection";
+
+export type ComposerMenuLeadingItem = {
+  key: string;
+  id: string;
+  label: string;
+  detail?: string;
+  searchTerms?: string[];
+  searchKeywords?: string[];
+  icon?: ReactNode;
+  disabled?: boolean;
+} & ({ type: "action"; action: () => void } | { type: "submenu"; source: ComposerSuggestionSource });
 
 interface Props {
   open: boolean;
@@ -25,6 +39,12 @@ interface Props {
   onSelect: (value: string, reference?: InlineComposerReference) => void;
   placement?: "above" | "below";
   workspaceRoot?: string;
+  ownerKey?: string;
+  variant?: "add";
+  source?: ComposerSuggestionSource | null;
+  composing?: boolean;
+  leadingItems?: ComposerMenuLeadingItem[];
+  onLeadingItemSelect?: (item: ComposerMenuLeadingItem) => void;
 }
 
 type FileItem = MentionFileItem;
@@ -46,6 +66,8 @@ interface MenuItem {
   skillPath?: string;
   marketplace?: string;
   reference?: InlineComposerReference;
+  leading?: ComposerMenuLeadingItem;
+  menuKey?: string;
 }
 
 const MENTION_SEARCH_DEBOUNCE_MS = 150;
@@ -63,25 +85,26 @@ const rememberMentionResults = (cache: Map<string, FileItem[]>, key: string, res
   cache.set(key, results);
 };
 
-export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above", workspaceRoot }: Props) => {
+export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above", workspaceRoot, ownerKey, variant, source, composing = false,
+  leadingItems = [], onLeadingItemSelect }: Props) => {
   const { t: tr } = useI18n();
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [fileResults, setFileResults] = useState<FileItem[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [fileSearchError, setFileSearchError] = useState("");
+  const [activeSelection, setActiveSelection] = useState({ scope: "", index: 0, key: null as string | null });
+  const [fileState, setFileState] = useState({ key: "", items: [] as FileItem[], searching: false, error: "" });
   const listRef = useRef<HTMLDivElement>(null);
-  const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const itemRefs = useRef<Array<HTMLElement | null>>([]);
   const searchSequenceRef = useRef(0);
   const storeCommands = useAppStore((s) => s.slashCommands);
   const guardianOwner = useAppStore(s => s.conversationId ?? "");
+  const appMode = useAppStore(s => s.appMode);
   const guardianMessages = useAppStore(s => open ? s.messages : NO_GUARDIAN_MESSAGES);
   const guardianState = useGuardianApprovalState(guardianOwner);
   const hasGuardianDenials = guardianMessages.length > 0 && recentGuardianDenials(guardianOwner, guardianState.approved).length > 0;
   const availableSkills = useAppStore((s) => s.availableSkills);
   const selectedSkills = useAppStore((s) => s.selectedSkills);
   const workingDirectory = useAppStore((s) => workspaceRoot ?? s.workingDirectory);
-  const conversations = useAppStore(s => open && kind === "mention" ? s.conversations : NO_CONVERSATIONS);
-  const { plugins: pluginResults, loading: pluginLoading, error: pluginLoadError, refresh: refreshPlugins } = useComposerPlugins(open && kind === "mention", workingDirectory);
+  const conversations = useAppStore(s => open && kind === "mention" && (!source || source === "threads") ? s.conversations : NO_CONVERSATIONS);
+  const pluginSourceOpen = open && kind === "mention" && (!source || source === "plugins");
+  const { plugins: pluginResults, loading: pluginLoading, error: pluginLoadError, refresh: refreshPlugins } = useComposerPlugins(pluginSourceOpen, workingDirectory);
   const fileTreeVersion = useAppStore((s) => s.fileTreeVersion);
   const slashFilter = filter ?? "";
   const menuGap = placement === "above" && kind !== "mention" ? 8 : 4;
@@ -153,8 +176,18 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
     .slice(0, SLASH_MENU_LIMIT);
 
   // Mention mode: extract query from @<query>
-  const mentionQuery = kind === "mention" ? (filter ?? "").replace(/^@/, "").trim() : "";
+  const mentionQuery = kind === "mention" ? (variant === "add" ? filter ?? "" : (filter ?? "").replace(/^@/, "")).trim() : "";
   const mentionSearchQuery = stripLineAnchor(mentionQuery);
+  const fileResultKey = `${isDesktop() ? "desktop" : "web"}:${workingDirectory}:revision:${fileTreeVersion}:${ownerKey ?? guardianOwner}:${source ?? "root"}:${mentionSearchQuery}`;
+  const fileResults = fileState.key === fileResultKey ? fileState.items : [];
+  const searching = fileState.key === fileResultKey && fileState.searching;
+  const fileSearchError = fileState.key === fileResultKey ? fileState.error : "";
+  const updateFileState = (patch: Partial<Pick<typeof fileState, "items" | "searching" | "error">>) => setFileState(previous => ({
+    ...(previous.key === fileResultKey ? previous : { key: fileResultKey, items: [], searching: false, error: "" }), ...patch,
+  }));
+  const setFileResults = (items: FileItem[]) => updateFileState({ items });
+  const setSearching = (searching: boolean) => updateFileState({ searching });
+  const setFileSearchError = (error: string) => updateFileState({ error });
   const explicitSkillItems: MenuItem[] = kind === "skill"
     ? fuzzyFilter(
         availableSkills.filter((skill) => skill.user_invocable !== false).map((skill) => ({
@@ -177,14 +210,13 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
       ).slice(0, 18)
     : [];
 
-  const mentionPluginItems: MenuItem[] = kind === "mention"
-    ? fuzzyFilter(
-        pluginResults
+  const mentionPluginItems: MenuItem[] = pluginSourceOpen
+    ? pluginResults
           .filter((plugin) => plugin.enabled)
           .map((plugin) => {
             const reference = composerPluginReference(plugin, { computerUse: tr("电脑") });
             return {
-            name: `@${reference.name}`,
+            name: variant === "add" ? reference.name : `@${reference.name}`,
             displayName: reference.name,
             description: plugin.shortDescription || plugin.description || [
               plugin.skill_count ? tr("{count} 个技能", { count: plugin.skill_count }) : "",
@@ -196,25 +228,23 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
             section: tr("插件"),
             keywords: [plugin.name],
             reference,
-          }; }),
-        mentionSearchQuery,
-        (plugin) => [plugin.name, plugin.displayName, plugin.description, ...(plugin.keywords ?? [])].filter(Boolean).join(" "),
-      ).slice(0, 8)
+            menuKey: plugin.id,
+          }; })
     : [];
-  const mentionConversationItems: MenuItem[] = kind === "mention" ? fuzzyFilter(conversations
+  const mentionConversationItems: MenuItem[] = kind === "mention" ? conversations
     .filter(conversation => conversation.id !== guardianOwner && !conversation.archived)
     .map(conversation => ({ name: conversation.title, description: conversation.workspaceRoot || "", type: "conversation" as const,
       section: tr("聊天"), path: `conversation:${conversation.id}`, reference: { kind: "url" as const, name: conversation.title,
-        path: `minicode://conversation?conversation_id=${encodeURIComponent(conversation.id)}` } })), mentionSearchQuery,
-    conversation => conversation.name).slice(0, 8) : [];
+        path: `minicode://conversation?conversation_id=${encodeURIComponent(conversation.id)}` } })) : [];
 
+  const selectionScope = `${open}:${kind}:${filter ?? ""}:${workingDirectory}:${ownerKey ?? guardianOwner}:${source ?? "root"}`;
   useEffect(() => {
-    setActiveIndex(0);
-  }, [open, kind, filter, workingDirectory]);
+    setActiveSelection({ scope: selectionScope, index: 0, key: null });
+  }, [selectionScope]);
 
   // File search effect for @ mentions
   useEffect(() => {
-    if (!open || kind !== "mention") {
+    if (!open || kind !== "mention" || source && source !== "files" || variant === "add" && !workingDirectory) {
       searchSequenceRef.current += 1;
       setSearching(false);
       setFileSearchError("");
@@ -352,14 +382,48 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
     }, MENTION_SEARCH_DEBOUNCE_MS);
 
     return () => { window.clearTimeout(timer); invalidate(); };
-  }, [open, kind, mentionSearchQuery, workingDirectory, fileTreeVersion]);
+  }, [open, kind, mentionSearchQuery, workingDirectory, fileTreeVersion, source, ownerKey, guardianOwner]);
 
+  const candidate = (item: MenuItem): ComposerSuggestionCandidate<MenuItem> => ({
+    key: item.path ?? item.name, label: item.displayName ?? item.name.replace(/^@/, ""), detail: item.description,
+    searchTerms: item.keywords, value: item,
+  });
+  const mentionSections: ComposerSuggestionSection<MenuItem>[] = [
+    { id: "plugins", title: tr("插件"), showTitle: true, items: mentionPluginItems.map(candidate) },
+    { id: "files", title: tr("文件"), showTitle: true, queryMatchMode: "source-ranked", items: fileResults.map(candidate) },
+    { id: "threads", title: tr("聊天"), showTitle: true, items: mentionConversationItems.map(candidate) },
+  ];
+  const leadingCandidates: ComposerSuggestionCandidate<MenuItem>[] = leadingItems.map(item => ({
+    key: item.key, label: item.label, detail: item.detail, searchTerms: item.searchTerms, searchKeywords: item.searchKeywords, group: tr("添加"),
+    value: { name: item.label, description: item.detail ?? "", leading: item, menuKey: item.id, path: item.key },
+  }));
+  const rankingContext = appMode === "cowork" && !source ? "work" : "code";
+  const rankedMentionSections = rankComposerSuggestions(mentionSections, mentionSearchQuery, leadingCandidates, rankingContext,
+    document.documentElement.lang || navigator.language, Boolean(source));
+  const mentionItems = rankedMentionSections.flatMap(section => section.items.map(item => ({ ...item.value,
+    section: section.showTitle === false ? undefined : section.title })));
   const items: MenuItem[] =
     kind === "slash"
       ? slashItems.slice(0, SLASH_MENU_LIMIT)
       : kind === "skill"
         ? explicitSkillItems
-      : [...mentionPluginItems, ...fileResults, ...mentionConversationItems].slice(0, 18);
+      : mentionItems.slice(0, 18);
+  const enabledIndices = items.flatMap((item, index) => item.leading?.disabled ? [] : [index]);
+  const retainedIndex = activeSelection.key === null ? activeSelection.index
+    : items.findIndex(item => (item.path ?? item.name) === activeSelection.key);
+  // OOvA preserves a navigated item by key as asynchronous source sections change.
+  const activeIndex = activeSelection.scope === selectionScope && enabledIndices.includes(retainedIndex)
+    ? retainedIndex : enabledIndices[0] ?? -1;
+  const setActiveIndex = (index: number) => setActiveSelection({ scope: selectionScope, index, key: items[index]?.path ?? items[index]?.name ?? null });
+  const selectItem = (item: MenuItem) => {
+    if (item.leading) { if (!item.leading.disabled) onLeadingItemSelect?.(item.leading); return; }
+    if (item.reference) onSelect(item.path ?? item.name, item.reference);
+    else if (variant === "add" && (item.type === "file" || item.type === "folder")) {
+      const path = appendComposerTokenAnchor((item.path ?? item.name).replace(/^(file|folder):/, ""), mentionQuery);
+      onSelect(item.path ?? item.name, { kind: item.type, path, name: path.split(/[/\\]/).filter(Boolean).pop() || path, workspaceRoot: workingDirectory });
+    }
+    else onSelect(item.path ?? item.name);
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -370,15 +434,18 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent) => {
-      if (!open || e.isComposing || e.keyCode === 229) return;
+      if (!open || composing || e.isComposing || e.keyCode === 229) return;
       const owner = listRef.current?.closest(".composer-container");
-      if (owner && !owner.contains(e.target as Node)) return;
-      if (e.key !== "Escape" && listRef.current?.contains(e.target as Node)) return;
+      const target = e.target instanceof Node ? e.target : null;
+      if (owner && (!target || !owner.contains(target))) return;
+      if (e.key !== "Escape" && target && listRef.current?.contains(target)) return;
       if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+      // E9M9 → R2HH → OOvA leaves selectOnTab at its false default.
+      if (variant === "add" && e.key === "Tab") return;
       if (["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) {
         e.stopPropagation();
       }
-      if (items.length === 0) {
+      if (enabledIndices.length === 0) {
         if (e.key === "Enter" || e.key === "Tab") e.preventDefault();
         if (e.key === "Escape") {
           e.preventDefault();
@@ -388,29 +455,28 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
       }
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setActiveIndex((i) => (i + 1) % items.length);
+        setActiveIndex(enabledIndices[(enabledIndices.indexOf(activeIndex) + 1) % enabledIndices.length]);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setActiveIndex((i) => (i - 1 + items.length) % items.length);
+        setActiveIndex(enabledIndices[(enabledIndices.indexOf(activeIndex) - 1 + enabledIndices.length) % enabledIndices.length]);
       } else if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
         if (items[activeIndex]) {
-          const item = items[activeIndex];
-          if (item.reference) onSelect(item.path ?? item.name, item.reference);
-          else onSelect(item.path ?? item.name);
+          selectItem(items[activeIndex]);
         }
       } else if (e.key === "Escape") {
         e.preventDefault();
         onSelect("");
       }
     },
-    [open, items, activeIndex, onSelect],
+    [open, items, activeIndex, onSelect, composing, selectionScope, onLeadingItemSelect, variant],
   );
 
   useEffect(() => {
-    document.addEventListener("keydown", handleKeyDown, true);
-    return () => document.removeEventListener("keydown", handleKeyDown, true);
-  }, [handleKeyDown]);
+    const keyboardTarget = variant === "add" ? window : document;
+    keyboardTarget.addEventListener("keydown", handleKeyDown as EventListener, true);
+    return () => keyboardTarget.removeEventListener("keydown", handleKeyDown as EventListener, true);
+  }, [handleKeyDown, variant]);
 
   if (!open) return null;
 
@@ -428,15 +494,20 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
     >
       <div
         ref={listRef}
-        role="listbox"
-        className="composer-menu-list mc-dropdown-menu"
+        role={variant === "add" ? "menu" : "listbox"}
+        aria-label={variant === "add" ? tr("添加内容") : undefined}
+        className={`composer-menu-list mc-dropdown-menu${variant === "add" ? " composer-add-menu" : ""}`}
         data-placement={placement}
         data-kind={kind}
+        data-query={mentionQuery}
+        data-source={source ?? "root"}
+        data-ranking-context={rankingContext}
         data-skills-picker={skillsPickerActive || explicitSkillPickerActive ? "true" : "false"}
         style={menuListStyle}
+        onMouseDown={event => { if ((event.target as Element).closest('[role="menuitem"], [role="option"]')) event.preventDefault(); }}
       >
         {fileSearchError && <div role="alert" style={emptyMenuStyle}>{fileSearchError}</div>}
-        {kind === "mention" && pluginLoadError && (
+        {pluginSourceOpen && pluginLoadError && (
           <div role="alert" style={{ ...emptyMenuStyle, display: "flex", alignItems: "center", gap: 8 }}>
             <span style={{ flex: 1, overflowWrap: "anywhere" }}>{tr("插件加载失败：")}{pluginLoadError}</span>
             <button type="button" onClick={refreshPlugins} title={tr("重试加载插件")} aria-label={tr("重试加载插件")} className="mc-icon-btn">
@@ -445,8 +516,8 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
           </div>
         )}
         {items.length === 0 ? (
-          fileSearchError || (kind === "mention" && pluginLoadError) ? null : <div style={emptyMenuStyle}>
-            {searching || (kind === "mention" && pluginLoading)
+          fileSearchError || (pluginSourceOpen && pluginLoadError) ? null : <div role="status" style={emptyMenuStyle}>
+            {searching || (pluginSourceOpen && pluginLoading)
               ? tr("正在搜索…")
               : kind === "mention"
                   ? tr("未找到文件或插件")
@@ -456,12 +527,13 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
           items.map((it, i) => {
             const showSection = i === 0 || items[i - 1]?.section !== it.section;
             const displayName = displayMenuName(it, skillsPickerActive || explicitSkillPickerActive);
-            const sourceLabel = it.type === "skill" ? formatSourceLevel(it.sourceLevel, tr) : it.marketplace ?? "";
+            const sourceLabel = it.type === "skill" ? formatSourceLevel(it.sourceLevel, tr) : variant === "add" ? "" : it.marketplace ?? "";
             const skillPolicyLabel = it.type === "skill" ? formatSkillPolicy(it, tr) : "";
             const command = it.type === "command"
               ? storeCommands.find(command => (command.label?.startsWith("/") ? command.label : `/${command.command}`) === it.name)
               : undefined;
             const icon = renderMenuIcon(it, workingDirectory, command);
+            const Row = variant === "add" ? "button" : "div";
             return (
               <div key={it.path ?? it.name}>
                 {showSection && it.section && (
@@ -469,20 +541,24 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
                     {it.section}
                   </div>
                 )}
-                <div
-                  ref={(el) => { itemRefs.current[i] = el; }}
-                  role="option"
-                  aria-selected={i === activeIndex}
-                  onMouseEnter={() => setActiveIndex(i)}
-                  onClick={() => it.reference ? onSelect(it.path ?? it.name, it.reference) : onSelect(it.path ?? it.name)}
+                <Row
+                  ref={(el: HTMLButtonElement | HTMLDivElement | null) => { itemRefs.current[i] = el; }}
+                  type={variant === "add" ? "button" : undefined}
+                  role={variant === "add" ? "menuitem" : "option"}
+                  disabled={variant === "add" ? it.leading?.disabled : undefined}
+                  aria-selected={variant === "add" ? undefined : i === activeIndex}
+                  aria-current={variant === "add" && i === activeIndex ? true : undefined}
+                  onMouseEnter={() => { if (!it.leading?.disabled) setActiveIndex(i); }}
+                  onMouseMove={() => { if (!it.leading?.disabled) setActiveIndex(i); }}
+                  onClick={() => selectItem(it)}
                   className="composer-menu-item"
                   data-active={i === activeIndex ? "true" : "false"}
+                  data-add-menu-item={variant === "add" ? it.menuKey ?? it.path ?? it.name : undefined}
+                  data-highlighted={variant === "add" && i === activeIndex || undefined}
+                  data-item-type={it.leading?.type ?? it.type}
                   data-selected={it.active ? "true" : "false"}
                   data-command={command?.command}
-                  style={{
-                    ...menuItemStyle,
-                    background: i === activeIndex ? "var(--surface-hover)" : "transparent",
-                  }}
+                  style={menuItemStyle}
                 >
                   {icon && <span className="composer-menu-icon" style={menuIconStyle} aria-hidden="true">{icon}</span>}
                   <span style={menuBodyStyle}>
@@ -496,11 +572,13 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
                     {skillPolicyLabel && <span style={menuTriggerStyle}>{skillPolicyLabel}</span>}
                   </span>
                   {sourceLabel && <span style={sourceBadgeStyle}>{sourceLabel}</span>}
-                </div>
+                </Row>
               </div>
             );
           })
         )}
+        {variant === "add" && pluginSourceOpen && pluginLoading && items.length > 0 &&
+          <div className="composer-add-status" role="status" style={emptyMenuStyle}>{tr("正在读取插件…")}</div>}
       </div>
     </div>
   );
@@ -508,10 +586,6 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
 
 const menuListStyle: React.CSSProperties = {
   width: "100%",
-  background: "var(--surface-raised)",
-  border: "1px solid var(--border-subtle)",
-  borderRadius: "var(--radius-lg)",
-  boxShadow: "var(--shadow-medium)",
   padding: "var(--spacing-1)",
   maxHeight: "min(320px, calc(100vh - 230px))",
   overflowY: "auto",
@@ -528,15 +602,9 @@ const emptyMenuStyle: React.CSSProperties = {
 const menuItemStyle: React.CSSProperties = {
   display: "flex",
   alignItems: "center",
-  gap: "var(--spacing-2)",
   minHeight: 0,
-  padding: "calc(var(--spacing-1) * 1.25) var(--spacing-2)",
   border: 0,
-  fontSize: "var(--text-xs)",
-  fontWeight: "var(--fw-regular)",
-  lineHeight: "calc(1.25 / .875)",
   cursor: "pointer",
-  borderRadius: "var(--radius-md)",
   color: "var(--text-primary)",
   minWidth: 0,
 };
@@ -603,12 +671,8 @@ const menuTriggerStyle: React.CSSProperties = {
 };
 
 const sectionLabelStyle: React.CSSProperties = {
-  padding: "6px 7px 4px",
   color: "var(--text-muted)",
-  fontSize: "var(--text-2xs)",
-  fontWeight: "var(--fw-bold)",
   letterSpacing: 0,
-  textTransform: "uppercase",
 };
 
 const sourceBadgeStyle: React.CSSProperties = {
@@ -636,6 +700,7 @@ const activeBadgeStyle: React.CSSProperties = {
 };
 
 function renderMenuIcon(item: MenuItem, workspaceRoot: string, command?: SlashCommand) {
+  if (item.leading) return item.leading.icon;
   if (item.type === "folder") return <Folder size={16} />;
   if (item.type === "file") return fileIcon(item.name || item.path || "file", { size: 16, className: "composer-context-icon-svg" });
   if (item.type === "skill") return <ComposerReferenceIcon reference={{ kind: "skill", name: item.name, icon: item.icon }} workspaceRoot={workspaceRoot} size={16} />;

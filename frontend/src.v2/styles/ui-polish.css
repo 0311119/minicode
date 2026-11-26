@@ -836,17 +836,19 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   opacity: 1 !important;
 }
 
-.composer-menu-item[data-active="true"] {
-  border-color: var(--border-subtle) !important;
-  background: var(--workbench-hover) !important;
+.composer-menu-list .composer-menu-item:is([data-active="true"], :hover, :focus) {
+  background: var(--composer-ghost-hover);
+  opacity: 1;
 }
 
-.composer-menu-item[data-selected="true"] {
-  background: var(--surface-active) !important;
-  color: var(--text-primary) !important;
+.composer-menu-list .composer-menu-item:is(:disabled, [aria-disabled="true"]) {
+  color: var(--text-tertiary);
+  opacity: .5;
 }
 
-.mc-dropdown-menu:not(.composer-add-menu, .composer-picker-menu),
+#root .composer-menu-list .composer-menu-item:focus-visible { outline: none; }
+
+.mc-dropdown-menu:not(.composer-add-menu, .composer-menu-list, .composer-picker-menu, .composer-project-menu),
 .queued-message-menu,
 .mc-conversation-menu,
 .prompt-history-card {
@@ -855,7 +857,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   box-shadow: var(--shadow-medium) !important;
 }
 
-.mc-dropdown-menu:not(.composer-add-menu, .composer-menu-list, .composer-picker-menu),
+.mc-dropdown-menu:not(.composer-add-menu, .composer-menu-list, .composer-picker-menu, .composer-project-menu),
 .queued-message-menu,
 .mc-conversation-menu,
 .prompt-history-card {
@@ -869,7 +871,7 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   letter-spacing: 0;
 }
 
-.mc-dropdown-menu:not(.composer-add-menu, .composer-menu-list, .composer-picker-menu) :where(button, [role="option"]),
+.mc-dropdown-menu:not(.composer-add-menu, .composer-menu-list, .composer-picker-menu, .composer-project-menu) :where(button, [role="option"]),
 .queued-message-menu button,
 .mc-conversation-menu [role="menuitem"] {
   border-radius: var(--radius-sm) !important;
@@ -893,13 +895,43 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 .context-menu-surface .mc-menu-leading-icon { color: inherit; opacity: .75; }
 .context-menu-surface .mc-menu-content { display: flex; flex: 1; min-width: 0; align-items: center; gap: var(--mc-menu-content-gap, 6px); }
 .context-menu-surface .mc-menu-item:is(:hover, :focus, [aria-expanded="true"]) .mc-menu-leading-icon { opacity: 1; }
-.mc-dropdown-menu.composer-add-menu {
-  bottom: calc(100% + 4px);
-  padding: 4px;
-  border: 1px solid var(--border-subtle);
+/* These controls consume the native secondary button hover role. */
+.composer-project-scope,
+.composer-project-menu,
+.composer-menu-list,
+.composer-add-menu {
+  --composer-ghost-hover: var(--app-color-background-button-secondary-hover, rgb(from var(--codex-base-ink) r g b / .08));
+}
+:root[data-theme="light"] :is(.composer-project-scope, .composer-project-menu, .composer-menu-list, .composer-add-menu) {
+  --composer-ghost-hover: var(--app-color-background-button-secondary-hover, rgb(from var(--codex-base-ink) r g b / .055));
+}
+
+.mc-dropdown-menu.composer-project-menu {
+  border: 0;
   border-radius: var(--radius-lg);
-  background: var(--menu-surface);
-  box-shadow: var(--menu-shadow);
+  background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 90%, transparent);
+  color: var(--text-primary);
+  box-shadow: 0 0 0 .5px var(--codex-border-default), var(--codex-shadow-xl);
+  backdrop-filter: blur(8px);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: calc(1.25 / .875);
+}
+
+.mc-dropdown-menu.composer-add-menu,
+.mc-dropdown-menu.composer-menu-list {
+  padding: 4px;
+  border: 1px solid var(--codex-border-default);
+  border-radius: var(--radius-lg);
+  background: var(--codex-surface-elevated-secondary);
+  color: var(--text-primary);
+  box-shadow: none;
+  backdrop-filter: none;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: var(--font-ui-weight);
+  line-height: calc(1.25 / .875);
 }
 
 .composer-add-menu > button {
@@ -910,13 +942,21 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   outline-style: none;
   font-family: var(--font-ui);
   font-size: var(--text-chrome);
+  font-weight: var(--font-ui-weight);
   line-height: calc(1.25 / .875);
+  opacity: .75;
   transition: background-color var(--duration-micro) var(--easing-standard);
 }
-.composer-add-menu > button[data-highlighted="true"] { background: var(--surface-hover); }
+.composer-add-menu > button:is([data-highlighted="true"], :hover, :focus) { background: var(--composer-ghost-hover); opacity: 1; }
+.composer-add-menu > button:disabled { color: var(--text-tertiary); opacity: .5; }
+#root .composer-add-menu > button:focus-visible { outline: none; }
 @supports (corner-shape: superellipse(1.5)) {
   .context-menu-surface, .mc-dropdown-menu.composer-add-menu { border-radius: 20px; corner-shape: superellipse(1.5); }
   .context-menu-surface .mc-menu-item, .composer-add-menu > button { border-radius: 15px; corner-shape: superellipse(1.5); }
+  .mc-dropdown-menu.composer-menu-list,
+  .mc-dropdown-menu.composer-project-menu { border-radius: calc(var(--radius-lg) * var(--corner-radius-scale)); corner-shape: var(--codex-corner-shape); }
+  .composer-menu-list .composer-menu-item,
+  .composer-project-menu button { border-radius: calc(var(--radius-md) * var(--corner-radius-scale)); corner-shape: var(--codex-corner-shape); }
 }
 @media (forced-colors: active) {
   .context-menu-surface .mc-menu-item, .composer-add-menu > button { outline-offset: 2px; outline: 2px solid transparent; }
@@ -1154,11 +1194,11 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   font-family: var(--font-ui);
 }
 
-#root :where(.modal-content, [role="dialog"]):not(.mc-chat-context-card) {
+#root :where(.modal-content, [role="dialog"]):not(.mc-chat-context-card, .composer-project-menu) {
   border-radius: var(--radius-lg);
 }
 
-#root :where(.modal-content, [role="dialog"]):not(.skill-details-dialog, .plugin-marketplace-dialog, .mc-chat-context-card) :where(button, input, select, textarea) {
+#root :where(.modal-content, [role="dialog"]):not(.skill-details-dialog, .plugin-marketplace-dialog, .mc-chat-context-card, .composer-project-menu) :where(button, input, select, textarea) {
   font-size: var(--mc-font-body);
 }
 

@@ -33,6 +33,8 @@ import { editConversationDraftOfficialAccount, isConversationDraftMaterializing 
 import { isConversationMessageAwaitingReceipt } from "../chat/sendChatMessage";
 import { EffortBurst, EffortMaximumFill, EffortTrackParticles } from "./EffortTrackEffects";
 import { CheckmarkLarge } from "../lib/codex-source-icons";
+import type { ComposerContextSuggestion, ComposerSuggestionSource } from "./RichComposerEditor";
+import type { InlineComposerReference } from "./composer-references";
 import "./goal.css";
 
 interface Props {
@@ -48,6 +50,15 @@ interface Props {
    * Used by the Cowork landing page composer.
    */
   minimal?: boolean;
+  contextSuggestions?: {
+    state: ComposerContextSuggestion | null;
+    ownerKey: string;
+    toggle(forceOpen?: boolean): void;
+    close(restoreFocus?: boolean): void;
+    clear(): void;
+    select(value: string, reference?: InlineComposerReference): void;
+    setSource(source: ComposerSuggestionSource | null): void;
+  };
 }
 
 const PERMISSION_MODES = [
@@ -69,7 +80,7 @@ const KNOWN_EFFORT_DESCRIPTIONS: Record<string, TranslationKey> = {
   high: "高推理强度", xhigh: "极高推理强度", max: "最大推理强度", ultra: "Ultra 推理强度", persistent: "持久推理强度",
 };
 
-export const FooterRow = memo(({ sendState, isStopping = false, submitting = false, onSend, onStop, compact = false, minimal = false }: Props) => {
+export const FooterRow = memo(({ sendState, isStopping = false, submitting = false, onSend, onStop, compact = false, minimal = false, contextSuggestions }: Props) => {
   const { t: tr } = useI18n();
   const [quotaMode] = useQuotaDisplayMode();
   const { preferences } = useDesktopPreferences();
@@ -130,7 +141,18 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
   const [modelOpen, setModelOpen] = useState(false);
   const [modelView, setModelView] = useState<ModelPickerView>("simple");
   const [permissionOpen, setPermissionOpen] = useState(false);
-  const [addOpen, setAddOpen] = useState(false);
+  const [localAddOpen, setLocalAddOpen] = useState(false);
+  const contextSuggestionsRef = useRef(contextSuggestions);
+  contextSuggestionsRef.current = contextSuggestions;
+  const addOpen = contextSuggestions ? Boolean(contextSuggestions.state) : localAddOpen;
+  const addOpenRef = useRef(addOpen); addOpenRef.current = addOpen;
+  const setAddOpen = (next: boolean | ((open: boolean) => boolean)) => {
+    const bridge = contextSuggestionsRef.current;
+    if (!bridge) { setLocalAddOpen(next); return; }
+    const open = typeof next === "function" ? next(addOpenRef.current) : next;
+    if (open) bridge.toggle(true);
+    else bridge.close(false);
+  };
   const footerRef = useRef<HTMLDivElement>(null);
   useEffect(() => { setAddOpen(false); setModelOpen(false); setModelView("simple"); setPermissionOpen(false); }, [conversationId, activeDraftId, workingDirectory, pendingConversationSwitchId]);
   useEffect(() => {
@@ -187,7 +209,8 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
 
   useEffect(() => {
     const close = (e: MouseEvent) => {
-      if (addOpen && !footerRef.current!.contains(e.target as Node)) setAddOpen(false);
+      const addOwner = contextSuggestionsRef.current ? footerRef.current?.closest(".composer-container") : footerRef.current;
+      if (addOpen && !addOwner?.contains(e.target as Node)) setAddOpen(false);
       if (modelOpen && dropdownRef.current && !dropdownRef.current.contains(e.target as Node)) {
         setModelOpen(false);
       }
@@ -607,12 +630,17 @@ export const FooterRow = memo(({ sendState, isStopping = false, submitting = fal
 
   return (
     <div ref={footerRef} className="flex flex-col gap-0">
-      {addOpen && <ComposerAddMenu workspaceRoot={workingDirectory} planMode={agentMode === "plan"} planAvailable={!modeControlsBusy}
+      {addOpen && <ComposerAddMenu key={contextSuggestions?.ownerKey} workspaceRoot={workingDirectory} planMode={agentMode === "plan"} planAvailable={!modeControlsBusy}
         showGoal={capabilityFeatureEnabled(runtimeCapabilities, "goals")} goalAvailable={!modeControlsBusy}
         onFiles={openFilePicker}
         onRemoteFiles={remoteHost ? () => void openRemoteFilePicker() : undefined}
         onGoal={() => void editGoal()} onPlan={togglePlanMode}
         onPlugin={reference => useAppStore.getState().addSelectedMention(reference)}
+        query={contextSuggestions?.state?.query} source={contextSuggestions?.state?.source}
+        composing={contextSuggestions?.state?.composing} ownerKey={contextSuggestions?.ownerKey}
+        placement={minimal ? "below" : "above"}
+        onSelectContext={contextSuggestions?.select} onClearSuggestion={contextSuggestions?.clear}
+        onSourceChange={contextSuggestions?.setSource}
         onClose={restoreFocus => { setAddOpen(false); if (restoreFocus) window.dispatchEvent(new Event("composer:focus")); }} />}
       {prMonitor && (
         <div style={prMonitorStyle(prMonitor.ciStatus)}>
