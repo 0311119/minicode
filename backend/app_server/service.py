@@ -1024,6 +1024,18 @@ async def stop_app_server_turns_for_conversation(
     return not pending
 
 
+def _marketplace_identity(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    name = str(item.get("name") or "").strip().casefold()
+    source = item.get("source") if isinstance(item.get("source"), Mapping) else {}
+    source_type = str(source.get("source") or "").strip().casefold()
+    if source_type == "git" and isinstance(source.get("url"), str) and source.get("url").strip():
+        return ("git", str(source["url"]).strip().casefold(), name)
+    raw_path = item.get("materialized_path") or (source.get("path") if source_type == "directory" else None)
+    if isinstance(raw_path, str) and raw_path.strip():
+        return ("path", str(Path(raw_path).expanduser().resolve()), name)
+    return ("other", name, json.dumps(dict(source), sort_keys=True, ensure_ascii=False))
+
+
 class AppServerService:
     """Implements Codex app-server v2 JSON-RPC methods over MiniCode's native backend."""
 
@@ -2078,10 +2090,46 @@ class AppServerService:
         return {}
 
     async def handle_plugin_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        cwd = Path(params.get("cwds", [self.default_workspace])[0] if isinstance(params.get("cwds"), list) and params.get("cwds") else self.default_workspace)
-        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd)
-        markets = await to_thread_cancel_safe(lambda: MarketplaceRegistry(config_stack=stack, workspace_root=cwd, include_bundled=True).list())
-        return {"marketplaces": markets}
+        raw_cwds = params.get("cwds") if isinstance(params, Mapping) else None
+        if raw_cwds is None:
+            resolved_cwds: list[Path] = []
+        elif not isinstance(raw_cwds, list):
+            raise JsonRpcError(INVALID_PARAMS, "cwds must be an array of paths")
+        else:
+            resolved_cwds = []
+            seen_cwds: set[Path] = set()
+            for raw_entry in raw_cwds:
+                if not isinstance(raw_entry, str) or not raw_entry.strip():
+                    raise JsonRpcError(INVALID_PARAMS, "cwds entries must be non-empty strings")
+                candidate = Path(raw_entry).expanduser().resolve()
+                if candidate not in seen_cwds:
+                    seen_cwds.add(candidate)
+                    resolved_cwds.append(candidate)
+
+        async def _list_for_cwd(target_cwd: Path | None) -> list[dict[str, Any]]:
+            stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
+            return await to_thread_cancel_safe(
+                lambda: MarketplaceRegistry(
+                    config_stack=stack,
+                    workspace_root=target_cwd,
+                    include_bundled=True,
+                ).list()
+            )
+
+        if not resolved_cwds:
+            markets = await _list_for_cwd(None)
+            return {"marketplaces": markets}
+
+        aggregated: list[dict[str, Any]] = []
+        seen_identities: set[tuple[Any, ...]] = set()
+        for target_cwd in resolved_cwds:
+            for item in await _list_for_cwd(target_cwd):
+                identity = _marketplace_identity(item)
+                if identity in seen_identities:
+                    continue
+                seen_identities.add(identity)
+                aggregated.append(item)
+        return {"marketplaces": aggregated}
 
     async def handle_plugin_installed(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         snapshot = await to_thread_cancel_safe(get_plugin_settings)

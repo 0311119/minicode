@@ -2486,3 +2486,84 @@ def test_thread_loaded_list_pagination_limit_cursor_and_unsubscribe(tmp_path: Pa
         assert unsub_cursor.value.code == INVALID_PARAMS
 
     asyncio.run(scenario())
+
+
+def test_plugin_list_respects_cwds_aggregation_order_empty_and_same_name_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+
+    state_dir = tmp_path / "state"
+    home_dir = tmp_path / "home"
+    state_dir.mkdir()
+    home_dir.mkdir()
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(state_dir))
+    monkeypatch.setenv("HOME", str(home_dir))
+
+    def make_repo(folder_name: str, market_name: str) -> Path:
+        root = tmp_path / folder_name
+        (root / ".git").mkdir(parents=True)
+        manifest = root / ".minicode-plugin" / "marketplace.json"
+        manifest.parent.mkdir()
+        manifest.write_text(json.dumps({"name": market_name, "plugins": []}), encoding="utf-8")
+        return root
+
+    ws_a = make_repo("ws-a", "audit-market-a")
+    ws_b = make_repo("ws-b", "audit-market-b")
+    ws_c = make_repo("ws-c", "audit-market-a")
+    sub_a = ws_a / "nested" / "pkg"
+    sub_a.mkdir(parents=True)
+
+    repo = ConversationRepository(base_dir=tmp_path / "repos")
+    service = AppServerService(repository=repo, default_workspace=ws_a)
+    rpc = _RpcSessionRecorder()
+
+    def owned(res: dict) -> list[str]:
+        return sorted(
+            item["name"]
+            for item in res["marketplaces"]
+            if item.get("name", "").startswith("audit-market-")
+        )
+
+    async def scenario() -> None:
+        omitted = await service.handle_plugin_list({}, rpc)
+        assert owned(omitted) == []
+
+        empty = await service.handle_plugin_list({"cwds": []}, rpc)
+        assert owned(empty) == []
+
+        only_a = await service.handle_plugin_list({"cwds": [str(ws_a)]}, rpc)
+        only_b = await service.handle_plugin_list({"cwds": [str(ws_b)]}, rpc)
+        assert owned(only_a) == ["audit-market-a"]
+        assert owned(only_b) == ["audit-market-b"]
+
+        ab = await service.handle_plugin_list({"cwds": [str(ws_a), str(ws_b)]}, rpc)
+        ba = await service.handle_plugin_list({"cwds": [str(ws_b), str(ws_a)]}, rpc)
+        assert owned(ab) == ["audit-market-a", "audit-market-b"]
+        assert owned(ba) == ["audit-market-a", "audit-market-b"]
+        assert len(ab["marketplaces"]) == len(ba["marketplaces"])
+
+        same_name_diff_paths = await service.handle_plugin_list({"cwds": [str(ws_a), str(ws_c)]}, rpc)
+        matched_paths = {
+            Path(item["materialized_path"]).resolve()
+            for item in same_name_diff_paths["marketplaces"]
+            if item.get("name") == "audit-market-a"
+        }
+        assert matched_paths == {ws_a.resolve(), ws_c.resolve()}
+
+        dedup_sub = await service.handle_plugin_list({"cwds": [str(ws_a), str(sub_a)]}, rpc)
+        assert [item["name"] for item in dedup_sub["marketplaces"]].count("audit-market-a") == 1
+
+        with pytest.raises(JsonRpcError) as bad_type:
+            await service.handle_plugin_list({"cwds": str(ws_a)}, rpc)  # type: ignore[dict-item]
+        assert bad_type.value.code == INVALID_PARAMS
+
+        with pytest.raises(JsonRpcError) as blank_entry:
+            await service.handle_plugin_list({"cwds": ["   "]}, rpc)
+        assert blank_entry.value.code == INVALID_PARAMS
+
+    asyncio.run(scenario())
