@@ -462,4 +462,54 @@ describe("agent view model", () => {
 
     expect(views.map((view) => view.executionMode)).toEqual(["blocking", "background"]);
   });
+
+  it("exposes locale-independent cleanup state and normalized cleanup reasons", () => {
+    const views = projectAgentViews([
+      {
+        id: "cleanup-with-reason",
+        role: "explore",
+        status: "done",
+        cleanupPending: true,
+        cleanupReason: "  Original runner is still alive  ",
+      },
+      {
+        id: "cleanup-blank-reason",
+        role: "explore",
+        status: "done",
+        cleanupPending: true,
+        cleanupReason: "   ",
+      },
+      {
+        id: "cleanup-cleared",
+        role: "explore",
+        status: "done",
+        cleanupPending: false,
+        cleanupReason: "stale reason",
+      },
+    ]);
+
+    expect(views.find((view) => view.id === "cleanup-with-reason")).toMatchObject({
+      cleanupPending: true,
+      cleanupReason: "Original runner is still alive",
+      status: "attention",
+      statusLabel: "清理未完成",
+      canStop: true,
+      summary: "Original runner is still alive",
+    });
+    expect(views.find((view) => view.id === "cleanup-blank-reason")).toMatchObject({
+      cleanupPending: true,
+      cleanupReason: undefined,
+      status: "attention",
+      statusLabel: "清理未完成",
+      canStop: true,
+      summary: "进程退出尚未确认，请重试停止",
+    });
+    expect(views.find((view) => view.id === "cleanup-cleared")).toMatchObject({
+      cleanupPending: false,
+      cleanupReason: undefined,
+      status: "completed",
+      statusLabel: "已完成",
+      canStop: false,
+    });
+  });
 });

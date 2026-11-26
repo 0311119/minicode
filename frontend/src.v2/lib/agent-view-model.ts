@@ -38,6 +38,8 @@ export interface AgentView {
   blockedDependencies: AgentLink[];
   children: AgentLink[];
   awaitingPlanApproval: boolean;
+  cleanupPending: boolean;
+  cleanupReason?: string;
   effectiveStatus: SubagentState["status"];
   hasResult: boolean;
   needsResult: boolean;
@@ -121,7 +123,7 @@ const statusLabelFor = (agent: SubagentState, status: AgentDisplayStatus): strin
 };
 
 const summaryFor = (agent: SubagentState): string => {
-  if (agent.cleanupPending) return agent.cleanupReason || "进程退出尚未确认，请重试停止";
+  if (agent.cleanupPending) return String(agent.cleanupReason || "").trim() || "进程退出尚未确认，请重试停止";
   if (isLiveAgent(agent) && agent.awaitingPlanApproval) return "计划已提交，等待你审阅";
   if (isLiveAgent(agent) && agent.needsInput) {
     return String(agent.waitingOn || agent.detail || agent.summary || "").trim()
@@ -280,6 +282,10 @@ export function projectAgentViews(
       );
       const parentId = source.parentRunId;
       const parent = parentId ? resolve(parentId) : undefined;
+      const cleanupPending = Boolean(source.cleanupPending);
+      const cleanupReason = cleanupPending
+        ? String(source.cleanupReason || "").trim() || undefined
+        : undefined;
       return {
         id: source.id,
         model: source.model,
@@ -300,10 +306,12 @@ export function projectAgentViews(
         blockedDependencies: links(source.blockedBy),
         children: childrenByParent.get(source.id) ?? [],
         awaitingPlanApproval: isLiveAgent(source) && Boolean(source.awaitingPlanApproval),
+        cleanupPending,
+        cleanupReason,
         effectiveStatus,
         hasResult: Boolean(resultError || resultContent || source.resultAvailable),
         needsResult,
-        canStop: Boolean(source.cleanupPending) || ["pending", "running", "blocked"].includes(effectiveStatus),
+        canStop: cleanupPending || ["pending", "running", "blocked"].includes(effectiveStatus),
         executionMode,
         activityLog: (source.activityLog ?? [])
           .map((entry) => String(entry || "").trim())

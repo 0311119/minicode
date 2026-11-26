@@ -2549,6 +2549,7 @@
   "清理未完成，请重试停止": "Cleanup incomplete, please retry stopping",
   "清理未完成，进程退出尚未确认": "Cleanup incomplete, process exit not yet confirmed",
   "清理未完成 · {reason}": "Cleanup incomplete · {reason}",
+  "进程退出尚未确认，请重试停止": "Process exit not yet confirmed, please retry stopping",
   "可能正在等待交互输入": "May be waiting for interactive input",
   "等待输入 · {prompt}": "Waiting for input · {prompt}",
   "定时执行": "Scheduled run",

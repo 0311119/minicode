@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../../i18n";
 import { useAppStore } from "../../stores";
 import type { ChatMessage, SubagentState } from "../../stores/types";
 import { SubagentsTab } from "./SubagentsTab";
@@ -1333,6 +1334,184 @@ describe("SubagentsTab", () => {
     });
     view.rerender(<SubagentsTab />);
     expect(screen.queryByRole("button", { name: "打开智能体编辑器" })).toBeNull();
+  });
+
+  describe("pending cleanup localization", () => {
+    afterEach(() => {
+      render(<LanguageProvider locale="zh-CN"><span /></LanguageProvider>);
+      cleanup();
+      document.documentElement.lang = "";
+    });
+
+    it("shows the cleanup reason and retained result in both zh-CN and en-US without inventing a stop action", async () => {
+      const retainedChild: SubagentState = {
+        id: "owned-pending-cleanup",
+        role: "explore",
+        status: "done",
+        objective: "Original retained task",
+        startedAt: 1,
+        cleanupPending: true,
+        cleanupReason: "Original runner is still alive",
+        resultContent: "Original retained result",
+      };
+
+      for (const expected of [
+        { locale: "zh-CN" as const, statusText: "清理未完成", stopLabel: "停止子智能体" },
+        { locale: "en-US" as const, statusText: "Cleanup incomplete", stopLabel: "Stop subagent" },
+      ]) {
+        vi.clearAllMocks();
+        useAppStore.setState({
+          conversationId: "owned-cleanup-locale",
+          workingDirectory: "/owned-cleanup-locale",
+          focusedSubagentId: retainedChild.id,
+          draft: "subagents-unsaved-main-draft",
+          subagents: [{ ...retainedChild }],
+        });
+
+        render(<LanguageProvider locale={expected.locale}><SubagentsTab /></LanguageProvider>);
+        expect(document.documentElement.lang).toBe(expected.locale);
+        expect(screen.getByText(expected.statusText)).toBeTruthy();
+        expect(screen.getByText("Original runner is still alive")).toBeTruthy();
+        expect(screen.getByText("Original retained result")).toBeTruthy();
+        expect(screen.queryByRole("button", { name: expected.stopLabel })).toBeNull();
+        expect(useAppStore.getState().draft).toBe("subagents-unsaved-main-draft");
+        await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1));
+        expect(sendClientCommandMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: "subagent.stop" }));
+        cleanup();
+      }
+    });
+
+    it("preserves cleanup reason, retained result, ownership and draft across en-US -> zh-CN -> en-US switches without refetching, and clears when cleanup resolves", async () => {
+      const retainedChild: SubagentState = {
+        id: "owned-pending-cleanup",
+        role: "explore",
+        status: "done",
+        objective: "Original retained task",
+        startedAt: 1,
+        cleanupPending: true,
+        cleanupReason: "Original runner is still alive",
+        resultContent: "Original retained result",
+      };
+      useAppStore.setState({
+        conversationId: "owned-cleanup-locale",
+        workingDirectory: "/owned-cleanup-locale",
+        focusedSubagentId: retainedChild.id,
+        draft: "subagents-unsaved-main-draft",
+        subagents: [{ ...retainedChild }],
+      });
+
+      const view = render(<LanguageProvider locale="en-US"><SubagentsTab /></LanguageProvider>);
+      await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1));
+      expect(screen.getByText("Cleanup incomplete")).toBeTruthy();
+      expect(screen.getByText("Original runner is still alive")).toBeTruthy();
+      expect(screen.getByText("Original retained result")).toBeTruthy();
+
+      view.rerender(<LanguageProvider locale="zh-CN"><SubagentsTab /></LanguageProvider>);
+      expect(screen.getByText("清理未完成")).toBeTruthy();
+      expect(screen.getByText("Original runner is still alive")).toBeTruthy();
+      expect(screen.getByText("Original retained result")).toBeTruthy();
+
+      view.rerender(<LanguageProvider locale="en-US"><SubagentsTab /></LanguageProvider>);
+      expect(screen.getByText("Cleanup incomplete")).toBeTruthy();
+      expect(screen.getByText("Original runner is still alive")).toBeTruthy();
+      expect(screen.getByText("Original retained result")).toBeTruthy();
+      expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1);
+      expect(sendClientCommandMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: "subagent.stop" }));
+      expect(useAppStore.getState()).toMatchObject({
+        conversationId: "owned-cleanup-locale",
+        focusedSubagentId: retainedChild.id,
+        draft: "subagents-unsaved-main-draft",
+      });
+      expect(useAppStore.getState().subagents[0]).toMatchObject({
+        status: "done",
+        cleanupPending: true,
+        cleanupReason: "Original runner is still alive",
+      });
+
+      act(() => {
+        useAppStore.setState({
+          subagents: [{ ...retainedChild, cleanupPending: false, cleanupReason: "" }],
+        });
+      });
+      expect(screen.queryByText("Cleanup incomplete")).toBeNull();
+      expect(screen.queryByText("Original runner is still alive")).toBeNull();
+      expect(screen.getByText("Original retained result")).toBeTruthy();
+      expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("localizes the fallback cleanup message when cleanupReason is blank and leaves ordinary completed children clean", async () => {
+      useAppStore.setState({
+        conversationId: "owned-cleanup-locale",
+        workingDirectory: "/owned-cleanup-locale",
+        focusedSubagentId: "blank-cleanup-reason",
+        subagents: [{
+          id: "blank-cleanup-reason",
+          role: "explore",
+          status: "done",
+          objective: "Blank reason task",
+          cleanupPending: true,
+          cleanupReason: "   ",
+          resultContent: "Retained output",
+        }],
+      });
+
+      const view = render(<LanguageProvider locale="en-US"><SubagentsTab /></LanguageProvider>);
+      await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1));
+      expect(screen.getByText("Cleanup incomplete")).toBeTruthy();
+      expect(screen.getByText("Process exit not yet confirmed, please retry stopping")).toBeTruthy();
+      expect(screen.getByText("Retained output")).toBeTruthy();
+
+      view.rerender(<LanguageProvider locale="zh-CN"><SubagentsTab /></LanguageProvider>);
+      expect(screen.getByText("清理未完成")).toBeTruthy();
+      expect(screen.getByText("进程退出尚未确认，请重试停止")).toBeTruthy();
+      expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        useAppStore.setState({
+          subagents: [{
+            id: "blank-cleanup-reason",
+            role: "explore",
+            status: "done",
+            objective: "Blank reason task",
+            cleanupPending: false,
+            resultContent: "Retained output",
+          }],
+        });
+      });
+      expect(screen.queryByText("进程退出尚未确认，请重试停止")).toBeNull();
+      expect(screen.queryByText("Process exit not yet confirmed, please retry stopping")).toBeNull();
+      expect(screen.queryByText("清理未完成")).toBeNull();
+      expect(screen.getByText("Retained output")).toBeTruthy();
+    });
+
+    it("keeps explicit runtime errors visible and Back returns to the English subagent list", async () => {
+      useAppStore.setState({
+        conversationId: "owned-cleanup-locale",
+        workingDirectory: "/owned-cleanup-locale",
+        focusedSubagentId: "cleanup-with-error",
+        subagents: [{
+          id: "cleanup-with-error",
+          role: "explore",
+          status: "done",
+          objective: "Original retained task",
+          startedAt: 1,
+          cleanupPending: true,
+          cleanupReason: "Original runner is still alive",
+          resultContent: "Original retained result",
+          resultError: "Original explicit runtime error",
+        }],
+      });
+
+      render(<LanguageProvider locale="en-US"><SubagentsTab /></LanguageProvider>);
+      await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1));
+      expect(screen.getByText("Original runner is still alive")).toBeTruthy();
+      expect(screen.getByRole("alert").textContent).toBe("Original explicit runtime error");
+
+      fireEvent.click(screen.getByRole("button", { name: "Back to subagents" }));
+      expect(useAppStore.getState().focusedSubagentId).toBeNull();
+      expect(screen.getByRole("button", { name: "Open subagent task: Original retained task" })).toBeTruthy();
+      expect(sendClientCommandMock).not.toHaveBeenCalledWith(expect.objectContaining({ type: "subagent.stop" }));
+    });
   });
 
 });

@@ -342,11 +342,13 @@ const AgentDetail = ({
           </div>}
         </div>
         {planRequest?.planReview && <SubagentPlanReviewCard request={planRequest} review={planRequest.planReview} />}
-        {view?.canStop && view.status === "attention" && !planRequest && !view.resultError && !source?.cleanupPending && (
+        {view?.canStop && view.status === "attention" && !planRequest && !view.resultError && !view.cleanupPending && (
           <div className="subagents-attention" role="status">{view.summary}</div>
         )}
-        {view?.canStop && view.effectiveStatus !== "running" && view.statusLabel === t("清理未完成") && (
-          <div className="subagents-transcript-error" role="status">{view.summary}</div>
+        {view?.cleanupPending && (
+          <div className="subagents-transcript-error" role="status">
+            {view.cleanupReason ?? t("进程退出尚未确认，请重试停止")}
+          </div>
         )}
         {view?.resultError && !hasCanonicalError && (
           <div className="subagents-transcript-error" role="alert">
