@@ -240,3 +240,288 @@ it("filters out remote and ssh archives when type is set to local and includes s
     message: "这会永久删除此已归档聊天。 同时会永久删除关联的侧边聊天。",
   })));
 });
+
+it("loads the full archived directory when bulk-deleting a search-only project without throwing projectId errors", async () => {
+  vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+  try {
+    useAppStore.setState({
+      conversations: [{ id: "alpha-1", title: "Alpha only", archived: true, workspaceRoot: "C:/alpha", updatedAt: "2026-11-01T08:00:00Z" }],
+      conversationDirectory: { nextCursor: "dir-p2", projectCursors: {} },
+      conversationInventoryInstanceId: "archive-store",
+      conversationInventoryRevision: 1,
+    });
+    let dirCalls = 0;
+    readArchive.mockImplementation(async (_url: URL, init: RequestInit) => {
+      dirCalls += 1;
+      const body = JSON.parse(String(init.body));
+      if (!body.cursor) {
+        return { ok: true, json: async () => ({
+          data: [{ id: "alpha-1", title: "Alpha only", archived: true, workspace_root: "C:/alpha", updated_at: "2026-11-01T08:00:00Z", revision: 1 }],
+          next_cursor: "dir-p2", backwards_cursor: null, inventory_instance_id: "archive-store", inventory_revision: 1,
+        }) };
+      }
+      return { ok: true, json: async () => ({
+        data: [
+          { id: "beta-old-1", title: "Zircon archived", archived: true, workspace_root: "C:/beta", updated_at: "2026-10-10T08:00:00Z", revision: 1 },
+          { id: "beta-old-2", title: "Beta second", archived: true, workspace_root: "C:/beta", updated_at: "2026-10-09T08:00:00Z", revision: 1 },
+        ],
+        next_cursor: null, backwards_cursor: null, inventory_instance_id: "archive-store", inventory_revision: 1,
+      }) };
+    });
+    readSearch.mockResolvedValue({ ok: true, json: async () => ({
+      data: [{
+        conversation: { id: "beta-old-1", title: "Zircon archived", archived: true, workspace_root: "C:/beta", updated_at: "2026-10-10T08:00:00Z" },
+        message_id: "m1", snippet: "zircon needle",
+      }],
+      next_cursor: null,
+    }) });
+
+    render(<ArchivedTab />);
+    fireEvent.change(screen.getByLabelText("搜索已归档任务"), { target: { value: "Zircon" } });
+    await screen.findByText("Zircon archived");
+
+    // Cancel first -> full directory is enumerated for beta, confirmation shows count 2, 0 deletes sent.
+    confirm.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "归档项目操作 beta" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除项目中的全部聊天" }));
+    await waitFor(() => expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+      title: "删除项目内所有已归档聊天？",
+      message: "这会永久删除此项目中的 2 个本地已归档聊天。 同时会永久删除关联的侧边聊天。",
+    })));
+    expect(toast).not.toHaveBeenCalled();
+    expect(deleteCommand).not.toHaveBeenCalled();
+
+    // Confirm -> deletes all Beta targets across pages without touching Alpha.
+    confirm.mockResolvedValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "归档项目操作 beta" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除项目中的全部聊天" }));
+    await waitFor(() => expect(deleteCommand).toHaveBeenCalledTimes(2));
+    expect(deleteCommand.mock.calls.map(([cmd]) => cmd.conversation_id)).toEqual(["beta-old-1", "beta-old-2"]);
+    expect(dirCalls).toBeGreaterThanOrEqual(3);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("provides an inline retry action for initial and paginated archive directory failures without dropping existing chats", async () => {
+  const observerCallbacks: Array<() => void> = [];
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(cb: IntersectionObserverCallback) {
+      observerCallbacks.push(() => cb([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver));
+    }
+    observe() {}
+    disconnect() {}
+  });
+  try {
+    readArchive.mockReset();
+    useAppStore.setState({
+      conversations: [],
+      conversationDirectory: { nextCursor: null, projectCursors: {} },
+      conversationInventoryInstanceId: "archive-store",
+      conversationInventoryRevision: 1,
+    });
+    let resolveRetry!: (value: unknown) => void;
+    readArchive
+      .mockResolvedValueOnce({ ok: false, statusText: "Service Unavailable", text: async () => "AUDIT archive page unavailable" })
+      .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve; }))
+      .mockResolvedValueOnce({ ok: false, statusText: "Service Unavailable", text: async () => "page 2 unavailable" })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({
+        data: [{ id: "dir-2", title: "Page two chat", archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-02T08:00:00Z", revision: 1 }],
+        next_cursor: null, backwards_cursor: null, inventory_instance_id: "archive-store", inventory_revision: 1,
+      }) });
+
+    render(<ArchivedTab />);
+    expect(await screen.findByText("AUDIT archive page unavailable")).toBeTruthy();
+    const retryBtn = screen.getByRole("button", { name: "重试" });
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect((screen.getByRole("button", { name: "重试" }) as HTMLButtonElement).disabled).toBe(true));
+    expect(screen.getByRole("button", { name: "重试" }).getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(readArchive).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      resolveRetry({ ok: true, json: async () => ({
+        data: [{ id: "dir-1", title: "Page one chat", archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-03T08:00:00Z", revision: 1 }],
+        next_cursor: "dir-cursor-2", backwards_cursor: null, inventory_instance_id: "archive-store", inventory_revision: 1,
+      }) });
+    });
+    expect(await screen.findByText("Page one chat")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "重试" })).toBeNull();
+
+    // Trigger page 2 via sentinel intersection -> fails, then retry resumes from cursor dir-cursor-2.
+    act(() => { observerCallbacks.at(-1)?.(); });
+    expect(await screen.findByText("page 2 unavailable")).toBeTruthy();
+    expect(screen.getByText("Page one chat")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("Page two chat")).toBeTruthy();
+    expect(screen.getByText("Page one chat")).toBeTruthy();
+    expect(JSON.parse(String(readArchive.mock.calls[3][1].body)).cursor).toBe("dir-cursor-2");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("suppresses stale bulk-delete confirmation when leaving or closing ArchivedTab during directory preparation", async () => {
+  vi.stubGlobal("IntersectionObserver", class { observe() {} disconnect() {} });
+  try {
+    const dirResponse = { ok: true, json: async () => ({
+      data: [{ id: "archive-A", title: "检查项目", archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-01T08:00:00Z", revision: 1 }],
+      next_cursor: null, backwards_cursor: null, inventory_instance_id: "archive-store", inventory_revision: 1,
+    }) };
+    readArchive.mockReset();
+    readArchive.mockResolvedValue(dirResponse);
+    confirm.mockReset();
+    confirm.mockResolvedValue(false);
+    deleteCommand.mockReset();
+    deleteCommand.mockResolvedValue(true);
+    useAppStore.setState({
+      conversationDirectory: { nextCursor: "more", projectCursors: {} },
+      conversationInventoryInstanceId: "archive-store",
+      conversationInventoryRevision: 1,
+    });
+    let resolveInitialDir!: (value: unknown) => void;
+    let resolveDeletePrep!: (value: unknown) => void;
+    readArchive
+      .mockImplementationOnce(() => new Promise(resolve => { resolveInitialDir = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { resolveDeletePrep = resolve; }));
+
+    const view = render(<ArchivedTab active />);
+    await waitFor(() => expect(resolveInitialDir).toBeTypeOf("function"));
+    await act(async () => { resolveInitialDir(dirResponse); });
+
+    fireEvent.click(screen.getByRole("button", { name: "全部删除" }));
+    await waitFor(() => expect(resolveDeletePrep).toBeTypeOf("function"));
+
+    // Leave archived tab before delayed response resolves.
+    view.rerender(<ArchivedTab active={false} />);
+    await act(async () => { resolveDeletePrep(dirResponse); });
+    expect(confirm).not.toHaveBeenCalled();
+    expect(toast).not.toHaveBeenCalled();
+    expect(deleteCommand).not.toHaveBeenCalled();
+
+    // Returning later lets the user initiate a fresh bulk delete confirmation.
+    view.rerender(<ArchivedTab active />);
+    confirm.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "全部删除" }));
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
+    expect(deleteCommand).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps the pagination sentinel separate from .settings-archive-search-status:empty and loads remaining search pages", async () => {
+  const observed: Element[] = [];
+  const callbacks: Array<() => void> = [];
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(cb: IntersectionObserverCallback) {
+      callbacks.push(() => cb([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver));
+    }
+    observe(target: Element) { observed.push(target); }
+    disconnect() {}
+  });
+  try {
+    useAppStore.setState({ conversations: [] });
+    const page1 = Array.from({ length: 50 }, (_, idx) => ({
+      conversation: { id: `hit-${idx}`, title: `Body Hit ${String(idx).padStart(3, "0")}`, archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-01T08:00:00Z" },
+      message_id: `m-${idx}`, snippet: "body55",
+    }));
+    const page2 = Array.from({ length: 5 }, (_, idx) => ({
+      conversation: { id: `hit-${50 + idx}`, title: `Body Hit ${String(50 + idx).padStart(3, "0")}`, archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-01T08:00:00Z" },
+      message_id: `m-${50 + idx}`, snippet: "body55",
+    }));
+    readSearch
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: page1, next_cursor: "search-cursor-50" }) })
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ data: page2, next_cursor: null }) });
+
+    const { container } = render(<ArchivedTab />);
+    fireEvent.change(screen.getByLabelText("搜索已归档任务"), { target: { value: "body55" } });
+    await screen.findByText("Body Hit 049");
+
+    const statusEl = container.querySelector(".settings-archive-search-status") as HTMLElement;
+    const sentinel = container.querySelector(".settings-archive-sentinel") as HTMLElement;
+    expect(statusEl).toBeTruthy();
+    expect(statusEl.matches(":empty")).toBe(true);
+    expect(sentinel).toBeTruthy();
+    expect(sentinel.closest(".settings-archive-search-status")).toBeNull();
+    expect(observed).toContain(sentinel);
+
+    act(() => { callbacks.at(-1)?.(); });
+    expect(await screen.findByText("Body Hit 054")).toBeTruthy();
+    await waitFor(() => expect(container.querySelector(".settings-archive-sentinel")).toBeNull());
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("immediately removes deleted search rows without resurrecting from in-flight responses and retains rows on failure", async () => {
+  let resolvePage2!: (value: unknown) => void;
+  readSearch.mockReset();
+  confirm.mockReset();
+  confirm.mockResolvedValue(false);
+  deleteCommand.mockReset();
+  deleteCommand.mockResolvedValue(true);
+  useAppStore.setState({ conversations: [] });
+  const fillers = Array.from({ length: 48 }, (_, idx) => ({
+    conversation: { id: `body-fill-${idx}`, title: `Fill row ${idx}`, archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-02T08:00:00Z" },
+    message_id: `mf-${idx}`, snippet: "match",
+  }));
+  readSearch
+    .mockResolvedValueOnce({ ok: true, json: async () => ({
+      data: [
+        { conversation: { id: "body-keep", title: "Keep row", archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-05T08:00:00Z" }, message_id: "m1", snippet: "match" },
+        { conversation: { id: "body-049", title: "Delete row 049", archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-04T08:00:00Z" }, message_id: "m2", snippet: "match" },
+        ...fillers,
+      ],
+      next_cursor: "page-2",
+    }) })
+    .mockImplementationOnce(() => new Promise(resolve => { resolvePage2 = resolve; }));
+
+  const callbacks: Array<() => void> = [];
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(cb: IntersectionObserverCallback) {
+      callbacks.push(() => cb([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver));
+    }
+    observe() {}
+    disconnect() {}
+  });
+  try {
+    render(<ArchivedTab />);
+    fireEvent.change(screen.getByLabelText("搜索已归档任务"), { target: { value: "match" } });
+    await screen.findByText("Delete row 049");
+
+    // Failed delete keeps row visible.
+    confirm.mockResolvedValueOnce(true);
+    deleteCommand.mockResolvedValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "删除 Delete row 049" }));
+    await waitFor(() => expect(deleteCommand).toHaveBeenCalledTimes(1));
+    expect(screen.getByText("Delete row 049")).toBeTruthy();
+
+    // Start page-2 search before successful delete -> row vanishes immediately, and late page-2 cannot bring it back.
+    act(() => { callbacks.at(-1)?.(); });
+    await waitFor(() => expect(resolvePage2).toBeTypeOf("function"));
+
+    confirm.mockResolvedValueOnce(true);
+    deleteCommand.mockResolvedValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "删除 Delete row 049" }));
+    await waitFor(() => expect(screen.queryByText("Delete row 049")).toBeNull());
+    expect(screen.getByText("Keep row")).toBeTruthy();
+
+    await act(async () => {
+      resolvePage2({ ok: true, json: async () => ({
+        data: [
+          { conversation: { id: "body-049", title: "Delete row 049", archived: true, workspace_root: "C:/alpha", updated_at: "2026-10-04T08:00:00Z" }, message_id: "m2", snippet: "match" },
+          { conversation: { id: "body-unloaded", title: "Unloaded dir hit", archived: true, workspace_root: "C:/gamma", updated_at: "2026-10-03T08:00:00Z" }, message_id: "m3", snippet: "match" },
+        ],
+        next_cursor: null,
+      }) });
+    });
+
+    expect(await screen.findByText("Unloaded dir hit")).toBeTruthy();
+    expect(screen.queryByText("Delete row 049")).toBeNull();
+    expect(screen.getByText("Keep row")).toBeTruthy();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

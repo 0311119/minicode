@@ -31,6 +31,11 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
   const archived = conversations.filter(conversation => conversation.archived && conversation.conversationType !== "side_chat" && !conversation.attachedToThreadId);
   const [restoringIds, setRestoringIds] = useState<Record<string, boolean>>({});
   const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
+  const [preparingDelete, setPreparingDelete] = useState(false);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const deleteEpochRef = useRef(0);
+  const deleteAbortRef = useRef<AbortController | null>(null);
   const [query, setQuery] = useState("");
   const [project, setProject] = useState<string | null>(null);
   const [sort, setSort] = useState<"updated" | "created" | "alphabetical">("updated");
@@ -40,8 +45,20 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
   const [menu, setMenu] = useState<ArchiveMenu | null>(null);
   const [projectMenu, setProjectMenu] = useState<HTMLButtonElement | null>(null);
   useEffect(() => {
-    if (!active) { setMenu(null); setProjectMenu(null); }
+    if (!active) {
+      deleteEpochRef.current += 1;
+      deleteAbortRef.current?.abort();
+      deleteAbortRef.current = null;
+      setPreparingDelete(false);
+      setMenu(null);
+      setProjectMenu(null);
+    }
   }, [active]);
+  useEffect(() => () => {
+    deleteEpochRef.current += 1;
+    deleteAbortRef.current?.abort();
+    deleteAbortRef.current = null;
+  }, []);
   const bodySearch = useConversationSearch({ query, enabled: active && capabilityFeatureEnabled(runtimeCapabilities, "global_search", true),
     archived: true, project, sort });
   const searchEnd = useRef<HTMLDivElement>(null);
@@ -85,7 +102,7 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
     const entries = groups.get(root);
     if (entries) entries.push(conversation); else groups.set(root, [conversation]);
   }
-  const busy = Object.keys(restoringIds).length > 0 || Object.keys(deletingIds).length > 0;
+  const busy = preparingDelete || Object.keys(restoringIds).length > 0 || Object.keys(deletingIds).length > 0;
   const restoreConversation = async (conversation: ConversationMeta) => {
     setRestoringIds(current => ({ ...current, [conversation.id]: true }));
     try {
@@ -101,23 +118,30 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
     } catch (reason) { pushToast(t("恢复任务失败：{v0}", { v0: reason instanceof Error ? reason.message : String(reason) }), "error"); }
     finally { setRestoringIds(current => { const next = { ...current }; delete next[conversation.id]; return next; }); }
   };
-  const deleteConversations = async (items: ConversationMeta[], kind: "single" | "project" | "all") => {
-    const requestedIds = items.map(item => item.id);
-    setDeletingIds(current => ({ ...current, ...Object.fromEntries(items.map(item => [item.id, true])) }));
+  const deleteConversations = async (items: ConversationMeta[], kind: "single" | "project" | "all", targetProject?: string) => {
+    if (!activeRef.current) return;
+    const epoch = ++deleteEpochRef.current;
+    deleteAbortRef.current?.abort();
+    const controller = new AbortController();
+    deleteAbortRef.current = controller;
+    const isStale = () => controller.signal.aborted || !activeRef.current || deleteEpochRef.current !== epoch;
+    let confirmedIds: string[] = [];
+    setPreparingDelete(true);
     try {
       if (pagedDirectory && kind !== "single") {
         const sessionId = getWebSocket()!.sessionId;
-        const selectedProject = kind === "project" ? projectRoot(items[0]) : null;
+        const selectedProject = kind === "project" ? (targetProject ?? (items[0] ? projectRoot(items[0]) : "")) : null;
         const all: ConversationMeta[] = [];
         let cursor: string | null = null;
         do {
-          const page = await fetchConversationDirectory({ archived: true, limit: 100, cursor, use_state_db_only: true }, sessionId);
-          if (getWebSocket()?.sessionId !== sessionId) return;
-          all.push(...page.data.map(toConversationMeta));
+          const page = await fetchConversationDirectory({ archived: true, limit: 100, cursor, use_state_db_only: true }, sessionId, controller.signal);
+          if (isStale() || getWebSocket()?.sessionId !== sessionId) return;
+          all.push(...page.data.map(toConversationMeta).filter(c => c.archived && c.conversationType !== "side_chat" && !c.attachedToThreadId));
           cursor = page.next_cursor;
         } while (cursor);
         items = selectedProject === null ? all : all.filter(item => canonicalWorkspacePath(projectRoot(item)) === canonicalWorkspacePath(selectedProject));
       }
+      if (isStale() || items.length === 0) return;
       const baseMessage = kind === "all"
         ? t("这会永久删除所有本地已归档聊天。")
         : kind === "project"
@@ -131,19 +155,29 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
         message: `${baseMessage}${sideChatNote}`,
         confirmLabel: t("删除"), danger: true,
       });
-      if (!confirmed) return;
+      if (!confirmed || isStale()) return;
+      confirmedIds = items.map(item => item.id);
+      setDeletingIds(current => ({ ...current, ...Object.fromEntries(confirmedIds.map(id => [id, true])) }));
       for (const conversation of items) {
+        if (isStale()) return;
         const deleted = await sendConversationDeleteCommand({ type: "conversation.delete", conversation_id: conversation.id, cleanup_worktree: Boolean(conversation.gitIsolated) });
-        if (!deleted) return;
+        if (deleted) bodySearch.removeConversationIds([conversation.id]);
+        if (!deleted || isStale()) return;
       }
     } catch (reason) {
-      pushToast(reason instanceof Error ? reason.message : t("删除失败"), "error");
+      if (!isStale()) pushToast(reason instanceof Error ? reason.message : t("删除失败"), "error");
     } finally {
-      setDeletingIds(current => { const next = { ...current }; for (const id of requestedIds) delete next[id]; return next; });
+      if (deleteEpochRef.current === epoch) {
+        if (deleteAbortRef.current === controller) deleteAbortRef.current = null;
+        setPreparingDelete(false);
+      }
+      if (confirmedIds.length > 0) {
+        setDeletingIds(current => { const next = { ...current }; for (const id of confirmedIds) delete next[id]; return next; });
+      }
     }
   };
   const deleteAll = archived.length > 0 ? <button type="button" className="settings-action-button" data-danger="true" disabled={busy} onClick={() => void deleteConversations(archived, "all")}><Trash2 size={14} />{t("全部删除")}</button> : null;
-  const menuItems: ContextMenuItem[] = menu?.kind === "project" ? [{ label: t("删除项目中的全部聊天"), icon: <Trash2 size={15} />, danger: true, disabled: busy, onClick: () => void deleteConversations(archived.filter(conversation => canonicalWorkspacePath(projectRoot(conversation)) === canonicalWorkspacePath(menu.project!)), "project") }] : [
+  const menuItems: ContextMenuItem[] = menu?.kind === "project" ? [{ label: t("删除项目中的全部聊天"), icon: <Trash2 size={15} />, danger: true, disabled: busy, onClick: () => void deleteConversations(candidates.filter(conversation => canonicalWorkspacePath(projectRoot(conversation)) === canonicalWorkspacePath(menu.project!)), "project", menu.project!) }] : [
     { label: t("类型"), content: <span className="settings-archive-menu-heading">{t("类型")}</span> },
     { label: t("全部聊天"), checked: type === "all", onClick: () => setType("all") },
     { label: t("本地"), checked: type === "local", onClick: () => setType("local") },
@@ -165,10 +199,12 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
         <div className="settings-row-control"><button type="button" className="settings-icon-button settings-archive-icon-action" aria-label={t("删除 {v0}", { v0: conversation.title || t("未命名任务") })} disabled={busy} onClick={() => void deleteConversations([conversation], "single")}><Trash2 size={16} /></button><button type="button" className="settings-action-button" aria-label={t("恢复 {v0}", { v0: conversation.title || t("未命名任务") })} disabled={busy} onClick={() => void restoreConversation(conversation)}>{restoringIds[conversation.id] ? t("恢复中…") : t("取消归档")}</button></div>
       </div>)}</div>
     </section>)}</div>
-    <div ref={searchEnd} className="settings-archive-search-status">
-      {(bodySearch.loading || directory.loading) && <p role="status">{t("正在搜索…")}</p>}
-      {(bodySearch.error || directory.error) && <p role="alert">{bodySearch.error || directory.error}</p>}
+    <div className="settings-archive-search-status">
+      {(bodySearch.loading || directory.loading) && !directory.error && !bodySearch.error && <p role="status">{t("正在搜索…")}</p>}
+      {directory.error && <div className="settings-archive-error" role="alert"><span>{directory.error}</span><button type="button" className="settings-action-button" disabled={directory.loading} aria-busy={directory.loading || undefined} onClick={() => void directory.retry()}>{t("重试")}</button></div>}
+      {bodySearch.error && <div className="settings-archive-error" role="alert"><span>{bodySearch.error}</span><button type="button" className="settings-action-button" disabled={bodySearch.loading} aria-busy={bodySearch.loading || undefined} onClick={() => void bodySearch.retry()}>{t("重试")}</button></div>}
     </div>
+    {(bodySearch.hasMore || directory.hasMore) && <div ref={searchEnd} className="settings-archive-sentinel" aria-hidden="true" />}
     {matching.length === 0 && !bodySearch.loading && !bodySearch.error && !directory.loading && !directory.error && <div className="settings-archive-empty"><Archive aria-hidden="true" /><strong>{archived.length ? t("没有匹配的任务") : t("没有已归档聊天")}</strong><span>{archived.length ? t("试试其他标题或项目。") : t("从会话菜单归档的聊天会显示在这里。")}</span></div>}
     {active && menu && <ContextMenu position={{ x: menu.anchor.getBoundingClientRect().right - 220, y: menu.anchor.getBoundingClientRect().bottom + 6 }} anchor={menu.anchor} onClose={() => setMenu(null)} items={menuItems} />}
     {active && projectMenu && <ContextMenu position={{ x: projectMenu.getBoundingClientRect().right - 240, y: projectMenu.getBoundingClientRect().bottom + 6 }} anchor={projectMenu} onClose={() => setProjectMenu(null)} items={[

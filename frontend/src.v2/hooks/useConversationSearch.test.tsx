@@ -87,3 +87,39 @@ it("does not request bodies when the feature or surface is disabled", async () =
   expect(search).not.toHaveBeenCalled();
   expect(view.result.current.loading).toBe(false);
 });
+
+it("removes permanently deleted ids immediately, prevents in-flight resurrection, and retries failed pages", async () => {
+  let finishPage2!: (value: unknown) => void;
+  const page1Fillers = Array.from({ length: 48 }, (_, idx) => hit(`filler-${idx}`));
+  search
+    .mockResolvedValueOnce({ data: [hit("keep"), hit("del-1"), ...page1Fillers], next_cursor: "page-2" })
+    .mockImplementationOnce(() => new Promise(resolve => { finishPage2 = resolve; }));
+
+  const view = renderHook(() => useConversationSearch({ query: "needle", enabled: true, archived: true }));
+  await tick();
+  expect(view.result.current.results.slice(0, 2).map(r => r.conversation.id)).toEqual(["keep", "del-1"]);
+  expect(view.result.current.results).toHaveLength(50);
+
+  // Trigger page-2 load while del-1 is deleted in-flight.
+  act(() => { view.result.current.loadMore(); });
+  act(() => { view.result.current.removeConversationIds(["del-1"]); });
+  expect(view.result.current.results.some(r => r.conversation.id === "del-1")).toBe(false);
+  expect(view.result.current.results[0].conversation.id).toBe("keep");
+
+  // Late response carrying del-1 again must not resurrect it.
+  await act(async () => { finishPage2({ data: [hit("del-1"), hit("page-2-ok"), ...Array.from({ length: 48 }, (_, idx) => hit(`p2-${idx}`))], next_cursor: "page-3" }); });
+  expect(view.result.current.results.some(r => r.conversation.id === "del-1")).toBe(false);
+  expect(view.result.current.results.some(r => r.conversation.id === "page-2-ok")).toBe(true);
+
+  // Failed page-3 can be retried using preserved cursor without losing earlier results.
+  search.mockRejectedValueOnce(new Error("search page 3 failed"));
+  await act(async () => { view.result.current.loadMore(); });
+  expect(view.result.current.error).toBe("search page 3 failed");
+  expect(view.result.current.results.some(r => r.conversation.id === "page-2-ok")).toBe(true);
+
+  search.mockResolvedValueOnce({ data: [hit("page-3-ok")], next_cursor: null });
+  await act(async () => { view.result.current.retry(); });
+  expect(view.result.current.error).toBe("");
+  expect(view.result.current.results.some(r => r.conversation.id === "page-3-ok")).toBe(true);
+  expect(view.result.current.hasMore).toBe(false);
+});

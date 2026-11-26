@@ -13,19 +13,24 @@ export function useConversationDirectory(enabled: boolean, query: DirectoryQuery
     const captured = owner.current;
     if (!captured || captured.busy || captured.signal.aborted || !sessionId) return;
     captured.busy = true;
-    setState(previous => ({ ...previous, loading: true, error: "" }));
+    let nextCursor = cursor ?? null;
+    setState(previous => ({ ...previous, loading: true }));
     try {
       do {
-        const page = await fetchConversationDirectory({ ...JSON.parse(queryKey), cursor, limit: 100, use_state_db_only: true }, sessionId, captured.signal);
+        const page = await fetchConversationDirectory({ ...JSON.parse(queryKey), cursor: nextCursor, limit: 100, use_state_db_only: true }, sessionId, captured.signal);
         if (captured.signal.aborted || !publishDirectoryPage(page, sessionId)) return;
-        cursor = page.next_cursor;
-      } while (loadEntireDirectory && cursor);
-      setState({ cursor: cursor ?? null, loading: false, error: "" });
+        nextCursor = page.next_cursor ?? null;
+      } while (loadEntireDirectory && nextCursor);
+      setState({ cursor: nextCursor, loading: false, error: "" });
     } catch (error) {
-      if (!captured.signal.aborted) setState(previous => ({ ...previous, loading: false, error: error instanceof Error ? error.message : String(error) }));
+      if (!captured.signal.aborted && getWebSocket()?.sessionId === sessionId) {
+        setState({ cursor: nextCursor, loading: false, error: error instanceof Error ? error.message : String(error) });
+      }
     } finally {
       captured.busy = false;
-      if (!captured.signal.aborted) setState(previous => ({ ...previous, loading: false }));
+      if (!captured.signal.aborted && getWebSocket()?.sessionId === sessionId) {
+        setState(previous => ({ ...previous, loading: false }));
+      }
     }
   }, [queryKey, sessionId, loadEntireDirectory]);
   useEffect(() => {
@@ -36,5 +41,9 @@ export function useConversationDirectory(enabled: boolean, query: DirectoryQuery
     return () => controller.abort();
   }, [enabled, connected, load]);
   const loadMore = useCallback(() => load(state.cursor), [load, state.cursor]);
-  return { ...state, loadMore, hasMore: state.cursor !== null };
+  const retry = useCallback(() => {
+    if (!enabled || !connected) return;
+    void load(state.cursor);
+  }, [enabled, connected, load, state.cursor]);
+  return { ...state, loadMore, retry, hasMore: state.cursor !== null };
 }

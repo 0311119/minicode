@@ -1,6 +1,8 @@
 .settings-archived-chats, .settings-archive-groups { display: flex; flex-direction: column; gap: 40px; }
 .settings-archive-delete-all { display: flex; justify-content: flex-end; }
 .settings-archive-delete-all:empty, .settings-archive-search-status:empty { display: none; }
+.settings-archive-sentinel { height: 1px; flex-shrink: 0; pointer-events: none; }
+.settings-archive-error { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .settings-archive-toolbar { display: flex; align-items: center; gap: 8px; }
 .settings-archive-toolbar > .settings-search { flex: 1; min-width: 0; height: 36px; display: flex; align-items: center; gap: 8px; padding-inline: 12px; box-sizing: border-box; border: 0; border-radius: var(--radius-full); background: var(--codex-background-secondary-soft-alpha); color: var(--text-secondary); font-size: var(--mc-font-body); line-height: 18px; }
 .settings-archive-filter { width: 144px; min-height: 36px; height: 36px; flex-shrink: 0; }
