@@ -1582,6 +1582,7 @@ export interface SideChatThread {
   workspaceRoot?: string;
   model?: string;
   permissionMode?: PermissionMode;
+  hasHistory?: boolean;
 }
 
 export interface ConversationHistoryPage {

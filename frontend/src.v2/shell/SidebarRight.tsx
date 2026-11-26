@@ -42,7 +42,7 @@ import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { allowDebugMenu } from "../lib/desktop-debug";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { closeThreadAutomationEditor, useThreadAutomationEditors } from "../lib/automations-navigation";
-import { discardSideChatThread, findOwnedSideChatId, isSideChatUnsentDraftOnly } from "../chat/openSideChat";
+import { clearSideChatComposerFocus, discardSideChatThread, findOwnedSideChatId, isSideChatUnsentDraftOnly, requestSideChatComposerFocus } from "../chat/openSideChat";
 import { projectAgentViews } from "../lib/agent-view-model";
 import { mcpServerNeedsAttention } from "../lib/mcp-status";
 import { PanelSkeleton } from "./PanelSkeleton";
@@ -135,6 +135,61 @@ const LazyDiagnosticsTab = lazy(() =>
 );
 const LazySchedulerTab = lazy(() => import("../overlays/SchedulerTab").then(module => ({ default: module.SchedulerTab })));
 const LazySideChatPanel = lazy(() => import("../panels/SideChatPanel").then(module => ({ default: module.SideChatPanel })));
+
+const MAX_SCOPED_TAB_ORDERS = 64;
+
+function setScopedTabOrder(
+  previous: Record<string, string[]>,
+  scope: string,
+  next: string[],
+): Record<string, string[]> {
+  const current = previous[scope];
+  if (next.length === 0) {
+    if (current === undefined) return previous;
+    const updated = { ...previous };
+    delete updated[scope];
+    return updated;
+  }
+  if (current && next.length === current.length && next.every((key, index) => key === current[index])) {
+    return previous;
+  }
+  const updated: Record<string, string[]> = { ...previous };
+  delete updated[scope];
+  updated[scope] = next;
+  const scopes = Object.keys(updated);
+  if (scopes.length > MAX_SCOPED_TAB_ORDERS) {
+    for (const oldest of scopes.slice(0, scopes.length - MAX_SCOPED_TAB_ORDERS)) {
+      delete updated[oldest];
+    }
+  }
+  return updated;
+}
+
+function replaceScopedTabOrderKey(
+  previous: Record<string, string[]>,
+  scope: string,
+  fromKey: string,
+  toKey: string,
+): Record<string, string[]> {
+  const current = previous[scope];
+  if (!current?.includes(fromKey)) return previous;
+  const next = current.includes(toKey)
+    ? current.filter((key) => key !== fromKey)
+    : current.map((key) => (key === fromKey ? toKey : key));
+  return setScopedTabOrder(previous, scope, next);
+}
+
+function removeScopedTabOrderKeys(
+  previous: Record<string, string[]>,
+  scope: string,
+  removedKeys: Iterable<string>,
+): Record<string, string[]> {
+  const current = previous[scope];
+  if (!current?.length) return previous;
+  const removed = new Set(removedKeys);
+  if (removed.size === 0 || !current.some((key) => removed.has(key))) return previous;
+  return setScopedTabOrder(previous, scope, current.filter((key) => !removed.has(key)));
+}
 
 export const SidebarRight = ({ embedded = false, visible = true, initialTab, closeInTitlebar = false, titlebar }: SidebarRightProps) => {
   const { t: tr } = useI18n();
@@ -283,7 +338,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const [terminalTabs, setTerminalTabs] = useState<TerminalTabSummary[]>([]);
   const terminalPanelRef = useRef<TerminalPanelHandle>(null);
   const browserPanelRef = useRef<BrowserPanelHandle>(null);
-  const [tabOrder, setTabOrder] = useState<string[]>([]);
+  const [tabOrderByScope, setTabOrderByScope] = useState<Record<string, string[]>>({});
+  const tabOrder = tabOrderByScope[tabScopeKey] ?? [];
+  const suppressSideChatOpenFocusRef = useRef(false);
   const tabPointerDrag = useRef<{ key: string; pointerId: number; x: number; y: number; active: boolean; element: HTMLDivElement } | null>(null);
   const suppressTabClick = useRef(false);
   const tabById = useMemo(() => new Map(tabs.map((tab) => [tab.id, tab])), [tabs]);
@@ -306,9 +363,19 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const sharedTabKeys = sharedTabs.map(tab => tab.key).join("\n");
   const tabMenuFrame = tabMenu ? orderedTabs.find(tab => tab.key === tabMenu.key) : undefined;
   useEffect(() => {
-    const live = new Set(sharedTabKeys.split("\n"));
-    setTabOrder(current => current.filter(key => live.has(key)));
-  }, [sharedTabKeys]);
+    const live = new Set(sharedTabKeys ? sharedTabKeys.split("\n") : []);
+    const hasBrowserPanel = openTabIds.includes("browser");
+    const hasTerminalPanel = openTabIds.includes("terminal");
+    setTabOrderByScope((previous) => {
+      const current = previous[tabScopeKey] ?? [];
+      const next = current.filter((key) =>
+        live.has(key)
+        || (hasBrowserPanel && key.startsWith("browser:"))
+        || (hasTerminalPanel && key.startsWith("terminal:")),
+      );
+      return setScopedTabOrder(previous, tabScopeKey, next);
+    });
+  }, [tabScopeKey, sharedTabKeys, openTabIds]);
   const activateSharedTab = (key: string) => {
     const state = useAppStore.getState();
     if (!tabFocusOwnerVisibleRef.current || state.pendingConversationSwitchId
@@ -318,6 +385,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       .find(node => node.dataset.workspaceTabKey === key);
     const button = frame?.querySelector<HTMLButtonElement>('button[role="tab"]');
     if (!button?.isConnected || button.disabled) return;
+    clearSideChatComposerFocus();
+    if (key === "sidechat") suppressSideChatOpenFocusRef.current = true;
     button.click(); button.focus();
   };
   const scheduleTabActivation = (key: string) => {
@@ -365,7 +434,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       const position = others.findIndex(frame => { const bounds = frame.getBoundingClientRect(); return event.clientX <= bounds.left + bounds.width / 2; });
       const keys = others.map(frame => frame.dataset.workspaceTabKey!);
       keys.splice(position < 0 ? keys.length : position, 0, drag.key);
-      setTabOrder(current => keys.join("\n") === current.join("\n") ? current : keys);
+      const scope = tabScopeKeyRef.current;
+      setTabOrderByScope(previous => setScopedTabOrder(previous, scope, keys));
     },
     onPointerUp: event => { if (tabPointerDrag.current?.active) { event.preventDefault(); event.stopPropagation(); } finishTabDrag(); },
     onPointerCancel: finishTabDrag,
@@ -384,7 +454,10 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       const rtl = getComputedStyle(tabListRef.current!).direction === "rtl";
       const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
         : (current + ((event.key === "ArrowRight") !== rtl ? 1 : -1) + buttons.length) % buttons.length;
-      buttons[next].click(); buttons[next].focus();
+      const nextButton = buttons[next];
+      clearSideChatComposerFocus();
+      if (nextButton.dataset.sidebarTab === "sidechat") suppressSideChatOpenFocusRef.current = true;
+      nextButton.click(); nextButton.focus();
     },
   });
   const addOpenTab = useCallback((tab: StackTab) => {
@@ -416,6 +489,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
                 ? { ...previous, [scope]: current.filter((id) => id !== "sidechat") }
                 : previous;
             });
+            setTabOrderByScope(previous => removeScopedTabOrderKeys(previous, scope, ["sidechat"]));
             return;
           }
           closeOpenTabRef.current("sidechat", false);
@@ -429,7 +503,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     const liveTabs = requested !== tab && !openTabIds.includes(requested) && useAppStore.getState().rightPanelOpen
       ? [...openTabIds, requested] : openTabIds;
     const nextTabs = liveTabs.filter(id => id !== tab && (!id.startsWith("automation:") || tabById.has(id)));
+    const scope = tabScopeKeyRef.current;
     setOpenTabIds(nextTabs);
+    setTabOrderByScope(previous => removeScopedTabOrderKeys(previous, scope, [tab]));
     if (dispose && tab.startsWith("file:")) useAppStore.getState().closeWorkspaceFileTab(tab.slice(5));
     if (tab === "browser") setBrowserTabs([]);
     if (tab === "terminal") setTerminalTabs([]);
@@ -476,6 +552,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
                 ? { ...previous, [scope]: current.filter((id) => id !== "sidechat") }
                 : previous;
             });
+            setTabOrderByScope(previous => removeScopedTabOrderKeys(previous, scope, ["sidechat"]));
             return;
           }
           closeSideChat();
@@ -486,6 +563,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     const confirmed = closing.filter(tab => closedKeys.has(tab.key));
     const closedPanels = new Set(confirmed.filter(tab => !tab.nativeId).map(tab => tab.panel.id));
     setOpenTabIds(current => current.filter(id => !closedPanels.has(id)));
+    setTabOrderByScope(previous => removeScopedTabOrderKeys(previous, scope, closedKeys));
     const remaining = orderedTabs.filter(tab => !closedKeys.has(tab.key));
     const selectedPanel = initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab;
     if (closedPanels.has(selectedPanel)) {
@@ -516,8 +594,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     return () => window.removeEventListener("goal:close-editor", close);
   }, [conversationId, closeGoalEditor]);
   const nativeTabClosed = (panel: "browser" | "terminal", id: string, wasActive: boolean) => {
-    if (!wasActive || (initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab) !== panel) return;
     const key = `${panel}:${id}`;
+    setTabOrderByScope(previous => removeScopedTabOrderKeys(previous, tabScopeKeyRef.current, [key]));
+    if (!wasActive || (initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab) !== panel) return;
     const index = orderedTabs.findIndex(tab => tab.key === key);
     const remaining = orderedTabs.filter(tab => tab.key !== key);
     if (remaining.length === 0) { closeOpenTab(panel); return; }
@@ -578,19 +657,26 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       window.removeEventListener("select-numbered-tab", run);
     };
   }, [initialTab, visible, orderedTabs, browserTabs, terminalTabs, closeOpenTab]);
+  const prevSideChatStateRef = useRef({ open: false, scope: tabScopeKey });
   useEffect(() => {
     if (rightPanelOpen && (activeTab !== "sidechat" || sideChatOpen)) addOpenTab(activeTab);
   }, [activeTab, addOpenTab, rightPanelOpen, sideChatOpen]);
 
   useEffect(() => {
-    if (sideChatOpen) {
+    const prev = prevSideChatStateRef.current;
+    prevSideChatStateRef.current = { open: sideChatOpen, scope: tabScopeKey };
+    if (sideChatOpen && !prev.open) {
+      const suppressFocus = suppressSideChatOpenFocusRef.current;
+      suppressSideChatOpenFocusRef.current = false;
+      if (!suppressFocus) requestSideChatComposerFocus();
       addOpenTab("sidechat");
       setActiveTab("sidechat");
+      return;
     }
-  }, [sideChatOpen, addOpenTab, setActiveTab]);
-  useEffect(() => {
-    if (!sideChatOpen && openTabIds.includes("sidechat")) closeOpenTab("sidechat", false);
-  }, [sideChatOpen, openTabIds, closeOpenTab]);
+    if (!sideChatOpen && prev.open && prev.scope === tabScopeKey && openTabIds.includes("sidechat")) {
+      closeOpenTab("sidechat", false);
+    }
+  }, [sideChatOpen, tabScopeKey, openTabIds, addOpenTab, setActiveTab, closeOpenTab]);
 
   useEffect(() => {
     if (activeTab.startsWith("mcp-app:") && openTabIds.includes(activeTab)
@@ -627,6 +713,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     : rightPanelWidthFromRatio(rightSidebarWidthRatio, mainContentWidth));
   const sidebarWidthStyle = expanded || embedded ? "100%" : rightPanelOpen ? `${sidebarWidth}px` : "0px";
   const activateTab = (tab: StackTab) => {
+    clearSideChatComposerFocus();
+    if (tab === "sidechat") suppressSideChatOpenFocusRef.current = true;
     addOpenTab(tab);
     setActiveTab(tab);
 
@@ -663,8 +751,14 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       return;
     }
     const tab = id as StackTab;
+    const scope = tabScopeKeyRef.current;
+    if (tab === "sidechat") {
+      suppressSideChatOpenFocusRef.current = false;
+      requestSideChatComposerFocus();
+    }
     setOpenTabIds(current => current.includes(tab) ? current.filter(value => value !== "newtab")
       : current.map(value => value === "newtab" ? tab : value));
+    setTabOrderByScope(previous => replaceScopedTabOrderKey(previous, scope, "newtab", tab));
     if (tab === "sidechat") useAppStore.getState().setRightStackTab("sidechat");
     setActiveTab(tab);
     if (tab === "browser") openNewBrowserTab();
@@ -673,15 +767,19 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     const state = useAppStore.getState();
     const id = state.openWorkspaceFileTab(currentFileWorkspaceOwner(state), file.path, file.name);
     const tab = `file:${id}` as StackTab;
+    const scope = tabScopeKeyRef.current;
     setOpenTabIds(current => current.includes(tab) ? current.filter(value => value !== "newtab")
       : current.map(value => value === "newtab" ? tab : value));
+    setTabOrderByScope(previous => replaceScopedTabOrderKey(previous, scope, "newtab", tab));
     setActiveTab(tab);
   };
   const openNewTabUrl = (url: string) => {
     const accepted = parseLocalFileUrl(url) ? openLocalFileInBrowser(url, browserOwnerId(useAppStore.getState())) : openWebInBrowser(url);
     if (!accepted) return;
+    const scope = tabScopeKeyRef.current;
     setOpenTabIds(current => current.includes("browser") ? current.filter(value => value !== "newtab")
       : current.map(value => value === "newtab" ? "browser" : value));
+    setTabOrderByScope(previous => replaceScopedTabOrderKey(previous, scope, "newtab", "browser"));
     setActiveTab("browser");
   };
 
@@ -997,7 +1095,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
           </Suspense>}
           {panelTab.startsWith("mcp-app:") && <McpAppPanelSlot id={panelTab.slice("mcp-app:".length)} />}
           {panelTab.startsWith("file:") && <Suspense fallback={<PanelSkeleton kind="preview" />}><LazyFileViewerPanel tabId={panelTab.slice(5)} active={ownerVisible && activeTab === panelTab} /></Suspense>}
-          {panelTab === "sidechat" && sideChatOpen && <Suspense fallback={<PanelSkeleton kind="preview" />}>
+          {panelTab === "sidechat" && <Suspense fallback={<PanelSkeleton kind="preview" />}>
             <LazySideChatPanel active={ownerVisible && activeTab === "sidechat"} />
           </Suspense>}
           {panelTab === "preview" && (

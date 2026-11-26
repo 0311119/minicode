@@ -47,11 +47,13 @@ import { useReplyViewport } from "../chat/useReplyViewport";
 import {
   clearSideChatCreatedOnServer,
   clearSideChatCreatePromise,
+  consumeSideChatComposerFocus,
   isSideChatClosing,
   isSideChatCreatedOnServer,
   markSideChatCreatedOnServer,
   newSideChatId,
   registerSideChatCreatePromise,
+  sideChatHasRetainableState,
 } from "../chat/openSideChat";
 import { hydrateMessages } from "../chat/transcriptHydration";
 import type { ConversationTranscriptMessage } from "../protocol/conversation-types";
@@ -81,7 +83,7 @@ export const SideChatPanel = ({ active = true }: { active?: boolean }) => {
       && (selected.parentConversationId === parentConversationId || selected.parentConversationId == null) ? selected : undefined;
     const saved = owned ?? Object.values(state.sideChats).find(thread => workspaceRootsEqual(thread.workspaceRoot, workspaceRoot)
       && (thread.parentConversationId === parentConversationId || thread.parentConversationId == null)
-      && (thread.draft || thread.attachments?.length || thread.contextRefs?.length || thread.selectedContext || thread.isStreaming));
+      && sideChatHasRetainableState(thread));
     const id = saved?.id ?? newSideChatId();
     if (!saved) state.ensureSideChat(id, { workspaceRoot, permissionMode, parentConversationId: parentConversationId ?? undefined });
     if (!owners.some(owner => owner.id === id)) setOwners(current => [...current, { id, workspaceRoot,
@@ -138,11 +140,11 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
   const turns = useMemo(() => thread
     ? applyAuthoritativeTurnDiff(projectMessagesToTurns(thread.messages, thread.isStreaming, workingDirectory), turnDiff)
     : [], [thread?.messages, thread?.isStreaming, turnDiff, workingDirectory]);
-  const createdOnServerRef = useRef(false);
+  const createdOnServerRef = useRef(isSideChatCreatedOnServer(id));
   const deleteRequestedRef = useRef(false);
   const createInFlightRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(true);
-  const [serverReady, setServerReady] = useState(false);
+  const [serverReady, setServerReady] = useState(() => isSideChatCreatedOnServer(id));
   const [creationError, setCreationError] = useState("");
   const [creationAttempt, setCreationAttempt] = useState(0);
 
@@ -154,7 +156,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
       state.pendingApproval, ...state.approvalQueue, state.pendingAskUser, ...state.askUserQueue,
       state.pendingDiffReview, ...state.diffReviewQueue,
     ], id);
-    if (saved && (saved.draft || saved.attachments?.length || saved.contextRefs?.length || saved.selectedContext || saved.isStreaming || hasPending)) return;
+    if (sideChatHasRetainableState(saved, hasPending)) return;
     if (!createdOnServerRef.current || !isSideChatCreatedOnServer(id) || deleteRequestedRef.current) return;
     deleteRequestedRef.current = true;
     clearSideChatCreatedOnServer(id);
@@ -177,7 +179,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
         state.pendingApproval, ...state.approvalQueue, state.pendingAskUser, ...state.askUserQueue,
         state.pendingDiffReview, ...state.diffReviewQueue,
       ], id);
-      if (saved && (saved.draft || saved.attachments?.length || saved.contextRefs?.length || saved.selectedContext || saved.isStreaming || hasPending)) return;
+      if (sideChatHasRetainableState(saved, hasPending)) return;
       for (const attachment of useAppStore.getState().sideChats[id]?.attachments ?? []) {
         cancelComposerUpload(attachment.id);
         if (attachment.dataUrl?.startsWith("blob:")) URL.revokeObjectURL?.(attachment.dataUrl);
@@ -217,10 +219,12 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
             if (!saved) return state;
             const live = new Map(saved.messages.map(message => [message.id, message]));
             const restoredIds = new Set(restored.map(message => message.id));
-            return { sideChats: { ...state.sideChats, [id]: { ...saved, messages: [
+            const messages = [
               ...restored.map(message => live.get(message.id)?.isStreaming ? live.get(message.id)! : message),
               ...saved.messages.filter(message => !restoredIds.has(message.id)),
-            ] } } };
+            ];
+            return { sideChats: { ...state.sideChats, [id]: { ...saved, messages,
+              hasHistory: Boolean(saved.hasHistory || messages.length > 0) || undefined } } };
           });
         }
         createdOnServerRef.current = true;
@@ -269,9 +273,27 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
     setShowScrollButton(shouldShowScrollButton(list));
   }, [shouldShowScrollButton, turns]);
 
+  const prevActiveRef = useRef(false);
+  const prevSelectedContextTextRef = useRef(thread?.selectedContext?.text);
   useEffect(() => {
-    if (active) window.dispatchEvent(new Event(`composer:focus:${id}`));
-  }, [active, thread?.selectedContext?.text]);
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = active;
+    const nextContextText = thread?.selectedContext?.text;
+    const contextAdded = Boolean(nextContextText && nextContextText !== prevSelectedContextTextRef.current);
+    prevSelectedContextTextRef.current = nextContextText;
+    const explicitFocus = active ? consumeSideChatComposerFocus(id) : false;
+    if (!active) return;
+    if (explicitFocus || contextAdded) {
+      window.dispatchEvent(new Event(`composer:focus:${id}`));
+      return;
+    }
+    if (wasActive) return;
+    const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (activeElement?.closest('[role="tablist"], [role="tab"], [role="menu"], [role="menuitem"]')) {
+      return;
+    }
+    window.dispatchEvent(new Event(`composer:focus:${id}`));
+  }, [active, id, thread?.selectedContext?.text]);
 
   const selectionRef: MessageContextRef | undefined = hasPendingContext && thread?.selectedContext?.source ? {
     kind: "file", name: thread.selectedContext.source.split(/[/\\]/).pop()!, path: thread.selectedContext.source,

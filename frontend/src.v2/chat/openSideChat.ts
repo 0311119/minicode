@@ -12,6 +12,32 @@ export const newSideChatId = () => `side-${crypto.randomUUID()}`;
 const createPromises = new Map<string, Promise<void>>();
 const createdOnServerIds = new Set<string>();
 const closingIds = new Set<string>();
+const pendingComposerFocusIds = new Set<string>();
+let pendingGenericComposerFocus = false;
+
+export function requestSideChatComposerFocus(id?: string): void {
+  if (id) {
+    pendingComposerFocusIds.add(id);
+  } else {
+    pendingGenericComposerFocus = true;
+  }
+}
+
+export function clearSideChatComposerFocus(id?: string): void {
+  if (id) {
+    pendingComposerFocusIds.delete(id);
+    return;
+  }
+  pendingComposerFocusIds.clear();
+  pendingGenericComposerFocus = false;
+}
+
+export function consumeSideChatComposerFocus(id: string): boolean {
+  const targeted = pendingComposerFocusIds.delete(id);
+  const generic = pendingGenericComposerFocus;
+  pendingGenericComposerFocus = false;
+  return targeted || generic;
+}
 
 export function registerSideChatCreatePromise(id: string, promise: Promise<void>): void {
   createPromises.set(id, promise);
@@ -75,12 +101,31 @@ function hasQueuedSideChatMessages(thread: SideChatThread | undefined): boolean 
   return Boolean(thread?.messages.some((message) => message.role === "user" && message.queueState === "queued"));
 }
 
+export function sideChatHasRetainableState(
+  thread: SideChatThread | undefined,
+  hasPendingPrompts = false,
+): boolean {
+  if (!thread) return false;
+  return Boolean(
+    thread.draft
+    || thread.attachments?.length
+    || thread.contextRefs?.length
+    || thread.selectedContext
+    || thread.isStreaming
+    || thread.messages.length > 0
+    || thread.hasHistory
+    || hasQueuedSideChatMessages(thread)
+    || hasPendingPrompts,
+  );
+}
+
 export function isSideChatUnsentDraftOnly(id: string, state: AppStore = useAppStore.getState()): boolean {
   const thread = state.sideChats[id];
   if (!thread) return false;
   const hasActiveOrSent = Boolean(
     thread.isStreaming
     || thread.messages.length > 0
+    || thread.hasHistory
     || hasPendingPromptsForSideChat(state, id)
     || hasQueuedSideChatMessages(thread),
   );
@@ -131,7 +176,7 @@ export async function discardSideChatThread(id: string): Promise<boolean> {
     const hasPendingPrompts = hasPendingPromptsForSideChat(latest, id);
     const hasQueued = hasQueuedSideChatMessages(thread);
     const hasActiveOrSent = Boolean(
-      thread && (thread.isStreaming || thread.messages.length > 0 || hasPendingPrompts || hasQueued),
+      thread && (thread.isStreaming || thread.messages.length > 0 || thread.hasHistory || hasPendingPrompts || hasQueued),
     );
 
     if (isSideChatUnsentDraftOnly(id, latest)) return true;
@@ -177,6 +222,7 @@ export async function discardSideChatThread(id: string): Promise<boolean> {
 export function openNewSideChat(owner: { conversationId: string; workspaceRoot: string; permissionMode: PermissionMode }) {
   const state = useAppStore.getState();
   const id = newSideChatId();
+  requestSideChatComposerFocus(id);
   state.ensureSideChat(id, { workspaceRoot: owner.workspaceRoot, permissionMode: owner.permissionMode, parentConversationId: owner.conversationId });
   useAppStore.setState({ activeSideChatId: id });
   state.setRightStackTab("sidechat");

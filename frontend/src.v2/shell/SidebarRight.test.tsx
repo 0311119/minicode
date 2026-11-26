@@ -2470,4 +2470,200 @@ describe("SidebarRight diagnostics", () => {
     expect(useAppStore.getState().pendingApproval?.requestId).toBe("req-main");
     expect(useAppStore.getState().approvalQueue).toEqual([]);
   });
+
+  it("retains completed draftless side chats across owner switches and deletes only on explicit close", async () => {
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "conv-owner-b",
+      workingDirectory: "/workspace/side-owner-switch",
+      composerDraftsReady: true,
+      rightPanelOpen: true,
+      rightStackTab: "tasks",
+      sideChatOpen: false,
+      activeSideChatId: null,
+    });
+
+    render(<SidebarRight />);
+
+    act(() => useAppStore.getState().setRightStackTab("sidechat"));
+    expect(await screen.findByRole("textbox", { name: "侧边对话消息" })).toBeTruthy();
+    await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1));
+    const sideBId = useAppStore.getState().activeSideChatId!;
+    expect(sideBId).toBeTruthy();
+
+    act(() => useAppStore.setState((state) => ({
+      sideChats: {
+        ...state.sideChats,
+        [sideBId]: {
+          ...state.sideChats[sideBId],
+          isStreaming: false,
+          draft: "",
+          messages: [
+            chatMessage({ id: "b-u1", role: "user", content: "Explain owner B" }),
+            chatMessage({ id: "b-a1", role: "assistant", content: "Done in B", turnId: "b-t1" }),
+          ],
+        },
+      },
+    })));
+    expect(await screen.findByText("Done in B")).toBeTruthy();
+
+    deleteConversationMock.mockClear();
+    sendClientCommandAwaitResultMock.mockClear();
+
+    // Switch B -> A: completed draftless side chat must not be deleted or forgotten.
+    act(() => useAppStore.setState({
+      conversationId: "conv-owner-a",
+      rightStackTab: "tasks",
+      sideChatOpen: false,
+      activeSideChatId: null,
+    }));
+    expect(screen.queryByRole("tab", { name: "打开侧边聊天" })).toBeNull();
+    expect(deleteConversationMock).not.toHaveBeenCalled();
+    expect(useAppStore.getState().sideChats[sideBId]?.messages).toHaveLength(2);
+
+    // Open and explicitly close side chat inside A: only A's child is deleted.
+    act(() => useAppStore.getState().setRightStackTab("sidechat"));
+    expect(await screen.findByRole("textbox", { name: "侧边对话消息" })).toBeTruthy();
+    await waitFor(() => expect(sendClientCommandAwaitResultMock).toHaveBeenCalledTimes(1));
+    const sideAId = useAppStore.getState().activeSideChatId!;
+    expect(sideAId).not.toBe(sideBId);
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭侧边聊天标签页" }));
+    await waitFor(() => expect(deleteConversationMock).toHaveBeenCalledWith({
+      type: "conversation.delete",
+      conversation_id: sideAId,
+    }));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开侧边聊天" })).toBeNull());
+    expect(useAppStore.getState().sideChats[sideBId]?.messages).toHaveLength(2);
+
+    deleteConversationMock.mockClear();
+    sendClientCommandAwaitResultMock.mockClear();
+
+    // Switch A -> B: B's side-chat tab, history, and ready composer are still intact even while sideChatOpen is false.
+    act(() => useAppStore.setState({
+      conversationId: "conv-owner-b",
+      rightStackTab: "sidechat",
+    }));
+    expect(screen.getByRole("tab", { name: "打开侧边聊天" })).toBeTruthy();
+    expect(await screen.findByText("Done in B")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "添加附件" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.queryByText("正在准备对话…")).toBeNull();
+    expect(deleteConversationMock).not.toHaveBeenCalled();
+    expect(sendClientCommandAwaitResultMock).not.toHaveBeenCalled();
+
+    // Explicit close in B deletes B's side chat cleanly.
+    fireEvent.click(screen.getByRole("button", { name: "关闭侧边聊天标签页" }));
+    await waitFor(() => expect(deleteConversationMock).toHaveBeenCalledWith({
+      type: "conversation.delete",
+      conversation_id: sideBId,
+    }));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开侧边聊天" })).toBeNull());
+    expect(useAppStore.getState().sideChats[sideBId]).toBeUndefined();
+  });
+
+  it("preserves role=tab focus on keyboard navigation into SideChat while focusing composer from New Tab", async () => {
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "conv-tab-focus",
+      workingDirectory: "/workspace/side-focus",
+      composerDraftsReady: true,
+      rightPanelOpen: true,
+      rightStackTab: "tasks",
+      sideChatOpen: false,
+      activeSideChatId: null,
+    });
+
+    render(<SidebarRight />);
+
+    act(() => useAppStore.getState().setRightStackTab("diff"));
+    act(() => useAppStore.getState().setRightStackTab("sidechat"));
+    expect(await screen.findByRole("textbox", { name: "侧边对话消息" })).toBeTruthy();
+
+    const diffTab = screen.getByRole("tab", { name: "打开变更" });
+    const sideChatTab = screen.getByRole("tab", { name: "打开侧边聊天" });
+    fireEvent.click(diffTab);
+
+    diffTab.focus();
+    fireEvent.keyDown(diffTab, { key: "ArrowRight" });
+    await act(async () => {});
+    expect(sideChatTab.getAttribute("aria-selected")).toBe("true");
+    expect(document.activeElement).toBe(sideChatTab);
+
+    fireEvent.keyDown(sideChatTab, { key: "Home" });
+    await act(async () => {});
+    const firstTab = document.querySelector<HTMLButtonElement>('[data-panel-tab-present="true"] button[role="tab"]')!;
+    expect(document.activeElement).toBe(firstTab);
+
+    fireEvent.keyDown(firstTab, { key: "End" });
+    await act(async () => {});
+    expect(document.activeElement).toBe(sideChatTab);
+
+    fireEvent.keyDown(sideChatTab, { key: "ArrowLeft" });
+    await act(async () => {});
+    expect(document.activeElement).toBe(diffTab);
+
+    fireEvent.keyDown(diffTab, { key: "ArrowRight" });
+    await act(async () => {});
+    expect(document.activeElement).toBe(sideChatTab);
+
+    // Explicitly opening SideChat from New Tab moves focus into the composer.
+    fireEvent.click(screen.getByRole("button", { name: "关闭侧边聊天标签页" }));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "打开侧边聊天" })).toBeNull());
+
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+    fireEvent.click(await screen.findByRole("button", { name: /侧边聊天/ }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "侧边对话消息" })));
+  });
+
+  it("keeps dragged panel tab order scoped per conversation owner across switches", async () => {
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "conv-order-a",
+      workingDirectory: "/workspace/tab-order",
+      composerDraftsReady: true,
+      rightPanelOpen: true,
+      rightStackTab: "tasks",
+    });
+
+    render(<SidebarRight />);
+    act(() => useAppStore.getState().setRightStackTab("diff"));
+    act(() => useAppStore.getState().setRightStackTab("files"));
+
+    const tabKeys = () => Array.from(document.querySelectorAll<HTMLElement>('[data-panel-tab-present="true"] [data-workspace-tab-key]'))
+      .map((node) => node.dataset.workspaceTabKey);
+
+    const dragToFront = (key: string) => {
+      const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        const currentKeys = tabKeys();
+        const index = this.dataset?.workspaceTabKey ? currentKeys.indexOf(this.dataset.workspaceTabKey) : 0;
+        const left = Math.max(0, index) * 100;
+        return { left, right: left + 90, width: 90, top: 0, bottom: 32, height: 32, x: left, y: 0, toJSON() {} } as DOMRect;
+      });
+      try {
+        const frame = document.querySelector<HTMLElement>(`[data-panel-tab-present="true"] [data-workspace-tab-key="${key}"]`)!;
+        fireEvent.pointerDown(frame, { pointerId: 1, button: 0, clientX: 220, clientY: 10 });
+        fireEvent.pointerMove(frame, { pointerId: 1, clientX: 10, clientY: 10 });
+        fireEvent.pointerUp(frame, { pointerId: 1, clientX: 10, clientY: 10 });
+      } finally {
+        rectSpy.mockRestore();
+      }
+    };
+
+    expect(tabKeys()).toEqual(["tasks", "diff", "files"]);
+    dragToFront("files");
+    expect(tabKeys()).toEqual(["files", "tasks", "diff"]);
+
+    act(() => useAppStore.setState({ conversationId: "conv-order-b", rightStackTab: "tasks" }));
+    act(() => useAppStore.getState().setRightStackTab("diff"));
+    act(() => useAppStore.getState().setRightStackTab("files"));
+    expect(tabKeys()).toEqual(["tasks", "diff", "files"]);
+    dragToFront("diff");
+    expect(tabKeys()).toEqual(["diff", "tasks", "files"]);
+
+    act(() => useAppStore.setState({ conversationId: "conv-order-a", rightStackTab: "tasks" }));
+    expect(tabKeys()).toEqual(["files", "tasks", "diff"]);
+
+    act(() => useAppStore.setState({ conversationId: "conv-order-b", rightStackTab: "tasks" }));
+    expect(tabKeys()).toEqual(["diff", "tasks", "files"]);
+  });
 });

@@ -98,7 +98,7 @@ type AttachmentRecord = Omit<ComposerAttachment, "localFile"> & { localFileId?: 
 type StoredComposerDraft = Omit<ComposerDraft, "attachments" | "queuedEdit" | "retainedInputEdit"> & { attachments: AttachmentRecord[];
   queuedEdit?: Omit<QueuedMessageEdit, "backup"> & { backup: StoredComposerDraft };
   retainedInputEdit?: Omit<RetainedInputEdit, "backup"> & { backup: StoredComposerDraft } };
-type StoredDraft = { key: string; windowOwnerId: string; owner: DraftOwner; draft: StoredComposerDraft; retainedInput?: Pick<RetainedComposerInput, "message" | "comments" | "sourceInputId" | "unconfirmed">; draftContext?: ConversationDraftContext; side?: Pick<AppStore["sideChats"][string], "inheritedContext" | "parentConversationId" | "selectedContext" | "contextRefs" | "model" | "permissionMode"> };
+type StoredDraft = { key: string; windowOwnerId: string; owner: DraftOwner; draft: StoredComposerDraft; retainedInput?: Pick<RetainedComposerInput, "message" | "comments" | "sourceInputId" | "unconfirmed">; draftContext?: ConversationDraftContext; side?: Pick<AppStore["sideChats"][string], "inheritedContext" | "parentConversationId" | "selectedContext" | "contextRefs" | "model" | "permissionMode" | "hasHistory"> };
 type RecoveredDraft = Omit<StoredDraft, "draft"> & { draft: ComposerDraft };
 type DraftSource = { draft: ComposerDraft; side?: StoredDraft["side"]; context?: ConversationDraftContext; workspaceRoot: string; retainedInput?: RetainedComposerInput };
 type DraftSnapshot = { records: Map<string, StoredDraft>; files: Map<string, File>; sources: Map<string, DraftSource>; revision: number };
@@ -209,7 +209,7 @@ export function collectComposerDrafts(state: AppStore, revision: number): DraftS
     const key = retainedInput ? JSON.stringify([composerWindowOwnerId(), "retained-input", retainedInput.message.id]) : draftKey(owner);
     records.delete(key);
     sources.delete(key);
-    if (!retainedInput && !draftContext && !hasComposerDraft(draft) && !(side?.selectedContext || side?.contextRefs?.length)) return;
+    if (!retainedInput && !draftContext && !hasComposerDraft(draft) && !(side?.selectedContext || side?.contextRefs?.length || side?.hasHistory)) return;
     const source = { draft: composerDraftOf(draft), side, context: draftContext, workspaceRoot: owner.workspaceRoot, retainedInput };
     sources.set(key, source);
     const previous = collectedSnapshot?.sources.get(key);
@@ -246,10 +246,13 @@ export function collectComposerDrafts(state: AppStore, revision: number): DraftS
   }
   for (const [id, draft] of Object.entries(state.conversationWorkbenchStates)) add({ kind: "conversation", id,
     workspaceRoot: workspaces.get(id) || "" }, draft);
-  for (const thread of Object.values(state.sideChats)) add({ kind: "side", id: thread.id, workspaceRoot: thread.workspaceRoot || "" }, {
-    ...emptyComposerDraft(), draft: thread.draft, richDraft: thread.richDraft, attachments: thread.attachments || [],
-  }, { inheritedContext: thread.inheritedContext, parentConversationId: thread.parentConversationId, selectedContext: thread.selectedContext, contextRefs: thread.contextRefs,
-    model: thread.model, permissionMode: thread.permissionMode });
+  for (const thread of Object.values(state.sideChats)) {
+    const hasHistory = Boolean(thread.hasHistory || thread.messages.length > 0) || undefined;
+    add({ kind: "side", id: thread.id, workspaceRoot: thread.workspaceRoot || "" }, {
+      ...emptyComposerDraft(), draft: thread.draft, richDraft: thread.richDraft, attachments: thread.attachments || [],
+    }, { inheritedContext: thread.inheritedContext, parentConversationId: thread.parentConversationId, selectedContext: thread.selectedContext, contextRefs: thread.contextRefs,
+      model: thread.model, permissionMode: thread.permissionMode, hasHistory });
+  }
   const context = state.activeConversationDraftId ? state.conversationDrafts[state.activeConversationDraftId] : undefined;
   const boundOwner = context?.adopted ? context.conversationId : state.conversationId;
   add(boundOwner ? { kind: "conversation", id: boundOwner, workspaceRoot: state.workingDirectory }
@@ -261,7 +264,7 @@ export function collectComposerDrafts(state: AppStore, revision: number): DraftS
   return collectedSnapshot = { records, files, sources, revision };
 }
 
-const sideDraftFields = ["inheritedContext", "parentConversationId", "selectedContext", "contextRefs", "model", "permissionMode"] as const;
+const sideDraftFields = ["inheritedContext", "parentConversationId", "selectedContext", "contextRefs", "model", "permissionMode", "hasHistory"] as const;
 const sameSideDraft = (left: StoredDraft["side"], right: StoredDraft["side"]) => left === right || Boolean(left && right
   && sideDraftFields.every(field => left[field] === right[field]));
 const draftFields = ["queuedEdit", "retainedInputEdit", "agentMode", "goalMode", "draft", "richDraft", "attachments", "quotedMessage", "selectedMentions", "selectedSkills", "allowedRemoteImageDomains"] as const;
@@ -286,7 +289,8 @@ export const composerDraftInputsEqual = (left: ReturnType<typeof selectComposerD
       const a = left.sideChats[id], b = right.sideChats[id];
       return b && a.draft === b.draft && a.richDraft === b.richDraft && a.attachments === b.attachments && a.inheritedContext === b.inheritedContext && a.parentConversationId === b.parentConversationId
         && a.selectedContext === b.selectedContext && a.contextRefs === b.contextRefs && a.workspaceRoot === b.workspaceRoot
-        && a.model === b.model && a.permissionMode === b.permissionMode;
+        && a.model === b.model && a.permissionMode === b.permissionMode
+        && Boolean(a.hasHistory || a.messages.length > 0) === Boolean(b.hasHistory || b.messages.length > 0);
     })))
 );
 

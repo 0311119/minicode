@@ -665,4 +665,76 @@ describe("SideChatPanel server lifecycle", () => {
       expect(nextId).not.toBe(firstId);
     });
   });
+
+  it("persists hasHistory for completed draftless side chats and restores server transcript on cold recovery", async () => {
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "main-cold-completed",
+      workingDirectory: "C:/workspace/cold-completed",
+      composerDraftsReady: true,
+    });
+    const view = render(<SideChatPanel active />);
+    await waitFor(() => expect(mocks.awaitResult).toHaveBeenCalledOnce());
+    const id = Object.keys(useAppStore.getState().sideChats)[0];
+
+    act(() => useAppStore.setState((state) => ({
+      sideChats: {
+        ...state.sideChats,
+        [id]: {
+          ...state.sideChats[id],
+          isStreaming: false,
+          draft: "",
+          messages: [
+            { id: "u1", role: "user", content: "Explain bug", timestamp: 1, artifacts: [] },
+            { id: "a1", role: "assistant", content: "Completed cold answer", timestamp: 2, artifacts: [], turnId: "t1" },
+          ],
+        },
+      },
+    })));
+
+    view.unmount();
+    expect(mocks.deleteConversation).not.toHaveBeenCalled();
+    expect(useAppStore.getState().sideChats[id]?.messages).toHaveLength(2);
+
+    await flushComposerDrafts();
+    await resetComposerDraftStorageForTests(true);
+    const recovered = (await loadComposerDrafts()).find(record => record.owner.kind === "side" && record.owner.id === id)!;
+    expect(recovered).toBeTruthy();
+    expect(recovered.side?.parentConversationId).toBe("main-cold-completed");
+    expect(recovered.side?.hasHistory).toBe(true);
+
+    const { clearSideChatCreatedOnServer } = await import("../chat/openSideChat");
+    clearSideChatCreatedOnServer(id);
+    mocks.awaitResult.mockResolvedValueOnce({
+      type: "command.result",
+      command: "conversation.create",
+      level: "success",
+      message: "",
+      data: {
+        conversation_id: id,
+        side_chat_transcript: [
+          { id: "u1", role: "user", content: "Explain bug", timestamp: 1 },
+          { id: "a1", role: "assistant", content: "Completed cold answer", timestamp: 2, turn_id: "t1" },
+        ],
+      },
+    });
+
+    act(() => useAppStore.setState({
+      activeSideChatId: id,
+      sideChats: {
+        [id]: {
+          id,
+          messages: [],
+          isStreaming: false,
+          draft: "",
+          workspaceRoot: recovered.owner.workspaceRoot,
+          ...recovered.side,
+        },
+      },
+    }));
+
+    render(<SideChatPanel active />);
+    expect(await screen.findByText("Completed cold answer")).toBeTruthy();
+    expect(useAppStore.getState().sideChats[id]?.hasHistory).toBe(true);
+  });
 });
