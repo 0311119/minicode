@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import { Braces, Search, X } from "../lib/icons";
@@ -10,6 +10,14 @@ import { documentSymbols } from "./editorNativeServices";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 
 interface SymbolRow { name: string; detail: string; path: string; line: number; column: number; depth: number }
+
+const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(event.nativeEvent?.isComposing)
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent?.keyCode === 229
+  || event.key === "Process";
+
 export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFiles, onClose }: {
   monaco: typeof Monaco; workspaceRoot: string; path: string; project: boolean; onClose: () => void;
   sourceFiles: () => Array<{ uri: Monaco.Uri; content: string }>;
@@ -56,6 +64,10 @@ export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFile
   useEffect(() => { list.current?.querySelector<HTMLElement>('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" }); }, [selected]);
   return createPortal(<div className="mc-symbol-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
     <section ref={dialog} className="mc-symbol-picker" role="dialog" aria-modal="true" aria-label={project ? tr("项目符号") : tr("文件大纲")} onKeyDown={(event) => {
+      if (isImeComposing(event)) {
+        if (event.key === "Escape") event.stopPropagation();
+        return;
+      }
       if (event.key === "Escape") { event.stopPropagation(); onClose(); }
       else if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setSelected((value) => Math.max(0, Math.min(matches.length - 1, value + (event.key === "ArrowDown" ? 1 : -1)))); }
       else if (event.key === "Enter" && matches[selected]) { event.preventDefault(); open(matches[selected]); }

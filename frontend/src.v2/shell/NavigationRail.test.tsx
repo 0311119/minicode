@@ -1,7 +1,10 @@
 /* @vitest-environment jsdom */
 
+import { useRef, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
+import { ProfileAccountMenu } from "./AccountMenu";
 import { NavigationRail } from "./NavigationRail";
 import { useAppStore } from "../stores";
 import type { DesktopPetState } from "../desktop/runtime";
@@ -267,4 +270,174 @@ it("shows error identity and logout option in account detail when Cursor probe r
   expect(screen.getByRole("alert").textContent).toContain("Cursor Pro");
   fireEvent.click(screen.getByRole("menuitem", { name: "退出登录" }));
   await waitFor(() => expect(fetchMock.mock.calls.some(([url, init]) => String(url).endsWith("/api/official-agents/conn-cursor/logout") && init?.method === "POST")).toBe(true));
+});
+
+describe("ProfileAccountMenu env credential IME composition guard", () => {
+  const provider = {
+    id: "owned-env-agent",
+    name: "Owned Env Agent",
+    runtime_kind: "cli" as const,
+    default_env_vars: ["OWNED_AUDIT_TOKEN"],
+  };
+  const baseConnection = {
+    id: "owned-env-account",
+    provider: provider.id,
+    name: "Owned Env Account",
+    binary_path: "/owned-fixture/bin/agent",
+    enabled: true,
+    can_run: false,
+    state: "signed_out" as const,
+    runtime: { available: true },
+    auth: {
+      status: "signed_out" as const,
+      configured_env_vars: [] as string[],
+      methods: [{ id: "owned-env-method", name: "Owned env login", type: "env_var" as const, env_var_names: ["OWNED_AUDIT_TOKEN"] }],
+    },
+    models: [],
+    operation: null,
+  };
+  const credentialDraft = "自有审计凭据候选，尚未确认";
+
+  afterEach(() => {
+    render(<LanguageProvider locale="zh-CN"><span /></LanguageProvider>);
+    cleanup();
+    document.documentElement.lang = "";
+  });
+
+  async function mountEnvDetail(
+    locale: "zh-CN" | "en-US",
+    fetchHandler?: (url: URL, init?: RequestInit) => Promise<Response>,
+  ) {
+    const onClose = vi.fn();
+    let current = { ...baseConnection, auth: { ...baseConnection.auth, configured_env_vars: [...baseConnection.auth.configured_env_vars] } };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), window.location.origin);
+      if (fetchHandler) return await fetchHandler(url, init);
+      if (init?.method === "POST" && url.pathname.endsWith("/env")) {
+        current = { ...current, auth: { ...current.auth, configured_env_vars: ["OWNED_AUDIT_TOKEN"] } };
+        return Response.json({ connection: current });
+      }
+      if (init?.method === "POST" && url.pathname.endsWith("/refresh")) {
+        return Response.json({ connection: current });
+      }
+      return Response.json({ providers: [provider], connections: [current] });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    useAppStore.setState({ isConnected: true, draft: "UNSENT_ENV_AUDIT_DRAFT" });
+
+    function Harness() {
+      const trigger = useRef<HTMLButtonElement>(null);
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button ref={trigger} type="button" onClick={() => setOpen(true)}>Owned profile trigger</button>
+          {open && (
+            <ProfileAccountMenu
+              position={{ x: 30, y: 30 }}
+              anchor={trigger.current!}
+              returnFocusTo={trigger.current!}
+              onOpenSettings={() => { throw new Error("Unexpected settings navigation"); }}
+              onClose={() => {
+                onClose();
+                setOpen(false);
+              }}
+            />
+          )}
+        </>
+      );
+    }
+
+    render(<LanguageProvider locale={locale}><Harness /></LanguageProvider>);
+    const trigger = screen.getByRole("button", { name: "Owned profile trigger" });
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole("menuitem", { name: locale === "zh-CN" ? "订阅账号" : "Subscription accounts" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /Owned Env Account/ }));
+    const menu = await screen.findByRole("menu", { name: "Owned Env Account" });
+    const input = menu.querySelector<HTMLInputElement>('input[type="password"]')!;
+    await act(async () => { await new Promise<void>((resolve) => requestAnimationFrame(() => resolve())); });
+    input.focus();
+    fireEvent.change(input, { target: { value: credentialDraft } });
+    return { trigger, menu, input, onClose, fetchMock };
+  }
+
+  const writeCalls = (fetchMock: ReturnType<typeof vi.fn>) =>
+    fetchMock.mock.calls.filter(([, init]) => init?.method && init.method !== "GET");
+
+  it.each([
+    ["zh-CN", { isComposing: true }],
+    ["zh-CN", { keyCode: 229, isComposing: false }],
+    ["en-US", { isComposing: true }],
+    ["en-US", { keyCode: 229, isComposing: false }],
+  ] as const)("keeps credential draft, menu and focus intact on composing Enter and Escape in %s (%j)", async (locale, flags) => {
+    const { input, onClose, fetchMock } = await mountEnvDetail(locale);
+
+    fireEvent.keyDown(input, { key: "Enter", ...flags });
+    expect(writeCalls(fetchMock)).toHaveLength(0);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("menu", { name: "Owned Env Account" })).toBeTruthy();
+    expect(input.value).toBe(credentialDraft);
+    expect(document.activeElement).toBe(input);
+
+    fireEvent.keyDown(input, { key: "Escape", ...flags });
+    expect(writeCalls(fetchMock)).toHaveLength(0);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("menu", { name: "Owned Env Account" })).toBeTruthy();
+    expect(input.value).toBe(credentialDraft);
+    expect(document.activeElement).toBe(input);
+    expect(useAppStore.getState().draft).toBe("UNSENT_ENV_AUDIT_DRAFT");
+  });
+
+  it.each(["ordinary Enter", "explicit Save & verify"] as const)("%s saves and verifies once after composition ends", async (kind) => {
+    const { input, onClose, fetchMock } = await mountEnvDetail("en-US");
+    if (kind === "ordinary Enter") {
+      fireEvent.keyDown(input, { key: "Enter" });
+    } else {
+      fireEvent.click(screen.getByRole("menuitem", { name: "Save & verify" }));
+    }
+
+    await waitFor(() => expect(writeCalls(fetchMock).map(([url]) => new URL(String(url), window.location.origin).pathname)).toEqual([
+      "/api/official-agents/owned-env-account/env",
+      "/api/official-agents/owned-env-account/refresh",
+    ]));
+    expect(JSON.parse(String(writeCalls(fetchMock)[0][1]?.body))).toEqual({ env: { OWNED_AUDIT_TOKEN: credentialDraft } });
+    await waitFor(() => expect(input.value).toBe(""));
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("deduplicates repeated Enter while saving, keeps draft on error, and closes on ordinary Escape returning focus", async () => {
+    let finishEnv!: (res: Response) => void;
+    let failNextEnv = false;
+    const { trigger, input, onClose, fetchMock } = await mountEnvDetail("en-US", async (url, init) => {
+      if (init?.method === "POST" && url.pathname.endsWith("/env")) {
+        if (failNextEnv) {
+          return new Response(JSON.stringify({ detail: "Owned env save rejected" }), { status: 500 });
+        }
+        return await new Promise<Response>((resolve) => { finishEnv = resolve; });
+      }
+      if (init?.method === "POST" && url.pathname.endsWith("/refresh")) {
+        return Response.json({ connection: baseConnection });
+      }
+      return Response.json({ providers: [provider], connections: [baseConnection] });
+    });
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(writeCalls(fetchMock)).toHaveLength(1));
+    expect((screen.getByRole("menuitem", { name: "Save & verify" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(writeCalls(fetchMock)).toHaveLength(1);
+
+    await act(async () => finishEnv(Response.json({ connection: baseConnection })));
+    await waitFor(() => expect(input.value).toBe(""));
+
+    failNextEnv = true;
+    fireEvent.change(input, { target: { value: "retryable-secret" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(writeCalls(fetchMock).filter(([u]) => String(u).endsWith("/env"))).toHaveLength(2));
+    expect(input.value).toBe("retryable-secret");
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
 });

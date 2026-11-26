@@ -55,6 +55,13 @@ type MenuView =
   | { kind: "detail"; providerId: string; connectionId?: string }
   | { kind: "help" };
 
+const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(event.nativeEvent?.isComposing)
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent?.keyCode === 229
+  || event.key === "Process";
+
 function useActiveOfficialConnection(trackSelection = false) {
   const isConnected = useAppStore(state => Boolean(state.isConnected));
   const conversationId = useAppStore(state => state.conversationId);
@@ -547,6 +554,10 @@ export function ProfileAccountMenu({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(event)) {
+      if (event.key === "Escape") event.stopPropagation();
+      return;
+    }
     const target = event.target as HTMLElement;
     const isInput = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement || target.isContentEditable;
     if (event.key === "Escape") {
@@ -1212,8 +1223,13 @@ export function ProfileAccountMenu({
                                     value={envDrafts[draftKey] ?? ""}
                                     onChange={e => setEnvDrafts(prev => ({ ...prev, [draftKey]: e.target.value }))}
                                     onKeyDown={e => {
+                                      if (isImeComposing(e)) {
+                                        if (e.key === "Escape") e.stopPropagation();
+                                        return;
+                                      }
                                       if (e.key === "Enter") {
                                         e.preventDefault();
+                                        if (busy || isVerifying) return;
                                         void handleSaveEnvSecrets(providerId, connection, envNames);
                                       }
                                     }}
