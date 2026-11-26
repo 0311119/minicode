@@ -510,3 +510,91 @@ async def test_session_lifecycle_registers_notifies_and_clears_project_skill_wat
         if lifecycle.file_watcher is not None and lifecycle.file_watcher.is_running():
             lifecycle.file_watcher.stop()
         await roots.aclose()
+
+
+@pytest.mark.asyncio
+async def test_existing_extra_root_rename_away_recreation_and_subsequent_edit_keep_emitting_changes(tmp_path):
+    extra = tmp_path / "extra-skills"
+    extra_skill = extra / "demo-skill" / "SKILL.md"
+    extra_skill.parent.mkdir(parents=True)
+    extra_skill.write_text("---\nname: demo-skill\ndescription: v1 initial\n---\nInitial", encoding="utf8")
+
+    moved_away = tmp_path / "extra-skills-moved"
+    project_a = tmp_path / "project-a"
+    project_b = tmp_path / "project-b"
+    (project_a / ".agents" / "skills" / "local-a").mkdir(parents=True)
+    (project_a / ".agents" / "skills" / "local-a" / "SKILL.md").write_text(
+        "---\nname: local-a\ndescription: Only project A\n---\nA", encoding="utf8"
+    )
+    (project_b / ".agents" / "skills" / "local-b").mkdir(parents=True)
+    (project_b / ".agents" / "skills" / "local-b" / "SKILL.md").write_text(
+        "---\nname: local-b\ndescription: Only project B\n---\nB", encoding="utf8"
+    )
+
+    user_file = tmp_path / "settings.json"
+    stack = ConfigLayerStack((ConfigLayer(ConfigLayerSource("user", file=str(user_file)), {}),))
+    notices = asyncio.Queue()
+
+    async def changed():
+        notices.put_nowait(roots.revision)
+
+    roots = RuntimeSkillRoots(changed, throttle_seconds=0.05)
+    manager_a = SkillManager(SkillLoader(project_a), runtime_roots=roots)
+    manager_b = SkillManager(SkillLoader(project_b), runtime_roots=roots)
+    manager_a._loader._config_stack = stack
+    manager_b._loader._config_stack = stack
+
+    try:
+        await roots.set_extra_roots([str(extra)])
+        assert await asyncio.wait_for(notices.get(), 2) == 1
+        assert roots._scheduled_paths == (extra.resolve(),)
+        assert roots._is_watch_alive(roots._watches[extra.resolve()])
+        assert manager_a.snapshot(project_a, config_stack=stack).get_meta("demo-skill").description == "v1 initial"
+        assert manager_b.snapshot(project_b, config_stack=stack).get_meta("demo-skill").description == "v1 initial"
+
+        # 1. Rename away an already-existing extra root -> passive change arrives,
+        # catalog removes demo-skill, and watcher falls back to an alive parent watch.
+        extra.rename(moved_away)
+        rev_removed = await asyncio.wait_for(notices.get(), 3)
+        assert rev_removed >= 2
+        assert roots._scheduled_paths == (tmp_path.resolve(),)
+        assert roots._is_watch_alive(roots._watches[tmp_path.resolve()])
+        assert manager_a.snapshot(project_a, config_stack=stack).get_meta("demo-skill") is None
+        assert manager_b.snapshot(project_b, config_stack=stack).get_meta("demo-skill") is None
+
+        # Unrelated sibling files under the fallback parent must not trigger notifications.
+        await asyncio.sleep(0.08)
+        while not notices.empty():
+            notices.get_nowait()
+        (tmp_path / "unrelated-note.txt").write_text("noise", encoding="utf8")
+        await asyncio.sleep(0.15)
+        assert notices.empty()
+
+        # 2. Recreate the extra root at the original path on a new inode with a SKILL.md ->
+        # notification arrives passively before any list/discover call and watch reattaches to extra.
+        extra_skill.parent.mkdir(parents=True)
+        extra_skill.write_text("---\nname: demo-skill\ndescription: v2 recreated\n---\nRecreated", encoding="utf8")
+        rev_recreated = await asyncio.wait_for(notices.get(), 3)
+        assert rev_recreated > rev_removed
+        assert roots._scheduled_paths == (extra.resolve(),)
+        assert roots._is_watch_alive(roots._watches[extra.resolve()])
+        assert manager_a.snapshot(project_a, config_stack=stack).get_meta("demo-skill").description == "v2 recreated"
+        assert manager_b.snapshot(project_b, config_stack=stack).get_meta("demo-skill").description == "v2 recreated"
+
+        # 3. Subsequent edit inside the recreated root continues emitting passive changes
+        # while keeping project A and project B ownership isolated.
+        await asyncio.sleep(0.08)
+        while not notices.empty():
+            notices.get_nowait()
+        extra_skill.write_text("---\nname: demo-skill\ndescription: v3 updated\n---\nUpdated", encoding="utf8")
+        rev_updated = await asyncio.wait_for(notices.get(), 3)
+        assert rev_updated > rev_recreated
+        snap_a = manager_a.snapshot(project_a, config_stack=stack)
+        snap_b = manager_b.snapshot(project_b, config_stack=stack)
+        assert snap_a.get_meta("demo-skill").description == "v3 updated"
+        assert snap_b.get_meta("demo-skill").description == "v3 updated"
+        assert snap_a.get_meta("local-a") is not None and snap_a.get_meta("local-b") is None
+        assert snap_b.get_meta("local-b") is not None and snap_b.get_meta("local-a") is None
+    finally:
+        await roots.aclose()
+    assert not roots._observer.is_alive()

@@ -2,8 +2,8 @@
 
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useFocusTrap } from "./useFocusTrap";
-import { createRef, type ReactNode, type RefObject } from "react";
+import { useEscapeKey, useFocusTrap } from "./useFocusTrap";
+import { createRef, useRef, type ReactNode, type RefObject } from "react";
 
 const Harness = ({ active }: { active: boolean }) => {
   const ref = useFocusTrap(active);
@@ -182,5 +182,34 @@ describe("useFocusTrap", () => {
     } finally {
       outside.remove();
     }
+  });
+
+  it("ignores Escape events while IME composition is active (isComposing or keyCode 229)", () => {
+    const onEscape = vi.fn();
+    const ScopedEscape = () => {
+      const ref = useRef<HTMLDivElement>(null);
+      useEscapeKey(onEscape, true, ref);
+      return (
+        <div ref={ref} tabIndex={-1}>
+          <input aria-label="Search" />
+        </div>
+      );
+    };
+    const view = render(<ScopedEscape />);
+    const input = within(view.container).getByRole("textbox", { name: "Search" });
+    input.focus();
+
+    const composingEvent = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing: true });
+    input.dispatchEvent(composingEvent);
+    expect(onEscape).not.toHaveBeenCalled();
+
+    const ime229Event = new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true, cancelable: true });
+    input.dispatchEvent(ime229Event);
+    expect(onEscape).not.toHaveBeenCalled();
+
+    const normalEvent = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    input.dispatchEvent(normalEvent);
+    expect(onEscape).toHaveBeenCalledTimes(1);
+    expect(normalEvent.defaultPrevented).toBe(true);
   });
 });

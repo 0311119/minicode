@@ -5,6 +5,7 @@ const { randomUUID } = require("node:crypto");
 const { atomicWriteTextSync } = require("./utils");
 
 const CONTACT_FIELDS = ["fullName", "organization", "addressLine1", "addressLine2", "city", "region", "postalCode", "country", "email", "phone"];
+const CONTACT_EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
 
 function passwordOrigin(value) {
   let parsed;
@@ -78,6 +79,7 @@ function createBrowserPersonalData({ filePath, safeStorage }) {
       record[field] = raw[field].trim();
     }
     if (!CONTACT_FIELDS.some(field => record[field])) throw new Error("Enter contact information.");
+    if (record.email && !CONTACT_EMAIL_RE.test(record.email)) throw new Error("Enter a valid email address.");
     const current = load();
     if (raw.id && !current.contacts.some(item => item.id === raw.id)) throw new Error("The saved contact no longer exists.");
     commit({ ...current, contacts: [...current.contacts.filter(item => item.id !== record.id), record] });

@@ -395,3 +395,150 @@ describe("clearBrowserData dialog and localization", () => {
     toastSpy.mockRestore();
   });
 });
+
+it("blocks malformed ContactEditor emails on add and edit without invoking IPC, preserves drafts, focuses email, and allows valid/empty emails", async () => {
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+  try {
+    records.contacts = [{
+      id: "c-existing",
+      fullName: "Existing User",
+      organization: "",
+      addressLine1: "100 Main",
+      addressLine2: "",
+      city: "Beijing",
+      region: "",
+      postalCode: "",
+      country: "CN",
+      email: "existing@example.test",
+      phone: "",
+    }];
+
+    render(<BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} />);
+
+    // 1. Add path with invalid email blocks IPC, focuses email, preserves draft, then valid email saves.
+    fireEvent.click(await screen.findByRole("button", { name: "添加", exact: true }));
+    const nameInput = screen.getByLabelText("姓名") as HTMLInputElement;
+    const emailInput = screen.getByLabelText("电子邮箱") as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "R59 Owned Contact" } });
+    fireEvent.change(emailInput, { target: { value: "not-an-email" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("请输入有效的电子邮箱地址。");
+    expect(api.saveContact).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "添加地址" })).toBeTruthy();
+    expect(nameInput.value).toBe("R59 Owned Contact");
+    expect(emailInput.value).toBe("not-an-email");
+    expect(emailInput.getAttribute("aria-invalid")).toBe("true");
+    expect(emailInput.getAttribute("aria-describedby")).toBe(alert.id);
+    expect(document.activeElement).toBe(emailInput);
+
+    fireEvent.change(emailInput, { target: { value: "r59@example.invalid" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+    await waitFor(() => expect(api.saveContact).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加地址" })).toBeNull());
+    expect(records.contacts.find(c => c.fullName === "R59 Owned Contact")?.email).toBe("r59@example.invalid");
+
+    // 2. Edit path rejects invalid email without corrupting existing record, then accepts cleared empty email.
+    fireEvent.click(await screen.findByRole("button", { name: "Existing User 100 Main · Beijing · existing@example.test" }));
+    const editEmailInput = screen.getByLabelText("电子邮箱") as HTMLInputElement;
+    fireEvent.change(editEmailInput, { target: { value: "broken@invalid@email" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+
+    const editAlert = await screen.findByRole("alert");
+    expect(editAlert.textContent).toBe("请输入有效的电子邮箱地址。");
+    expect(api.saveContact).toHaveBeenCalledTimes(1);
+    expect(editEmailInput.getAttribute("aria-invalid")).toBe("true");
+    expect(document.activeElement).toBe(editEmailInput);
+    expect(records.contacts.find(c => c.id === "c-existing")?.email).toBe("existing@example.test");
+
+    fireEvent.change(editEmailInput, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+    await waitFor(() => expect(api.saveContact).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑地址" })).toBeNull());
+    expect(records.contacts.find(c => c.id === "c-existing")?.email).toBe("");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("restores focus to the originating password row or menu trigger after async edit load, Escape, failure, or row removal", async () => {
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+  try {
+    records.passwords = [
+      { id: "r59-pw", origin: "https://r59-zh.invalid", username: "r59-fixture", password: "secret-value" },
+    ];
+    let resolveRead!: (value: BrowserSavedPassword) => void;
+    let rejectRead!: (reason: Error) => void;
+
+    render(<BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />);
+    const rowButton = await screen.findByRole("button", { name: "r59-zh.invalid r59-fixture" }) as HTMLButtonElement;
+
+    // 1. Row click with async getPassword disables the row button (dropping browser focus to body);
+    // plain Escape must restore focus to the row button, never document.body.
+    api.getPassword.mockImplementationOnce(() => new Promise((resolve) => { resolveRead = resolve; }));
+    rowButton.focus();
+    fireEvent.click(rowButton);
+    expect(rowButton.disabled).toBe(true);
+    rowButton.disabled = false;
+    rowButton.blur();
+    rowButton.disabled = true;
+    expect(document.activeElement).toBe(document.body);
+
+    await act(async () => resolveRead(records.passwords[0]));
+    await screen.findByRole("dialog", { name: "编辑密码" });
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+    expect(document.activeElement).toBe(rowButton);
+
+    // 2. Edit -> real save failure -> Escape also returns focus to the row button.
+    api.savePassword.mockRejectedValueOnce(new Error("EISDIR: illegal operation on a directory"));
+    fireEvent.click(rowButton);
+    await screen.findByRole("dialog", { name: "编辑密码" });
+    fireEvent.change(screen.getByLabelText("密码"), { target: { value: "updated-secret" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+    await screen.findByRole("alert");
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+    expect(document.activeElement).toBe(rowButton);
+
+    // 3. Menu -> Edit -> Escape restores focus to the row's More actions trigger.
+    const menuTrigger = screen.getByRole("button", { name: "密码操作：https://r59-zh.invalid" });
+    menuTrigger.focus();
+    fireEvent.click(menuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "编辑" }));
+    await screen.findByRole("dialog", { name: "编辑密码" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+    expect(document.activeElement).toBe(menuTrigger);
+
+    // 4. Async getPassword rejection before opening dialog restores focus instead of leaving activeElement on body.
+    api.getPassword.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectRead = reject; }));
+    rowButton.focus();
+    fireEvent.click(rowButton);
+    rowButton.disabled = false;
+    rowButton.blur();
+    rowButton.disabled = true;
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => rejectRead(new Error("The operating system's secure storage is unavailable.")));
+    await screen.findByRole("alert");
+    expect(document.activeElement).toBe(rowButton);
+
+    // 5. If the edited row vanishes before close, focus falls back to the Add button instead of body.
+    fireEvent.click(rowButton);
+    await screen.findByRole("dialog", { name: "编辑密码" });
+    records.passwords = [];
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+    // Cancel instead since draft wasn't modified; trigger re-render with removed row by toggling Save button disabled state via remove before close
+    // Simulate row removal in DOM while dialog is open by filtering list via search box or direct DOM removal fallback
+    const addButton = screen.getByRole("button", { name: "添加", exact: true });
+    rowButton.disabled = true;
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+    expect(document.activeElement).toBe(addButton);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

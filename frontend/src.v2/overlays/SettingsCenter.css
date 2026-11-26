@@ -44,7 +44,8 @@
 
 .settings-workspace.settings-center[hidden], .settings-tab-pane[hidden] { display: none; }
 .settings-tab-pane { display: grid; gap: 40px; min-width: 0; }
-.settings-search-results { display: grid; gap: 1px; }
+.settings-search-results { display: flex; flex-direction: column; gap: 1px; width: 100%; min-width: 0; flex: 0 0 auto; }
+.settings-center .settings-search-result { width: 100%; flex: 0 0 auto; justify-content: flex-start; }
 .settings-center .settings-search-result[aria-current="page"] { background: transparent !important; }
 .settings-center .settings-search-result:hover,
 .settings-center .settings-search-result:focus-visible,
@@ -2113,6 +2114,22 @@
     touch-action: pan-x;
   }
 
+  .settings-center-tabs[data-search-active="true"] {
+    flex-direction: column;
+    align-items: stretch;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior-block: contain;
+    scroll-padding-inline: 0;
+    scroll-snap-type: none;
+    touch-action: pan-y;
+  }
+
+  .settings-center-tabs[data-search-active="true"] .settings-search-results {
+    width: 100%;
+    flex: 0 0 auto;
+  }
+
   .settings-nav-group {
     display: contents;
   }
@@ -2121,12 +2138,18 @@
     display: none;
   }
 
-  .settings-center-tab {
+  .settings-center-tab:not(.settings-search-result) {
     width: auto;
     flex: 0 0 auto;
     justify-content: center;
     padding: 0 12px;
     scroll-snap-align: center;
+  }
+
+  .settings-center .settings-center-tabs[data-search-active="true"] .settings-search-result-detailed {
+    height: auto;
+    min-height: 44px;
+    padding: 4px 8px;
   }
 
   .settings-center-main {

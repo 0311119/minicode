@@ -72,7 +72,7 @@ function restoreFocus(target: HTMLElement | null | undefined): boolean {
  * return <div ref={containerRef} tabIndex={-1}>...</div>
  * ```
  */
-export function useFocusTrap(isActive: boolean, fallbackFocusRef?: RefObject<HTMLElement>) {
+export function useFocusTrap(isActive: boolean, fallbackFocusRef?: RefObject<HTMLElement | null>) {
   const containerRef = useRef<HTMLDivElement>(null);
   const previouslyFocusedRef = useRef<HTMLElement | null>(null);
   // A child with autoFocus takes focus while the trap commits, before its
@@ -211,6 +211,7 @@ export function useEscapeKey(callback: () => void, isActive = true, scopeRef?: R
     if (!isActive) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const trap = activeFocusTraps.at(-1);
       const ownsEscape = !scopeRef || (trap ? trap === scopeRef.current
         : Boolean(scopeRef.current?.contains(e.target as Node)) || e.target === document.body || e.target === document);

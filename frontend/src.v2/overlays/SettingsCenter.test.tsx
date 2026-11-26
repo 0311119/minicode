@@ -2999,4 +2999,75 @@ it("waits for fresh inventory when returning after installing a plugin in the di
   await act(async () => release(Response.json({plugins: [{id: "new@local", name: "new", path: "/plugins/new", enabled: true}]})));
   expect(useAppStore.getState().settingsTab).toBe("plugins");
   expect(await screen.findByRole("button", {name: "已安装插件"})).toBeTruthy();
+  cleanup();
+});
+
+describe("SettingsCenter search IME Escape and narrow layout", () => {
+  beforeEach(() => {
+    cleanup();
+    useAppStore.setState({ settingsOpen: true, settingsTab: "general" });
+  });
+  afterEach(() => {
+    cleanup();
+    useAppStore.setState({ settingsOpen: false, settingsTab: "general" });
+  });
+
+  it("keeps SettingsCenter open and retains search state when IME composition dispatches Escape or Enter, then clears and closes on plain Escape", async () => {
+    const view = render(<SettingsCenter />);
+    const searchbox = await within(view.container).findByRole("searchbox", { name: "搜索设置" }) as HTMLInputElement;
+    fireEvent.change(searchbox, { target: { value: "麦克风" } });
+    fireEvent.keyDown(searchbox, { key: "ArrowDown" });
+    const initialHighlighted = view.container.querySelectorAll(".settings-search-result[data-highlighted]");
+    expect(initialHighlighted.length).toBe(1);
+
+    const composingEscape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true, isComposing: true });
+    searchbox.dispatchEvent(composingEscape);
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+    expect(searchbox.value).toBe("麦克风");
+    expect(view.container.querySelectorAll(".settings-search-result[data-highlighted]").length).toBe(1);
+
+    const ime229Escape = new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true, cancelable: true });
+    searchbox.dispatchEvent(ime229Escape);
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+    expect(searchbox.value).toBe("麦克风");
+
+    const composingEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, isComposing: true });
+    searchbox.dispatchEvent(composingEnter);
+    expect(useAppStore.getState().settingsTab).toBe("general");
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+
+    fireEvent.keyDown(searchbox, { key: "Escape" });
+    expect(searchbox.value).toBe("");
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+
+    const plainEscape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    searchbox.dispatchEvent(plainEscape);
+    expect(useAppStore.getState().settingsOpen).toBe(false);
+  });
+
+  it("marks active search state on settings navigation and defines vertical non-overlapping narrow search CSS", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const css = readFileSync(resolve(process.cwd(), "src.v2/overlays/SettingsCenter.css"), "utf8");
+
+    expect(css).toMatch(/\.settings-search-results\s*\{[^}]*display:\s*flex;\s*flex-direction:\s*column;[^}]*width:\s*100%;/s);
+    expect(css).toMatch(/@media\s*\(max-width:\s*760px\)[\s\S]*\.settings-center-tabs\[data-search-active="true"\]\s*\{[^}]*flex-direction:\s*column;[^}]*overflow-y:\s*auto;/s);
+    expect(css).toMatch(/@media\s*\(max-width:\s*760px\)[\s\S]*\.settings-center-tab:not\(\.settings-search-result\)/s);
+    expect(css).toMatch(/@media\s*\(max-width:\s*760px\)[\s\S]*\.settings-center\s+\.settings-center-tabs\[data-search-active="true"\]\s+\.settings-search-result-detailed\s*\{[^}]*height:\s*auto;[^}]*min-height:\s*44px;/s);
+
+    const view = render(<SettingsCenter />);
+    const nav = await within(view.container).findByRole("navigation", { name: "设置分类" });
+    expect(nav.getAttribute("data-search-active")).toBeNull();
+
+    const searchbox = within(view.container).getByRole("searchbox", { name: "搜索设置" }) as HTMLInputElement;
+    fireEvent.change(searchbox, { target: { value: "模型" } });
+    expect(nav.getAttribute("data-search-active")).toBe("true");
+    const detailedResults = nav.querySelectorAll(".settings-search-result-detailed");
+    expect(detailedResults.length).toBeGreaterThan(1);
+    expect(detailedResults[0].querySelector(".settings-center-tab-label")?.textContent).toBeTruthy();
+    expect(detailedResults[0].querySelector(".settings-search-result-panel")?.textContent).toBeTruthy();
+
+    fireEvent.change(searchbox, { target: { value: "" } });
+    expect(nav.getAttribute("data-search-active")).toBeNull();
+  });
 });

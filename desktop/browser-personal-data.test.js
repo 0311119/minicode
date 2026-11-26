@@ -84,6 +84,25 @@ test("autofill choices and resolution consume the saved enable settings", t => {
   assert.deepEqual(reopen().listContacts(), []);
 });
 
+test("contact persistence rejects malformed non-empty emails on add and edit without mutating storage", t => {
+  const { store, filePath, reopen } = fixture(t);
+  store.saveContact(contact);
+  const existing = store.listContacts()[0];
+  const baselineDisk = fs.readFileSync(filePath, "utf8");
+
+  assert.throws(() => store.saveContact({ ...contact, id: "", fullName: "Bad Add", email: "not-an-email" }), /valid email address/);
+  assert.throws(() => store.saveContact({ ...existing, email: "bad@host@double" }), /valid email address/);
+  assert.equal(fs.readFileSync(filePath, "utf8"), baselineDisk);
+  assert.equal(reopen().listContacts().length, 1);
+  assert.equal(reopen().listContacts()[0].email, contact.email);
+
+  // Empty email with another contact field remains allowed, and valid email saves normally.
+  store.saveContact({ ...existing, email: "" });
+  assert.equal(reopen().listContacts()[0].email, "");
+  store.saveContact({ ...existing, email: "r59@example.invalid" });
+  assert.equal(reopen().listContacts()[0].email, "r59@example.invalid");
+});
+
 test("unavailable or plaintext OS storage never writes a personal-data file", t => {
   for (const settings of [{ isEncryptionAvailable: () => false }, { getSelectedStorageBackend: () => "basic_text" }]) {
     const { store, filePath } = fixture(t, settings);

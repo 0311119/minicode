@@ -54,6 +54,7 @@
   "该已保存密码已不存在，请刷新列表后重试。": "This saved password no longer exists. Refresh the list and try again.",
   "该联系信息已不存在，请刷新列表后重试。": "This contact record no longer exists. Refresh the list and try again.",
   "请至少填写一项联系信息。": "Enter at least one contact field.",
+  "请输入有效的电子邮箱地址。": "Enter a valid email address.",
   "联系信息字段格式无效。": "Contact fields must contain text.",
   "未能保存更改：{detail}": "Changes could not be saved: {detail}",
   "未能保存更改，请稍后重试。": "Changes could not be saved. Please try again later.",

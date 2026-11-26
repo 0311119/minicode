@@ -359,7 +359,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
           {settingsQuery.length > 0 && <button type="button" className="settings-search-clear" aria-label={tr("清除搜索")}
             onClick={() => { settingsSearchRef.current!.focus(); clearSettingsSearch(); }}><XmarkCircleFill size={16} aria-hidden="true" /></button>}
         </div>
-        <nav className="settings-center-tabs" aria-label={tr("设置分类")} onKeyDown={event => {
+        <nav className="settings-center-tabs" data-search-active={normalizedSettingsQuery ? "true" : undefined} aria-label={tr("设置分类")} onKeyDown={event => {
           if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
           const current = (event.target as Element).closest<HTMLButtonElement>("button[data-settings-panel]");
           if (!current) return;

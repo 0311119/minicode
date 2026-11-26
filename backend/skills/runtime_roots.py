@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
+import contextlib
 from pathlib import Path
 import threading
 
@@ -16,6 +17,7 @@ class RuntimeSkillRoots:
         self._owner_watched_roots: dict[str, tuple[Path, ...]] = {}
         self._owner_covered_parents: dict[str, Path] = {}
         self._scheduled_paths: tuple[Path, ...] = ()
+        self._watches: dict[Path, object] = {}
         self.revision = 0
         self._on_changed = on_changed
         self._throttle_seconds = throttle_seconds
@@ -86,20 +88,57 @@ class RuntimeSkillRoots:
                     scheduled.append(path)
         return tuple(scheduled)
 
-    def _rebuild_observer(self, *, force: bool = False) -> None:
+    def _is_watch_alive(self, watch) -> bool:
+        observer = self._observer
+        if observer is None or watch is None or not observer.is_alive():
+            return False
+        emitter_map = getattr(observer, "_emitter_for_watch", None)
+        if not isinstance(emitter_map, dict):
+            return True
+        emitter = emitter_map.get(watch)
+        if emitter is None or not emitter.is_alive():
+            return False
+        stopped_event = getattr(emitter, "stopped_event", None)
+        if stopped_event is not None and stopped_event.is_set():
+            return False
+        return True
+
+    def _on_watch_event(self, invalidated_paths: Iterable[Path] = ()) -> None:
+        if self._closed:
+            return
+        self._rebuild_observer(invalidated_paths=invalidated_paths)
+        self._changed()
+
+    def _rebuild_observer(self, *, force: bool = False, invalidated_paths: Iterable[Path] = ()) -> None:
         if self._closed:
             return
         targets = self._desired_schedule_paths()
-        if not force and targets == self._scheduled_paths:
-            return
-        self._scheduled_paths = targets
         if not targets:
             if self._observer is not None:
                 self._observer.unschedule_all()
+            self._watches.clear()
+            self._scheduled_paths = ()
             return
+
+        invalidated = set(invalidated_paths)
+        desired_set = set(targets)
+        keep: dict[Path, object] = {}
+        stale_watches: list[object] = []
+        dead_same_path_watches: list[object] = []
+        for path, watch in self._watches.items():
+            if path not in desired_set:
+                stale_watches.append(watch)
+            elif force or path in invalidated or not path.is_dir() or not self._is_watch_alive(watch):
+                dead_same_path_watches.append(watch)
+            else:
+                keep[path] = watch
+
+        to_schedule = [path for path in targets if path not in keep]
+        if not force and not stale_watches and not dead_same_path_watches and not to_schedule and targets == self._scheduled_paths:
+            return
+
         if self._observer is None:
             self._observer = Observer()
-        self._observer.unschedule_all()
         owner = self
 
         class Handler(FileSystemEventHandler):
@@ -111,16 +150,47 @@ class RuntimeSkillRoots:
                     paths.append(owner._normalize_path(event.dest_path))
                 watched_roots = owner._all_watched_roots()
                 is_dir = bool(getattr(event, "is_directory", False))
-                if any(
+                matches = any(
                     owner._path_matches_roots(path, watched_roots, is_directory=is_dir, event_type=event.event_type)
                     for path in paths
-                ):
-                    owner._loop.call_soon_threadsafe(owner._changed)
+                )
+                src_path = paths[0]
+                root_invalidated = (
+                    event.event_type in {"deleted", "moved"}
+                    and any(src_path == scheduled or scheduled.is_relative_to(src_path) for scheduled in owner._scheduled_paths)
+                )
+                if matches or root_invalidated:
+                    invalidation = (src_path,) if root_invalidated else ()
+                    owner._loop.call_soon_threadsafe(owner._on_watch_event, invalidation)
 
-        for path in targets:
-            self._observer.schedule(Handler(), str(path), recursive=True)
+        if force and stale_watches and not keep:
+            self._observer.unschedule_all()
+            stale_watches.clear()
+            dead_same_path_watches.clear()
+
+        for watch in dead_same_path_watches:
+            with contextlib.suppress(KeyError, RuntimeError):
+                self._observer.unschedule(watch)
+
+        for path in to_schedule:
+            try:
+                keep[path] = self._observer.schedule(Handler(), str(path), recursive=True)
+            except OSError:
+                fallback = path.parent
+                while not fallback.is_dir() and fallback.parent != fallback:
+                    fallback = fallback.parent
+                if fallback.is_dir() and fallback not in keep:
+                    keep[fallback] = self._observer.schedule(Handler(), str(fallback), recursive=True)
+
         if not self._observer.is_alive():
             self._observer.start()
+
+        for watch in stale_watches:
+            with contextlib.suppress(KeyError, RuntimeError):
+                self._observer.unschedule(watch)
+
+        self._watches = keep
+        self._scheduled_paths = tuple(path for path in targets if path in keep)
 
     def set_watched_roots(
         self,
@@ -182,11 +252,11 @@ class RuntimeSkillRoots:
         )
         if not self._path_matches_roots(normalized, roots, is_directory=resolved_is_dir, event_type=event_type):
             return False
-        self._rebuild_observer()
+        invalidation = (normalized,) if event_type in {"deleted", "moved"} else ()
         if threading.get_ident() == self._loop_thread_id:
-            self._changed()
+            self._on_watch_event(invalidation)
         else:
-            self._loop.call_soon_threadsafe(self._changed)
+            self._loop.call_soon_threadsafe(self._on_watch_event, invalidation)
         return True
 
     async def set_extra_roots(self, values: list[str]) -> None:
@@ -224,6 +294,7 @@ class RuntimeSkillRoots:
         self._dirty = False
         self._owner_watched_roots.clear()
         self._owner_covered_parents.clear()
+        self._watches.clear()
         self._scheduled_paths = ()
         if self._pending is not None:
             self._pending.cancel()
