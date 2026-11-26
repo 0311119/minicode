@@ -2,7 +2,7 @@
  * aura.css — brand expression layer.
  *
  * Neutral surfaces and the grey interaction accents stay in tokens.css. This
- * file owns the warm brand colors, particle surfaces, glass popups and the
+ * file owns the warm brand colors, glass popups and the
  * glow that marks focus and live output.
  */
 
@@ -22,25 +22,6 @@
   --brand-iris: oklch(0.56 0.18 295);
   --brand-glow: color-mix(in oklch, var(--brand-ember) 34%, transparent);
   --brand-wash: color-mix(in oklch, var(--brand-ember) 11%, transparent);
-}
-
-/* ── Particles ─────────────────────────────────────────── */
-
-.mc-particles[data-variant="wave"] {
-  display: inline-block;
-  flex: 0 0 auto;
-  width: 72px;
-  height: 22px;
-  vertical-align: middle;
-}
-
-.assistant-cell-wrap > .mc-particles[data-variant="wave"] {
-  display: block;
-  margin-top: 6px;
-}
-
-.agent-loop-timeline-group-title > .mc-particles[data-variant="wave"] {
-  margin-left: 2px;
 }
 
 /* ── Home hero ─────────────────────────────────────────── */

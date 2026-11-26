@@ -1,8 +1,69 @@
 /** Shared Markdown projection helpers. */
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { parse as parseHtml } from "node-html-parser";
 import type { Root, RootContent } from "mdast";
 
 export { fromMarkdown };
+
+/** Matches the local assistant's nR4O.V HTML-details preprocessing. */
+export const preprocessMarkdownHtmlDetails = (value: string): string => {
+  if (!/<details(?:\s+open)?>/i.test(value) || !/<\/details>/i.test(value)) return value;
+
+  const pending = /`|~~~| {4}|\t/.test(value)
+    ? [...fromMarkdown(value, {
+      extensions: [{ disable: { null: ["htmlFlow", "htmlText"] } }],
+    }).children]
+    : [];
+  const codeRanges: Array<{ start: number; end: number }> = [];
+  for (const node of pending) {
+    if (node.type === "code" || node.type === "inlineCode") {
+      const start = node.position?.start.offset;
+      const end = node.position?.end.offset;
+      if (start != null && end != null) codeRanges.push({ start, end });
+    } else if ("children" in node) {
+      pending.push(...node.children);
+    }
+  }
+
+  let masked = "";
+  let offset = 0;
+  for (const { start, end } of codeRanges.sort((left, right) => left.start - right.start)) {
+    masked += value.slice(offset, start) + value.slice(start, end).replace(/[^\r\n]/g, " ");
+    offset = end;
+  }
+  masked += value.slice(offset);
+  masked = masked.replace(/<\x21--[\s\S]*?(?:--\x3e|$)/g, comment => comment.replace(/[^\r\n]/g, " "));
+
+  let result = "";
+  let consumed = 0;
+  for (const match of masked.matchAll(/<details(\s+open)?>([\s\S]*?)<\/details>/gi)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    const lineStart = value.lastIndexOf("\n", start - 1) + 1;
+    if (!/^ {0,3}$/.test(value.slice(lineStart, start))) continue;
+
+    const source = value.slice(start, end);
+    const details = /^<details(\s+open)?>([\s\S]*)<\/details>$/i.exec(source);
+    if (details == null || /<details(?:\s+open)?>/i.test(match[2] ?? "")) continue;
+
+    const summaryMatch = (details[2] ?? "").match(/^\s*<summary>([\s\S]*?)<\/summary>([\s\S]*)$/i);
+    let replacement = source;
+    if (summaryMatch != null) {
+      const summarySource = summaryMatch[1] ?? "";
+      const summary = (summarySource.includes("<") ? parseHtml(summarySource).innerText : summarySource)
+        .replace(/\s+/g, " ").trim();
+      if (summary.length > 0) {
+        const body = (summaryMatch[2] ?? "").replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "");
+        const attributes = [`summary=${JSON.stringify(summary)}`];
+        if (details[1] != null) attributes.push("open=\"true\"");
+        replacement = `:::github-details{${attributes.join(" ")}}\n${body}\n:::`;
+      }
+    }
+    result += value.slice(consumed, start) + replacement;
+    consumed = end;
+  }
+  return result + value.slice(consumed);
+};
 
 export const CITATION_MARKER_RE = /(?<![A-Za-z0-9_])\[\d{1,3}\](?=([\s，。！？；：、,.!?;:)）\[]|$))/g;
 

@@ -3057,6 +3057,7 @@ button.diff-cell-file-path:hover {
   background: transparent;
   vertical-align: top;
   white-space: normal;
+  overflow-wrap: break-word;
   word-break: normal;
 }
 

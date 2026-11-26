@@ -36,7 +36,7 @@ it.each(["\n```\n", "\n```", ""])("retains measured fence nodes when the stream 
   expect(view.container.querySelector(".code-block-wrapper")).toBe(frame);
   expect(view.container.querySelector("pre")).toBe(pre);
   expect([...view.container.querySelectorAll(".code-line-group")]).toEqual(groups);
-  await waitFor(() => expect([...view.container.querySelectorAll("code span[style]")].some(span => span.textContent?.trim() === "const")).toBe(true));
+  await waitFor(() => expect([...view.container.querySelectorAll("code .hljs-keyword")].some(span => span.textContent?.trim() === "const")).toBe(true));
   expect(groups[0].style.getPropertyValue("--markdown-block-height")).toBe("1408px");
   expect(view.container.querySelector(".code-block-wrapper")?.getAttribute("data-markdown-copy-text")).toBe(code);
   expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(0);
@@ -47,15 +47,21 @@ it.each(["\n```\n", "\n```", ""])("retains measured fence nodes when the stream 
   }
 });
 
-it("updates an already rendered fence with actual TextMate colors in the same mode while retaining typography and source", async () => {
+it("keeps the native Markdown syntax classes independent of editor theme changes while retaining typography and source", async () => {
   const themes = { ...emptyAppearanceThemes(), dark: { codeThemeId: "github" as const, ...defaultThemePreferences("dark") } };
   useAppStore.setState({ appearanceThemes: themes });
   const code = '// 注释\nconst answer = "<Hello>";';
   const view = render(<CodeThemeHighlighter language="javascript" resolvedTheme="dark">{code}</CodeThemeHighlighter>);
-  const token = () => Array.from(view.container.querySelectorAll('code span[style]')).find(span => span.textContent?.trim() === "const") as HTMLElement;
-  await waitFor(() => expect(token()?.style.color).toBe("rgb(255, 123, 114)"));
+  const token = () => Array.from(view.container.querySelectorAll('code .hljs-keyword')).find(span => span.textContent?.trim() === "const") as HTMLElement;
+  await waitFor(() => expect(token()?.textContent).toBe("const "));
+  const original = token();
+  const markup = view.container.querySelector("code")!.innerHTML;
   act(() => useAppStore.setState({ appearanceThemes: { ...themes, dark: { ...themes.dark, codeThemeId: "dracula" } } }));
-  await waitFor(() => expect(token()?.style.color).toBe("rgb(255, 121, 198)"));
+  expect(token()).toBe(original);
+  expect(view.container.querySelector("code")!.innerHTML).toBe(markup);
+  expect(view.container.querySelector("code span[style]")).toBeNull();
+  expect(view.container.querySelector("pre")?.getAttribute("data-code-highlight")).toBe("markdown");
+  expect(view.container.querySelector("pre")?.getAttribute("data-code-highlight-theme")).toBe("dark");
   expect(view.container.querySelector("pre")!.style.fontFamily).toBe("var(--font-mono)");
   expect(view.container.querySelector("pre")!.style.fontSize).toBe("var(--font-code-size, var(--code-font-size, 12px))");
   expect(view.container.querySelector<HTMLElement>("pre code")!.style.font).toBe("inherit");
@@ -106,4 +112,15 @@ it("synchronizes storage changes from another renderer and keeps explicit wrap m
   });
   expect(styles()).toEqual(["pre", "pre"]);
   expect(view.container.querySelectorAll("code")[0].textContent).toBe(source);
+});
+
+it.each([
+  ["javascript", "/* first\nsecond\nlast */", "hljs-comment"],
+  ["python", 'value = """first\nsecond\nlast"""', "hljs-string"],
+  ["tsrx", 'const value = `first\nsecond\nlast`;', "hljs-string"],
+] as const)("retains %s multiline classification in the rendered source and its exact copy text", async (language, source, scope) => {
+  const view = render(<CodeThemeHighlighter language={language} resolvedTheme="light" isStreaming>{source}</CodeThemeHighlighter>);
+  await waitFor(() => expect(view.container.querySelectorAll(".code-line")[1].querySelector(`.${scope}`)?.textContent).toBe("second"));
+  expect(view.container.querySelector("code")!.textContent).toBe(source);
+  expect(view.container.querySelector("pre")!.getAttribute("data-markdown-copy-text")).toBe(source);
 });

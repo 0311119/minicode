@@ -1,4 +1,3 @@
-import { LiveWave } from "../../components/Particles";
 import { useI18n } from "../../i18n";
 import { AlertTriangle, ChevronDown, ChevronUp, Copy, Download, Image as ImageIcon, LoaderCircle, Maximize2, Quote, RotateCw } from "../../lib/icons";
 import { fileIcon } from "../../lib/file-icons";
@@ -390,7 +389,6 @@ export const AssistantMarkdownCell = memo(function AssistantMarkdownCell({
           </div>
         )}
       </div>
-      {cell.isStreaming && <LiveWave />}
       {afterContent}
       {(sources.length > 0 || (!isTranscriptMode && isSettled)) && (
       <div className="assistant-cell-actions" data-has-sources={sources.length > 0 ? "true" : "false"}>

@@ -193,12 +193,9 @@ describe("ChatPane search shortcuts", () => {
     expect(screen.queryByText("正在打开会话…")).toBeNull();
   });
 
-  it("never mounts home empty-state background particles across theme, motion, and conversation return transitions", async () => {
+  it("never mounts home empty-state background particles across theme, motion, and conversation return transitions", () => {
     const addListenerSpy = vi.spyOn(window, "addEventListener");
     const rafSpy = vi.spyOn(window, "requestAnimationFrame");
-    const Particles = await import("../components/Particles");
-    expect("AmbientField" in Particles).toBe(false);
-    expect(typeof Particles.LiveWave).toBe("function");
 
     const { container } = render(<ChatPane />);
     expect(container.querySelector(".mc-home-aura")).toBeNull();

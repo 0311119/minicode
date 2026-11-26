@@ -135,3 +135,36 @@ it.each([63, 64, 65, 129])("retains real source newlines and half-line selection
   expect(view.container.querySelectorAll(".code-line")).toHaveLength(lines.length);
   expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(0);
 });
+
+it.each([1, 64, 65])("keeps the highlighted prefix DOM and selected text while a %i-line partial fence grows", count => {
+  const prefix = Array.from({ length: count }, (_, index) => index === count - 1 ? 'const partial = "<Hel' : `const value${index} = ${index};`).join("\n");
+  const highlight = (source: string) => source.split("\n").map(line => `<span class="hljs-keyword">${line.replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</span>`);
+  const oldLines = highlight(prefix);
+  const view = render(<pre><code><CodeBlockContent text={prefix} highlightedText={prefix} highlightedLines={oldLines} /></code></pre>);
+  const groups = [...view.container.querySelectorAll<HTMLElement>(".code-line-group")];
+  const original = [...view.container.querySelectorAll(".hljs-keyword")].at(-1)!;
+  const range = document.createRange(); range.selectNodeContents(original);
+  const selection = document.getSelection()!; selection.removeAllRanges(); selection.addRange(range);
+  const expectedSelection = original.textContent;
+  const source = `${prefix}lo>";\n\nconst next = 2;\n`;
+  view.rerender(<pre><code><CodeBlockContent text={source} highlightedText={prefix} highlightedLines={oldLines} /></code></pre>);
+  expect(view.container.querySelectorAll(".hljs-keyword")[count - 1]).toBe(original);
+  expect(selection.toString()).toBe(expectedSelection);
+  expect(view.container.querySelector("code")!.textContent).toBe(source);
+  expect(view.container.querySelector("img,script")).toBeNull();
+  expect([...view.container.querySelectorAll(".code-line-group")].slice(0, groups.length)).toEqual(groups);
+  view.rerender(<pre><code><CodeBlockContent text={source} highlightedText={source} highlightedLines={highlight(source)} /></code></pre>);
+  expect(original.isConnected).toBe(true);
+  expect(selection.toString()).toBe(expectedSelection);
+  expect(view.container.querySelector("code")!.textContent).toBe(source);
+  act(() => { selection.removeAllRanges(); document.dispatchEvent(new Event("selectionchange")); });
+  expect(view.container.querySelector("code")!.textContent).toBe(source);
+  expect(view.container.querySelectorAll(".hljs-keyword")[count - 1].textContent).toBe('const partial = "<Hello>";');
+  expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(0);
+});
+
+it("does not apply a stale highlighter prefix to replacement source", () => {
+  const view = render(<code><CodeBlockContent text="new source" highlightedText="old source" highlightedLines={['<span class="hljs-keyword">old source</span>']} /></code>);
+  expect(view.container.textContent).toBe("new source");
+  expect(view.container.querySelector(".hljs-keyword")).toBeNull();
+});

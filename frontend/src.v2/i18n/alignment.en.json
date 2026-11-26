@@ -64,5 +64,8 @@
   "用 {artifact} 创建新网站": "Create a new site with {artifact}",
   "按 Enter 或点击重新搜索": "Press Enter or click to retry",
   "路径超出当前工作区范围。": "Path is outside the current workspace.",
-  "路径指向目录，请输入文件路径。": "Path points to a directory. Enter a file path."
+  "路径指向目录，请输入文件路径。": "Path points to a directory. Enter a file path.",
+  "未验证的图片": "Unverified image",
+  "从 {host} 加载图片？": "Load image from {host}?",
+  "加载图片会联系此网站。它可能会收到你的 IP 地址和图片 URL 中包含的信息。": "Loading contacts this website. It may receive your IP address and information included in the image URL."
 }

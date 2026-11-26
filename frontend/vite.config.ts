@@ -24,7 +24,7 @@ const configureQuietProxy = (label: string) => (proxy: { on: (event: "error", ha
   });
 };
 
-// Dev-only: index.html ships a strict CSP (script-src 'self') for the packaged
+// Dev-only: index.html ships a strict CSP for the packaged
 // Electron build, but Vite's react-refresh preamble is an inline module script
 // and would be blocked, black-screening the dev renderer. Relax script-src for
 // `vite serve` only; production builds keep the strict policy untouched.
@@ -33,8 +33,8 @@ const devCspRelaxPlugin = {
   apply: "serve" as const,
   transformIndexHtml(html: string): string {
     return html.replace(
-      "script-src 'self';",
-      "script-src 'self' 'unsafe-inline' http://localhost:* http://127.0.0.1:*;",
+      "script-src 'self' 'wasm-unsafe-eval';",
+      "script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' http://localhost:* http://127.0.0.1:*;",
     );
   },
 };

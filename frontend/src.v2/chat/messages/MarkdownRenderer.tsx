@@ -30,6 +30,7 @@ import rehypeKatex from "rehype-katex";
 import katex from "katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import remarkDirective from "remark-directive";
 import "katex/dist/katex.min.css";
 import { fileIcon } from "../../lib/file-icons";
 import { userAttachmentFileIcon } from "../components/user-attachment-icons";
@@ -55,7 +56,7 @@ import type { WorkspaceFileOwner } from "../../stores/types";
 import { isDesktop, openPath, revealPath } from "../../desktop/runtime";
 import { useContextMenu } from "../../components/useContextMenu";
 import { ContextMenu } from "../../components/ContextMenu";
-import { MoreHorizontal } from "../../lib/codex-source-icons";
+import { ChevronRight, MoreHorizontal } from "../../lib/codex-source-icons";
 import { saveBlobFile } from "../../lib/save-blob";
 import { copyText } from "../../lib/clipboard";
 import { openPreferredFile } from "../../lib/open-preferred-target";
@@ -87,6 +88,7 @@ import {
   createMarkdownHeadingIdAssigner,
   decodeMarkdownFragment,
   markdownHeadingSlug,
+  preprocessMarkdownHtmlDetails,
 } from "../../lib/markdown";
 
 interface Props {
@@ -119,6 +121,8 @@ type MarkdownNode = {
   identifier?: string;
   label?: string | null;
   referenceType?: string;
+  name?: string;
+  attributes?: Record<string, string | null | undefined> | null;
   children?: MarkdownNode[];
   data?: { hName?: string; hProperties?: Record<string, unknown>; hChildren?: MarkdownHtmlContent[] };
   position?: { start: { offset?: number; line?: number; column?: number }; end: { offset?: number; line?: number; column?: number } };
@@ -213,6 +217,50 @@ const normalizeFallbackStrongMarkers = () => (tree: MarkdownNode, file: { toStri
     node.children = nextChildren;
   };
 
+  visit(tree);
+};
+
+// nR4O.V emits only github-details. Keep other colon syntax literal rather
+// than turning unrelated Markdown extensions into new controls.
+const normalizeMarkdownDetails = () => (tree: MarkdownNode, file: { toString(): string }) => {
+  const source = file.toString();
+  const visit = (node: MarkdownNode): void => {
+    if (!node.children) return;
+    node.children = node.children.map(child => {
+      if (child.type === "containerDirective" && child.name === "github-details"
+        && typeof child.attributes?.summary === "string" && child.attributes.summary.trim()) {
+        child.data = {
+          hName: "details",
+          hProperties: { "data-md-summary": child.attributes.summary, open: child.attributes.open === "true" },
+        };
+      } else if (child.type?.endsWith("Directive")) {
+        const value = source.slice(child.position?.start.offset ?? 0, child.position?.end.offset ?? 0);
+        return child.type === "textDirective" ? { type: "text", value, position: child.position }
+          : { type: "paragraph", children: [{ type: "text", value, position: child.position }], position: child.position };
+      }
+      visit(child);
+      return child;
+    });
+  };
+  visit(tree);
+};
+
+// Tpzw breaks=true applies to text nodes, leaving code/math/table syntax to
+// its own parser. Existing hard breaks already have their own break nodes.
+const preserveMarkdownSoftBreaks = () => (tree: MarkdownNode) => {
+  const visit = (node: MarkdownNode): void => {
+    if (!node.children) return;
+    node.children = node.children.flatMap(child => {
+      if (child.type === "text" && /[\r\n]/.test(child.value ?? "")) {
+        const lines = child.value!.split(/\r\n|\r|\n/);
+        return lines.flatMap((value, index): MarkdownNode[] => [
+          ...(index ? [{ type: "break" }] : []), ...(value ? [{ type: "text", value }] : []),
+        ]);
+      }
+      visit(child);
+      return [child];
+    });
+  };
   visit(tree);
 };
 
@@ -1125,7 +1173,7 @@ const MarkdownCodeFence = ({ text, language, resolvedTheme, isCodeFenceOpen, all
   if (canonical === "mermaid") return <MermaidBlock chart={text} resolvedTheme={resolvedTheme}
     isCodeFenceOpen={isCodeFenceOpen} allowWideBlocks={allowWideBlocks} />;
   return <CodeBlockFrame text={text} language={canonical ?? language} allowPreview={!isCodeFenceOpen} showCopyButton={!isCodeFenceOpen}>
-    <CodeThemeHighlighter language={canonical ?? "text"} resolvedTheme={resolvedTheme} isStreaming={isCodeFenceOpen}>
+    <CodeThemeHighlighter language={language ? canonical ?? language : undefined} resolvedTheme={resolvedTheme} isStreaming={isCodeFenceOpen}>
       {text}
     </CodeThemeHighlighter>
   </CodeBlockFrame>;
@@ -2601,9 +2649,46 @@ export function renderPromptFileReference(link: { elementKey: string; href: stri
   return <GenericFileReferenceChip key={link.elementKey} target={reference} tooltipText={tooltipText} {...scope}>{label}</GenericFileReferenceChip>;
 }
 
-const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnId: _turnId, sourceThreadId: _sourceThreadId, fileOwner, knownFilePaths: _knownFilePaths, openFileLinksInSidePanel: _openFileLinksInSidePanel, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
+const UnverifiedImageIcon = createSourceIconFactory({
+  "photo-light-28": {"viewBox":"0 0 28 28","body":"<path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M17.6475 7.73242C19.5416 7.73242 21.0778 9.26804 21.0781 11.1621C21.0781 13.0564 19.5418 14.5928 17.6475 14.5928C15.7533 14.5926 14.2178 13.0563 14.2178 11.1621C14.2181 9.26817 15.7535 7.73263 17.6475 7.73242ZM17.6475 9.39258C16.6703 9.39279 15.8782 10.185 15.8779 11.1621C15.8779 12.1395 16.6701 12.9324 17.6475 12.9326C18.625 12.9326 19.418 12.1397 19.418 11.1621C19.4177 10.1848 18.6248 9.39258 17.6475 9.39258Z\" fill=\"currentColor\"/> <path fill-rule=\"evenodd\" clip-rule=\"evenodd\" d=\"M21.2002 3.66992C23.481 3.67003 25.33 5.51902 25.3301 7.7998V20.2002C25.33 22.481 23.481 24.33 21.2002 24.3301H6.7998C4.51902 24.33 2.67003 22.481 2.66992 20.2002V7.7998C2.67003 5.51902 4.51902 3.67003 6.7998 3.66992H21.2002ZM4.33008 16.623L5.93848 15.0146C6.68635 14.267 7.66648 13.8931 8.6466 13.8931C9.62666 13.8931 10.6067 14.2669 11.3545 15.0146L19.0088 22.6699H21.2002C22.5642 22.6698 23.6698 21.5642 23.6699 20.2002V7.7998C23.6698 6.43582 22.5642 5.33018 21.2002 5.33008H6.7998C5.43582 5.33018 4.33018 6.43582 4.33008 7.7998V16.623ZM8.6466 15.5531C8.09133 15.5531 7.53604 15.7649 7.1123 16.1885L4.41797 18.8828L4.33008 18.7949V20.2002C4.33018 21.5642 5.43582 22.6698 6.7998 22.6699H16.6621L10.1807 16.1885C9.75702 15.7649 9.20182 15.5531 8.6466 15.5531Z\" fill=\"currentColor\"/>"},
+})(["photo-light-28"]);
+
+const MarkdownImageConsent = ({ host, src, onClose, onConfirm, trigger }: {
+  host: string; src: string; onClose: () => void; onConfirm: () => void;
+  trigger: React.RefObject<HTMLButtonElement>;
+}) => {
   const { t } = useI18n();
-  const [loadedRemoteUrl, setLoadedRemoteUrl] = useState<string | null>(null);
+  const titleId = useId(), descriptionId = useId();
+  const dialog = useFocusTrap(true, trigger);
+  useEscapeKey(onClose, true, dialog);
+  return createPortal(<div className="md-image-consent-backdrop" onPointerDown={event => {
+    if (event.target === event.currentTarget) onClose();
+  }}>
+    <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} aria-describedby={descriptionId}
+      className="md-image-consent-dialog" tabIndex={-1}>
+      <button type="button" className="md-image-consent-close" aria-label={t("关闭")} onClick={onClose}>
+        <ImageViewCloseIcon size={16} aria-hidden="true" />
+      </button>
+      <form className="md-image-consent-form" onSubmit={event => { event.preventDefault(); onConfirm(); }}>
+        <header className="md-image-consent-heading">
+          <h2 id={titleId}>{t("从 {host} 加载图片？", { host })}</h2>
+          <p id={descriptionId}>{t("加载图片会联系此网站。它可能会收到你的 IP 地址和图片 URL 中包含的信息。")}</p>
+        </header>
+        <div className="md-image-consent-url">{src}</div>
+        <footer className="md-image-consent-actions">
+          <button type="button" data-variant="secondary" onClick={onClose} autoFocus>{t("取消")}</button>
+          <button type="submit" data-variant="primary">{t("加载图片")}</button>
+        </footer>
+      </form>
+    </div>
+  </div>, document.body);
+};
+
+const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, knownFilePaths: _knownFilePaths, openFileLinksInSidePanel: _openFileLinksInSidePanel, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
+  const { t } = useI18n();
+  const [remoteApproval, setRemoteApproval] = useState<{ key: string; approved: boolean } | null>(null);
+  const loadTrigger = useRef<HTMLButtonElement>(null);
+  const fallbackOwner = useAppStore(s => s.conversationId || s.activeConversationDraftId || "");
   const rawSrc = typeof props.src === "string" ? props.src : "";
   const alt = typeof props.alt === "string" ? props.alt : "image";
   const artifactId = artifactIdFromReference(rawSrc);
@@ -2616,7 +2701,12 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
   const remoteSrc = !artifactId && !workspaceLocalImage && isPreviewableHttpUrl(src) ? src : "";
   const remoteImagePolicy = useAppStore((s) => s.remoteImagePolicy);
   const allowedRemoteImageDomains = useAppStore((s) => s.allowedRemoteImageDomains);
-  const allowRemoteImageDomain = useAppStore((s) => s.allowRemoteImageDomain);
+  const resourceKey = JSON.stringify([conversationId ?? fallbackOwner, sourceThreadId ?? "", turnId ?? "", sessionId ?? "", remoteSrc]);
+  const currentResourceKey = useRef(resourceKey);
+  currentResourceKey.current = resourceKey;
+  useEffect(() => {
+    setRemoteApproval(current => current?.key === resourceKey ? current : null);
+  }, [resourceKey]);
   let remoteHostname = "";
   if (remoteSrc) {
     try {
@@ -2626,7 +2716,8 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
     }
   }
   const remoteDomainAllowed = Boolean(remoteHostname) && allowedRemoteImageDomains.includes(remoteHostname);
-  const remoteImageAllowed = remoteImagePolicy === "allow" || remoteDomainAllowed || loadedRemoteUrl === remoteSrc;
+  const remoteImageAllowed = remoteImagePolicy === "allow" || remoteDomainAllowed
+    || (remoteApproval?.key === resourceKey && remoteApproval.approved);
   const previewable = Boolean(src) && (isPreviewableHttpUrl(src) || isInlineImageDataUrl(src) || Boolean(workspaceLocalImage));
 
   if (blockedLocalImage || !src) {
@@ -2644,26 +2735,32 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
 
   if (remoteSrc && (remoteImagePolicy === "block" || !remoteImageAllowed)) {
     const hostname = remoteHostname || t("远程主机");
-    return (
+    const consentOpen = remoteImagePolicy !== "block" && remoteApproval?.key === resourceKey && !remoteApproval.approved;
+    return <>
       <span
-        className="my-2 inline-flex max-w-full flex-col items-start gap-2 rounded-[var(--radius-sm,6px)] border border-[var(--border-subtle)] bg-[var(--surface-soft)] px-3 py-2 text-[var(--text-sm)] text-[var(--text-muted)]"
+        className="md-remote-image-placeholder"
         data-remote-image-placeholder={remoteSrc}
+        data-markdown-copy="exclude"
       >
-        <span>{t("{alt} · 图片来自 {host}", { alt, host: hostname })}</span>
-        {remoteImagePolicy === "block" ? (
-          <span>{t("设置中已禁止加载远程图片。")}</span>
-        ) : (
-          <span className="inline-flex flex-wrap gap-2">
-            <button type="button" className="btn-secondary" onClick={() => setLoadedRemoteUrl(remoteSrc)}>
+        <span className="md-image-consent-prompt">
+          <span className="sr-only">{alt}</span>
+          <UnverifiedImageIcon size={28} aria-hidden="true" />
+          {remoteImagePolicy === "block" ? <span>{t("设置中已禁止加载远程图片。")}</span> : <>
+            <span>{t("未验证的图片")}</span>
+            <button ref={loadTrigger} type="button" className="md-image-load-button" aria-haspopup="dialog"
+              onClick={() => setRemoteApproval({ key: resourceKey, approved: false })}>
               {t("加载图片")}
             </button>
-            <button type="button" className="btn-ghost" onClick={() => allowRemoteImageDomain(hostname)}>
-              {t("本任务允许 {host}", { host: hostname })}
-            </button>
-          </span>
-        )}
+          </>}
+        </span>
       </span>
-    );
+      {consentOpen && <MarkdownImageConsent host={hostname} src={remoteSrc} trigger={loadTrigger}
+        onClose={() => setRemoteApproval(null)} onConfirm={() => {
+          if (currentResourceKey.current === resourceKey && useAppStore.getState().remoteImagePolicy !== "block") {
+            setRemoteApproval({ key: resourceKey, approved: true });
+          }
+        }} />}
+    </>;
   }
 
   const openPreview = () => {
@@ -2932,7 +3029,20 @@ const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownP
     const className = `md-heading${props.className ? ` ${props.className}` : ""}`;
     return <Tag {...props} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
   };
+const MarkdownDetails = ({ node: _node, children, open, "data-md-summary": summary, ...props }:
+  MarkdownElementProps<React.DetailsHTMLAttributes<HTMLDetailsElement>> & { "data-md-summary"?: string }) => {
+  const resources = useContext(MarkdownResourceContext);
+  const owner = JSON.stringify([resources.conversationId, resources.sourceThreadId, resources.turnId]);
+  return <details {...props} key={owner} open={open} className="md-details">
+    <summary className="md-details-summary">
+      <ChevronRight size={16} className="md-details-chevron" aria-hidden="false" />{summary}
+    </summary>
+    <div className="md-details-content">{children}</div>
+  </details>;
+};
+
 const markdownComponents: MarkdownComponents = {
+  details: MarkdownDetails,
   code({ className, children, node, "data-code-fence-open": fenceOpen, "data-code-block": codeBlock }: MarkdownCodeProps) {
     const { resolvedTheme, streamingTail, allowWideBlocks } = useContext(MarkdownRenderContext)!;
     const resourceScope = useContext(MarkdownResourceContext);
@@ -3094,7 +3204,7 @@ const markdownComponents: MarkdownComponents = {
   h6: heading(6),
   img: ({ node: _node, ...props }: MarkdownElementProps<React.ImgHTMLAttributes<HTMLImageElement>>) => {
     const resourceScope = useContext(MarkdownResourceContext);
-    return <MarkdownImage {...props} workspaceRoot={resourceScope.workspaceRoot} documentDirectory={resourceScope.documentDirectory} conversationId={resourceScope.conversationId} fileOwner={resourceScope.fileOwner} />;
+    return <MarkdownImage {...props} {...resourceScope} />;
   },
   div: ({ node: _node, "data-minicode-visualization": id, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLDivElement>> & { "data-minicode-visualization"?: string }) =>
     id ? <OrdinaryVisualizationElement id={id} /> : <div {...props} />,
@@ -3104,9 +3214,12 @@ const markdownComponents: MarkdownComponents = {
 
 const remarkPlugins: MarkdownRemarkPlugins = [
   [remarkGfm, { singleTilde: false }],
+  remarkDirective,
+  normalizeMarkdownDetails,
   preserveTaskListLabels,
   remarkCodexMath,
   normalizeFallbackStrongMarkers,
+  preserveMarkdownSoftBreaks,
 ];
 
 const rehypePlugins: MarkdownRehypePlugins = [
@@ -3155,6 +3268,7 @@ const markdownCodeRanges = (value: string): { start: number; end: number }[] => 
 const mayContainMarkdownCode = (value: string): boolean => /[`~]|(?:^|\n)[ \t]*(?: {4}|\t)/.test(value);
 
 const normalizeMarkdownSource = (value: string): string => {
+  value = preprocessMarkdownHtmlDetails(value);
   if (!value.includes("\\")) return value;
   const codeRanges = mayContainMarkdownCode(value) ? markdownCodeRanges(value) : [];
   // Rewrite the destination as a whole so code-formatted link labels remain

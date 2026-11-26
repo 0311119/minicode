@@ -8,9 +8,6 @@ vi.mock("../src.v2/lib/code-highlighting-worker-client", () => ({
     (await import("../src.v2/lib/code-highlighting")).highlightCode(...args),
 }));
 
-// JSDOM has no canvas 2D context; particle drawing is verified in a real renderer.
-vi.mock("../src.v2/components/ParticleCanvas", () => ({ default: () => null }));
-
 // JSDOM has no layout observer. Geometry/lifetime specs install their own
 // callbacks; other UI specs still need the browser API at shared primitives.
 // This shared setup also runs for Node-only store and projection specs.

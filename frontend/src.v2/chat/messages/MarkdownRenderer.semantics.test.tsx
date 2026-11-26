@@ -61,11 +61,12 @@ describe.each([false, true])("Markdown semantics, streaming=%s", (isStreaming) =
     { name: "even opening backslashes", content: String.raw`前\\**加粗。**后`, text: String.raw`前\加粗。后`, strong: ["加粗。"] },
     { name: "escaped closing marker", content: String.raw`前**加粗。\**后`, text: "前**加粗。**后", strong: [] },
     { name: "even closing backslashes", content: String.raw`前**加粗。\\**后`, text: String.raw`前加粗。\后`, strong: ["加粗。\\"] },
-    { name: "entity and CRLF prefix", content: "AT&amp;T \\!\r\n前**加粗。**后 &ast;&ast;entity&ast;&ast;", text: "AT&T !\r\n前加粗。后 **entity**", strong: ["加粗。"] },
+    { name: "entity and CRLF prefix", content: "AT&amp;T \\!\r\n前**加粗。**后 &ast;&ast;entity&ast;&ast;", text: "AT&T !\n前加粗。后 **entity**", strong: ["加粗。"] },
   ])("preserves fallback boundary semantics for $name", ({ content, text, strong }) => {
     const view = render(<MarkdownRenderer content={content} isStreaming={isStreaming} />);
     expect(view.container.textContent).toBe(text);
     expect([...view.container.querySelectorAll("strong")].map((node) => node.textContent)).toEqual(strong);
+    if (content.includes("\r\n")) expect(view.container.querySelectorAll("p br")).toHaveLength(1);
   });
 
   it("renders a hard line break in a single paragraph", () => {

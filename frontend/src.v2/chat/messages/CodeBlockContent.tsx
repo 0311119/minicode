@@ -5,10 +5,12 @@ import { useMeasuredMarkdownBlock } from "./useMeasuredMarkdownBlock";
 
 const LINES_PER_CHUNK = 64;
 
-const CodeLines = memo(({ text, html, trailingNewline, reveal }: { text: string; html?: string; trailingNewline: boolean; reveal: boolean }) => {
+const HighlightedHtml = memo(({ html }: { html: string }) => <span dangerouslySetInnerHTML={{ __html: html }} />);
+
+const CodeLines = memo(({ text, html, highlightedText, trailingNewline, reveal }: { text: string; html?: string; highlightedText?: string; trailingNewline: boolean; reveal: boolean }) => {
   const ref = useMeasuredMarkdownBlock<HTMLSpanElement>();
   const [skipped, setSkipped] = useState(false);
-  const [visibleHtml, setVisibleHtml] = useState(html);
+  const [visibleHighlight, setVisibleHighlight] = useState(html === undefined ? undefined : { text: highlightedText ?? text, html });
   useEffect(() => {
     const element = ref.current!;
     const visibilityChanged = (event: Event) => setSkipped((event as ContentVisibilityAutoStateChangeEvent).skipped);
@@ -19,28 +21,30 @@ const CodeLines = memo(({ text, html, trailingNewline, reveal }: { text: string;
   // literal source available to selection/search without building token DOM.
   // A rendered group retains its colors when it leaves the viewport.
   useLayoutEffect(() => {
-    if (visibleHtml === html || skipped && !reveal && html !== undefined) return;
+    if (visibleHighlight?.html === html && visibleHighlight?.text === highlightedText || skipped && !reveal && html !== undefined) return;
     const element = ref.current!;
     const applyHighlight = () => {
       const selection = element.ownerDocument.getSelection();
       if (html !== undefined && selection && !selection.isCollapsed && selection.getRangeAt(0).intersectsNode(element)) return;
-      setVisibleHtml(html);
+      setVisibleHighlight(html === undefined ? undefined : { text: highlightedText ?? text, html });
     };
     applyHighlight();
     element.ownerDocument.addEventListener("selectionchange", applyHighlight);
     return () => element.ownerDocument.removeEventListener("selectionchange", applyHighlight);
-  }, [html, visibleHtml, skipped, reveal, ref]);
-  return visibleHtml !== undefined
-    ? <span ref={ref} className="code-line-group block md-measured-block" dangerouslySetInnerHTML={{ __html: visibleHtml }} />
-    : <span ref={ref} className="code-line-group block md-measured-block">
-      {text.split("\n").map((line, index, lines) => <span className="code-line block" key={index}>
-        {line}{index < lines.length - 1 || trailingNewline ? "\n" : null}
-      </span>)}
-    </span>;
+  }, [text, html, highlightedText, visibleHighlight, skipped, reveal, ref]);
+  const matching = visibleHighlight && text.startsWith(visibleHighlight.text) ? visibleHighlight : undefined;
+  const coloredLines = matching?.text.split("\n");
+  const markupLines = matching?.html.split("\n");
+  return <span ref={ref} className="code-line-group block md-measured-block">
+    {text.split("\n").map((line, index, lines) => <span className="code-line block" key={index}>
+      {markupLines?.[index] ? <HighlightedHtml html={markupLines[index]} /> : null}
+      {line.slice(coloredLines?.[index]?.length ?? 0)}{index < lines.length - 1 || trailingNewline ? "\n" : null}
+    </span>)}
+  </span>;
 });
 
 /** Completed line groups keep their DOM while an open fence keeps growing. */
-export const CodeBlockContent = ({ text, highlightedLines }: { text: string; highlightedLines?: readonly string[] }) => {
+export const CodeBlockContent = ({ text, highlightedLines, highlightedText = text }: { text: string; highlightedLines?: readonly string[]; highlightedText?: string }) => {
   const searching = useTranscriptSearch();
   const [printing, setPrinting] = useState(false);
   useEffect(() => {
@@ -61,11 +65,15 @@ export const CodeBlockContent = ({ text, highlightedLines }: { text: string; hig
   }, []);
   const lines = text.split("\n");
   const chunks = [];
+  let offset = 0;
+  const compatible = highlightedLines !== undefined && text.startsWith(highlightedText);
   for (let start = 0; start < lines.length; start += LINES_PER_CHUNK) {
-    const html = highlightedLines?.slice(start, start + LINES_PER_CHUNK).map((line, index) =>
-      `<span class="code-line block">${line}${start + index < lines.length - 1 ? "\n" : ""}</span>`).join("");
+    const chunkText = lines.slice(start, start + LINES_PER_CHUNK).join("\n");
+    const prefix = compatible && offset <= highlightedText.length ? highlightedText.slice(offset, offset + chunkText.length) : undefined;
+    const html = prefix === undefined ? undefined : highlightedLines!.slice(start, start + LINES_PER_CHUNK).join("\n");
     chunks.push(<CodeLines key={start} trailingNewline={start + LINES_PER_CHUNK < lines.length}
-      text={lines.slice(start, start + LINES_PER_CHUNK).join("\n")} html={html} reveal={searching || printing} />);
+      text={chunkText} html={html} highlightedText={prefix} reveal={searching || printing} />);
+    offset += chunkText.length + 1;
   }
   return <>{chunks}</>;
 };

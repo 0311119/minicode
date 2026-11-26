@@ -115,6 +115,53 @@ describe("AssistantMarkdownCell sources", () => {
     expect(screen.getByText("北京今天多云。")).toBeTruthy();
   });
 
+  it.each([
+    { theme: "light" as const, reducedMotion: false },
+    { theme: "light" as const, reducedMotion: true },
+    { theme: "dark" as const, reducedMotion: false },
+    { theme: "dark" as const, reducedMotion: true },
+  ])("keeps final text and its after slot free of extra drawing across stream stages, $theme motion=$reducedMotion", async ({ theme, reducedMotion }) => {
+    const previous = useAppStore.getState();
+    useAppStore.setState({ resolvedTheme: theme, reducedMotion });
+    const context = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      clearRect() {}, beginPath() {}, arc() {}, fill() {}, setTransform() {},
+      createLinearGradient: () => ({ addColorStop() {} }),
+    } as unknown as CanvasRenderingContext2D);
+    const animation = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    const after = <span className="sr-only" role="status" aria-live="polite" data-testid="reply-after">Response status</span>;
+    const initial = cell({ markdownSource: "First final text", isStreaming: true });
+    const { container, rerender } = render(<AssistantMarkdownCell cell={initial} conversationId="owner-a" afterContent={after} />);
+    try {
+      for (const stage of [
+        initial,
+        cell({ markdownSource: "More final text", isStreaming: true }),
+        cell({ markdownSource: "Finished item text", isStreaming: false }),
+        cell({ markdownSource: "Finished turn text", isStreaming: false, terminalStatus: "completed" }),
+      ]) {
+        rerender(<AssistantMarkdownCell cell={stage} conversationId="owner-a" afterContent={after} />);
+        await act(async () => { await vi.dynamicImportSettled(); });
+        expect(screen.getByText(stage.markdownSource)).toBeTruthy();
+        expect(container.querySelector(".assistant-cell-wrap")?.getAttribute("data-streaming")).toBe(String(Boolean(stage.isStreaming)));
+        expect(container.querySelector(".assistant-cell-content")?.nextElementSibling).toBe(screen.getByTestId("reply-after"));
+        expect(screen.getByRole("status").getAttribute("aria-live")).toBe("polite");
+        expect(container.querySelector("canvas")).toBeNull();
+      }
+      rerender(<AssistantMarkdownCell cell={cell({ id: "owner-b-final", markdownSource: "Other owner final text", isStreaming: true })}
+        conversationId="owner-b" afterContent={after} />);
+      await act(async () => { await vi.dynamicImportSettled(); });
+      expect(screen.getByText("Other owner final text")).toBeTruthy();
+      expect(screen.queryByText("Finished turn text")).toBeNull();
+      expect(container.querySelector(".assistant-cell-wrap")?.getAttribute("data-message-id")).toBe("owner-b-final");
+      expect(container.querySelector("canvas")).toBeNull();
+      expect(context).not.toHaveBeenCalled();
+      expect(animation).not.toHaveBeenCalled();
+    } finally {
+      context.mockRestore();
+      animation.mockRestore();
+      useAppStore.setState({ resolvedTheme: previous.resolvedTheme, reducedMotion: previous.reducedMotion });
+    }
+  });
+
   it("preserves model-authored bare-domain source text without inventing source chips", () => {
     const { container } = render(
       <AssistantMarkdownCell

@@ -128,6 +128,144 @@ afterEach(() => {
   });
 });
 
+describe("native details and soft breaks", () => {
+  it("renders closed and open disclosures with their own Markdown bodies and chevrons", () => {
+    const view = render(<MarkdownRenderer content={'<details>\n<summary>Closed &amp; title</summary>\n\n**Bold body**\n\n- child\n\n</details>\n\n<details open>\n<summary>Open</summary>\n\nVisible body\n\n</details>'} conversationId="owner" />);
+    const details = [...view.container.querySelectorAll("details")];
+    expect(details).toHaveLength(2);
+    expect(details.map(node => node.open)).toEqual([false, true]);
+    expect(details[0].querySelector("summary")?.textContent).toBe("Closed & title");
+    expect(details[0].querySelector(".md-details-chevron")?.getAttribute("aria-hidden")).toBe("false");
+    expect(details[0].querySelector(".md-details-content strong")?.textContent).toBe("Bold body");
+    expect(details[0].querySelector(".md-details-content li")?.textContent).toBe("child");
+    expect(details[1].querySelector(".md-details-content")?.textContent).toContain("Visible body");
+  });
+
+  it("retains a disclosure opened by the browser through streamed tails and resets on owner change", () => {
+    const source = '<details>\n<summary>Stable</summary>\n\nBody\n\n</details>';
+    const view = render(<MarkdownRenderer content={source} isStreaming conversationId="owner-a" turnId="turn-a" />);
+    const node = view.container.querySelector("details")!;
+    node.open = true;
+    for (const content of [source + "\n", source + "\n\nLater paragraph", source + "\n\nLater paragraph grows."]) {
+      view.rerender(<MarkdownRenderer content={content} isStreaming conversationId="owner-a" turnId="turn-a" />);
+      expect(view.container.querySelector("details")).toBe(node);
+      expect(node.open).toBe(true);
+    }
+    view.rerender(<MarkdownRenderer content={source + "\n\nLater paragraph grows."} conversationId="owner-a" turnId="turn-a" />);
+    expect(view.container.querySelector("details")).toBe(node);
+    expect(node.open).toBe(true);
+    view.rerender(<MarkdownRenderer content={source} conversationId="owner-b" turnId="turn-b" />);
+    expect(view.container.querySelector("details")).not.toBe(node);
+    expect(view.container.querySelector("details")?.open).toBe(false);
+  });
+
+  it("converts a streamed disclosure only when its supported closing tag arrives", () => {
+    const source = '<details>\n<summary>Streaming</summary>\n\nBody';
+    const view = render(<MarkdownRenderer content={source} isStreaming />);
+    expect(view.container.querySelector("details")).toBeNull();
+    view.rerender(<MarkdownRenderer content={source + "\n\n</details>"} isStreaming />);
+    expect(view.container.querySelector("summary")?.textContent).toBe("Streaming");
+    expect(view.container.querySelector("details")?.open).toBe(false);
+  });
+
+  it.each([
+    '`<details><summary>Code</summary>body</details>`',
+    '```html\n<details><summary>Code</summary>body</details>\n```',
+    '    <details><summary>Code</summary>body</details>',
+    '<!-- <details><summary>Comment</summary>body</details> -->',
+    '<details><summary>Outer</summary><details><summary>Nested</summary>body</details></details>',
+    '<details><summary> </summary>body</details>',
+    '<details><summary>Incomplete</summary>body',
+    '<u>literal</u> :sparkles: [[note]]',
+  ])("leaves unsupported or masked HTML as content: %s", content => {
+    const view = render(<MarkdownRenderer content={content} />);
+    expect(view.container.querySelector("details, summary, u")).toBeNull();
+    expect(view.container.textContent).not.toBe("");
+  });
+
+  it.each(["\n", "\r\n", "\r"])("preserves single %j soft breaks in paragraphs, quotes and list items", separator => {
+    const view = render(<MarkdownRenderer content={["first", "second", "", "> quote one", "> quote two", "", "- list one", "  list two"].join(separator)} />);
+    expect(view.container.querySelectorAll("p br")).toHaveLength(2);
+    expect(view.container.querySelectorAll("li br")).toHaveLength(1);
+    expect(view.container.querySelectorAll("blockquote")).toHaveLength(1);
+    expect(view.container.querySelectorAll("li")).toHaveLength(1);
+  });
+
+  it("keeps hard breaks, tables and code/math line sources separate from paragraph breaks", () => {
+    const source = 'hard  \nbreak\n\n```text\nfirst\nsecond\n```\n\n$$\na+b\\\\\nc+d\n$$\n\n| A | B |\n| - | - |\n| one | two |';
+    const view = render(<MarkdownRenderer content={source} />);
+    expect(view.container.querySelectorAll("p br")).toHaveLength(1);
+    expect(view.container.querySelector("pre")?.getAttribute("data-markdown-copy-text")).toBe("first\nsecond");
+    expect(view.container.querySelectorAll("pre br, table br, .katex br")).toHaveLength(0);
+    expect(view.container.querySelector(".katex-display")).toBeTruthy();
+    expect(view.container.querySelector("td")?.textContent).toBe("one");
+  });
+});
+
+describe("remote image confirmation", () => {
+  it.each(["cancel", "escape", "close", "outside"])("keeps the image unmounted on %s and restores the load trigger", async action => {
+    const url = "https://assets.example/image.png?owner=one&token=exact#fragment";
+    const view = render(<MarkdownRenderer content={`![chart](${url})`} conversationId="one" turnId="turn" />);
+    const trigger = screen.getByRole("button", { name: "加载图片" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "从 assets.example 加载图片？" });
+    expect(within(dialog).getByText(url)).toBeTruthy();
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" }));
+    if (action === "cancel") fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    if (action === "escape") fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    if (action === "close") fireEvent.click(within(dialog).getByRole("button", { name: "关闭" }));
+    if (action === "outside") fireEvent.pointerDown(document.querySelector(".md-image-consent-backdrop")!);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(view.container.querySelector("img")).toBeNull();
+    await waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it.each(["conversation", "turn", "source-thread", "session", "url"])("revokes a single-image approval on %s change", kind => {
+    const base = { content: "![chart](https://assets.example/one.png)", conversationId: "one", turnId: "turn-one", sourceThreadId: "source-one" };
+    const view = render(<MarkdownRenderer {...base} />);
+    fireEvent.click(screen.getByRole("button", { name: "加载图片" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "加载图片" }));
+    expect(screen.getByRole("img", { name: "chart" }).getAttribute("src")).toBe("https://assets.example/one.png");
+    view.rerender(<MarkdownRenderer {...base} isStreaming />);
+    expect(screen.getByRole("img", { name: "chart" })).toBeTruthy();
+    const changed = { ...base };
+    if (kind === "conversation") changed.conversationId = "two";
+    if (kind === "turn") changed.turnId = "turn-two";
+    if (kind === "source-thread") changed.sourceThreadId = "source-two";
+    if (kind === "session") socketState.sessionId = "session-two";
+    if (kind === "url") changed.content = "![chart](https://assets.example/two.png)";
+    view.rerender(<MarkdownRenderer {...changed} />);
+    expect(screen.queryByRole("img", { name: "chart" })).toBeNull();
+    expect(screen.getByRole("button", { name: "加载图片" }).getAttribute("aria-haspopup")).toBe("dialog");
+  });
+
+  it("discards pending confirmation on URL changes and prevents a captured submit from bypassing block", () => {
+    const view = render(<MarkdownRenderer content="![chart](https://assets.example/one.png)" conversationId="one" />);
+    fireEvent.click(screen.getByRole("button", { name: "加载图片" }));
+    view.rerender(<MarkdownRenderer content="![chart](https://assets.example/two.png)" conversationId="one" />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(view.container.querySelector("img")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "加载图片" }));
+    const submit = within(screen.getByRole("dialog")).getByRole("button", { name: "加载图片" });
+    act(() => useAppStore.setState({ remoteImagePolicy: "block" }));
+    fireEvent.click(submit);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(view.container.querySelector("img")).toBeNull();
+    expect(screen.queryByRole("button", { name: "加载图片" })).toBeNull();
+  });
+
+  it("preserves exact verified domains while block remains authoritative", () => {
+    useAppStore.setState({ allowedRemoteImageDomains: ["assets.example"] });
+    const view = render(<MarkdownRenderer content="![verified](https://assets.example/one.png)\n\n![unverified](https://sub.assets.example/two.png)" />);
+    expect(screen.getByRole("img", { name: "verified" })).toBeTruthy();
+    expect(screen.queryByRole("img", { name: "unverified" })).toBeNull();
+    act(() => useAppStore.setState({ remoteImagePolicy: "block" }));
+    expect(view.container.querySelector("img")).toBeNull();
+  });
+});
+
 describe("MarkdownRenderer", () => {
   it.each(["absolute", "base-relative"] as const)("keeps a projectless file-viewer %s link and local image with its captured execution owner", async location => {
     const base = "C:/tasks", cwd = `${base}/2026-10-25/report`;
@@ -1537,8 +1675,12 @@ describe("MarkdownRenderer", () => {
       render(<MarkdownRenderer content={"![chart](https://assets.example/chart.png)"} />);
 
       expect(screen.queryByRole("img", { name: "chart" })).toBeNull();
-      expect(screen.getByText(/图片来自 assets\.example/)).toBeTruthy();
+      expect(screen.getByText("未验证的图片")).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "加载图片" }));
+      const confirmation = screen.getByRole("dialog", { name: "从 assets.example 加载图片？" });
+      expect(screen.queryByRole("img", { name: "chart" })).toBeNull();
+      expect(within(confirmation).getByText("https://assets.example/chart.png")).toBeTruthy();
+      fireEvent.click(within(confirmation).getByRole("button", { name: "加载图片" }));
       fireEvent.click(screen.getByRole("img", { name: "chart" }));
 
       expect(openSpy).not.toHaveBeenCalled();
@@ -1554,23 +1696,26 @@ describe("MarkdownRenderer", () => {
     const { rerender } = render(<MarkdownRenderer content={"![chart](https://assets.example/a.png)"} />);
 
     fireEvent.click(screen.getByRole("button", { name: "加载图片" }));
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "加载图片" }));
     expect(screen.getByRole("img", { name: "chart" }).getAttribute("src")).toBe("https://assets.example/a.png");
 
     rerender(<MarkdownRenderer content={"![chart](https://cdn.example/b.png)"} />);
 
     expect(screen.queryByRole("img", { name: "chart" })).toBeNull();
-    expect(screen.getByText(/图片来自 cdn\.example/)).toBeTruthy();
+    expect(screen.getByText("未验证的图片")).toBeTruthy();
     expect(screen.getByRole("button", { name: "加载图片" })).toBeTruthy();
   });
 
-  it("allows an exact remote image domain for the current task", () => {
+  it("approves only the confirmed image without introducing a domain approval action", () => {
     render(<MarkdownRenderer content={"![one](https://assets.example/a.png)\n\n![two](https://assets.example/b.png)"} />);
 
-    fireEvent.click(screen.getAllByRole("button", { name: "本任务允许 assets.example" })[0]);
+    expect(screen.queryByRole("button", { name: "本任务允许 assets.example" })).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "加载图片" })[0]);
+    fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "加载图片" }));
 
     expect(screen.getByRole("img", { name: "one" })).toBeTruthy();
-    expect(screen.getByRole("img", { name: "two" })).toBeTruthy();
-    expect(useAppStore.getState().allowedRemoteImageDomains).toEqual(["assets.example"]);
+    expect(screen.queryByRole("img", { name: "two" })).toBeNull();
+    expect(useAppStore.getState().allowedRemoteImageDomains).toEqual([]);
   });
 
   it("honors global allow and block policies", () => {
