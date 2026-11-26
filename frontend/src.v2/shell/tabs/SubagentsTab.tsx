@@ -30,6 +30,7 @@ import {
   sendClientCommandAwaitResult,
 } from "../../protocol/ws-outbox";
 import { useAppStore } from "../../stores";
+import { capabilityFeatureEnabled } from "../../protocol/capabilities";
 import type { ChatMessage, PendingAskUser, SubagentState } from "../../stores/types";
 import { pushToast } from "../../overlays/ToastContainer";
 import "./SubagentsTab.css";
@@ -414,6 +415,8 @@ export const SubagentsTab = () => {
   const askUserQueue = useAppStore((state) => state.askUserQueue);
   const conversationId = useAppStore((state) => state.conversationId);
   const workingDirectory = useAppStore((state) => state.workingDirectory);
+  const runtimeCapabilities = useAppStore((state) => state.runtimeCapabilities);
+  const agentEditorEnabled = capabilityFeatureEnabled(runtimeCapabilities, "agent_editor", true);
   const focusedView = views.find((view) => view.id === focusedAgentId);
   const ownedRequest = requestedAgent?.id === focusedAgentId && requestedAgent.conversationId === conversationId
     && requestedAgent.workspaceRoot === workingDirectory ? requestedAgent : undefined;
@@ -675,6 +678,23 @@ export const SubagentsTab = () => {
 
   return (
     <div className="subagents-tab">
+      {agentEditorEnabled && (
+        <div className="subagents-toolbar">
+          <button
+            type="button"
+            className="subagents-editor-button"
+            aria-label={t("打开智能体编辑器")}
+            onClick={() => {
+              const state = useAppStore.getState();
+              if (capabilityFeatureEnabled(state.runtimeCapabilities, "agent_editor", true) && !state.agentEditorOpen) {
+                state.toggleAgentEditor();
+              }
+            }}
+          >
+            {t("自定义智能体")}
+          </button>
+        </div>
+      )}
       <div className="subagents-groups">
         {groups.map((group) => {
           const items = group.items;

@@ -645,6 +645,27 @@ def _settings_handler(command: str, tab: str) -> SlashHandler:
     return _handler
 
 
+async def _handle_agent_editor(
+    ws: "WebSocketSession", arg: str, attachments: Any
+) -> tuple[bool, str]:
+    _ = arg, attachments
+    from backend.feature_flags import feature_enabled
+
+    if not feature_enabled("agent_editor"):
+        await ws.emit_command_result(
+            "agent-editor",
+            "智能体编辑器功能已禁用。",
+            level="warning",
+        )
+        return True, ""
+    await ws.emit_command_result(
+        "agent-editor",
+        "Opening Agent editor.",
+        data={"ui_action": "open_agent_editor"},
+    )
+    return True, ""
+
+
 async def _handle_compact(
     ws: "WebSocketSession", arg: str, attachments: Any
 ) -> tuple[bool, str]:
@@ -807,6 +828,7 @@ _LOCAL_COMMAND_HANDLERS: dict[str, SlashHandler] = {
     "model": _settings_handler("model", "provider"),
     "mcp": _settings_handler("mcp", "connectors"),
     "plugins": _settings_handler("plugins", "plugins"),
+    "agent-editor": _handle_agent_editor,
     "compact": _handle_compact,
     "goal": _handle_goal,
     "resume": _handle_resume,

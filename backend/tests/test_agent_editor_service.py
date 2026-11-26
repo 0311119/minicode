@@ -460,3 +460,56 @@ def test_agent_request_list_defaults_are_not_shared() -> None:
 
     assert second.tools == []
     assert second.disallowed_tools == []
+
+
+@pytest.mark.asyncio
+async def test_agent_editor_endpoints_and_slash_command_enforce_capability_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import httpx
+    from fastapi import FastAPI
+    from backend.commands.catalog import get_enabled_composer_command_catalog
+    from backend.commands.slash_commands import _handle_agent_editor
+
+    scopes = _configure_scopes(monkeypatch, tmp_path)
+    monkeypatch.setattr(agent_editor, "_active_workspace", lambda workspace_root=None: scopes.workspace)
+    monkeypatch.setenv("MINICODE_FEATURE_AGENT_EDITOR", "1")
+
+    app = FastAPI()
+    app.include_router(routes_agents.router)
+
+    # Enabled: slash catalog includes /agent-editor and execution emits open_agent_editor
+    enabled_catalog = get_enabled_composer_command_catalog(scopes.workspace, resolve_active_workspace=False)
+    assert any(entry["command"] == "agent-editor" for entry in enabled_catalog)
+
+    emitted: list[dict[str, object]] = []
+
+    class _FakeWS:
+        async def emit_command_result(self, command: str, message: str, *, level: str = "info", data=None):
+            emitted.append({"command": command, "message": message, "level": level, "data": data})
+
+    ws = _FakeWS()
+    handled, remainder = await _handle_agent_editor(ws, "", None)
+    assert handled is True and remainder == ""
+    assert emitted[-1]["data"] == {"ui_action": "open_agent_editor"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://agents.test") as client:
+        assert (await client.get("/api/agents")).status_code == 200
+        created = await client.post("/api/agents", json={"name": "gated-role", "prompt": "Help", "location": "user"})
+        assert created.status_code == 200
+        assert (await client.delete("/api/agents/gated-role", params={"source": "user"})).status_code == 200
+
+        # Disabled: catalog hides /agent-editor, slash warns without ui_action, CRUD endpoints return 403
+        monkeypatch.setenv("MINICODE_FEATURE_AGENT_EDITOR", "0")
+        disabled_catalog = get_enabled_composer_command_catalog(scopes.workspace, resolve_active_workspace=False)
+        assert all(entry["command"] != "agent-editor" for entry in disabled_catalog)
+
+        emitted.clear()
+        handled_off, _ = await _handle_agent_editor(ws, "", None)
+        assert handled_off is True
+        assert emitted[-1]["level"] == "warning" and emitted[-1]["data"] is None
+
+        assert (await client.get("/api/agents")).status_code == 403
+        assert (await client.post("/api/agents", json={"name": "blocked-role", "prompt": "No", "location": "user"})).status_code == 403
+        assert (await client.delete("/api/agents/blocked-role", params={"source": "user"})).status_code == 403

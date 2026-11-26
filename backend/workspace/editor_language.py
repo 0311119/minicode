@@ -107,10 +107,19 @@ async def editor_language_lifecycle(request: EditorLanguageLifecycleOperation, *
     return {"action": request.action, "window_instance_id": request.window_instance_id}
 
 
+def _empty_language_result(method: str):
+    if method in {"diagnostics", "completion", "references", "documentSymbol", "formatting"}:
+        return []
+    if method == "rename":
+        return {}
+    return None
+
+
 async def editor_language_request(
     service: WorkspaceService, request: EditorLanguageRequest, *, binding_token: str
 ):
     from backend.lsp.editor import EditorLanguageStateError, editor_language_servers
+    from backend.services.code_navigation_settings import check_code_navigation_enabled
     from backend.workspace.executor_editor import ExecutorEditorService
 
     await authenticate_editor_window(request, binding_token=binding_token)
@@ -140,6 +149,16 @@ async def editor_language_request(
                           "document_id": document.document_id, "model_version": document.model_version})
     path = service.resolve_workspace_path(request.documents[0].path)
     language = documents[0]["language"]
+    enabled, disabled_reason = check_code_navigation_enabled(root, language)
+    if not enabled:
+        payload = {
+            "result": _empty_language_result(request.method),
+            "capabilities": {},
+            "snapshot_revision": request.snapshot_revision,
+            "disabled": True,
+            "disabled_reason": disabled_reason,
+        }
+        return {**payload, **service.identity(path)} if executor else payload
     documents = [
         doc
         for doc in documents

@@ -118,6 +118,7 @@ const PANEL_KINDS = new Set<PanelKind>([
 const SETTINGS_TABS = new Map<string, Parameters<typeof openSettings>[0]>([
   ["general", "general"],
   ["appearance", "appearance"],
+  ["notifications", "notifications"],
   ["personalization", "personalization"],
   ["shortcuts", "shortcuts"],
   ["keyboard", "shortcuts"],
@@ -132,6 +133,10 @@ const SETTINGS_TABS = new Map<string, Parameters<typeof openSettings>[0]>([
   ["computeruse", "computerUse"],
   ["scheduler", "scheduler"],
   ["automations", "scheduler"],
+  ["code-review", "codeReview"],
+  ["codereview", "codeReview"],
+  ["code-navigation", "codeReview"],
+  ["codenavigation", "codeReview"],
   ["workspacegit", "workspaceGit"],
   ["workspace-git", "workspaceGit"],
   ["git", "workspaceGit"],

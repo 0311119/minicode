@@ -66,6 +66,7 @@ from backend.api.routes_github import router as github_router
 from backend.api.routes_official_agents import router as official_agents_router
 from backend.api.routes_official_conversations import router as official_conversations_router
 from backend.api.routes_git_settings import router as git_settings_router
+from backend.api.routes_code_navigation import router as code_navigation_router
 from backend.api.routes_projects import router as projects_router
 from backend.api.routes_thread_metadata import router as thread_metadata_router
 from backend.api.routes_import import router as import_router, start_import_sync, stop_import_sync
@@ -422,6 +423,7 @@ app.include_router(github_router)
 app.include_router(official_agents_router)
 app.include_router(official_conversations_router)
 app.include_router(git_settings_router)
+app.include_router(code_navigation_router)
 app.include_router(projects_router)
 app.include_router(thread_metadata_router)
 app.include_router(import_router)

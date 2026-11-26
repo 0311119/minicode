@@ -8,6 +8,7 @@ import "./ConfigTab.css";
 import { readSettingsAgentConfig as readConfig, updateSettingsAgentConfig as updateConfig, type AgentConfigFields, type AgentConfigSnapshot, type ConfigScope, type WriteField } from "../protocol/agent-config-settings";
 import { currentSettingsHost } from "../protocol/settings-host";
 import { useSettingsHost } from "../hooks/useSettingsHost";
+import { capabilityFeatureEnabled } from "../protocol/capabilities";
 
 export type { AgentConfigFields, AgentConfigSnapshot } from "../protocol/agent-config-settings";
 type Field = keyof AgentConfigFields;
@@ -23,6 +24,8 @@ const pendingConfigWrites = new Map<string, Promise<void>>();
 export function ConfigTab({ active, children }: { active: boolean; children?: ReactNode }) {
   const { t } = useI18n();
   const workspaceRoot = useAppStore(state => state.workingDirectory);
+  const runtimeCapabilities = useAppStore(state => state.runtimeCapabilities);
+  const agentEditorEnabled = capabilityFeatureEnabled(runtimeCapabilities, "agent_editor", true);
   const { hostId } = useSettingsHost(active);
   const configCwd = hostId === "local" && currentSettingsHost().id === "local" ? workspaceRoot || null : null;
   const pageId = JSON.stringify([hostId, configCwd]);
@@ -196,6 +199,34 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
         {choice("model_reasoning_summary", t("推理摘要"), ["auto", "concise", "detailed", "none"])}
       </div>
     </section>
+    {agentEditorEnabled && (
+      <section className="settings-group">
+        <h3 className="settings-group-title">{t("自定义智能体")}</h3>
+        <div className="settings-card">
+          <div className="settings-row">
+            <div className="settings-row-copy">
+              <div className="settings-row-title">{t("智能体编辑器")}</div>
+              <div className="settings-row-description">{t("管理当前项目和用户目录中的自定义子智能体角色配置。")}</div>
+            </div>
+            <div className="settings-row-control">
+              <button
+                type="button"
+                className="settings-action-button"
+                aria-label={t("打开智能体编辑器")}
+                onClick={() => {
+                  const state = useAppStore.getState();
+                  if (capabilityFeatureEnabled(state.runtimeCapabilities, "agent_editor", true) && !state.agentEditorOpen) {
+                    state.toggleAgentEditor();
+                  }
+                }}
+              >
+                {t("管理")}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+    )}
     {children}
   </>;
 }

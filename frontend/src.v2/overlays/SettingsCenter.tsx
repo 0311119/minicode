@@ -1,7 +1,9 @@
 import { useI18n } from "../i18n";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
+  Bell,
   CalendarClock,
+  FileDiff,
   FlaskConical,
   Search,
   X,
@@ -9,7 +11,9 @@ import {
 import { useAppStore } from "../stores";
 import { LeftSidebarResizeHandle, useLeftSidebarResize } from "../shell/useLeftSidebarResize";
 import { XmarkCircleFill } from "../lib/codex-source-icons";
-import { runtime } from "../desktop/runtime";
+import { desktop, isDesktop, runtime } from "../desktop/runtime";
+import { capabilityFeatureEnabled } from "../protocol/capabilities";
+import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { openDictationProviderSettings } from "../lib/dictation-preferences";
 import { openModelsAccounts, consumePendingIntegrationSearch } from "../lib/settings-navigation";
 import { pushToast } from "./ToastContainer";
@@ -35,6 +39,8 @@ import { AppshotsSourceIcon } from "../lib/appshot-source-icons";
 import { useAppshotsAvailability, useAppshotsState } from "../desktop/appshots";
 
 const OpenSourceLicenses = lazy(() => import("./OpenSourceLicenses").then(m => ({ default: memo(m.OpenSourceLicenses) })));
+const NotificationsTab = lazy(() => import("./NotificationsTab").then(m => ({ default: memo(m.NotificationsTab) })));
+const CodeNavigationTab = lazy(() => import("./CodeNavigationTab").then(m => ({ default: memo(m.CodeNavigationTab) })));
 const VoiceSettings = lazy(() => import("./VoiceSettings").then(m => ({ default: memo(m.VoiceSettings) })));
 const AppearanceTab = lazy(() => import("./AppearanceTab").then(m => ({ default: memo(m.AppearanceTab) })));
 const PersonalizationTab = lazy(() => import("./PersonalizationTab").then(m => ({ default: memo(m.PersonalizationTab) })));
@@ -101,6 +107,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const shortcutBindings = useAppStore((s) => s.shortcutBindings);
   const reducedMotion = useAppStore((s) => s.reducedMotion);
   const appMode = useAppStore((s) => s.appMode);
+  const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
+  const { preferences: desktopPreferences } = useDesktopPreferences();
   const { enabled: pluginsEnabled } = usePluginsFeature(settingsOpen);
   const computerUse = useComputerUseSettings(settingsOpen);
   const appshots = useAppshotsState();
@@ -224,17 +232,18 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   }, [activeTab, settingsOpen, reducedMotion]);
 
   const tabs = useMemo(() => [
-    { id: "general" as const, group: tr("个人"), label: tr("常规"), description: tr("设置工作方式、消息跟进、过程展示与内容加载。"), keywords: "permissions composer notifications terminal updates", icon: <SettingsSourceIcon icon="general" /> },
-    { id: "import" as const, group: tr("个人"), label: tr("导入"), description: tr("将其他 AI 应用的设置、项目和聊天导入 MiniCode"), keywords: "Claude Code Cursor", icon: <SettingsSourceIcon icon="import" /> },
-    { id: "appearance" as const, group: tr("个人"), label: tr("外观"), description: tr("选择应用中显示的颜色和字体"), keywords: tr("系统 浅色 深色 紧凑 字号"), icon: <SettingsSourceIcon icon="appearance" /> },
-    { id: "archived" as const, group: tr("个人"), label: tr("已归档的聊天"), description: tr("存放已归档任务及消息，并可恢复到任务列表。"), keywords: tr("会话 消息 恢复 隐藏"), icon: <SettingsSourceIcon icon="archived" /> },
-    { id: "voice" as const, group: tr("个人"), label: tr("语音"), description: tr("设置麦克风与听写服务，录音转成可编辑草稿。"), keywords: tr("听写 录音 转录 麦克风 词汇"), icon: <SettingsSourceIcon icon="voice" /> },
-    { id: "storage" as const, group: tr("个人"), label: tr("存储"), description: tr("管理保存在这台电脑上的聊天和工作树。"), keywords: "disk storage cleanup", icon: <SettingsSourceIcon icon="storage" /> },
-    { id: "config" as const, group: tr("个人"), label: tr("配置"), description: tr("为新聊天配置权限、网络访问和智能体回复。"), keywords: "config model permissions", icon: <SettingsSourceIcon icon="config" /> },
-    { id: "personalization" as const, group: tr("个人"), label: tr("个性化"), description: tr("管理主机记忆与自定义指令。"), keywords: tr("INSTRUCTIONS.md AGENTS.md 摘要 偏好 规则"), icon: <SettingsSourceIcon icon="personalization" /> },
-    { id: "pets" as const, group: tr("个人"), label: tr("Mini 与虚拟宠物"), description: tr("Mini 管理聊天并显示需要关注的事项"), keywords: "mini pets avatar sprite hatch", icon: <SourcePetIcon active={activeTab === "pets"} /> },
-    { id: "shortcuts" as const, group: tr("个人"), label: tr("键盘快捷键"), description: tr("查看当前可用的键盘操作。"), keywords: tr("命令面板 终端 侧栏 发送 换行"), icon: <SettingsSourceIcon icon="shortcuts" /> },
-    { id: "provider" as const, group: tr("个人"), label: tr("模型与账号"), description: tr("配置提供商、接口、认证与默认模型。"), keywords: tr("API 密钥 Base URL 推理 供应商"), icon: <SettingsSourceIcon icon="config" /> },
+    { id: "general" as const, group: tr("settings.nav.group.app"), label: tr("常规"), description: tr("设置工作方式、消息跟进、过程展示与内容加载。"), keywords: "permissions composer terminal updates", icon: <SettingsSourceIcon icon="general" /> },
+    { id: "appearance" as const, group: tr("settings.nav.group.app"), label: tr("外观"), description: tr("选择应用中显示的颜色和字体"), keywords: tr("系统 浅色 深色 紧凑 字号"), icon: <SettingsSourceIcon icon="appearance" /> },
+    { id: "notifications" as const, group: tr("settings.nav.group.app"), label: tr("通知"), description: tr("管理轮次完成、权限、问题提醒与提示音。"), keywords: "notifications alert sound turn completion permission question 通知 提示音", icon: <Bell size={16} /> },
+    { id: "voice" as const, group: tr("settings.nav.group.app"), label: tr("语音"), description: tr("设置麦克风与听写服务，录音转成可编辑草稿。"), keywords: tr("听写 录音 转录 麦克风 词汇"), icon: <SettingsSourceIcon icon="voice" /> },
+    { id: "config" as const, group: tr("settings.nav.group.app"), label: tr("配置"), description: tr("为新聊天配置权限、网络访问和智能体回复。"), keywords: "config model permissions web search agent", icon: <SettingsSourceIcon icon="config" /> },
+    { id: "personalization" as const, group: tr("settings.nav.group.app"), label: tr("个性化"), description: tr("管理主机记忆与自定义指令。"), keywords: tr("INSTRUCTIONS.md AGENTS.md 摘要 偏好 规则"), icon: <SettingsSourceIcon icon="personalization" /> },
+    { id: "pets" as const, group: tr("settings.nav.group.app"), label: tr("Mini 与虚拟宠物"), description: tr("Mini 管理聊天并显示需要关注的事项"), keywords: "mini pets avatar sprite hatch", icon: <SourcePetIcon active={activeTab === "pets"} /> },
+    { id: "shortcuts" as const, group: tr("settings.nav.group.app"), label: tr("键盘快捷键"), description: tr("查看当前可用的键盘操作。"), keywords: tr("命令面板 终端 侧栏 发送 换行"), icon: <SettingsSourceIcon icon="shortcuts" /> },
+    { id: "provider" as const, group: tr("settings.nav.group.app"), label: tr("模型与账号"), description: tr("配置提供商、接口、认证与默认模型。"), keywords: tr("API 密钥 Base URL 推理 供应商"), icon: <SettingsSourceIcon icon="config" /> },
+    { id: "import" as const, group: tr("settings.nav.group.dataPrivacy"), label: tr("导入"), description: tr("将其他 AI 应用的设置、项目和聊天导入 MiniCode"), keywords: "Claude Code Cursor", icon: <SettingsSourceIcon icon="import" /> },
+    { id: "archived" as const, group: tr("settings.nav.group.dataPrivacy"), label: tr("已归档的聊天"), description: tr("存放已归档任务及消息，并可恢复到任务列表。"), keywords: tr("会话 消息 恢复 隐藏"), icon: <SettingsSourceIcon icon="archived" /> },
+    { id: "storage" as const, group: tr("settings.nav.group.dataPrivacy"), label: tr("存储"), description: tr("管理保存在这台电脑上的聊天和工作树。"), keywords: "disk storage cleanup", icon: <SettingsSourceIcon icon="storage" /> },
     { id: "plugins" as const, group: tr("集成"), label: tr("插件"), description: tr("管理插件、技能和 MCP"), keywords: tr("导入 Zip 验证 打包 Hook App MCP 技能 服务"), icon: <SettingsSourceIcon icon="plugins" /> },
     { id: "marketplace" as const, group: tr("集成"), label: tr("插件市场"), description: tr("管理插件市场"), keywords: "marketplace git source upgrade", icon: <SettingsSourceIcon icon="plugins" /> },
     { id: "skills" as const, group: tr("集成"), label: tr("技能"), description: tr("查看任务工作流，并选择用于下一条消息。"), keywords: tr("SKILL.md 工作流 市场 安装"), icon: <SettingsSourceIcon icon="skills" /> },
@@ -242,9 +251,10 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "computerUse" as const, group: tr("集成"), label: tr("电脑操控"), description: tr("管理 MiniCode 如何使用电脑上的其他应用。"), keywords: "computer use apps approvals permissions 电脑 应用 授权", icon: <ComputerUseSourceIcon /> },
     { id: "appshots" as const, group: tr("集成"), label: tr("应用快照"), description: tr("应用快照包含视觉和文本内容，包括滚动到屏幕外的文本。"), keywords: "appshot screenshot snapshot application 应用 截图 快照", icon: <AppshotsSourceIcon /> },
     { id: "browser" as const, group: tr("集成"), label: tr("浏览器"), description: tr("管理内置浏览器页面、下载与站点权限。"), keywords: tr("控制台 网络 下载 数据 网站"), icon: <SettingsSourceIcon icon="browser" /> },
+    { id: "scheduler" as const, group: tr("集成"), label: tr("已安排"), description: tr("管理自动运行的任务与最近记录。"), keywords: tr("计划 Cron 时区 Worktree 自动"), icon: <CalendarClock /> },
     { id: "hooks" as const, group: tr("编码"), label: tr("钩子"), description: tr("管理来自配置和已启用插件的生命周期钩子。"), keywords: "hooks lifecycle command", icon: <SettingsSourceIcon icon="hooks" /> },
     { id: "connections" as const, group: tr("编码"), label: tr("连接"), description: tr("连接到远程设备。"), keywords: tr("SSH WSL 远程 设备"), icon: <SettingsSourceIcon icon="connections" /> },
-    { id: "scheduler" as const, group: tr("集成"), label: tr("已安排"), description: tr("管理自动运行的任务与最近记录。"), keywords: tr("计划 Cron 时区 Worktree 自动"), icon: <CalendarClock /> },
+    { id: "codeReview" as const, group: tr("编码"), label: tr("代码审查"), description: tr("管理代码导航的全局、项目与语言范围。"), keywords: "code review navigation lsp pyright clangd yaml definition references 代码审查 代码导航", icon: <FileDiff size={16} /> },
     { id: "workspaceGit" as const, group: tr("编码"), label: "Git", description: tr("查看当前工作区的变更、分支与工作树。"), keywords: tr("diff 状态 文件 提交"), icon: <SettingsSourceIcon icon="workspaceGit" /> },
     { id: "features" as const, group: tr("编码"), label: tr("实验功能"), description: tr("启用或停用当前运行时支持的实验能力。"), keywords: tr("开关 运行时 SDK 预览"), icon: <FlaskConical /> },
     { id: "advanced" as const, group: tr("编码"), label: tr("环境"), description: tr("本地环境用于配置项目工作树的设置脚本和操作。"), keywords: "environment setup cleanup actions worktree", icon: <SettingsSourceIcon icon="advanced" /> },
@@ -286,11 +296,19 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const navigationTabs = availableTabs.filter(tab => !["skills", "connectors", "marketplace", "provider", "features", "scheduler"].includes(tab.id));
   const visibleTabs = normalizedSettingsQuery ? [] : navigationTabs;
 
+  const currentPlatform = isDesktop() ? desktop()?.platformInfo?.platform : undefined;
+  const bottomPanelVisible = desktopPreferences?.showBottomPanel;
   const searchableOptions = useMemo(() => [...SETTINGS_OPTIONS
-    .filter(option => option.tab !== "appshots" || option.title !== "可见时使用 Mini" || appshots.state?.quickChatEnabled === true)
+    .filter(option => {
+      if (option.tab === "appshots" && option.title === "可见时使用 Mini" && appshots.state?.quickChatEnabled !== true) return false;
+      if (option.featureFlag && !capabilityFeatureEnabled(runtimeCapabilities, option.featureFlag, true)) return false;
+      if (option.platforms && currentPlatform && !option.platforms.includes(currentPlatform as "darwin" | "win32" | "linux")) return false;
+      if (option.requiresBottomPanel && bottomPanelVisible === false) return false;
+      return true;
+    })
     .map((option) => ({ ...option, sourceTitle: option.title, title: tr(option.title), description: tr(option.description) })),
     ...SHORTCUT_DEFINITIONS.filter(shortcut => appMode === "code" || !isCodeShortcut(shortcut.id)).map((shortcut) => ({ tab: "shortcuts" as const, sourceTitle: shortcut.label, title: tr(shortcut.label), description: tr("快捷键绑定：{binding}", { binding: formatShortcut(shortcutBindings[shortcut.id]) || tr("未绑定") }), keywords: `${shortcut.action} ${formatShortcut(shortcutBindings[shortcut.id])}` })),
-  ], [tr, appMode, shortcutBindings, appshots.state?.quickChatEnabled]);
+  ], [tr, appMode, shortcutBindings, appshots.state?.quickChatEnabled, runtimeCapabilities, currentPlatform, bottomPanelVisible]);
   const matchingOptions = rankSettingsSearchResults(availableTabs
     .map(tab => ({ tab: tab.id, label: tab.label, terms: tab.keywords.split(/\s+/) })), searchableOptions, settingsQuery);
   const searchResultKeys = matchingOptions.map(option => JSON.stringify([option.tab, option.label, option.target?.sourceTitle])).join("\0");
@@ -398,7 +416,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               </span>
             </button>)}
           </div>}
-          {[tr("个人"), tr("集成"), tr("编码")].map((group) => {
+          {[tr("settings.nav.group.app"), tr("settings.nav.group.dataPrivacy"), tr("集成"), tr("编码")].map((group) => {
             const groupTabs = visibleTabs.filter((tab) => tab.group === group);
             if (groupTabs.length === 0) return null;
             return (
@@ -434,6 +452,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               <h1 id="settings-page-title">{activeTab === "storage" ? tr("存储空间") : activeTabMeta.label}</h1>
               {activeTab === "import" && <p>{activeTabMeta.description}</p>}
               {activeTab === "appearance" && <p>{activeTabMeta.description}</p>}
+              {activeTab === "notifications" && <p>{activeTabMeta.description}</p>}
+              {activeTab === "codeReview" && <p>{activeTabMeta.description}</p>}
               {documentationHref && <p>{activeTabMeta.description}{" "}<a
                 className="settings-learn-more" href={documentationHref} target="_blank" rel="noreferrer"
                 onClick={event => { event.preventDefault(); void import("../lib/open-preferred-target").then(({ openPreferredWebLink }) => openPreferredWebLink(documentationHref)); }}
@@ -478,7 +498,9 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                 className="settings-tab-pane" key={tab} data-settings-tab={tab === "plugins" && activeTab === "marketplace" ? "marketplace" : tab} hidden={tab !== activeTab && !(activeTab === "marketplace" && tab === "plugins")}>
               <Suspense fallback={<div className="settings-load-state" role="status" aria-label={tr("正在加载设置")}><span className="settings-load-state-spinner" aria-hidden="true" /></div>}>
               {tab === "appearance" && <AppearanceTab active={settingsOpen && tab === activeTab} />}
+              {tab === "notifications" && <NotificationsTab active={settingsOpen && tab === activeTab} />}
               {tab === "import" && <ImportSettingsTab active={settingsOpen && tab === activeTab} />}
+              {tab === "codeReview" && <CodeNavigationTab active={settingsOpen && tab === activeTab} />}
               {tab === "config" && <ConfigTab active={settingsOpen && tab === activeTab} />}
               {tab === "hooks" && <HooksTab active={settingsOpen && tab === activeTab} toolbarHost={toolbarHost} />}
               {tab === "storage" && <StorageTab active={settingsOpen && tab === activeTab} />}

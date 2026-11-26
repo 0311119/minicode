@@ -430,9 +430,11 @@ export interface ContextUsage {
 export type SettingsTab =
   | "general"
   | "import"
+  | "notifications"
   | "storage"
   | "config"
   | "hooks"
+  | "codeReview"
   | "worktrees"
   | "voice"
   | "appearance"

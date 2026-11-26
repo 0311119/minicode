@@ -116,6 +116,7 @@ const CommandPaletteActions = () => {
   const conversationId = useAppStore((s) => s.conversationId);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
   const globalSearchEnabled = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true);
+  const agentEditorEnabled = capabilityFeatureEnabled(runtimeCapabilities, "agent_editor", true);
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -352,6 +353,18 @@ const CommandPaletteActions = () => {
       group: "工作区",
       run: () => setRightStackTab("subagents"),
     },
+    ...(agentEditorEnabled ? [{
+      id: "agent.editor",
+      label: tr("智能体编辑器"),
+      hint: tr("自定义角色配置"),
+      group: "导航" as const,
+      run: () => {
+        const state = useAppStore.getState();
+        if (capabilityFeatureEnabled(state.runtimeCapabilities, "agent_editor", true) && !state.agentEditorOpen) {
+          state.toggleAgentEditor();
+        }
+      },
+    }] : []),
     {
       id: "pane.focus.chat",
       label: tr("聚焦对话"),

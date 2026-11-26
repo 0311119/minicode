@@ -391,3 +391,163 @@ async def test_browser_editor_binding_proves_live_owner_and_closed_window_cannot
         late = await client.post(url, json={**request, "snapshot_revision": 2}, headers=headers)
         assert late.status_code == 409 and late.json()["detail"]["code"] == "editor.document_stale"
     await servers.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_code_navigation_settings_persist_isolate_and_control_live_lsp(tmp_path, monkeypatch, language_servers):
+    import backend.services.code_navigation_settings as code_nav
+    from backend.api.routes_code_navigation import router as code_nav_router
+    from backend.workspace.recent_projects import RecentProjectStore
+
+    servers = language_servers
+    monkeypatch.setattr("backend.lsp.editor.editor_language_servers", servers)
+    monkeypatch.setattr(code_nav, "editor_language_servers", servers)
+    prefs_file = tmp_path / "code-navigation-preferences.json"
+    projects_file = tmp_path / "recent_projects.json"
+    monkeypatch.setattr(code_nav, "CODE_NAVIGATION_PREFERENCES_FILE", prefs_file)
+    monkeypatch.setattr(code_nav, "RECENT_PROJECTS_STORE_PATH", projects_file)
+
+    proj_a = tmp_path / "proj"
+    proj_b = tmp_path / "proj2"
+    proj_a.mkdir()
+    proj_b.mkdir()
+    RecentProjectStore(projects_file).create("ProjA", [str(proj_a)])
+
+    trust_file = tmp_path / "trusted_workspaces.json"
+    trust_file.write_text(json.dumps([str(proj_a), str(proj_b)]), encoding="utf-8")
+    monkeypatch.setattr("backend.workspace.trust.TRUSTED_WORKSPACES_FILE", trust_file)
+
+    app = FastAPI()
+    app.include_router(code_nav_router)
+    app.include_router(create_workspace_router())
+
+    identity = {"window_owner_id": "nav-owner", "window_instance_id": "nav-win", "client_id": "nav-client"}
+    headers = {"x-minicode-window-binding-token": "nav-token"}
+    doc_a_py = [document(proj_a / "a.py", "doc-a-py")]
+    doc_b_py = [document(proj_b / "b.py", "doc-b-py")]
+    doc_b_c = [{"path": str(proj_b / "main.c"), "document_id": "doc-b-c", "model_version": 1, "content": "int main() { return 0; }", "language": "c"}]
+    doc_b_cpp = [{"path": str(proj_b / "main.cpp"), "document_id": "doc-b-cpp", "model_version": 1, "content": "int main() { return 0; }", "language": "cpp"}]
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://code-nav.test") as client:
+        snap = await client.get("/api/settings/code-navigation", params={"workspace_root": str(proj_a)})
+        assert snap.status_code == 200
+        data = snap.json()
+        assert data["enabled"] is True
+        assert any(p["label"] == "ProjA" and p["enabled"] is True for p in data["projects"])
+        assert {lang["id"] for lang in data["languages"]} == {"python", "yaml", "c", "cpp"}
+        pyright_row = next(s for s in data["servers"] if s["id"] == "pyright")
+        assert pyright_row["installed"] is True and pyright_row["status"] == "installed" and pyright_row["can_remove"] is False
+
+        # Start Python server on proj_a and proj_b; C/C++ skip C compiler spawn by testing Python + YAML
+        r1 = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj_a)},
+            json={**identity, "method": "definition", "snapshot_revision": 1, "documents": doc_a_py},
+            headers=headers,
+        )
+        assert r1.status_code == 200 and r1.json()["result"]
+        r2 = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj_b)},
+            json={**identity, "method": "definition", "snapshot_revision": 2, "documents": doc_b_py},
+            headers=headers,
+        )
+        assert r2.status_code == 200 and r2.json()["result"]
+        assert len(_LanguageClient.instances) == 2 and all(inst.running for inst in _LanguageClient.instances)
+
+        # Disable proj_a only: stops proj_a server immediately without hurting proj_b prefix-similar path!
+        put_proj = await client.put(
+            "/api/settings/code-navigation",
+            json={"host_id": "local", "workspace_root": str(proj_a), "project": {"key": str(proj_a), "enabled": False}},
+        )
+        assert put_proj.status_code == 200
+        assert not _LanguageClient.instances[0].running
+        assert _LanguageClient.instances[1].running
+
+        # proj_a request returns disabled compatible empty result without starting a client; rename returns {}; diagnostics returns []
+        r1_disabled = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj_a)},
+            json={**identity, "method": "definition", "snapshot_revision": 3, "documents": doc_a_py},
+            headers=headers,
+        )
+        assert r1_disabled.status_code == 200 and r1_disabled.json()["disabled"] is True and r1_disabled.json()["result"] is None
+        r1_diag_disabled = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj_a)},
+            json={**identity, "method": "diagnostics", "snapshot_revision": 4, "documents": doc_a_py},
+            headers=headers,
+        )
+        assert r1_diag_disabled.status_code == 200 and r1_diag_disabled.json()["disabled"] is True and r1_diag_disabled.json()["result"] == []
+        r1_rename_disabled = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj_a)},
+            json={**identity, "method": "rename", "snapshot_revision": 5, "documents": doc_a_py, "new_name": "next"},
+            headers=headers,
+        )
+        assert r1_rename_disabled.status_code == 200 and r1_rename_disabled.json()["result"] == {}
+        assert len(_LanguageClient.instances) == 2
+
+        # Non-local host_id is isolated from local settings
+        remote_put = await client.put(
+            "/api/settings/code-navigation",
+            json={"host_id": "ssh-remote", "workspace_root": "/remote/repo", "enabled": False},
+        )
+        assert remote_put.status_code == 200 and remote_put.json()["enabled"] is False and remote_put.json()["servers"] == []
+        assert (await client.get("/api/settings/code-navigation", params={"host_id": "local"})).json()["enabled"] is True
+
+        # Language toggle isolates python vs yaml (and c vs cpp) and stops active pyright on proj_b
+        put_lang = await client.put(
+            "/api/settings/code-navigation",
+            json={"host_id": "local", "workspace_root": str(proj_b), "language": {"id": "python", "enabled": False}},
+        )
+        assert put_lang.status_code == 200 and not _LanguageClient.instances[1].running
+        doc_b_yaml = [{"path": str(proj_b / "config.yaml"), "document_id": "doc-b-yaml", "model_version": 1, "content": "a: 1\n", "language": "yaml"}]
+        yaml_bundle = tmp_path / "bundle" / "node_modules" / "yaml-language-server" / "bin" / "yaml-language-server"
+        yaml_bundle.parent.mkdir(parents=True, exist_ok=True)
+        yaml_bundle.write_text("// yaml", encoding="utf-8")
+        r_yaml = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj_b)},
+            json={**identity, "method": "hover", "snapshot_revision": 6, "documents": doc_b_yaml},
+            headers=headers,
+        )
+        assert r_yaml.status_code == 200 and "disabled" not in r_yaml.json() and len(_LanguageClient.instances) == 3
+
+        # Stop running YAML server via installed servers endpoint
+        stop_yaml = await client.post(
+            "/api/settings/code-navigation/servers/stop",
+            json={"server_id": "yaml-language-server", "workspace_root": str(proj_b), "host_id": "local"},
+        )
+        assert stop_yaml.status_code == 200 and not _LanguageClient.instances[2].running
+
+        # Global disable stops all and persists across fresh store reload; write error returns 500 and keeps previous file
+        assert (await client.put("/api/settings/code-navigation", json={"enabled": False})).json()["enabled"] is False
+        assert json.loads(prefs_file.read_text(encoding="utf-8"))["hosts"]["local"]["enabled"] is False
+
+        def fail_write(_store):
+            raise OSError("disk read-only")
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(code_nav, "_write_store", fail_write)
+            failed = await client.put("/api/settings/code-navigation", json={"enabled": True})
+            assert failed.status_code == 500
+        # Re-read still disabled; then re-enable everything and verify proj_a can revive language server!
+        assert code_nav.get_code_navigation_snapshot(workspace_root=str(proj_a))["enabled"] is False
+        assert (await client.put("/api/settings/code-navigation", json={"enabled": True})).status_code == 200
+        assert (await client.put("/api/settings/code-navigation", json={"project": {"key": str(proj_a), "enabled": True}})).status_code == 200
+        assert (await client.put("/api/settings/code-navigation", json={"language": {"id": "python", "enabled": True}})).status_code == 200
+        revived = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj_a)},
+            json={**identity, "method": "definition", "snapshot_revision": 7, "documents": doc_a_py},
+            headers=headers,
+        )
+        assert revived.status_code == 200 and revived.json()["result"] and len(_LanguageClient.instances) == 4 and _LanguageClient.instances[3].running
+
+        # Verify c disabled does not block cpp decision in check_code_navigation_enabled
+        await client.put("/api/settings/code-navigation", json={"language": {"id": "c", "enabled": False}})
+        assert code_nav.check_code_navigation_enabled(proj_b, "c") == (False, "language_disabled")
+        assert code_nav.check_code_navigation_enabled(proj_b, "cpp") == (True, None)
+        _ = (doc_b_c, doc_b_cpp)
+    await servers.shutdown()

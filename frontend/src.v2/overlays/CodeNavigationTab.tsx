@@ -1,0 +1,328 @@
+import { useEffect, useRef, useState } from "react";
+import { useI18n } from "../i18n";
+import { useAppStore } from "../stores";
+import { useSettingsHost } from "../hooks/useSettingsHost";
+import { currentSettingsHost } from "../protocol/settings-host";
+import {
+  fetchCodeNavigationSettings,
+  stopCodeNavigationServer,
+  updateCodeNavigationSettings,
+  type CodeNavigationLanguageId,
+  type CodeNavigationServerId,
+  type CodeNavigationSnapshot,
+  type CodeNavigationUpdatePayload,
+} from "../protocol/code-navigation-settings";
+
+interface CodeNavigationPageState {
+  snapshot: CodeNavigationSnapshot | null;
+  loading: boolean;
+  loadError: string;
+  saveError: string;
+  pendingKeys: string[];
+}
+
+const emptyPageState = (): CodeNavigationPageState => ({
+  snapshot: null,
+  loading: false,
+  loadError: "",
+  saveError: "",
+  pendingKeys: [],
+});
+
+const errorText = (reason: unknown): string => (reason instanceof Error ? reason.message : String(reason));
+
+const pendingCodeNavigationWrites = new Map<string, Promise<void>>();
+
+export const CodeNavigationTab = ({ active = true }: { active?: boolean }) => {
+  const { t } = useI18n();
+  const workingDirectory = useAppStore((s) => s.workingDirectory);
+  const { hostId } = useSettingsHost(active);
+  const effectiveWorkspace = hostId === "local" && currentSettingsHost().id === "local" ? workingDirectory || "" : "";
+  const pageId = JSON.stringify([hostId, effectiveWorkspace]);
+  const [pages, setPages] = useState<Record<string, CodeNavigationPageState>>({});
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const reads = useRef(new Map<string, AbortController>());
+
+  const updatePage = (owner: string, updater: (page: CodeNavigationPageState) => CodeNavigationPageState) => {
+    setPages((current) => ({ ...current, [owner]: updater(current[owner] ?? emptyPageState()) }));
+  };
+
+  useEffect(() => {
+    if (!active) return;
+    const controller = new AbortController();
+    reads.current.set(pageId, controller);
+    updatePage(pageId, (current) => ({ ...current, loading: true, loadError: "" }));
+    void fetchCodeNavigationSettings(hostId, effectiveWorkspace, controller.signal)
+      .then((next) => {
+        if (!controller.signal.aborted) {
+          updatePage(pageId, (current) => ({ ...current, snapshot: next, loadError: "" }));
+        }
+      })
+      .catch((reason) => {
+        if (!controller.signal.aborted) {
+          updatePage(pageId, (current) => ({ ...current, loadError: errorText(reason) }));
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          updatePage(pageId, (current) => ({ ...current, loading: false }));
+        }
+      });
+    return () => {
+      controller.abort();
+      if (reads.current.get(pageId) === controller) reads.current.delete(pageId);
+    };
+  }, [active, hostId, effectiveWorkspace, pageId, reloadNonce]);
+
+  const enqueueWrite = (
+    pendingKey: string,
+    operation: () => Promise<CodeNavigationSnapshot>,
+  ) => {
+    const owner = pageId;
+    const requestHost = hostId;
+    reads.current.get(owner)?.abort();
+    updatePage(owner, (current) => ({
+      ...current,
+      loading: false,
+      saveError: "",
+      pendingKeys: current.pendingKeys.includes(pendingKey) ? current.pendingKeys : [...current.pendingKeys, pendingKey],
+    }));
+
+    const queued = (pendingCodeNavigationWrites.get(requestHost) ?? Promise.resolve()).then(async () => {
+      try {
+        const next = await operation();
+        reads.current.get(owner)?.abort();
+        updatePage(owner, (current) => ({ ...current, snapshot: next, loading: false, loadError: "", saveError: "" }));
+      } catch (reason) {
+        updatePage(owner, (current) => ({
+          ...current,
+          saveError: t("无法保存代码导航设置：{error}", { error: errorText(reason) }),
+        }));
+      } finally {
+        updatePage(owner, (current) => ({
+          ...current,
+          pendingKeys: current.pendingKeys.filter((item) => item !== pendingKey),
+        }));
+      }
+    });
+    pendingCodeNavigationWrites.set(requestHost, queued);
+    return queued;
+  };
+
+  const page = pages[pageId] ?? emptyPageState();
+  const snapshot = page.snapshot;
+  const busy = !snapshot || page.loading || page.pendingKeys.length > 0;
+  const globalEnabled = snapshot?.enabled ?? true;
+
+  const saveToggle = (pendingKey: string, patch: Omit<CodeNavigationUpdatePayload, "host_id" | "workspace_root">) => {
+    const requestHost = hostId;
+    const workspaceRoot = effectiveWorkspace;
+    void enqueueWrite(pendingKey, () => updateCodeNavigationSettings({
+      host_id: requestHost,
+      workspace_root: workspaceRoot,
+      ...patch,
+    }));
+  };
+
+  const stopServer = (serverId: CodeNavigationServerId) => {
+    const requestHost = hostId;
+    const workspaceRoot = effectiveWorkspace;
+    void enqueueWrite(`server:${serverId}`, () => stopCodeNavigationServer(serverId, requestHost, workspaceRoot));
+  };
+
+  const formatServerTitle = (name: string, version: string): string => {
+    if (!version) return name;
+    return /^v?\d+(?:[.+-]|$)/i.test(version) ? `${name}@${version}` : `${name} (${version})`;
+  };
+
+  return (
+    <div className="settings-general-groups">
+      {page.saveError && <p className="settings-inline-error" role="alert">{page.saveError}</p>}
+
+      <section className="settings-group">
+        <div className="settings-card">
+          <div className="settings-row settings-row-compact">
+            <div className="settings-row-copy">
+              <div className="settings-row-title">{t("启用代码导航")}</div>
+              <div className="settings-row-description">
+                {t("在编辑器中启用跳转到定义、查找引用、悬停提示与语言服务器诊断。")}
+              </div>
+            </div>
+            <div className="settings-row-control">
+              <button
+                type="button"
+                className="settings-toggle"
+                role="switch"
+                aria-label={t("启用代码导航")}
+                aria-checked={globalEnabled}
+                data-active={globalEnabled}
+                disabled={!active || busy}
+                onClick={() => saveToggle("global", { enabled: !globalEnabled })}
+              >
+                <span />
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section className="settings-group">
+        <h3 className="settings-group-title">{t("项目")}</h3>
+        <div className="settings-card">
+          {!snapshot && page.loading ? (
+            <div className="settings-row settings-row-compact" role="status">
+              <div className="settings-row-copy">
+                <div className="settings-row-description">{t("正在加载代码导航设置…")}</div>
+              </div>
+            </div>
+          ) : !snapshot && page.loadError ? (
+            <div className="settings-row settings-row-compact">
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{t("无法加载代码导航设置")}</div>
+                <div className="settings-row-description" role="alert">{page.loadError}</div>
+              </div>
+              <div className="settings-row-control">
+                <button
+                  type="button"
+                  className="settings-action-button"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                >
+                  {t("重试")}
+                </button>
+              </div>
+            </div>
+          ) : !snapshot || snapshot.projects.length === 0 ? (
+            <div className="settings-row settings-row-compact">
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{t("没有已保存的项目")}</div>
+              </div>
+            </div>
+          ) : (
+            snapshot.projects.map((project) => (
+              <div className="settings-row settings-row-compact" key={project.key}>
+                <div className="settings-row-copy">
+                  <div className="settings-row-title">{project.label}</div>
+                  <div className="settings-row-description">
+                    {project.is_current ? `${t("当前工作区")} · ${project.path}` : project.path}
+                  </div>
+                </div>
+                <div className="settings-row-control">
+                  <button
+                    type="button"
+                    className="settings-toggle"
+                    role="switch"
+                    aria-label={t("为 {project} 启用代码导航", { project: project.label })}
+                    aria-checked={project.enabled}
+                    data-active={project.enabled}
+                    disabled={!active || busy || !globalEnabled}
+                    onClick={() => saveToggle(`project:${project.key}`, {
+                      project: { key: project.key, enabled: !project.enabled },
+                    })}
+                  >
+                    <span />
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </section>
+
+      <section className="settings-group">
+        <h3 className="settings-group-title">{t("settings.codeNavigation.languages")}</h3>
+        <div className="settings-card">
+          {(snapshot?.languages ?? []).map((language) => (
+            <div className="settings-row settings-row-compact" key={language.id}>
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{language.label}</div>
+                <div className="settings-row-description">{language.server_name}</div>
+              </div>
+              <div className="settings-row-control">
+                <button
+                  type="button"
+                  className="settings-toggle"
+                  role="switch"
+                  aria-label={t("为 {language} 启用代码导航", { language: language.label })}
+                  aria-checked={language.enabled}
+                  data-active={language.enabled}
+                  disabled={!active || busy || !globalEnabled}
+                  onClick={() => saveToggle(`language:${language.id}`, {
+                    language: { id: language.id as CodeNavigationLanguageId, enabled: !language.enabled },
+                  })}
+                >
+                  <span />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="settings-group">
+        <h3 className="settings-group-title">{t("已安装的服务器")}</h3>
+        <div className="settings-card">
+          {!snapshot && page.loading ? (
+            <div className="settings-row settings-row-compact" role="status">
+              <div className="settings-row-copy">
+                <div className="settings-row-description">{t("正在加载已安装的服务器…")}</div>
+              </div>
+            </div>
+          ) : !snapshot && page.loadError ? (
+            <div className="settings-row settings-row-compact">
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{t("无法加载代码导航设置")}</div>
+              </div>
+              <div className="settings-row-control">
+                <button
+                  type="button"
+                  className="settings-action-button"
+                  onClick={() => setReloadNonce((n) => n + 1)}
+                >
+                  {t("重试")}
+                </button>
+              </div>
+            </div>
+          ) : !snapshot || snapshot.servers.length === 0 ? (
+            <div className="settings-row settings-row-compact">
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{t("未安装任何语言服务器")}</div>
+              </div>
+            </div>
+          ) : (
+            snapshot.servers.map((server) => {
+              const statusText = server.status === "running"
+                ? t("运行中（{count}）", { count: server.running_count })
+                : server.installed ? t("已安装") : t("未安装");
+              return (
+                <div className="settings-row settings-row-compact" key={server.id}>
+                  <div className="settings-row-copy">
+                    <div className="settings-row-title">{formatServerTitle(server.name, server.version)}</div>
+                    <div className="settings-row-description">
+                      {[server.languages.join(" / "), statusText].filter(Boolean).join(" · ")}
+                    </div>
+                  </div>
+                  {server.status === "running" && (
+                    <div className="settings-row-control">
+                      <button
+                        type="button"
+                        className="settings-action-button"
+                        aria-label={t("停止 {server}", { server: server.name })}
+                        disabled={!active || busy}
+                        onClick={() => stopServer(server.id)}
+                      >
+                        {t("停止")}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+        {snapshot && snapshot.servers.length > 0 && (
+          <p className="settings-page-note">{t("内置或系统链接的语言服务器无法从设置中删除。")}</p>
+        )}
+      </section>
+    </div>
+  );
+};
