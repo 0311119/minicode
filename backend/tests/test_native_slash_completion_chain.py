@@ -335,3 +335,429 @@ async def test_compact_busy_refusal_is_confirmed_without_a_provider_call_or_fake
     assert native_session.conversation_repo.get_conversation(before.id).context_snapshot == before.context_snapshot
     capture.assert_not_called()
     native_session.start_agent_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["direct", "slash"])
+async def test_committed_compaction_cold_replay_reuses_result_without_repeat_model_or_rollover(
+    tmp_path,
+    monkeypatch,
+    entry: str,
+):
+    from copy import deepcopy
+    from backend.agent.model_execution import ModelExecutionSnapshot
+    from backend.agent.state import AgentState
+    from backend.llm.openai_adapter import OpenAIAdapter
+    from backend.ws import compaction_coordinator
+    from backend.ws.durable_user_queue import DurableUserMessageQueue
+
+    monkeypatch.setenv("MINICODE_ENABLE_NETWORK_MARKETPLACE", "0")
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda _root: True)
+    monkeypatch.setattr("backend.hooks.runtime.run_session_end_hook", AsyncMock())
+
+    repo_root = tmp_path / "conversations"
+    artifacts_root = tmp_path / "artifacts"
+    queue_root = tmp_path / "durable_client_queue"
+    queue_root.mkdir(parents=True, exist_ok=True)
+
+    http_calls: list[str] = []
+    model_settings = LLMSettings(
+        api_key="native-fixture",
+        provider="openai",
+        model="compact-model",
+        wire_api="responses",
+        base_url="https://compact-cold-replay.invalid/v1",
+        native_compaction=True,
+    )
+
+    async def http_handler(request):
+        assert request.url.path == "/v1/responses/compact"
+        idx = len(http_calls) + 1
+        http_calls.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "id": f"compact-response-{idx}",
+                "output": [{"type": "compaction", "encrypted_content": f"window-{idx}"}],
+                "usage": {"input_tokens": 120, "output_tokens": 15},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(http_handler))
+
+    def make_session(session_id: str, shared_repo: ConversationRepository) -> tuple[WebSocketSession, Socket]:
+        sock = Socket()
+        sess = WebSocketSession(
+            session_id,
+            sock,
+            SimpleNamespace(),
+            ArtifactStore(storage_dir=artifacts_root),
+            ToolRegistry(),
+            PermissionChecker(PermissionSettings()),
+            AppConfig(llm=model_settings),
+            mcp_manager=None,
+        )
+        sess.conversation_repo = shared_repo
+        sess.conversation_runtime._conversation_repo = shared_repo
+        sess.session_lifecycle.schedule_task_runtime_update = lambda: None
+        sess._ensure_extension_commands_for_conversation = AsyncMock()
+        sess.start_agent_run = AsyncMock()
+        sess.command_registry.clear_slash_handlers()
+        for name, handler in {
+            "goal": _handle_goal,
+            "permissions": _handle_permissions,
+            "plan": _handle_plan,
+            "skills": _handle_skills,
+            "compact": _handle_compact,
+        }.items():
+            sess.command_registry.register_slash(f"/{name}", handler)
+        return sess, sock
+
+    repo_warm = ConversationRepository(repo_root)
+    warm, _warm_sock = make_session("r38-a-warm", repo_warm)
+    warm_queue = DurableUserMessageQueue(session_id="r38-a-warm", root_dir=queue_root)
+    warm.run_manager._durable_client_commands = warm_queue
+
+    conv_a = repo_warm.create_conversation(title="Owner A", permission_mode="confirm")
+    conv_b = repo_warm.create_conversation(title="Owner B", permission_mode="confirm")
+    b_baseline = repo_warm.get_conversation(conv_b.id)
+
+    adapter = OpenAIAdapter(model_settings, http_client=client)
+    execution = ModelExecutionSnapshot(
+        config=AppConfig(llm=model_settings),
+        llm=adapter,
+        provider="openai",
+        model="compact-model",
+    )
+    warm.context_builder.bind_llm(adapter)
+    st = AgentState(user_message="Preserve R38 constraint", conversation_id=conv_a.id)
+    await warm.context_builder.start_turn(st.user_message, st)
+    warm.context_builder.append_assistant("R38 effect executed once.")
+    repo_warm.save_context_snapshot(conv_a.id, warm.context_builder.export_snapshot())
+    warm.active_conversation_id = conv_a.id
+    warm.permission_context = warm.permission_checker.build_context(mode="confirm")
+
+    monkeypatch.setattr(
+        "backend.ws.handlers.conversation._capture_manual_compaction_model",
+        lambda *_args: (execution, None, []),
+    )
+
+    cmd_id = "R38_COMPACT-cmd"
+    if entry == "direct":
+        compact_cmd = UserCommand("context.compact", {
+            "conversation_id": conv_a.id,
+            "focus": "Keep R38 constraints",
+            "client_command_id": cmd_id,
+        })
+    else:
+        compact_cmd = UserCommand("user_message", {
+            "content": "/compact Keep R38 constraints",
+            "display_content": "/compact Keep R38 constraints",
+            "conversation_id": conv_a.id,
+            "client_command_id": cmd_id,
+            "user_message_id": "u-r38-compact",
+            "assistant_message_id": "a-r38-compact",
+        })
+
+    # Freeze right before _commit_client_completion while failing _publish_snapshot_to_live_builder
+    # so live builder stays unrefreshed and durable client queue remains in inflight/pending state.
+    orig_publish = compaction_coordinator._publish_snapshot_to_live_builder
+    post_cas_reached = asyncio.Event()
+    release_frozen_warm = asyncio.Event()
+    freeze_warm = True
+    orig_commit_completion = warm.command_dispatcher._commit_client_completion
+
+    async def freeze_before_client_completion(durable_q, cmd, cid, deliveries):
+        if freeze_warm and cid == cmd_id:
+            post_cas_reached.set()
+            await release_frozen_warm.wait()
+            return
+        await orig_commit_completion(durable_q, cmd, cid, deliveries)
+
+    monkeypatch.setattr(warm.command_dispatcher, "_commit_client_completion", freeze_before_client_completion)
+    monkeypatch.setattr(
+        compaction_coordinator,
+        "_publish_snapshot_to_live_builder",
+        lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionAbortedError("pre-live Crash"))
+        if freeze_warm and args and args[0] is warm
+        else orig_publish(*args, **kwargs),
+    )
+
+    assert warm_queue.persist_client_command(compact_cmd)
+    warm_task = asyncio.create_task(
+        warm.command_dispatcher._run_durable_client_command(cmd_id, warm.connection_generation)
+    )
+    cold = None
+    second_cold = None
+    try:
+        await asyncio.wait_for(post_cas_reached.wait(), timeout=10.0)
+        assert len(http_calls) == 1
+
+        # Durable disk state already committed generation 1 with command receipt, while queue entry is still inflight!
+        disk_at_crash = ConversationRepository(repo_root).get_conversation(conv_a.id)
+        assert disk_at_crash is not None
+        assert disk_at_crash.context_snapshot["compaction_count"] == 1
+        compaction_entries = [
+            m for m in disk_at_crash.transcript
+            if m.get("role") == "system" and m.get("blocks") and m["blocks"][0].get("itemKind") == "context_compaction"
+        ]
+        assert len(compaction_entries) == 1
+        committed_item_id = compaction_entries[0]["id"]
+        assert f"r38-a-warm:{cmd_id}" in disk_at_crash.committed_compaction_commands
+
+        # New unrelated cold session reading A sees committed generation=1 with 0 model HTTP.
+        cold_reader_repo = ConversationRepository(repo_root)
+        cold_reader_record = cold_reader_repo.get_conversation(conv_a.id)
+        assert cold_reader_record is not None
+        assert cold_reader_record.context_snapshot["compaction_count"] == 1
+        assert len(http_calls) == 1
+
+        # Cold restart of original session "r38-a-warm" replays the uncompleted durable queue entry!
+        warm_queue.close()
+        freeze_warm = False
+        repo_cold = ConversationRepository(repo_root)
+        cold, cold_sock = make_session("r38-a-warm", repo_cold)
+        cold_queue = DurableUserMessageQueue(session_id="r38-a-warm", root_dir=queue_root)
+        pending_on_boot = cold_queue.pending_client_commands()
+        assert [c.data.get("client_command_id") for c in pending_on_boot] == [cmd_id]
+        cold.run_manager._durable_client_commands = cold_queue
+        cold.active_conversation_id = conv_a.id
+        cold.permission_context = cold.permission_checker.build_context(mode="confirm")
+
+        await cold.command_dispatcher._replay_pending_client_commands(cold.connection_generation)
+        replay_tasks = tuple(cold.command_dispatcher._command_tasks) + tuple(cold.command_dispatcher.execution_command_tasks)
+        assert replay_tasks
+        await asyncio.wait_for(asyncio.gather(*replay_tasks), timeout=10.0)
+        await cold.event_outbox.drain_delivery()
+        await cold.event_outbox.drain_persistence()
+
+        # Critical assertions: 0 extra model calls, count stays 1, unique compaction item preserved, B untouched, queue settled!
+        assert len(http_calls) == 1
+        after_replay = ConversationRepository(repo_root).get_conversation(conv_a.id)
+        assert after_replay is not None
+        assert after_replay.context_snapshot["compaction_count"] == 1
+        after_entries = [
+            m for m in after_replay.transcript
+            if m.get("role") == "system" and m.get("blocks") and m["blocks"][0].get("itemKind") == "context_compaction"
+        ]
+        assert len(after_entries) == 1 and after_entries[0]["id"] == committed_item_id
+        assert cold.context_builder.export_snapshot()["compaction_count"] == 1
+        assert ConversationRepository(repo_root).get_conversation(conv_b.id).to_dict() == b_baseline.to_dict()
+
+        results = [
+            ev for ev in cold_sock.sent
+            if ev.get("type") == "command.result" and ev.get("client_command_id") == cmd_id
+        ]
+        if entry == "direct":
+            assert any(ev["command"] == "context.compact" and ev["level"] == "success" for ev in results)
+        else:
+            receipt = next(ev for ev in results if ev["command"] == "user_message")
+            assert receipt["level"] == "success"
+            assert receipt["data"]["native_completion"] == "completed"
+            assert receipt["data"]["command_results"] == [
+                {"command": "context.compact", "level": "success", "message": ""},
+            ]
+
+        assert cold_queue.is_client_command_completed(cmd_id) is True
+        assert cold_queue.pending_client_commands() == []
+
+        # Second cold reconnect must also make 0 HTTP calls.
+        cold_queue.close()
+        repo_cold2 = ConversationRepository(repo_root)
+        second_cold, _sock2 = make_session("r38-a-warm", repo_cold2)
+        second_cold.run_manager._durable_client_commands = DurableUserMessageQueue(
+            session_id="r38-a-warm", root_dir=queue_root
+        )
+        second_cold.active_conversation_id = conv_a.id
+        second_cold.permission_context = second_cold.permission_checker.build_context(mode="confirm")
+        await second_cold.command_dispatcher._replay_pending_client_commands(second_cold.connection_generation)
+        assert len(http_calls) == 1
+
+        # A distinct follow-up compact command with a new client_command_id DOES execute normally.
+        second_cold.context_builder.load_snapshot(
+            deepcopy(repo_cold2.get_conversation(conv_a.id).context_snapshot)
+        )
+        next_state = AgentState(user_message="Follow-up work after crash recovery", conversation_id=conv_a.id)
+        await second_cold.context_builder.start_turn(next_state.user_message, next_state)
+        second_cold.context_builder.append_assistant("More context to compact")
+        repo_cold2.save_context_snapshot(conv_a.id, second_cold.context_builder.export_snapshot())
+
+        second_cmd_id = "R38_COMPACT_2-cmd"
+        if entry == "direct":
+            second_cmd = UserCommand("context.compact", {
+                "conversation_id": conv_a.id,
+                "focus": "Second compact",
+                "client_command_id": second_cmd_id,
+            })
+        else:
+            second_cmd = UserCommand("user_message", {
+                "content": "/compact Second compact",
+                "display_content": "/compact Second compact",
+                "conversation_id": conv_a.id,
+                "client_command_id": second_cmd_id,
+                "user_message_id": "u-r38-2",
+                "assistant_message_id": "a-r38-2",
+            })
+        await second_cold.command_dispatcher._dispatch_client_command(second_cmd, second_cold.connection_generation)
+        assert len(http_calls) == 2
+        final_record = ConversationRepository(repo_root).get_conversation(conv_a.id)
+        assert final_record is not None and final_record.context_snapshot["compaction_count"] == 2
+        assert len([
+            m for m in final_record.transcript
+            if m.get("role") == "system" and m.get("blocks") and m["blocks"][0].get("itemKind") == "context_compaction"
+        ]) == 2
+    finally:
+        release_frozen_warm.set()
+        await asyncio.gather(warm_task, return_exceptions=True)
+        await warm.session_lifecycle.shutdown(reason="r38-warm-test")
+        if cold is not None:
+            await cold.session_lifecycle.shutdown(reason="r38-cold-test")
+        if second_cold is not None:
+            await second_cold.session_lifecycle.shutdown(reason="r38-cold2-test")
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_uncommitted_compaction_crash_before_cas_retries_once_on_cold_replay(tmp_path, monkeypatch):
+    from backend.agent.model_execution import ModelExecutionSnapshot
+    from backend.agent.state import AgentState
+    from backend.llm.openai_adapter import OpenAIAdapter
+    from backend.ws.durable_user_queue import DurableUserMessageQueue
+
+    monkeypatch.setenv("MINICODE_ENABLE_NETWORK_MARKETPLACE", "0")
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda _root: True)
+    monkeypatch.setattr("backend.hooks.runtime.run_session_end_hook", AsyncMock())
+
+    repo_root = tmp_path / "pre-cas-conv"
+    artifacts_root = tmp_path / "pre-cas-artifacts"
+    queue_root = tmp_path / "pre-cas-queue"
+    queue_root.mkdir(parents=True, exist_ok=True)
+    settings = LLMSettings(
+        api_key="native-fixture",
+        provider="openai",
+        model="compact-model",
+        wire_api="responses",
+        base_url="https://pre-cas-retry.invalid/v1",
+        native_compaction=True,
+    )
+    calls = 0
+
+    async def handler(_request):
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            json={"id": f"resp-{calls}", "output": [{"type": "compaction", "encrypted_content": "win"}]},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    adapter = OpenAIAdapter(settings, http_client=client)
+    execution = ModelExecutionSnapshot(config=AppConfig(llm=settings), llm=adapter, provider="openai", model="compact-model")
+
+    repo = ConversationRepository(repo_root)
+    conv = repo.create_conversation(title="Pre-CAS retry", permission_mode="confirm")
+    cold = WebSocketSession(
+        "r38-pre-warm",
+        Socket(),
+        SimpleNamespace(),
+        ArtifactStore(storage_dir=artifacts_root),
+        ToolRegistry(),
+        PermissionChecker(PermissionSettings()),
+        AppConfig(llm=settings),
+        mcp_manager=None,
+    )
+    cold.conversation_repo = repo
+    cold.conversation_runtime._conversation_repo = repo
+    cold.session_lifecycle.schedule_task_runtime_update = lambda: None
+    cold._ensure_extension_commands_for_conversation = AsyncMock()
+    cold.start_agent_run = AsyncMock()
+
+    st = AgentState(user_message="Before uncommitted crash", conversation_id=conv.id)
+    await cold.context_builder.start_turn(st.user_message, st)
+    cold.context_builder.append_assistant("Prior response")
+    repo.save_context_snapshot(conv.id, cold.context_builder.export_snapshot())
+
+    # Simulate an inflight command left by a crash BEFORE commit_compaction ran (count is still 0).
+    q = DurableUserMessageQueue(session_id="r38-pre-warm", root_dir=queue_root)
+    cmd = UserCommand("context.compact", {
+        "conversation_id": conv.id,
+        "focus": "Retry pre-CAS",
+        "client_command_id": "pre-cas-cmd",
+    })
+    assert q.persist_client_command(cmd)
+    assert q.claim_client_command("pre-cas-cmd") is not None
+    q.close()
+
+    cold.run_manager._durable_client_commands = DurableUserMessageQueue(session_id="r38-pre-warm", root_dir=queue_root)
+    cold.active_conversation_id = conv.id
+    cold.permission_context = cold.permission_checker.build_context(mode="confirm")
+    monkeypatch.setattr(
+        "backend.ws.handlers.conversation._capture_manual_compaction_model",
+        lambda *_args: (execution, None, []),
+    )
+    try:
+        assert repo.get_conversation(conv.id).context_snapshot.get("compaction_count", 0) == 0
+        await cold.command_dispatcher._replay_pending_client_commands(cold.connection_generation)
+        tasks = tuple(cold.command_dispatcher._command_tasks) + tuple(cold.command_dispatcher.execution_command_tasks)
+        assert tasks
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=10.0)
+        assert calls == 1
+        saved = ConversationRepository(repo_root).get_conversation(conv.id)
+        assert saved is not None and saved.context_snapshot["compaction_count"] == 1
+        assert cold.run_manager.durable_client_commands.is_client_command_completed("pre-cas-cmd")
+    finally:
+        await cold.session_lifecycle.shutdown(reason="r38-pre-cas-test")
+        await client.aclose()
+
+
+def test_repository_committed_compaction_command_idempotency_and_clone_clear_isolation(tmp_path) -> None:
+    repo = ConversationRepository(tmp_path / "conversations")
+    rec = repo.create_conversation(title="Idempotent compact")
+    item = {
+        "id": "context-compaction-item-1",
+        "type": "context_compaction",
+        "source": "manual",
+        "status": "completed",
+        "started_at": 1000,
+        "finished_at": 2000,
+    }
+    first = repo.commit_compaction(
+        rec.id,
+        context_snapshot={"history": [], "compaction_count": 1},
+        state="compacted",
+        summary="summary once",
+        expected_revision=rec.revision,
+        compaction_item=item,
+        operation_turn_id="compact-turn-1",
+        compaction_command_id="sess-1:cmd-1",
+    )
+    assert first is not None
+    rev_after_first = first.revision
+    assert len(first.transcript) == 1
+    assert "sess-1:cmd-1" in first.committed_compaction_commands
+
+    # Duplicate commit with the same compaction_command_id is an atomic no-op regardless of expected_revision.
+    duplicate = repo.commit_compaction(
+        rec.id,
+        context_snapshot={"history": [], "compaction_count": 2},
+        state="compacted",
+        summary="summary twice",
+        expected_revision=rev_after_first,
+        compaction_item={**item, "id": "context-compaction-item-2"},
+        operation_turn_id="compact-turn-2",
+        compaction_command_id="sess-1:cmd-1",
+    )
+    assert duplicate is not None
+    assert duplicate.revision == rev_after_first
+    assert duplicate.context_snapshot["compaction_count"] == 1
+    assert len(duplicate.transcript) == 1 and duplicate.transcript[0]["id"] == "context-compaction-item-1"
+
+    # Cloned conversations must NOT inherit committed_compaction_commands (neither clear_compaction True nor False).
+    cloned_keep = repo.clone_conversation(rec.id, title="Clone keep", clear_compaction=False)
+    cloned_clean = repo.clone_conversation(rec.id, title="Clone clean", clear_compaction=True)
+    assert cloned_keep is not None and cloned_keep.committed_compaction_commands == {}
+    assert cloned_clean is not None and cloned_clean.committed_compaction_commands == {}
+
+    # clear_conversation resets committed_compaction_commands.
+    cleared = repo.clear_conversation(rec.id)
+    assert cleared is not None and cleared.committed_compaction_commands == {}

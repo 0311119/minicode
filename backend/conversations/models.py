@@ -143,6 +143,24 @@ def _normalize_revision(value: Any) -> int:
     return max(0, revision)
 
 
+def _normalize_committed_compaction_commands(
+    raw: Any,
+    *,
+    limit: int = 64,
+) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for key, value in raw.items():
+        command_id = str(key or "").strip()
+        if not command_id or not isinstance(value, dict):
+            continue
+        normalized[command_id] = deepcopy(value)
+    while len(normalized) > limit:
+        normalized.pop(next(iter(normalized)))
+    return normalized
+
+
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -299,6 +317,7 @@ class ConversationRecord:
     summary: str = ""
     compaction_state: ConversationCompactionState = "clean"
     compaction_summary: str = ""
+    committed_compaction_commands: dict[str, dict[str, Any]] = field(default_factory=dict)
     message_count: int = 0
     transcript: list[dict[str, Any]] = field(default_factory=list)
     context_snapshot: dict[str, Any] = field(default_factory=dict)
@@ -442,6 +461,9 @@ class ConversationRecord:
             summary=str(payload.get("summary") or ""),
             compaction_state=payload.get("compaction_state", "clean"),
             compaction_summary=str(payload.get("compaction_summary") or ""),
+            committed_compaction_commands=_normalize_committed_compaction_commands(
+                payload.get("committed_compaction_commands")
+            ),
             message_count=int(payload.get("message_count") or len(transcript)),
             transcript=transcript,
             context_snapshot=dict(payload.get("context_snapshot") or {}),

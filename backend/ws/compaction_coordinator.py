@@ -30,6 +30,18 @@ class CompactionCommit:
     before_snapshot: dict[str, Any]
     after_snapshot: dict[str, Any]
     compaction_item: dict[str, Any] | None = None
+    reused: bool = False
+
+
+def committed_compaction_receipt(record: Any, compaction_command_id: str) -> dict[str, Any] | None:
+    clean_command_id = str(compaction_command_id or "").strip()
+    if not clean_command_id:
+        return None
+    mapping = getattr(record, "committed_compaction_commands", None)
+    if not isinstance(mapping, dict):
+        return None
+    receipt = mapping.get(clean_command_id)
+    return deepcopy(receipt) if isinstance(receipt, dict) else None
 
 
 class CompactionCommittedProjectionError(RuntimeError):
@@ -119,6 +131,7 @@ async def compact_conversation(
     on_hook_event: Callable[[AgentEvent], Awaitable[None]] | None = None,
     compaction_item: dict[str, Any] | None = None,
     operation_turn_id: str = "",
+    compaction_command_id: str = "",
     tool_schemas: list[dict[str, Any]] | None = None,
     request_metadata: dict[str, Any] | None = None,
     cancel_event: asyncio.Event | None = None,
@@ -163,6 +176,36 @@ async def compact_conversation(
             )
             if current is None:
                 raise LookupError("Conversation not found")
+            existing_receipt = committed_compaction_receipt(current, compaction_command_id)
+            if existing_receipt is not None:
+                committed_snapshot = deepcopy(
+                    dict(getattr(current, "context_snapshot", {}) or {})
+                )
+                _publish_snapshot_to_live_builder(
+                    session,
+                    conversation_id=clean_id,
+                    context_builder=context_builder,
+                    snapshot=committed_snapshot,
+                )
+                if projection_builder is not context_builder:
+                    _publish_snapshot_to_live_builder(
+                        session,
+                        conversation_id=clean_id,
+                        context_builder=projection_builder,
+                        snapshot=committed_snapshot,
+                    )
+                reused_item = existing_receipt.get("compaction_item")
+                return CompactionCommit(
+                    summary=str(
+                        existing_receipt.get("summary")
+                        or getattr(current, "compaction_summary", "")
+                        or ""
+                    ),
+                    before_snapshot=committed_snapshot,
+                    after_snapshot=committed_snapshot,
+                    compaction_item=deepcopy(reused_item) if isinstance(reused_item, dict) else None,
+                    reused=True,
+                )
             previous_snapshot = deepcopy(
                 dict(getattr(current, "context_snapshot", {}) or {})
             )
@@ -217,6 +260,7 @@ async def compact_conversation(
                 transaction_builder.load_snapshot(deepcopy(saved_snapshot))
             _check_cancelled()
             completed_item = {**compaction_item, "status": "completed", "finished_at": int(time.time() * 1_000)} if compaction_item is not None else None
+            clean_command_id = str(compaction_command_id or "").strip()
             committed = await to_thread_cancel_safe(
                 session.conversation_repo.commit_compaction,
                 clean_id,
@@ -226,6 +270,7 @@ async def compact_conversation(
                 expected_revision=expected_revision,
                 **({"compaction_item": completed_item,
                     "operation_turn_id": operation_turn_id} if compaction_item is not None else {}),
+                **({"compaction_command_id": clean_command_id} if clean_command_id else {}),
             )
             if committed is None:
                 raise RuntimeError(

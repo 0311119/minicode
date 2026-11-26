@@ -702,6 +702,7 @@ class ConversationRepository:
             for key in DELIVERY_KEYS:
                 clone.context_snapshot.get("extension_state", {}).pop(key, None)
             clone.context_snapshot.pop("extension_cursor", None)
+            clone.committed_compaction_commands = {}
             if clear_compaction:
                 clone.compaction_state = "clean"
                 clone.compaction_summary = ""
@@ -1646,6 +1647,7 @@ class ConversationRepository:
             record.memory_pollution_sources = []
             record.compaction_state = "clean"
             record.compaction_summary = ""
+            record.committed_compaction_commands = {}
             record.context_snapshot = copy.deepcopy(dict(context_snapshot or {}))
             record.updated_at = utc_now_iso()
             self._commit_record(record)
@@ -2402,12 +2404,16 @@ class ConversationRepository:
         expected_revision: int | None = None,
         compaction_item: dict[str, Any] | None = None,
         operation_turn_id: str = "",
+        compaction_command_id: str = "",
     ) -> ConversationRecord | None:
         """Commit the compacted context and its metadata as one generation."""
         with self._store_lock(conversation_id):
             record = self._load_record_for_mutation(conversation_id)
             if record is None:
                 return None
+            clean_command_id = str(compaction_command_id or "").strip()
+            if clean_command_id and clean_command_id in record.committed_compaction_commands:
+                return record
             current_revision = max(0, int(getattr(record, "revision", 0) or 0))
             if expected_revision is not None and current_revision != expected_revision:
                 raise ConversationWriteConflict(
@@ -2425,6 +2431,18 @@ class ConversationRepository:
                 record.transcript.append({"id": compaction_item["id"], "role": "system", "content": "",
                     "timestamp": compaction_item["started_at"], "turn_id": operation_turn_id,
                     "blocks": blocks})
+            if clean_command_id:
+                receipt: dict[str, Any] = {
+                    "summary": str(summary),
+                    "operation_turn_id": str(operation_turn_id or ""),
+                }
+                if compaction_item is not None:
+                    receipt["compaction_item"] = copy.deepcopy(dict(compaction_item))
+                record.committed_compaction_commands[clean_command_id] = receipt
+                while len(record.committed_compaction_commands) > 64:
+                    record.committed_compaction_commands.pop(
+                        next(iter(record.committed_compaction_commands))
+                    )
             record.updated_at = utc_now_iso()
             self._commit_record(record)
             self._cache_record(record)

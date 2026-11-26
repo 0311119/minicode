@@ -4515,6 +4515,70 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
         )
         error_event.data["conversation_id"] = conversation_id
         return await publish_refusal(error_event)
+    from backend.ws.compaction_coordinator import (
+        CompactionCommittedProjectionError,
+        _publish_snapshot_to_live_builder,
+        committed_compaction_receipt,
+        compact_conversation,
+    )
+    from backend.ws.conversation_stream import response_origin
+
+    raw_client_command_id = str(
+        getattr(getattr(session, "event_outbox", None), "client_command_id", "")
+        or data.get("client_command_id")
+        or ""
+    ).strip()
+    if raw_client_command_id:
+        origin_session = str(
+            response_origin(raw_client_command_id)
+            or getattr(session, "session_id", "")
+            or ""
+        ).strip()
+        compaction_command_id = (
+            f"{origin_session}:{raw_client_command_id}"
+            if origin_session
+            else raw_client_command_id
+        )
+    else:
+        compaction_command_id = ""
+    existing_receipt = committed_compaction_receipt(current, compaction_command_id)
+    if existing_receipt is not None:
+        if shared_context:
+            runtime = getattr(session, "conversation_runtime", None)
+            wait_for_hydration = getattr(runtime, "wait_for_hydration", None)
+            if callable(wait_for_hydration):
+                await wait_for_hydration(conversation_id)
+            _publish_snapshot_to_live_builder(
+                session,
+                conversation_id=conversation_id,
+                context_builder=live_context,
+                snapshot=copy.deepcopy(dict(getattr(current, "context_snapshot", {}) or {})),
+            )
+        reused_summary = str(
+            existing_receipt.get("summary")
+            or getattr(current, "compaction_summary", "")
+            or ""
+        )
+        reused_item = existing_receipt.get("compaction_item")
+        update_data: dict[str, Any] = {
+            "conversation_id": conversation_id,
+            "state": "compacted",
+            "summary": reused_summary,
+        }
+        if isinstance(reused_item, dict) and reused_item.get("id"):
+            update_data["compaction_item_id"] = reused_item["id"]
+        await session.send_event(
+            AgentEvent(type="conversation.compaction.updated", data=update_data)
+        )
+        await session.send_event(
+            AgentEvent.command_result(
+                "context.compact",
+                "",
+                level="success",
+                data={"conversation_id": conversation_id},
+            )
+        )
+        return True
     if _conversation_has_active_run(session, conversation_id):
         error_event = AgentEvent.error(
             "This conversation has an active turn. Stop it before compacting context.",
@@ -4524,10 +4588,6 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
         )
         error_event.data["conversation_id"] = conversation_id
         return await publish_refusal(error_event)
-    from backend.ws.compaction_coordinator import (
-        CompactionCommittedProjectionError,
-        compact_conversation,
-    )
 
     async def publish_compaction_error(exc: Exception) -> bool:
         if isinstance(exc, CompactionNoopError):
@@ -4667,6 +4727,7 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
                     on_started=publish_started,
                     on_completed=publish_completed, on_hook_event=publish_hook_event,
                     compaction_item=compaction_item, operation_turn_id=operation_turn_id,
+                    compaction_command_id=compaction_command_id,
                     cancel_event=cancel_event,
                 )
             except CompactionCommittedProjectionError as exc:
@@ -4699,6 +4760,19 @@ async def handle_context_compact(session: "WebSocketSession", data: dict[str, An
                 return await publish_compaction_error(exc)
 
             summary_text = committed.summary
+            if getattr(committed, "reused", False):
+                reused_item = committed.compaction_item
+                update_data: dict[str, Any] = {
+                    "conversation_id": conversation_id,
+                    "state": "compacted",
+                    "summary": summary_text,
+                }
+                if isinstance(reused_item, dict) and reused_item.get("id"):
+                    update_data["compaction_item_id"] = reused_item["id"]
+                await session.send_event(AgentEvent(type="conversation.compaction.updated", data=update_data))
+                await session.send_event(AgentEvent.command_result("context.compact", "", level="success",
+                    data={"conversation_id": conversation_id}))
+                return True
             if not completed:
                 await publish_completed(committed)
                 outcome = await run_context_compaction_hook(ctx, HookEvent.POST_COMPACT, trigger="manual")
