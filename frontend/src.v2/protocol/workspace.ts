@@ -1,4 +1,4 @@
-import { appendWorkspaceOwner, workspaceRequestPath, type WorkspaceRequestOwner } from "./workspace-owner";
+import { appendWorkspaceOwner, setWorkspaceSearchEmptyReason, workspaceRequestPath, type WorkspaceRequestOwner } from "./workspace-owner";
 import { ApiError, apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "./api";
 
 export interface WorkspaceFileResponse {
@@ -339,7 +339,9 @@ export const searchWorkspaceFiles = async (
     throw new Error(await errorMessageFromWorkspaceResponse(r));
   }
   const data = await r.json();
-  return data.results;
+  const results = Array.isArray(data?.results) ? data.results as WorkspaceSearchResult[] : [];
+  if (typeof data?.empty_reason === "string") setWorkspaceSearchEmptyReason(results, data.empty_reason);
+  return results;
 };
 
 export interface WorkspaceGitWorktreeResponse {

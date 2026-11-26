@@ -5,12 +5,22 @@ import { X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import { isDesktop, fsSearchFiles } from "../desktop/runtime";
 import { searchWorkspaceFiles } from "../protocol/workspace";
+import { workspaceSearchEmptyReason } from "../protocol/workspace-owner";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { useFocusTrap } from "../hooks/useFocusTrap";
-import { workspaceRootsEqual } from "../lib/workspace-path";
+import { workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import "./QuickOpen.css";
 
 const fileNameOf = (path: string) => path.split(/[\\/]/).pop() || path;
+const isAbsolutePathQuery = (value: string): boolean => {
+  const trimmed = value.trim();
+  return trimmed.startsWith("/")
+    || trimmed === "~"
+    || trimmed.startsWith("~/")
+    || trimmed.startsWith("~\\")
+    || /^[A-Za-z]:[\\/]/.test(trimmed)
+    || trimmed.startsWith("\\\\");
+};
 
 export const QuickOpen = () => {
   const { t: tr } = useI18n();
@@ -25,6 +35,9 @@ export const QuickOpen = () => {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const [searchError, setSearchError] = useState("");
+  const [emptyReason, setEmptyReason] = useState<string | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const immediateSearchRef = useRef(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const dialogRef = useFocusTrap(visible && enabled);
@@ -35,9 +48,11 @@ export const QuickOpen = () => {
       return;
     }
     if (visible) {
+      immediateSearchRef.current = false;
       setQuery("");
       setActiveIdx(0);
       setSearchError("");
+      setEmptyReason(null);
       useAppStore.setState({ quickOpenResults: [], quickOpenLoading: false });
     }
   }, [visible, enabled]);
@@ -48,8 +63,11 @@ export const QuickOpen = () => {
       && useAppStore.getState().quickOpenVisible
       && conversationId === useAppStore.getState().conversationId
       && workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory);
+    const immediate = immediateSearchRef.current;
+    immediateSearchRef.current = false;
     const requestedQuery = query.trim();
     setSearchError("");
+    setEmptyReason(null);
     setActiveIdx(0);
     if (!visible || !enabled || !requestedQuery || !workingDirectory) {
       useAppStore.setState({ quickOpenResults: [], quickOpenLoading: false });
@@ -57,26 +75,40 @@ export const QuickOpen = () => {
     }
     useAppStore.setState({ quickOpenResults: [], quickOpenLoading: true });
     const controller = new AbortController();
-    const timer = window.setTimeout(() => {
+    const runSearch = () => {
       const request = isDesktop()
         ? fsSearchFiles(workingDirectory, requestedQuery, 20, "file", controller.signal)
         : searchWorkspaceFiles(workingDirectory, requestedQuery, 20, "file", undefined, controller.signal);
       request.then((results) => {
         if (isCurrent()) {
+          const reason = workspaceSearchEmptyReason(results)
+            ?? (results.length === 0 && isAbsolutePathQuery(requestedQuery) && !requestedQuery.startsWith("~") && !workspacePathWithin(requestedQuery, workingDirectory)
+              ? "outside_workspace"
+              : null);
+          setEmptyReason(reason);
           useAppStore.setState({ quickOpenResults: results, quickOpenLoading: false });
         }
       }).catch((error: unknown) => {
         if (!isCurrent()) return;
+        setEmptyReason(null);
         setSearchError(error instanceof Error ? error.message : tr("文件搜索失败，请重试。"));
         useAppStore.setState({ quickOpenResults: [], quickOpenLoading: false });
       });
-    }, 200);
+    };
+    const timer = immediate ? undefined : window.setTimeout(runSearch, 200);
+    if (immediate) runSearch();
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      if (timer !== undefined) window.clearTimeout(timer);
       controller.abort();
     };
-  }, [query, workingDirectory, conversationId, visible, enabled]);
+  }, [query, workingDirectory, conversationId, visible, enabled, retryNonce]);
+
+  const retrySearch = () => {
+    if (!query.trim() || !workingDirectory || storeLoading) return;
+    immediateSearchRef.current = true;
+    setRetryNonce((value) => value + 1);
+  };
 
   const close = () => {
     useAppStore.setState({ quickOpenVisible: false, quickOpenLoading: false });
@@ -102,6 +134,12 @@ export const QuickOpen = () => {
   const results = showingOpenTabs
     ? [...editorTabs].sort((a, b) => (b.lastActivated ?? 0) - (a.lastActivated ?? 0)).map((tab) => ({ path: tab.path, name: fileNameOf(tab.path) }))
     : storeResults;
+  const hasRetryOption = !storeLoading && !showingOpenTabs && results.length === 0 && Boolean(searchError);
+  const emptyMessage = emptyReason === "outside_workspace"
+    ? tr("路径超出当前工作区范围。")
+    : emptyReason === "directory"
+      ? tr("路径指向目录，请输入文件路径。")
+      : tr("未找到文件。");
 
   useEffect(() => {
     resultsRef.current?.querySelector<HTMLElement>(`#qo-${activeIdx}`)?.scrollIntoView({ block: "nearest" });
@@ -150,9 +188,9 @@ export const QuickOpen = () => {
           onChange={(e) => setQuery(e.target.value)}
           role="combobox"
           aria-label={tr("搜索文件")}
-          aria-expanded={results.length > 0}
+          aria-expanded={results.length > 0 || hasRetryOption}
           aria-controls="quick-open-results"
-          aria-activedescendant={results[activeIdx] ? `qo-${activeIdx}` : undefined}
+          aria-activedescendant={results[activeIdx] ? `qo-${activeIdx}` : hasRetryOption ? "qo-retry" : undefined}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "ArrowDown") {
@@ -160,9 +198,13 @@ export const QuickOpen = () => {
               setActiveIdx((i) => Math.max(0, Math.min(i + 1, results.length - 1)));
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
-              setActiveIdx((i) => Math.max(i - 1, 0));
+              setActiveIdx((i) => Math.max(0, Math.min(i - 1, results.length - 1)));
             } else if (e.key === "Enter") {
               e.preventDefault();
+              if (hasRetryOption) {
+                retrySearch();
+                return;
+              }
               if (results[activeIdx]) {
                 if (e.shiftKey) mentionFile(results[activeIdx]);
                 else openFile(results[activeIdx]);
@@ -189,9 +231,31 @@ export const QuickOpen = () => {
               {tr("输入关键词搜索工作区文件。")}</div>
           )}
           {!storeLoading && !showingOpenTabs && results.length === 0 && (
-            <div className="quick-open-state" role={searchError ? "alert" : undefined}>
-              {searchError || tr("未找到文件。")}
-            </div>
+            searchError ? (
+              <>
+                <div className="quick-open-state" role="alert">
+                  {searchError}
+                </div>
+                <button
+                  id="qo-retry"
+                  className="quick-open-option quick-open-retry-option"
+                  role="option"
+                  type="button"
+                  tabIndex={-1}
+                  aria-selected="true"
+                  onClick={retrySearch}
+                >
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <span className="quick-open-option-name">{tr("重试搜索")}</span>
+                    <span className="quick-open-option-path">{tr("按 Enter 或点击重新搜索")}</span>
+                  </span>
+                </button>
+              </>
+            ) : (
+              <div className="quick-open-state">
+                {emptyMessage}
+              </div>
+            )
           )}
           {results.map((file, i) => (
             <button

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import aclosing
+import os
 from pathlib import Path, PurePosixPath
 import re
 from urllib.parse import quote
@@ -307,7 +308,110 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         preview = await asyncio.to_thread(workspace_file_preview_payload, path.name, self.display(path), raw)
         return {**preview, **self.identity(path)}
 
+    @staticmethod
+    def _is_absolute_search_query(query: str) -> bool:
+        stripped = query.strip()
+        return (
+            stripped.startswith("/")
+            or stripped == "~"
+            or stripped.startswith("~/")
+            or stripped.startswith("~\\")
+            or bool(re.match(r"^[A-Za-z]:[\\/]", stripped))
+            or stripped.startswith("\\\\")
+        )
+
+    async def _search_absolute_path(self, query: str, kind: str = "file"):
+        root_info = await self.metadata(self.cwd)
+        if root_info is None or not root_info.get("isDirectory"):
+            raise HTTPException(
+                500,
+                {"message": "Executor search was incomplete.", "errors": [{"path": self.cwd.uri, "message": "Workspace root is missing."}]},
+            )
+        if isinstance(self.filesystem, LocalExecutorFileSystem) and self.scope.resolve_access(self.cwd).can_read:
+            try:
+                local_root = self.cwd.to_local_path()
+                if not os.access(local_root, os.R_OK | os.X_OK):
+                    raise PermissionError(f"Permission denied: {local_root}")
+            except HTTPException:
+                raise
+            except ValueError:
+                pass
+        home_uri = self.scope.user_home_uri
+        if home_uri is None and not self.context.turn_environment.is_remote:
+            home_uri = Path.home().as_uri()
+        stripped = query.strip()
+        try:
+            candidate = ExecutorPath.resolve(
+                stripped,
+                cwd_uri=self.cwd.uri,
+                platform_os=self.scope.platform_os,
+                user_home_uri=home_uri,
+            )
+        except ValueError:
+            return {"query": query, "results": [], "empty_reason": "outside_workspace", **self.identity()}
+        if not candidate.is_relative_to(self.cwd) and isinstance(self.filesystem, LocalExecutorFileSystem):
+            try:
+                local_root = self.cwd.to_local_path().resolve()
+                local_candidate = candidate.to_local_path()
+                matched_ancestor = next(
+                    (ancestor for ancestor in (local_candidate, *local_candidate.parents) if ancestor.exists() and ancestor.resolve() == local_root),
+                    None,
+                )
+                if matched_ancestor is not None:
+                    rel_part = local_candidate.relative_to(matched_ancestor).as_posix()
+                    candidate = self.cwd if rel_part == "." else self.cwd.joinpath(rel_part)
+            except (OSError, ValueError):
+                pass
+        if not candidate.is_relative_to(self.cwd):
+            return {"query": query, "results": [], "empty_reason": "outside_workspace", **self.identity()}
+        try:
+            lexical, info = await self._allowed_path(candidate)
+        except HTTPException as exc:
+            if exc.status_code == 400:
+                return {"query": query, "results": [], "empty_reason": "outside_workspace", **self.identity()}
+            raise
+        if info is None:
+            return {"query": query, "results": [], **self.identity()}
+        if isinstance(self.filesystem, LocalExecutorFileSystem) and info.get("isFile"):
+            try:
+                if not os.access(lexical.to_local_path(), os.R_OK):
+                    raise HTTPException(403, f"Permission denied: {query}")
+            except ValueError:
+                pass
+        relative = lexical.relative_to(self.cwd).as_posix()
+        if info.get("isDirectory"):
+            if kind == "file" or relative == ".":
+                return {"query": query, "results": [], "empty_reason": "directory", **self.identity()}
+            return {
+                "query": query,
+                "results": [{
+                    "path": relative,
+                    "name": lexical.name,
+                    "score": 1000.0,
+                    "matched_indices": [],
+                    "kind": "folder",
+                    **self.identity(lexical),
+                }],
+                **self.identity(),
+            }
+        if not info.get("isFile") or kind == "folder" or relative == ".":
+            return {"query": query, "results": [], **self.identity()}
+        return {
+            "query": query,
+            "results": [{
+                "path": relative,
+                "name": lexical.name,
+                "score": 1000.0,
+                "matched_indices": [],
+                "kind": "file",
+                **self.identity(lexical),
+            }],
+            **self.identity(),
+        }
+
     async def search(self, query, limit=20, include_tests=True, kind="file"):
+        if self._is_absolute_search_query(query):
+            return await self._search_absolute_path(query, kind=kind)
         from backend.workspace.fuzzy_search import FuzzySearchEngine
         scorer = object.__new__(FuzzySearchEngine)
         scorer.workspace_root = PurePosixPath("/")

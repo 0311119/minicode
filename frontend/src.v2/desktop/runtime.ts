@@ -1,5 +1,5 @@
 import { pushToast } from "../overlays/ToastContainer";
-import { workspaceHasConversation, workspaceRequestOwner, workspaceRequestPath, workspaceViewRoot, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
+import { setWorkspaceSearchEmptyReason, workspaceHasConversation, workspaceRequestOwner, workspaceRequestPath, workspaceViewRoot, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import type { DictationPreferences } from "../lib/workbench-preferences";
 import type { UploadResponse } from "../protocol/api";
 import { workspaceFilePathComparisonKey, workspaceRootsEqual, workspacePathComparisonKey } from "../lib/workspace-path";
@@ -1024,12 +1024,13 @@ export const fsSearchFiles = async (
 };
 
 const normalizeFsSearchResult = (payload: unknown): FsSearchResult[] => {
+  const payloadObj = payload && typeof payload === "object" ? payload as Record<string, unknown> : null;
   const raw = Array.isArray(payload)
     ? payload
-    : payload && typeof payload === "object" && Array.isArray((payload as Record<string, unknown>).results)
-      ? (payload as Record<string, unknown>).results as unknown[]
+    : payloadObj && Array.isArray(payloadObj.results)
+      ? payloadObj.results as unknown[]
       : [];
-  return raw
+  const normalized = raw
     .map((item): FsSearchResult | null => {
       if (!item || typeof item !== "object") return null;
       const value = item as Record<string, unknown>;
@@ -1047,6 +1048,8 @@ const normalizeFsSearchResult = (payload: unknown): FsSearchResult[] => {
       return result;
     })
     .filter((item): item is FsSearchResult => item != null);
+  if (typeof payloadObj?.empty_reason === "string") setWorkspaceSearchEmptyReason(normalized, payloadObj.empty_reason);
+  return normalized;
 };
 
 // --- PTY ---

@@ -1,5 +1,16 @@
 export { workspaceRequestPath } from "./workspace-request-path";
 
+const searchEmptyReasons = new WeakMap<readonly object[], string>();
+
+export function setWorkspaceSearchEmptyReason(results: readonly object[], reason?: string | null): void {
+  if (typeof reason === "string" && reason) searchEmptyReasons.set(results, reason);
+  else searchEmptyReasons.delete(results);
+}
+
+export function workspaceSearchEmptyReason(results: readonly object[]): string | undefined {
+  return searchEmptyReasons.get(results);
+}
+
 export interface WorkspaceRequestOwner {
   session_id: string;
   conversation_id: string;

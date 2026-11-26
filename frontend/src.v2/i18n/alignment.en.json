@@ -61,5 +61,8 @@
   "用 {artifact} 创建新文档。先问我文档应包含什么内容。": "Create a new document with {artifact}. Start by asking me what it should be about.",
   "用 {artifact} 创建新演示文稿。先问我演示文稿应包含什么内容。": "Create a new presentation with {artifact}. Start by asking me what it should be about.",
   "用 {artifact} 创建新电子表格。先问我电子表格应包含什么内容。": "Create a new spreadsheet with {artifact}. Start by asking me what it should be about.",
-  "用 {artifact} 创建新网站": "Create a new site with {artifact}"
+  "用 {artifact} 创建新网站": "Create a new site with {artifact}",
+  "按 Enter 或点击重新搜索": "Press Enter or click to retry",
+  "路径超出当前工作区范围。": "Path is outside the current workspace.",
+  "路径指向目录，请输入文件路径。": "Path points to a directory. Enter a file path."
 }

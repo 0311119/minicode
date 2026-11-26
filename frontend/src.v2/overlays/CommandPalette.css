@@ -51,6 +51,7 @@
   max-height: 360px;
   min-height: 0;
   overflow-y: auto;
+  scroll-padding-block-start: 32px;
   scrollbar-width: none;
 }
 

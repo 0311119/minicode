@@ -293,4 +293,92 @@ describe("QuickOpen", () => {
     expect(options[1].getAttribute("aria-selected")).toBe("true");
     expect(input.getAttribute("aria-activedescendant")).toBe("qo-1");
   });
+
+  it("retries failed searches with Enter and click while preserving owner and cancellation boundaries", async () => {
+    const retriedRequest = deferred<Array<{ path: string; name: string }>>();
+    mocks.searchWorkspaceFiles
+      .mockRejectedValueOnce(new Error("工作区暂时不可用 (403)"))
+      .mockRejectedValueOnce(new Error("工作区仍不可用 (403)"))
+      .mockResolvedValueOnce([{ path: "src/recovered.ts", name: "recovered.ts" }]);
+
+    render(<QuickOpen />);
+    const input = screen.getByRole("combobox", { name: "搜索文件" }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "recovered.ts" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+
+    expect(screen.getByRole("alert").textContent).toContain("工作区暂时不可用 (403)");
+    const retryOption = screen.getByRole("option", { name: /重试搜索/ });
+    expect(retryOption.getAttribute("aria-selected")).toBe("true");
+    expect(input.getAttribute("aria-activedescendant")).toBe("qo-retry");
+    expect(input.value).toBe("recovered.ts");
+
+    // Enter retries immediately without needing a query edit.
+    fireEvent.keyDown(input, { key: "Enter" });
+    await act(async () => { await Promise.resolve(); });
+    expect(mocks.searchWorkspaceFiles).toHaveBeenCalledTimes(2);
+    expect(mocks.searchWorkspaceFiles).toHaveBeenLastCalledWith("C:\\workspace-a", "recovered.ts", 20, "file", undefined, expect.any(AbortSignal));
+    expect(screen.getByRole("alert").textContent).toContain("工作区仍不可用 (403)");
+
+    // Clicking the retry option after recovery clears the error and reveals the file result.
+    fireEvent.click(screen.getByRole("option", { name: /重试搜索/ }));
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("option", { name: /重试搜索/ })).toBeNull();
+    expect(screen.getByRole("option", { name: /recovered\.ts/ })).toBeTruthy();
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useAppStore.getState().editorOpenRequests.at(-1)?.path).toBe("src/recovered.ts");
+
+    // Normal empty results do not display error alerts or a retry option.
+    mocks.searchWorkspaceFiles.mockResolvedValueOnce([]);
+    act(() => { useAppStore.setState({ quickOpenVisible: true }); });
+    const reopenedInput = screen.getByRole("combobox", { name: "搜索文件" });
+    fireEvent.change(reopenedInput, { target: { value: "missing-file" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("option", { name: /重试搜索/ })).toBeNull();
+    expect(screen.getByText("未找到文件。")).toBeTruthy();
+
+    // Ownership switch aborts an in-flight retry so stale results never land.
+    mocks.searchWorkspaceFiles
+      .mockRejectedValueOnce(new Error("临时错误"))
+      .mockReturnValueOnce(retriedRequest.promise);
+    fireEvent.change(reopenedInput, { target: { value: "owner-bound" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    fireEvent.keyDown(reopenedInput, { key: "Enter" });
+    const retrySignal = mocks.searchWorkspaceFiles.mock.calls.at(-1)?.[5] as AbortSignal;
+    act(() => { useAppStore.setState({ conversationId: "conversation-b" }); });
+    expect(retrySignal.aborted).toBe(true);
+    retriedRequest.resolve([{ path: "stale.ts", name: "stale.ts" }]);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.queryByRole("option", { name: /stale\.ts/ })).toBeNull();
+  });
+
+  it("opens matching absolute paths and shows distinct recovery hints for directories and outside-workspace paths", async () => {
+    const { setWorkspaceSearchEmptyReason } = await import("../protocol/workspace-owner");
+    const dirEmpty: Array<{ path: string; name: string }> = [];
+    setWorkspaceSearchEmptyReason(dirEmpty, "directory");
+    mocks.searchWorkspaceFiles
+      .mockResolvedValueOnce([{ path: "src/deep/空格 目录/same-name.ts", name: "same-name.ts", score: 1000, kind: "file" }])
+      .mockResolvedValueOnce(dirEmpty)
+      .mockResolvedValueOnce([]);
+
+    render(<QuickOpen />);
+    const input = screen.getByRole("combobox", { name: "搜索文件" });
+
+    fireEvent.change(input, { target: { value: "C:\\workspace-a\\src\\deep\\空格 目录\\same-name.ts" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(useAppStore.getState().editorOpenRequests.at(-1)?.path).toBe("src/deep/空格 目录/same-name.ts");
+
+    act(() => { useAppStore.setState({ quickOpenVisible: true }); });
+    const reopened = screen.getByRole("combobox", { name: "搜索文件" });
+    fireEvent.change(reopened, { target: { value: "C:\\workspace-a\\src\\deep" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(screen.getByText("路径指向目录，请输入文件路径。")).toBeTruthy();
+
+    fireEvent.change(reopened, { target: { value: "C:\\outside\\secret.ts" } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    expect(screen.getByText("路径超出当前工作区范围。")).toBeTruthy();
+  });
 });

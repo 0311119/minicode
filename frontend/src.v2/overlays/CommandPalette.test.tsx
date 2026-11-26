@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
@@ -185,14 +185,18 @@ describe("CommandPalette pending user action guard", () => {
     expect(vi.mocked(sendClientCommand).mock.calls.some(([command]) => command.type === "conversation.switch")).toBe(false);
   });
 
-  it("keeps the current chat out of the blank recent shortcuts before taking nine results", () => {
+  it("keeps the current chat out of the blank recent shortcuts before taking nine results", async () => {
+    const { formatNumberedShortcut } = await import("../lib/shortcut-navigation");
+    const target = useAppStore.getState().primaryNumberShortcutTarget;
     useAppStore.setState({ conversationId: "active-owner", runtimeSession: null,
       conversations: [{ id: "active-owner", title: "Current chat", updatedAt: "2026-11-15" },
         ...Array.from({ length: 10 }, (_, index) => ({ id: `recent-${index}`, title: `Recent chat ${index}`, updatedAt: "2026-11-14" }))] });
     render(<CommandPalette />);
+    const hint1 = formatNumberedShortcut("sidebar", target, 1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const hint9 = formatNumberedShortcut("sidebar", target, 9).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     expect(screen.queryByRole("option", { name: /Current chat/ })).toBeNull();
-    expect(screen.getByRole("option", { name: /Recent chat 0.*Ctrl\+1/ })).toBeTruthy();
-    expect(screen.getByRole("option", { name: /Recent chat 8.*Ctrl\+9/ })).toBeTruthy();
+    expect(screen.getByRole("option", { name: new RegExp(`Recent chat 0.*${hint1}`) })).toBeTruthy();
+    expect(screen.getByRole("option", { name: new RegExp(`Recent chat 8.*${hint9}`) })).toBeTruthy();
     expect(screen.queryByRole("option", { name: /Recent chat 9/ })).toBeNull();
   });
 
@@ -520,6 +524,7 @@ describe("CommandPalette pending user action guard", () => {
   it("keeps recent conversation shortcuts free of workspace labels", () => {
     useAppStore.setState({
       runtimeSession: null,
+      primaryNumberShortcutTarget: "tabs",
       conversationId: "conv-active",
       conversations: [
         { id: "conv-active", title: "当前会话", updatedAt: "2026-08-07T00:00:00.000Z" },
@@ -536,9 +541,11 @@ describe("CommandPalette pending user action guard", () => {
 
     render(<CommandPalette />);
 
-    expect(screen.getByText("Ctrl+1")).toBeTruthy();
+    const mac = /Mac/i.test(navigator.platform);
+    const expectedHint = mac ? "⌃1" : "Alt+1";
+    expect(screen.getByText(expectedHint)).toBeTruthy();
     expect(screen.queryByText(/冒险岛|Computer|main/)).toBeNull();
-    expect(document.querySelector(".command-palette-hint, .mc-kbd")?.textContent).toBe("Ctrl+1");
+    expect(document.querySelector(".command-palette-hint, .mc-kbd")?.textContent).toBe(expectedHint);
   });
 
   it("applies Codex command menu surface classes and updates keyboard aria-selected rows", () => {
@@ -558,5 +565,178 @@ describe("CommandPalette pending user action guard", () => {
     fireEvent.keyDown(input, { key: "ArrowDown" });
     expect(options[0].getAttribute("aria-selected")).toBe("false");
     expect(options[1].getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("scrolls keyboard-selected options into view without moving focus or letting a stationary cursor steal selection", async () => {
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: scrollIntoView });
+    const deferredSearch = (() => {
+      let resolve!: (value: { data: unknown[]; next_cursor: null }) => void;
+      const promise = new Promise<{ data: unknown[]; next_cursor: null }>((done) => { resolve = done; });
+      return { promise, resolve };
+    })();
+    bodySearchRequest.mockReturnValue(deferredSearch.promise);
+    const originalSwitch = useAppStore.getState().requestConversationSwitch;
+    const requestSwitch = vi.fn();
+    useAppStore.setState({
+      appMode: "code",
+      runtimeSession: null,
+      draft: "Keep keyboard scroll draft",
+      conversationId: "conv-0",
+      conversations: Array.from({ length: 12 }, (_, index) => ({
+        id: `conv-${index}`,
+        title: `会话 ${index}`,
+        updatedAt: `2026-08-${String(20 - index).padStart(2, "0")}T00:00:00.000Z`,
+      })),
+      slashCommands: Array.from({ length: 12 }, (_, index) => ({
+        name: `cmd-${index}`,
+        description: `Cmd ${index}`,
+      })),
+      requestConversationSwitch: requestSwitch,
+    });
+    try {
+      render(<CommandPalette />);
+      const input = screen.getByRole("combobox") as HTMLInputElement;
+      input.focus();
+      scrollIntoView.mockClear();
+
+      // ArrowDown 20 times and ArrowUp once; verify every active option scrolls into view while input retains focus.
+      for (let step = 0; step < 20; step += 1) {
+        fireEvent.keyDown(input, { key: "ArrowDown" });
+      }
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      const activeId = input.getAttribute("aria-activedescendant");
+      expect(activeId).toBeTruthy();
+      const activeOption = document.getElementById(activeId!)!;
+      expect(activeOption.getAttribute("aria-selected")).toBe("true");
+      expect(scrollIntoView).toHaveBeenCalled();
+      expect(scrollIntoView.mock.lastCall?.[0]).toEqual({ block: "nearest" });
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(activeOption);
+      expect(document.activeElement).toBe(input);
+
+      // Synthetic mouseenter/0-delta mousemove under a stationary cursor must not override keyboard selection.
+      const firstOption = screen.getAllByRole("option")[0];
+      fireEvent.mouseMove(firstOption, { clientX: 0, clientY: 0 });
+      fireEvent.mouseEnter(firstOption, { clientX: 0, clientY: 0 });
+      expect(input.getAttribute("aria-activedescendant")).toBe(activeId);
+
+      // Real pointer movement updates selection without triggering scrollIntoView.
+      scrollIntoView.mockClear();
+      const secondOption = screen.getAllByRole("option")[1];
+      fireEvent.mouseMove(secondOption, { clientX: 120, clientY: 160 });
+      fireEvent.mouseEnter(secondOption, { clientX: 120, clientY: 160 });
+      expect(secondOption.getAttribute("aria-selected")).toBe("true");
+      expect(scrollIntoView).not.toHaveBeenCalled();
+
+      // Wrap around from first item to last on ArrowUp and back to first on ArrowDown.
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      fireEvent.keyDown(input, { key: "ArrowUp" });
+      const optionsAfterWrap = screen.getAllByRole("option");
+      const lastOption = optionsAfterWrap.at(-1)!;
+      expect(lastOption.getAttribute("aria-selected")).toBe("true");
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(lastOption);
+      fireEvent.keyDown(input, { key: "ArrowDown" });
+      expect(optionsAfterWrap[0].getAttribute("aria-selected")).toBe("true");
+      expect(scrollIntoView.mock.instances.at(-1)).toBe(optionsAfterWrap[0]);
+
+      // Asynchronous body search result updates trigger scrollIntoView for the clamped visible item.
+      scrollIntoView.mockClear();
+      fireEvent.change(input, { target: { value: "会话 10" } });
+      expect(scrollIntoView).toHaveBeenCalled();
+      scrollIntoView.mockClear();
+      deferredSearch.resolve({
+        data: [{
+          conversation: { id: "conv-async", title: "异步命中会话", updated_at: "2026-08-22T00:00:00.000Z" },
+          message_id: "msg-async",
+          snippet: "会话 10 body match",
+        }],
+        next_cursor: null,
+      });
+      await waitFor(() => expect(screen.getByRole("option", { name: /异步命中会话/ })).toBeTruthy());
+      expect(scrollIntoView).toHaveBeenCalled();
+
+      // Escape restores closed state without mutating draft.
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+      expect(useAppStore.getState().draft).toBe("Keep keyboard scroll draft");
+
+      // Reopen, navigate to a conversation, and press Enter to execute it.
+      act(() => { useAppStore.setState({ commandPaletteOpen: true }); });
+      const reopenedInput = screen.getByRole("combobox");
+      fireEvent.keyDown(reopenedInput, { key: "ArrowDown" });
+      fireEvent.keyDown(reopenedInput, { key: "Enter" });
+      expect(requestSwitch).toHaveBeenCalledWith("conv-2");
+      expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+    } finally {
+      useAppStore.setState({ requestConversationSwitch: originalSwitch });
+    }
+  });
+
+  it("executes recent-conversation numbered shortcuts according to platform/target config without breaking filtering or modal guards", () => {
+    const platformSpy = vi.spyOn(navigator, "platform", "get");
+    const originalSwitch = useAppStore.getState().requestConversationSwitch;
+    const requestSwitch = vi.fn();
+    const tabListener = vi.fn();
+    window.addEventListener("select-numbered-tab", tabListener);
+    try {
+      for (const scenario of [
+        { platform: "Win32", target: "tabs" as const, expectedHints: ["Alt+1", "Alt+2"], pressValid: { key: "2", altKey: true }, pressWrongGroup: { key: "1", ctrlKey: true } },
+        { platform: "Win32", target: "sidebar" as const, expectedHints: ["Ctrl+1", "Ctrl+2"], pressValid: { key: "2", ctrlKey: true }, pressWrongGroup: { key: "1", altKey: true } },
+        { platform: "MacIntel", target: "tabs" as const, expectedHints: ["⌃1", "⌃2"], pressValid: { key: "2", ctrlKey: true }, pressWrongGroup: { key: "1", metaKey: true } },
+        { platform: "MacIntel", target: "sidebar" as const, expectedHints: ["⌘1", "⌘2"], pressValid: { key: "2", metaKey: true }, pressWrongGroup: { key: "1", ctrlKey: true } },
+      ]) {
+        platformSpy.mockReturnValue(scenario.platform);
+        requestSwitch.mockClear();
+        tabListener.mockClear();
+        useAppStore.setState({
+          commandPaletteOpen: true,
+          runtimeSession: null,
+          slashCommands: [],
+          draft: "Keep shortcut draft",
+          primaryNumberShortcutTarget: scenario.target,
+          conversationId: "conv-current",
+          conversations: [
+            { id: "conv-current", title: "当前会话", updatedAt: "2026-08-10T00:00:00.000Z" },
+            { id: "conv-1", title: "第一会话", updatedAt: "2026-08-09T00:00:00.000Z" },
+            { id: "conv-2", title: "第二会话", updatedAt: "2026-08-08T00:00:00.000Z" },
+          ],
+          requestConversationSwitch: requestSwitch,
+        });
+
+        render(<CommandPalette />);
+        expect(screen.getByText(scenario.expectedHints[0])).toBeTruthy();
+        expect(screen.getByText(scenario.expectedHints[1])).toBeTruthy();
+        const input = screen.getByRole("combobox");
+
+        // Wrong-group number key (tabs target) must neither switch recent chat nor trigger background tab switch.
+        fireEvent.keyDown(input, scenario.pressWrongGroup);
+        expect(requestSwitch).not.toHaveBeenCalled();
+        expect(tabListener).not.toHaveBeenCalled();
+        expect(useAppStore.getState().commandPaletteOpen).toBe(true);
+
+        // Out-of-range index (>2 recents) does nothing and leaves palette open.
+        fireEvent.keyDown(input, { ...scenario.pressValid, key: "9" });
+        expect(requestSwitch).not.toHaveBeenCalled();
+        expect(useAppStore.getState().commandPaletteOpen).toBe(true);
+
+        // During search filtering, hints are omitted and numbered shortcuts do not jump to stale recents.
+        fireEvent.change(input, { target: { value: "第二" } });
+        fireEvent.keyDown(input, scenario.pressValid);
+        expect(requestSwitch).not.toHaveBeenCalled();
+        expect(useAppStore.getState().commandPaletteOpen).toBe(true);
+
+        // Clearing filter restores numbered shortcut execution for the exact conversation ID.
+        fireEvent.change(input, { target: { value: "" } });
+        fireEvent.keyDown(input, scenario.pressValid);
+        expect(requestSwitch).toHaveBeenCalledExactlyOnceWith("conv-2");
+        expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+        expect(useAppStore.getState().draft).toBe("Keep shortcut draft");
+        cleanup();
+      }
+    } finally {
+      window.removeEventListener("select-numbered-tab", tabListener);
+      useAppStore.setState({ requestConversationSwitch: originalSwitch });
+      platformSpy.mockRestore();
+    }
   });
 });

@@ -46,6 +46,7 @@ class WorkspaceSearchResultResponse(WorkspaceExecutionIdentity):
 class WorkspaceSearchResponse(WorkspaceExecutionIdentity):
     query: str
     results: list[WorkspaceSearchResultResponse] = Field(default_factory=list)
+    empty_reason: str | None = None
 
 
 class WorkspaceFileResponse(WorkspaceExecutionIdentity):

@@ -269,3 +269,91 @@ async def test_ownerless_search_keeps_its_existing_local_service(tmp_path):
     status, payload = response(request)
     assert status == 200 and payload["results"][0]["name"] == "app.ts"
     assert "conversation_id" not in payload and request.incoming.qsize() == 2
+
+
+@pytest.mark.asyncio
+async def test_absolute_path_search_supports_unicode_spaces_and_enforces_workspace_boundaries(local_search, tmp_path, monkeypatch):
+    owner = local_search
+    deep = owner.workspace / "src/deep/中文 目录"
+    deep.mkdir(parents=True)
+    target = deep / "same name.ts"
+    target.write_text("export const ok = true;\n", encoding="utf-8")
+
+    # Outside file must never leak through absolute or symlink queries.
+    outside = tmp_path / "outside-secret.txt"
+    outside.write_text("secret\n", encoding="utf-8")
+    escape_link = owner.workspace / "escape-link.txt"
+    try:
+        escape_link.symlink_to(outside)
+    except OSError:
+        pass
+
+    # 1. Exact absolute path in ExecutorEditorService resolves canonical relative path + works for /read.
+    abs_req = asgi_search(owner.app, owner.workspace, query=f"  {target}  ")
+    await asyncio.wait_for(abs_req.task, 5)
+    status, payload = response(abs_req)
+    assert status == 200
+    assert payload["empty_reason"] is None
+    assert payload["results"][0]["path"] == "src/deep/中文 目录/same name.ts"
+    assert payload["results"][0]["kind"] == "file"
+
+    # 2. Tilde (~/) path inside home works when HOME points to parent directory.
+    monkeypatch.setenv("HOME", str(owner.workspace.parent))
+    home_relative = "~/" + owner.workspace.name + "/src/deep/中文 目录/same name.ts"
+    service = owner.services[-1]
+    service.scope = replace(service.scope, user_home_uri=owner.workspace.parent.as_uri())
+    tilde_req = asgi_search(owner.app, owner.workspace, query=home_relative)
+    await asyncio.wait_for(tilde_req.task, 5)
+    status, payload = response(tilde_req)
+    assert status == 200 and payload["results"][0]["path"] == "src/deep/中文 目录/same name.ts"
+
+    # 3. Directory vs missing vs outside vs symlink escape vs protected path boundaries.
+    dir_req = asgi_search(owner.app, owner.workspace, query=str(deep))
+    await asyncio.wait_for(dir_req.task, 5)
+    status, dir_payload = response(dir_req)
+    assert status == 200 and dir_payload["results"] == [] and dir_payload["empty_reason"] == "directory"
+
+    missing_req = asgi_search(owner.app, owner.workspace, query=str(deep / "missing.ts"))
+    await asyncio.wait_for(missing_req.task, 5)
+    status, missing_payload = response(missing_req)
+    assert status == 200 and missing_payload["results"] == [] and missing_payload["empty_reason"] is None
+
+    outside_req = asgi_search(owner.app, owner.workspace, query=str(outside))
+    await asyncio.wait_for(outside_req.task, 5)
+    status, outside_payload = response(outside_req)
+    assert status == 200 and outside_payload["results"] == [] and outside_payload["empty_reason"] == "outside_workspace"
+
+    if escape_link.is_symlink():
+        escape_req = asgi_search(owner.app, owner.workspace, query=str(escape_link))
+        await asyncio.wait_for(escape_req.task, 5)
+        status, escape_payload = response(escape_req)
+        assert status == 200 and escape_payload["results"] == [] and escape_payload["empty_reason"] == "outside_workspace"
+
+    protected = owner.workspace / ".gitconfig"
+    protected.write_text("[user]\nname = hidden\n", encoding="utf-8")
+    protected_req = asgi_search(owner.app, owner.workspace, query=str(protected))
+    await asyncio.wait_for(protected_req.task, 5)
+    status, _ = response(protected_req)
+    assert status == 403
+
+    # 4. Ownerless WorkspaceService symmetry via HTTP route.
+    @asynccontextmanager
+    async def ownerless_factory():
+        yield WorkspaceService(get_workspace_root=lambda: owner.workspace)
+
+    ownerless_app = search_application(ownerless_factory)
+    ownerless_hit = asgi_search(ownerless_app, owner.workspace, query=str(target))
+    await asyncio.wait_for(ownerless_hit.task, 5)
+    status, hit_payload = response(ownerless_hit)
+    assert status == 200 and hit_payload["results"][0]["path"] == "src/deep/中文 目录/same name.ts"
+
+    ownerless_protected = asgi_search(ownerless_app, owner.workspace, query=str(protected))
+    await asyncio.wait_for(ownerless_protected.task, 5)
+    status, _ = response(ownerless_protected)
+    assert status == 403
+
+    # 5. Relative fuzzy search continues to work alongside absolute-path support.
+    fuzzy_req = asgi_search(owner.app, owner.workspace, query="same name")
+    await asyncio.wait_for(fuzzy_req.task, 5)
+    status, fuzzy_payload = response(fuzzy_req)
+    assert status == 200 and fuzzy_payload["results"][0]["path"] == "src/deep/中文 目录/same name.ts"

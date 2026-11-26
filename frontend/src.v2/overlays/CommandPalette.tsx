@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Fragment, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useAppStore } from "../stores";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { sendChatMessage } from "../chat/sendChatMessage";
@@ -11,7 +11,8 @@ import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { openPreviewServiceManager } from "../lib/preview-server-actions";
 import { openNewBrowserTab } from "../chat/openWebInBrowser";
-import { formatShortcut } from "../lib/keyboard-shortcuts";
+import { formatShortcut, matchesShortcut } from "../lib/keyboard-shortcuts";
+import { formatNumberedShortcut, numberedShortcut } from "../lib/shortcut-navigation";
 import { dispatchQueuedMessageHistory, queuedMessageHistorySnapshot, subscribeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { useConversationSearch } from "../hooks/useConversationSearch";
 import { getWebSocket } from "../hooks/useWebSocket";
@@ -53,14 +54,22 @@ const highlightMatch = (label: string, query: string): React.ReactNode => {
   );
 };
 
-function CommandMenuSurface({ label, close, children }: { label: string; close: () => void; children: ReactNode }) {
+function CommandMenuSurface({ label, close, onKeyDown, children }: {
+  label: string;
+  close: () => void;
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
+  children: ReactNode;
+}) {
   const dialogRef = useFocusTrap(true);
   return <div className="overlay-backdrop" onClick={close} style={{ position: "fixed", inset: 0, background: "var(--backdrop-overlay)",
     display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "12vh 16px 16px", zIndex: "var(--z-modal)", pointerEvents: "auto" }}>
     <div ref={dialogRef} className="modal-content command-palette-surface" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
       onClick={event => event.stopPropagation()} onKeyDown={event => {
-        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
-        event.preventDefault(); event.stopPropagation(); close();
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+          event.preventDefault(); event.stopPropagation(); close();
+          return;
+        }
+        onKeyDown?.(event);
       }}>
       {children}
     </div>
@@ -86,6 +95,7 @@ const CommandPaletteActions = () => {
   const appMode = useAppStore((s) => s.appMode);
   const themeMode = useAppStore((s) => s.themeMode);
   const shortcuts = useAppStore((s) => s.shortcutBindings);
+  const primaryNumberShortcutTarget = useAppStore((s) => s.primaryNumberShortcutTarget);
   const queueHistory = useSyncExternalStore(subscribeQueuedMessageHistory, queuedMessageHistorySnapshot);
   const panelSlots = useAppStore((s) => s.panelSlots);
   const slashCommands = useAppStore((s) => s.slashCommands);
@@ -108,6 +118,11 @@ const CommandPaletteActions = () => {
   const globalSearchEnabled = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true);
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const activeOptionRef = useRef<HTMLButtonElement | null>(null);
+  const selectionSourceRef = useRef<"keyboard" | "reset" | "pointer">("reset");
+  const keyboardNavigatingRef = useRef(false);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const bodySearch = useConversationSearch({ query, enabled: commandPaletteOpen && globalSearchEnabled });
   // Closing the palette never dismisses a pending approval; the approval lives
   // in the composer. Esc and outside clicks must return to it.
@@ -117,13 +132,14 @@ const CommandPaletteActions = () => {
 
   useEffect(() => {
     if (commandPaletteOpen) {
+      selectionSourceRef.current = "reset";
+      keyboardNavigatingRef.current = false;
+      lastPointerRef.current = null;
       setQuery("");
       setActiveIdx(0);
       sendClientCommand({ type: "commands.list" });
     }
   }, [commandPaletteOpen]);
-
-  if (!commandPaletteOpen) return null;
 
   const focusedPane = panelSlots.find((slot) => slot.focused) ?? panelSlots[0];
   const runRuntimeSlashCommand = async (commandLine: string) => {
@@ -171,7 +187,7 @@ const CommandPaletteActions = () => {
       .map(c => [c.id, c])).values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     : metadataMatches;
   const recentConversationActions: PaletteAction[] = matchedConversations.map((c, i) => {
-    const shortcut = trimmedQuery ? "" : `Ctrl+${i + 1}`;
+    const shortcut = trimmedQuery || i >= 9 ? "" : formatNumberedShortcut("sidebar", primaryNumberShortcutTarget, i + 1);
     const goal = c.goal?.text ?? "";
     const goalStart = Math.max(0, goal.toLowerCase().indexOf(trimmedQuery) - 20);
     const goalHint = trimmedQuery && goal
@@ -456,15 +472,34 @@ const CommandPaletteActions = () => {
     ...runtimeSlashActions,
   ];
   const groupOrder: PaletteAction["group"][] = ["最近会话", "导航", "工作区", "命令"];
-  const actions = unsortedActions.filter(action => !action.codeOnly || appMode === "code").sort(
-    (left, right) => groupOrder.indexOf(left.group) - groupOrder.indexOf(right.group),
-  );
+  const actions = commandPaletteOpen
+    ? unsortedActions.filter(action => !action.codeOnly || appMode === "code").sort(
+      (left, right) => groupOrder.indexOf(left.group) - groupOrder.indexOf(right.group),
+    )
+    : [];
 
-  const filtered = trimmedQuery
-    ? actions.filter((a) => a.group === "最近会话" && globalSearchEnabled
-      || `${a.label} ${a.hint ?? ""}`.toLowerCase().includes(trimmedQuery))
-    : actions;
-  const activeOptionId = filtered[activeIdx] ? `command-palette-option-${filtered[activeIdx].id}` : undefined;
+  const filtered = !commandPaletteOpen
+    ? []
+    : trimmedQuery
+      ? actions.filter((a) => a.group === "最近会话" && globalSearchEnabled
+        || `${a.label} ${a.hint ?? ""}`.toLowerCase().includes(trimmedQuery))
+      : actions;
+  const clampedActiveIdx = filtered.length > 0 ? Math.min(activeIdx, filtered.length - 1) : 0;
+  const activeOptionId = filtered[clampedActiveIdx] ? `command-palette-option-${filtered[clampedActiveIdx].id}` : undefined;
+
+  useEffect(() => {
+    if (activeIdx !== clampedActiveIdx) {
+      selectionSourceRef.current = "reset";
+      setActiveIdx(clampedActiveIdx);
+    }
+  }, [activeIdx, clampedActiveIdx]);
+
+  useEffect(() => {
+    if (!commandPaletteOpen || selectionSourceRef.current === "pointer") return;
+    activeOptionRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [commandPaletteOpen, activeOptionId, clampedActiveIdx, filtered.length]);
+
+  if (!commandPaletteOpen) return null;
 
   const runAction = (idx: number) => {
     if (filtered[idx]) {
@@ -473,8 +508,37 @@ const CommandPaletteActions = () => {
     }
   };
 
+  const MODAL_GLOBAL_ACTIONS = ["commandPalette", "settings", "shortcutHelp", "globalSearch", "openGeneralSettings"] as const;
+  const handleSurfaceKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.defaultPrevented || e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+    if (MODAL_GLOBAL_ACTIONS.some((action) => matchesShortcut(e.nativeEvent, shortcuts[action]))) return;
+    const numbered = numberedShortcut(e.nativeEvent, primaryNumberShortcutTarget);
+    if (numbered) {
+      if (numbered.target === "sidebar") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!trimmedQuery) {
+          const targetAction = recentConversationActions[numbered.index];
+          if (targetAction) {
+            targetAction.run();
+            useAppStore.setState({ commandPaletteOpen: false });
+          }
+        }
+      }
+      return;
+    }
+  };
+
+  const handlePointerMoveOnList = (clientX: number, clientY: number): boolean => {
+    const previous = lastPointerRef.current;
+    const moved = previous === null ? false : (clientX !== previous.x || clientY !== previous.y);
+    lastPointerRef.current = { x: clientX, y: clientY };
+    if (moved) keyboardNavigatingRef.current = false;
+    return moved;
+  };
+
   return (
-    <CommandMenuSurface label={tr("命令面板")} close={closePaletteIfIdle}>
+    <CommandMenuSurface label={tr("命令面板")} close={closePaletteIfIdle} onKeyDown={handleSurfaceKeyDown}>
         <input
           className="command-palette-input"
           role="combobox"
@@ -483,27 +547,40 @@ const CommandPaletteActions = () => {
           aria-activedescendant={activeOptionId}
           aria-autocomplete="list"
           value={query}
-          onChange={(e) => { setQuery(e.target.value); setActiveIdx(0); }}
+          onChange={(e) => {
+            selectionSourceRef.current = "reset";
+            keyboardNavigatingRef.current = false;
+            setQuery(e.target.value);
+            setActiveIdx(0);
+          }}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "ArrowDown") {
               e.preventDefault();
-              setActiveIdx((i) => filtered.length ? (i + 1) % filtered.length : 0);
+              selectionSourceRef.current = "keyboard";
+              keyboardNavigatingRef.current = true;
+              setActiveIdx((i) => filtered.length ? (Math.min(i, filtered.length - 1) + 1) % filtered.length : 0);
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
-              setActiveIdx((i) => filtered.length ? (i - 1 + filtered.length) % filtered.length : 0);
+              selectionSourceRef.current = "keyboard";
+              keyboardNavigatingRef.current = true;
+              setActiveIdx((i) => filtered.length ? (Math.min(i, filtered.length - 1) - 1 + filtered.length) % filtered.length : 0);
             } else if (e.key === "Enter") {
               e.preventDefault();
-              runAction(activeIdx);
+              runAction(clampedActiveIdx);
             }
           }}
           placeholder={tr("搜索命令或会话…")}
         />
         <div
+          ref={listRef}
           id="command-palette-listbox"
           className="command-palette-listbox"
           role="listbox"
           aria-label={tr("命令与会话")}
+          onMouseMove={(event) => {
+            handlePointerMoveOnList(event.clientX, event.clientY);
+          }}
           onScroll={event => {
             const list = event.currentTarget;
             if (list.scrollHeight - list.scrollTop - list.clientHeight < 80) bodySearch.loadMore();
@@ -528,13 +605,28 @@ const CommandPaletteActions = () => {
                   </div>
                 )}
                 <button
+                ref={i === clampedActiveIdx ? activeOptionRef : undefined}
                 type="button"
                 id={`command-palette-option-${a.id}`}
                 className="command-palette-option"
                 role="option"
-                aria-selected={i === activeIdx}
+                aria-selected={i === clampedActiveIdx}
                 onClick={() => runAction(i)}
-                onMouseEnter={() => setActiveIdx(i)}
+                onMouseMove={(event) => {
+                  if (handlePointerMoveOnList(event.clientX, event.clientY) || !keyboardNavigatingRef.current) {
+                    selectionSourceRef.current = "pointer";
+                    setActiveIdx(i);
+                  }
+                }}
+                onMouseEnter={(event) => {
+                  const previous = lastPointerRef.current;
+                  const movedFromKnown = previous !== null && (event.clientX !== previous.x || event.clientY !== previous.y);
+                  if (keyboardNavigatingRef.current && !movedFromKnown) return;
+                  lastPointerRef.current = { x: event.clientX, y: event.clientY };
+                  keyboardNavigatingRef.current = false;
+                  selectionSourceRef.current = "pointer";
+                  setActiveIdx(i);
+                }}
               >
                 <span style={{ flex: 1, minWidth: 0, display: "grid", gap: 3 }}>
                   <span>{highlightMatch(a.label, query)}</span>

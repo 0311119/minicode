@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any
 from contextlib import asynccontextmanager
@@ -112,6 +113,91 @@ def search_workspace_directories(root: Path, query: str, limit: int) -> list[dic
     return results[:limit]
 
 
+def _is_absolute_search_query(query: str) -> bool:
+    stripped = query.strip()
+    return (
+        stripped.startswith("/")
+        or stripped == "~"
+        or stripped.startswith("~/")
+        or stripped.startswith("~\\")
+        or bool(re.match(r"^[A-Za-z]:[\\/]", stripped))
+        or stripped.startswith("\\\\")
+    )
+
+
+def _search_absolute_workspace_path(*, root: Path, query: str, kind: str) -> dict[str, Any]:
+    from backend.security.sensitive_files import _is_dangerous_path, is_protected_write_path
+
+    resolved_root = root.resolve()
+    if not resolved_root.exists() or not resolved_root.is_dir():
+        raise FileNotFoundError(f"Workspace folder is missing: {root}")
+    stripped = query.strip()
+    try:
+        candidate = Path(stripped).expanduser()
+    except (RuntimeError, ValueError):
+        return {"query": query, "results": [], "empty_reason": "outside_workspace"}
+    if not candidate.is_relative_to(resolved_root):
+        matched_ancestor = None
+        for ancestor in (candidate, *candidate.parents):
+            try:
+                if ancestor.exists() and ancestor.resolve() == resolved_root:
+                    matched_ancestor = ancestor
+                    break
+            except OSError:
+                continue
+        if matched_ancestor is not None:
+            rel_part = candidate.relative_to(matched_ancestor).as_posix()
+            candidate = resolved_root if rel_part == "." else resolved_root / rel_part
+    lexical_normalized = Path(os.path.normpath(str(candidate)))
+    if not lexical_normalized.is_relative_to(resolved_root):
+        return {"query": query, "results": [], "empty_reason": "outside_workspace"}
+    resolved_target = candidate.resolve(strict=False)
+    if not resolved_target.is_relative_to(resolved_root):
+        return {"query": query, "results": [], "empty_reason": "outside_workspace"}
+    launch_path = resolved_root / ".minicode" / "launch.json"
+    if not (lexical_normalized == launch_path and resolved_target == launch_path):
+        rel_lexical = lexical_normalized.relative_to(resolved_root)
+        rel_resolved = resolved_target.relative_to(resolved_root)
+        if (
+            is_protected_write_path(lexical_normalized, resolved_path=resolved_target)
+            or (lexical_normalized != resolved_root and _is_dangerous_path(rel_lexical))
+            or (resolved_target != resolved_root and _is_dangerous_path(rel_resolved))
+        ):
+            raise HTTPException(status_code=403, detail="Refusing to read protected path.")
+    if not os.path.lexists(resolved_target):
+        return {"query": query, "results": []}
+    if not resolved_target.exists():
+        return {"query": query, "results": []}
+    if not os.access(resolved_target, os.R_OK):
+        raise HTTPException(status_code=403, detail=f"Permission denied: {query}")
+    relative = resolved_target.relative_to(resolved_root).as_posix()
+    if resolved_target.is_dir():
+        if kind == "file" or relative == ".":
+            return {"query": query, "results": [], "empty_reason": "directory"}
+        return {
+            "query": query,
+            "results": [{
+                "path": relative,
+                "name": resolved_target.name,
+                "score": 1000.0,
+                "matched_indices": [],
+                "kind": "folder",
+            }],
+        }
+    if not resolved_target.is_file() or kind == "folder" or relative == ".":
+        return {"query": query, "results": []}
+    return {
+        "query": query,
+        "results": [{
+            "path": relative,
+            "name": resolved_target.name,
+            "score": 1000.0,
+            "matched_indices": [],
+            "kind": "file",
+        }],
+    }
+
+
 def workspace_search_payload(
     *,
     root: Path,
@@ -120,6 +206,8 @@ def workspace_search_payload(
     include_tests: bool,
     kind: str,
 ) -> dict[str, Any]:
+    if _is_absolute_search_query(query):
+        return _search_absolute_workspace_path(root=root, query=query, kind=kind)
     from backend.workspace.fuzzy_search import get_global_fuzzy_search
 
     results: list[dict[str, Any]] = []

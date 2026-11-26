@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
@@ -112,6 +113,134 @@ function scoreWorkspaceSearchMatch(relativePath, query) {
   return { score, matched_indices: matchedIndices };
 }
 
+function isAbsoluteSearchQuery(value) {
+  const trimmed = String(value || "").trim();
+  return (
+    trimmed.startsWith("/")
+    || trimmed === "~"
+    || trimmed.startsWith("~/")
+    || trimmed.startsWith("~\\")
+    || /^[A-Za-z]:[\\/]/.test(trimmed)
+    || trimmed.startsWith("\\\\")
+  );
+}
+
+function isPathInsideDirectory(targetPath, rootDir) {
+  const rel = path.relative(rootDir, targetPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+async function searchAbsoluteWorkspacePath(workspaceRoot, rawQuery, searchKind) {
+  const trimmedQuery = String(rawQuery || "").trim();
+  const expandedQuery = trimmedQuery === "~"
+    ? os.homedir()
+    : /^~[\\/]/.test(trimmedQuery)
+      ? path.join(os.homedir(), trimmedQuery.slice(2))
+      : trimmedQuery;
+  const realRoot = await fs.promises.realpath(workspaceRoot);
+  let candidate = path.resolve(expandedQuery);
+  if (!isPathInsideDirectory(candidate, realRoot)) {
+    let cursor = candidate;
+    let rebased = false;
+    while (true) {
+      try {
+        if (isSamePath(await fs.promises.realpath(cursor), realRoot)) {
+          const tail = path.relative(cursor, candidate);
+          candidate = tail ? path.join(realRoot, tail) : realRoot;
+          rebased = true;
+          break;
+        }
+      } catch {
+        // Parent may not exist yet; keep walking ancestors.
+      }
+      const parent = path.dirname(cursor);
+      if (parent === cursor) break;
+      cursor = parent;
+    }
+    if (!rebased && !isPathInsideDirectory(candidate, workspaceRoot)) {
+      return {
+        query: String(rawQuery || ""),
+        results: [],
+        truncated: false,
+        visited_entries: 0,
+        empty_reason: "outside_workspace",
+      };
+    }
+  }
+  let stat;
+  try {
+    stat = await fs.promises.stat(candidate);
+  } catch (error) {
+    if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+      return {
+        query: String(rawQuery || ""),
+        results: [],
+        truncated: false,
+        visited_entries: 0,
+      };
+    }
+    throw error;
+  }
+  const realTarget = await fs.promises.realpath(candidate);
+  if (!isPathInsideDirectory(realTarget, realRoot) || !isWithinTrustedWorkspace(realTarget)) {
+    return {
+      query: String(rawQuery || ""),
+      results: [],
+      truncated: false,
+      visited_entries: 0,
+      empty_reason: "outside_workspace",
+    };
+  }
+  if (!isReadablePath(realTarget)) {
+    throw new Error(`Path is not readable: ${trimmedQuery}`);
+  }
+  await fs.promises.access(realTarget, fs.constants.R_OK);
+  const relativePath = path.relative(realRoot, realTarget).replace(/\\/g, "/");
+  if (stat.isDirectory()) {
+    if (searchKind === "file" || !relativePath) {
+      return {
+        query: String(rawQuery || ""),
+        results: [],
+        truncated: false,
+        visited_entries: 0,
+        empty_reason: "directory",
+      };
+    }
+    return {
+      query: String(rawQuery || ""),
+      results: [{
+        path: relativePath,
+        name: path.basename(realTarget),
+        score: 1000,
+        matched_indices: [],
+        kind: "folder",
+      }],
+      truncated: false,
+      visited_entries: 1,
+    };
+  }
+  if (!stat.isFile() || searchKind === "folder" || !relativePath) {
+    return {
+      query: String(rawQuery || ""),
+      results: [],
+      truncated: false,
+      visited_entries: 0,
+    };
+  }
+  return {
+    query: String(rawQuery || ""),
+    results: [{
+      path: relativePath,
+      name: path.basename(realTarget),
+      score: 1000,
+      matched_indices: [],
+      kind: "file",
+    }],
+    truncated: false,
+    visited_entries: 1,
+  };
+}
+
 async function searchWorkspaceFiles(rootPath, query, limit = 20, kind = "file") {
   const workspaceRoot = assertTrustedPath(rootPath, "Workspace root");
   if (!fs.existsSync(workspaceRoot)) {
@@ -120,6 +249,9 @@ async function searchWorkspaceFiles(rootPath, query, limit = 20, kind = "file") 
 
   const maxResults = Math.max(1, Math.min(Number(limit) || 20, 100));
   const searchKind = ["file", "folder", "all"].includes(kind) ? kind : "file";
+  if (isAbsoluteSearchQuery(query)) {
+    return searchAbsoluteWorkspacePath(workspaceRoot, query, searchKind);
+  }
   const results = [];
   const startedAt = Date.now();
   let visitedEntries = 0;
