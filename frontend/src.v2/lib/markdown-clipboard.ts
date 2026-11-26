@@ -6,12 +6,13 @@ const mathDisplay = "data-math-display";
 const promptLabel = "data-prompt-link-label";
 const promptHref = "data-prompt-link-href";
 const promptSelector = `[${promptLabel}][${promptHref}]`;
+const inlineAncestors = 'a[href], b, code, del, em, i, kbd, s, strong, sub, sup, u, [data-markdown-copy="inline-code"]';
 const blockTags = new Set(["BLOCKQUOTE", "DIV", "H1", "H2", "H3", "H4", "H5", "H6", "LI", "P", "PRE"]);
 const copyAttributes: Record<string, string[]> = {
   A: ["href", "title"], BLOCKQUOTE: ["cite"],
   IMG: ["src", "srcset", "sizes", "alt", "title", "width", "height"],
-  LI: ["value"], OL: ["start"], Q: ["cite"],
-  TD: ["colspan", "rowspan"], TH: ["colspan", "rowspan"], TIME: ["datetime"],
+  LI: ["value"], OL: ["start", "reversed"], Q: ["cite"],
+  TD: ["align", "colspan", "rowspan"], TH: ["align", "colspan", "rowspan"], TIME: ["datetime"],
 };
 
 // vpGo.c → Z8fU.l → ZIaK.cx: citations copy as actual path/line text.
@@ -33,7 +34,7 @@ export function normalizePromptClipboardText(prompt: string): string {
 export function readMarkdownClipboard(root: HTMLElement): MarkdownClipboard | null {
   const range = root.ownerDocument.createRange();
   range.selectNodeContents(root);
-  return copyRange(range);
+  return copyRange(range, root);
 }
 
 export function writeMarkdownSelection(root: HTMLElement, data: DataTransfer | null): boolean {
@@ -43,15 +44,16 @@ export function writeMarkdownSelection(root: HTMLElement, data: DataTransfer | n
   if (!root.contains(range.startContainer)) return false;
   const editable = closest(range.startContainer, '[contenteditable="true"], [contenteditable="plaintext-only"]');
   if (editable && editable === closest(range.endContainer, '[contenteditable="true"], [contenteditable="plaintext-only"]')) return false;
-  const content = copyRange(range);
+  const content = copyRange(range, root.contains(range.endContainer) ? root : null);
   if (!content) return false;
   data.setData("text/plain", content["text/plain"]);
   data.setData("text/html", content["text/html"]);
   return true;
 }
 
-function copyRange(original: Range): MarkdownClipboard | null {
+function copyRange(original: Range, root: HTMLElement | null): MarkdownClipboard | null {
   const range = original.cloneRange();
+  if (root && !root.contains(range.commonAncestorContainer)) return null;
   for (const selector of [`[${mathSource}]`, ".katex-display", ".katex", promptSelector]) expandBoundary(range, selector);
   const start = closest(range.startContainer, "[data-markdown-copy]");
   const end = closest(range.endContainer, "[data-markdown-copy]");
@@ -59,7 +61,7 @@ function copyRange(original: Range): MarkdownClipboard | null {
   const kind = common?.getAttribute("data-markdown-copy");
   if (kind === "exclude") return null;
   if (kind === "code-block") {
-    const text = range.toString();
+    const text = selectedCodeText(range, common!);
     const full = range.startContainer === range.endContainer && range.startOffset === 0
       && range.endOffset === range.startContainer.childNodes.length
       && (range.startContainer === common || closest(range.startContainer, "svg") === range.startContainer);
@@ -72,6 +74,14 @@ function copyRange(original: Range): MarkdownClipboard | null {
   }
   const clone = range.cloneContents();
   preserveRenderedLineBreaks(range, clone);
+  // xprp.A restores only the safe inline ancestors omitted by cloneContents.
+  // Clone the wrappers without bringing any unselected siblings along.
+  for (let ancestor = closest(range.commonAncestorContainer, inlineAncestors); ancestor && root?.contains(ancestor);
+    ancestor = ancestor.parentElement?.closest(inlineAncestors) ?? null) {
+    const wrapper = ancestor.cloneNode(false);
+    wrapper.appendChild(clone);
+    clone.appendChild(wrapper);
+  }
   for (const math of clone.querySelectorAll(".katex")) {
     const annotation = math.querySelector('annotation[encoding="application/x-tex"]');
     if (!annotation) continue;
@@ -80,11 +90,6 @@ function copyRange(original: Range): MarkdownClipboard | null {
   }
   const semantic = clone.ownerDocument.createDocumentFragment();
   for (const node of Array.from(clone.childNodes)) appendSemantic(semantic, node, clone.ownerDocument);
-  if (kind === "inline-code") {
-    const code = clone.ownerDocument.createElement("code");
-    code.append(...Array.from(semantic.childNodes));
-    semantic.append(code);
-  }
   let plain = Array.from(semantic.childNodes).map(plainNode).join("").trim();
   const firstBlank = closest(range.startContainer, '[data-markdown-copy="blank-lines"]');
   if (firstBlank) {
@@ -97,12 +102,81 @@ function copyRange(original: Range): MarkdownClipboard | null {
     plain += "\n" + suffix.toString();
   }
   if (!plain.length) return null;
-  const html = clone.ownerDocument.createElement("div");
-  html.append(semantic);
+  const html = selectionHtml(semantic, range, root);
   for (const math of html.querySelectorAll(`[${mathSource}]`)) {
     math.textContent = latexText(math.getAttribute(mathSource) ?? "", math.getAttribute(mathDisplay) === "true");
   }
   return { "text/plain": plain, "text/html": html.innerHTML };
+}
+
+function selectedCodeText(range: Range, common: Element): string {
+  // Old highlighted/offscreen groups used block spans instead of source
+  // newline nodes. Keep that structure copyable while ordinary code now
+  // exposes literal source text, including newlines between measured groups.
+  const legacyLines = Array.from(common.querySelectorAll(".code-line-group > .block:not(.code-line)"));
+  if (legacyLines.length) return legacyLines.filter(line => range.intersectsNode(line))
+    .map(line => selectedText(range, line)).join("\n");
+  return selectedText(range, common);
+}
+
+function selectedText(range: Range, root: Element): string {
+  const nodes = root.ownerDocument.createNodeIterator(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  let text = "";
+  for (let node = nodes.nextNode(); node; node = nodes.nextNode()) {
+    if (!range.intersectsNode(node) || closest(node, '.sr-only, [aria-hidden="true"], [data-markdown-copy="exclude"]')) continue;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const value = node.nodeValue ?? "";
+      text += value.slice(node === range.startContainer ? range.startOffset : 0, node === range.endContainer ? range.endOffset : value.length);
+    } else if (node instanceof Element && node.tagName === "BR") text += "\n";
+  }
+  return text;
+}
+
+function selectionHtml(semantic: DocumentFragment, range: Range, root: HTMLElement | null): HTMLDivElement {
+  const doc = semantic.ownerDocument;
+  const common = range.commonAncestorContainer;
+  const item = closest(common, "ul > li, ol > li");
+  const list = item?.parentElement;
+  const wrapItem = Boolean(item && list && (!root || root.contains(list))
+    && (item === common && semantic.querySelector("ul, ol") || containsListItemContent(range, item)));
+  const context = wrapItem ? list! : common;
+  const isList = context instanceof Element && context.matches("ul, ol");
+  const container = doc.createElement("div");
+  const content = isList ? doc.createElement(context.localName) : container;
+  if (context instanceof HTMLOListElement) {
+    const items = Array.from(context.children).filter((child): child is HTMLLIElement => child instanceof HTMLLIElement);
+    let index = context.reversed && !context.hasAttribute("start") ? items.length : context.start;
+    for (const child of items) {
+      if (child.hasAttribute("value")) index = child.value;
+      if (range.intersectsNode(child)) {
+        if (index !== 1 || context.reversed) content.setAttribute("start", String(index));
+        break;
+      }
+      index += context.reversed ? -1 : 1;
+    }
+    content.toggleAttribute("reversed", context.reversed);
+  }
+  const destination = wrapItem && isList ? content.appendChild(doc.createElement("li")) : content;
+  destination.append(semantic);
+  if (isList) container.append(content);
+  return container;
+}
+
+function containsListItemContent(range: Range, item: Element): boolean {
+  let first: Node | undefined, last: Node | undefined;
+  for (const child of Array.from(item.childNodes)) {
+    if (child instanceof Element && child.matches("ul, ol")) break;
+    if (child.nodeType !== Node.TEXT_NODE || child.textContent?.trim()) {
+      first ??= child;
+      last = child;
+    }
+  }
+  if (!first || !last) return false;
+  while (first.firstChild) first = first.firstChild;
+  while (last.lastChild) last = last.lastChild;
+  const start = first.nodeValue ?? "";
+  return range.isPointInRange(first, start.length - start.trimStart().length)
+    && range.isPointInRange(last, last.nodeValue?.trimEnd().length ?? 0);
 }
 
 function preserveRenderedLineBreaks(range: Range, clone: DocumentFragment): void {
@@ -163,7 +237,16 @@ function appendSemantic(parent: Node, node: Node, doc: Document): void {
     } else for (const child of Array.from(node.childNodes)) appendSemantic(parent, child, doc);
     return;
   }
-  if (kind === "code-block") { parent.appendChild(codeBlock(doc, codeText(node))); return; }
+  if (kind === "code-block") {
+    // xprp.b prefers the clipped source child over the full-source attribute
+    // retained by cloneContents when a selection crosses into another block.
+    const source = node.querySelector("code[data-markdown-copy-content]");
+    if (source) {
+      const pre = doc.createElement("pre"); pre.dir = "ltr";
+      appendSemantic(pre, source, doc); parent.appendChild(pre);
+    } else parent.appendChild(codeBlock(doc, codeText(node)));
+    return;
+  }
   if (kind === "rich-block") {
     const content = node.querySelector("[data-markdown-copy-content]");
     if (content) appendSemantic(parent, content, doc);

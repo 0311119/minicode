@@ -5,7 +5,7 @@ import { useMeasuredMarkdownBlock } from "./useMeasuredMarkdownBlock";
 
 const LINES_PER_CHUNK = 64;
 
-const CodeLines = memo(({ text, html, start, reveal }: { text: string; html?: string; start: number; reveal: boolean }) => {
+const CodeLines = memo(({ text, html, trailingNewline, reveal }: { text: string; html?: string; trailingNewline: boolean; reveal: boolean }) => {
   const ref = useMeasuredMarkdownBlock<HTMLSpanElement>();
   const [skipped, setSkipped] = useState(false);
   const [visibleHtml, setVisibleHtml] = useState(html);
@@ -33,8 +33,8 @@ const CodeLines = memo(({ text, html, start, reveal }: { text: string; html?: st
   return visibleHtml !== undefined
     ? <span ref={ref} className="code-line-group block md-measured-block" dangerouslySetInnerHTML={{ __html: visibleHtml }} />
     : <span ref={ref} className="code-line-group block md-measured-block">
-      {text.split("\n").map((line, index) => <span className="block" key={index}>
-        <span aria-hidden="true" className="code-theme-line-number">{start + index + 1}</span>{line}
+      {text.split("\n").map((line, index, lines) => <span className="code-line block" key={index}>
+        {line}{index < lines.length - 1 || trailingNewline ? "\n" : null}
       </span>)}
     </span>;
 });
@@ -63,8 +63,9 @@ export const CodeBlockContent = ({ text, highlightedLines }: { text: string; hig
   const chunks = [];
   for (let start = 0; start < lines.length; start += LINES_PER_CHUNK) {
     const html = highlightedLines?.slice(start, start + LINES_PER_CHUNK).map((line, index) =>
-      `<span class="block"><span aria-hidden="true" class="code-theme-line-number">${start + index + 1}</span>${line}</span>`).join("");
-    chunks.push(<CodeLines key={start} start={start} text={lines.slice(start, start + LINES_PER_CHUNK).join("\n")} html={html} reveal={searching || printing} />);
+      `<span class="code-line block">${line}${start + index < lines.length - 1 ? "\n" : ""}</span>`).join("");
+    chunks.push(<CodeLines key={start} trailingNewline={start + LINES_PER_CHUNK < lines.length}
+      text={lines.slice(start, start + LINES_PER_CHUNK).join("\n")} html={html} reveal={searching || printing} />);
   }
   return <>{chunks}</>;
 };

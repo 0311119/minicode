@@ -5,19 +5,22 @@ import { emptyAppearanceThemes, defaultThemePreferences } from "../../lib/appear
 import { useAppStore } from "../../stores";
 import CodeThemeHighlighter from "./CodeThemeHighlighter";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY, setMarkdownCodeBlockWordWrap, useMarkdownCodeBlockWordWrap } from "./code-block-presentation";
 
-afterEach(() => { cleanup(); useAppStore.setState({ appearanceThemes: emptyAppearanceThemes() }); });
-it("keeps the fence header, typography and line-number gutter steady when streaming settles", async () => {
+afterEach(() => { cleanup(); setMarkdownCodeBlockWordWrap(false); localStorage.removeItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY); useAppStore.setState({ appearanceThemes: emptyAppearanceThemes() }); });
+it("keeps the fence header and code typography steady without a line-number gutter when streaming settles", async () => {
   const code = "const value = 1;";
   const view = render(<MarkdownRenderer content={`\`\`\`javascript\n${code}\n`} isStreaming />);
   const styles = () => [view.container.querySelector("pre")?.getAttribute("style"),
     view.container.querySelector(".code-theme-line-number")?.getAttribute("class")];
-  expect(view.container.querySelector(".code-block-wrapper")?.textContent).toContain("javascript");
+  const header = view.container.querySelector(".code-block-header");
+  expect(header).not.toBeNull();
   const before = styles();
   view.rerender(<MarkdownRenderer content={`\`\`\`javascript\n${code}\n\`\`\``} isStreaming={false} />);
   await waitFor(() => expect(view.container.querySelector("pre code")?.textContent).toContain(code));
   expect(styles()).toEqual(before);
-  expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(1);
+  expect(view.container.querySelector(".code-block-header")).toBe(header);
+  expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(0);
 });
 
 it.each(["\n```\n", "\n```", ""])("retains measured fence nodes when the stream finishes with %j", async closing => {
@@ -36,7 +39,8 @@ it.each(["\n```\n", "\n```", ""])("retains measured fence nodes when the stream 
   await waitFor(() => expect([...view.container.querySelectorAll("code span[style]")].some(span => span.textContent?.trim() === "const")).toBe(true));
   expect(groups[0].style.getPropertyValue("--markdown-block-height")).toBe("1408px");
   expect(view.container.querySelector(".code-block-wrapper")?.getAttribute("data-markdown-copy-text")).toBe(code);
-  expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(130);
+  expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(0);
+  expect(view.container.querySelector("pre code")!.textContent).toBe(code);
   if (closing) {
     view.rerender(<MarkdownRenderer content={`${source}${closing}\n\nMore text follows.`} isStreaming={false} />);
     expect(view.container.querySelector("pre")).toBe(pre);
@@ -52,9 +56,54 @@ it("updates an already rendered fence with actual TextMate colors in the same mo
   await waitFor(() => expect(token()?.style.color).toBe("rgb(255, 123, 114)"));
   act(() => useAppStore.setState({ appearanceThemes: { ...themes, dark: { ...themes.dark, codeThemeId: "dracula" } } }));
   await waitFor(() => expect(token()?.style.color).toBe("rgb(255, 121, 198)"));
-  expect(view.container.querySelector("pre")!.style.fontFamily).toBe("var(--editor-font-family)");
-  expect(view.container.querySelector("pre")!.style.fontSize).toBe("var(--editor-font-size)");
-  expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(2);
+  expect(view.container.querySelector("pre")!.style.fontFamily).toBe("var(--font-mono)");
+  expect(view.container.querySelector("pre")!.style.fontSize).toBe("var(--font-code-size, var(--code-font-size, 12px))");
+  expect(view.container.querySelector<HTMLElement>("pre code")!.style.font).toBe("inherit");
+  expect(view.container.querySelector("pre code")!.hasAttribute("data-markdown-copy-content")).toBe(true);
+  expect(view.container.querySelectorAll(".code-theme-line-number")).toHaveLength(0);
   expect(view.container.textContent).toContain('const answer = "<Hello>";');
   expect(view.container.querySelector("Hello")).toBeNull();
+});
+
+it("shares the native word-wrap preference between code blocks and preserves it across remounts", () => {
+  const source = `const longLine = \"${"中文👩‍💻".repeat(50)}\";\n  const nextLine = 2;`;
+  const Controls = () => {
+    const [wrapped, setWrapped] = useMarkdownCodeBlockWordWrap();
+    return <button aria-pressed={wrapped} onClick={() => setWrapped(!wrapped)}>Toggle wrap</button>;
+  };
+  const content = <><Controls /><CodeThemeHighlighter language="text" resolvedTheme="dark" isStreaming>{source}</CodeThemeHighlighter>
+    <CodeThemeHighlighter language="text" resolvedTheme="dark" isStreaming>{source}</CodeThemeHighlighter></>;
+  const view = render(content);
+  const pre = () => [...view.container.querySelectorAll("pre")];
+  expect(pre().map(el => el.style.whiteSpace)).toEqual(["pre", "pre"]);
+  act(() => view.getByRole("button", { name: "Toggle wrap" }).click());
+  expect(pre().map(el => el.style.whiteSpace)).toEqual(["pre-wrap", "pre-wrap"]);
+  expect(view.getByRole("button").getAttribute("aria-pressed")).toBe("true");
+  expect(localStorage.getItem("codex:persisted-atom:markdownCodeBlockWordWrap")).toBe("true");
+  expect(pre().map(el => el.textContent)).toEqual([source, source]);
+  expect(pre().map(el => el.getAttribute("data-markdown-copy-text"))).toEqual([source, source]);
+  view.unmount();
+  const reopened = render(content);
+  expect([...reopened.container.querySelectorAll("pre")].map(el => el.style.whiteSpace)).toEqual(["pre-wrap", "pre-wrap"]);
+  act(() => reopened.getByRole("button").click());
+  expect([...reopened.container.querySelectorAll("pre")].map(el => el.style.whiteSpace)).toEqual(["pre", "pre"]);
+  expect(localStorage.getItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY)).toBe("false");
+});
+
+it("synchronizes storage changes from another renderer and keeps explicit wrap modes independent", () => {
+  const source = "source\n  second line";
+  const view = render(<><CodeThemeHighlighter language="text" resolvedTheme="dark" isStreaming>{source}</CodeThemeHighlighter>
+    <CodeThemeHighlighter language="text" resolvedTheme="dark" isStreaming shouldWrapCode={false}>{source}</CodeThemeHighlighter></>);
+  const styles = () => [...view.container.querySelectorAll("pre")].map(el => el.style.whiteSpace);
+  act(() => {
+    localStorage.setItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY, "true");
+    window.dispatchEvent(new StorageEvent("storage", { key: MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY, newValue: "true" }));
+  });
+  expect(styles()).toEqual(["pre-wrap", "pre"]);
+  act(() => {
+    localStorage.removeItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY);
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+  });
+  expect(styles()).toEqual(["pre", "pre"]);
+  expect(view.container.querySelectorAll("code")[0].textContent).toBe(source);
 });

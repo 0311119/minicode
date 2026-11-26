@@ -1,4 +1,5 @@
 import { Children, isValidElement, memo, useState, useCallback, useEffect, useId, useMemo, useRef, createContext, useContext, useDeferredValue } from "react";
+import { createPortal } from "react-dom";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { decodeString } from "micromark-util-decode-string";
@@ -13,7 +14,7 @@ import {
   type OrdinaryVisualizationRenderer,
   type PreparedVisualizationMarkdown,
 } from "../visualizations/ordinary-visualization-markdown";
-import { codeBlockStyle } from "./code-block-presentation";
+import { getCodeBlockStyle, useMarkdownCodeBlockWordWrap, codeBlockLanguageLabel } from "./code-block-presentation";
 import { promptFileReference, type PromptPathReference } from "./prompt-file-reference";
 import { CodeBlockContent } from "./CodeBlockContent";
 import CodeThemeHighlighter from "./CodeThemeHighlighter";
@@ -46,10 +47,18 @@ import type { WorkspaceFileOwner } from "../../stores/types";
 import { isDesktop, openPath, revealPath } from "../../desktop/runtime";
 import { useContextMenu } from "../../components/useContextMenu";
 import { copyText } from "../../lib/clipboard";
-import { isPreviewableMediaPath } from "../../lib/media-types";
-import { editorPathsEqual } from "../../stores/shared-helpers";
 import { openPreferredFile } from "../../lib/open-preferred-target";
 import { useI18n } from "../../i18n";
+import { copyContent } from "../../lib/clipboard";
+import { readMarkdownClipboard } from "../../lib/markdown-clipboard";
+import { ResourceCodeIcon, ResourceCopyIcon, ResourceCopiedIcon } from "../../lib/conversation-resource-icons";
+import { DisableWordWrap } from "../../lib/file-viewer-source-icons";
+import { VisualizationExpandIcon } from "../visualizations/VisualizationSourceIcons";
+import { ImageViewCloseIcon } from "../../components/image-preview/image-view-dialog-icons";
+import { useImageViewWindowLayout } from "../../components/image-preview/image-view-dialog-window";
+import { useFocusTrap, useEscapeKey } from "../../hooks/useFocusTrap";
+import { Tip } from "../../components/Tooltip";
+import "../../components/image-preview/image-view-dialog.css";
 import { withoutCodeCommentDirectives } from "../../lib/code-comment";
 import {
   isWindowsLikeWorkspacePath,
@@ -80,6 +89,7 @@ interface Props {
   allowVisualizationInteractions?: boolean;
   knownFilePaths?: string[];
   openFileLinksInSidePanel?: boolean;
+  allowWideBlocks?: boolean;
 }
 
 type MarkdownNode = {
@@ -102,6 +112,8 @@ type MarkdownHtmlNode = {
   value?: string;
   properties?: Record<string, unknown>;
   children?: MarkdownHtmlNode[];
+  position?: MarkdownNode["position"];
+  data?: { markdownTableSource?: string };
 };
 
 type ResolvedTheme = "light" | "dark";
@@ -607,7 +619,17 @@ const normalizeLatexDelimiters = (value: string): string => {
     });
 };
 
-const CopyButton = ({ text }: { text: string }) => {
+const EnableMarkdownWordWrapIcon = createSourceIconFactory({
+  "text-overflow-light-16": {
+    viewBox: "0 0 16 16",
+    body: '<path d="M7.99976 10.1411C8.28971 10.1411 8.52515 10.3766 8.52515 10.6665V13.3335C8.52497 13.6233 8.2896 13.8579 7.99976 13.8579C7.71003 13.8578 7.47454 13.6232 7.47437 13.3335V10.6665C7.47437 10.3766 7.70992 10.1412 7.99976 10.1411Z" fill="currentColor"/><path d="M10.9626 5.62939C11.1677 5.42437 11.4998 5.42437 11.7048 5.62939L13.5281 7.45264C13.8303 7.75532 13.8306 8.24583 13.5281 8.54834L11.7048 10.3716C11.4999 10.5764 11.1677 10.5762 10.9626 10.3716C10.7576 10.1666 10.7576 9.83442 10.9626 9.62939L12.0662 8.52588H2.66675C2.37696 8.52588 2.14162 8.29021 2.14136 8.00049C2.14136 7.71054 2.3768 7.4751 2.66675 7.4751H12.0662L10.9626 6.37158C10.7576 6.16656 10.7576 5.83442 10.9626 5.62939Z" fill="currentColor"/><path d="M7.99976 2.14111C8.28971 2.14111 8.52515 2.37655 8.52515 2.6665V5.3335C8.52497 5.6233 8.2896 5.85791 7.99976 5.85791C7.71003 5.85778 7.47454 5.62321 7.47437 5.3335V2.6665C7.47437 2.37664 7.70992 2.14125 7.99976 2.14111Z" fill="currentColor"/>',
+  },
+})(["text-overflow-light-16"]);
+
+const CopyButton = ({ text, label, className = "code-action-btn", onCopy, onKeyDown }: {
+  text: string; label?: string; className?: string; onCopy?: () => Promise<boolean>;
+  onKeyDown?: React.KeyboardEventHandler<HTMLButtonElement>;
+}) => {
   const { t } = useI18n();
   const [copiedSource, setCopiedSource] = useState<{ text: string } | null>(null);
   const copied = copiedSource?.text === text;
@@ -617,77 +639,35 @@ const CopyButton = ({ text }: { text: string }) => {
     return () => window.clearTimeout(timer);
   }, [copiedSource]);
   const handleCopy = useCallback(async () => {
-    if (await copyText(text, t("代码"))) setCopiedSource({ text });
-  }, [text, t]);
+    if (await (onCopy ? onCopy() : copyText(text, t("代码")))) setCopiedSource({ text });
+  }, [text, t, onCopy]);
+  const title = copied ? t("已复制") : label ?? t("复制代码");
 
   return (
-    <button
+    <Tip content={title} delayDuration={250}><button
       type="button"
       onClick={handleCopy}
-      style={{
-        color: copied ? "var(--state-success)" : "var(--text-muted)",
-        right: 6,
-      }}
-      className="code-action-btn absolute top-1.5 bg-[var(--surface-raised)] border border-[var(--border-subtle)] rounded-[var(--radius-sm,4px)] px-2 py-0.5 cursor-pointer text-[var(--text-xs)] opacity-0 transition-[opacity,color] duration-150 z-[1]"
+      onKeyDown={onKeyDown}
+      aria-label={title}
+      className={className}
+      data-markdown-copy="exclude"
     >
-      {t(copied ? "已复制" : "复制")}
-    </button>
-  );
-};
-
-const InsertButton = ({ text }: { text: string }) => {
-  const { t } = useI18n();
-  const appMode = useAppStore((s) => s.appMode);
-  const activeTabPath = useAppStore((s) => s.activeTabPath);
-  const editableTab = useAppStore((s) => s.editorTabs.some((tab) => editorPathsEqual(tab.path, s.activeTabPath, s.workingDirectory)
-    && !tab.loading && !tab.error && !tab.largeFile && !tab.readOnly && !isPreviewableMediaPath(tab.path)));
-  const [insertedSource, setInsertedSource] = useState<{ text: string; path: string | null } | null>(null);
-  const inserted = insertedSource?.text === text && insertedSource.path === activeTabPath;
-  const canInsert = appMode === "code" && editableTab;
-  useEffect(() => {
-    if (!insertedSource) return;
-    const timer = window.setTimeout(() => setInsertedSource(null), 1400);
-    return () => window.clearTimeout(timer);
-  }, [insertedSource]);
-
-  const handleInsert = useCallback(() => {
-    if (!canInsert) return;
-    const event = new CustomEvent("editor:insert-text", { detail: { text, handled: false } });
-    window.dispatchEvent(event);
-    if (!event.detail.handled) {
-      pushToast(t("编辑器尚未就绪，请稍后重试。"), "warning", 1800);
-      return;
-    }
-    setInsertedSource({ text, path: activeTabPath });
-    pushToast(t("已插入 {path}", { path: activeTabPath || "" }), "success", 1200);
-  }, [activeTabPath, canInsert, text, t]);
-
-  if (!canInsert) return null;
-  return (
-    <button
-      type="button"
-      onClick={handleInsert}
-      style={{
-        color: inserted ? "var(--state-success)" : "var(--text-muted)",
-        right: 58,
-      }}
-      className="code-action-btn absolute top-1.5 bg-[var(--surface-raised)] border border-[var(--border-subtle)] rounded-[var(--radius-sm,4px)] px-2 py-0.5 cursor-pointer text-[var(--text-xs)] opacity-0 transition-[opacity,color] duration-150 z-[1]"
-      title={t("插入到 {path}", { path: activeTabPath || "" })}
-    >
-      {t(inserted ? "已插入" : "插入")}
-    </button>
+      {copied ? <ResourceCopiedIcon size={16} aria-hidden="true" /> : <ResourceCopyIcon size={16} aria-hidden="true" />}
+    </button></Tip>
   );
 };
 
 const PlainCodeBlock = ({ text }: { text: string }) => {
+  const [wordWrap] = useMarkdownCodeBlockWordWrap();
   return (
     <pre
-      style={codeBlockStyle}
-      className="overflow-x-auto"
+      style={getCodeBlockStyle(wordWrap)}
+      className="code-block-source overflow-x-auto"
+      dir="ltr"
       data-markdown-copy="code-block"
       data-markdown-copy-text={text}
     >
-      <code><CodeBlockContent text={text} /></code>
+      <code data-markdown-copy-content><CodeBlockContent text={text} /></code>
     </pre>
   );
 };
@@ -697,16 +677,27 @@ const MeasuredMarkdownBlock = ({ className, ...props }: React.HTMLAttributes<HTM
   return <div {...props} ref={ref} className={`md-measured-block ${className}`} />;
 };
 
-const CodeBlockFrame = ({ text, language, children }: { text: string; language?: string; children: React.ReactNode }) => (
-  <MeasuredMarkdownBlock className="code-block-wrapper relative" data-markdown-copy="code-block" data-markdown-copy-text={text}>
-    {language && <div className="code-block-header flex justify-between items-center px-3 py-1 bg-[var(--surface-active)]">
-      <span className="text-[var(--text-xs)] text-[var(--text-muted)] font-[var(--font-mono)]">{language}</span>
-    </div>}
-    <InsertButton text={text} />
-    <CopyButton text={text} />
+const CodeBlockFrame = ({ text, language, children }: { text: string; language?: string; children: React.ReactNode }) => {
+  const { t } = useI18n();
+  const [wordWrap, setWordWrap] = useMarkdownCodeBlockWordWrap();
+  const title = wordWrap ? t("禁用自动换行") : t("启用自动换行");
+  const label = codeBlockLanguageLabel(language);
+  const languageLabel = label === "Plain text" ? t("纯文本") : label;
+  return <MeasuredMarkdownBlock className="code-block-wrapper relative" data-markdown-copy="code-block" data-markdown-copy-text={text}>
+    <div className="code-block-header" data-markdown-copy="exclude" contentEditable={false}>
+      {languageLabel && <ResourceCodeIcon size={20} aria-hidden="true" />}
+      <span className="code-block-title">{languageLabel}</span>
+      <div className="code-block-controls" data-code-block-controls role="presentation">
+        <Tip content={title} delayDuration={250}><button type="button" className="code-action-btn"
+          aria-label={title} aria-pressed={wordWrap} onClick={() => setWordWrap(previous => !previous)}>
+          {wordWrap ? <DisableWordWrap size={16} aria-hidden="true" /> : <EnableMarkdownWordWrapIcon size={16} aria-hidden="true" />}
+        </button></Tip>
+        <CopyButton text={text} />
+      </div>
+    </div>
     {children}
-  </MeasuredMarkdownBlock>
-);
+  </MeasuredMarkdownBlock>;
+};
 
 const MermaidBlock = ({ chart, resolvedTheme }: { chart: string; resolvedTheme: ResolvedTheme }) => {
   const { t } = useI18n();
@@ -1097,39 +1088,6 @@ const editorTargetFromHref = (href: string, workspaceRoot?: string, documentDire
     return null;
   }
   return null;
-};
-
-const proseOptionListPattern = /^\s*[\p{L}\p{N}][\p{L}\p{N}\s&+.-]*(?:\s*\/\s*[\p{L}\p{N}][\p{L}\p{N}\s&+.-]*){1,}\s*$/u;
-const proseInlinePattern = /^[\p{L}\p{N}\s·,，.。:：;；!?！？'"“”‘’\-–—\/+&%℃°]+$/u;
-const codeLikeInlinePattern = /(?:[`\\{}[\]()<>=]|[_$]|&&|\|\||::|=>|->|[A-Za-z]:[\\/]|\.{1,2}[\\/]|(?:^|\s)[\\/][\w.-]+|[\w.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|json|md|css|scss|html|tsx?|ya?ml|toml|rs|go|java|kt|swift|php|rb|sh|ps1)\b|(?:^|\s)-{1,2}[\w-]+|^\s*(?:npm|pnpm|yarn|bun|node|npx|python|py|pip|uv|pytest|git|curl|docker|kubectl|powershell|cmd|rg)\b|\b(?:const|let|var|function|return|import|export|class|async|await|def|lambda|SELECT|UPDATE|INSERT|DELETE)\b|[a-z]+[A-Z][A-Za-z]*|\w+\.\w+\()/;
-
-const isProseOptionList = (value: string): boolean => {
-  const text = value.trim();
-  if (!text || !text.includes("/")) return false;
-  if (text.length > 80 || codeLikeInlinePattern.test(text)) return false;
-  return proseOptionListPattern.test(text);
-};
-
-const shouldRenderInlineCodeAsProse = (value: string): boolean => {
-  const text = value.trim();
-  if (!text || text.length > 96) return false;
-  if (codeLikeInlinePattern.test(text)) return false;
-  return proseInlinePattern.test(text);
-};
-
-const InlineOptionList = ({ text }: { text: string }) => {
-  const parts = text.split("/").map((part) => part.trim()).filter(Boolean);
-  if (parts.length < 2) return <>{text}</>;
-  return (
-    <span className="md-inline-option-list">
-      {parts.map((part, index) => (
-        <span key={`${part}-${index}`} className="md-inline-option-fragment">
-          {index > 0 && <span className="md-inline-option-separator" aria-hidden="true">/</span>}
-          <span className="md-inline-option">{part}</span>
-        </span>
-      ))}
-    </span>
-  );
 };
 
 const fileChipClassName = "md-file-chip";
@@ -1537,7 +1495,159 @@ const MarkdownRenderContext = createContext<{
   scopeId: string;
   headingId: ReturnType<typeof createMarkdownHeadingIdAssigner>;
   streamingTail: boolean;
+  source: string;
+  allowWideBlocks: boolean;
 } | null>(null);
+
+type MarkdownContainerPrefix = { quote: true } | { indentation: number };
+const markdownContainerSource = (source: string, node?: MarkdownHtmlNode, prefixes: MarkdownContainerPrefix[] = []): string => {
+  const start = node?.position?.start.offset;
+  const end = node?.position?.end.offset;
+  if (start === undefined || end === undefined) return "";
+  return source.slice(start, end).split("\n").map((raw, index) => {
+    if (index === 0) return raw;
+    let line = raw;
+    for (const prefix of prefixes) line = "quote" in prefix ? line.replace(/^[\t ]*>[\t ]?/, "")
+      : line.replace(new RegExp(`^[\\t ]{0,${prefix.indentation}}`), "");
+    return line;
+  }).join("\n").trim();
+};
+
+const normalizeMarkdownTables = () => (tree: MarkdownHtmlNode, file: { toString(): string }) => {
+  const source = file.toString();
+  const text = (node: MarkdownHtmlNode): string => node.type === "text" ? node.value ?? "" : node.children?.map(text).join("") ?? "";
+  const visit = (node: MarkdownHtmlNode, prefixes: MarkdownContainerPrefix[]): void => {
+    if (node.tagName === "blockquote") prefixes = [...prefixes, { quote: true }];
+    if (node.tagName === "li" && node.position?.start.offset !== undefined) {
+      const marker = /^(?:[-+*]|\d+[.)])[\t ]+/.exec(source.slice(node.position.start.offset));
+      if (marker) prefixes = [...prefixes, { indentation: marker[0].length }];
+    }
+    if (node.tagName === "table") {
+      node.data = { ...node.data, markdownTableSource: markdownContainerSource(source, node, prefixes) };
+      const rows = node.children?.flatMap(group => group.children?.filter(row => row.tagName === "tr") ?? []) ?? [];
+      const lengths: number[] = [];
+      for (const row of rows) row.children?.filter(cell => cell.tagName === "th" || cell.tagName === "td").forEach((cell, column) => {
+        lengths[column] = Math.max(lengths[column] ?? 0, text(cell).length);
+      });
+      for (const row of rows) row.children?.filter(cell => cell.tagName === "th" || cell.tagName === "td").forEach((cell, column) => {
+        const length = lengths[column];
+        cell.properties = { ...cell.properties, dataColSize: length <= 40 ? "sm" : length <= 100 ? "md" : length <= 160 ? "lg" : "xl" };
+      });
+    }
+    node.children?.forEach(child => visit(child, prefixes));
+  };
+  visit(tree, []);
+};
+
+const scopeMarkdownFootnotes = ({ scopeId }: { scopeId: string }) => (tree: MarkdownHtmlNode) => {
+  const scoped = (value: string): string => /^(?:user-content-fn(?:ref)?-|footnote-label$)/.test(value) ? `${scopeId}-${value}` : value;
+  const visit = (node: MarkdownHtmlNode): void => {
+    const props = node.properties;
+    if (props) {
+      if (typeof props.id === "string") {
+        const id = props.id;
+        props.id = scoped(id);
+        if (node.tagName === "li" && id.startsWith("user-content-fn-")) props.tabIndex = -1;
+      }
+      if (typeof props.href === "string" && props.href.startsWith("#")) props.href = `#${scoped(props.href.slice(1))}`;
+      for (const key of ["ariaDescribedBy", "ariaLabelledBy"]) {
+        const value = props[key];
+        if (Array.isArray(value)) props[key] = value.map(id => typeof id === "string" ? scoped(id) : id);
+        else if (typeof value === "string") props[key] = value.split(/\s+/).map(scoped).join(" ");
+      }
+    }
+    node.children?.forEach(visit);
+  };
+  visit(tree);
+};
+
+const useMarkdownTableLabels = () => {
+  const { locale } = useI18n();
+  return locale === "zh-CN"
+    ? { preview: "表格预览", close: "关闭表格预览", scroll: "可横向滚动的表格", copy: "复制表格", expand: "展开表格", subject: "表格" }
+    : { preview: "Table preview", close: "Close table preview", scroll: "Scrollable table", copy: "Copy table", expand: "Expand table", subject: "table" };
+};
+
+function MarkdownTablePreview({ children, triggerRef, onClose }: {
+  children: React.ReactNode; triggerRef: React.RefObject<HTMLButtonElement>; onClose: () => void;
+}) {
+  const labels = useMarkdownTableLabels();
+  const layout = useImageViewWindowLayout();
+  const dialogRef = useFocusTrap(true, triggerRef);
+  useEscapeKey(onClose, true, dialogRef);
+  return createPortal(<div ref={dialogRef} role="dialog" aria-modal="true" aria-label={labels.preview}
+    className="mc-image-view-dialog" tabIndex={-1} data-markdown-copy="exclude"
+    data-windows-electron={layout.windowsElectron || undefined} style={{ "--codex-window-zoom": layout.windowZoom } as React.CSSProperties}>
+    <div className="mc-image-view-dialog-frame" data-right-window-controls={layout.rightWindowControls || undefined}>
+      <div className="mc-image-view-dialog-actions">
+        <button type="button" className="mc-image-view-dialog-control" aria-label={labels.close}
+          onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
+          onClick={event => { event.stopPropagation(); onClose(); }}><ImageViewCloseIcon size={18} aria-hidden="true" /></button>
+      </div>
+      <div className="md-prose md-table-preview">
+        <div className="md-table-scroller md-table-preview-scroller" role="region" aria-label={labels.scroll} tabIndex={0}>
+          <div className="md-table-preview-content">
+            {children}
+            <div aria-hidden="true" className="md-table-preview-bottom" />
+          </div>
+          <div aria-hidden="true" className="md-table-preview-end" />
+        </div>
+      </div>
+    </div>
+  </div>, document.body);
+}
+
+function MarkdownTable({ node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLTableElement>>) {
+  const labels = useMarkdownTableLabels();
+  const { source, allowWideBlocks } = useContext(MarkdownRenderContext)!;
+  const raw = (node as MarkdownHtmlNode)?.data?.markdownTableSource ?? markdownContainerSource(source, node as MarkdownHtmlNode);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const tableRef = useRef<HTMLTableElement>(null);
+  const expandRef = useRef<HTMLButtonElement>(null);
+  const measuredRef = useMeasuredMarkdownBlock<HTMLDivElement>();
+  const [overflow, setOverflow] = useState(false);
+  const [preview, setPreview] = useState(false);
+  useEffect(() => {
+    const scroller = scrollerRef.current!;
+    const table = tableRef.current!;
+    const measure = () => setOverflow(scroller.scrollWidth > scroller.clientWidth);
+    const observer = new ResizeObserver(measure);
+    observer.observe(scroller);
+    observer.observe(table);
+    measure();
+    return () => observer.disconnect();
+  }, []);
+  const copy = useCallback(async () => {
+    const wrapper = tableRef.current?.parentElement;
+    const content = wrapper && readMarkdownClipboard(wrapper);
+    return Boolean(content && await copyContent({ ...content, "text/plain": raw }, labels.subject));
+  }, [raw, labels.subject]);
+  const scrollFromControl = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    const scroller = scrollerRef.current;
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey || (event.altKey && !mac)
+      || !scroller || scroller.scrollWidth <= scroller.clientWidth || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+    event.preventDefault();
+    scroller.scrollBy({ left: (event.key === "ArrowLeft" ? -1 : 1) * (event.altKey ? scroller.clientWidth : 40) });
+  };
+  const table = <table {...props} dir="auto" className="md-table" />;
+  return <div ref={measuredRef} className="md-table-wrap md-measured-block" data-markdown-table
+    data-wide-block={allowWideBlocks ? "" : undefined} tabIndex={-1}>
+    <div ref={scrollerRef} className={`md-table-scroller${overflow ? " md-horizontal-scroll-fade" : ""}`}
+      data-horizontal-scroll aria-label={overflow ? labels.scroll : undefined} role={overflow ? "region" : undefined}
+      tabIndex={overflow ? 0 : undefined}>
+      <div className="md-table-content"><table {...props} ref={tableRef} dir="auto" className="md-table" /></div>
+    </div>
+    <div className="md-table-controls" data-markdown-copy="exclude" data-visible={preview || undefined}>
+      <CopyButton text={raw} label={labels.copy} className="md-table-action" onCopy={copy} onKeyDown={scrollFromControl} />
+      {(allowWideBlocks || overflow) && <Tip content={labels.expand} delayDuration={250}>
+        <button ref={expandRef} type="button" className="md-table-action" aria-label={labels.expand}
+          aria-haspopup="dialog" aria-expanded={preview} onClick={() => setPreview(true)}><VisualizationExpandIcon /></button>
+      </Tip>}
+    </div>
+    {preview && <MarkdownTablePreview triggerRef={expandRef} onClose={() => setPreview(false)}>{table}</MarkdownTablePreview>}
+  </div>;
+}
 
 // Component identities stay fixed while the tail becomes a committed block.
 // Render context can change without replacing the reader's DOM or selection.
@@ -1545,7 +1655,7 @@ const MarkdownRenderContext = createContext<{
 const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownPositionedProps<React.HTMLAttributes<HTMLHeadingElement>>) => {
     const { headingId } = useContext(MarkdownRenderContext)!;
     const base = markdownHeadingSlug(textFromReactNode(props.children));
-    const id = headingId(base, node?.position?.start?.line);
+    const id = props.id?.endsWith("-footnote-label") ? props.id : headingId(base, node?.position?.start?.line);
     const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
     const className = `md-heading${props.className ? ` ${props.className}` : ""}`;
     return <Tag {...props} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
@@ -1555,7 +1665,7 @@ const markdownComponents: MarkdownComponents = {
     const { resolvedTheme, streamingTail } = useContext(MarkdownRenderContext)!;
     const resourceScope = useContext(MarkdownResourceContext);
     const text = String(children).replace(/\n$/, "");
-    const match = /language-(\w+)/.exec(className ?? "");
+    const match = /language-([^\s]+)/.exec(className ?? "");
     const language = match?.[1]?.toLowerCase() ?? "";
     const nodePos = node?.position;
     const isBlock = nodePos && nodePos.end.line > nodePos.start.line;
@@ -1593,14 +1703,8 @@ const markdownComponents: MarkdownComponents = {
     if (inlineFileTarget) {
       return <GenericFileReferenceChip target={inlineFileTarget} presentation="code" {...resourceScope}>{children}</GenericFileReferenceChip>;
     }
-    if (isProseOptionList(text)) {
-      return <InlineOptionList text={text} />;
-    }
-    if (shouldRenderInlineCodeAsProse(text)) {
-      return <span className="md-inline-code-prose">{children}</span>;
-    }
     return (
-      <code className={`${className ?? ""} bg-[var(--surface-soft)] rounded-[5px] px-[5px] py-[1.5px] font-[var(--font-mono)] text-[0.86em] text-[var(--text-primary)]`}>
+      <code className={`md-inline-code${className ? ` ${className}` : ""}`} data-markdown-copy="inline-code" dir="ltr">
         {children}
       </code>
     );
@@ -1610,7 +1714,9 @@ const markdownComponents: MarkdownComponents = {
     const resourceScope = useContext(MarkdownResourceContext);
     const href = typeof props.href === "string" ? props.href : "";
     if (href.startsWith("#")) {
-      const targetId = `${scopeId}-${markdownHeadingSlug(decodeMarkdownFragment(href.slice(1)))}`;
+      const fragment = decodeMarkdownFragment(href.slice(1));
+      const footnote = fragment.startsWith(`${scopeId}-user-content-fn`);
+      const targetId = footnote ? fragment : `${scopeId}-${markdownHeadingSlug(fragment)}`;
       return (
         <a
           {...props}
@@ -1618,6 +1724,14 @@ const markdownComponents: MarkdownComponents = {
           className="md-text-link"
           onClick={(event) => {
             event.preventDefault();
+            if (footnote) {
+              const element = document.getElementById(targetId);
+              if (element && document.getElementById(scopeId)?.contains(element)) {
+                element.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
+                element.focus({ preventScroll: true });
+              }
+              return;
+            }
             const slug = markdownHeadingSlug(decodeMarkdownFragment(href.slice(1)));
             const headings = [...(document.getElementById(scopeId)?.querySelectorAll<HTMLElement>("[data-markdown-heading]") ?? [])];
             const numbered = /^(.*)-(\d+)$/.exec(slug);
@@ -1707,16 +1821,17 @@ const markdownComponents: MarkdownComponents = {
   li: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLLIElement>>) => (
     <li {...props} className={`md-list-item${className ? ` ${className}` : ""}`} />
   ),
-  table: ({ node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLTableElement>>) => (
-    <MeasuredMarkdownBlock className="md-table-wrap">
-      <table {...props} className="border-collapse text-[var(--text-sm)] w-full" />
-    </MeasuredMarkdownBlock>
-  ),
+  table: MarkdownTable,
+  thead: ({ node: _node, ...props }) => <thead {...props} dir="auto" className="md-table-head" />,
+  tbody: ({ node: _node, ...props }) => <tbody {...props} dir="auto" className="md-table-body" />,
+  tr: ({ node: _node, ...props }) => <tr {...props} dir="auto" className="md-table-row" />,
   th: ({ node: _node, ...props }: MarkdownElementProps<React.ThHTMLAttributes<HTMLTableCellElement>>) => (
-    <th {...props} className="border border-[var(--border-subtle)] px-2.5 py-1.5 bg-[var(--surface-soft)] text-left font-semibold" />
+    <th {...props} dir="auto" align={props.style?.textAlign as "left" | "center" | "right" | undefined}
+      className={`md-table-header-cell${Children.count(props.children) === 1 ? " md-table-single-child" : ""}`} />
   ),
   td: ({ node: _node, ...props }: MarkdownElementProps<React.TdHTMLAttributes<HTMLTableCellElement>>) => (
-    <td {...props} className="border border-[var(--border-subtle)] px-2.5 py-1.5" />
+    <td {...props} dir="auto" align={props.style?.textAlign as "left" | "center" | "right" | undefined}
+      className={`md-table-cell${/^\d+$/.test(textFromReactNode(props.children)) ? " md-table-numeric" : ""}${Children.count(props.children) === 1 ? " md-table-single-child" : ""}`} />
   ),
   blockquote: ({ node: _node, ...props }: MarkdownElementProps<React.BlockquoteHTMLAttributes<HTMLQuoteElement>>) => (
     <blockquote {...props} className="md-blockquote" />
@@ -1748,6 +1863,7 @@ const remarkPlugins: MarkdownRemarkPlugins = [
 
 const rehypePlugins: MarkdownRehypePlugins = [
   normalizeTaskListStructure,
+  normalizeMarkdownTables,
   [rehypeKatex, { strict: false, throwOnError: false }],
 ];
 
@@ -1919,10 +2035,12 @@ const StableMarkdown = memo(({ content, components, plugins, visualizationRefere
   visualizationReferences?: PreparedVisualizationMarkdown["references"];
 }) => {
   const resources = useContext(MarkdownResourceContext);
+  const { scopeId } = useContext(MarkdownRenderContext)!;
+  const scopedRehypePlugins = useMemo<MarkdownRehypePlugins>(() => [...rehypePlugins, [scopeMarkdownFootnotes, { scopeId }]], [scopeId]);
   const urlTransform = useCallback((url: string, key: string) => key === "src" && visualizationReferences?.has(url)
     ? url : markdownUrlTransform(url, key, resources), [resources, visualizationReferences]);
   return (
-    <ReactMarkdown remarkPlugins={plugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>
+    <ReactMarkdown remarkPlugins={plugins} rehypePlugins={scopedRehypePlugins} components={components} urlTransform={urlTransform}>
       {content}
     </ReactMarkdown>
   );
@@ -1932,20 +2050,19 @@ StableMarkdown.displayName = "StableMarkdown";
 export const MarkdownRenderer = memo(StreamingMarkdownView);
 
 const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, streamingTail = false,
-  renderInlineVisualizations, allowVisualizationInteractions = false }: {
+  renderInlineVisualizations, allowVisualizationInteractions = false, allowWideBlocks = false }: {
   part: MarkdownPart; scopeId: string; resolved: ResolvedTheme; plugins: MarkdownRemarkPlugins; openFence?: number; streamingTail?: boolean;
-  renderInlineVisualizations?: OrdinaryVisualizationRenderer; allowVisualizationInteractions?: boolean;
+  renderInlineVisualizations?: OrdinaryVisualizationRenderer; allowVisualizationInteractions?: boolean; allowWideBlocks?: boolean;
 }) => {
   const resources = useContext(MarkdownResourceContext);
   const headingId = useMemo(() => createMarkdownHeadingIdAssigner(`${scopeId}-p${part.start}`), [scopeId, part.start]);
-  const renderContext = useMemo(() => ({ resolvedTheme: resolved, scopeId, headingId, streamingTail }), [resolved, scopeId, headingId, streamingTail]);
   const fence = useMemo(() => {
     if (!part.fence) return undefined;
     if (openFence !== 0) {
       const tree = fromMarkdown(part.content);
       const node = tree.children[0];
       if (tree.children.length !== 1 || node?.type !== "code" || node.lang?.toLowerCase() === "mermaid") return undefined;
-      return { text: node.value, language: node.lang?.match(/^\w+/)?.[0] };
+      return { text: node.value, language: node.lang?.match(/^\S+/)?.[0] };
     }
     const newline = part.content.indexOf("\n");
     const openingLine = newline < 0 ? part.content : part.content.slice(0, newline);
@@ -1958,6 +2075,8 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
       original: part.content, enabled: Boolean(renderInlineVisualizations) && !fence,
       isStreaming: streamingTail, partStart: part.start,
     }), [part.content, part.start, fence, renderInlineVisualizations, streamingTail]);
+  const renderContext = useMemo(() => ({ resolvedTheme: resolved, scopeId, headingId, streamingTail,
+    source: visualization.content, allowWideBlocks }), [resolved, scopeId, headingId, streamingTail, visualization.content, allowWideBlocks]);
   const piecePlugins = useMemo<MarkdownRemarkPlugins>(() => visualization.references.size
     ? [...plugins, [remarkOrdinaryVisualizations, visualization.references]] : plugins,
   [plugins, visualization.references]);
@@ -1979,7 +2098,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
 });
 
 function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId,
-  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel }: Props) {
+  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false }: Props) {
   content = withoutCodeCommentDirectives(content);
   const resolved = useResolvedTheme();
   const rawId = useId();
@@ -2009,12 +2128,12 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   // a finished block under another component remounted its measured DOM.
   const committed = useMemo(() => view.wholeDocument ? [] : view.parts.map(part =>
     <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins}
-      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} />),
-  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions]);
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />),
+  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks]);
   return <MarkdownResourceContext.Provider value={resources}><div id={scopeId} className="md-body">
     {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
       streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins}
-      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} />]}
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />]}
   </div></MarkdownResourceContext.Provider>;
 }
 

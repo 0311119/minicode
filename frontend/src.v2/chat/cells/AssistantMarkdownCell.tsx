@@ -331,6 +331,7 @@ export const AssistantMarkdownCell = memo(function AssistantMarkdownCell({
           sourceThreadId={sourceThreadId}
           renderInlineVisualizations={renderInlineVisualizations}
           allowVisualizationInteractions={!isTranscriptMode}
+          allowWideBlocks
           openFileLinksInSidePanel
           />
         )}
@@ -372,6 +373,7 @@ export const AssistantMarkdownCell = memo(function AssistantMarkdownCell({
           sourceThreadId={sourceThreadId}
           renderInlineVisualizations={renderInlineVisualizations}
           allowVisualizationInteractions={!isTranscriptMode}
+          allowWideBlocks
           openFileLinksInSidePanel
           />
         )}

@@ -23,10 +23,10 @@ describe("actual Markdown code action consumers", () => {
     const code = "const value = 1;\n\nconsole.log(value);";
     runtime.clipboard.mockRejectedValueOnce(new Error("Clipboard denied"));
     render(<MarkdownRenderer content={markdown(code)} />);
-    fireEvent.click(screen.getByRole("button", { name: "复制" }));
+    fireEvent.click(screen.getByRole("button", { name: "复制代码" }));
     await waitFor(() => expect(runtime.toast).toHaveBeenCalledWith("复制代码失败：Clipboard denied", "error", 3000));
-    expect(screen.getByRole("button", { name: "复制" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "复制" }));
+    expect(screen.getByRole("button", { name: "复制代码" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "复制代码" }));
     await screen.findByRole("button", { name: "已复制" });
     expect(runtime.clipboard.mock.calls).toEqual([[code], [code]]);
   });
@@ -34,29 +34,44 @@ describe("actual Markdown code action consumers", () => {
     let finish!: () => void;
     runtime.clipboard.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
     const view = render(<MarkdownRenderer content={markdown("const OLD = 1;")} />);
-    fireEvent.click(screen.getByRole("button", { name: "复制" }));
+    fireEvent.click(screen.getByRole("button", { name: "复制代码" }));
     view.rerender(<MarkdownRenderer content={markdown("const NEW = 2;")} />);
     await act(async () => finish());
-    expect(screen.getByRole("button", { name: "复制" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "复制代码" })).toBeTruthy();
     expect(runtime.clipboard).toHaveBeenCalledWith("const OLD = 1;");
   });
-  it("inserts only through the mounted editor authority and retains the exact code payload", () => {
+  it("offers only icon copy and wrapping without insertion when an editor listener is mounted", async () => {
     const code = "const value = 1;\n\nconsole.log(value);";
     const delivered: string[] = [];
     const handler = (event: Event) => { const detail = (event as CustomEvent<{ text: string; handled: boolean }>).detail; delivered.push(detail.text); detail.handled = true; };
     window.addEventListener("editor:insert-text", handler);
-    const view = render(<MarkdownRenderer content={markdown(code)} />);
-    fireEvent.click(screen.getByRole("button", { name: "插入" }));
-    expect(delivered).toEqual([code]);
-    expect(useAppStore.getState().editorTabs[0].content).toBe("original");
-    expect(runtime.toast).toHaveBeenCalledWith("已插入 src/main.ts", "success", 1200);
-    view.unmount(); window.removeEventListener("editor:insert-text", handler);
+    try {
+      const view = render(<MarkdownRenderer content={markdown(code)} />);
+      const copy = screen.getByRole("button", { name: "复制代码" });
+      const wrap = screen.getByRole("button", { name: /^(启用|禁用)自动换行$/ });
+      expect(screen.queryByRole("button", { name: "插入" })).toBeNull();
+      expect(view.container.querySelectorAll(".code-block-controls button")).toHaveLength(2);
+      expect(view.container.querySelector(".code-block-title")?.textContent).toBe("TypeScript");
+      expect(copy.textContent).toBe("");
+      expect(wrap.textContent).toBe("");
+      expect(wrap.hasAttribute("aria-pressed")).toBe(true);
+      fireEvent.click(copy);
+      await screen.findByRole("button", { name: "已复制" });
+      expect(runtime.clipboard).toHaveBeenCalledWith(code);
+      expect(delivered).toEqual([]);
+      expect(useAppStore.getState().editorTabs[0].content).toBe("original");
+      expect(runtime.toast).not.toHaveBeenCalled();
+    } finally {
+      window.removeEventListener("editor:insert-text", handler);
+    }
   });
-  it("does not mutate the store before a real editor has mounted", () => {
+  it("does not expose insertion, dispatch editor events, or warn before an editor mounts", () => {
+    const dispatch = vi.spyOn(window, "dispatchEvent");
     render(<MarkdownRenderer content={markdown("const value = 1;")} />);
-    fireEvent.click(screen.getByRole("button", { name: "插入" }));
+    expect(screen.queryByRole("button", { name: "插入" })).toBeNull();
+    expect(dispatch.mock.calls.some(([event]) => event.type === "editor:insert-text")).toBe(false);
     expect(useAppStore.getState().editorTabs[0].content).toBe("original");
-    expect(runtime.toast).toHaveBeenCalledWith("编辑器尚未就绪，请稍后重试。", "warning", 1800);
+    expect(runtime.toast).not.toHaveBeenCalled();
   });
   it.each(["image.png", "file.pdf", "loading.ts", "readonly.ts"])("does not expose an insert action for %s", (path) => {
     useAppStore.setState({ editorTabs: [{ id: "uneditable", path, content: "", original: "", loading: path === "loading.ts", readOnly: path === "readonly.ts" }], activeTabPath: path });

@@ -910,3 +910,112 @@ describe("AssistantMarkdownCell fork workspace owner", () => {
     expect(sendMock).toHaveBeenCalledWith(expect.objectContaining({ type: "context.fork", conversation_id: "conv-fork", workspace_root: "C:/proj" }));
   });
 });
+
+describe("AssistantMarkdownCell semantic selection copy", () => {
+  const selectedPoint = (line: Element, offset: number): [Node, number] => {
+    const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    let remaining = offset, last: Node | undefined;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.parentElement?.closest('[aria-hidden="true"], [data-markdown-copy="exclude"]')) continue;
+      const length = node.nodeValue?.length ?? 0;
+      if (remaining <= length) return [node, remaining];
+      remaining -= length; last = node;
+    }
+    return [last!, last?.nodeValue?.length ?? 0];
+  };
+
+  const copySelection = (target: Element, range: Range) => {
+    const selected = document.getSelection()!;
+    selected.removeAllRanges(); selected.addRange(range);
+    const result = new Map<string, string>();
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { setData: (type: string, text: string) => result.set(type, text) } });
+    fireEvent(target, event);
+    expect(event.defaultPrevented).toBe(true);
+    selected.removeAllRanges();
+    return result;
+  };
+
+  it("copies only the selected source across the 64/65 boundary while streaming, completed and restored", () => {
+    useAppStore.setState({ appMode: "code" });
+    const lines = Array.from({ length: 66 }, (_, index) => '  const 行' + (index + 1) + ' = "中国👩‍💻";');
+    const source = lines.join("\n");
+    const view = render(<AssistantMarkdownCell cell={cell({ markdownSource: "```typescript\n" + source, isStreaming: true })} />);
+    for (const state of ["streaming", "complete", "restored"] as const) {
+      if (state !== "streaming") view.rerender(<AssistantMarkdownCell cell={cell({ id: state, markdownSource: "```typescript\n" + source + "\n```", isStreaming: false, terminalStatus: "completed" })} />);
+      const code = view.container.querySelector("pre > code")!;
+      const renderedLines = code.querySelectorAll(".code-line-group > .block");
+      expect(renderedLines.length).toBe(66);
+      const range = document.createRange();
+      range.setStart(...selectedPoint(renderedLines[62], 2));
+      range.setEnd(...selectedPoint(renderedLines[64], lines[64].length - 1));
+      const result = copySelection(code, range);
+      const expected = lines[62].slice(2) + "\n" + lines[63] + "\n" + lines[64].slice(0, -1);
+      expect(result.get("text/plain"), state).toBe(expected);
+      const html = document.createElement("div"); html.innerHTML = result.get("text/html")!;
+      expect(html.querySelector("pre > code")?.textContent, state).toBe(expected);
+      expect(html.querySelector("button, span")).toBeNull();
+    }
+  });
+
+  it("keeps clipped code at both prose boundaries while streaming, completed and freshly restored", () => {
+    useAppStore.setState({ appMode: "code" });
+    const lines = ["UNSELECTED_HEAD", "  VALUE中国👩‍💻", "UNSELECTED_TAIL"];
+    const source = lines.join("\n");
+    const markdownSource = "PROSE_BEFORE extra\n\n```text\n" + source + "\n```\n\nPROSE_AFTER suffix";
+    let view = render(<AssistantMarkdownCell cell={cell({ markdownSource, isStreaming: true })} />);
+    for (const state of ["streaming", "complete", "restored"] as const) {
+      if (state === "complete") view.rerender(<AssistantMarkdownCell cell={cell({ markdownSource, terminalStatus: "completed" })} />);
+      if (state === "restored") {
+        view.unmount();
+        view = render(<AssistantMarkdownCell cell={cell({ id: "restored-cross-block", markdownSource, terminalStatus: "completed" })} />);
+      }
+      const code = view.container.querySelector("pre > code")!;
+      const value = code.querySelectorAll(".code-line")[1];
+      const before = screen.getByText("PROSE_BEFORE extra"), after = screen.getByText("PROSE_AFTER suffix");
+      const original = view.container.innerHTML;
+      for (const direction of ["code to prose", "prose to code"] as const) {
+        const range = document.createRange();
+        if (direction === "code to prose") {
+          range.setStart(...selectedPoint(value, 2));
+          range.setEnd(after.firstChild!, 5);
+        } else {
+          range.setStart(before.firstChild!, 6);
+          range.setEnd(...selectedPoint(value, 5));
+        }
+        const copied = copySelection(direction === "code to prose" ? code : before, range);
+        const expectedCode = direction === "code to prose" ? "VALUE中国👩‍💻\nUNSELECTED_TAIL" : "UNSELECTED_HEAD\n  VAL";
+        const plain = copied.get("text/plain")!;
+        expect(direction === "code to prose" ? plain.startsWith(expectedCode + "\n") : plain.endsWith("\n" + expectedCode), state + ": " + direction).toBe(true);
+        expect(plain.replace(expectedCode, "").trim(), state + ": " + direction)
+          .toBe(direction === "code to prose" ? "PROSE" : "BEFORE extra");
+        const html = document.createElement("div"); html.innerHTML = copied.get("text/html")!;
+        expect(html.querySelectorAll("pre")).toHaveLength(1);
+        expect(html.querySelector("pre > code")?.textContent, state + ": " + direction).toBe(expectedCode);
+        expect(html.querySelector("button, [data-markdown-copy-text]")).toBeNull();
+      }
+      expect(view.container.innerHTML).toBe(original);
+    }
+  });
+
+  it("keeps selected bold/italic/deleted text and ordered-list context in the production copy event", () => {
+    useAppStore.setState({ appMode: "code" });
+    const view = render(<AssistantMarkdownCell cell={cell({ markdownSource: "**粗体 BOLD** / *斜体 EMPH* / ~~删除线 DEL~~\n\n3. THIRD\n4. FOUR" })} />);
+    const content = view.container.querySelector(".assistant-cell-content")!;
+    for (const tag of ["strong", "em", "del"]) {
+      const element = content.querySelector(tag)!;
+      const range = document.createRange(); range.selectNodeContents(element.firstChild!);
+      const result = copySelection(element, range);
+      const html = document.createElement("div"); html.innerHTML = result.get("text/html")!;
+      expect(result.get("text/plain")).toBe(element.textContent);
+      expect(html.querySelector(tag)?.textContent).toBe(element.textContent);
+    }
+    const items = content.querySelectorAll("ol > li");
+    const range = document.createRange(); range.setStart(items[0].firstChild!, 1); range.setEnd(items[1].firstChild!, 3);
+    const result = copySelection(items[0], range);
+    expect(result.get("text/plain")).toBe("HIRD\n\nFOU");
+    const html = document.createElement("div"); html.innerHTML = result.get("text/html")!;
+    expect(html.querySelector("ol")?.getAttribute("start")).toBe("3");
+    expect(Array.from(html.querySelectorAll("ol > li")).map(item => item.textContent)).toEqual(["HIRD", "FOU"]);
+  });
+});

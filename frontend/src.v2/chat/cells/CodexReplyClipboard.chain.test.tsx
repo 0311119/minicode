@@ -24,7 +24,7 @@ beforeEach(() => {
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write: mocks.write, writeText: mocks.writeText } });
   useAppStore.setState({ ...initial, appMode: "cowork", conversationId: "owner", workingDirectory: "C:/project" }, true);
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); useAppStore.setState(initial, true); });
+afterEach(() => { document.getSelection()?.removeAllRanges(); cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); useAppStore.setState(initial, true); });
 
 describe("rendered reply to actual clipboard API chain", () => {
   it("copies semantic plain text and rich HTML without code controls, line numbers or UI classes", async () => {
@@ -35,16 +35,64 @@ describe("rendered reply to actual clipboard API chain", () => {
     const plain = await blobText(item.contents["text/plain"]), html = await blobText(item.contents["text/html"]);
     expect(plain).toContain("A bold reply with documentation.");
     expect(plain).toContain("const value = 1;\nconsole.log(value);");
-    expect(plain).toContain("- [x]  Complete\n- [ ]  Pending");
+    expect(plain).toContain("- [x] Complete\n- [ ] Pending");
     expect(plain).toContain("Name\tValue\nOne\tTwo");
     expect(plain).not.toMatch(/复制|已复制|插入|typescript|```|\*\*bold\*\*/);
     expect(html).toContain("<strong>bold</strong>");
     expect(html).toContain('<a href="https://example.test/docs"><span>documentation</span></a>');
-    expect(html).toContain('<pre dir="ltr"><code>const value = 1;\nconsole.log(value);</code></pre>');
+    const rich = document.createElement("div"); rich.innerHTML = html;
+    expect(rich.querySelectorAll("pre")).toHaveLength(1);
+    expect(rich.querySelector("pre[dir=ltr] > code")?.textContent).toBe("const value = 1;\nconsole.log(value);");
     expect(html).not.toMatch(/class=|style=|<button|aria-hidden|line-number/);
     expect(mocks.writeText).not.toHaveBeenCalled();
     expect(await screen.findByRole("button", { name: "已复制" })).toBeTruthy();
     expect(container.querySelector('[data-reply-action-icon="copied"]')).toBeTruthy();
+  });
+
+  it("copies authored inline code through the real reply action without rewriting its text", async () => {
+    view("可以按 `国内 / 国际 / 财经 / 科技` 展开，并核实 `豆包` 在 `2026-06-26 01:24 CST` 的价格。");
+    fireEvent.click(screen.getByRole("button", { name: "复制回复" }));
+    await waitFor(() => expect(mocks.write).toHaveBeenCalledTimes(1));
+    const item = mocks.write.mock.calls[0][0][0] as Item;
+    expect(await blobText(item.contents["text/plain"]))
+      .toBe("可以按 国内 / 国际 / 财经 / 科技 展开，并核实 豆包 在 2026-06-26 01:24 CST 的价格。");
+    const rich = document.createElement("div"); rich.innerHTML = await blobText(item.contents["text/html"]);
+    expect(Array.from(rich.querySelectorAll("code")).map(code => code.textContent))
+      .toEqual(["国内 / 国际 / 财经 / 科技", "豆包", "2026-06-26 01:24 CST"]);
+    expect(mocks.writeText).not.toHaveBeenCalled();
+  });
+
+  it("writes the exact partial source across measured code groups through the real copy event", async () => {
+    const lines = Array.from({ length: 66 }, (_, index) => '  const 行' + (index + 1) + ' = "中国👩‍💻";');
+    const { container } = view("```typescript\n" + lines.join("\n") + "\n```");
+    await waitFor(() => expect(container.querySelectorAll("pre > code .code-line")).toHaveLength(66));
+    const code = container.querySelector("pre > code")!;
+    const renderedLines = code.querySelectorAll(".code-line");
+    const point = (line: Element, offset: number): [Node, number] => {
+      const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const length = node.nodeValue?.length ?? 0;
+        if (offset <= length) return [node, offset];
+        offset -= length;
+      }
+      throw new Error("Selection offset is outside the source line");
+    };
+    const range = document.createRange();
+    range.setStart(...point(renderedLines[62], 2));
+    range.setEnd(...point(renderedLines[64], lines[64].length - 1));
+    const selection = document.getSelection()!; selection.removeAllRanges(); selection.addRange(range);
+    const copied = new Map<string, string>();
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", { value: { setData: (type: string, value: string) => copied.set(type, value) } });
+    fireEvent(code, event);
+    const expected = lines[62].slice(2) + "\n" + lines[63] + "\n" + lines[64].slice(0, -1);
+    expect(event.defaultPrevented).toBe(true);
+    expect(copied.get("text/plain")).toBe(expected);
+    const rich = document.createElement("div"); rich.innerHTML = copied.get("text/html")!;
+    expect(rich.querySelector("pre[dir=ltr] > code")?.textContent).toBe(expected);
+    expect(rich.querySelector("button, span, [data-markdown-copy-text]")).toBeNull();
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(mocks.writeText).not.toHaveBeenCalled();
   });
 
   it("copies the actual plan body while excluding its heading and original-output controls", async () => {

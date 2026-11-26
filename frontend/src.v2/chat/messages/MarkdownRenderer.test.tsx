@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { findStableSplitPoint, MarkdownRenderer } from "./MarkdownRenderer";
 import { useAppStore } from "../../stores";
@@ -16,6 +16,8 @@ import { FileViewerPanel } from "../../panels/FileViewerPanel";
 import { readFileWorkspacePreview, workspaceFileAbsolutePath } from "../../protocol/file-workspace";
 import * as protocolApi from "../../protocol/api";
 import type { WorkspaceFileOwner } from "../../stores/types";
+import * as clipboard from "../../lib/clipboard";
+import { MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY } from "./code-block-presentation";
 
 it.each([
   { kind: "plain paragraph", content: "Already rendered words stay selected.", selector: "p" },
@@ -435,12 +437,12 @@ describe("MarkdownRenderer", () => {
   });
 
   it("renders code block text while syntax highlighting loads lazily", () => {
-    render(<MarkdownRenderer content={"```ts\nconst value = 1;\n```"} />);
+    const { container } = render(<MarkdownRenderer content={"```ts\nconst value = 1;\n```"} />);
 
-    expect(screen.getByText("ts")).toBeTruthy();
-    expect(screen.getByText("复制")).toBeTruthy();
+    expect(screen.getByText("TypeScript")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "复制代码" })).toBeTruthy();
     expect(screen.getByText("const value = 1;")).toBeTruthy();
-    expect(screen.getByText("1")).toBeTruthy();
+    expect(container.querySelector(".code-theme-line-number")).toBeNull();
   });
 
   it("renders Mermaid fenced code blocks as diagrams", async () => {
@@ -503,23 +505,22 @@ describe("MarkdownRenderer", () => {
     expect(container.querySelector(".md-mermaid style")?.textContent).toContain("fill: #eef2ff");
   });
 
-  it("renders slash-separated prose options without an inline code pill", () => {
+  it("preserves authored slash-separated text as inline code", () => {
     const { container } = render(
       <MarkdownRenderer content={"可以按 `国内 / 国际 / 财经 / 科技` 展开。"} />,
     );
 
-    expect(container.querySelector(".md-inline-option-list")).toBeTruthy();
-    expect(container.querySelector("code")).toBeNull();
-    expect(document.body.textContent).toContain("国内/国际/财经/科技");
+    expect(container.querySelector(".md-inline-option-list")).toBeNull();
+    expect(container.querySelector('code[data-markdown-copy="inline-code"]')?.textContent).toBe("国内 / 国际 / 财经 / 科技");
   });
 
-  it("renders ordinary prose inside backticks as prose instead of code", () => {
+  it("preserves Unicode words and timestamps inside authored backticks", () => {
     const { container } = render(
       <MarkdownRenderer content={"我会核实 `豆包` 在 `2026-06-26 01:24 CST` 的价格。"} />,
     );
 
-    expect(container.querySelector("code")).toBeNull();
-    expect(container.querySelectorAll(".md-inline-code-prose")).toHaveLength(2);
+    expect([...container.querySelectorAll("code")].map(code => code.textContent)).toEqual(["豆包", "2026-06-26 01:24 CST"]);
+    expect(container.querySelectorAll(".md-inline-code-prose")).toHaveLength(0);
     expect(screen.getByText(/豆包/)).toBeTruthy();
     expect(screen.getByText(/2026-06-26 01:24 CST/)).toBeTruthy();
   });
@@ -1337,6 +1338,126 @@ describe("MarkdownRenderer", () => {
     expect(container.querySelector("th")?.textContent).toBe("Name");
     expect(screen.getByText("alpha")).toBeTruthy();
     expect(screen.getByText("42")).toBeTruthy();
+  });
+
+  it.each(["", "> ", "  "])("copies the authored table without its %j container prefix", async prefix => {
+    const source = "| **Name** | Value |\n| :--- | ---: |\n| alpha | 42 |";
+    const content = prefix === "  " ? `- Item\n\n${source.split("\n").map(line => prefix + line).join("\n")}`
+      : source.split("\n").map(line => prefix + line).join("\n");
+    const copy = vi.spyOn(clipboard, "copyContent").mockResolvedValue(true);
+    try {
+      const { container } = render(<MarkdownRenderer content={content} allowWideBlocks />);
+      fireEvent.click(screen.getByRole("button", { name: "复制表格" }));
+      await waitFor(() => expect(copy).toHaveBeenCalledTimes(1));
+      const copied = copy.mock.calls[0][0] as Record<string, string>;
+      expect(copied["text/plain"]).toBe(source);
+      expect(copied["text/html"]).toContain("<strong>Name</strong>");
+      expect(copied["text/html"]).toContain('align="right"');
+      expect(copied["text/html"]).not.toMatch(/button|复制|展开|data-markdown/);
+      expect(container.querySelector("td:last-child")?.classList.contains("md-table-numeric")).toBe(true);
+      expect(container.querySelector("th")?.getAttribute("data-col-size")).toBe("sm");
+    } finally { copy.mockRestore(); }
+  });
+
+  it("exposes overflow actions, previews the complete table and returns focus on close", async () => {
+    const widths = vi.spyOn(Element.prototype, "scrollWidth", "get").mockReturnValue(900);
+    const client = vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(300);
+    try {
+      const view = render(<MarkdownRenderer content={"| Name | Value |\n| --- | ---: |\n| alpha | 42 |"} />);
+      const region = screen.getByRole("region", { name: "可横向滚动的表格" });
+      expect(region.tabIndex).toBe(0);
+      const scroll = vi.fn();
+      Object.defineProperty(region, "scrollBy", { configurable: true, value: scroll });
+      const copy = screen.getByRole("button", { name: "复制表格" });
+      fireEvent.keyDown(copy, { key: "ArrowRight" });
+      expect(scroll).toHaveBeenCalledWith({ left: 40 });
+      const expand = screen.getByRole("button", { name: "展开表格" });
+      expect(expand.getAttribute("aria-expanded")).toBe("false");
+      expand.focus();
+      fireEvent.click(expand);
+      const dialog = screen.getByRole("dialog", { name: "表格预览" });
+      expect(within(dialog).getByRole("region").tabIndex).toBe(0);
+      expect(within(dialog).getByText("alpha")).toBeTruthy();
+      const close = within(dialog).getByRole("button", { name: "关闭表格预览" });
+      await waitFor(() => expect(document.activeElement).toBe(close));
+      fireEvent.keyDown(close, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(expand);
+      fireEvent.click(expand);
+      fireEvent.click(screen.getByRole("button", { name: "关闭表格预览" }));
+      expect(document.activeElement).toBe(expand);
+      view.unmount();
+    } finally { widths.mockRestore(); client.mockRestore(); }
+  });
+
+  it.each(["- > ", "1. > ", "> - "])("copies a table within alternating list/quote containers %j", async prefix => {
+    const source = "| A | B |\n| --- | --- |\n| x | y |";
+    const continuation = prefix.replace(/(?:[-+*]|\d+[.)]) /g, marker => " ".repeat(marker.length));
+    const content = source.split("\n").map((line, index) => (index ? continuation : prefix) + line).join("\n");
+    const copy = vi.spyOn(clipboard, "copyContent").mockResolvedValue(true);
+    try {
+      render(<MarkdownRenderer content={content} allowWideBlocks />);
+      fireEvent.click(screen.getByRole("button", { name: "复制表格" }));
+      await waitFor(() => expect(copy).toHaveBeenCalled());
+      expect((copy.mock.calls[0][0] as Record<string, string>)["text/plain"]).toBe(source);
+    } finally { copy.mockRestore(); }
+  });
+
+  it("leaves a fitting table out of the scroll tab order while retaining copy and wide expansion", () => {
+    const { container } = render(<MarkdownRenderer content={"| A |\n| --- |\n| x |"} allowWideBlocks />);
+    const region = container.querySelector<HTMLElement>(".md-table-scroller")!;
+    expect(region.getAttribute("role")).toBeNull();
+    expect(region.getAttribute("tabindex")).toBeNull();
+    expect(screen.getByRole("button", { name: "复制表格" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "展开表格" })).toBeTruthy();
+  });
+
+  it("synchronizes code wrap across blocks, stream settlement and a fresh mount", () => {
+    localStorage.removeItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY);
+    const content = "```ts\nconst first = 1;\n```\n\n```sh\necho second\n```";
+    const view = render(<MarkdownRenderer content={content} isStreaming />);
+    expect([...view.container.querySelectorAll("pre")].map(pre => pre.style.whiteSpace)).toEqual(["pre", "pre"]);
+    fireEvent.click(screen.getAllByRole("button", { name: "启用自动换行" })[0]);
+    expect(screen.getAllByRole("button", { name: "禁用自动换行" }).every(button => button.getAttribute("aria-pressed") === "true")).toBe(true);
+    expect([...view.container.querySelectorAll("pre")].map(pre => pre.style.whiteSpace)).toEqual(["pre-wrap", "pre-wrap"]);
+    view.rerender(<MarkdownRenderer content={content} isStreaming={false} />);
+    view.unmount();
+    const restored = render(<MarkdownRenderer content={content} />);
+    expect([...restored.container.querySelectorAll("pre")].every(pre => pre.style.whiteSpace === "pre-wrap")).toBe(true);
+    fireEvent.click(screen.getAllByRole("button", { name: "禁用自动换行" })[0]);
+    expect(localStorage.getItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY)).toBe("false");
+  });
+
+  it("keeps same-name footnotes and both return references scoped through settlement and recovery", () => {
+    const content = "First[^demo] and second[^demo].\n\n[Go](#end)\n\n## End\n\n[^demo]: Footnote body.";
+    const view = render(<><MarkdownRenderer content={content} isStreaming /><MarkdownRenderer content={content} /></>);
+    const check = () => {
+      const roots = [...view.container.querySelectorAll<HTMLElement>(".md-body")];
+      const ids = [...view.container.querySelectorAll("[id]")].map(element => element.id);
+      expect(new Set(ids).size).toBe(ids.length);
+      for (const root of roots) {
+        const refs = [...root.querySelectorAll<HTMLAnchorElement>("a[data-footnote-ref]")];
+        const backs = [...root.querySelectorAll<HTMLAnchorElement>("a[data-footnote-backref]")];
+        expect(refs).toHaveLength(2);
+        expect(backs).toHaveLength(2);
+        for (const anchor of [...refs, ...backs]) {
+          const target = document.getElementById(anchor.hash.slice(1))!;
+          expect(root.contains(target)).toBe(true);
+          fireEvent.click(anchor);
+          expect(document.activeElement).toBe(target);
+          expect(target.scrollIntoView).toHaveBeenCalled();
+        }
+        const describedBy = refs[0].getAttribute("aria-describedby")!;
+        expect(root.contains(document.getElementById(describedBy))).toBe(true);
+        fireEvent.click(within(root).getByRole("link", { name: "Go" }));
+        expect(document.activeElement).toBe(root.querySelector("h2[data-markdown-heading=end]"));
+      }
+    };
+    check();
+    view.rerender(<><MarkdownRenderer content={content} isStreaming={false} /><MarkdownRenderer content={content} /></>);
+    check();
+    view.rerender(<><MarkdownRenderer key="cold-a" content={content} /><MarkdownRenderer key="cold-b" content={content} /></>);
+    check();
   });
 
   it("renders streaming tail markdown instead of exposing raw markers", () => {

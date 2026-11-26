@@ -278,10 +278,11 @@ $$x$$
   it.each(examples)("keeps the original displayed/copied source in a $name", async ({ content, name }) => {
     const view = render(<MarkdownRenderer content={content} />);
     expect(view.container.querySelector("pre code")).not.toBeNull();
+    expect(view.container.querySelector(".code-block-title")?.textContent).toBe(name === "indented block" ? "" : "纯文本");
     expect(view.container.querySelector(".katex")).toBeNull();
     expect(view.container.textContent).toContain(String.raw`C:\projects\demo\app.ts`);
     expect(view.container.textContent).not.toContain("minicode-local-file:");
-    fireEvent.click(view.getByRole("button", { name: "复制" }));
+    fireEvent.click(view.getByRole("button", { name: "复制代码" }));
     const expected = name === "long fence containing a short fence" ? `${literal}\n\`\`\`` : literal;
     await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith(expected));
   });
