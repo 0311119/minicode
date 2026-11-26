@@ -1,3 +1,4 @@
+import { translate, type Translate } from "../i18n";
 import { collectConversationSources } from "../chat/conversationSources";
 import { getContentBlocks, getToolCallsFromMessage } from "../lib/content-blocks";
 import { hasVisiblePlanSteps, planStepProgressStatus } from "../lib/planVisibility";
@@ -181,21 +182,25 @@ export interface ActivitySidebarStateInput {
   scheduledTasks?: ScheduledTaskEntry[];
   scheduledTaskRuns?: ScheduledTaskRunEntry[];
   browserAnnotations?: BrowserAnnotation[];
+  translate?: Translate;
 }
+
+const defaultTranslate: Translate = (key, values) => translate("zh-CN", key, values);
 
 export function buildActivitySidebarState(input: ActivitySidebarStateInput): ActivitySidebarState {
   if (!input.conversationId) {
     return emptyState(false);
   }
+  const tr = input.translate ?? defaultTranslate;
 
-  const summary = buildSummary(input);
+  const summary = buildSummary(input, tr);
   const workspace = buildWorkspace(input);
-  const progress = buildProgress(input);
-  const output = buildOutput(input.messages, input.previewArtifact);
-  const browser = buildBrowser(input);
+  const progress = buildProgress(input, tr);
+  const output = buildOutput(input.messages, input.previewArtifact, tr);
+  const browser = buildBrowser(input, tr);
   const sources = buildSources(input.messages);
-  const attachments = buildAttachments(input.messages);
-  const runs = buildRuns(input);
+  const attachments = buildAttachments(input.messages, tr);
+  const runs = buildRuns(input, tr);
   const browserAnnotations = buildBrowserAnnotations(input);
 
   return {
@@ -237,14 +242,14 @@ function emptyState(hasConversation: boolean): ActivitySidebarState {
   };
 }
 
-function buildSummary(input: ActivitySidebarStateInput): ActivitySummaryItem[] {
+function buildSummary(input: ActivitySidebarStateInput, tr: Translate = defaultTranslate): ActivitySummaryItem[] {
   const items: ActivitySummaryItem[] = [];
 
   if (input.activeGoal?.text) {
     items.push({
       id: "goal",
       label: input.activeGoal.text,
-      detail: input.activeGoal.status === "paused" ? "已暂停的目标" : "进行中的目标",
+      detail: input.activeGoal.status === "paused" ? tr("已暂停的目标") : tr("进行中的目标"),
       kind: "goal",
       status: input.activeGoal.status === "paused" ? "info" : "running",
     });
@@ -257,7 +262,7 @@ function buildSummary(input: ActivitySidebarStateInput): ActivitySummaryItem[] {
     items.push({
       id: "context",
       label: `${formatNumber(input.contextUsage.used)} / ${formatNumber(input.contextUsage.limit)} tokens`,
-      detail: input.contextUsage.compactSummary || `上下文已使用 ${percent}%`,
+      detail: input.contextUsage.compactSummary || tr("上下文已使用 {percent}%", { percent }),
       kind: "context",
       status: percent >= 90 ? "failed" : percent >= 75 ? "running" : "info",
     });
@@ -308,7 +313,7 @@ function buildWorkspace(input: ActivitySidebarStateInput): ActivityWorkspaceItem
   return items;
 }
 
-function buildProgress(input: ActivitySidebarStateInput): ActivityProgressItem[] {
+function buildProgress(input: ActivitySidebarStateInput, tr: Translate = defaultTranslate): ActivityProgressItem[] {
   const progress: ActivityProgressItem[] = [];
 
   if (input.todos.length > 0) {
@@ -359,7 +364,7 @@ function buildProgress(input: ActivitySidebarStateInput): ActivityProgressItem[]
     progress.push({
       id: entry.id,
       label,
-      detail: formatProgressDetail(entry.detail),
+      detail: formatProgressDetail(entry.detail, tr),
       status: progressStatus(entry.status, Boolean(input.isStreaming)),
       ...(typeof entry.retryAttempt === "number" ? { retryAttempt: entry.retryAttempt } : {}),
       ...(typeof entry.maxRetries === "number" ? { maxRetries: entry.maxRetries } : {}),
@@ -370,21 +375,21 @@ function buildProgress(input: ActivitySidebarStateInput): ActivityProgressItem[]
   return dedupeBy(progress, (item) => item.id);
 }
 
-function formatProgressDetail(detail?: string): string | undefined {
+function formatProgressDetail(detail?: string, tr: Translate = defaultTranslate): string | undefined {
   const value = String(detail || "").trim();
   if (!value) return undefined;
   return value
-    .replace(/duration_ms=(\d+)/gi, (_, raw: string) => `${formatDuration(Number(raw))}`)
-    .replace(/provider_wait_ms=(\d+)/gi, (_, raw: string) => `${formatDuration(Number(raw))}`)
-    .replace(/waiting_on=/gi, "等待：")
-    .replace(/blocking_reason=/gi, "原因：");
+    .replace(/duration_ms=(\d+)/gi, (_, raw: string) => `${formatDuration(Number(raw), tr)}`)
+    .replace(/provider_wait_ms=(\d+)/gi, (_, raw: string) => `${formatDuration(Number(raw), tr)}`)
+    .replace(/waiting_on=/gi, tr("等待："))
+    .replace(/blocking_reason=/gi, tr("原因："));
 }
 
-function formatDuration(durationMs: number): string {
+function formatDuration(durationMs: number, tr: Translate = defaultTranslate): string {
   if (!Number.isFinite(durationMs) || durationMs < 0) return "";
-  if (durationMs < 1000) return `${Math.round(durationMs)} 毫秒`;
+  if (durationMs < 1000) return tr("{ms} 毫秒", { ms: Math.round(durationMs) });
   const seconds = durationMs / 1000;
-  return `${seconds >= 10 ? Math.round(seconds) : seconds.toFixed(1)} 秒`;
+  return tr("{seconds} 秒", { seconds: seconds >= 10 ? Math.round(seconds) : seconds.toFixed(1) });
 }
 
 function serializeMainAgentProgress(entries: AgentProgressEntry[]): AgentProgressEntry[] {
@@ -400,7 +405,7 @@ function serializeMainAgentProgress(entries: AgentProgressEntry[]): AgentProgres
   );
 }
 
-export function buildOutput(messages: ChatMessage[], previewArtifact: ArtifactContentState | null): ActivityOutputItem[] {
+export function buildOutput(messages: ChatMessage[], previewArtifact: ArtifactContentState | null, tr: Translate = defaultTranslate): ActivityOutputItem[] {
   const items: ActivityOutputItem[] = [];
   const indexes = new Map<string, number>();
   const internalResults = new Set(messages.flatMap(message => getToolCallsFromMessage(message)
@@ -430,11 +435,11 @@ export function buildOutput(messages: ChatMessage[], previewArtifact: ArtifactCo
       const item = outputFromToolRecord(record);
       if (item) upsert(item);
       for (const file of record.outputFiles ?? []) {
-        upsert(outputFromReplyFile({ ...file, isImage: Boolean(file.isImage) }));
+        upsert(outputFromReplyFile({ ...file, isImage: Boolean(file.isImage) }, tr));
       }
     }
     for (const outputFile of message.replyAttachments ?? []) {
-      upsert(outputFromReplyFile(outputFile));
+      upsert(outputFromReplyFile(outputFile, tr));
     }
   }
 
@@ -463,7 +468,7 @@ export function buildOutput(messages: ChatMessage[], previewArtifact: ArtifactCo
   return items.slice(-12).reverse();
 }
 
-function buildBrowser(input: ActivitySidebarStateInput): ActivityBrowserItem[] {
+function buildBrowser(input: ActivitySidebarStateInput, tr: Translate = defaultTranslate): ActivityBrowserItem[] {
   if (!input.livePreviewUrl) return [];
   const url = input.livePreviewUrl;
   const server = input.previewServers.find((item) => previewUrlsShareOrigin(item.url, url));
@@ -482,8 +487,8 @@ function buildBrowser(input: ActivitySidebarStateInput): ActivityBrowserItem[] {
       : verification.error || `Failed${verification.status_code ? ` (${verification.status_code})` : ""}`
     : process
       ? process.status === "stopping"
-        ? "正在停止"
-        : process.cleanup_pending ? "清理未完成，请重试停止" : process.status
+        ? tr("正在停止")
+        : process.cleanup_pending ? tr("清理未完成，请重试停止") : process.status
       : server?.framework;
 
   return [{
@@ -541,7 +546,7 @@ function buildSources(messages: ChatMessage[]): ActivitySourceItem[] {
   }));
 }
 
-function buildAttachments(messages: ChatMessage[]): ActivityAttachmentItem[] {
+function buildAttachments(messages: ChatMessage[], tr: Translate = defaultTranslate): ActivityAttachmentItem[] {
   const items: ActivityAttachmentItem[] = [];
   const seen = new Set<string>();
 
@@ -551,14 +556,14 @@ function buildAttachments(messages: ChatMessage[]): ActivityAttachmentItem[] {
       const id = attachment.artifactId || attachment.docId || attachment.id || `${message.id}:${attachment.name}`;
       if (seen.has(id)) continue;
       seen.add(id);
-      items.push(attachmentFromRef(message.id, attachment));
+      items.push(attachmentFromRef(message.id, attachment, tr));
     }
   }
 
   return items.slice(-12).reverse();
 }
 
-function buildRuns(input: ActivitySidebarStateInput): ActivityRunItem[] {
+function buildRuns(input: ActivitySidebarStateInput, tr: Translate = defaultTranslate): ActivityRunItem[] {
   const items: ActivityRunItem[] = [];
   if ((input.terminalSessions ?? []).length === 0 && input.activeTerminalSessionId) {
     const snapshot = input.terminalSnapshots?.[input.activeTerminalSessionId];
@@ -567,7 +572,7 @@ function buildRuns(input: ActivitySidebarStateInput): ActivityRunItem[] {
       terminalId: snapshot.id,
       kind: "terminal",
       label: snapshot.shell || "Terminal",
-      detail: terminalDetail(snapshot),
+      detail: terminalDetail(snapshot, tr),
       status: terminalOutcome(snapshot),
       attention: Boolean(snapshot.cleanupPending) || snapshot.status === "exited" && snapshot.exitCode !== 0,
     });
@@ -580,7 +585,7 @@ function buildRuns(input: ActivitySidebarStateInput): ActivityRunItem[] {
       terminalId: session.id,
       kind: "terminal",
       label: session.shell || "Terminal",
-      detail: snapshot ? terminalDetail(snapshot) : session.cwd,
+      detail: snapshot ? terminalDetail(snapshot, tr) : session.cwd,
       status: terminalOutcome(session),
       startedAt: session.createdAt,
       attention: Boolean(session.cleanupPending) || session.status === "exited" && session.exitCode !== 0,
@@ -596,7 +601,7 @@ function buildRuns(input: ActivitySidebarStateInput): ActivityRunItem[] {
       backgroundCommandId: task.id,
       kind: "background-command",
       label: cleanDisplayText(task.command) || "Background command",
-      detail: backgroundTaskDetail(task),
+      detail: backgroundTaskDetail(task, tr),
       status: task.cleanupPending ? "cleanup_pending" : task.status,
       startedAt: task.timestamp,
       attention: Boolean(task.cleanupPending) || task.status === "failed" || task.status === "stalled",
@@ -611,8 +616,8 @@ function buildRuns(input: ActivitySidebarStateInput): ActivityRunItem[] {
       kind: "preview",
       label: process.name || "Preview",
       detail: process.status === "stopping"
-        ? "正在停止"
-        : process.cleanup_pending ? "清理未完成，请重试停止" : process.url || process.command,
+        ? tr("正在停止")
+        : process.cleanup_pending ? tr("清理未完成，请重试停止") : process.url || process.command,
       status: process.cleanup_pending ? "cleanup_pending" : running ? "running" : process.status === "exited" ? "completed" : "failed",
       attention: Boolean(process.cleanup_pending) || process.status === "crashed" || process.status === "unhealthy",
     });
@@ -636,8 +641,8 @@ function buildRuns(input: ActivitySidebarStateInput): ActivityRunItem[] {
       id: `automation-run:${run.id}`,
       automationId: run.task_id,
       kind: "automation",
-      label: cleanDisplayText(task?.name || "计划任务"),
-      detail: cleanDisplayText(run.error || run.result_summary || "定时执行"),
+      label: cleanDisplayText(task?.name || tr("计划任务")),
+      detail: cleanDisplayText(run.error || run.result_summary || tr("定时执行")),
       status: running ? "running" : run.status === "completed" ? "completed" : "failed",
       startedAt: Date.parse(run.started_at || run.scheduled_at) || undefined,
       attention: run.status === "failed" || run.status === "cancelled",
@@ -660,11 +665,11 @@ function terminalOutcome(session: TerminalSessionInfo | TerminalSnapshotInfo): A
   return "unknown";
 }
 
-function backgroundTaskDetail(task: BackgroundTaskEntry): string | undefined {
-  if (task.cleanupPending) return `清理未完成${task.cleanupReason ? ` · ${task.cleanupReason}` : "，进程退出尚未确认"}`;
+function backgroundTaskDetail(task: BackgroundTaskEntry, tr: Translate = defaultTranslate): string | undefined {
+  if (task.cleanupPending) return task.cleanupReason ? tr("清理未完成 · {reason}", { reason: task.cleanupReason }) : tr("清理未完成，进程退出尚未确认");
   if (task.status === "stalled") {
-    const prompt = compactRuntimeDetail(task.stalledTail || task.stalledAdvice || "可能正在等待交互输入");
-    return prompt ? `等待输入 · ${prompt}` : "等待输入";
+    const prompt = compactRuntimeDetail(task.stalledTail || task.stalledAdvice || tr("可能正在等待交互输入"));
+    return prompt ? tr("等待输入 · {prompt}", { prompt }) : tr("等待输入");
   }
   if (task.status === "failed" && task.outputPreview) {
     const output = compactRuntimeDetail(task.outputPreview);
@@ -672,7 +677,7 @@ function backgroundTaskDetail(task: BackgroundTaskEntry): string | undefined {
   }
   const details = [
     task.exitCode == null ? "" : `exit ${task.exitCode}`,
-    task.duration == null ? "" : `${task.duration.toFixed(1).replace(/\.0$/, "")} 秒`,
+    task.duration == null ? "" : tr("{seconds} 秒", { seconds: task.duration.toFixed(1).replace(/\.0$/, "") }),
   ].filter(Boolean);
   return details.join(" · ") || undefined;
 }
@@ -704,8 +709,8 @@ function pathArg(value: unknown): string {
   return candidate;
 }
 
-function attachmentFromRef(messageId: string, attachment: MessageAttachmentRef): ActivityAttachmentItem {
-  const fallback = "附件";
+function attachmentFromRef(messageId: string, attachment: MessageAttachmentRef, tr: Translate = defaultTranslate): ActivityAttachmentItem {
+  const fallback = tr("附件");
   return {
     id: attachment.artifactId || attachment.docId || attachment.id || `${messageId}:${cleanDisplayText(attachment.name) || fallback}`,
     messageId,
@@ -718,12 +723,12 @@ function attachmentFromRef(messageId: string, attachment: MessageAttachmentRef):
   };
 }
 
-function outputFromReplyFile(attachment: ReplyAttachmentMeta): ActivityOutputItem {
+function outputFromReplyFile(attachment: ReplyAttachmentMeta, tr: Translate = defaultTranslate): ActivityOutputItem {
   const mediaType = mediaTypeForPath(attachment.path);
   const kind = canonicalArtifactKind(attachment.isImage ? "image" : "file", mediaType);
   return {
     id: `workspace:${attachment.path}`,
-    label: cleanDisplayText(basename(attachment.path)) || "生成文件",
+    label: cleanDisplayText(basename(attachment.path)) || tr("生成文件"),
     kind,
     detail: sizeLabel(attachment.size),
     path: attachment.path,
@@ -731,8 +736,8 @@ function outputFromReplyFile(attachment: ReplyAttachmentMeta): ActivityOutputIte
   };
 }
 
-function terminalDetail(snapshot: TerminalSnapshotInfo): string {
-  if (snapshot.cleanupPending) return `清理未完成${snapshot.cleanupReason ? ` · ${snapshot.cleanupReason}` : "，进程退出尚未确认"}`;
+function terminalDetail(snapshot: TerminalSnapshotInfo, tr: Translate = defaultTranslate): string {
+  if (snapshot.cleanupPending) return snapshot.cleanupReason ? tr("清理未完成 · {reason}", { reason: snapshot.cleanupReason }) : tr("清理未完成，进程退出尚未确认");
   const output = snapshot.truncated ? "truncated" : `${snapshot.outputChars ?? snapshot.output.length} chars`;
   return [snapshot.cwd, snapshot.status || "running", output].filter(Boolean).join(" - ");
 }

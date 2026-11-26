@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Info, Laptop, Monitor, MoreHorizontal, Pencil, Plus, RefreshCw, Server, X } from "../lib/icons";
 import { desktop, type RemoteDesktopConnection, type RemoteConnectionColor } from "../desktop/runtime";
@@ -11,6 +11,15 @@ import { copyText } from "../lib/clipboard";
 import { showConfirm } from "./DialogService";
 import { pushToast } from "./ToastContainer";
 import "./ConnectionsTab.css";
+
+const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(
+    event.nativeEvent.isComposing
+    || (event as unknown as { isComposing?: boolean }).isComposing
+    || event.keyCode === 229
+    || event.nativeEvent.keyCode === 229
+    || event.key === "Process",
+  );
 
 export const ConnectionsTab = ({ active }: { active: boolean }) => {
   const { t: tr } = useI18n();
@@ -173,7 +182,13 @@ function ConnectionDetails({ active = true, connection, editDisabled, onClose, o
   if (!active) return null;
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="mc-dialog-panel remote-connection-dialog remote-connection-details" role="dialog" aria-modal="true" aria-label={connection.displayName}
-      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
+      onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        if (isImeComposing(event)) { event.stopPropagation(); return; }
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }}>
       <header><h3>{connection.displayName}</h3><div className="remote-connection-details-actions">
         {connection.kind === "ssh" && <button type="button" className="mc-icon-btn" aria-label={tr("编辑连接")} disabled={editDisabled} onClick={onEdit}><Pencil size={16} /></button>}
         <button type="button" className="mc-icon-btn" aria-label={tr("关闭")} onClick={onClose}><X size={16} /></button>
@@ -199,7 +214,13 @@ function SshDiscovery({ active = true, aliases, selectedAliases, refreshing, sav
   if (!active) return null;
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <form className="mc-dialog-panel remote-connection-dialog remote-connection-discovery" role="dialog" aria-modal="true" aria-label={tr("添加 SSH 连接")}
-      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }} onSubmit={event => { event.preventDefault(); if (active && !saving) onSave(); }}>
+      onKeyDown={event => {
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        if (isImeComposing(event)) { event.stopPropagation(); return; }
+        event.preventDefault();
+        event.stopPropagation();
+        if (!saving) onClose();
+      }} onSubmit={event => { event.preventDefault(); if (active && !saving) onSave(); }}>
       <header><h3>{tr("添加 SSH 连接")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} onClick={onClose}><X size={16} /></button></header>
       <div className="remote-connection-discovery-list">
         {aliases.length === 0 ? <p className="remote-connection-discovery-empty">{tr("未找到 SSH 连接")}</p> : aliases.map(alias => <label className="remote-connection-discovery-row" key={alias}>
@@ -246,7 +267,13 @@ function ConnectionEditor({ active = true, mode, draft, saving, error, onClose, 
   useEscapeKey(() => { if (!saving) onClose(); }, active, focus);
   if (!active) return null;
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" data-dialog-variant="default" onMouseDown={event => { if (event.target === event.currentTarget && !saving) onClose(); }}>
-    <form className="mc-dialog-panel remote-connection-dialog remote-connection-editor" data-mode={mode} role="dialog" aria-modal="true" aria-label={tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")} onKeyDown={event => { if (event.key === "Escape" && !saving) { event.stopPropagation(); onClose(); } }} onSubmit={event => {
+    <form className="mc-dialog-panel remote-connection-dialog remote-connection-editor" data-mode={mode} role="dialog" aria-modal="true" aria-label={tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")} onKeyDown={event => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      if (isImeComposing(event)) { event.stopPropagation(); return; }
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving) onClose();
+    }} onSubmit={event => {
       event.preventDefault(); if (!active || saving) return; onSave(discovered ? { ...draft, displayName: name.trim(), color } : { ...draft, source: "manual", alias: undefined, displayName: name.trim(), color, sshHost: host.trim(), sshPort: port ? Number(port) : null, identity: auth === "identity" ? identity.trim() : null });
     }}>
       <header><h3>{tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} disabled={saving} onClick={onClose}><X size={16} /></button></header>

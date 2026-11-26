@@ -546,6 +546,7 @@ export interface UISlice {
   skillsMarketplaceSelectedPluginId: string | null;
   skillsMarketplaceSelectedCategoryId: string | null;
   skillsMarketplaceReturnTarget: "app" | "settings";
+  skillsMarketplaceReturnSettingsTab: SettingsTab | null;
   liveArtifactsOpen: boolean;
   agentEditorOpen: boolean;
   setThemeMode: (m: ThemeMode) => void;
@@ -583,7 +584,7 @@ export interface UISlice {
   setModelsSearchTarget: (target: string | null) => void;
   toggleShortcutsHelp: () => void;
   toggleQuickOpen: () => void;
-  toggleSkillsMarketplace: (returnTarget?: "app" | "settings", tab?: "plugins" | "skills") => void;
+  toggleSkillsMarketplace: (returnTarget?: "app" | "settings", tab?: "plugins" | "skills", returnSettingsTab?: SettingsTab | null) => void;
   toggleLiveArtifacts: () => void;
   toggleAgentEditor: () => void;
   setCurrentModel: (m: string) => void;

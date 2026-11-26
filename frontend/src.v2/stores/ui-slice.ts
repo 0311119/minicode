@@ -423,6 +423,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   skillsMarketplaceSelectedPluginId: null,
   skillsMarketplaceSelectedCategoryId: null,
   skillsMarketplaceReturnTarget: "app",
+  skillsMarketplaceReturnSettingsTab: null,
   liveArtifactsOpen: false,
   agentEditorOpen: false,
   toggleAgentEditor: () =>
@@ -649,10 +650,10 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
         shortcutsHelpOpen: true,
       };
     }),
-  toggleSkillsMarketplace: (returnTarget = "app", tab = "skills") =>
+  toggleSkillsMarketplace: (returnTarget = "app", tab = "skills", returnSettingsTab) =>
     set((s) => {
       if (s.skillsMarketplaceOpen) {
-        return { skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceSelectedPluginId: null, skillsMarketplaceSelectedCategoryId: null };
+        return { skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null, skillsMarketplaceSelectedPluginId: null, skillsMarketplaceSelectedCategoryId: null };
       }
       // Close all other modals when opening skills marketplace
       return {
@@ -662,6 +663,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
         skillsMarketplaceSelectedPluginId: null,
         skillsMarketplaceSelectedCategoryId: null,
         skillsMarketplaceReturnTarget: returnTarget,
+        skillsMarketplaceReturnSettingsTab: returnTarget === "settings" ? (returnSettingsTab ?? (s.settingsOpen ? s.settingsTab : null)) : null,
       };
     }),
   toggleLiveArtifacts: () =>

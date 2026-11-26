@@ -1,8 +1,17 @@
 import { AppLanguageBridge, useI18n } from "../i18n";
 import { createRoot } from "react-dom/client";
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import "./DialogService.css";
+
+const isImeComposing = (e: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(
+    e.nativeEvent.isComposing
+    || (e as unknown as { isComposing?: boolean }).isComposing
+    || e.keyCode === 229
+    || e.nativeEvent.keyCode === 229
+    || e.key === "Process",
+  );
 
 interface ConfirmOptions {
   title?: string;
@@ -88,7 +97,11 @@ const Backdrop = ({ children, label, wide, onDismiss }: { children: ReactNode; l
         data-wide={wide ? "true" : undefined}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key !== "Escape" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key !== "Escape") return;
+          if (isImeComposing(e)) {
+            e.stopPropagation();
+            return;
+          }
           e.preventDefault();
           e.stopPropagation();
           onDismiss();
@@ -199,11 +212,14 @@ const PromptDialog = ({
         placeholder={placeholder}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-            e.preventDefault();
+          if (e.key !== "Enter") return;
+          if (isImeComposing(e)) {
             e.stopPropagation();
-            submit();
+            return;
           }
+          e.preventDefault();
+          e.stopPropagation();
+          submit();
         }}
       />
       <div className="mc-service-dialog-actions">

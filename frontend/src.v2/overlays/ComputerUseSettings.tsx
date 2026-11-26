@@ -40,7 +40,7 @@ export function ComputerUseSettings({ model }: { model: ReturnType<typeof useCom
           : data.controls.map(control => {
           const iconUrl = pluginIcon(control);
           return <div className="settings-row settings-computer-use-control" key={control.id}>
-          <button type="button" className="settings-computer-use-plugin-details" disabled={busy}
+          <button type="button" className="settings-computer-use-plugin-details" data-plugin-id={control.plugin_id} disabled={busy}
             aria-label={t("查看插件详情 {pluginName}", { pluginName: control.display_name })} onClick={() => model.openPluginDetails(control)}>
             <BrandIcon className="settings-computer-use-plugin-icon" value={control.display_name} inferBrand={false} fallback="plugin" size={40} iconUrl={iconUrl} />
             <span className="settings-row-copy"><span className="settings-row-title">{control.id === "any-app" ? t("任意应用") : control.display_name}</span>

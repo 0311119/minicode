@@ -1,4 +1,4 @@
-import { translateApp, useI18n } from "../i18n";
+import { translateApp, useI18n, type Translate } from "../i18n";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -201,8 +201,11 @@ export function PluginSettingsToolbar({ onAddMarketplace, onAddMcpServer, busy =
   </div>;
 }
 
-export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadInventory = active, searchTarget, managedToolbar = false, search, marketplaceRequest = 0, onPluginsChange, onMarketplacesChange, managedView = "plugins" }: {
-  catalog?: boolean; toolbarHost?: HTMLElement | null; active?: boolean; searchTarget?: string;
+const isPluginSourcesTarget = (target: string | undefined, t: Translate): boolean =>
+  Boolean(target && (target === "插件来源" || target === "添加插件市场" || target === t("插件来源") || target === t("添加插件市场")));
+
+export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadInventory = active, searchTarget, onMarketplaceDialogClose, managedToolbar = false, search, marketplaceRequest = 0, onPluginsChange, onMarketplacesChange, managedView = "plugins" }: {
+  catalog?: boolean; toolbarHost?: HTMLElement | null; active?: boolean; searchTarget?: string; onMarketplaceDialogClose?: () => void;
   managedToolbar?: boolean; search?: string; marketplaceRequest?: number; onPluginsChange?: (count: number) => void; loadInventory?: boolean;
   onMarketplacesChange?: (count: number) => void; managedView?: "plugins" | "marketplaces";
 }) => {
@@ -244,7 +247,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     const state = useAppStore.getState();
     state.addSelectedMention({ kind: "plugin", configName: plugin.id || plugin.name, name, path: `plugin://${plugin.id || plugin.name}` });
     if (prompt) state.setDraft(state.draft ? `${state.draft}\n${prompt}` : prompt);
-    useAppStore.setState({ settingsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app" });
+    useAppStore.setState({ settingsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null });
     const chat = state.panelSlots.find(slot => slot.kind === "chat");
     if (chat) {
       const maximized = state.panelSlots.find(slot => slot.maximized && slot.id !== chat.id);
@@ -280,9 +283,17 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     }
   }, [catalog, active, requestedPluginId, detail?.id, plugins, marketplaces]);
   const closeDetail = () => {
+    const workspace = detailRef.current?.closest<HTMLElement>("main.skills-workspace:not([hidden])") ?? null;
     setDetail(null);
     if (catalog) useAppStore.setState({ skillsMarketplaceSelectedPluginId: null });
-    window.requestAnimationFrame(() => detailTrigger.current?.focus());
+    window.requestAnimationFrame(() => {
+      const target = detailTrigger.current;
+      if (target && document.body.contains(target) && !target.closest("[hidden]")) {
+        target.focus();
+        return;
+      }
+      workspace?.focus();
+    });
   };
   const returnToDirectory = () => {
     useAppStore.setState({ skillsMarketplaceSelectedPluginId: null, skillsMarketplaceSelectedCategoryId: null });
@@ -293,7 +304,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
     useAppStore.setState({ skillsMarketplaceSelectedCategoryId: null });
   };
   useEffect(() => { if (detail) detailRef.current?.focus(); }, [detail]);
-  useEffect(() => { if (searchTarget === "插件来源" || searchTarget === "添加插件市场") setMarketplaceDialogOpen(true); }, [searchTarget]);
+  useEffect(() => { if (isPluginSourcesTarget(searchTarget, t)) setMarketplaceDialogOpen(true); }, [searchTarget, t]);
   useEffect(() => { if (marketplaceRequest > 0) setMarketplaceDialogOpen(true); }, [marketplaceRequest]);
   useEffect(() => {
     if (catalog && active && selectedCategoryId !== null) setQuery("");
@@ -765,7 +776,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
           : (server.phase || server.status) === "connected" ? t("已连接") : t("尚未连接");
         const openConfiguration = (tab: "connectors" | "skills") => { useAppStore.setState({ skillsMarketplaceOpen: false }); openSettings(tab); };
         return <section ref={detailRef} tabIndex={-1} className="plugin-detail-page" aria-label={t("插件详情")} onKeyDown={(event) => {
-          if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeDetail(); }
+          if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) { event.preventDefault(); event.stopPropagation(); closeDetail(); }
         }}>
           <nav className="plugin-detail-breadcrumb" aria-label={t("插件位置")}><button type="button" className="plugin-detail-back" aria-label={t("返回插件列表")} onClick={catalog ? returnToDirectory : closeDetail}>{t("插件")}<ChevronRight size={14} /></button>
             {catalog && categoryTitle && <button type="button" className="plugin-detail-back" onClick={closeDetail}>{categoryTitle}<ChevronRight size={14} /></button>}<span>{name}</span></nav>
@@ -979,7 +990,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       {removingMarketplace && <MarketplaceRemoveDialog active={active} marketplace={removingMarketplace.source} onLoadInstalled={loadMarketplacePlugins}
         onUninstall={uninstallMarketplacePlugin} onRefreshRuntime={refreshMarketplaceRuntime}
         onRemove={() => removeMarketplace(removingMarketplace.source)} onClose={() => setRemovingMarketplace(undefined)} />}
-      {marketplaceDialogOpen && <PluginMarketplaceDialog active={active} onAdd={addMarketplace} onClose={() => setMarketplaceDialogOpen(false)} />}
+      {marketplaceDialogOpen && <PluginMarketplaceDialog active={active || (managedToolbar && loadInventory)} onAdd={addMarketplace} onClose={() => { setMarketplaceDialogOpen(false); onMarketplaceDialogClose?.(); }} />}
     </div>
   );
 };

@@ -10,7 +10,7 @@ type PageTarget =
   | { kind: "home"; options: ReturnType<typeof currentNewConversationOptions> }
   | { kind: "automations" | "projects" | "models" }
   | { kind: "settings"; tab: AppStore["settingsTab"]; browserSection: AppStore["browserSettingsSection"] }
-  | { kind: "plugins"; tab: AppStore["skillsMarketplaceTab"]; plugin: string | null; category: string | null; returnTarget: AppStore["skillsMarketplaceReturnTarget"] };
+  | { kind: "plugins"; tab: AppStore["skillsMarketplaceTab"]; plugin: string | null; category: string | null; returnTarget: AppStore["skillsMarketplaceReturnTarget"]; returnSettingsTab: AppStore["skillsMarketplaceReturnSettingsTab"] };
 type PageHistory = { entries: PageTarget[]; index: number };
 export interface PageNavigationState {
   activeRoot: NavigationRoot;
@@ -36,7 +36,8 @@ function visiblePage(state: AppStore, automationsOpen: boolean): PageTarget {
   if (automationsOpen) return { kind: "automations" };
   if (state.projectsOpen) return { kind: "projects" };
   if (state.skillsMarketplaceOpen) return { kind: "plugins", tab: state.skillsMarketplaceTab,
-    plugin: state.skillsMarketplaceSelectedPluginId, category: state.skillsMarketplaceSelectedCategoryId, returnTarget: state.skillsMarketplaceReturnTarget };
+    plugin: state.skillsMarketplaceSelectedPluginId, category: state.skillsMarketplaceSelectedCategoryId, returnTarget: state.skillsMarketplaceReturnTarget,
+    returnSettingsTab: state.skillsMarketplaceReturnSettingsTab };
   if (state.activeConversationDraftId && state.conversationDrafts[state.activeConversationDraftId]) return { kind: "draft", id: state.activeConversationDraftId };
   if (state.conversationId) return { kind: "conversation", id: state.conversationId };
   return { kind: "home", options: currentNewConversationOptions(state) };
@@ -60,7 +61,8 @@ function applyPage(target: PageTarget): PageTarget {
     projectsOpen: target.kind === "projects",
     skillsMarketplaceOpen: target.kind === "plugins",
     ...(target.kind === "plugins" ? { skillsMarketplaceTab: target.tab, skillsMarketplaceSelectedPluginId: target.plugin,
-      skillsMarketplaceSelectedCategoryId: target.category, skillsMarketplaceReturnTarget: target.returnTarget } : {}),
+      skillsMarketplaceSelectedCategoryId: target.category, skillsMarketplaceReturnTarget: target.returnTarget,
+      skillsMarketplaceReturnSettingsTab: target.returnSettingsTab } : {}),
   });
   if (target.kind === "conversation") state.requestConversationSwitch(target.id);
   if (target.kind === "draft") state.selectConversationDraft(target.id);
@@ -104,11 +106,11 @@ export function visitNavigationRoot(root: NavigationRoot) {
       applyPage(resolvedTarget(area.target, state));
     } else if (root === "home") {
       state.startConversationDraft(currentNewConversationOptions(state));
-    } else applyPage(root === "plugins" ? { kind: "plugins", tab: "plugins", plugin: null, category: null, returnTarget: "app" } : { kind: root });
+    } else applyPage(root === "plugins" ? { kind: "plugins", tab: "plugins", plugin: null, category: null, returnTarget: "app", returnSettingsTab: null } : { kind: root });
   }
   else if (saved) requestPage(root, saved.index, saved.entries[saved.index]);
   else {
-    const target: PageTarget = root === "plugins" ? { kind: "plugins", tab: "plugins", plugin: null, category: null, returnTarget: "app" }
+    const target: PageTarget = root === "plugins" ? { kind: "plugins", tab: "plugins", plugin: null, category: null, returnTarget: "app", returnSettingsTab: null }
       : root === "home" ? state.activeConversationDraftId ? { kind: "draft", id: state.activeConversationDraftId }
         : state.conversationId ? { kind: "conversation", id: state.conversationId } : { kind: "home", options: currentNewConversationOptions(state) }
         : { kind: root };

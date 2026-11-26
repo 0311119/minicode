@@ -35,7 +35,17 @@ export function PluginMarketplaceDialog({ active = true, onAdd, onClose }: { act
   if (!active) return null;
   return createPortal(<div ref={dialog} className="plugin-marketplace-backdrop" onClick={() => { if (!saving) onClose(); }}>
     <form className="plugin-marketplace-dialog" role="dialog" aria-modal="true" aria-labelledby="plugin-marketplace-title" onClick={event => event.stopPropagation()}
-      onSubmit={event => { event.preventDefault(); void submit(); }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (active && !saving) onClose(); } }}>
+      onSubmit={event => { event.preventDefault(); void submit(); }} onKeyDown={event => {
+        if (event.key !== "Escape") return;
+        const native = event.nativeEvent as globalThis.KeyboardEvent | undefined;
+        if (native?.isComposing || (event as unknown as { isComposing?: boolean }).isComposing || event.keyCode === 229 || native?.keyCode === 229) {
+          event.stopPropagation();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        if (active && !saving) onClose();
+      }}>
       <header><h2 id="plugin-marketplace-title">{t("添加插件市场")}</h2><p>{t("从 GitHub 仓库、Git URL 或本地文件夹添加。")} <a href="https://developers.openai.com/codex/plugins/build" target="_blank" rel="noreferrer">{t("了解更多")}</a></p></header>
       {!saving && <button className="plugin-marketplace-close" type="button" aria-label={t("关闭")} onClick={onClose}><X size={16} /></button>}
       <div className="plugin-marketplace-fields">

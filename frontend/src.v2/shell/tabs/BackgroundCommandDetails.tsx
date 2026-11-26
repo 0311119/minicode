@@ -1,10 +1,12 @@
 import { ArrowLeft, RefreshCw, Square } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { useI18n } from '../../i18n'
 import { fetchBackgroundCommand, stopBackgroundCommand, type BackgroundCommandDetail } from '../../protocol/conversation-resources'
 import { useAppStore } from '../../stores'
 import { InfoCard, InfoRow, PanelHeader } from '../SidebarShared'
 
 export const BackgroundCommandDetails = ({ conversationId, commandId, onBack }: { conversationId: string; commandId: string; onBack: () => void }) => {
+  const { t, locale } = useI18n()
   const isConnected = useAppStore((state) => state.isConnected)
   const [detail, setDetail] = useState<BackgroundCommandDetail | null>(null)
   const [error, setError] = useState('')
@@ -39,28 +41,36 @@ export const BackgroundCommandDetails = ({ conversationId, commandId, onBack }: 
     } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
     finally { setStopping(false) }
   }
-  const status = detail?.cleanup_pending ? '清理未完成' : detail ? ({ running: '运行中', stalled: '等待输入', completed: '已完成', failed: '失败', cancelled: '已停止', unknown: '已退出 · 结果未知' })[detail.status] : '正在读取'
+  const status = detail?.cleanup_pending ? t('清理未完成') : detail ? ({
+    running: t('运行中'),
+    stalled: t('等待输入'),
+    completed: t('已完成'),
+    failed: t('失败'),
+    cancelled: t('已停止'),
+    unknown: t('已退出 · 结果未知'),
+  })[detail.status] : t('正在读取')
   const seconds = detail ? Math.max(0, Math.round(((detail.completed_at ?? Date.now() / 1000) - detail.started_at))) : 0
   const canStop = Boolean(
     detail && ((detail.managed && (detail.status === 'running' || detail.status === 'stalled')) || detail.cleanup_pending),
   )
-  return <section style={{ display: 'grid', gap: 12 }} aria-label="后台进程详情">
+  const cleanupDetailText = detail ? `${detail.cleanup_reason}${Object.keys(detail.cleanup_error).length > 0 ? ` · ${JSON.stringify(detail.cleanup_error)}` : ''}` : ''
+  return <section style={{ display: 'grid', gap: 12 }} aria-label={t('后台进程详情')}>
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-      <button type="button" className="btn-ghost" onClick={onBack} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><ArrowLeft size={14} />返回上下文</button>
-      <button type="button" className="btn-ghost mc-icon-button" aria-label="刷新后台进程" disabled={!isConnected} onClick={() => setRefreshVersion((value) => value + 1)}><RefreshCw size={14} /></button>
+      <button type="button" className="btn-ghost" onClick={onBack} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><ArrowLeft size={14} />{t('返回上下文')}</button>
+      <button type="button" className="btn-ghost mc-icon-button" aria-label={t('刷新后台进程')} disabled={!isConnected} onClick={() => setRefreshVersion((value) => value + 1)}><RefreshCw size={14} /></button>
     </div>
-    <PanelHeader title="后台进程" meta={status} />
+    <PanelHeader title={t('后台进程')} meta={status} />
     {detail && <>
       <pre style={{ margin: 0, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 'var(--mc-font-secondary)', color: 'var(--text-primary)' }}>{detail.command}</pre>
       {detail.description && <p style={{ margin: 0, fontSize: 'var(--mc-font-secondary)', color: 'var(--text-muted)' }}>{detail.description}</p>}
-      {!detail.managed && <p style={{ margin: 0, fontSize: 'var(--mc-font-secondary)', color: 'var(--text-muted)' }}>这是上次运行保留的进程记录；原运行期已结束，无法确认退出码。</p>}
-      <InfoCard><InfoRow label="目录" value={detail.cwd || '未指定'} mono /><InfoRow label="状态" value={status} /><InfoRow label="开始" value={new Date(detail.started_at * 1000).toLocaleString()} /><InfoRow label="运行时间" value={!detail.managed && detail.completed_at == null ? '无法确认' : `${seconds} 秒`} /><InfoRow label="退出码" value={detail.exit_code == null ? detail.status === 'running' || detail.status === 'stalled' ? '尚未退出' : '未知' : String(detail.exit_code)} /></InfoCard>
-      {canStop && <button type="button" className="btn-ghost" disabled={stopping || !isConnected} onClick={() => void stop()} style={{ display: 'inline-flex', justifySelf: 'start', alignItems: 'center', gap: 6 }}><Square size={13} />{stopping ? '正在停止…' : detail.cleanup_pending ? '继续停止并清理' : '停止进程'}</button>}
-      {detail.cleanup_pending && <p role="status" style={{ margin: 0, fontSize: 'var(--mc-font-secondary)', color: 'var(--state-warning)' }}>进程清理尚未完成。{detail.cleanup_reason}{Object.keys(detail.cleanup_error).length > 0 ? ` · ${JSON.stringify(detail.cleanup_error)}` : ''}</p>}
-      <pre aria-label="后台进程日志" style={{ margin: 0, maxHeight: '50vh', overflow: 'auto', padding: 12, border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-lg)', background: 'var(--surface-soft)', color: 'var(--text-secondary)', fontSize: 'var(--mc-font-caption)', lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{detail.output || '暂无输出'}</pre>
+      {!detail.managed && <p style={{ margin: 0, fontSize: 'var(--mc-font-secondary)', color: 'var(--text-muted)' }}>{t('这是上次运行保留的进程记录；原运行期已结束，无法确认退出码。')}</p>}
+      <InfoCard><InfoRow label={t('目录')} value={detail.cwd || t('未指定')} mono /><InfoRow label={t('状态')} value={status} /><InfoRow label={t('开始')} value={new Date(detail.started_at * 1000).toLocaleString(locale)} /><InfoRow label={t('运行时间')} value={!detail.managed && detail.completed_at == null ? t('无法确认') : t('{seconds} 秒', { seconds })} /><InfoRow label={t('退出码')} value={detail.exit_code == null ? detail.status === 'running' || detail.status === 'stalled' ? t('尚未退出') : t('未知') : String(detail.exit_code)} /></InfoCard>
+      {canStop && <button type="button" className="btn-ghost" disabled={stopping || !isConnected} onClick={() => void stop()} style={{ display: 'inline-flex', justifySelf: 'start', alignItems: 'center', gap: 6 }}><Square size={13} />{stopping ? t('正在停止…') : detail.cleanup_pending ? t('继续停止并清理') : t('停止进程')}</button>}
+      {detail.cleanup_pending && <p role="status" style={{ margin: 0, fontSize: 'var(--mc-font-secondary)', color: 'var(--state-warning)' }}>{cleanupDetailText ? t('进程清理尚未完成。{detail}', { detail: cleanupDetailText }) : t('进程清理尚未完成。')}</p>}
+      <pre aria-label={t('后台进程日志')} style={{ margin: 0, maxHeight: '50vh', overflow: 'auto', padding: 12, border: '1px solid var(--border-subtle)', borderRadius: 'var(--radius-lg)', background: 'var(--surface-soft)', color: 'var(--text-secondary)', fontSize: 'var(--mc-font-caption)', lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{detail.output || t('暂无输出')}</pre>
     </>}
-    {!isConnected && <p role="status">连接已中断，恢复后将读取进程实际状态。</p>}
+    {!isConnected && <p role="status">{t('连接已中断，恢复后将读取进程实际状态。')}</p>}
     {error && <p role="alert" style={{ color: 'var(--state-danger)', fontSize: 'var(--mc-font-secondary)' }}>{error}</p>}
-    {!detail && !error && isConnected && <p role="status">正在读取后台进程…</p>}
+    {!detail && !error && isConnected && <p role="status">{t('正在读取后台进程…')}</p>}
   </section>
 }

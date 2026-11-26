@@ -15,7 +15,7 @@ import { desktop, isDesktop, runtime } from "../desktop/runtime";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { openDictationProviderSettings } from "../lib/dictation-preferences";
-import { openModelsAccounts, consumePendingIntegrationSearch } from "../lib/settings-navigation";
+import { openModelsAccounts, consumePendingIntegrationSearch, consumePendingReturnFocus, captureMarketplaceReturnFocus, type SettingsReturnFocus } from "../lib/settings-navigation";
 import { pushToast } from "./ToastContainer";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { useEscapeKey } from "../hooks/useFocusTrap";
@@ -73,8 +73,19 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const toggleSettings = useAppStore((s) => s.toggleSettings);
   const pageRef = useRef<HTMLDivElement>(null);
   useEscapeKey(toggleSettings, settingsOpen, pageRef);
+  const activeTab = useAppStore((s) => s.settingsTab);
+  const integrationOpen = ["plugins", "skills", "connectors", "marketplace"].includes(activeTab);
+  const [pendingReturnFocus, setPendingReturnFocus] = useState<SettingsReturnFocus | null>(null);
   useEffect(() => {
-    if (!settingsOpen) return;
+    if (!settingsOpen) {
+      setPendingReturnFocus(null);
+      return;
+    }
+    const returnFocus = consumePendingReturnFocus();
+    if (returnFocus) {
+      setPendingReturnFocus(returnFocus);
+      return;
+    }
     const previous = document.activeElement as HTMLElement;
     const page = pageRef.current!;
     const frame = requestAnimationFrame(() => {
@@ -84,9 +95,6 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
       cancelAnimationFrame(frame);
     };
   }, [settingsOpen]);
-
-  const activeTab = useAppStore((s) => s.settingsTab);
-  const integrationOpen = ["plugins", "skills", "connectors", "marketplace"].includes(activeTab);
   const [voiceRecordingId, setVoiceRecordingId] = useState<string | null>(() => new URLSearchParams(window.location.search).get("recording"));
   useEffect(() => {
     const syncRecording = () => setVoiceRecordingId(new URLSearchParams(window.location.search).get("recording"));
@@ -111,6 +119,62 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const { preferences: desktopPreferences } = useDesktopPreferences();
   const { enabled: pluginsEnabled } = usePluginsFeature(settingsOpen);
   const computerUse = useComputerUseSettings(settingsOpen);
+  useEffect(() => {
+    if (!settingsOpen || !pendingReturnFocus) return;
+    const targetTab = pendingReturnFocus.tab ?? activeTab;
+    if (activeTab !== targetTab) {
+      setPendingReturnFocus(null);
+      return;
+    }
+    const page = pageRef.current;
+    if (!page) return;
+    const isFocusable = (candidate: HTMLElement | null | undefined, scope: Element = page): candidate is HTMLElement => {
+      if (!candidate || !document.body.contains(candidate) || !scope.contains(candidate)) return false;
+      if (candidate.closest("[hidden], [inert], [aria-hidden='true']")) return false;
+      if ("disabled" in candidate && Boolean((candidate as HTMLButtonElement).disabled)) return false;
+      return true;
+    };
+    let cancelled = false;
+    let frame = 0;
+    const tryRestore = () => {
+      if (cancelled) return;
+      const pane = page.querySelector(`[data-settings-tab="${targetTab}"]`);
+      const stillLoading = !pane || Boolean(pane.querySelector(".settings-load-state"))
+        || (targetTab === "computerUse" && (computerUse.loading || (!computerUse.data && !computerUse.error)));
+      const exactElement = isFocusable(pendingReturnFocus.element) ? pendingReturnFocus.element : null;
+      const selectorElement = !exactElement && pendingReturnFocus.selector
+        ? Array.from(page.querySelectorAll<HTMLElement>(pendingReturnFocus.selector)).find(el => isFocusable(el))
+        : null;
+      const primary = exactElement ?? selectorElement;
+      if (primary) {
+        primary.focus({ preventScroll: true });
+        setPendingReturnFocus(null);
+        observer.disconnect();
+        return;
+      }
+      if (stillLoading) return;
+      const fallback = (pendingReturnFocus.fallbackSelector
+        ? Array.from(page.querySelectorAll<HTMLElement>(pendingReturnFocus.fallbackSelector)).find(el => isFocusable(el, pane))
+        : null)
+        ?? Array.from(pane.querySelectorAll<HTMLElement>("button, input, select, textarea, [tabindex]:not([tabindex='-1'])")).find(el => isFocusable(el, pane))
+        ?? (activeTabButtonRef.current && isFocusable(activeTabButtonRef.current) ? activeTabButtonRef.current : null)
+        ?? page.querySelector<HTMLInputElement>(".settings-search input");
+      fallback?.focus({ preventScroll: true });
+      setPendingReturnFocus(null);
+      observer.disconnect();
+    };
+    const observer = new MutationObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(tryRestore);
+    });
+    observer.observe(page, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden", "disabled"] });
+    frame = requestAnimationFrame(tryRestore);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [settingsOpen, activeTab, pendingReturnFocus, computerUse.loading, computerUse.data, computerUse.error]);
   const appshots = useAppshotsState();
   const appshotsAvailability = useAppshotsAvailability(settingsOpen);
   const appshotsVisible = appshots.state?.supported === true && appshotsAvailability.allowed === true;
@@ -324,6 +388,10 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     }
     if (option.tab === "provider") { openModelsAccounts(option.target?.title); return; }
     if (option.tab === "browser") useAppStore.getState().setBrowserSettingsSection("general");
+    if (option.tab === "plugins" && (option.target?.sourceTitle === "插件来源" || option.target?.sourceTitle === "添加插件市场")) {
+      setMarketplaceRequest(request => request + 1);
+    }
+    setPendingReturnFocus(null);
     setActiveTab(option.tab);
     setSearchTarget(option.target ? { tab: option.tab, ...option.target } : null);
   };
@@ -431,7 +499,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                     ref={navigationTab === tab.id ? activeTabButtonRef : undefined}
                     aria-label={tab.label}
                     aria-current={navigationTab === tab.id ? "page" : undefined}
-                    onClick={() => { setSearchTarget(null); setActiveTab(tab.id); }}
+                    onClick={() => { setPendingReturnFocus(null); setSearchTarget(null); setActiveTab(tab.id); }}
                   >
                     <span className="settings-center-tab-icon" aria-hidden="true">{tab.icon}</span>
                     <span className="settings-center-tab-label">{tab.label}</span>
@@ -469,7 +537,16 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                 {integrationOpen && <PluginSettingsToolbar
                   onAddMarketplace={() => { setActiveTab("plugins"); setMarketplaceRequest(request => request + 1); }}
                   onAddMcpServer={() => { setActiveTab("connectors"); setMcpEditorRequest(request => request + 1); }}
-                  onBrowseDirectory={() => useAppStore.getState().toggleSkillsMarketplace("settings", activeTab === "skills" ? "skills" : "plugins")}
+                  onBrowseDirectory={() => {
+                    const trigger = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+                    const tab = activeTab;
+                    useAppStore.getState().toggleSkillsMarketplace("settings", tab === "skills" ? "skills" : "plugins", tab);
+                    captureMarketplaceReturnFocus({
+                      tab,
+                      element: trigger,
+                      fallbackSelector: `[data-settings-tab="${tab}"] button:not(:disabled), [data-settings-tab="${tab}"] input:not(:disabled)`,
+                    });
+                  }}
                 />}
               </div>
             </header></div>}
@@ -528,7 +605,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               {tab === "plugins" && <PluginsTab managedToolbar search={integrationSearch} marketplaceRequest={marketplaceRequest}
                 onPluginsChange={setPluginCount} onMarketplacesChange={setMarketplaceCount} managedView={activeTab === "marketplace" ? "marketplaces" : "plugins"}
                 loadInventory={settingsOpen && integrationOpen} active={settingsOpen && (tab === activeTab || activeTab === "marketplace")}
-                searchTarget={searchTarget?.tab === "plugins" ? searchTarget.title : undefined} />}
+                searchTarget={searchTarget?.tab === "plugins" ? searchTarget.sourceTitle ?? searchTarget.title : undefined}
+                onMarketplaceDialogClose={() => setSearchTarget(previous => previous?.tab === "plugins" ? null : previous)} />}
               {tab === "advanced" && <SourceEnvironmentsTab active={settingsOpen && tab === activeTab} hideIntroDescription />}
               {tab === "pets" && <SourcePetsTab active={settingsOpen && tab === activeTab} onCreatePet={createPetChat} toolbarHost={toolbarHost} />}
               {tab === "archived" && <ArchivedTab toolbarHost={toolbarHost} active={settingsOpen && tab === activeTab} />}

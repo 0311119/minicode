@@ -79,7 +79,7 @@ export const useKeyboardShortcuts = () => {
       }
       const routeToComposer = (action: () => void) => {
         window.dispatchEvent(new Event("composer:focus"));
-        if (s.skillsMarketplaceOpen) useAppStore.setState({ skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app" });
+        if (s.skillsMarketplaceOpen) useAppStore.setState({ skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null });
         const chat = s.panelSlots.find((slot) => slot.kind === "chat");
         if (s.appMode === "code") {
           s.setAppMode("cowork");

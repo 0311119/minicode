@@ -27,7 +27,7 @@ export function InstalledSkillDetailsDialog({ skill, workspaceRoot, pending, rea
     onOpen={() => {
       if (openRegisteredSkillPreview({ path: skill.path, workspaceRoot, conversationId: useAppStore.getState().conversationId })) {
         onClose();
-        useAppStore.setState({ settingsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app" });
+        useAppStore.setState({ settingsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null });
       }
     }}
     onReveal={() => { void revealRegisteredSkill({ path: skill.path, workspaceRoot })?.catch(error => pushToast(error instanceof Error ? error.message : String(error), "error")); }}

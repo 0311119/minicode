@@ -3,6 +3,7 @@ import { getWebSocket } from "./useWebSocket";
 import { useAppStore } from "../stores";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { useI18n } from "../i18n";
+import { captureMarketplaceReturnFocus } from "../lib/settings-navigation";
 import { readComputerUseSettings, removeComputerUseAppApproval, updateComputerUsePlugin, type ComputerUseApprovedApp,
   type ComputerUsePluginAction, type ComputerUsePluginControl, type ComputerUseSettingsOwner,
   type ComputerUseSettingsSnapshot } from "../protocol/computer-use-settings";
@@ -89,8 +90,15 @@ export function useComputerUseSettings(active: boolean) {
   };
   const openPluginDetails = (control: ComputerUsePluginControl) => {
     if (!originalScope()) return;
-    useAppStore.getState().toggleSkillsMarketplace("settings", "plugins");
+    const trigger = typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    useAppStore.getState().toggleSkillsMarketplace("settings", "plugins", "computerUse");
     useAppStore.setState({ skillsMarketplaceSelectedPluginId: control.plugin_id });
+    captureMarketplaceReturnFocus({
+      tab: "computerUse",
+      element: trigger?.closest<HTMLElement>("button.settings-computer-use-plugin-details") ?? trigger,
+      selector: `[data-settings-tab="computerUse"] button[data-plugin-id=${JSON.stringify(control.plugin_id)}]:not(:disabled)`,
+      fallbackSelector: `[data-settings-tab="computerUse"] button:not(:disabled), [data-settings-tab="computerUse"] [tabindex]:not([tabindex="-1"])`,
+    });
   };
   return { ...view, remove: (app: ComputerUseApprovedApp) => mutate({ kind: "remove", app }),
     updatePlugin: (control: ComputerUsePluginControl, action: ComputerUsePluginAction) => mutate({ kind: "plugin", control, action }), openPluginDetails };

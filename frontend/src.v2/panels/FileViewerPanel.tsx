@@ -299,6 +299,18 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
       </div>
     </div>}
     beforeContent={find && <div className="mc-file-viewer-find"><Search size={14} /><input ref={findInput} aria-label={t("在文件中搜索")} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+      const native = event.nativeEvent as globalThis.KeyboardEvent | undefined;
+      const composing = Boolean(
+        native?.isComposing
+        || (event as unknown as { isComposing?: boolean }).isComposing
+        || event.keyCode === 229
+        || native?.keyCode === 229
+        || event.key === "Process",
+      );
+      if (composing) {
+        if (event.key === "Escape" || event.key === "Enter") event.stopPropagation();
+        return;
+      }
       if (event.key === "Escape") { event.stopPropagation(); setFind(false); setQuery(""); }
       if (event.key === "Enter" && hits.length) { event.preventDefault(); setHit(value => (value + (event.shiftKey ? -1 : 1) + hits.length) % hits.length); }
     }} /><span>{hits.length ? `${hit % hits.length + 1}/${hits.length}` : "0/0"}</span><button type="button" aria-label={t("上一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value - 1 + hits.length) % hits.length)}><ChevronUp size={14} /></button><button type="button" aria-label={t("下一个匹配项")} disabled={!hits.length} onClick={() => setHit(value => (value + 1) % hits.length)}><ChevronDown size={14} /></button><button type="button" aria-label={t("关闭搜索")} onClick={() => { setFind(false); setQuery(""); }}><X size={14} /></button></div>}

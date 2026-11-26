@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { LanguageProvider } from '../../i18n'
 import { BackgroundCommandDetails } from './BackgroundCommandDetails'
 import { ActivityTab } from './ActivityTab'
 import { useAppStore } from '../../stores'
@@ -40,5 +41,99 @@ describe('background command details', () => {
     fireEvent.click(screen.getByText('owned command'))
     await screen.findByLabelText('后台进程详情')
     expect(read).toHaveBeenCalledWith('owner', 'owned', 0, expect.any(AbortSignal))
+  })
+
+  it('localizes ActivityTab empty/populated sections and BackgroundCommandDetails across runtime locale switches while keeping raw data and state', async () => {
+    const runningDetail = {
+      ...detail,
+      command_id: 'command-0',
+      conversation_id: 'owner',
+      command: 'process English original',
+      description: 'Original server description',
+      status: 'running',
+      exit_code: null,
+      completed_at: null,
+      managed: false,
+      cleanup_pending: true,
+      cleanup_reason: 'waiting for child',
+      output: 'Original log output',
+      has_more: false,
+    }
+    read.mockResolvedValue(runningDetail)
+    useAppStore.setState({ conversationId: null, conversations: [], draft: 'LOCALE_UNSENT_DRAFT' })
+    const view = render(<LanguageProvider locale="en-US"><ActivityTab /></LanguageProvider>)
+    expect(screen.getByText('No active conversation')).toBeTruthy()
+    expect(screen.getByText('Tool calls and outputs appear here once you start a conversation.')).toBeTruthy()
+
+    act(() => {
+      useAppStore.setState({
+        conversationId: 'owner',
+        conversations: [{ id: 'owner', title: 'English task original', createdAt: '', updatedAt: '', archived: false }],
+      })
+    })
+    expect(screen.getByText('No context yet')).toBeTruthy()
+
+    act(() => {
+      useAppStore.setState({
+        contextUsage: { used: 125, limit: 1000 },
+        activeGoal: { text: 'Ship localization cleanly', status: 'active' },
+        backgroundTasks: Array.from({ length: 5 }, (_, index) => ({
+          id: `command-${index}`,
+          conversationId: 'owner',
+          command: `process ${index} English original`,
+          status: 'completed' as const,
+          timestamp: 10,
+        })),
+      })
+    })
+    expect(screen.getByRole('region', { name: 'Background commands' })).toBeTruthy()
+    expect(screen.getAllByText('Done')).toHaveLength(4)
+    expect(screen.getByText('Tasks')).toBeTruthy()
+    expect(screen.getByText('Goal')).toBeTruthy()
+    expect(screen.getByText('Ship localization cleanly - Active goal')).toBeTruthy()
+    expect(screen.getByText('Context')).toBeTruthy()
+    expect(screen.getByText('125 / 1,000 tokens - Context used 13%')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show 1 more' }))
+    expect(screen.getAllByText('Done')).toHaveLength(5)
+
+    view.rerender(<LanguageProvider locale="zh-CN"><ActivityTab /></LanguageProvider>)
+    expect(screen.getByRole('region', { name: '后台进程' })).toBeTruthy()
+    expect(screen.getAllByText('完成')).toHaveLength(5)
+    expect(screen.getByText('125 / 1,000 tokens - 上下文已使用 13%')).toBeTruthy()
+
+    view.rerender(<LanguageProvider locale="en-US"><ActivityTab /></LanguageProvider>)
+    expect(screen.getByRole('region', { name: 'Background commands' })).toBeTruthy()
+    expect(screen.getByText('process 4 English original')).toBeTruthy()
+
+    fireEvent.click(screen.getByText('process 0 English original'))
+    await screen.findByRole('button', { name: 'Continue stopping and clean up' })
+    expect(screen.getByRole('button', { name: 'Back to Context' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Refresh background command' })).toBeTruthy()
+    expect(screen.getByLabelText('Background command log').textContent).toBe('Original log output')
+    expect(screen.getByText('Directory')).toBeTruthy()
+    expect(screen.getByText('Status')).toBeTruthy()
+    expect(screen.getByText('Started')).toBeTruthy()
+    expect(screen.getByText('Run time')).toBeTruthy()
+    expect(screen.getByText('Exit code')).toBeTruthy()
+    expect(screen.getByText('Retained process record from an earlier session; the original runtime ended, so exit code cannot be confirmed.')).toBeTruthy()
+    expect(screen.getByRole('status').textContent).toContain('Process cleanup is incomplete. waiting for child')
+    expect(stop).not.toHaveBeenCalled()
+
+    view.rerender(<LanguageProvider locale="zh-CN"><ActivityTab /></LanguageProvider>)
+    expect(screen.getByRole('button', { name: '继续停止并清理' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '返回上下文' })).toBeTruthy()
+
+    view.rerender(<LanguageProvider locale="en-US"><ActivityTab /></LanguageProvider>)
+    fireEvent.click(screen.getByRole('button', { name: 'Back to Context' }))
+    expect(screen.getByText('process 0 English original')).toBeTruthy()
+    expect(useAppStore.getState().draft).toBe('LOCALE_UNSENT_DRAFT')
+
+    act(() => useAppStore.setState({ isConnected: false }))
+    read.mockClear()
+    render(<LanguageProvider locale="en-US"><BackgroundCommandDetails conversationId="owner" commandId="command-0" onBack={() => {}} /></LanguageProvider>)
+    expect(screen.getByRole('status').textContent).toBe('Connection lost. Process status will refresh once reconnected.')
+    expect((screen.getByRole('button', { name: 'Refresh background command' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(read).not.toHaveBeenCalled()
   })
 })

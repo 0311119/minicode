@@ -3,6 +3,7 @@
  */
 import { ChevronRight, FileCode2, FileText, FileType, Folder, GitBranch, Image, MessageSquare, MonitorPlay, Layers, Paperclip, SquareTerminal, CalendarClock, Activity } from 'lucide-react'
 import { useMemo, useState } from 'react'
+import { useI18n, type Translate } from '../../i18n'
 import { usePanelVisible } from '../panelVisibility'
 import { BackgroundCommandDetails } from './BackgroundCommandDetails'
 import { EmptyState } from '../../components/EmptyState'
@@ -39,6 +40,7 @@ import {
 } from '../SidebarShared'
 
 export const ActivityTab = () => {
+  const { t } = useI18n()
   const conversationId = useAppStore((s) => s.conversationId)
   const [backgroundDetail, setBackgroundDetail] = useState<{ conversationId: string; commandId: string } | null>(null)
   const hasActiveConversation = useAppStore((s) => hasVisibleActiveConversation(s.conversationId, s.conversations))
@@ -96,6 +98,7 @@ export const ActivityTab = () => {
     scheduledTasks,
     scheduledTaskRuns,
     browserAnnotations,
+    translate: t,
   }), [
     conversationId,
     hasActiveConversation,
@@ -124,6 +127,7 @@ export const ActivityTab = () => {
     scheduledTasks,
     scheduledTaskRuns,
     browserAnnotations,
+    t,
   ])
 
   if (backgroundDetail && backgroundDetail.conversationId === conversationId) {
@@ -133,7 +137,7 @@ export const ActivityTab = () => {
   if (!state.hasConversation) {
     return (
       <div style={activityPanelStyle}>
-        <EmptyState compact icon={<MessageSquare size={20} />} title="暂无当前会话" hint="开始对话后，工具调用与产出会显示在这里。" />
+        <EmptyState compact icon={<MessageSquare size={20} />} title={t('暂无当前会话')} hint={t('开始对话后，工具调用与产出会显示在这里。')} />
       </div>
     )
   }
@@ -151,7 +155,7 @@ export const ActivityTab = () => {
   if (!hasEvidence) {
     return (
       <div style={activityPanelStyle}>
-        <EmptyState compact icon={<Activity size={20} />} title="暂无上下文信息" hint="Agent 工作时，读取的文件与执行的命令会显示在这里。" />
+        <EmptyState compact icon={<Activity size={20} />} title={t('暂无上下文信息')} hint={t('Agent 工作时，读取的文件与执行的命令会显示在这里。')} />
       </div>
     )
   }
@@ -172,15 +176,16 @@ export const ActivityTab = () => {
 }
 
 const ActivitySummarySection = ({ items }: { items: ActivitySummaryItem[] }) => {
+  const { t } = useI18n()
   if (items.length === 0) return null
   return (
     <div style={{ display: 'grid', gap: 4 }}>
-      <PanelHeader title="任务" />
+      <PanelHeader title={t('任务')} />
       <InfoCard>
         {items.map((item) => (
           <InfoRow
             key={item.id}
-            label={item.kind === 'goal' ? '目标' : '上下文'}
+            label={item.kind === 'goal' ? t('目标') : t('上下文')}
             value={item.detail ? `${item.label} - ${item.detail}` : item.label}
             tone={item.status === 'failed' ? 'warning' : item.status === 'running' ? 'accent' : 'muted'}
           />
@@ -191,9 +196,10 @@ const ActivitySummarySection = ({ items }: { items: ActivitySummaryItem[] }) => 
 }
 
 const ActivityProgressSection = ({ items }: { items: ActivityProgressItem[] }) => {
+  const { t } = useI18n()
   if (items.length === 0) return null
   return (
-    <div style={{ display: 'grid', gap: 4 }} aria-label="当前上下文">
+    <div style={{ display: 'grid', gap: 4 }} aria-label={t('当前上下文')}>
       {items.map((item) => (
         <RowCard key={item.id} active={false}>
           <StatusMark status={item.status} />
@@ -229,6 +235,7 @@ const ActivityWorkspaceSection = ({ items }: { items: ActivityWorkspaceItem[] })
 }
 
 const ActivityOutputSection = ({ items }: { items: ActivityOutputItem[] }) => {
+  const { t } = useI18n()
   const openOutput = (item: ActivityOutputItem) => {
     const store = useAppStore.getState()
     if (item.artifactId) {
@@ -258,7 +265,7 @@ const ActivityOutputSection = ({ items }: { items: ActivityOutputItem[] }) => {
   }
 
   return (
-    <ActivitySection title="输出" previewCount={3}>
+    <ActivitySection title={t('输出')} previewCount={3}>
       {items.map((item) => {
         const Icon = outputIcon(item)
         return (
@@ -277,12 +284,13 @@ const ActivityOutputSection = ({ items }: { items: ActivityOutputItem[] }) => {
 }
 
 const ActivityBrowserSection = ({ items }: { items: ActivityBrowserItem[] }) => {
+  const { t } = useI18n()
   const openBrowser = (item: ActivityBrowserItem) => {
     openWebTarget(item.url)
   }
 
   return (
-    <ActivitySection title="浏览器" previewCount={2}>
+    <ActivitySection title={t('浏览器')} previewCount={2}>
       {items.map((item) => (
         <ActivityButtonRow key={item.id} onClick={() => openBrowser(item)} title={item.url}>
           <ActivityIcon><MonitorPlay size={14} /></ActivityIcon>
@@ -290,7 +298,7 @@ const ActivityBrowserSection = ({ items }: { items: ActivityBrowserItem[] }) => 
             <span style={activityButtonLabelStyle}>{item.label}</span>
             <span style={activityMetaTextStyle}>{item.host}{item.detail ? ` - ${item.detail}` : ''}</span>
           </span>
-          <span style={activityStatusPillStyle(item.status)}>{browserStatusLabel(item.status)}</span>
+          <span style={activityStatusPillStyle(item.status)}>{browserStatusLabel(item.status, t)}</span>
         </ActivityButtonRow>
       ))}
     </ActivitySection>
@@ -298,6 +306,7 @@ const ActivityBrowserSection = ({ items }: { items: ActivityBrowserItem[] }) => 
 }
 
 const ActivityBrowserAnnotationsSection = ({ items }: { items: ActivityBrowserAnnotationItem[] }) => {
+  const { t } = useI18n()
   const openAnnotation = (item: ActivityBrowserAnnotationItem) => {
     const store = useAppStore.getState()
     if (item.url) {
@@ -328,7 +337,7 @@ const ActivityBrowserAnnotationsSection = ({ items }: { items: ActivityBrowserAn
   }
 
   return (
-    <ActivitySection title="页面备注" previewCount={4}>
+    <ActivitySection title={t('页面备注')} previewCount={4}>
       {items.map((item) => (
         <ActivityButtonRow key={item.id} onClick={() => openAnnotation(item)} title={item.note}>
           <ActivityIcon><MessageSquare size={14} /></ActivityIcon>
@@ -355,6 +364,7 @@ const ActivityAttachmentsSection = ({
   items: ActivityAttachmentItem[]
   workingDirectory: string
 }) => {
+  const { t } = useI18n()
   const openAttachment = (item: ActivityAttachmentItem) => {
     const store = useAppStore.getState()
     if (item.path) {
@@ -399,7 +409,7 @@ const ActivityAttachmentsSection = ({
   }
 
   return (
-    <ActivitySection title="附件" previewCount={4}>
+    <ActivitySection title={t('附件')} previewCount={4}>
       {items.map((item) => {
         const Icon = item.kind === 'image' ? Image : Paperclip
         return (
@@ -424,20 +434,21 @@ const ActivityAttachmentsSection = ({
 }
 
 const ActivityRunsSection = ({ items, onOpenBackground }: { items: ActivityRunItem[]; onOpenBackground: (commandId: string) => void }) => {
+  const { t } = useI18n()
   const kinds = new Set(items.map((item) => item.kind))
   const title = kinds.size !== 1
-    ? '运行项'
+    ? t('运行项')
     : kinds.has('terminal')
-      ? '终端'
+      ? t('终端')
       : kinds.has('background-command')
-        ? '后台进程'
+        ? t('后台进程')
         : kinds.has('agent')
-          ? '子智能体'
+          ? t('子智能体')
           : kinds.has('automation')
-            ? '自动化'
+            ? t('自动化')
             : kinds.has('preview')
-              ? '预览服务'
-              : '运行项'
+              ? t('预览服务')
+              : t('运行项')
   const openRun = (item: ActivityRunItem) => {
     const store = useAppStore.getState()
     if (item.kind === 'terminal') {
@@ -470,7 +481,7 @@ const ActivityRunsSection = ({ items, onOpenBackground }: { items: ActivityRunIt
               <span style={activityButtonLabelStyle}>{item.label}</span>
               {item.detail ? <span style={activityMetaTextStyle}>{item.detail}</span> : null}
           </span>
-          <span style={activityStatusPillStyle(item.status)}>{statusLabel(item.status)}</span>
+          <span style={activityStatusPillStyle(item.status)}>{statusLabel(item.status, t)}</span>
         </ActivityButtonRow>
       ))}
     </ActivitySection>
@@ -478,6 +489,7 @@ const ActivityRunsSection = ({ items, onOpenBackground }: { items: ActivityRunIt
 }
 
 const ActivitySourcesSection = ({ items, conversationId }: { items: ActivitySourceItem[]; conversationId: string | null }) => {
+  const { t } = useI18n()
   const openWebSource = (item: ActivitySourceItem) => {
     if (!item.url) return
     openWebTarget(item.url)
@@ -485,9 +497,9 @@ const ActivitySourcesSection = ({ items, conversationId }: { items: ActivitySour
 
   return (
     <div id="conversation-sources" tabIndex={-1}>
-    <ActivitySection title="来源" previewCount={5} initialExpanded>
+    <ActivitySection title={t('来源')} previewCount={5} initialExpanded>
       {items.map((item) => {
-        const detail = sourceDetail(item)
+        const detail = sourceDetail(item, t)
         const body = (
           <>
             <ActivityIcon>
@@ -514,7 +526,7 @@ const ActivitySourcesSection = ({ items, conversationId }: { items: ActivitySour
           >
             {body}
           </ActivityButtonRow>
-          {item.messageId && conversationId && <button type="button" className="activity-source-locate" onClick={() => revealConversationMessage(conversationId, item.messageId!)}>在对话中定位</button>}
+          {item.messageId && conversationId && <button type="button" className="activity-source-locate" onClick={() => revealConversationMessage(conversationId, item.messageId!)}>{t('在对话中定位')}</button>}
         </div>)
       })}
     </ActivitySection>
@@ -522,10 +534,10 @@ const ActivitySourcesSection = ({ items, conversationId }: { items: ActivitySour
   )
 }
 
-function sourceDetail(item: ActivitySourceItem): string {
+function sourceDetail(item: ActivitySourceItem, tr: Translate): string {
   if (item.kind === 'file') {
     const path = item.path || [item.title, item.label].filter(Boolean).join('/')
-    return path ? compactPath(path) : '工作区文件'
+    return path ? compactPath(path) : tr('工作区文件')
   }
   if (item.title && item.title !== item.label) return item.title
   if (item.host) return item.host
@@ -555,24 +567,24 @@ function outputIcon(item: ActivityOutputItem) {
   return Layers
 }
 
-function browserStatusLabel(status: ActivityBrowserItem['status']): string {
-  if (status === 'verified') return '正常'
-  if (status === 'failed') return '失败'
-  if (status === 'running') return '运行中'
-  return '空闲'
+function browserStatusLabel(status: ActivityBrowserItem['status'], tr: Translate): string {
+  if (status === 'verified') return tr('正常')
+  if (status === 'failed') return tr('失败')
+  if (status === 'running') return tr('运行中')
+  return tr('空闲')
 }
 
-function statusLabel(status: string): string {
-  if (status === 'unknown') return '已退出 · 结果未知'
-  if (status === 'cleanup_pending') return '清理未完成'
-  if (status === 'completed') return '完成'
-  if (status === 'failed') return '失败'
-  if (status === 'blocked') return '受阻'
-  if (status === 'partial') return '部分完成'
-  if (status === 'stalled') return '等待输入'
-  if (status === 'running') return '运行中'
-  if (status === 'cancelled') return '已取消'
-  return '信息'
+function statusLabel(status: string, tr: Translate): string {
+  if (status === 'unknown') return tr('已退出 · 结果未知')
+  if (status === 'cleanup_pending') return tr('清理未完成')
+  if (status === 'completed') return tr('完成')
+  if (status === 'failed') return tr('失败')
+  if (status === 'blocked') return tr('受阻')
+  if (status === 'partial') return tr('部分完成')
+  if (status === 'stalled') return tr('等待输入')
+  if (status === 'running') return tr('运行中')
+  if (status === 'cancelled') return tr('已取消')
+  return tr('信息')
 }
 
 // ── Styles ───────────────────────────────────────────────────────

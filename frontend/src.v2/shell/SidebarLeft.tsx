@@ -75,7 +75,7 @@ export const SidebarLeft = ({
   };
   const leaveMarketplace = useCallback(() => {
     closeAutomations();
-    useAppStore.setState({ modelsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", projectsOpen: false });
+    useAppStore.setState({ modelsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null, projectsOpen: false });
   }, []);
   const navigateToContent = useCallback(() => {
     leaveMarketplace();

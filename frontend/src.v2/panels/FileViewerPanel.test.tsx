@@ -715,3 +715,39 @@ it("starts one workspace preview read during the StrictMode initial effect repla
   expect(mocks.preview).toHaveBeenCalledTimes(1);
   expect((mocks.preview.mock.calls[0][2] as AbortSignal).aborted).toBe(false);
 });
+
+it("ignores IME composing Escape, Enter, and Shift+Enter in file search while preserving post-composition navigation and draft", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  mocks.preview.mockResolvedValue({ path: "source.txt", file_name: "source.txt", content: "候选一\n候选二\n候选三\n", media_type: "text/plain", kind: "text", truncated: false });
+  useAppStore.setState({ draft: "keep-file-find-draft" });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "source.txt");
+  render(<FileViewerPanel tabId={id} />);
+  await findFileText("候选一");
+
+  openFind(screen.getByRole("region", { name: "文件查看器：source.txt" }));
+  const search = screen.getByRole("textbox", { name: "在文件中搜索" }) as HTMLInputElement;
+  fireEvent.change(search, { target: { value: "候选" } });
+  expect(screen.getByText("1/3")).toBeTruthy();
+
+  fireEvent.compositionStart(search);
+  for (const extra of [{ isComposing: true }, { keyCode: 229 }, { key: "Process", keyCode: 229 }]) {
+    fireEvent.keyDown(search, { key: "Escape", ...extra });
+    expect(screen.getByRole("textbox", { name: "在文件中搜索" })).toBeTruthy();
+    expect(search.value).toBe("候选");
+
+    fireEvent.keyDown(search, { key: "Enter", ...extra });
+    expect(screen.getByText("1/3")).toBeTruthy();
+
+    fireEvent.keyDown(search, { key: "Enter", shiftKey: true, ...extra });
+    expect(screen.getByText("1/3")).toBeTruthy();
+  }
+  fireEvent.compositionEnd(search);
+
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(screen.getByText("2/3")).toBeTruthy();
+  fireEvent.keyDown(search, { key: "Enter", shiftKey: true });
+  expect(screen.getByText("1/3")).toBeTruthy();
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "在文件中搜索" })).toBeNull();
+  expect(useAppStore.getState().draft).toBe("keep-file-find-draft");
+});

@@ -2,8 +2,11 @@
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
+import { LanguageProvider } from "../i18n";
 import { pushToast } from "./ToastContainer";
-import { hasActiveFocusTrap } from "../hooks/useFocusTrap";
+import { hasActiveFocusTrap, useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
+import { PluginMarketplaceDialog } from "./PluginMarketplaceDialog";
 import { PluginsTab, PluginSettingsToolbar } from "./PluginsTab";
 import { useAppStore } from "../stores";
 import { sendClientCommand } from "../protocol/ws-outbox";
@@ -832,5 +835,66 @@ describe("PluginsTab loading", () => {
     const restored = await screen.findByRole("dialog", { name: "添加插件市场" });
     expect((within(restored).getByRole("textbox", { name: "来源", exact: true }) as HTMLInputElement).value).toBe("openai/plugins");
     expect(hasActiveFocusTrap()).toBe(true);
+  });
+
+  it("opens Add a marketplace automatically in en-US when Plugin sources search target is passed directly", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/marketplaces")) return Response.json({ marketplaces: [] });
+      return Response.json({ plugins: [] });
+    }));
+    render(<LanguageProvider locale="en-US"><PluginsTab active searchTarget="Plugin sources" /></LanguageProvider>);
+    expect(await screen.findByRole("dialog", { name: "Add a marketplace" })).toBeTruthy();
+  });
+
+  it("ignores composition Escape across all PluginMarketplaceDialog fields without closing or leaking to underlying settings", async () => {
+    const onUnderlyingClose = vi.fn();
+    function WrappedDialog({ initialOpen = true, onAdd }: { initialOpen?: boolean; onAdd: (params: { source: string; ref_name: string | null; sparse_paths: string[] | null }) => Promise<void> }) {
+      const [settingsOpen, setSettingsOpen] = useState(true);
+      const [dialogOpen, setDialogOpen] = useState(initialOpen);
+      const settingsRef = useFocusTrap(settingsOpen);
+      useEscapeKey(() => { onUnderlyingClose(); setSettingsOpen(false); }, settingsOpen, settingsRef);
+      return (
+        <LanguageProvider locale="zh-CN">
+          {settingsOpen && <main ref={settingsRef} tabIndex={-1} aria-label="设置底层">
+            <button type="button" onClick={() => setDialogOpen(true)}>打开市场</button>
+          </main>}
+          {dialogOpen && <PluginMarketplaceDialog onAdd={onAdd} onClose={() => setDialogOpen(false)} />}
+        </LanguageProvider>
+      );
+    }
+    const onAdd = vi.fn(async () => { throw new Error("save failed"); });
+    render(<WrappedDialog onAdd={onAdd} />);
+    const values = {
+      "来源": "/audit/正在输入的中文目录",
+      "Git 引用": "feature/未完成中文分支",
+      "稀疏路径": "plugins/草稿一\nplugins/草稿二",
+    } as const;
+    for (const [label, value] of Object.entries(values)) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    for (const label of Object.keys(values) as Array<keyof typeof values>) {
+      const input = screen.getByLabelText(label);
+      input.focus();
+      for (const flags of [{ isComposing: true }, { keyCode: 229 }]) {
+        fireEvent.keyDown(input, { key: "Escape", code: "Escape", ...flags });
+        expect(screen.getByRole("dialog", { name: "添加插件市场" })).toBeTruthy();
+        expect(onUnderlyingClose).not.toHaveBeenCalled();
+        expect(screen.getByRole("main", { name: "设置底层" })).toBeTruthy();
+      }
+    }
+    for (const [label, value] of Object.entries(values)) {
+      expect((screen.getByLabelText(label) as HTMLInputElement).value).toBe(value);
+    }
+    fireEvent.click(screen.getByRole("button", { name: "添加市场", exact: true }));
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "save failed");
+    expect((screen.getByLabelText("来源") as HTMLInputElement).value).toBe(values["来源"]);
+    expect((screen.getByLabelText("Git 引用") as HTMLInputElement).value).toBe(values["Git 引用"]);
+    expect((screen.getByLabelText("稀疏路径") as HTMLTextAreaElement).value).toBe(values["稀疏路径"]);
+
+    fireEvent.keyDown(screen.getByLabelText("来源"), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "添加插件市场" })).toBeNull();
+    expect(onUnderlyingClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("main", { name: "设置底层" })).toBeTruthy();
   });
 });

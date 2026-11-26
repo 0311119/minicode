@@ -3459,4 +3459,162 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       style.remove();
     }
   });
+
+  it("opens Add a marketplace from English and Chinese settings search via click, Enter, reopen, and runtime locale switch", async () => {
+    useAppStore.setState({ settingsOpen: true, settingsTab: "general", draft: "Keep search draft", skillsMarketplaceOpen: false, skillsMarketplaceReturnSettingsTab: null });
+    const view = render(<LanguageProvider locale="en-US"><SettingsCenter /></LanguageProvider>);
+
+    const search = screen.getByRole("searchbox", { name: "Search settings" }) as HTMLInputElement;
+    search.focus();
+    fireEvent.change(search, { target: { value: "Plugin sources" } });
+    const englishResult = screen.getByRole("button", { name: "Plugin sources, Plugins" });
+    fireEvent.click(englishResult);
+
+    const dialog = await screen.findByRole("dialog", { name: "Add a marketplace" });
+    expect(dialog).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel", exact: true }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+
+    // Reopen with ArrowDown + Enter from the searchbox, even when zero plugins exist.
+    search.focus();
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(await screen.findByRole("dialog", { name: "Add a marketplace" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Sources", exact: true }), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+    expect(document.activeElement).toBe(search);
+
+    // Runtime locale switch while settings stay open, then re-select translated result.
+    view.rerender(<LanguageProvider locale="zh-CN"><SettingsCenter /></LanguageProvider>);
+    fireEvent.change(screen.getByRole("searchbox", { name: "搜索设置" }), { target: { value: "插件来源" } });
+    fireEvent.click(screen.getByRole("button", { name: "插件来源, 插件" }));
+    expect(await screen.findByRole("dialog", { name: "添加插件市场" })).toBeTruthy();
+    expect(useAppStore.getState().draft).toBe("Keep search draft");
+  });
+
+  it.each([
+    { label: "zero inventory + plugins disabled", installedPlugins: [], pluginsEnabled: false },
+    { label: "installed plugin inventory + plugins enabled", installedPlugins: [{
+      id: "computer-use@minicode-bundled", name: "computer-use", displayName: "Computer Use",
+      path: "C:/plugins/computer-use", enabled: true, marketplace: "minicode-bundled",
+      description: "Control desktop apps", capabilities: [], mcp_server_names: [], load_errors: [],
+    }], pluginsEnabled: true },
+  ])("returns from Computer Use plugin details through 1st Escape to directory and 2nd Escape back to Computer Use with focus ($label)", async ({ installedPlugins, pluginsEnabled }) => {
+    pluginsFeature.enabled = pluginsEnabled;
+    computerUseFixture.sessionId = "settings-owner";
+    computerUseFixture.data = {
+      owner: { session_id: "settings-owner", conversation_id: "A", workspace_root: "C:/project" },
+      provider_id: "minicode-win32",
+      selection_id: "native-current",
+      navigation_visible: true,
+      available: true,
+      status: "ready",
+      reason: null,
+      capabilities: { persistent_approvals: true, revoke_app_approval: true, persist_modes: ["session", "always"], sound_mode: false, locked_use: false },
+      approved_apps: [],
+      controls: [{
+        kind: "plugin",
+        id: "any-app",
+        plugin_id: "computer-use@minicode-bundled",
+        plugin_name: "computer-use",
+        marketplace: "minicode-bundled",
+        display_name: "Computer Use",
+        installed: installedPlugins.length > 0,
+        enabled: installedPlugins.length > 0,
+        can_install: true,
+        can_toggle: true,
+        icon_url: null,
+        plugin_path: null,
+        icon_variant: null,
+        icon_variants: [],
+        load_errors: [],
+      }],
+    };
+    const existingFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/settings/computer-use") return Response.json(computerUseFixture.data);
+      if (path === "/api/plugins") return Response.json({ plugins: installedPlugins, plugins_enabled: pluginsEnabled });
+      if (path === "/api/plugins/marketplaces") {
+        return Response.json({ marketplaces: [{
+          name: "minicode-bundled", status: "ready", source: { source: "directory", path: "C:/bundled" },
+          isBuiltIn: true, directory: "public",
+          plugins: [{ id: "computer-use@minicode-bundled", name: "computer-use", description: "Control desktop apps",
+            source: { source: "local", path: "C:/plugins/computer-use" }, installable: true, installed: installedPlugins.length > 0 }],
+        }] });
+      }
+      if (path === "/api/skills/marketplace") return Response.json({ skills: [], source_status: {} });
+      return existingFetch(input, init);
+    }));
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "A",
+      workingDirectory: "C:/project",
+      leftSidebarWidth: 0,
+      settingsOpen: true,
+      settingsTab: "computerUse",
+      skillsMarketplaceOpen: false,
+      skillsMarketplaceTab: "skills",
+      skillsMarketplaceSelectedPluginId: null,
+      skillsMarketplaceSelectedCategoryId: null,
+      skillsMarketplaceReturnTarget: "app",
+      skillsMarketplaceReturnSettingsTab: null,
+      draft: "Keep computer use draft",
+    });
+
+    render(<><SettingsCenter /><SkillsMarketplace /></>);
+
+    const trigger = await screen.findByRole("button", { name: "查看插件详情 Computer Use" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    expect(useAppStore.getState()).toMatchObject({
+      settingsOpen: false,
+      skillsMarketplaceOpen: true,
+      skillsMarketplaceTab: "plugins",
+      skillsMarketplaceReturnTarget: "settings",
+      skillsMarketplaceReturnSettingsTab: "computerUse",
+      skillsMarketplaceSelectedPluginId: "computer-use@minicode-bundled",
+    });
+
+    const detailSection = await screen.findByLabelText("插件详情");
+    detailSection.focus();
+    fireEvent.keyDown(detailSection, { key: "Escape" });
+
+    await waitFor(() => expect(useAppStore.getState().skillsMarketplaceSelectedPluginId).toBeNull());
+    expect(useAppStore.getState()).toMatchObject({
+      skillsMarketplaceOpen: true,
+      skillsMarketplaceReturnTarget: "settings",
+      skillsMarketplaceReturnSettingsTab: "computerUse",
+    });
+
+    // Switching directory tabs to Skills must not overwrite the original Computer Use return target.
+    expect(screen.getByRole("button", { name: "返回电脑操控设置" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: "技能", exact: true }));
+    expect(screen.getByRole("button", { name: "返回电脑操控设置" })).toBeTruthy();
+    expect(useAppStore.getState().skillsMarketplaceTab).toBe("skills");
+
+    const marketplaceMain = screen.getByRole("main", { name: "插件与技能" });
+    marketplaceMain.focus();
+    fireEvent.keyDown(marketplaceMain, { key: "Escape" });
+
+    expect(useAppStore.getState()).toMatchObject({
+      skillsMarketplaceOpen: false,
+      settingsOpen: true,
+      settingsTab: "computerUse",
+      skillsMarketplaceReturnTarget: "app",
+      skillsMarketplaceReturnSettingsTab: null,
+      draft: "Keep computer use draft",
+    });
+
+    // Wait for async ComputerUseSettings load after returning and verify focus lands back on the details control.
+    await waitFor(() => {
+      const restored = document.querySelector<HTMLElement>('[data-settings-tab="computerUse"] button[data-plugin-id="computer-use@minicode-bundled"]');
+      expect(restored).toBeTruthy();
+      expect(document.activeElement).toBe(restored);
+    });
+    expect(useAppStore.getState().settingsTab).toBe("computerUse");
+  });
 });

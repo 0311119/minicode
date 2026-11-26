@@ -1,9 +1,10 @@
 /* @vitest-environment jsdom */
 import { sidebarWidthHost } from "../../test/sidebar-width-host";
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionsTab } from "./ConnectionsTab";
-import { hasActiveFocusTrap } from "../hooks/useFocusTrap";
+import { hasActiveFocusTrap, useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { useAppStore } from "../stores";
 
 const api = vi.hoisted(() => ({ list: vi.fn(), discover: vi.fn(), save: vi.fn(), saveMany: vi.fn(), connect: vi.fn(), open: vi.fn(), remove: vi.fn(), disconnect: vi.fn(), onChanged: vi.fn() }));
@@ -541,5 +542,99 @@ describe("desktop remote connection controls", () => {
     const reopened = await screen.findByRole("dialog", { name: "添加 SSH 连接" });
     expect((within(reopened).getByLabelText("显示名称") as HTMLInputElement).value).toBe("Unsaved Host");
     expect(hasActiveFocusTrap()).toBe(true);
+  });
+
+  it("ignores IME composing Escape in add and edit ConnectionEditor dialogs, handles nested color menu Escape first, and leaves underlying settings open", async () => {
+    const onSettingsClose = vi.fn();
+    function WrappedConnections({ initialConnections }: { initialConnections: Array<Record<string, unknown>> }) {
+      const [settingsOpen, setSettingsOpen] = useState(true);
+      const ref = useFocusTrap(settingsOpen);
+      useEscapeKey(() => { onSettingsClose(); setSettingsOpen(false); }, settingsOpen, ref);
+      void initialConnections;
+      return settingsOpen ? <main ref={ref} tabIndex={-1} aria-label="设置容器"><ConnectionsTab active /></main> : null;
+    }
+
+    api.list.mockResolvedValue([]);
+    api.discover.mockResolvedValue({ sshAliases: [], wslDistributions: [] });
+    const view = render(<WrappedConnections initialConnections={[]} />);
+
+    const addButton = await screen.findByRole("button", { name: "添加" });
+    addButton.focus();
+    fireEvent.click(addButton);
+    await screen.findByRole("dialog", { name: "添加 SSH 连接" });
+    fireEvent.click(screen.getByRole("button", { name: "手动添加" }));
+    const editor = await screen.findByRole("dialog", { name: "添加 SSH 连接" });
+
+    fireEvent.change(within(editor).getByLabelText("显示名称"), { target: { value: "中文主机名" } });
+    fireEvent.change(within(editor).getByLabelText("主机名"), { target: { value: "alice@audit.invalid" } });
+    fireEvent.change(within(editor).getByLabelText("SSH 端口"), { target: { value: "2222" } });
+    fireEvent.click(within(editor).getByRole("button", { name: "身份文件" }));
+    fireEvent.change(within(editor).getByLabelText("身份文件路径"), { target: { value: "/audit/中文密钥" } });
+
+    for (const label of ["显示名称", "主机名", "身份文件路径"] as const) {
+      const input = within(editor).getByLabelText(label) as HTMLInputElement;
+      input.focus();
+      for (const flags of [{ isComposing: true }, { keyCode: 229 }]) {
+        fireEvent.keyDown(input, { key: "Escape", ...flags });
+        expect(screen.getByRole("dialog", { name: "添加 SSH 连接" })).toBeTruthy();
+        expect(onSettingsClose).not.toHaveBeenCalled();
+        expect(screen.getByRole("main", { name: "设置容器" })).toBeTruthy();
+      }
+    }
+    expect((within(editor).getByLabelText("显示名称") as HTMLInputElement).value).toBe("中文主机名");
+    expect((within(editor).getByLabelText("主机名") as HTMLInputElement).value).toBe("alice@audit.invalid");
+    expect((within(editor).getByLabelText("SSH 端口") as HTMLInputElement).value).toBe("2222");
+    expect((within(editor).getByLabelText("身份文件路径") as HTMLInputElement).value).toBe("/audit/中文密钥");
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.saveMany).not.toHaveBeenCalled();
+    expect(api.connect).not.toHaveBeenCalled();
+
+    // Opening nested color menu and pressing Escape closes only the color menu, leaving ConnectionEditor intact.
+    fireEvent.click(within(editor).getByRole("button", { name: "颜色" }));
+    const colorMenu = await screen.findByRole("menu", { name: "颜色" });
+    fireEvent.keyDown(colorMenu, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "颜色" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "添加 SSH 连接" })).toBeTruthy();
+    expect(onSettingsClose).not.toHaveBeenCalled();
+
+    // Ordinary Escape closes only the editor, preserves underlying settings, and restores trigger focus.
+    fireEvent.keyDown(within(editor).getByLabelText("显示名称"), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "添加 SSH 连接" })).toBeNull();
+    expect(onSettingsClose).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(addButton);
+
+    view.unmount();
+
+    // mode="edit" with discovered SSH alias preserves readonly host and draft on composing Escape.
+    api.list.mockResolvedValue([{
+      id: "discovered-box",
+      kind: "ssh",
+      source: "discovered",
+      alias: "team-alias",
+      sshHost: "team.internal",
+      displayName: "Team Box",
+      status: "disconnected",
+    }]);
+    render(<WrappedConnections initialConnections={[]} />);
+    await screen.findByText("Team Box");
+    fireEvent.click(screen.getByRole("button", { name: "Team Box的连接操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "详情" }));
+    const details = await screen.findByRole("dialog", { name: "Team Box" });
+    fireEvent.keyDown(details, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("dialog", { name: "Team Box" })).toBeTruthy();
+
+    fireEvent.click(within(details).getByRole("button", { name: "编辑连接" }));
+    const editDialog = await screen.findByRole("dialog", { name: "编辑连接" });
+    const hostInput = within(editDialog).getByLabelText("SSH 别名") as HTMLInputElement;
+    expect(hostInput.disabled).toBe(true);
+    const editName = within(editDialog).getByLabelText("显示名称") as HTMLInputElement;
+    fireEvent.change(editName, { target: { value: "编辑中文草稿" } });
+    editName.focus();
+    fireEvent.keyDown(editName, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(editName, { key: "Escape", keyCode: 229 });
+    expect(screen.getByRole("dialog", { name: "编辑连接" })).toBeTruthy();
+    expect(editName.value).toBe("编辑中文草稿");
+    expect(hostInput.disabled).toBe(true);
+    expect(onSettingsClose).not.toHaveBeenCalled();
   });
 });

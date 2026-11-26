@@ -8,7 +8,7 @@ import { authHeaders, errorMessageFromResponseText, fetchWithTimeout, LONG_HTTP_
 import { SkillIcon } from "../components/SkillIcon";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { isDesktop, pickDirectory } from "../desktop/runtime";
-import { openSettings } from "../lib/settings-navigation";
+import { clearMarketplaceReturnFocus, consumeMarketplaceReturnFocus, openSettings } from "../lib/settings-navigation";
 import { selectSkillForComposer } from "../lib/select-skill-for-composer";
 import { readLS, writeLS } from "../stores/shared-helpers";
 import { showPrompt } from "./DialogService";
@@ -33,28 +33,50 @@ export const SkillsMarketplace = () => {
   const tab = useAppStore((s) => s.skillsMarketplaceTab);
   const leftSidebarVisible = useAppStore(state => state.leftSidebarWidth > 0);
   const returnTarget = useAppStore((s) => s.skillsMarketplaceReturnTarget);
+  const returnSettingsTab = useAppStore((s) => s.skillsMarketplaceReturnSettingsTab);
   const pageRef = useRef<HTMLElement>(null);
+  const returningToSettingsRef = useRef(false);
   const close = useCallback(() => {
+    const targetTab = returnSettingsTab ?? tab;
+    const captured = consumeMarketplaceReturnFocus();
+    returningToSettingsRef.current = returnTarget === "settings";
     useAppStore.getState().toggleSkillsMarketplace();
-    if (returnTarget === "settings") openSettings(tab);
-  }, [returnTarget, tab]);
+    if (returnTarget === "settings") {
+      openSettings(targetTab, {
+        returnFocus: captured ? { tab: captured.tab ?? targetTab, element: captured.element, selector: captured.selector, fallbackSelector: captured.fallbackSelector } : {
+          tab: targetTab,
+          element: null,
+          selector: targetTab === "computerUse" ? '[data-settings-tab="computerUse"] .settings-computer-use-plugin-details:not(:disabled)' : undefined,
+          fallbackSelector: `[data-settings-tab="${targetTab}"] button:not(:disabled), [data-settings-tab="${targetTab}"] input:not(:disabled), [data-settings-tab="${targetTab}"] select:not(:disabled)`,
+        },
+      });
+    }
+  }, [returnSettingsTab, returnTarget, tab]);
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      returningToSettingsRef.current = false;
+      clearMarketplaceReturnFocus();
+      return;
+    }
     const trigger = document.activeElement as HTMLElement | null;
     const page = pageRef.current;
     page?.focus();
     return () => {
+      if (returningToSettingsRef.current || useAppStore.getState().settingsOpen) {
+        returningToSettingsRef.current = false;
+        return;
+      }
       if (page?.contains(document.activeElement) || document.activeElement === document.body) trigger?.focus();
     };
   }, [open]);
   const selectTab = (next: "plugins" | "skills") => useAppStore.setState({ skillsMarketplaceTab: next });
   return <main ref={pageRef} className="skills-workspace" data-sidebar-visible={leftSidebarVisible} aria-label={t("插件与技能")} tabIndex={-1} hidden={!open}
     onKeyDown={(event) => {
-      if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+      if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229) return;
       event.preventDefault(); event.stopPropagation(); close();
     }}>
     <header className="skills-workspace-toolbar" hidden={leftSidebarVisible}>
-      <button type="button" className="skills-icon-button" hidden={leftSidebarVisible && returnTarget !== "settings"} onClick={close} aria-label={returnTarget === "settings" ? tab === "plugins" ? t("返回插件设置") : t("返回技能设置") : t("返回应用")}><ArrowLeft /></button>
+      <button type="button" className="skills-icon-button" hidden={leftSidebarVisible && returnTarget !== "settings"} onClick={close} aria-label={returnTarget === "settings" ? returnSettingsTab === "computerUse" ? t("返回电脑操控设置") : tab === "plugins" ? t("返回插件设置") : t("返回技能设置") : t("返回应用")}><ArrowLeft /></button>
       <div className="skills-product-tabs" role="tablist" aria-label={t("扩展")} onKeyDown={(event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();

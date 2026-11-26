@@ -11,7 +11,7 @@ export const openAutomations = () => {
   listeners.forEach(listener => listener());
   const state = useAppStore.getState();
   if (state.settingsOpen) state.toggleSettings();
-  useAppStore.setState({ modelsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", projectsOpen: false });
+  useAppStore.setState({ modelsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null, projectsOpen: false });
 };
 
 export const closeAutomations = () => {

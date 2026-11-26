@@ -17,6 +17,6 @@ export const selectSkillForComposer = (skill: SkillInfo, { prefillDefaultPrompt 
     if (maximized) state.togglePanelMaximized(maximized.id);
     state.focusPanel(chat.id);
   } else state.addPanel({ id: "main-chat", kind: "chat", label: "对话" });
-  useAppStore.setState({ settingsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app" });
+  useAppStore.setState({ settingsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null });
   window.requestAnimationFrame(() => window.dispatchEvent(new Event("composer:focus")));
 };

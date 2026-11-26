@@ -163,5 +163,6 @@
   "正在加载目录": "Loading directory",
   "没有可显示的技能": "No skills to show",
   "目录状态不会影响已安装技能的使用。": "Directory availability does not affect installed skills.",
-  "{title}技能": "{title} skills"
+  "{title}技能": "{title} skills",
+  "返回电脑操控设置": "Back to Computer Use settings"
 }
