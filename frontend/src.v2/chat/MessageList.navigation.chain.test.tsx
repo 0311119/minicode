@@ -144,7 +144,7 @@ describe("MessageList navigation reveal and follow chain", () => {
     expect(scroll.scrollTop).toBe(0);
   });
 
-  it.each([false, true])("lets the actual composer consume history before navigation and retains an unhandled Alt key's draft (rich=%s)", async rich => {
+  it.each([false, true])("lets the actual composer recall history on unmodified ArrowUp while Alt+ArrowUp navigates history and retains draft (rich=%s)", async rich => {
     geometry.height = 1084;
     const draft = "菜单键盘保留内容";
     const attachments = [{ id: "retained-file", name: "notes.txt", type: "text/plain", size: 23, status: "ready" as const }];
@@ -158,12 +158,12 @@ describe("MessageList navigation reveal and follow chain", () => {
     input.focus();
     jumps.length = 0;
     change.mockClear();
-    expect(fireEvent.keyDown(input, { key: "ArrowUp", altKey: true })).toBe(false);
+    expect(fireEvent.keyDown(input, { key: "ArrowUp" })).toBe(false);
     expect(recall).toHaveBeenCalledExactlyOnceWith("up");
     expect(change).toHaveBeenCalledExactlyOnceWith("Earlier prompt", { start: 14, end: 14 }, undefined);
     expect(jumps).toEqual([]);
-    const exhaustedHistory = vi.fn(() => null);
-    view.rerender(<><MessageList /><ComposerTextarea {...props} onRecallHistory={exhaustedHistory} /></>);
+    const guardedHistory = vi.fn(() => "Should not recall");
+    view.rerender(<><MessageList /><ComposerTextarea {...props} onRecallHistory={guardedHistory} /></>);
     const scroll = screen.getByTestId("message-list-scroll");
     act(() => {
       scroll.scrollTop = 684;
@@ -171,7 +171,7 @@ describe("MessageList navigation reveal and follow chain", () => {
       fireEvent.keyDown(input, { key: "ArrowUp", altKey: true });
     });
     await waitFor(() => expect(jumps).toContainEqual({ id: "history-a-user-2", options: { block: "start", behavior: "instant" } }));
-    expect(exhaustedHistory).toHaveBeenCalledExactlyOnceWith("up");
+    expect(guardedHistory).not.toHaveBeenCalled();
     expect(change).toHaveBeenCalledOnce();
     expect(screen.getByRole("textbox", { name: "消息输入" })).toBe(input);
     expect(document.activeElement).toBe(input);

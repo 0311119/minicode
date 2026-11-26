@@ -944,3 +944,51 @@ it.each(real02CoordinationCalls)("restores real-02 $name from its receipt withou
       subagents: previous.subagents, viewMode: previous.viewMode, rightStackTab: previous.rightStackTab });
   }
 });
+
+describe("AgentTimeline wheel history guard", () => {
+  it("ignores upward wheel inside scrollable command output, Ctrl+wheel zoom, horizontal wheel, and mid-timeline scrolling", () => {
+    const onHistoryStartReached = vi.fn();
+    const renderOutput = ({ cell, key }: { cell: AgentLoopProcessCell; key?: React.Key }) => (
+      <div key={key}>
+        {cell.kind === "exec" ? (
+          <div data-testid="exec-scroll" style={{ overflowY: "auto", height: 100 }}>
+            <div style={{ height: 2000 }}>{cell.command}</div>
+          </div>
+        ) : cell.id}
+      </div>
+    );
+    const view = render(
+      <div data-testid="outer-scroll" style={{ overflowY: "auto", height: 400 }}>
+        <AgentTimeline cells={[exec("cmd-1", "echo long output"), exec("cmd-2", "echo second")]} renderCell={renderOutput} onHistoryStartReached={onHistoryStartReached} />
+      </div>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "运行了命令" }));
+    const inner = screen.getAllByTestId("exec-scroll")[0];
+    Object.defineProperty(inner, "scrollHeight", { configurable: true, value: 2000 });
+    Object.defineProperty(inner, "clientHeight", { configurable: true, value: 100 });
+    Object.defineProperty(inner, "scrollTop", { configurable: true, writable: true, value: 600 });
+
+    // Scrolling up inside scrolled command output must not trigger tool history load
+    fireEvent.wheel(inner, { deltaY: -40 });
+    expect(onHistoryStartReached).not.toHaveBeenCalled();
+
+    // Ctrl+wheel zoom, horizontal wheel, and downward wheel at top must not trigger tool history load
+    inner.scrollTop = 0;
+    fireEvent.wheel(inner, { deltaY: -40, ctrlKey: true });
+    fireEvent.wheel(inner, { deltaY: -10, deltaX: -40 });
+    fireEvent.wheel(inner, { deltaY: 40 });
+    expect(onHistoryStartReached).not.toHaveBeenCalled();
+
+    // Outer viewport geometry: top edge far above viewport ignores wheel; near viewport allows wheel
+    const outer = screen.getByTestId("outer-scroll");
+    const timeline = view.container.querySelector(".agent-loop-timeline") as HTMLElement;
+    outer.getBoundingClientRect = () => ({ top: 100, height: 400 } as DOMRect);
+    timeline.getBoundingClientRect = () => ({ top: -300, height: 900 } as DOMRect);
+    fireEvent.wheel(inner, { deltaY: -40 });
+    expect(onHistoryStartReached).not.toHaveBeenCalled();
+
+    timeline.getBoundingClientRect = () => ({ top: 50, height: 900 } as DOMRect);
+    fireEvent.wheel(inner, { deltaY: -40 });
+    expect(onHistoryStartReached).toHaveBeenCalledOnce();
+  });
+});

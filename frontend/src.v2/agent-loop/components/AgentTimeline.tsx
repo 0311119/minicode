@@ -503,12 +503,57 @@ export const timelineOwnsLiveStatus = (cells: AgentLoopProcessCell[], isRunning:
   return activeGroup && lastGroup.cells.some((cell) => cell.kind === "guardian_review" || workLabel(cell) !== undefined);
 };
 
+const TIMELINE_HISTORY_TOP_TOLERANCE_PX = 160;
+
+function isScrollableOverflowY(overflowY: string): boolean {
+  return overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay";
+}
+
+function shouldLoadTimelineHistoryOnWheel(event: React.WheelEvent<HTMLDivElement>, timelineEl: HTMLDivElement): boolean {
+  if (event.defaultPrevented || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return false;
+  if (!(event.deltaY < 0) || Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return false;
+
+  for (
+    let node: HTMLElement | null = event.target instanceof HTMLElement
+      ? event.target
+      : event.target instanceof Node ? event.target.parentElement : null;
+    node && node !== timelineEl;
+    node = node.parentElement
+  ) {
+    const style = getComputedStyle(node);
+    const overflowY = style.overflowY;
+    const scrollable = isScrollableOverflowY(overflowY)
+      || (node.scrollHeight > node.clientHeight + 1 && overflowY !== "hidden" && overflowY !== "clip");
+    if (!scrollable) continue;
+    if (style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") return false;
+    if (node.scrollTop > 0) return false;
+  }
+
+  let scrollAncestor: HTMLElement | null = timelineEl.parentElement;
+  while (scrollAncestor) {
+    const overflowY = getComputedStyle(scrollAncestor).overflowY;
+    if (isScrollableOverflowY(overflowY)
+      || (scrollAncestor.scrollHeight > scrollAncestor.clientHeight + 1 && overflowY !== "hidden" && overflowY !== "clip")) {
+      break;
+    }
+    scrollAncestor = scrollAncestor.parentElement;
+  }
+  if (scrollAncestor) {
+    const scrollRect = scrollAncestor.getBoundingClientRect();
+    const timelineRect = timelineEl.getBoundingClientRect();
+    if (scrollRect.height > 0 && timelineRect.height > 0 && timelineRect.top < scrollRect.top - TIMELINE_HISTORY_TOP_TOLERANCE_PX) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export const AgentTimeline = memo(function AgentTimeline({ cells, renderCell, showAllOpenWork = false, expandWorkGroups = false, isRunning = false, onHistoryStartReached }: { cells: AgentLoopProcessCell[]; renderCell: RenderAgentCell; showAllOpenWork?: boolean; expandWorkGroups?: boolean; isRunning?: boolean; onHistoryStartReached?: () => void }) {
   const groups = useMemo(() => groupTimelineCells(cells), [cells]);
   const thinkingStatus = useMemo(() => isRunning ? latestReasoningSummary(cells) : null, [cells, isRunning]);
   return (
     <div className="chat-turn-process-stack agent-loop-timeline" onWheelCapture={(event) => {
-      if (event.deltaY < 0) onHistoryStartReached?.();
+      if (onHistoryStartReached && shouldLoadTimelineHistoryOnWheel(event, event.currentTarget)) onHistoryStartReached();
     }}>
       {groups.flatMap((group) => {
         if (group.kind === "subagent_completion") {

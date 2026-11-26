@@ -1233,4 +1233,232 @@ describe("MessageList cell UI", () => {
       view.unmount();
     }
   });
+
+  it("retains selected virtualized historical turns across scrolling and releases them on selection clear or conversation switch", async () => {
+    const convA = "conv-selection-retention-a";
+    const convB = "conv-selection-retention-b";
+    const makeTranscript = (prefix: string, count = 24): ChatMessage[] => (
+      Array.from({ length: count }, (_, index) => [
+        {
+          id: `${prefix}-u-${index}`,
+          turnId: `${prefix}-turn-${index}`,
+          role: "user" as const,
+          content: `${prefix} question ${index}`,
+          artifacts: [],
+          timestamp: index * 2 + 1,
+        },
+        {
+          id: `${prefix}-a-${index}`,
+          turnId: `${prefix}-turn-${index}`,
+          role: "assistant" as const,
+          content: `${prefix} answer ${index}`,
+          blocks: [{
+            type: "text" as const,
+            itemId: `${prefix}-final-${index}`,
+            content: `${prefix} answer ${index}`,
+            source: "model_final",
+            status: "completed" as const,
+            isStreaming: false,
+          }],
+          artifacts: [],
+          timestamp: index * 2 + 2,
+          terminalStatus: "completed",
+        },
+      ]).flat()
+    );
+
+    const scrollSelector = '[data-testid="message-list-scroll"]';
+    const bounds = (left: number, top: number, width: number, height: number) => ({
+      x: left,
+      y: top,
+      left,
+      top,
+      width,
+      height,
+      right: left + width,
+      bottom: top + height,
+      toJSON() {},
+    }) as DOMRect;
+    const originalRect = Element.prototype.getBoundingClientRect;
+    const scrollToDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
+
+    const rectSpy = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      const scroll = this.matches(scrollSelector) ? this as HTMLElement : this.closest<HTMLElement>(scrollSelector);
+      if (this.matches(scrollSelector)) return bounds(0, 0, 1000, 400);
+      if (this.hasAttribute("data-thread-user-message-navigation-content")) return bounds(64, -(scroll?.scrollTop ?? 0), 872, 5600);
+      if (this.getAttribute("data-testid") === "virtual-turn-list") {
+        return bounds(64, -(scroll?.scrollTop ?? 0), 872, Number.parseFloat((this as HTMLElement).style.height) || 0);
+      }
+      if (this.hasAttribute("data-index")) {
+        const rowIndex = Number(this.getAttribute("data-index"));
+        return bounds(64, rowIndex * 228 - (scroll?.scrollTop ?? 0), 872, 220);
+      }
+      return originalRect.call(this);
+    });
+    const widthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(scrollSelector) ? 1000 : 0;
+    });
+    const offsetHeightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(scrollSelector) ? 400 : this.hasAttribute("data-index") ? 220 : 0;
+    });
+    const clientHeightSpy = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(scrollSelector) ? 400 : 0;
+    });
+    const scrollHeightSpy = vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(scrollSelector) ? 5600 : 0;
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      value: function (this: HTMLElement, options: ScrollToOptions | number, y?: number) {
+        if (typeof options === "number") {
+          this.scrollTop = y ?? 0;
+        } else if (options?.top !== undefined) {
+          this.scrollTop = options.top;
+        }
+        this.dispatchEvent(new Event("scroll"));
+      },
+    });
+
+    const messagesA = makeTranscript("turn-a", 24);
+    const messagesB = makeTranscript("turn-b", 24);
+    releaseConversationReadingState(convA);
+    releaseConversationReadingState(convB);
+    useAppStore.setState({
+      conversationId: convA,
+      conversations: [
+        { id: convA, title: "Selection A", updatedAt: "" },
+        { id: convB, title: "Selection B", updatedAt: "" },
+      ],
+      messages: messagesA,
+      conversationMessages: { [convA]: messagesA, [convB]: messagesB },
+      isStreaming: false,
+      reducedMotion: true,
+    });
+
+    const view = render(<MessageList />);
+    try {
+      const scrollEl = view.container.querySelector<HTMLElement>(scrollSelector)!;
+      act(() => {
+        scrollEl.scrollTop = 0;
+        fireEvent.scroll(scrollEl);
+      });
+
+      const answer0El = await screen.findByText("turn-a answer 0");
+      const turn0El = answer0El.closest<HTMLElement>("[data-turn-id]")!;
+      const turn0Id = turn0El.getAttribute("data-turn-id")!;
+      const answer1El = screen.getByText("turn-a answer 1");
+      const turn1Id = answer1El.closest<HTMLElement>("[data-turn-id]")!.getAttribute("data-turn-id")!;
+      expect(screen.getByTestId("virtual-turn-list")).toBeTruthy();
+
+      // 1. Single historical turn selection survives scrolling far away while unselected history unmounts.
+      const selection = window.getSelection()!;
+      const singleRange = document.createRange();
+      const answer0Text = answer0El.firstChild!;
+      singleRange.setStart(answer0Text, 7);
+      singleRange.setEnd(answer0Text, answer0Text.textContent!.length);
+      selection.removeAllRanges();
+      selection.addRange(singleRange);
+      act(() => {
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+
+      act(() => {
+        scrollEl.scrollTop = 3400;
+        fireEvent.scroll(scrollEl);
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByText("turn-a answer 3")).toBeNull();
+      });
+      expect(view.container.querySelector(`[data-turn-id="${turn0Id}"]`)).toBeTruthy();
+      expect(screen.getByText("turn-a answer 0")).toBeTruthy();
+      expect(selection.isCollapsed).toBe(false);
+      expect(selection.toString()).toContain("answer 0");
+
+      // 2. Cross-turn selection keeps both spanned historical turns mounted across scroll.
+      act(() => {
+        scrollEl.scrollTop = 0;
+        fireEvent.scroll(scrollEl);
+      });
+      const refreshedAnswer0 = await screen.findByText("turn-a answer 0");
+      const refreshedAnswer1 = await screen.findByText("turn-a answer 1");
+      const spanRange = document.createRange();
+      spanRange.setStart(refreshedAnswer0.firstChild!, 0);
+      spanRange.setEnd(refreshedAnswer1.firstChild!, refreshedAnswer1.firstChild!.textContent!.length);
+      selection.removeAllRanges();
+      selection.addRange(spanRange);
+      act(() => {
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+
+      act(() => {
+        scrollEl.scrollTop = 3400;
+        fireEvent.scroll(scrollEl);
+      });
+      await waitFor(() => {
+        expect(screen.queryByText("turn-a answer 4")).toBeNull();
+      });
+      expect(view.container.querySelector(`[data-turn-id="${turn0Id}"]`)).toBeTruthy();
+      expect(view.container.querySelector(`[data-turn-id="${turn1Id}"]`)).toBeTruthy();
+      expect(selection.isCollapsed).toBe(false);
+
+      // 3. Clearing the selection lets off-screen historical turns unmount normally.
+      selection.removeAllRanges();
+      act(() => {
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      await waitFor(() => {
+        expect(view.container.querySelector(`[data-turn-id="${turn0Id}"]`)).toBeNull();
+        expect(view.container.querySelector(`[data-turn-id="${turn1Id}"]`)).toBeNull();
+      });
+
+      // 4. Switching conversations clears retained turn state so nothing leaks to the new owner.
+      act(() => {
+        scrollEl.scrollTop = 0;
+        fireEvent.scroll(scrollEl);
+      });
+      const againAnswer0 = await screen.findByText("turn-a answer 0");
+      const leakCheckRange = document.createRange();
+      leakCheckRange.selectNodeContents(againAnswer0);
+      selection.removeAllRanges();
+      selection.addRange(leakCheckRange);
+      act(() => {
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      act(() => {
+        scrollEl.scrollTop = 3400;
+        fireEvent.scroll(scrollEl);
+      });
+      expect(view.container.querySelector(`[data-turn-id="${turn0Id}"]`)).toBeTruthy();
+
+      selection.removeAllRanges();
+      act(() => {
+        useAppStore.setState({ conversationId: convB, messages: messagesB });
+        document.dispatchEvent(new Event("selectionchange"));
+      });
+      act(() => {
+        scrollEl.scrollTop = 3400;
+        fireEvent.scroll(scrollEl);
+      });
+      await waitFor(() => {
+        expect(view.container.querySelector(`[data-turn-id="${turn0Id}"]`)).toBeNull();
+        expect(screen.queryByText("turn-b answer 0")).toBeNull();
+      });
+    } finally {
+      window.getSelection()?.removeAllRanges();
+      view.unmount();
+      rectSpy.mockRestore();
+      widthSpy.mockRestore();
+      offsetHeightSpy.mockRestore();
+      clientHeightSpy.mockRestore();
+      scrollHeightSpy.mockRestore();
+      if (scrollToDescriptor) {
+        Object.defineProperty(HTMLElement.prototype, "scrollTo", scrollToDescriptor);
+      } else {
+        delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+      }
+      releaseConversationReadingState(convA);
+      releaseConversationReadingState(convB);
+    }
+  });
 });

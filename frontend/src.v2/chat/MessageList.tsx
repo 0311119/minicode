@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { useAppStore } from "../stores";
 import { programmaticScrollBehavior } from "../stores/shared-helpers";
 import {
@@ -51,7 +51,54 @@ const MAX_TURNS_WITHOUT_VIRTUALIZATION = 8;
 const ESTIMATED_TURN_HEIGHT = 220;
 const ESTIMATED_TURN_GAP = 8;
 const INITIAL_VIRTUAL_VIEWPORT_HEIGHT = 800;
+const EMPTY_TURN_INDEXES: number[] = [];
 const estimateTurnHeight = () => ESTIMATED_TURN_HEIGHT;
+
+function rangeIntersectsTurnElement(range: Range, element: HTMLElement): boolean {
+  if (range.collapsed) return false;
+  if (typeof range.intersectsNode === "function") {
+    try {
+      return range.intersectsNode(element);
+    } catch {
+      // Fall back to endpoint containment when a range crosses disconnected nodes.
+    }
+  }
+  return element.contains(range.startContainer) || element.contains(range.endContainer);
+}
+
+function collectSelectedTurnIds(root: HTMLElement | null): string[] {
+  const selection = typeof window !== "undefined" ? window.getSelection() : null;
+  if (!root || !selection || selection.rangeCount === 0 || selection.isCollapsed) return [];
+  const turnElements = root.querySelectorAll<HTMLElement>("[data-turn-id]");
+  if (turnElements.length === 0) return [];
+  const selectedIds = new Set<string>();
+  for (let index = 0; index < selection.rangeCount; index += 1) {
+    const range = selection.getRangeAt(index);
+    if (range.collapsed) continue;
+    for (const turnElement of turnElements) {
+      const turnId = turnElement.getAttribute("data-turn-id");
+      if (!turnId || selectedIds.has(turnId)) continue;
+      if (rangeIntersectsTurnElement(range, turnElement)) {
+        selectedIds.add(turnId);
+      }
+    }
+  }
+  return Array.from(selectedIds);
+}
+
+function mergeVirtualIndexes(baseIndexes: number[], extraIndexes: number[], count: number): number[] {
+  if (extraIndexes.length === 0 || count <= 0) return baseIndexes;
+  const merged = new Set(baseIndexes);
+  let added = false;
+  for (const index of extraIndexes) {
+    if (index >= 0 && index < count && !merged.has(index)) {
+      merged.add(index);
+      added = true;
+    }
+  }
+  if (!added) return baseIndexes;
+  return Array.from(merged).sort((a, b) => a - b);
+}
 
 export const MessageList = ({ searchActive = false, previewConversationId }: { searchActive?: boolean; previewConversationId?: string } = {}) => {
   const { t: tr } = useI18n();
@@ -235,9 +282,19 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       : [],
     [navigationUserSignature, workingDirectory, shouldShowMessages],
   );
+  const [retainedSelection, setRetainedSelection] = useState<{ conversationId: string | null; turnIds: string[] }>({
+    conversationId,
+    turnIds: [],
+  });
+
   useEffect(() => {
     setSourceMessage(null);
     setRevealStatus("");
+    setRetainedSelection((current) => (
+      current.conversationId === conversationId && current.turnIds.length === 0
+        ? current
+        : { conversationId, turnIds: [] }
+    ));
   }, [conversationId]);
   useEffect(() => {
     if (!revealTarget || revealTarget.conversationId !== conversationId || pendingConversationSwitchId || hydrating || historyPage?.loading || startedReveal.current === revealTarget.requestId) return;
@@ -305,12 +362,53 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     const next = Math.max(0, Math.round(listRect.top - scrollRect.top + scrollElement.scrollTop));
     setVirtualScrollMargin((current) => current === next ? current : next);
   }, [hiddenTurnCount, shouldVirtualize]);
+  useEffect(() => {
+    const syncSelectedTurns = () => {
+      const nextIds = collectSelectedTurnIds(contentRef.current);
+      setRetainedSelection((current) => (
+        current.conversationId === conversationId
+        && current.turnIds.length === nextIds.length
+        && current.turnIds.every((id, index) => id === nextIds[index])
+          ? current
+          : { conversationId, turnIds: nextIds }
+      ));
+    };
+    syncSelectedTurns();
+    document.addEventListener("selectionchange", syncSelectedTurns);
+    return () => document.removeEventListener("selectionchange", syncSelectedTurns);
+  }, [conversationId, previewConversationId]);
+
+  const retainedHistoricalIndexes = useMemo(() => {
+    if (!shouldVirtualize || retainedSelection.conversationId !== conversationId || retainedSelection.turnIds.length === 0) {
+      return EMPTY_TURN_INDEXES;
+    }
+    const retainedSet = new Set(retainedSelection.turnIds);
+    const indexes: number[] = [];
+    for (let index = 0; index < historicalTurns.length; index += 1) {
+      if (retainedSet.has(historicalTurns[index].id)) {
+        indexes.push(index);
+      }
+    }
+    return indexes.length > 0 ? indexes : EMPTY_TURN_INDEXES;
+  }, [conversationId, historicalTurns, retainedSelection, shouldVirtualize]);
+
+  const historicalRangeExtractor = useMemo(
+    () => (
+      retainedHistoricalIndexes.length === 0
+        ? defaultRangeExtractor
+        : (range: Parameters<typeof defaultRangeExtractor>[0]) =>
+            mergeVirtualIndexes(defaultRangeExtractor(range), retainedHistoricalIndexes, range.count)
+    ),
+    [retainedHistoricalIndexes],
+  );
+
   const turnVirtualizer = useVirtualizer({
     enabled: shouldVirtualize,
     count: shouldVirtualize ? historicalTurns.length : 0,
     getScrollElement,
     estimateSize: estimateTurnHeight,
     getItemKey: getHistoricalTurnKey,
+    rangeExtractor: historicalRangeExtractor,
     overscan: 3,
     gap: ESTIMATED_TURN_GAP,
     scrollMargin: virtualScrollMargin,
@@ -777,6 +875,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
                       key={turn.id}
                       ref={turnVirtualizer.measureElement}
                       data-index={virtualRow.index}
+                      data-turn-id={turn.id}
                       style={{
                         left: 0,
                         position: "absolute",
@@ -801,6 +900,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
               return (
                 <div
                   key={turn.id}
+                  data-turn-id={turn.id}
                   ref={isTail ? tailRef : undefined}
                   data-testid={isTail ? liveTurn ? "streaming-turn-tail" : "latest-turn-tail" : undefined}
                   data-reply-viewport={isTail ? reserveLatestReply ? "true" : "false" : undefined}
