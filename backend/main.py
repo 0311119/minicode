@@ -663,12 +663,35 @@ async def app_server_websocket_endpoint(websocket: WebSocket) -> None:
         or (getattr(_state.ws_manager, "conversation_repo", None) if _state.ws_manager is not None else None)
         or ConversationRepository()
     )
+
+    async def _on_plugin_changed() -> dict[str, Any] | None:
+        from backend.api.routes_skills import _refresh_plugin_runtime_state
+
+        if _state.bootstrap is not None:
+            report = await _refresh_plugin_runtime_state()
+            _state.invalidate_status_cache()
+            return report
+        _state.invalidate_status_cache()
+        return None
+
+    async def _on_mcp_reload() -> None:
+        _state.invalidate_status_cache()
+        current_bootstrap = _state.bootstrap
+        if current_bootstrap is not None and current_bootstrap.mcp_manager is not None:
+            reload_managers = getattr(current_bootstrap, "reload_mcp_managers", None)
+            if callable(reload_managers):
+                await reload_managers()
+            else:
+                await current_bootstrap.mcp_manager.reload_config()
+
     service = AppServerService(
         repository=repository,
         mcp_manager=getattr(bootstrap, "mcp_manager", None) if bootstrap is not None else None,
         runtime_skill_roots=getattr(bootstrap, "runtime_skill_roots", None) if bootstrap is not None else None,
         default_workspace=get_explicit_active_workspace_root(),
         mcp_apps=getattr(bootstrap, "mcp_apps", None) if bootstrap is not None else None,
+        on_plugin_changed=_on_plugin_changed,
+        on_mcp_reload=_on_mcp_reload,
     )
     session = JsonRpcSession(FastAPIWebSocketTransport(websocket), on_disconnect=service.shutdown)
     service.bind(session)

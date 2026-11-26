@@ -989,6 +989,7 @@ class MCPClient:
         self._closing = False
         self._connected = False
         self._server_capabilities = MCPServerCapabilities()
+        self._raw_server_capabilities: dict[str, Any] | None = None
         self._server_info: dict[str, Any] = {}
         self._instructions = ""
         self._subscribed_resources: set[str] = set()
@@ -1055,6 +1056,14 @@ class MCPClient:
     @property
     def server_capabilities(self) -> MCPServerCapabilities:
         return self._server_capabilities
+
+    @property
+    def raw_server_capabilities(self) -> dict[str, Any] | None:
+        return copy.deepcopy(self._raw_server_capabilities) if isinstance(self._raw_server_capabilities, dict) else None
+
+    @property
+    def server_info(self) -> dict[str, Any]:
+        return dict(self._server_info)
 
     @property
     def instructions(self) -> str:
@@ -1511,6 +1520,10 @@ class MCPClient:
                 prompts="prompts" in caps_dict and caps_dict.get("prompts") is not False,
                 logging="logging" in caps_dict and caps_dict.get("logging") is not False,
             )
+        raw_caps = raw.get("capabilities")
+        if not isinstance(raw_caps, dict) and caps is not None:
+            raw_caps = _model_dict(caps)
+        self._raw_server_capabilities = copy.deepcopy(raw_caps) if isinstance(raw_caps, dict) else None
         server_info = getattr(result, "serverInfo", None)
         self._server_info = _model_dict(server_info) or dict(raw.get("serverInfo") or {})
         self._set_server_instructions(getattr(result, "instructions", raw.get("instructions", "")))

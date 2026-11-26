@@ -1978,3 +1978,452 @@ def test_app_server_fs_platform_metadata_and_windows_reparse_boundaries(tmp_path
             assert len(removed_paths) == 1
 
     asyncio.run(scenario())
+
+
+def test_app_server_plugin_uninstall_uses_real_service_isolates_same_name_and_maps_errors(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from typing import Any
+
+    import backend.commands.plugins as plugin_commands
+    import backend.config as config
+    import backend.config_helpers as config_helpers
+    import backend.hooks.runtime as hooks_runtime
+    import backend.services.plugin_settings_service as plugin_settings_service
+    from backend.app_server import service as app_server_service_mod
+    from backend.app_server.protocol import INVALID_PARAMS, INVALID_REQUEST, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.config_requirements import ConfigRequirements
+    from backend.plugins.layout import plugin_install_root
+    from backend.plugins.manager import MarketplaceRegistry
+    from backend.plugins.policy import ManagedPluginPolicy
+    from backend.plugins.store import PluginStore
+
+    state_root = tmp_path / "state"
+    state_root.mkdir(parents=True)
+    settings_file = state_root / "settings.json"
+    settings_file.write_text(json.dumps({"features": {"plugins": True}}), encoding="utf-8")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    monkeypatch.delenv("MINICODE_PLUGINS_DIR", raising=False)
+    monkeypatch.setattr(config, "STATE_ROOT", state_root)
+    monkeypatch.setattr(config, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(config_helpers, "STATE_ROOT", state_root)
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(plugin_commands, "STATE_ROOT", state_root)
+    monkeypatch.setattr(plugin_settings_service, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(
+        plugin_settings_service,
+        "_load_settings_json",
+        lambda: json.loads(settings_file.read_text(encoding="utf-8")),
+    )
+
+    requirements = ConfigRequirements()
+    stack = SimpleNamespace(
+        requirements=requirements,
+        fingerprint="r53-plugin-test",
+        managed_policy_errors=(),
+        effective_config=lambda **_kwargs: json.loads(settings_file.read_text(encoding="utf-8")),
+        get_layers=lambda: (),
+        layers=(),
+    )
+    stack_factory = lambda **_kwargs: stack
+    policy = ManagedPluginPolicy(
+        enabled_plugins={},
+        strict_known_marketplaces=None,
+        blocked_marketplaces=(),
+        marketplace_requirements={},
+    )
+    monkeypatch.setattr(config, "load_config_layer_stack", stack_factory)
+    monkeypatch.setattr(app_server_service_mod, "load_config_layer_stack", stack_factory)
+    monkeypatch.setattr(plugin_settings_service, "_plugin_policy_from_stack", lambda *_args: policy)
+
+    for suffix, marker in (("a", "R53_MARKER_A"), ("b", "R53_MARKER_B")):
+        market_dir = tmp_path / f"market-{suffix}"
+        (market_dir / ".minicode-plugin").mkdir(parents=True)
+        (market_dir / ".minicode-plugin/marketplace.json").write_text(
+            json.dumps({
+                "name": f"r53-{suffix}",
+                "plugins": [{"name": "r53-shared", "source": {"source": "local", "path": "./r53-shared"}}],
+            }),
+            encoding="utf-8",
+        )
+        plugin_src = market_dir / "r53-shared"
+        (plugin_src / ".minicode-plugin").mkdir(parents=True)
+        (plugin_src / ".minicode-plugin/plugin.json").write_text(
+            json.dumps({
+                "name": "r53-shared",
+                "version": "1.0.0",
+                "description": f"Owned fixture {suffix}",
+                "skills": "./skills",
+            }),
+            encoding="utf-8",
+        )
+        skill_dir = plugin_src / "skills/probe"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: r53-probe\ndescription: probe {suffix}\n---\n{marker}\n",
+            encoding="utf-8",
+        )
+        MarketplaceRegistry(config_stack=stack, workspace_root=workspace, include_bundled=False).add_source(
+            str(market_dir),
+            policy=policy,
+        )
+
+    hook_gate = {"blocked": False, "calls": []}
+
+    async def stub_config_change_hook(*, source: str, file_path: str = ""):
+        hook_gate["calls"].append((source, file_path))
+        if hook_gate["blocked"]:
+            return SimpleNamespace(blocked=True, message="ConfigChange vetoed uninstall")
+        return None
+
+    monkeypatch.setattr(hooks_runtime, "run_config_change_hook", stub_config_change_hook)
+
+    async def scenario() -> None:
+        plugin_changed_calls = 0
+
+        async def on_plugin_changed() -> dict[str, Any]:
+            nonlocal plugin_changed_calls
+            plugin_changed_calls += 1
+            return {"ok": True, "refreshed": ["bootstrap.skills", "bootstrap.mcp"]}
+
+        service = AppServerService(default_workspace=workspace, on_plugin_changed=on_plugin_changed)
+        session = _RpcSessionRecorder()
+
+        await service.handle_plugin_install({"marketplace": "r53-a", "pluginName": "r53-shared"}, session)
+        await service.handle_plugin_install({"marketplace": "r53-b", "pluginName": "r53-shared"}, session)
+
+        installed_before = {p["id"]: p for p in (await service.handle_plugin_installed({}, session))["plugins"]}
+        assert set(installed_before) == {"r53-shared@r53-a", "r53-shared@r53-b"}
+        path_a = Path(installed_before["r53-shared@r53-a"]["path"])
+        path_b = Path(installed_before["r53-shared@r53-b"]["path"])
+        assert path_a != path_b and path_a.is_dir() and path_b.is_dir()
+        settings_before = settings_file.read_text(encoding="utf-8")
+
+        # Missing pluginId -> INVALID_PARAMS (-32602).
+        with pytest.raises(JsonRpcError) as missing_exc:
+            await service.handle_plugin_uninstall({}, session)
+        assert missing_exc.value.code == INVALID_PARAMS
+
+        # Unknown pluginId -> INVALID_PARAMS (-32602), never INTERNAL_ERROR (-32603) TypeError.
+        with pytest.raises(JsonRpcError) as unknown_exc:
+            await service.handle_plugin_uninstall({"pluginId": "missing@r53-a"}, session)
+        assert unknown_exc.value.code == INVALID_PARAMS
+        assert settings_file.read_text(encoding="utf-8") == settings_before
+        assert path_a.is_dir() and path_b.is_dir()
+
+        # Ambiguous bare short name -> INVALID_REQUEST (-32600), no side effects.
+        with pytest.raises(JsonRpcError) as ambig_exc:
+            await service.handle_plugin_uninstall({"pluginId": "r53-shared"}, session)
+        assert ambig_exc.value.code == INVALID_REQUEST
+        assert path_a.is_dir() and path_b.is_dir()
+
+        # ConfigChange hook veto -> INVALID_REQUEST (-32600), no files or settings modified.
+        hook_gate["blocked"] = True
+        with pytest.raises(JsonRpcError) as veto_exc:
+            await service.handle_plugin_uninstall({"pluginId": "r53-shared@r53-a"}, session)
+        assert veto_exc.value.code == INVALID_REQUEST
+        assert settings_file.read_text(encoding="utf-8") == settings_before
+        assert path_a.is_dir() and path_b.is_dir()
+        assert plugin_changed_calls == 0
+
+        # Allow ConfigChange hook -> real uninstall removes A only and fires callback once.
+        hook_gate["blocked"] = False
+        res = await service.handle_plugin_uninstall({"pluginId": "r53-shared@r53-a"}, session)
+        assert plugin_changed_calls == 1
+        assert res["removed"]["id"] == "r53-shared@r53-a"
+        assert res["runtime_refresh"]["ok"] is True
+        assert not path_a.exists()
+        assert not (plugin_install_root() / "r53-shared-r53-a").exists()
+        assert [p.plugin_id for p in PluginStore().list()] == ["r53-shared@r53-b"]
+        assert path_b.is_dir()
+        assert "R53_MARKER_B" in (path_b / "skills/probe/SKILL.md").read_text(encoding="utf-8")
+
+        saved_plugins = json.loads(settings_file.read_text(encoding="utf-8")).get("plugins", {})
+        assert "r53-shared@r53-a" not in saved_plugins
+        assert "r53-shared@r53-b" in saved_plugins
+
+        same_installed = [p["id"] for p in (await service.handle_plugin_installed({}, session))["plugins"]]
+        assert same_installed == ["r53-shared@r53-b"]
+        with pytest.raises(JsonRpcError) as read_a_exc:
+            await service.handle_plugin_read({"pluginId": "r53-shared@r53-a"}, session)
+        assert read_a_exc.value.code == INVALID_PARAMS
+        read_b = await service.handle_plugin_read({"pluginId": "r53-shared@r53-b"}, session)
+        assert read_b["plugin"]["id"] == "r53-shared@r53-b"
+
+        cold_service = AppServerService(default_workspace=workspace)
+        assert [p["id"] for p in (await cold_service.handle_plugin_installed({}, session))["plugins"]] == ["r53-shared@r53-b"]
+        with pytest.raises(JsonRpcError):
+            await cold_service.handle_plugin_read({"pluginId": "r53-shared@r53-a"}, session)
+        assert (await cold_service.handle_plugin_read({"pluginId": "r53-shared@r53-b"}, session))["plugin"]["id"] == "r53-shared@r53-b"
+
+    asyncio.run(scenario())
+
+
+def test_app_server_mcp_status_list_uses_real_mcp_manager_inventory_reload_and_error_distinction(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import base64
+    import json
+    import sys
+    from types import SimpleNamespace
+
+    import backend.config as config
+    from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.config_requirements import ConfigRequirements
+    from backend.feature_flags import FeatureFlags
+    from backend.mcp.manager import MCPServerManager
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    mcp_json_path = data_dir / ".mcp.json"
+
+    peer_script = tmp_path / "mcp_peer.py"
+    peer_script.write_text(
+        '''import base64, json, os, signal, sys
+
+owner = os.environ["PEER_OWNER"]
+rev = os.environ["PEER_REV"]
+mode = os.environ["PEER_MODE"]
+uri = f"res://{owner}/item"
+
+def handle_signal(_sig, _frame):
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, handle_signal)
+signal.signal(signal.SIGINT, handle_signal)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    ident = msg.get("id")
+    method = msg.get("method")
+    if ident is None:
+        continue
+    if method == "initialize":
+        result = {
+            "protocolVersion": msg["params"]["protocolVersion"],
+            "capabilities": {"tools": {}, "resources": {"subscribe": False, "listChanged": False}},
+            "serverInfo": {"name": f"peer-{owner}", "version": rev},
+        }
+    elif method == "tools/list":
+        result = {
+            "tools": [
+                {
+                    "name": f"echo_{owner}_{rev}",
+                    "description": f"Tool {owner} {rev}",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ]
+        }
+    elif method == "resources/list":
+        if mode == "with_resource":
+            result = {
+                "resources": [
+                    {
+                        "uri": uri,
+                        "name": f"item-{rev}",
+                        "description": f"desc-{rev}",
+                        "mimeType": "text/plain",
+                    }
+                ]
+            }
+        elif mode == "empty_resources":
+            result = {"resources": []}
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "error": {"code": -32000, "message": "R53 resource inventory broken"}}) + "\\n")
+            sys.stdout.flush()
+            continue
+    elif method == "resources/templates/list":
+        if mode == "with_resource":
+            sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "Method not found"}}) + "\\n")
+            sys.stdout.flush()
+            continue
+        result = {"resourceTemplates": []}
+    elif method == "resources/read":
+        req_uri = (msg.get("params") or {}).get("uri")
+        result = {
+            "contents": [
+                {"uri": req_uri, "mimeType": "text/plain", "text": f"HELLO_{owner}_{rev}"},
+                {"uri": req_uri, "mimeType": "application/octet-stream", "blob": base64.b64encode(b"\\x01\\x02").decode("ascii")},
+            ]
+        }
+    elif method == "ping":
+        result = {}
+    else:
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": f"Unsupported {method}"}}) + "\\n")
+        sys.stdout.flush()
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": ident, "result": result}) + "\\n")
+    sys.stdout.flush()
+''',
+        encoding="utf-8",
+    )
+
+    requirements = ConfigRequirements()
+    empty_stack = SimpleNamespace(
+        requirements=requirements,
+        fingerprint="r53-mcp-empty",
+        managed_policy_errors=(),
+        effective_config=lambda **_kwargs: {},
+        policy_config=lambda: {},
+        get_layers=lambda: (),
+        layers=(),
+    )
+    monkeypatch.setattr(config, "load_config_layer_stack", lambda **_kwargs: empty_stack)
+
+    def write_mcp_config(servers: dict[str, dict[str, str]]) -> None:
+        payload = {
+            "servers": {
+                name: {
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": [str(peer_script)],
+                    "env": {
+                        "PEER_OWNER": name,
+                        "PEER_REV": cfg["rev"],
+                        "PEER_MODE": cfg["mode"],
+                    },
+                    "auto_start": True,
+                }
+                for name, cfg in servers.items()
+            }
+        }
+        mcp_json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    async def scenario() -> None:
+        manager = MCPServerManager(
+            config_path=mcp_json_path,
+            workspace_root=workspace,
+            managed_settings_dir=tmp_path / "managed",
+            requirements_path=tmp_path / "requirements.toml",
+            feature_flags=FeatureFlags({
+                "mcp_roots": True,
+                "mcp_elicitation": False,
+                "mcp_streamable_http_transport": True,
+                "mcp_websocket_transport": False,
+                "mcp_tool_list_changed": False,
+            }),
+            optional_startup_grace_ms=0,
+        )
+        service = AppServerService(mcp_manager=manager, default_workspace=workspace)
+        session = _RpcSessionRecorder()
+
+        try:
+            # 1. No configured servers -> empty data list, never a fake placeholder.
+            await manager.start_all()
+            initial = await service.handle_mcp_status_list({}, session)
+            assert initial == {"data": [], "nextCursor": None}
+
+            # 2. Configure and load srv-a (with resource) and srv-b (empty inventory).
+            write_mcp_config({
+                "srv-a": {"rev": "v1", "mode": "with_resource"},
+                "srv-b": {"rev": "v1", "mode": "empty_resources"},
+            })
+            await manager.reload_config()
+
+            full_list = await service.handle_mcp_status_list({}, session)
+            assert full_list["nextCursor"] is None
+            assert [item["name"] for item in full_list["data"]] == ["srv-a", "srv-b"]
+
+            by_name = {item["name"]: item for item in full_list["data"]}
+            srv_a = by_name["srv-a"]
+            srv_b = by_name["srv-b"]
+
+            assert srv_a["runtimeStatus"] == "connected"
+            assert srv_a["serverInfo"] == {"name": "peer-srv-a", "version": "v1"}
+            assert isinstance(srv_a["serverCapabilities"], dict) and "tools" in srv_a["serverCapabilities"]
+            assert "echo_srv-a_v1" in srv_a["tools"]
+            assert srv_a["toolsError"] is None
+            assert srv_a["resources"] == [{
+                "uri": "res://srv-a/item",
+                "name": "item-v1",
+                "description": "desc-v1",
+                "mimeType": "text/plain",
+            }]
+            assert srv_a["resourcesError"] is None
+            assert srv_a["resourceTemplates"] == []
+            assert srv_a["resourceTemplatesError"] is None
+
+            assert srv_b["runtimeStatus"] == "connected"
+            assert srv_b["serverInfo"] == {"name": "peer-srv-b", "version": "v1"}
+            assert "echo_srv-b_v1" in srv_b["tools"]
+            assert srv_b["resources"] == []
+            assert srv_b["resourcesError"] is None
+
+            read_a = await service.handle_mcp_resource_read({"server": "srv-a", "uri": "res://srv-a/item"}, session)
+            assert read_a["contents"][0]["text"] == "HELLO_srv-a_v1"
+            assert base64.b64decode(read_a["contents"][1]["blob"]) == b"\x01\x02"
+
+            # 3. Filtering by serverName, toolsAndAuthOnly detail, and pagination.
+            filtered = await service.handle_mcp_status_list({"serverName": "srv-a"}, session)
+            assert [item["name"] for item in filtered["data"]] == ["srv-a"]
+
+            tools_only = await service.handle_mcp_status_list({"detail": "toolsAndAuthOnly", "serverName": "srv-a"}, session)
+            assert tools_only["data"][0]["resources"] == []
+            assert "echo_srv-a_v1" in tools_only["data"][0]["tools"]
+
+            page1 = await service.handle_mcp_status_list({"limit": 1}, session)
+            assert [item["name"] for item in page1["data"]] == ["srv-a"]
+            assert page1["nextCursor"] == "1"
+            page2 = await service.handle_mcp_status_list({"limit": 1, "cursor": page1["nextCursor"]}, session)
+            assert [item["name"] for item in page2["data"]] == ["srv-b"]
+            assert page2["nextCursor"] is None
+
+            with pytest.raises(JsonRpcError) as bad_cursor:
+                await service.handle_mcp_status_list({"cursor": "99"}, session)
+            assert bad_cursor.value.code == INVALID_PARAMS
+
+            # 4. Writing v2 config without calling reload must NOT pretend runtime switched.
+            write_mcp_config({
+                "srv-a": {"rev": "v2", "mode": "with_resource"},
+                "srv-b": {"rev": "v1", "mode": "empty_resources"},
+            })
+            before_reload = {
+                item["name"]: item for item in (await service.handle_mcp_status_list({}, session))["data"]
+            }
+            assert before_reload["srv-a"]["serverInfo"]["version"] == "v1"
+            assert "echo_srv-a_v1" in before_reload["srv-a"]["tools"]
+
+            # 5. Calling config/mcpServer/reload applies v2 to srv-a while keeping srv-b at v1.
+            assert await service.handle_mcp_reload({}, session) == {}
+            after_reload = {
+                item["name"]: item for item in (await service.handle_mcp_status_list({}, session))["data"]
+            }
+            assert after_reload["srv-a"]["serverInfo"]["version"] == "v2"
+            assert "echo_srv-a_v2" in after_reload["srv-a"]["tools"]
+            assert after_reload["srv-a"]["resources"][0]["name"] == "item-v2"
+            assert after_reload["srv-b"]["serverInfo"]["version"] == "v1"
+
+            # 6. Add srv-err whose resources/list fails -> resourcesError distinguishes failure from empty inventory.
+            write_mcp_config({
+                "srv-a": {"rev": "v2", "mode": "with_resource"},
+                "srv-b": {"rev": "v1", "mode": "empty_resources"},
+                "srv-err": {"rev": "v1", "mode": "error_resources"},
+            })
+            assert await service.handle_mcp_reload({}, session) == {}
+            with_err = {
+                item["name"]: item for item in (await service.handle_mcp_status_list({}, session))["data"]
+            }
+            assert set(with_err) == {"srv-a", "srv-b", "srv-err"}
+            assert with_err["srv-b"]["resources"] == []
+            assert with_err["srv-b"]["resourcesError"] is None
+            assert with_err["srv-err"]["runtimeStatus"] == "connected"
+            assert with_err["srv-err"]["resources"] == []
+            assert "R53 resource inventory broken" in str(with_err["srv-err"]["resourcesError"])
+        finally:
+            await manager.stop_all()
+
+    asyncio.run(scenario())

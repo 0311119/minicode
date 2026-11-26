@@ -4,10 +4,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+from collections.abc import Mapping
 import copy
 from dataclasses import replace
 from datetime import datetime
 import errno
+import inspect
 import json
 import os
 from pathlib import Path
@@ -16,6 +18,7 @@ import stat
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 import uuid
 
 from backend.agent.conversation_query_guard import conversation_query_guards
@@ -767,6 +770,170 @@ def _map_fs_os_error(exc: OSError) -> JsonRpcError:
     return JsonRpcError(INTERNAL_ERROR, str(exc))
 
 
+async def _maybe_await(result: Any) -> Any:
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
+def _is_method_not_found_mcp_error(exc: BaseException) -> bool:
+    for candidate in (exc, getattr(exc, "__cause__", None)):
+        error = getattr(candidate, "error", None)
+        if getattr(error, "code", None) == METHOD_NOT_FOUND:
+            return True
+    return False
+
+
+def _mcp_attr_or_key(obj: Any, attr: str, default: Any = None) -> Any:
+    if isinstance(obj, Mapping):
+        return obj.get(attr, default)
+    return getattr(obj, attr, default)
+
+
+def _map_mcp_runtime_status(entry: Mapping[str, Any]) -> str:
+    status = str(entry.get("status") or "").strip().lower()
+    if status == "connected":
+        return "connected"
+    if status in {"starting", "reconnecting"}:
+        return "starting"
+    if status == "error":
+        phase = str(entry.get("phase") or "").strip().lower()
+        auth_status = str(entry.get("auth_status") or "").strip().lower()
+        if phase in {"auth_required", "expired"} or auth_status == "not_logged_in":
+            return "authenticationRequired"
+        return "failed"
+    if entry.get("enabled") is False:
+        return "disabled"
+    return "notStarted"
+
+
+def _map_mcp_auth_status(raw_auth: Any, config: Any | None) -> str:
+    normalized = str(raw_auth or "").strip().lower()
+    mapping = {
+        "oauth": "oAuth",
+        "not_logged_in": "notLoggedIn",
+        "bearer_token": "bearerToken",
+        "unknown": "unknown",
+    }
+    if normalized in mapping:
+        return mapping[normalized]
+    if config is not None and bool(getattr(config, "bearer_token_env_var", "") or ""):
+        return "bearerToken"
+    return "unsupported"
+
+
+def _mcp_http_origin(config: Any | None) -> str | None:
+    if config is None:
+        return None
+    transport = str(getattr(config, "transport", "") or "").strip().lower()
+    raw_url = str(getattr(config, "url", "") or "").strip()
+    if transport == "stdio" or not raw_url:
+        return None
+    parsed = urlsplit(raw_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if scheme not in {"http", "https"} or not host:
+        return None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 80 if scheme == "http" else 443
+    authority = f"{host}:{port}" if port is not None and port != default_port else host
+    return f"{scheme}://{authority}"
+
+
+def _serialize_mcp_tool(tool: Any) -> dict[str, Any]:
+    raw_schema = _mcp_attr_or_key(tool, "input_schema")
+    if raw_schema is None and isinstance(tool, Mapping):
+        raw_schema = tool.get("inputSchema")
+    payload: dict[str, Any] = {
+        "name": str(_mcp_attr_or_key(tool, "name") or ""),
+        "description": str(_mcp_attr_or_key(tool, "description") or ""),
+        "inputSchema": copy.deepcopy(dict(raw_schema)) if isinstance(raw_schema, Mapping) else {},
+    }
+    title = _mcp_attr_or_key(tool, "title")
+    if isinstance(title, str) and title:
+        payload["title"] = title
+    output_schema = _mcp_attr_or_key(tool, "output_schema")
+    if output_schema is None and isinstance(tool, Mapping):
+        output_schema = tool.get("outputSchema")
+    if isinstance(output_schema, Mapping) and output_schema:
+        payload["outputSchema"] = copy.deepcopy(dict(output_schema))
+    annotations = _mcp_attr_or_key(tool, "annotations")
+    if isinstance(annotations, Mapping) and annotations:
+        payload["annotations"] = copy.deepcopy(dict(annotations))
+    meta = _mcp_attr_or_key(tool, "meta")
+    if meta is None and isinstance(tool, Mapping):
+        meta = tool.get("_meta")
+    if isinstance(meta, Mapping) and meta:
+        payload["_meta"] = copy.deepcopy(dict(meta))
+    return payload
+
+
+def _serialize_mcp_capabilities(client: Any | None, entry: Mapping[str, Any]) -> dict[str, Any] | None:
+    if client is None:
+        return None
+    raw_caps = getattr(client, "raw_server_capabilities", None)
+    if isinstance(raw_caps, Mapping):
+        return copy.deepcopy(dict(raw_caps))
+    caps_obj = getattr(client, "server_capabilities", None)
+    entry_caps = entry.get("capabilities")
+    source = caps_obj if caps_obj is not None else (entry_caps if isinstance(entry_caps, Mapping) else {})
+    result: dict[str, Any] = {}
+    if bool(_mcp_attr_or_key(source, "tools", False)):
+        result["tools"] = {}
+    if bool(_mcp_attr_or_key(source, "resources", False)):
+        res_caps: dict[str, Any] = {}
+        if bool(_mcp_attr_or_key(source, "resources_subscribe", False)):
+            res_caps["subscribe"] = True
+        if bool(_mcp_attr_or_key(source, "resources_list_changed", False)):
+            res_caps["listChanged"] = True
+        result["resources"] = res_caps
+    if bool(_mcp_attr_or_key(source, "prompts", False)):
+        result["prompts"] = {}
+    if bool(_mcp_attr_or_key(source, "logging", False)):
+        result["logging"] = {}
+    return result
+
+
+def _parse_mcp_status_list_params(params: dict[str, Any]) -> tuple[str, str | None, int, int | None]:
+    raw_detail = params.get("detail")
+    if raw_detail is None:
+        detail = "full"
+    elif isinstance(raw_detail, str) and raw_detail in {"full", "toolsAndAuthOnly"}:
+        detail = raw_detail
+    else:
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid detail: {raw_detail!r}")
+
+    raw_server_name = params.get("serverName")
+    if raw_server_name is not None and not isinstance(raw_server_name, str):
+        raise JsonRpcError(INVALID_PARAMS, "serverName must be a string")
+    server_name = raw_server_name if isinstance(raw_server_name, str) and raw_server_name else None
+
+    raw_cursor = params.get("cursor")
+    if raw_cursor is not None:
+        if not isinstance(raw_cursor, str):
+            raise JsonRpcError(INVALID_PARAMS, f"Invalid cursor: {raw_cursor!r}")
+        token = raw_cursor.strip()
+        if not token or not token.isdigit():
+            raise JsonRpcError(INVALID_PARAMS, f"Invalid cursor: {raw_cursor!r}")
+        start = int(token)
+    else:
+        start = 0
+
+    raw_limit = params.get("limit")
+    if raw_limit is not None:
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise JsonRpcError(INVALID_PARAMS, f"Invalid limit: {raw_limit!r}")
+        limit: int | None = raw_limit
+    else:
+        limit = None
+    return detail, server_name, start, limit
+
+
 class _AppServerThreadCoordinator:
     """Process-wide turn and lifecycle fence registry scoped by (store_id, thread_id)."""
 
@@ -870,6 +1037,8 @@ class AppServerService:
         llm_factory: Callable[[Any], Any] | None = None,
         drain_timeout: float = CANCELLATION_DRAIN_TIMEOUT_SECONDS,
         mcp_apps: Any | None = None,
+        on_plugin_changed: Callable[[], Any] | None = None,
+        on_mcp_reload: Callable[[], Any] | None = None,
     ) -> None:
         self.repository = repository or ConversationRepository()
         self.mcp_manager = mcp_manager
@@ -878,6 +1047,8 @@ class AppServerService:
         self.llm_factory = llm_factory
         self._drain_timeout = max(0.05, float(drain_timeout))
         self._mcp_apps = mcp_apps
+        self._on_plugin_changed = on_plugin_changed
+        self._on_mcp_reload = on_mcp_reload
         self._active_turns: dict[tuple[str, str], ActiveTurn] = {}
         self._loaded_threads: set[str] = set()
         self._extra_skill_roots: list[str] = []
@@ -1902,7 +2073,28 @@ class AppServerService:
         pid = str(params.get("pluginId") or "").strip()
         if not pid:
             raise JsonRpcError(INVALID_PARAMS, "pluginId is required")
-        return await remove_plugin(pid)
+        raw_cwd = params.get("cwd")
+        cwd = Path(raw_cwd.strip()).expanduser().resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd)
+        from backend import config as backend_config
+        from backend.hooks.runtime import run_config_change_hook
+        from backend.plugins.policy import PluginSettingsError
+
+        try:
+            result = await remove_plugin(
+                pid,
+                settings_file=backend_config.SETTINGS_FILE,
+                config_change_hook=run_config_change_hook,
+                config_stack=stack,
+            )
+        except PluginSettingsError as exc:
+            code = INVALID_PARAMS if exc.status_code in {400, 404} else INVALID_REQUEST
+            raise JsonRpcError(code, str(exc), data={"statusCode": exc.status_code}) from exc
+        if self._on_plugin_changed is not None:
+            runtime_refresh = await _maybe_await(self._on_plugin_changed())
+            if isinstance(result, dict) and isinstance(runtime_refresh, dict):
+                result["runtime_refresh"] = runtime_refresh
+        return result
 
     async def handle_plugin_skill_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         skill_path = _resolve_fs_path(params.get("path"), self.default_workspace)
@@ -1963,14 +2155,129 @@ class AppServerService:
         await session.notify("skills/changed", {"roots": roots})
         return {"roots": roots}
 
-    async def handle_mcp_status_list(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+    async def handle_mcp_status_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        detail, server_filter, start, limit = _parse_mcp_status_list_params(params)
         if self.mcp_manager is None:
+            if start > 0:
+                raise JsonRpcError(INVALID_PARAMS, f"cursor {start} exceeds total MCP servers 0")
             return {"data": [], "nextCursor": None}
-        status_map = await to_thread_cancel_safe(self.mcp_manager.get_status_snapshot) if hasattr(self.mcp_manager, "get_status_snapshot") else {}
-        return {"data": status_map if isinstance(status_map, list) else [{"servers": status_map}], "nextCursor": None}
+
+        statuses = await to_thread_cancel_safe(self.mcp_manager.get_all_status) if hasattr(self.mcp_manager, "get_all_status") else []
+        tools_by_server = await to_thread_cancel_safe(self.mcp_manager.get_all_tools) if hasattr(self.mcp_manager, "get_all_tools") else {}
+        entries_by_name = {
+            str(entry["name"]): entry
+            for entry in (statuses or [])
+            if isinstance(entry, Mapping) and str(entry.get("name") or "").strip()
+        }
+        server_names = sorted(entries_by_name.keys())
+        if server_filter is not None:
+            server_names = [name for name in server_names if name == server_filter]
+        total = len(server_names)
+        if start > total:
+            raise JsonRpcError(INVALID_PARAMS, f"cursor {start} exceeds total MCP servers {total}")
+        effective_limit = min(limit, total) if limit is not None else total
+        end = min(start + effective_limit, total)
+        next_cursor = str(end) if end < total else None
+
+        data: list[dict[str, Any]] = []
+        for name in server_names[start:end]:
+            entry = entries_by_name[name]
+            config = self.mcp_manager.get_server_config(name) if hasattr(self.mcp_manager, "get_server_config") else None
+            client = self.mcp_manager.get_client(name) if hasattr(self.mcp_manager, "get_client") else None
+            raw_tools = tools_by_server.get(name) if isinstance(tools_by_server, Mapping) else None
+            serialized_tools: dict[str, Any] = {}
+            for tool in (raw_tools or []):
+                tool_name = str(_mcp_attr_or_key(tool, "name") or "")
+                if tool_name:
+                    serialized_tools[tool_name] = _serialize_mcp_tool(tool)
+            entry_status = str(entry.get("status") or "").strip().lower()
+            entry_error = str(entry.get("error") or "").strip()
+            tools_error = entry_error if entry_status == "error" and not serialized_tools and entry_error else None
+            raw_server_info = getattr(client, "server_info", None) if client is not None else None
+            server_info = dict(raw_server_info) if isinstance(raw_server_info, Mapping) and raw_server_info else None
+            plugin_id_raw = entry.get("plugin_id") or (getattr(config, "plugin_id", None) if config is not None else None)
+            plugin_id = str(plugin_id_raw).strip() or None if plugin_id_raw is not None else None
+
+            resources_payload: list[dict[str, Any]] = []
+            resource_templates_payload: list[dict[str, Any]] = []
+            resources_error: str | None = None
+            resource_templates_error: str | None = None
+            client_caps = getattr(client, "server_capabilities", None) if client is not None else None
+            has_resources_cap = (
+                bool(getattr(client_caps, "resources", False))
+                if client_caps is not None
+                else bool(_mcp_attr_or_key(entry.get("capabilities"), "resources", False))
+            )
+            if detail == "full" and client is not None and has_resources_cap:
+                try:
+                    listed_resources = await client.list_resources()
+                    resources_payload = [
+                        {
+                            "uri": str(_mcp_attr_or_key(res, "uri") or ""),
+                            "name": str(_mcp_attr_or_key(res, "name") or ""),
+                            "description": str(_mcp_attr_or_key(res, "description") or ""),
+                            "mimeType": str(
+                                _mcp_attr_or_key(res, "mime_type")
+                                or _mcp_attr_or_key(res, "mimeType")
+                                or "text/plain"
+                            ),
+                        }
+                        for res in (listed_resources or [])
+                    ]
+                except Exception as exc:
+                    resources_payload = []
+                    resources_error = str(exc) or type(exc).__name__
+
+                try:
+                    listed_templates = await client.list_resource_templates()
+                    resource_templates_payload = [
+                        {
+                            "uriTemplate": str(
+                                _mcp_attr_or_key(tpl, "uri_template")
+                                or _mcp_attr_or_key(tpl, "uriTemplate")
+                                or ""
+                            ),
+                            "name": str(_mcp_attr_or_key(tpl, "name") or ""),
+                            "description": str(_mcp_attr_or_key(tpl, "description") or ""),
+                            "mimeType": str(
+                                _mcp_attr_or_key(tpl, "mime_type")
+                                or _mcp_attr_or_key(tpl, "mimeType")
+                                or "text/plain"
+                            ),
+                        }
+                        for tpl in (listed_templates or [])
+                    ]
+                except Exception as exc:
+                    if _is_method_not_found_mcp_error(exc):
+                        resource_templates_payload = []
+                        resource_templates_error = None
+                    else:
+                        resource_templates_payload = []
+                        resource_templates_error = str(exc) or type(exc).__name__
+
+            data.append({
+                "name": name,
+                "runtimeStatus": _map_mcp_runtime_status(entry),
+                "pluginId": plugin_id,
+                "httpOrigin": _mcp_http_origin(config),
+                "serverInfo": server_info,
+                "serverCapabilities": _serialize_mcp_capabilities(client, entry),
+                "toolListMeta": None,
+                "tools": serialized_tools,
+                "toolsError": tools_error,
+                "resources": resources_payload,
+                "resourcesError": resources_error,
+                "resourceTemplates": resource_templates_payload,
+                "resourceTemplatesError": resource_templates_error,
+                "authStatus": _map_mcp_auth_status(entry.get("auth_status"), config),
+            })
+
+        return {"data": data, "nextCursor": next_cursor}
 
     async def handle_mcp_reload(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        if self.mcp_manager is not None and hasattr(self.mcp_manager, "reload_config"):
+        if self._on_mcp_reload is not None:
+            await _maybe_await(self._on_mcp_reload())
+        elif self.mcp_manager is not None and hasattr(self.mcp_manager, "reload_config"):
             await self.mcp_manager.reload_config()
         return {}
 
