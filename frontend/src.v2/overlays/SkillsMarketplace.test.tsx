@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
+import { LanguageProvider } from "../i18n";
 import { SkillsMarketplace } from "./SkillsMarketplace";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { pushToast } from "./ToastContainer";
@@ -412,5 +413,83 @@ describe("Plugins and skills workspace", () => {
     expect(useAppStore.getState().draft).toBe("Keep draft");
     expect(vi.mocked(sendClientCommand).mock.calls.filter(([command]) => command.type === "skills.list" && command.workspace_root === "C:/B")).toHaveLength(1);
     expect(writes).toBe(1);
+  });
+
+  it("localizes SkillsMarketplace controls in English and updates open menus, expand toggles, and errors dynamically on locale switch while retaining state", async () => {
+    const manySkills = Array.from({ length: 8 }, (_, index) => ({
+      name: `skill-${index + 1}`,
+      display_name: `RawSkill ${index + 1}`,
+      description: `Upstream original description ${index + 1}`,
+      source_level: index === 0 ? "user" : "builtin",
+      path: `C:/skills/skill-${index + 1}/SKILL.md`,
+      enabled: index !== 0,
+    }));
+    const originalFetch = fetch;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/skills/settings") {
+        return Promise.resolve(json({
+          skills: manySkills,
+          plugin_skills: [],
+          available_skills: manySkills,
+          workspace_root: "C:/marketplace",
+        }));
+      }
+      if (url.pathname === "/api/skills/marketplace") {
+        return Promise.resolve(json({
+          skills: [{ name: "remote-review", title: "Remote Review", description: "Vendor review prose", installed: false }],
+          source_status: { openai_skills: { ok: false, error: "upstream 503" } },
+        }));
+      }
+      return originalFetch(input, init);
+    }));
+
+    const view = render(<LanguageProvider locale="en-US"><SkillsMarketplace /></LanguageProvider>);
+    expect(screen.getByRole("main", { name: "Plugins and skills" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Skills", exact: true })).toBeTruthy();
+    expect(screen.getByText("Extend MiniCode with task-specific skills")).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: "Search skills" }).getAttribute("placeholder")).toBe("Search skills");
+    expect(screen.getByRole("button", { name: "Refresh skills" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Skill settings" })).toBeTruthy();
+    expect((await screen.findAllByText("Disabled")).length).toBeGreaterThanOrEqual(1);
+    const installedRegion = screen.getByRole("region", { name: "Installed skills" });
+    const personalRegion = screen.getByRole("region", { name: "Personal skills" });
+    expect(installedRegion.textContent).toContain("Disabled");
+    expect(installedRegion.textContent).toContain("RawSkill 1");
+    expect(installedRegion.textContent).toContain("Upstream original description 1");
+    expect(personalRegion.textContent).toContain("RawSkill 1");
+
+    fireEvent.click(screen.getByRole("button", { name: "Add", exact: true }));
+    expect(screen.getByRole("menuitem", { name: "Create skill" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Import local skill" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Browse public skills" })).toBeTruthy();
+
+    // Open menu updates immediately across locale switches while retaining open state and draft.
+    view.rerender(<LanguageProvider locale="zh-CN"><SkillsMarketplace /></LanguageProvider>);
+    expect(screen.getByRole("main", { name: "插件与技能" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "技能", exact: true })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "创建技能" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "浏览公开技能" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "浏览公开技能" }));
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("OpenAI 技能目录暂不可用：upstream 503"));
+    expect(screen.getByRole("button", { name: "安装技能 remote-review" }).textContent).toBe("安装");
+
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索技能" }), { target: { value: "RawSkill" } });
+    view.rerender(<LanguageProvider locale="en-US"><SkillsMarketplace /></LanguageProvider>);
+    expect((screen.getByRole("textbox", { name: "Search skills" }) as HTMLInputElement).value).toBe("RawSkill");
+    expect(screen.getByRole("region", { name: "Skill search results" })).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Public skills" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("OpenAI skill directory is temporarily unavailable: upstream 503");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Search skills" }), { target: { value: "" } });
+    expect(screen.getByRole("button", { name: "Install skill remote-review" }).textContent).toBe("Install");
+    const expandButton = screen.getByRole("button", { name: /See RawSkill 7, RawSkill 8/ });
+    fireEvent.click(expandButton);
+    expect(screen.getByRole("button", { name: "Collapse" })).toBeTruthy();
+    view.rerender(<LanguageProvider locale="zh-CN"><SkillsMarketplace /></LanguageProvider>);
+    expect(screen.getByRole("button", { name: "收起" })).toBeTruthy();
+    expect(useAppStore.getState().draft).toBe("Keep draft");
   });
 });

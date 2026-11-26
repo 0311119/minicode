@@ -1,5 +1,6 @@
 import { ArrowLeft, BookOpenText, Check, FolderOpen, Globe2, RefreshCw, Search, Settings } from "../lib/icons";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import type { MarketplaceSkill } from "../stores/types";
 import { sendClientCommand } from "../protocol/ws-outbox";
@@ -19,11 +20,15 @@ import { pushToast } from "./ToastContainer";
 import { captureExtensionSettingsOwner, extensionSettingsOwnerMatches } from "../lib/extension-settings-events";
 import "./SkillsMarketplace.css";
 
-const sourceLabels: Record<string, string> = { builtin: "系统", managed: "受管", user: "个人", workspace: "工作区" };
-type MenuState = { position: { x: number; y: number }; items: ContextMenuItem[] };
+type CatalogLoadError =
+  | { kind: "raw"; message: string }
+  | { kind: "openai_unavailable"; detail?: string }
+  | { kind: "public_disabled" }
+  | null;
 type PublicSkill = MarketplaceSkill & { iconAsset?: string; shortDescription?: string };
 
 export const SkillsMarketplace = () => {
+  const { t } = useI18n();
   const open = useAppStore((s) => s.skillsMarketplaceOpen);
   const tab = useAppStore((s) => s.skillsMarketplaceTab);
   const leftSidebarVisible = useAppStore(state => state.leftSidebarWidth > 0);
@@ -43,21 +48,21 @@ export const SkillsMarketplace = () => {
     };
   }, [open]);
   const selectTab = (next: "plugins" | "skills") => useAppStore.setState({ skillsMarketplaceTab: next });
-  return <main ref={pageRef} className="skills-workspace" data-sidebar-visible={leftSidebarVisible} aria-label="插件与技能" tabIndex={-1} hidden={!open}
+  return <main ref={pageRef} className="skills-workspace" data-sidebar-visible={leftSidebarVisible} aria-label={t("插件与技能")} tabIndex={-1} hidden={!open}
     onKeyDown={(event) => {
       if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
       event.preventDefault(); event.stopPropagation(); close();
     }}>
     <header className="skills-workspace-toolbar" hidden={leftSidebarVisible}>
-      <button type="button" className="skills-icon-button" hidden={leftSidebarVisible && returnTarget !== "settings"} onClick={close} aria-label={returnTarget === "settings" ? tab === "plugins" ? "返回插件设置" : "返回技能设置" : "返回应用"}><ArrowLeft /></button>
-      <div className="skills-product-tabs" role="tablist" aria-label="扩展" onKeyDown={(event) => {
+      <button type="button" className="skills-icon-button" hidden={leftSidebarVisible && returnTarget !== "settings"} onClick={close} aria-label={returnTarget === "settings" ? tab === "plugins" ? t("返回插件设置") : t("返回技能设置") : t("返回应用")}><ArrowLeft /></button>
+      <div className="skills-product-tabs" role="tablist" aria-label={t("扩展")} onKeyDown={(event) => {
         if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
         event.preventDefault();
         const next = event.key === "Home" ? "plugins" : event.key === "End" ? "skills" : tab === "plugins" ? "skills" : "plugins";
         selectTab(next);
         event.currentTarget.querySelector<HTMLButtonElement>(`#extensions-tab-${next}`)?.focus();
       }}>
-        {(["plugins", "skills"] as const).map((item) => <button key={item} type="button" role="tab" id={`extensions-tab-${item}`} aria-controls={`extensions-panel-${item}`} aria-selected={tab === item} tabIndex={tab === item ? 0 : -1} onClick={() => selectTab(item)}>{item === "plugins" ? "插件" : "技能"}</button>)}
+        {(["plugins", "skills"] as const).map((item) => <button key={item} type="button" role="tab" id={`extensions-tab-${item}`} aria-controls={`extensions-panel-${item}`} aria-selected={tab === item} tabIndex={tab === item ? 0 : -1} onClick={() => selectTab(item)}>{item === "plugins" ? t("插件") : t("技能")}</button>)}
       </div>
     </header>
     <div className="skills-workspace-scroll skills-workspace-plugin-panel" hidden={tab !== "plugins"} role="tabpanel" id="extensions-panel-plugins" aria-labelledby="extensions-tab-plugins">
@@ -70,6 +75,10 @@ export const SkillsMarketplace = () => {
 };
 
 const SkillsCatalog = ({ active }: { active: boolean }) => {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const sourceLabels: Record<string, string> = { builtin: t("系统"), managed: t("受管"), user: t("个人"), workspace: t("工作区") };
   const marketplaceSkills = useAppStore((s) => s.marketplaceSkills) as PublicSkill[];
   const { workspaceRoot, skills: inventory, loading: skillsLoading, error: settingsError, pendingPath, reload: reloadSkills, toggle: toggleSkill, uninstall: uninstallSkill, settingsCommitted } = useSkillSettings(active, undefined, true);
   const [scope, setScope] = useState("");
@@ -77,13 +86,13 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
   const [overviewExpanded, setOverviewExpanded] = useState(false);
   const [groupExpanded, setGroupExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState("");
+  const [loadError, setLoadError] = useState<CatalogLoadError>(null);
   const [operation, setOperation] = useState("");
   const pendingRef = useRef(false);
   const loadAbortRef = useRef<AbortController | null>(null);
   const publicActiveRef = useRef(false);
   publicActiveRef.current = active && scope === "public";
-  const [menu, setMenu] = useState<MenuState | null>(null);
+  const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
   const [detail, setDetail] = useState<{ kind: "public"; skill: PublicSkill } | null>(null);
   const [installedDetailPath, setInstalledDetailPath] = useState<string | null>(null);
   useEffect(() => { setInstalledDetailPath(null); }, [workspaceRoot]);
@@ -93,20 +102,20 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
     const controller = new AbortController();
     loadAbortRef.current = controller;
     const owner = captureExtensionSettingsOwner();
-    setLoading(true); setLoadError("");
+    setLoading(true); setLoadError(null);
     try {
       const response = await fetchWithTimeout(`${owner.base}/api/skills/marketplace${force ? "?refresh=true" : ""}`, {
         cache: "no-store", headers: authHeaders(), signal: controller.signal,
-      }, { timeoutMessage: "技能目录加载超时，请重试。" });
-      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), `目录请求失败（${response.status}）`));
+      }, { timeoutMessage: tRef.current("技能目录加载超时，请重试。") });
+      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), tRef.current("目录请求失败（{status}）", { status: response.status })));
       const payload = await response.json();
       if (controller.signal.aborted || !extensionSettingsOwnerMatches(owner)) return;
       useAppStore.getState().setMarketplaceSkills((payload.skills ?? []).map((skill: MarketplaceSkill) => ({ ...skill, triggers: skill.triggers ?? [] })));
       const status = payload.source_status?.openai_skills;
-      if (status?.ok === false) setLoadError(`OpenAI 技能目录暂不可用${status.error ? `：${status.error}` : ""}`);
-      else if (status?.source === "disabled") setLoadError("公开技能目录已由此环境停用，可继续导入和使用本地技能。");
+      if (status?.ok === false) setLoadError({ kind: "openai_unavailable", detail: status.error || undefined });
+      else if (status?.source === "disabled") setLoadError({ kind: "public_disabled" });
     } catch (error) {
-      if (!controller.signal.aborted && extensionSettingsOwnerMatches(owner)) setLoadError(error instanceof Error ? error.message : String(error));
+      if (!controller.signal.aborted && extensionSettingsOwnerMatches(owner)) setLoadError({ kind: "raw", message: error instanceof Error ? error.message : String(error) });
     } finally {
       if (!controller.signal.aborted) setLoading(false);
     }
@@ -121,7 +130,7 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
     else setLoading(false);
     return () => loadAbortRef.current?.abort();
   }, [active, scope, loadMarketplace]);
-  useEffect(() => { if (!active) setMenu(null); }, [active]);
+  useEffect(() => { if (!active) setMenuPosition(null); }, [active]);
 
   const mutate = async (kind: "install" | "import", name = "") => {
     if (pendingRef.current) return;
@@ -132,21 +141,21 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
     try {
       let sourcePath: string | null = null;
       if (kind === "import") {
-        sourcePath = isDesktop() ? await pickDirectory() : await showPrompt({ title: "导入本地技能", message: "输入后端所在电脑上的技能文件夹路径。", placeholder: "包含 SKILL.md 的文件夹", confirmLabel: "导入" });
+        sourcePath = isDesktop() ? await pickDirectory() : await showPrompt({ title: tRef.current("导入本地技能"), message: tRef.current("输入后端所在电脑上的技能文件夹路径。"), placeholder: tRef.current("包含 SKILL.md 的文件夹"), confirmLabel: tRef.current("导入") });
         if (!sourcePath?.trim()) return;
       }
       const response = await fetchWithTimeout(`${owner.base}/api/skills/${kind}`, {
         method: "POST", headers,
         body: JSON.stringify(kind === "install" ? { skill_name: name } : { source_path: sourcePath?.trim() }),
-      }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: "技能操作超时，请刷新查看安装状态。" });
-      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), "技能操作失败"));
+      }, { timeoutMs: LONG_HTTP_TIMEOUT_MS, timeoutMessage: tRef.current("技能操作超时，请刷新查看安装状态。") });
+      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), tRef.current("技能操作失败")));
       if (extensionSettingsOwnerMatches(owner)) {
         const store = useAppStore.getState();
         store.setMarketplaceSkills(store.marketplaceSkills.map((skill) => skill.name === name ? { ...skill, installed: kind === "install" } : skill));
         if (scope === "public") void loadMarketplace(true);
       }
       await settingsCommitted(owner);
-      pushToast(kind === "import" ? "已导入本地技能" : `已安装技能：${name}`, "success");
+      pushToast(kind === "import" ? tRef.current("已导入本地技能") : tRef.current("已安装技能：{name}", { name }), "success");
     } catch (error) {
       pushToast(error instanceof Error ? error.message : String(error), "error");
     } finally {
@@ -203,18 +212,32 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
     writeLS("minicode.skillCreatorPrefillShown", "true");
     selectSkillForComposer({ ...creator, default_prompt: first ? "help me create a skill" : "" }, { prefillDefaultPrompt: true });
   } : undefined;
-  const showSkillDetails = (skill: SettingsSkill) => { setInstalledDetailPath(skill.path); setMenu(null); };
+  const showSkillDetails = (skill: SettingsSkill) => { setInstalledDetailPath(skill.path); setMenuPosition(null); };
+  const menuItems: ContextMenuItem[] = [
+    { label: t("创建技能"), disabled: !creator, onClick: createSkill },
+    { label: t("导入本地技能"), icon: <FolderOpen />, onClick: () => void mutate("import") },
+    { label: t("浏览公开技能"), icon: <Globe2 />, onClick: () => setScope("public") },
+  ];
+  const renderedLoadError = loadError?.kind === "raw"
+    ? loadError.message
+    : loadError?.kind === "openai_unavailable"
+      ? (loadError.detail
+        ? t("OpenAI 技能目录暂不可用：{detail}", { detail: loadError.detail })
+        : t("OpenAI 技能目录暂不可用"))
+      : loadError?.kind === "public_disabled"
+        ? t("公开技能目录已由此环境停用，可继续导入和使用本地技能。")
+        : "";
   const renderInstalled = (skill: SettingsSkill) => <article className="skills-catalog-row" key={`${skill.source_level}:${skill.path ?? skill.name}`}>
     <SkillLogo value={skill.display_name || skill.name} iconUrl={skill.icon_large || skill.icon} />
-    <button type="button" className="skills-item-copy skills-item-open" onClick={() => showSkillDetails(skill)} aria-label={`查看技能详情 ${skill.name}`}><span className="skills-item-title"><strong>{skill.display_name || skill.name}</strong>{!skill.enabled && <span>已停用</span>}</span><span className="skills-item-description" title={skill.description}>{skill.short_description || skill.description}</span></button>
-    <Check className="skills-installed-check" aria-label="已安装" />
+    <button type="button" className="skills-item-copy skills-item-open" onClick={() => showSkillDetails(skill)} aria-label={t("查看技能详情 {name}", { name: skill.name })}><span className="skills-item-title"><strong>{skill.display_name || skill.name}</strong>{!skill.enabled && <span>{t("已停用")}</span>}</span><span className="skills-item-description" title={skill.description}>{skill.short_description || skill.description}</span></button>
+    <Check className="skills-installed-check" aria-label={t("已安装")} />
   </article>;
   const showMore = (skills: SettingsSkill[], expanded: boolean, change: (value: boolean) => void) => {
     if (skills.length <= 6) return null;
     const hidden = skills.slice(6);
     const names = hidden.slice(0, 2).map(skill => skill.display_name || skill.name).join(", ");
     const remaining = hidden.length - 2;
-    return <button type="button" className="skills-show-more" onClick={() => change(!expanded)}>{expanded ? "收起" : `查看${names}${remaining > 0 ? `，另有 ${remaining} 项` : ""}`}</button>;
+    return <button type="button" className="skills-show-more" onClick={() => change(!expanded)}>{expanded ? t("收起") : remaining > 0 ? t("查看{names}，另有 {remaining} 项", { names, remaining }) : t("查看{names}", { names })}</button>;
   };
   return <div className="skills-workspace-content skills-catalog-content">
     {active && selected && <InstalledSkillDetailsDialog skill={selected} presentation="catalog" workspaceRoot={selected.catalog_scope?.workspace_root ?? workspaceRoot} pending={Boolean(pendingPath || operation) || skillsLoading} onToggle={() => void toggleSkill(selected)}
@@ -226,41 +249,37 @@ const SkillsCatalog = ({ active }: { active: boolean }) => {
       publicPreview={{ name: detail.skill.name, iconAsset: detail.skill.iconAsset, installed: Boolean(detailInstalled), onInstall: () => void mutate("install", detail.skill.name) }} />}
     <div>
     <header className="skills-catalog-page-header">
-      <div className="skills-page-heading"><h1>技能</h1><p>通过任务专用技能扩展 MiniCode</p></div>
+      <div className="skills-page-heading"><h1>{t("技能")}</h1><p>{t("通过任务专用技能扩展 MiniCode")}</p></div>
       <div className="skills-catalog-actions">
-        <label className="skills-search"><Search aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索技能" aria-label="搜索技能" /></label>
-        <button type="button" className="skills-icon-button" disabled={loading || skillsLoading} onClick={() => refresh(true)} aria-label="刷新技能" title="刷新技能"><RefreshCw className={loading || skillsLoading ? "settings-spin" : undefined} /></button>
-        <button type="button" className="skills-icon-button" onClick={() => openSettings("skills")} aria-label="技能设置" title="技能设置"><Settings /></button>
-        <button type="button" className="skills-create-button" disabled={Boolean(operation)} aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={(event) => {
+        <label className="skills-search"><Search aria-hidden="true" /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={t("搜索技能")} aria-label={t("搜索技能")} /></label>
+        <button type="button" className="skills-icon-button" disabled={loading || skillsLoading} onClick={() => refresh(true)} aria-label={t("刷新技能")} title={t("刷新技能")}><RefreshCw className={loading || skillsLoading ? "settings-spin" : undefined} /></button>
+        <button type="button" className="skills-icon-button" onClick={() => openSettings("skills")} aria-label={t("技能设置")} title={t("技能设置")}><Settings /></button>
+        <button type="button" className="skills-create-button" disabled={Boolean(operation)} aria-haspopup="menu" aria-expanded={Boolean(menuPosition)} onClick={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
-          setMenu({ position: { x: rect.right - 200, y: rect.bottom + 4 }, items: [
-            { label: "创建技能", disabled: !creator, onClick: createSkill },
-            { label: "导入本地技能", icon: <FolderOpen />, onClick: () => void mutate("import") },
-            { label: "浏览公开技能", icon: <Globe2 />, onClick: () => setScope("public") },
-          ] });
-        }}>添加</button>
+          setMenuPosition({ x: rect.right - 200, y: rect.bottom + 4 });
+        }}>{t("添加")}</button>
       </div>
     </header>
-    {!q && <section className="skills-catalog-section skills-overview" aria-label="已安装技能"><h2>已安装</h2><div className="skills-catalog-grid">{allInstalled.slice(0, overviewExpanded ? undefined : 6).map(renderInstalled)}</div>
-      {!skillsLoading && allInstalled.length === 0 && <EmptyState title="尚未安装技能" hint="添加本地技能文件夹。" />}
+    {!q && <section className="skills-catalog-section skills-overview" aria-label={t("已安装技能")}><h2>{t("已安装")}</h2><div className="skills-catalog-grid">{allInstalled.slice(0, overviewExpanded ? undefined : 6).map(renderInstalled)}</div>
+      {!skillsLoading && allInstalled.length === 0 && <EmptyState title={t("尚未安装技能")} hint={t("添加本地技能文件夹。")} />}
       {showMore(allInstalled, overviewExpanded, setOverviewExpanded)}
     </section>}
-    {!q && <div className="skills-catalog-toolbar"><div className="skills-scope-tabs" role="group" aria-label="技能来源">
+    {!q && <div className="skills-catalog-toolbar"><div className="skills-scope-tabs" role="group" aria-label={t("技能来源")}>
       {[...groups].map(([key, group]) => <button key={key} type="button" aria-pressed={selectedScope === key} onClick={() => { setScope(key); setGroupExpanded(false); }}>{group.title}</button>)}
-      {(scope === "public" || marketplaceSkills.length > 0) && <button type="button" aria-pressed={selectedScope === "public"} onClick={() => setScope("public")}>推荐</button>}
+      {(scope === "public" || marketplaceSkills.length > 0) && <button type="button" aria-pressed={selectedScope === "public"} onClick={() => setScope("public")}>{t("推荐")}</button>}
     </div></div>}
-    {q && <section className="skills-catalog-section" aria-label="技能搜索结果"><div className="skills-catalog-grid">{installed.map(renderInstalled)}</div>
-      {!skillsLoading && installed.length === 0 && (scope !== "public" || catalog.length === 0) && <EmptyState title="没有匹配的技能" hint="尝试其他搜索词。" />}</section>}
-    {selectedScope === "public" ? <section className="skills-catalog-section" aria-label="公开技能">
-      {loadError && <div className="skills-error" role="alert"><span>{loadError}</span><button type="button" disabled={loading} onClick={() => refresh(true)}>重试</button></div>}
+    {q && <section className="skills-catalog-section" aria-label={t("技能搜索结果")}><div className="skills-catalog-grid">{installed.map(renderInstalled)}</div>
+      {!skillsLoading && installed.length === 0 && (scope !== "public" || catalog.length === 0) && <EmptyState title={t("没有匹配的技能")} hint={t("尝试其他搜索词。")} />}</section>}
+    {selectedScope === "public" ? <section className="skills-catalog-section" aria-label={t("公开技能")}>
+      {renderedLoadError && <div className="skills-error" role="alert"><span>{renderedLoadError}</span><button type="button" disabled={loading} onClick={() => refresh(true)}>{t("重试")}</button></div>}
       <div className="skills-catalog-grid">{catalog.map((skill) => <article className="skills-catalog-row" key={skill.name}>
         <SkillLogo value={skill.title} iconUrl={skill.iconUrl} iconAsset={skill.iconAsset} />
-        <button type="button" className="skills-item-copy skills-item-open" aria-label={`查看公开技能详情 ${skill.name}`} onClick={() => setDetail({ kind: "public", skill })}><span className="skills-item-title"><strong>{skill.title}</strong></span><span className="skills-item-description">{skill.shortDescription || skill.description}</span></button>
-        <button type="button" className="skills-text-button" disabled={Boolean(operation) || skill.installed || installedNames.has(skill.name)} onClick={() => void mutate("install", skill.name)} aria-label={`安装技能 ${skill.name}`}>{operation === `install:${skill.name}` ? "安装中…" : skill.installed || installedNames.has(skill.name) ? "已安装" : "安装"}</button>
+        <button type="button" className="skills-item-copy skills-item-open" aria-label={t("查看公开技能详情 {name}", { name: skill.name })} onClick={() => setDetail({ kind: "public", skill })}><span className="skills-item-title"><strong>{skill.title}</strong></span><span className="skills-item-description">{skill.shortDescription || skill.description}</span></button>
+        <button type="button" className="skills-text-button" disabled={Boolean(operation) || skill.installed || installedNames.has(skill.name)} onClick={() => void mutate("install", skill.name)} aria-label={t("安装技能 {name}", { name: skill.name })}>{operation === `install:${skill.name}` ? t("安装中…") : skill.installed || installedNames.has(skill.name) ? t("已安装") : t("安装")}</button>
       </article>)}</div>
-      {catalog.length === 0 && <EmptyState title={loading ? "正在加载目录" : "没有可显示的技能"} hint={q ? "尝试其他搜索词。" : "目录状态不会影响已安装技能的使用。"} />}
-    </section> : !q && scoped.length > 0 && <section className="skills-catalog-section" aria-label={`${groups.get(selectedScope)?.title}技能`}><div className="skills-catalog-grid">{scoped.slice(0, groupExpanded ? undefined : 6).map(renderInstalled)}</div>{showMore(scoped, groupExpanded, setGroupExpanded)}</section>}
-    {active && menu && <ContextMenu items={menu.items} position={menu.position} onClose={() => setMenu(null)} />}
+      {catalog.length === 0 && <EmptyState title={loading ? t("正在加载目录") : t("没有可显示的技能")} hint={q ? t("尝试其他搜索词。") : t("目录状态不会影响已安装技能的使用。")} />}
+    </section> : !q && scoped.length > 0 && <section className="skills-catalog-section" aria-label={t("{title}技能", { title: groups.get(selectedScope)?.title || "" })}><div className="skills-catalog-grid">{scoped.slice(0, groupExpanded ? undefined : 6).map(renderInstalled)}</div>{showMore(scoped, groupExpanded, setGroupExpanded)}</section>}
+    {active && menuPosition && <ContextMenu items={menuItems} position={menuPosition} onClose={() => setMenuPosition(null)} />}
     </div>
   </div>;
 };

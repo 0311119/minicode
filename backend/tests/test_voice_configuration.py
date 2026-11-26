@@ -193,3 +193,109 @@ async def test_provider_audio_size_failure_cannot_prevent_local_recovery_storage
     record = await save_audio(audio)
     stored, actual = voice.dictation_history.read_audio(record["id"])
     assert actual == audio and stored["status"] == "saved"
+
+
+@pytest.mark.asyncio
+async def test_retention_succeeds_without_duplicate_when_expired_audio_file_is_missing_or_unlink_fails(voice_settings, monkeypatch):
+    app = FastAPI()
+    app.include_router(voice.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        saved_ids = []
+        for idx in range(20):
+            resp = await client.post("/api/voice/recordings", files={"audio": ("clip.wav", f"wav-{idx}".encode(), "audio/wav")},
+                data={"duration_ms": "10", "status": "saved"})
+            assert resp.status_code == 200
+            saved_ids.append(resp.json()["id"])
+
+        oldest_path = voice.dictation_history.root / f"{saved_ids[0]}.audio"
+        assert oldest_path.exists()
+        oldest_path.unlink()
+
+        r21 = await client.post("/api/voice/recordings", files={"audio": ("clip21.wav", b"new-audio-21", "audio/wav")},
+            data={"duration_ms": "15", "status": "saved"})
+        assert r21.status_code == 200
+        id21 = r21.json()["id"]
+        assert id21 not in set(saved_ids)
+
+        from backend.services.dictation_history import DictationHistory
+
+        reloaded = DictationHistory(voice.dictation_history.root).list()
+        assert len(reloaded) == 20
+        assert reloaded[0]["id"] == id21
+        assert [item["id"] for item in reloaded] == [id21, *reversed(saved_ids[1:])]
+        assert voice.dictation_history.read_audio(id21)[1] == b"new-audio-21"
+        assert (await client.get(f"/api/voice/recordings/{saved_ids[0]}/audio")).status_code == 404
+
+        from pathlib import Path
+
+        second_oldest = voice.dictation_history.root / f"{saved_ids[1]}.audio"
+        orig_unlink = Path.unlink
+        def guarded_unlink(self, *args, **kwargs):
+            if self == second_oldest:
+                raise PermissionError("locked expired file")
+            return orig_unlink(self, *args, **kwargs)
+        monkeypatch.setattr(Path, "unlink", guarded_unlink)
+
+        r22 = await client.post("/api/voice/recordings", files={"audio": ("clip22.wav", b"new-audio-22", "audio/wav")},
+            data={"duration_ms": "15", "status": "saved"})
+        assert r22.status_code == 200
+        assert voice.dictation_history.list()[0]["id"] == r22.json()["id"]
+        assert len(voice.dictation_history.list()) == 20
+
+        audio_before = {p.name for p in voice.dictation_history.root.glob("*.audio")}
+        monkeypatch.setattr(voice.dictation_history, "_write", lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            voice.dictation_history.create(b"uncommitted-audio", mime_type="audio/wav", duration_ms=5, status="saved")
+        audio_after = {p.name for p in voice.dictation_history.root.glob("*.audio")}
+        assert audio_after == audio_before
+
+
+@pytest.mark.asyncio
+async def test_download_and_transcription_use_accurate_extensions_for_wav_webm_mp4_and_unknown_containers(voice_settings, monkeypatch):
+    import hashlib
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_writer:
+        wav_writer.setnchannels(1)
+        wav_writer.setsampwidth(2)
+        wav_writer.setframerate(16000)
+        wav_writer.writeframes(b"\0\0" * 80)
+    wav_bytes = buf.getvalue()
+
+    app = FastAPI()
+    app.include_router(voice.router)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        cases = [
+            ("clip.wav", wav_bytes, "audio/wav", ".wav"),
+            ("pcm.wav", wav_bytes, "audio/wav; codecs=pcm", ".wav"),
+            ("clip.webm", b"\x1a\x45\xdf\xa3webm-bytes", "audio/webm", ".webm"),
+            ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "audio/mp4", ".mp4"),
+            ("raw.bin", b"UNKNOWN_CONTAINER_BYTES", "application/octet-stream", ".bin"),
+        ]
+        wav_id = None
+        for filename, payload, mime, expected_ext in cases:
+            saved = await client.post("/api/voice/recordings", files={"audio": (filename, payload, mime)},
+                data={"duration_ms": "10", "status": "saved"})
+            assert saved.status_code == 200
+            rec = saved.json()
+            if expected_ext == ".wav" and wav_id is None:
+                wav_id = rec["id"]
+            dl = await client.get(f'/api/voice/recordings/{rec["id"]}/audio')
+            assert dl.status_code == 200
+            assert hashlib.sha256(dl.content).hexdigest() == hashlib.sha256(payload).hexdigest()
+            assert dl.headers["content-type"].split(";", 1)[0] == mime.split(";", 1)[0]
+            assert f'dictation-{rec["id"]}{expected_ext}"' in dl.headers["content-disposition"]
+
+    transcribe_filenames = []
+    class Adapter:
+        async def transcribe_audio(self, _audio, *, filename, **_kwargs):
+            transcribe_filenames.append(filename)
+            return "ok"
+        async def aclose(self):
+            pass
+    monkeypatch.setattr(voice, "build_provider_adapter", lambda *args, **kwargs: Adapter())
+    stream = await voice.transcribe_voice_recording(wav_id, request())
+    assert await result(stream) == {"text": "ok"}
+    assert transcribe_filenames == ["recording.wav"]

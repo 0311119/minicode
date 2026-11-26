@@ -83,17 +83,55 @@ async def save_voice_recording(
         duration_ms=duration_ms, status=status, conversation_id=conversation_id, workspace_root=workspace_root)
 
 
+_AUDIO_MIME_EXTENSIONS = {
+    "audio/aac": "aac",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "audio/m4a": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/mp3": "mp3",
+    "audio/mpeg": "mp3",
+    "audio/mp4": "mp4",
+    "video/mp4": "mp4",
+    "audio/ogg": "ogg",
+    "application/ogg": "ogg",
+    "audio/vnd.wave": "wav",
+    "audio/wav": "wav",
+    "audio/wave": "wav",
+    "audio/x-wav": "wav",
+    "audio/webm": "webm",
+    "video/webm": "webm",
+}
+
+
+def _audio_extension_for_mime(mime_type: str, audio: bytes = b"") -> str:
+    media = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if media in _AUDIO_MIME_EXTENSIONS:
+        return _AUDIO_MIME_EXTENSIONS[media]
+    if len(audio) >= 12 and audio[:4] == b"RIFF" and audio[8:12] == b"WAVE":
+        return "wav"
+    if audio.startswith(b"\x1a\x45\xdf\xa3"):
+        return "webm"
+    if len(audio) >= 8 and audio[4:8] == b"ftyp":
+        return "mp4"
+    if audio.startswith(b"OggS"):
+        return "ogg"
+    if audio.startswith(b"fLaC"):
+        return "flac"
+    return "bin"
+
+
 def _recording_audio(recording_id: str) -> tuple[dict, bytes]:
     try:
         return dictation_history.read_audio(recording_id)
-    except KeyError:
+    except (KeyError, FileNotFoundError):
         raise HTTPException(status_code=404, detail="录音已被删除或不在最近 20 条记录中。") from None
 
 
 @router.get("/api/voice/recordings/{recording_id}/audio")
 def download_voice_recording(recording_id: str):
     record, audio = _recording_audio(recording_id)
-    extension = "mp4" if "mp4" in record["mime_type"] else "webm"
+    extension = _audio_extension_for_mime(record["mime_type"], audio)
     return Response(audio, media_type=record["mime_type"], headers={
         "Content-Disposition": f'attachment; filename="dictation-{record["id"]}.{extension}"',
         "Cache-Control": "no-store",
@@ -125,7 +163,7 @@ async def transcribe_voice_recording(recording_id: str, request: RecordingTransc
         raise HTTPException(status_code=409, detail="听写服务地址已变化，请确认配置后重试。")
     if recording_id in _transcribing_recordings:
         raise HTTPException(status_code=409, detail="这段录音正在转录。")
-    extension = "mp4" if "mp4" in record["mime_type"] else "webm"
+    extension = _audio_extension_for_mime(record["mime_type"], audio)
 
     async def transcribe():
         if recording_id in _transcribing_recordings:

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 import uuid
 from pathlib import Path
 
 from backend.atomic_io import atomic_write_bytes, atomic_write_text, file_mutation_locks
 from backend.config import DATA_ROOT
+
+logger = logging.getLogger(__name__)
 
 
 class DictationHistory:
@@ -29,12 +32,24 @@ class DictationHistory:
 
     def create(self, audio: bytes, **metadata) -> dict:
         record = {**metadata, "id": str(uuid.uuid4()), "created_at": time.time(), "text": "", "error": ""}
+        audio_path = self.root / (record["id"] + ".audio")
         with file_mutation_locks([self.index]):
             records = [record, *self._read()]
-            atomic_write_bytes(self.root / (record["id"] + ".audio"), audio)
-            self._write(records[:20])
+            atomic_write_bytes(audio_path, audio)
+            try:
+                self._write(records[:20])
+            except Exception:
+                try:
+                    audio_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Failed to clean uncommitted recording %s: %s", audio_path, exc)
+                raise
             for expired in records[20:]:
-                (self.root / (expired["id"] + ".audio")).unlink()
+                expired_path = self.root / (expired["id"] + ".audio")
+                try:
+                    expired_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Failed to prune expired recording %s: %s", expired_path, exc)
         return record
 
     def read_audio(self, recording_id: str) -> tuple[dict, bytes]:
@@ -63,7 +78,7 @@ class DictationHistory:
             if record is None:
                 raise KeyError(recording_id)
             self._write([item for item in records if item is not record])
-            (self.root / (record["id"] + ".audio")).unlink()
+            (self.root / (record["id"] + ".audio")).unlink(missing_ok=True)
 
 
 dictation_history = DictationHistory()
