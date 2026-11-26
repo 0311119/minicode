@@ -14,6 +14,7 @@ import { ChunkErrorBoundary, SafeBoundary } from "./ChunkErrorBoundary";
 import { PanelErrorFallback } from "../components/PanelErrorFallback";
 import { ChatErrorFallback } from "../components/ChatErrorFallback";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
+import { PanelVisibilityContext, usePanelVisible } from "./panelVisibility";
 
 const loadEditorPanel = () => import("../panels/EditorPanel").then((module) => ({ default: module.EditorPanel }));
 
@@ -33,6 +34,7 @@ interface MainSlotsProps {
 
 export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = false, titlebarActions }: MainSlotsProps) => {
   const { t: tr } = useI18n();
+  const parentVisible = usePanelVisible();
   const nativeTitlebar = titlebarActions !== undefined;
   const floating = useAppStore((s) => s.rightPanelExpanded && s.rightPanelOpen);
   const forceChat = requestedForceChat || floating;
@@ -222,7 +224,9 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
                 onMouseDown={focusSlot}
                 onFocusCapture={() => { if (!slot.focused) focusSlot(); }}
               >
-                <PanelContent slot={slot} active={visible} />
+                <PanelVisibilityContext.Provider value={parentVisible && visible}>
+                  <PanelContent slot={slot} active={visible} />
+                </PanelVisibilityContext.Provider>
                 {!tabbed && visible && visibleIndex < visibleSlots.length - 1 && (
                   <ResizeHandle
                     slotId={slot.id}

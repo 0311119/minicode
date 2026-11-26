@@ -1781,6 +1781,8 @@
   " · 还有更早历史未检索": " · Earlier history has not been searched",
   "载入更早历史继续搜索": "Load earlier history to continue searching",
   "载入更早工具记录": "Load earlier tool records",
+  "0 个结果": "0 results",
+  "{active} 个结果，共 {matches} 个结果": "{active} / {matches} results",
   "未选择工作区": "No workspace selected",
   "未命名产物": "Untitled artifact",
   "未关联会话": "Not linked to a chat",

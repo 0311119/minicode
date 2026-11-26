@@ -36,6 +36,8 @@
   --codex-surface-elevated-secondary: var(--codex-background-control-opaque);
   --codex-chart-blue: #0285ff;
   --codex-chart-purple: #924ff7;
+  --codex-chart-yellow: #ffc300;
+  --codex-chart-orange: #fb6a22;
   --codex-text-chat-accent-purple: #c8a4fb;
   --codex-model-picker-background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 90%, transparent);
   --codex-model-picker-overlay-shadow: 0 0 0 .5px var(--border-subtle), 0 8px 16px -4px #0000001f;
@@ -499,6 +501,8 @@
   --codex-surface-elevated-secondary: var(--codex-background-control-opaque);
   --codex-chart-blue: #0285ff;
   --codex-chart-purple: #924ff7;
+  --codex-chart-yellow: #ffc300;
+  --codex-chart-orange: #fb6a22;
   --codex-text-chat-accent-purple: #7e14d0;
   --codex-model-picker-background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 90%, transparent);
   --codex-model-picker-overlay-shadow: 0 0 0 .5px var(--border-subtle), 0 8px 16px -4px #0000001f;

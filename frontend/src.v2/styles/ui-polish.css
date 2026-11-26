@@ -94,7 +94,8 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
     .skills-search input,
     .mc-sidebar-catalog-search input,
     .mc-new-tab-search-field input,
-    .plugin-marketplace-fields input
+    .plugin-marketplace-fields input,
+    .chat-search-input
   ),
   select,
   textarea:not(.composer-textarea, .plugin-marketplace-fields textarea)
@@ -1318,21 +1319,6 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
 .context-menu-surface::-webkit-scrollbar,
 .queued-message-menu::-webkit-scrollbar {
   display: none;
-}
-
-.command-palette-surface {
-  border-radius: calc(var(--mc-control-radius) + 2px) !important;
-}
-
-.command-palette-input {
-  font-family: var(--font-ui) !important;
-}
-
-.command-palette-option {
-  width: calc(100% - 10px) !important;
-  margin-inline: 5px;
-  border-radius: var(--radius-sm) !important;
-  font-family: var(--font-ui) !important;
 }
 
 .command-palette-group {

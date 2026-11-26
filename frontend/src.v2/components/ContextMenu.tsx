@@ -63,6 +63,10 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
   // Dismiss on outside mousedown or Escape; arrow/Home/End roving focus
   useEffect(() => {
     if (!visible) return;
+    if (anchor && isElementHiddenOrDetached(anchor)) {
+      closeMenu();
+      return;
+    }
     const containsEvent = (event: Event) => (anchor != null && event.composedPath().includes(anchor))
       || [...surfaces.current].some(surface => event.composedPath().includes(surface));
     const handleMouseDown = (e: MouseEvent) => {
@@ -72,6 +76,20 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
       if (!containsEvent(event)) closeMenu();
     };
     focusListenerRef.current = handleFocus;
+    // Watch anchor connection and visibility ancestors so hiding/unmounting the owning panel dismisses without stealing focus.
+    const mutationObserver = anchor ? new MutationObserver(() => {
+      if (isElementHiddenOrDetached(anchor)) closeMenu();
+    }) : null;
+    if (anchor && mutationObserver) {
+      let current: HTMLElement | null = anchor;
+      while (current) {
+        mutationObserver.observe(current, { attributes: true, attributeFilter: ["hidden", "style", "class"] });
+        if (current.parentElement) {
+          mutationObserver.observe(current.parentElement, { childList: true });
+        }
+        current = current.parentElement;
+      }
+    }
     // Use setTimeout so the current click event doesn't immediately fire
     const timer = window.setTimeout(() => {
       window.addEventListener("mousedown", handleMouseDown);
@@ -79,11 +97,12 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
     }, 0);
     return () => {
       window.clearTimeout(timer);
+      mutationObserver?.disconnect();
       window.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("focusin", handleFocus);
     };
   }, [onClose, anchor, visible]);
-  useEffect(() => { if (!visible) onClose(); }, [visible, onClose]);
+  useEffect(() => { if (!visible) closeMenu(); }, [visible]);
 
   const dismiss = () => { if (!closeMenu()) return false; triggerRef.current?.focus({ preventScroll: true }); return true; };
   const select = (item: ContextMenuItem) => { if (dismiss()) item.onClick?.(); };
@@ -98,6 +117,16 @@ const surfaceStyle: CSSProperties = {
 };
 
 type Point = { x: number; y: number };
+
+function isElementHiddenOrDetached(target: HTMLElement): boolean {
+  if (!target.isConnected) return true;
+  let current: HTMLElement | null = target;
+  while (current) {
+    if (current.hasAttribute("hidden") || getComputedStyle(current).display === "none") return true;
+    current = current.parentElement;
+  }
+  return false;
+}
 const containsPoint = (point: Point, polygon: Point[]) => {
   let inside = false;
   for (let i = 0, previous = polygon.length - 1; i < polygon.length; previous = i++) {
@@ -360,6 +389,13 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
     place();
     const observer = new ResizeObserver(place);
     observer.observe(el);
+    if (trigger) {
+      let current: HTMLElement | null = trigger;
+      while (current) {
+        observer.observe(current);
+        current = current.parentElement;
+      }
+    }
     const followScroll = (event: Event) => { if (!event.composedPath().includes(el)) place(); };
     window.addEventListener("resize", place);
     window.addEventListener("scroll", followScroll, true);

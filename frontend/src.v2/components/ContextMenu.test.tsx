@@ -460,4 +460,67 @@ describe("ContextMenu keyboard navigation", () => {
     expect(onDelete).toHaveBeenCalledTimes(1);
     view3.unmount();
   });
+
+  it("repositions when trigger layout ancestors resize and dismisses without stealing focus when hidden", async () => {
+    menuLayout(180, 90);
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    const observedTargets: Element[] = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    class TrackingResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; resizeCallbacks.push(cb); }
+      observe(target: Element) { observedTargets.push(target); }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
+    try {
+      const onClose = vi.fn();
+      let anchorLeft = 400;
+      const Host = ({ hiddenAncestor = false }: { hiddenAncestor?: boolean }) => {
+        const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+        return (
+          <div data-testid="anc" hidden={hiddenAncestor || undefined}>
+            <button onClick={(e) => setAnchor(e.currentTarget)}>More</button>
+            {anchor && <ContextMenu anchor={anchor} position={{ x: 0, y: 0 }} side="bottom" align="end" onClose={() => { onClose(); setAnchor(null); }} items={[{ label: "Action" }]} />}
+          </div>
+        );
+      };
+      const view = render(<Host />);
+      const trigger = screen.getByRole("button", { name: "More" });
+      vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({
+        x: anchorLeft,
+        y: 30,
+        left: anchorLeft,
+        right: anchorLeft + 28,
+        top: 30,
+        bottom: 58,
+        width: 28,
+        height: 28,
+        toJSON: () => ({}),
+      }));
+
+      fireEvent.click(trigger);
+      const menu = screen.getByRole("menu");
+      expect(menu.style.left).toBe("248px");
+      expect(observedTargets).toContain(screen.getByTestId("anc"));
+
+      anchorLeft = 720;
+      act(() => {
+        for (const cb of resizeCallbacks) cb([], {} as ResizeObserver);
+      });
+      expect(menu.style.left).toBe("568px");
+
+      const focusSpy = vi.spyOn(trigger, "focus");
+      await act(async () => {
+        view.rerender(<Host hiddenAncestor />);
+        await Promise.resolve();
+      });
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(focusSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
+    }
+  });
 });

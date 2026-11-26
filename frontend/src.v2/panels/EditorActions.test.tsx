@@ -2,8 +2,9 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorActions } from "./EditorActions";
+import { PanelVisibilityContext } from "../shell/panelVisibility";
 
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 const props = {
   onAction: vi.fn(), supportedActions: [], wordWrap: true, onToggleWordWrap: vi.fn(),
   minimap: false, onToggleMinimap: vi.fn(), showMinimap: false, readOnly: false,
@@ -60,5 +61,65 @@ describe("editor Save All action", () => {
     expect(save.disabled).toBe(true);
     fireEvent.click(save);
     expect(onSaveAll).not.toHaveBeenCalled();
+  });
+
+  it("anchors the overflow menu to its trigger across resizes, toggles/escapes cleanly, and retires on panel hide", () => {
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(200);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(120);
+    let triggerRight = 928;
+    const view = render(
+      <PanelVisibilityContext.Provider value>
+        <EditorActions {...props} onSaveAll={vi.fn()} dirtyCount={1} />
+      </PanelVisibilityContext.Provider>,
+    );
+    const trigger = screen.getByRole("button", { name: "更多编辑器操作" });
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({
+      x: triggerRight - 28,
+      y: 20,
+      left: triggerRight - 28,
+      right: triggerRight,
+      top: 20,
+      bottom: 48,
+      width: 28,
+      height: 28,
+      toJSON: () => ({}),
+    }));
+
+    trigger.focus();
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu");
+    expect(menu.style.left).toBe("728px");
+    expect(menu.style.top).toBe("54px");
+
+    triggerRight = 980;
+    fireEvent(window, new Event("resize"));
+    expect(menu.style.left).toBe("780px");
+    triggerRight = 1328;
+    fireEvent(window, new Event("resize"));
+    expect(menu.style.left).toBe("816px");
+
+    // Second click on trigger toggles closed, and Escape restores focus.
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(trigger);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Hiding the owning panel closes the menu and does not resurrect it on show.
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menu")).toBeTruthy();
+    view.rerender(
+      <PanelVisibilityContext.Provider value={false}>
+        <EditorActions {...props} onSaveAll={vi.fn()} dirtyCount={1} />
+      </PanelVisibilityContext.Provider>,
+    );
+    expect(screen.queryByRole("menu")).toBeNull();
+    view.rerender(
+      <PanelVisibilityContext.Provider value>
+        <EditorActions {...props} onSaveAll={vi.fn()} dirtyCount={1} />
+      </PanelVisibilityContext.Provider>,
+    );
+    expect(screen.queryByRole("menu")).toBeNull();
   });
 });

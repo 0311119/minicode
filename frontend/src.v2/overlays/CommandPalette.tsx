@@ -23,6 +23,7 @@ import { fileWorkspaceScope } from "../protocol/file-workspace";
 import type { WorkspaceFileSearchTarget } from "../stores/types";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 import "./CommandPalette.css";
+import "./UnifiedSearchDialog.css";
 
 const EMPTY_CONVERSATIONS: never[] = [];
 
@@ -61,9 +62,8 @@ function CommandMenuSurface({ label, close, onKeyDown, children }: {
   children: ReactNode;
 }) {
   const dialogRef = useFocusTrap(true);
-  return <div className="overlay-backdrop" onClick={close} style={{ position: "fixed", inset: 0, background: "var(--backdrop-overlay)",
-    display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "12vh 16px 16px", zIndex: "var(--z-modal)", pointerEvents: "auto" }}>
-    <div ref={dialogRef} className="modal-content command-palette-surface" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
+  return <div className="overlay-backdrop unified-search-backdrop" onClick={close}>
+    <div ref={dialogRef} className="modal-content command-palette-surface unified-search-dialog" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
       onClick={event => event.stopPropagation()} onKeyDown={event => {
         if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.preventDefault(); event.stopPropagation(); close();

@@ -768,4 +768,34 @@ describe("CommandPalette pending user action guard", () => {
       draft: "Keep agent editor draft",
     });
   });
+
+  it("uses the shared unified search container classes without !important layout conflicts", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const commandCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/CommandPalette.css"), "utf8");
+    const unifiedCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/UnifiedSearchDialog.css"), "utf8");
+    const polishCss = readFileSync(resolve(process.cwd(), "src.v2/styles/ui-polish.css"), "utf8");
+    const style = document.createElement("style");
+    style.textContent = `${commandCss}\n${unifiedCss}`;
+    document.head.appendChild(style);
+    const root = document.createElement("div");
+    root.id = "root";
+    document.body.appendChild(root);
+    try {
+      useAppStore.setState({ commandPaletteOpen: true, slashCommands: [] });
+      render(<CommandPalette />, { container: root });
+      const dialog = screen.getByRole("dialog", { name: "命令面板" });
+      expect(dialog.parentElement?.classList.contains("unified-search-backdrop")).toBe(true);
+      expect(dialog.classList.contains("command-palette-surface")).toBe(true);
+      expect(dialog.classList.contains("unified-search-dialog")).toBe(true);
+      expect(getComputedStyle(dialog).borderRadius).toBe("16px");
+      expect(getComputedStyle(dialog).width).toContain("min(48rem");
+      expect(commandCss).not.toMatch(/border-radius:[^;]*!important/);
+      expect(commandCss).not.toMatch(/width:[^;]*!important/);
+      expect(polishCss).not.toContain(".command-palette-surface");
+    } finally {
+      style.remove();
+      root.remove();
+    }
+  });
 });
