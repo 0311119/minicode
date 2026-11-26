@@ -736,3 +736,423 @@ async def test_idle_root_and_child_receive_queued_board_notice_once_on_next_turn
         finally:
             await case.runtime.aclose(release_lease=True)
             await artifacts.aclose()
+
+
+def _board_table_counts(db_path, tree: str) -> dict[str, int]:
+    import sqlite3
+
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as conn:
+        return {
+            table: conn.execute(f"SELECT count(*) FROM {table} WHERE board=?", (tree,)).fetchone()[0]
+            for table in ("channels", "posts", "subscriptions", "subscription_opt_outs", "deleted_boards")
+        }
+
+
+def _make_tree_board_env(tmp_path, *, backend: str, tree: str, run_id: str, runtime: AgentRuntime | None = None):
+    config = AppConfig(
+        llm=LLMSettings(api_key="fixture", provider="custom", model="source-model"),
+        feature_flags=FeatureFlags({"multi_agent_v2": True, "agent_message_board": True}),
+        config_layer_stack=ConfigLayerStack((ConfigLayer(ConfigLayerSource("user"), {
+            "features": {"multi_agent_v2": {"enabled": True, "message_board_in_memory": backend == "in_memory"}}
+        }),)),
+    )
+    config.agent = replace(config.agent, code_mode_only=False)
+    owns_runtime = runtime is None
+    if runtime is None:
+        runtime = AgentRuntime(
+            metrics_file=tmp_path / "metrics.jsonl",
+            swarm_store_dir=tmp_path / "swarm",
+            enable_lease_heartbeat=False,
+        )
+    runtime.start_run(run_id=run_id, conversation_id=tree)
+    runtime.configure_subagent_limit(tree, 4, source_v2=True)
+    registry = ToolRegistry()
+    for tool in message_board_tools():
+        registry.register(tool)
+    snapshot = ModelExecutionSnapshot(config=config, llm=None, provider="custom", model="source-model")
+    policy = effective_toolset_policy(
+        base_policy=None,
+        tool_registry=registry,
+        disabled_tools=set(),
+        requires_explicit_workspace=False,
+        workspace_root=tmp_path,
+        permission_mode="bypass",
+        tool_mode="direct",
+        model_execution=snapshot,
+    )
+    owner = RunContext(agent_runtime=runtime, model_execution=snapshot, multi_agent_version="v2")
+    root = ToolExecutionContext(
+        permission=PermissionContext(mode="bypass"),
+        workspace_root=tmp_path,
+        conversation_id=tree,
+        session_id="clear-session",
+        turn_id=run_id,
+        tool_registry=registry,
+        model_execution=snapshot,
+        run_context=owner,
+        metadata={"run_id": run_id, "turn_id": run_id, "_toolset_policy": policy},
+    )
+    return SimpleNamespace(
+        runtime=runtime,
+        owns_runtime=owns_runtime,
+        registry=registry,
+        config=config,
+        snapshot=snapshot,
+        root=root,
+        path=tmp_path,
+        calls=count(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["local", "in_memory"])
+async def test_conversation_clear_clears_board_without_permanent_tombstone_while_delete_locks_it(
+    tmp_path,
+    monkeypatch,
+    backend: str,
+):
+    from unittest.mock import AsyncMock
+
+    from backend.agent import runtime as runtime_module
+    from backend.llm.base import LLMAdapter
+    from backend.workspace.trust import trust_created_task_directory
+    from backend.ws.handler import WebSocketSession
+    from backend.ws.handlers import conversation as conversation_handlers
+
+    class _NoopLLM(LLMAdapter):
+        async def stream_chat(self, messages, tools=None):
+            if False:
+                yield
+
+        async def simple_chat(self, messages):
+            return ""
+
+    base = tmp_path / f"clear-{backend}"
+    base.mkdir(parents=True, exist_ok=True)
+    trust_created_task_directory(base)
+    session = WebSocketSession(
+        session_id="board-clear-session",
+        websocket=SimpleNamespace(),
+        llm=_NoopLLM(),
+        artifact_store=ArtifactStore(storage_dir=str(base / "artifacts")),
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(PermissionSettings(), base),
+        config=AppConfig(llm=LLMSettings(api_key="fixture")),
+    )
+    conv_a = session.conversation_repo.create_conversation(
+        title="Conversation A",
+        workspace_root=str(base),
+        transcript=[{"id": "u1", "role": "user", "content": "hi"}],
+    )
+    conv_b = session.conversation_repo.create_conversation(
+        title="Conversation B",
+        workspace_root=str(base),
+        transcript=[{"id": "u2", "role": "user", "content": "hi b"}],
+    )
+    session.active_conversation_id = conv_a.id
+    sent_events = []
+    monkeypatch.setattr(session, "send_event", AsyncMock(side_effect=lambda event: sent_events.append(event)))
+    monkeypatch.setattr(session, "send_payload", AsyncMock())
+    monkeypatch.setattr(session.session_lifecycle, "workspace_root_for_conversation", lambda _cid=None: base)
+    monkeypatch.setattr(session.run_manager, "watch_conversation_notifications", lambda _cid: None)
+
+    case_a = _make_tree_board_env(base, backend=backend, tree=conv_a.id, run_id="main-a-1")
+    case_b = _make_tree_board_env(base, backend=backend, tree=conv_b.id, run_id="main-b-1", runtime=case_a.runtime)
+    monkeypatch.setattr(runtime_module, "SWARM_DIR", base / "swarm")
+    monkeypatch.setattr(runtime_module, "default_runtime_if_initialized", lambda: case_a.runtime)
+
+    restarted = None
+    try:
+        # 1. Populate A with channels, subscription opt-out, posts, subagent, and idle unread notice; populate B as control.
+        await call(case_a, "create_channel", {"channel_name": "design", "description": "架构讨论"})
+        await call(case_a, "create_channel", {"channel_name": "opted-out", "subscribe": True})
+        await call(case_a, "unsubscribe", {"channel_name": "opted-out"})
+        worker = case_a.runtime.start_subagent(
+            subagent_id="child-a-worker",
+            parent_run_id="main-a-1",
+            agent_type="general",
+            task_id="worker",
+            agent_path_segment="worker",
+            background=True,
+        )
+        worker_profile = AgentExecutionProfile(
+            delivery="background",
+            message_coordination=True,
+            constrained_async_surface=True,
+        )
+        worker_policy = effective_toolset_policy(
+            base_policy=subagent_toolset_policy(execution_profile=worker_profile),
+            tool_registry=case_a.registry,
+            disabled_tools=set(),
+            requires_explicit_workspace=False,
+            workspace_root=base,
+            permission_mode="bypass",
+            tool_mode="direct",
+            model_execution=case_a.snapshot,
+        )
+        worker_ctx = replace(
+            case_a.root,
+            turn_id=worker.subagent_id,
+            permission=replace(case_a.root.permission, source=f"subagent:{worker.subagent_id}"),
+            metadata={
+                "agent_id": worker.subagent_id,
+                "run_id": worker.subagent_id,
+                "turn_id": worker.subagent_id,
+                "_agent_execution_profile": worker_profile,
+                "_toolset_policy": worker_policy,
+            },
+            run_context=RunContext(
+                agent_runtime=case_a.runtime,
+                model_execution=case_a.snapshot,
+                is_subagent=True,
+                multi_agent_version="v2",
+            ),
+        )
+        case_a.runtime.complete_run("main-a-1", "completed")
+        queued_post = await call(
+            case_a,
+            "post",
+            {"channel_name": "design", "text": "Notice before clear"},
+            context=worker_ctx,
+        )
+        assert case_a.runtime.list_swarm_messages(participant_id="parent", conversation_id=conv_a.id)
+        case_a.runtime.complete_subagent(
+            worker.subagent_id,
+            agent_path=worker.agent_path,
+            mailbox_epoch=worker.mailbox_epoch,
+        )
+
+        await call(case_b, "create_channel", {"channel_name": "design", "description": "B频道保留"})
+        await call(case_b, "post", {"channel_name": "design", "text": "B stay intact"})
+
+        # 2. Run public conversation.clear on A (retains the same conversation ID).
+        handled = await conversation_handlers.handle_conversation_clear(
+            session,
+            {"conversation_id": conv_a.id},
+        )
+        assert handled is True
+        clear_results = [
+            ev for ev in sent_events if getattr(ev, "type", None) == "command.result" and ev.data.get("command") == "clear"
+        ]
+        assert clear_results
+        assert clear_results[-1].data["level"] == "info"
+        assert clear_results[-1].data["message"] == "Conversation history cleared."
+        assert clear_results[-1].data["data"]["conversation_id"] == conv_a.id
+        assert clear_results[-1].data["data"]["cleanup_errors"] == []
+
+        # Old subagent & unconsumed notifications must be gone.
+        assert case_a.runtime.get_subagent(worker.subagent_id) is None
+        assert case_a.runtime.list_swarm_messages(participant_id="parent", conversation_id=conv_a.id) == []
+        assert queued_post["message_id"]
+
+        if backend == "local":
+            assert _board_table_counts(case_a.runtime.message_boards.path, conv_a.id) == {
+                "channels": 0,
+                "posts": 0,
+                "subscriptions": 0,
+                "subscription_opt_outs": 0,
+                "deleted_boards": 0,
+            }
+            assert _board_table_counts(case_a.runtime.message_boards.path, conv_b.id) == {
+                "channels": 1,
+                "posts": 1,
+                "subscriptions": 2,
+                "subscription_opt_outs": 0,
+                "deleted_boards": 0,
+            }
+        else:
+            assert conv_a.id not in case_a.runtime.message_boards.memory
+            assert conv_b.id in case_a.runtime.message_boards.memory
+
+        # 3. Same conversation ID A can immediately use the board again in the next turn.
+        case_a_2 = _make_tree_board_env(
+            base,
+            backend=backend,
+            tree=conv_a.id,
+            run_id="main-a-2",
+            runtime=case_a.runtime,
+        )
+        listed_after_clear = await call(case_a_2, "get_channels", {})
+        assert listed_after_clear == {"results": [], "n_returned": 0, "has_more": False, "next_cursor": None}
+        created_after_clear = await call(
+            case_a_2,
+            "create_channel",
+            {"channel_name": "after-clear", "description": "清晰新板"},
+        )
+        assert created_after_clear["channel_name"] == "after-clear"
+        assert created_after_clear["description"] == "清晰新板"
+        posted_after_clear = await call(
+            case_a_2,
+            "post",
+            {"channel_name": "after-clear", "text": "Clear 后新消息"},
+        )
+        assert posted_after_clear["channel_name"] == "after-clear"
+
+        # B must remain completely isolated and intact.
+        b_channels = await call(case_b, "get_channels", {})
+        assert len(b_channels["results"]) == 1
+        assert b_channels["results"][0]["description"] == "B频道保留"
+        b_posts = await call(case_b, "search_posts", {"channel_name": "design"})
+        assert b_posts["n_returned"] == 1
+        case_a.runtime.complete_run("main-a-2", "completed")
+        case_a.runtime.complete_run("main-b-1", "completed")
+
+        # 4. Simulated cold restart (new PID) preserves new A local board and B, and allows in_memory new board.
+        await case_a.runtime.aclose(release_lease=True)
+        restarted = AgentRuntime(
+            metrics_file=base / "metrics.jsonl",
+            swarm_store_dir=base / "swarm",
+            enable_lease_heartbeat=False,
+        )
+        monkeypatch.setattr(runtime_module, "default_runtime_if_initialized", lambda: restarted)
+        case_a_cold = _make_tree_board_env(base, backend=backend, tree=conv_a.id, run_id="main-a-3", runtime=restarted)
+        case_b_cold = _make_tree_board_env(base, backend=backend, tree=conv_b.id, run_id="main-b-2", runtime=restarted)
+        if backend == "local":
+            cold_channels = await call(case_a_cold, "get_channels", {})
+            assert [c["channel_name"] for c in cold_channels["results"]] == ["after-clear"]
+            assert cold_channels["results"][0]["description"] == "清晰新板"
+            cold_posts = await call(case_a_cold, "search_posts", {"channel_name": "after-clear"})
+            assert cold_posts["n_returned"] == 1
+            await call(case_a_cold, "post", {"channel_name": "after-clear", "text": "Cold follow-up"})
+            b_cold_channels = await call(case_b_cold, "get_channels", {})
+            assert b_cold_channels["results"][0]["description"] == "B频道保留"
+        else:
+            cold_channels = await call(case_a_cold, "get_channels", {})
+            assert cold_channels == {"results": [], "n_returned": 0, "has_more": False, "next_cursor": None}
+            await call(case_a_cold, "create_channel", {"channel_name": "fresh-in-memory"})
+        restarted.complete_run("main-a-3", "completed")
+        restarted.complete_run("main-b-2", "completed")
+
+        # 5. Real delete (_purge_conversation_runtime_state without preserve_message_board) STILL writes tombstone and locks A.
+        _del_counts, del_errors = await conversation_handlers._purge_conversation_runtime_state(session, conv_a.id)
+        assert del_errors == []
+        if backend == "local":
+            assert _board_table_counts(restarted.message_boards.path, conv_a.id) == {
+                "channels": 0,
+                "posts": 0,
+                "subscriptions": 0,
+                "subscription_opt_outs": 0,
+                "deleted_boards": 1,
+            }
+            assert _board_table_counts(restarted.message_boards.path, conv_b.id)["channels"] == 1
+            late_case = _make_tree_board_env(
+                base,
+                backend=backend,
+                tree=conv_a.id,
+                run_id="late-after-delete",
+                runtime=restarted,
+            )
+            for tool_name, tool_args in (
+                ("get_channels", {}),
+                ("create_channel", {"channel_name": "should-fail"}),
+            ):
+                err = await run_tool(ToolCallEvent(f"late-{tool_name}", tool_name, tool_args), late_case.registry, late_case.root)
+                assert err.is_error is True
+                assert "permanently deleted" in err.content
+            assert _board_table_counts(restarted.message_boards.path, conv_a.id)["channels"] == 0
+            restarted.complete_run("late-after-delete", "completed")
+    finally:
+        if restarted is not None:
+            await restarted.aclose(release_lease=True)
+        else:
+            await case_a.runtime.aclose(release_lease=True)
+        await session.session_lifecycle.shutdown(reason="board-clear-test")
+
+
+@pytest.mark.asyncio
+async def test_cold_purge_runtime_distinguishes_clear_and_delete(tmp_path, monkeypatch):
+    from backend.agent import runtime as runtime_module
+    from backend.workspace.trust import trust_created_task_directory
+    from backend.ws.handler import WebSocketSession
+    from backend.ws.handlers import conversation as conversation_handlers
+    from backend.llm.base import LLMAdapter
+
+    class _NoopLLM(LLMAdapter):
+        async def stream_chat(self, messages, tools=None):
+            if False:
+                yield
+
+        async def simple_chat(self, messages):
+            return ""
+
+    base = tmp_path / "cold-purge"
+    base.mkdir(parents=True, exist_ok=True)
+    trust_created_task_directory(base)
+    runtime = AgentRuntime(
+        metrics_file=base / "metrics.jsonl",
+        swarm_store_dir=base / "swarm",
+        enable_lease_heartbeat=False,
+    )
+    clear_tree = "conv-cold-clear"
+    delete_tree = "conv-cold-delete"
+    case_clear = _make_tree_board_env(base, backend="local", tree=clear_tree, run_id="run-clear", runtime=runtime)
+    case_delete = _make_tree_board_env(base, backend="local", tree=delete_tree, run_id="run-delete", runtime=runtime)
+    await call(case_clear, "create_channel", {"channel_name": "c1", "description": "keep reusable"})
+    await call(case_delete, "create_channel", {"channel_name": "d1", "description": "delete permanently"})
+    board_path = runtime.message_boards.path
+    runtime.complete_run("run-clear", "completed")
+    runtime.complete_run("run-delete", "completed")
+    await runtime.aclose(release_lease=True)
+
+    session = WebSocketSession(
+        session_id="cold-session",
+        websocket=SimpleNamespace(),
+        llm=_NoopLLM(),
+        artifact_store=ArtifactStore(storage_dir=str(base / "artifacts")),
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(PermissionSettings(), base),
+        config=AppConfig(llm=LLMSettings(api_key="fixture")),
+    )
+    monkeypatch.setattr(runtime_module, "SWARM_DIR", base / "swarm")
+    monkeypatch.setattr(runtime_module, "default_runtime_if_initialized", lambda: None)
+
+    reopened = None
+    try:
+        _, clear_errors = await conversation_handlers._purge_conversation_runtime_state(
+            session,
+            clear_tree,
+            preserve_message_board=True,
+        )
+        _, delete_errors = await conversation_handlers._purge_conversation_runtime_state(
+            session,
+            delete_tree,
+        )
+        assert clear_errors == [] and delete_errors == []
+        assert _board_table_counts(board_path, clear_tree) == {
+            "channels": 0,
+            "posts": 0,
+            "subscriptions": 0,
+            "subscription_opt_outs": 0,
+            "deleted_boards": 0,
+        }
+        assert _board_table_counts(board_path, delete_tree) == {
+            "channels": 0,
+            "posts": 0,
+            "subscriptions": 0,
+            "subscription_opt_outs": 0,
+            "deleted_boards": 1,
+        }
+
+        reopened = AgentRuntime(
+            metrics_file=base / "metrics.jsonl",
+            swarm_store_dir=base / "swarm",
+            enable_lease_heartbeat=False,
+        )
+        cleared_after = _make_tree_board_env(base, backend="local", tree=clear_tree, run_id="run-clear-2", runtime=reopened)
+        deleted_after = _make_tree_board_env(base, backend="local", tree=delete_tree, run_id="run-delete-2", runtime=reopened)
+        assert (await call(cleared_after, "get_channels", {}))["results"] == []
+        created = await call(cleared_after, "create_channel", {"channel_name": "recreated"})
+        assert created["channel_name"] == "recreated"
+        for tool_name, tool_args in (
+            ("get_channels", {}),
+            ("create_channel", {"channel_name": "blocked"}),
+        ):
+            err = await run_tool(ToolCallEvent(f"cold-{tool_name}", tool_name, tool_args), deleted_after.registry, deleted_after.root)
+            assert err.is_error is True
+            assert "permanently deleted" in err.content
+        reopened.complete_run("run-clear-2", "completed")
+        reopened.complete_run("run-delete-2", "completed")
+    finally:
+        if reopened is not None:
+            await reopened.aclose(release_lease=True)
+        await session.session_lifecycle.shutdown(reason="cold-board-clear-test")

@@ -177,7 +177,7 @@ class RemoteAgentMessageBoard:
         dumped = result.model_dump(mode="json")
         if method == "create_channel" and dumped.get("description") is None:
             dumped.pop("description", None)
-        elif method == "get_channels":
+        elif method == "list_channels":
             for item in dumped.get("results") or ():
                 if isinstance(item, dict) and item.get("description") is None:
                     item.pop("description", None)

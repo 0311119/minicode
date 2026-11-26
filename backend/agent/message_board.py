@@ -200,14 +200,15 @@ class MessageBoards:
         )
         return True
 
-    def delete_tree(self, tree: str) -> None:
+    def delete_tree(self, tree: str, *, permanent: bool = True) -> None:
         database = self.memory.pop(tree, None)
         if database is not None:
             database.close()
         if self.local is not None or self.path.exists():
             database = self.open(tree, "local")
             with database.transaction(write=True) as db:
-                db.execute("INSERT OR IGNORE INTO deleted_boards(board) VALUES(?)", (tree,))
+                if permanent:
+                    db.execute("INSERT OR IGNORE INTO deleted_boards(board) VALUES(?)", (tree,))
                 for table in ("channels", "posts", "subscriptions", "subscription_opt_outs"):
                     db.execute(f"DELETE FROM {table} WHERE board=?", (tree,))
 

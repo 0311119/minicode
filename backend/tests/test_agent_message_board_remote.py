@@ -4,7 +4,9 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
+import inspect
 import json
+import time
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -125,7 +127,11 @@ class LoopbackBoard:
                     eof.cancel()
                     await asyncio.gather(eof, return_exceptions=True)
             else:
-                status, value = self.handler(request)
+                handled = self.handler(request)
+                if inspect.isawaitable(handled):
+                    status, value = await handled
+                else:
+                    status, value = handled
                 payload = encode(value).encode() if value is not None else b""
                 writer.write(f"HTTP/1.1 {status} Response\r\ncontent-type: application/json\r\ncontent-length: {len(payload)}\r\nconnection: close\r\n\r\n".encode() + payload)
                 await writer.drain()
@@ -574,3 +580,310 @@ async def test_unconfigured_or_disabled_receivers_do_not_read_credentials_or_ope
         assert not case.runtime.message_boards.remote_receivers
     finally:
         await close_case(case)
+
+
+@pytest.mark.asyncio
+async def test_remote_get_channels_omits_absent_description_while_preserving_empty_and_nonempty_values(tmp_path):
+    async with service() as server:
+        boards: dict[str, list[dict]] = {}
+
+        def handler(request):
+            parts = request["path"].split("/")
+            bid = parts[parts.index("boards") + 1]
+            channels = boards.setdefault(bid, [])
+            method = request["json"]["method"]
+            params = request["json"]["params"]
+            if method == "create_channel":
+                summary = {
+                    "channel_name": params["channel_name"],
+                    "created_at": NOW,
+                    "created_by": "/root",
+                    "message_count": 0,
+                    "last_message_id": None,
+                }
+                if "description" in params:
+                    summary["description"] = params["description"]
+                channels.append(summary)
+                return 200, summary
+            if method == "list_channels":
+                query = (params.get("query") or "").casefold()
+                filtered = [item for item in channels if query in item["channel_name"].casefold()]
+                if params.get("direction") == "NewestFirst":
+                    filtered = list(reversed(filtered))
+                page = params.get("page") or {}
+                offset = int(page["cursor"]) if page.get("cursor") is not None else 0
+                limit = int(page.get("limit") or 20)
+                chunk = filtered[offset:offset + limit]
+                next_cursor = str(offset + len(chunk)) if offset + len(chunk) < len(filtered) else None
+                return 200, {"results": chunk, "next_cursor": next_cursor}
+            raise AssertionError(method)
+
+        server.handler = handler
+        case_a = remote_case(tmp_path / "a", server.url)
+        case_b = remote_case(tmp_path / "b", server.url)
+        case_b.runtime.start_run(run_id="main-b", conversation_id="tree-thread-b")
+        context_b = replace(
+            case_b.root,
+            conversation_id="tree-thread-b",
+            turn_id="main-b",
+            metadata={**case_b.root.metadata, "run_id": "main-b", "turn_id": "main-b"},
+        )
+        try:
+            async def exec_tool(case, name, args, call_id, ctx=None):
+                res = await run_tool(ToolCallEvent(call_id, name, args), case.registry, ctx or case.root)
+                assert not res.is_error, res.content
+                return json.loads(res.content)
+
+            created_legacy = await exec_tool(case_a, "create_channel", {"channel_name": "legacy"}, "create-legacy")
+            created_empty = await exec_tool(case_a, "create_channel", {"channel_name": "empty", "description": ""}, "create-empty")
+            created_described = await exec_tool(case_a, "create_channel", {"channel_name": "described", "description": "架构同步"}, "create-described")
+            await exec_tool(case_b, "create_channel", {"channel_name": "legacy", "description": "B频道"}, "b-create", ctx=context_b)
+
+            assert "description" not in created_legacy and created_legacy["last_message_id"] is None
+            assert created_empty["description"] == ""
+            assert created_described["description"] == "架构同步"
+
+            listed_all = await exec_tool(case_a, "get_channels", {}, "list-all")
+            by_name = {item["channel_name"]: item for item in listed_all["results"]}
+            assert set(by_name) == {"legacy", "empty", "described"}
+            assert "description" not in by_name["legacy"]
+            assert by_name["legacy"]["last_message_id"] is None
+            assert by_name["empty"]["description"] == ""
+            assert by_name["described"]["description"] == "架构同步"
+
+            filtered = await exec_tool(case_a, "get_channels", {"query": "leg"}, "list-filtered")
+            assert len(filtered["results"]) == 1 and "description" not in filtered["results"][0]
+
+            page1 = await exec_tool(case_a, "get_channels", {"limit": 2, "recent_first": False}, "list-p1")
+            page2 = await exec_tool(case_a, "get_channels", {"limit": 2, "recent_first": False, "cursor": page1["next_cursor"]}, "list-p2")
+            paged = {item["channel_name"]: item for item in page1["results"] + page2["results"]}
+            assert "description" not in paged["legacy"]
+            assert paged["empty"]["description"] == ""
+            assert paged["described"]["description"] == "架构同步"
+
+            list_b = await exec_tool(case_b, "get_channels", {}, "b-list", ctx=context_b)
+            assert [item["channel_name"] for item in list_b["results"]] == ["legacy"]
+            assert list_b["results"][0]["description"] == "B频道"
+
+            # Simulated cold restart: new context & new RemoteAgentMessageBoard client against same tree.
+            restarted = remote_case(tmp_path / "cold", server.url)
+            try:
+                cold_list = await exec_tool(restarted, "get_channels", {}, "cold-list")
+                cold_by_name = {item["channel_name"]: item for item in cold_list["results"]}
+                assert "description" not in cold_by_name["legacy"]
+                assert cold_by_name["empty"]["description"] == ""
+                assert cold_by_name["described"]["description"] == "架构同步"
+            finally:
+                await close_case(restarted)
+        finally:
+            case_b.runtime.complete_run("main-b", "completed")
+            await close_case(case_a)
+            await close_case(case_b)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "tool_name,tool_args,method_name",
+    [
+        ("post", {"new_channel_name": "design", "text": "stalled-post"}, "post"),
+        ("create_channel", {"channel_name": "stalled-chan"}, "create_channel"),
+        ("subscribe", {"channel_name": "design"}, "set_subscription"),
+        ("get_channels", {}, "list_channels"),
+        ("read_post", {"message_id": MESSAGE}, "read_post"),
+    ],
+)
+async def test_remote_board_stop_cancels_in_flight_http_and_releases_query_claim_before_timeout(
+    tmp_path,
+    tool_name: str,
+    tool_args: dict,
+    method_name: str,
+):
+    from backend.agent.conversation_query_guard import conversation_query_guards
+    from backend.agent.history_store import ConversationHistory
+    from backend.agent.message_board import AgentMessageBoard
+    from backend.llm.base import LLMMessage
+
+    async with service() as server:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        hold_method = True
+        recorded_calls = []
+
+        async def handler(request):
+            req_method = request["json"]["method"]
+            recorded_calls.append(req_method)
+            if hold_method and req_method == method_name:
+                entered.set()
+                try:
+                    await asyncio.wait_for(release.wait(), timeout=20.0)
+                except asyncio.TimeoutError:
+                    return 504, {"code": "timeout", "message": "server timed out"}
+            return server.default_reply(request)
+
+        server.handler = handler
+        case = remote_case(tmp_path, server.url, active=True)
+        other_case = remote_case(tmp_path / "other", server.url)
+        other_case.runtime.start_run(run_id="main-other", conversation_id="tree-other")
+        other_ctx = replace(
+            other_case.root,
+            conversation_id="tree-other",
+            turn_id="main-other",
+            metadata={**other_case.root.metadata, "run_id": "main-other", "turn_id": "main-other"},
+        )
+        guards = conversation_query_guards()
+        claim = guards.try_start("tree-thread", owner_id="stop-turn-1")
+        assert claim is not None
+        waiters: set[asyncio.Task] = set()
+        try:
+            in_flight = asyncio.create_task(
+                run_tool(ToolCallEvent("call-stalled", tool_name, tool_args), case.registry, case.root)
+            )
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+
+            started_cancel = time.monotonic()
+            in_flight.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(in_flight, timeout=2.0)
+            elapsed = time.monotonic() - started_cancel
+            assert elapsed < 2.0
+
+            # No retained shield task blocking claim release; receipt proves requested/completed cancellation.
+            assert not case.root.run_context.lifecycle_cleanup_tasks
+            receipt = next(
+                r for k, r in case.root.run_context.lifecycle_cleanup_receipts.items()
+                if k.startswith(f"message-board:{tool_name}:")
+            )
+            assert receipt["requested"] is True
+            assert receipt["acknowledged"] is True
+            assert receipt["completed"] is True
+            assert receipt["timed_out"] is False
+            assert receipt["pending"] == 0
+
+            # No retry / duplicate post was issued.
+            assert recorded_calls.count(method_name) == 1
+
+            # Query claim releases promptly without waiting for the 30s remote HTTP timeout.
+            released_signal = []
+            guards.end_after_cleanup(
+                claim,
+                tasks=case.root.run_context.lifecycle_cleanup_tasks,
+                waiters=waiters,
+                on_released=lambda: released_signal.append(True),
+            )
+            claim = None
+            assert guards.active_claim("tree-thread") is None
+
+            # Next turn on the same conversation ID is immediately admitted and succeeds.
+            hold_method = False
+            next_claim = guards.try_start("tree-thread", owner_id="next-turn-2")
+            assert next_claim is not None
+            try:
+                follow_up = await run_tool(
+                    ToolCallEvent("call-next", "post", {"new_channel_name": "design", "text": "after-stop"}),
+                    case.registry,
+                    case.root,
+                )
+                assert not follow_up.is_error, follow_up.content
+                assert json.loads(follow_up.content)["message_id"] == MESSAGE
+
+                # Unrelated conversation B operates independently without interference.
+                b_res = await run_tool(
+                    ToolCallEvent("call-other", "get_channels", {}),
+                    other_case.registry,
+                    other_ctx,
+                )
+                assert not b_res.is_error, b_res.content
+            finally:
+                guards.end(next_claim)
+
+            # History repair preserves "the execution outcome is unknown." for the cancelled tool call.
+            history = ConversationHistory()
+            history.append(
+                LLMMessage(
+                    role="assistant",
+                    content="",
+                    tool_calls=[ToolCallEvent("call-stalled", tool_name, tool_args)],
+                )
+            )
+            inserted = history.repair()
+            assert inserted == 1
+            assert history.messages[-1].is_error is True
+            assert "the execution outcome is unknown." in history.messages[-1].content
+
+            # Uncancelled remote write positive control (release server after delay -> completes normally).
+            release.clear()
+            hold_method = True
+            entered.clear()
+            completed_task = asyncio.create_task(
+                run_tool(ToolCallEvent("call-ok", tool_name, tool_args), case.registry, case.root)
+            )
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            release.set()
+            ok_result = await asyncio.wait_for(completed_task, timeout=2.0)
+            assert not ok_result.is_error, ok_result.content
+        finally:
+            release.set()
+            if claim is not None:
+                guards.end(claim)
+            await asyncio.gather(*tuple(waiters), return_exceptions=True)
+            other_case.runtime.complete_run("main-other", "completed")
+            await close_case(case)
+            await close_case(other_case)
+
+    # Local write cancellation retains lifecycle protection so atomic DB commits are never orphaned.
+    local_case = make_case(tmp_path / "local-guard", backend="local")
+    orig_run = AgentMessageBoard.run
+    entered_local = asyncio.Event()
+    release_local = asyncio.Event()
+
+    async def delayed_local_run(self, name, args, **kwargs):
+        entered_local.set()
+        await release_local.wait()
+        return await orig_run(self, name, args, **kwargs)
+
+    from pytest import MonkeyPatch
+
+    mp = MonkeyPatch()
+    mp.setattr(AgentMessageBoard, "run", delayed_local_run)
+    try:
+        local_task = asyncio.create_task(
+            run_tool(
+                ToolCallEvent("local-post", "post", {"new_channel_name": "design", "text": "local write"}),
+                local_case.registry,
+                local_case.root,
+            )
+        )
+        await asyncio.wait_for(entered_local.wait(), timeout=2.0)
+        local_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await local_task
+        assert len(local_case.root.run_context.lifecycle_cleanup_tasks) == 1
+        release_local.set()
+        await asyncio.gather(*tuple(local_case.root.run_context.lifecycle_cleanup_tasks), return_exceptions=True)
+        local_case.runtime.complete_run("main-a", "completed")
+    finally:
+        mp.undo()
+        await local_case.runtime.aclose(release_lease=True)
+
+
+@pytest.mark.asyncio
+async def test_remote_sse_handshake_stop_closes_connection_without_cross_turn_leak(tmp_path):
+    async with service() as server:
+        server.send_ready = False
+        case = remote_case(tmp_path, server.url, active=True)
+        try:
+            startup = asyncio.create_task(start_remote_board_notifications(case.root))
+            async with asyncio.timeout(2):
+                while not server.requests:
+                    await asyncio.sleep(0.01)
+            startup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(startup, timeout=2.0)
+            case.kernel.complete_run_record("cancelled")
+            key = ("tree-thread", "/root")
+            assert key not in case.runtime.message_boards.remote_receivers
+            await asyncio.wait_for(server.disconnected.wait(), timeout=2.0)
+            assert not case.root.run_context.turn_input_queue.has_message_board_notifications()
+            assert len(server.requests) == 1
+        finally:
+            await close_case(case)

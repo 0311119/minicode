@@ -4114,8 +4114,13 @@ class AgentRuntime:
         self.write_metric("swarm_team_deleted", team.to_dict())
         return team
 
-    def purge_conversation(self, conversation_id: str) -> dict[str, Any]:
-        """Forget all durable and process-local agent state for a deleted chat."""
+    def purge_conversation(
+        self,
+        conversation_id: str,
+        *,
+        permanent_message_board_delete: bool = True,
+    ) -> dict[str, Any]:
+        """Forget all durable and process-local agent state for a cleared or deleted chat."""
         owner = str(conversation_id or "").strip()
         if not owner:
             return {}
@@ -4203,7 +4208,7 @@ class AgentRuntime:
                 {"conversation_id": owner, "cleanup_errors": removed["cleanup_errors"]},
             )
             return removed
-        self.message_boards.delete_tree(owner)
+        self.message_boards.delete_tree(owner, permanent=permanent_message_board_delete)
         self._registry.discard_nickname_pool(owner)
         run_ids = memory_run_ids | {str(value) for value in removed.get("run_ids", [])}
         subagent_ids = memory_subagent_ids | {str(value) for value in removed.get("subagent_ids", [])}
@@ -4528,8 +4533,12 @@ def default_runtime_if_initialized() -> AgentRuntime | None:
     return runtime if runtime is not None and not runtime._lease_lost else None
 
 
-def purge_persisted_conversation_runtime(conversation_id: str) -> dict[str, Any]:
-    """Purge a deleted conversation without hydrating the process runtime.
+def purge_persisted_conversation_runtime(
+    conversation_id: str,
+    *,
+    permanent_message_board_delete: bool = True,
+) -> dict[str, Any]:
+    """Purge a cleared or deleted conversation without hydrating the process runtime.
 
     A session with no agent turn has no process-local runtime tasks to update,
     yet hard deletion still has to remove durable run, swarm, journal and
@@ -4566,7 +4575,7 @@ def purge_persisted_conversation_runtime(conversation_id: str) -> dict[str, Any]
 
         boards = MessageBoards(runtime_state_root_for_store(SWARM_DIR, explicit=SWARM_DIR != _DEFAULT_SWARM_DIR))
         try:
-            boards.delete_tree(owner)
+            boards.delete_tree(owner, permanent=permanent_message_board_delete)
         finally:
             boards.close()
     return removed

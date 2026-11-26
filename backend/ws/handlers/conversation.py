@@ -365,6 +365,8 @@ async def _close_conversation_mcp_apps(
 async def _purge_conversation_runtime_state(
     session: "WebSocketSession",
     conversation_id: str,
+    *,
+    preserve_message_board: bool = False,
 ) -> tuple[dict[str, int], list[str]]:
     """Remove non-transcript state only after every writer has stopped."""
     owner = str(conversation_id or "").strip()
@@ -481,7 +483,15 @@ async def _purge_conversation_runtime_state(
             delete_client_results_for_conversation(client_queue.path.parent, conversation_id)))
     runtime = default_runtime_if_initialized()
     if runtime is None:
-        cleanup_actions.append(("agent_runtime", purge_persisted_conversation_runtime))
+        if preserve_message_board:
+            cleanup_actions.append((
+                "agent_runtime",
+                lambda cid: purge_persisted_conversation_runtime(
+                    cid, permanent_message_board_delete=False
+                ),
+            ))
+        else:
+            cleanup_actions.append(("agent_runtime", purge_persisted_conversation_runtime))
 
     cleanup_task = asyncio.ensure_future(asyncio.gather(
         *(asyncio.to_thread(action, owner) for _, action in cleanup_actions),
@@ -521,7 +531,14 @@ async def _purge_conversation_runtime_state(
 
     if runtime is not None:
         try:
-            runtime_records = await to_thread_cancel_safe(runtime.purge_conversation, owner)
+            if preserve_message_board:
+                runtime_records = await to_thread_cancel_safe(
+                    runtime.purge_conversation,
+                    owner,
+                    permanent_message_board_delete=False,
+                )
+            else:
+                runtime_records = await to_thread_cancel_safe(runtime.purge_conversation, owner)
         except Exception as exc:
             logger.warning("Failed to purge agent runtime for %s: %s", owner, exc)
             errors.append("agent_runtime")
@@ -3294,6 +3311,7 @@ async def handle_conversation_clear(session: "WebSocketSession", data: dict[str,
             _counts, runtime_errors = await _purge_conversation_runtime_state(
                 owner_session,
                 request.conversation_id,
+                preserve_message_board=True,
             )
             cleanup_errors.extend(
                 f"{owner_session.session_id}:{error}" for error in runtime_errors
