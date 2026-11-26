@@ -38,6 +38,7 @@ from backend.async_cleanup import (
 )
 from backend.conversations.repository import CONVERSATION_DATA_DIR
 from backend.ws.durable_user_queue import DurableUserMessageQueue
+from backend.ws.session_key import is_valid_session_storage_key
 from backend.ws.turn_wait_state import TurnWaitState
 
 logger = logging.getLogger(__name__)
@@ -173,7 +174,14 @@ class SessionRunManager:
 
     def _migrate_legacy_user_queues(self) -> None:
         for path in sorted(self._legacy_queue_paths):
-            legacy = self._durable_client_commands if path == self._durable_client_commands.path else DurableUserMessageQueue(session_id=path.stem, root_dir=path.parent)
+            is_current = self._durable_client_commands is not None and path == self._durable_client_commands.path
+            if not is_current and not is_valid_session_storage_key(path.stem):
+                continue
+            legacy = (
+                self._durable_client_commands
+                if is_current
+                else DurableUserMessageQueue(session_id=path.stem, root_dir=path.parent, storage_key=path.stem)
+            )
             try:
                 transferred = legacy.migrate_user_messages_to(self._durable_queue)
             finally:

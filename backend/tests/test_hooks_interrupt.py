@@ -221,6 +221,12 @@ async def test_actual_terminal_commits_transcript_before_interrupt_and_publishes
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status,reason,cancel_reason,subagent,expected", [
     ("cancelled", "interrupted", "user_interrupted", False, 1),
+    ("cancelled", "user_interrupted", "user_interrupted", False, 1),
+    ("cancelled", "user_interrupted", "", False, 1),
+    ("cancelled", "user_interrupted", "app_shutdown", False, 0),
+    ("cancelled", "user_interrupted", "user_regenerated", False, 0),
+    ("cancelled", "user_interrupted", "parent_cancelled", False, 0),
+    ("cancelled", "user_interrupted", "user_interrupted", True, 0),
     ("cancelled", "interrupted", "app_shutdown", False, 0),
     ("cancelled", "max_turn_seconds", "", False, 0),
     ("cancelled", "interrupted", "user_interrupted", True, 0),
@@ -246,3 +252,169 @@ async def test_interrupt_only_runs_for_root_turn_interruption_and_cannot_veto_te
         assert any("MCP hook timed out" in event.data.get("content", "") for event in result.evidence_events)
         item = next(event.data for event in result.evidence_events if event.type == "agent.item")
         assert item["status"] == "failed" and "runtime_error" in item["content"]
+
+
+@pytest.mark.asyncio
+async def test_query_engine_user_stop_during_blocked_tool_hook_runs_trusted_interrupt_observer_once(tmp_path):
+    from contextlib import aclosing
+    from backend.agent.loop import AgentLoopSessionContext
+    from backend.agent.query_engine import AgentSession, QuerySubmission
+    from backend.artifact.store import ArtifactStore
+    from backend.config import AgentSettings, PermissionSettings, TokenBudget
+    from backend.permissions.checker import PermissionChecker
+    from backend.tools.registry import ToolRegistry
+
+    pre_ready = tmp_path / "pre_ready.txt"
+    interrupt_capture = tmp_path / "interrupt_capture.json"
+    pre_script = tmp_path / "blocking_pre_hook.py"
+    pre_script.write_text(
+        "import pathlib, sys, time\n"
+        f"pathlib.Path({str(pre_ready)!r}).write_text('ready', encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    interrupt_script = tmp_path / "interrupt_observer.py"
+    interrupt_script.write_text(
+        "import json, pathlib, sys\n"
+        "raw = sys.stdin.read()\n"
+        "data = json.loads(raw)\n"
+        "transcript = pathlib.Path(data['transcript_path']).read_text(encoding='utf-8') if data.get('transcript_path') else ''\n"
+        f"pathlib.Path({str(interrupt_capture)!r}).write_text(json.dumps({{'stdin': data, 'committed': 'runtime_terminal_committed' in transcript}}), encoding='utf-8')\n"
+        "print(json.dumps({'systemMessage': 'R51_INTERRUPT_OBSERVER'}))\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        pre_cmd, interrupt_cmd, shell = (
+            f"& {quote(sys.executable)} {quote(pre_script)}",
+            f"& {quote(sys.executable)} {quote(interrupt_script)}",
+            "powershell",
+        )
+    else:
+        pre_cmd, interrupt_cmd, shell = (
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(pre_script))}",
+            f"{shlex.quote(sys.executable)} {shlex.quote(str(interrupt_script))}",
+            "bash",
+        )
+
+    async def run_case(*, cancel_reason: str, is_subagent: bool) -> list[AgentEvent]:
+        if pre_ready.exists():
+            pre_ready.unlink()
+        if interrupt_capture.exists():
+            interrupt_capture.unlink()
+        settings = {
+            "hooks": {
+                "pre_tool_use": [{"matcher": "*", "hooks": [{"type": "command", "command": pre_cmd, "shell": shell, "timeout": 30}]}],
+                "interrupt": [{"matcher": "", "hooks": [{"type": "command", "command": interrupt_cmd, "shell": shell, "timeout": 3}]}],
+            }
+        }
+        manager = HookManager.from_settings(settings, workspace_root=tmp_path)
+        manager.scope_id = "conv-interrupt"
+        cancel_event = asyncio.Event()
+        runtime = AgentRuntime(
+            metrics_file=tmp_path / f"metrics-{cancel_reason}-{is_subagent}.jsonl",
+            swarm_store_dir=tmp_path / f"swarm-{cancel_reason}-{is_subagent}",
+            enable_lease_heartbeat=False,
+        )
+        journal = runtime.execution_journal(
+            execution_journal_owner("conversation", f"interrupt-{cancel_reason}-{is_subagent}", "conv-interrupt")
+        )
+        run_ctx = RunContext(
+            hook_manager=manager,
+            is_subagent=is_subagent,
+            agent_runtime=runtime,
+            execution_journal=journal,
+        )
+        run_ctx.model_execution = SimpleNamespace(
+            model="r51-model",
+            config=SimpleNamespace(developer_instructions=None, config_layer_stack=None),
+        )
+        tool_ctx = ToolExecutionContext(
+            permission=PermissionContext(approval_policy="never"),
+            run_context=run_ctx,
+            session_id="session-stop",
+            conversation_id="conv-interrupt",
+            turn_id="turn-stop",
+            metadata={"run_id": f"run-{cancel_reason}-{is_subagent}"},
+            cancel_event=cancel_event,
+            workspace_root=tmp_path,
+        )
+        manager.bind_runtime(llm=None, tool_registry=None, tool_context=tool_ctx)
+        emitted: list[AgentEvent] = []
+
+        async def blocked_hook_runner(**_kwargs):
+            await manager.run_pre_tool("read_file", {"file_path": "proof.txt"}, tool_call_id="tool-stop", session_id="conv-interrupt")
+            yield AgentEvent.done(status="completed")
+
+        submission = QuerySubmission(
+            user_message="stop while pre-tool hook blocks",
+            session=AgentSession(
+                llm=object(),
+                tool_registry=ToolRegistry(),
+                artifact_store=ArtifactStore(storage_dir=tmp_path / f"artifacts-{cancel_reason}-{is_subagent}"),
+                permission_checker=PermissionChecker(PermissionSettings(), tmp_path),
+                agent_settings=AgentSettings(max_iterations=1),
+                token_budget=TokenBudget(),
+                context_builder=ContextBuilder(conversation_id="conv-interrupt", workspace_root=tmp_path),
+                hook_manager=manager,
+            ),
+            state=AgentState(user_message="stop while pre-tool hook blocks", conversation_id="conv-interrupt", max_iterations=1),
+            runtime=AgentLoopSessionContext(
+                session_id="session-stop",
+                workspace_root=tmp_path,
+                cancel_event=cancel_event,
+                metadata={"run_id": f"run-{cancel_reason}-{is_subagent}", "turn_id": "turn-stop"},
+                run_context=run_ctx,
+            ),
+        )
+
+        async def drive():
+            async with aclosing(QueryEngine(runner=blocked_hook_runner).submit(submission)) as stream:
+                async for event in stream:
+                    emitted.append(event)
+
+        task = asyncio.create_task(drive())
+        try:
+            async with asyncio.timeout(5):
+                while not pre_ready.exists():
+                    assert not task.done(), "runner terminated before PreToolUse hook started"
+                    await asyncio.sleep(0.02)
+            run_ctx.cancel_reason = cancel_reason
+            cancel_event.set()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            runtime.close(release_lease=True)
+        return emitted
+
+    # Real user Stop executes trusted Interrupt observer once after terminal journal commit, before done.
+    user_events = await run_case(cancel_reason="user_interrupted", is_subagent=False)
+    assert interrupt_capture.exists()
+    captured = json.loads(interrupt_capture.read_text(encoding="utf-8"))
+    assert captured["committed"] is True
+    assert captured["stdin"]["hook_event_name"] == "Interrupt"
+    assert captured["stdin"]["session_id"] == "conv-interrupt"
+    assert captured["stdin"]["turn_id"] == "turn-stop"
+    assert captured["stdin"]["model"] == "r51-model"
+    assert captured["stdin"]["permission_mode"] == "bypassPermissions"
+    assert captured["stdin"]["cwd"] == str(tmp_path)
+    assert captured["stdin"]["transcript_path"]
+
+    types = [ev.type for ev in user_events]
+    assert "system_notice" in types and "done" in types
+    notice = next(ev for ev in user_events if ev.type == "system_notice")
+    item = next(ev for ev in user_events if ev.type == "agent.item")
+    done_ev = next(ev for ev in user_events if ev.type == "done")
+    assert notice.data["content"] == "R51_INTERRUPT_OBSERVER"
+    assert notice.data["hook_event_name"] == "Interrupt"
+    assert item.data["kind"] == "hook_response"
+    assert done_ev.data["status"] == "cancelled" and done_ev.data["reason"] == "user_interrupted"
+    assert types.index("system_notice") < types.index("done")
+    assert types.index("agent.item") < types.index("done")
+
+    # App shutdown / suspension and subagent cancellation must not execute Interrupt observer.
+    await run_case(cancel_reason="app_shutdown", is_subagent=False)
+    assert not interrupt_capture.exists()
+    await run_case(cancel_reason="user_interrupted", is_subagent=True)
+    assert not interrupt_capture.exists()

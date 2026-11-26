@@ -31,6 +31,7 @@ from backend.agent.message import UserCommand
 from backend.agent.turn_input import RealtimeDelegationCommand, ScheduledInputCommand
 from backend.atomic_io import atomic_write_text, canonical_file_path_key, file_mutation_locks
 from backend.ws.client_command_log import CLIENT_COMMAND_DEDUP_MAX_AGE_SECONDS, RECENT_CLIENT_COMMAND_IDS_MAX, _clean_command_id
+from backend.ws.session_key import is_valid_session_storage_key, session_storage_key
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,7 @@ _OWNER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
 
 
 def _safe(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value or "")).strip("_") or "session"
+    return session_storage_key(value)
 
 
 def _queue_locked(method):
@@ -85,8 +86,20 @@ class DurableUserMessageQueue:
     def queue_key_for_session(session_id: str) -> str:
         return _safe(session_id)
 
-    def __init__(self, *, session_id: str, root_dir: Path, shared_inputs: bool = False) -> None:
-        self._session_key = self.queue_key_for_session(session_id)
+    def __init__(
+        self,
+        *,
+        session_id: str,
+        root_dir: Path,
+        shared_inputs: bool = False,
+        storage_key: str | None = None,
+    ) -> None:
+        if storage_key is not None:
+            if not is_valid_session_storage_key(storage_key):
+                raise ValueError("Invalid session storage key")
+            self._session_key = storage_key
+        else:
+            self._session_key = self.queue_key_for_session(session_id)
         self._shared_inputs = shared_inputs
         self.path = Path(root_dir) / f"{self._session_key}.json"
         self._cancelled_receipt_dir = Path(root_dir) / "cancelled-inputs" / self._session_key
@@ -357,7 +370,7 @@ class DurableUserMessageQueue:
     def _cancelled_receipt_path(self, command_id: str, client_queue_key: str = "") -> Path:
         filename = hashlib.sha256(command_id.encode("utf-8")).hexdigest()
         if self._shared_inputs and client_queue_key:
-            if _safe(client_queue_key) != client_queue_key:
+            if not is_valid_session_storage_key(client_queue_key):
                 raise ValueError("A Stop receipt has an invalid original window identity")
             return self._cancelled_receipt_dir / client_queue_key / f"{filename}.json"
         return self._cancelled_receipt_dir / f"{filename}.json"

@@ -16,12 +16,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from backend.atomic_io import atomic_write_text, canonical_file_path_key, file_mutation_locks
+from backend.ws.session_key import is_valid_session_storage_key, session_storage_key
 
 logger = logging.getLogger(__name__)
 
 
 def _safe(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]+", "_", str(value or "")).strip("_") or "session"
+    return session_storage_key(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -40,8 +41,14 @@ class ForkRecord:
 
 
 class ForkRegistry:
-    def __init__(self, *, session_id: str, root_dir: Path) -> None:
-        self.path = Path(root_dir) / f"{_safe(session_id)}.json"
+    def __init__(self, *, session_id: str, root_dir: Path, storage_key: str | None = None) -> None:
+        if storage_key is not None:
+            if not is_valid_session_storage_key(storage_key):
+                raise ValueError("Invalid fork registry storage key")
+            safe_key = storage_key
+        else:
+            safe_key = _safe(session_id)
+        self.path = Path(root_dir) / f"{safe_key}.json"
         self._records: dict[str, ForkRecord] = {}
         self._load()
 

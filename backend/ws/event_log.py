@@ -18,6 +18,7 @@ from backend.secret_redaction import (
     redact_json_secrets,
     redact_secrets,
 )
+from backend.ws.session_key import is_valid_session_storage_key, session_storage_key
 from filelock import FileLock
 
 logger = logging.getLogger(__name__)
@@ -298,10 +299,15 @@ class ReplayLogReadStatus:
 class WebSocketReplayEventStore:
     """Small JSONL-backed replay log for conversation-scoped websocket events."""
 
-    def __init__(self, *, session_id: str, root_dir: Path) -> None:
+    def __init__(self, *, session_id: str, root_dir: Path, storage_key: str | None = None) -> None:
         self.session_id = session_id
         self.root_dir = Path(root_dir)
-        safe_session_id = re.sub(r"[^A-Za-z0-9_-]+", "_", session_id).strip("_") or "session"
+        if storage_key is not None:
+            if not is_valid_session_storage_key(storage_key):
+                raise ValueError("Invalid replay storage key")
+            safe_session_id = storage_key
+        else:
+            safe_session_id = session_storage_key(session_id)
         self.path = self.root_dir / f"{safe_session_id}.jsonl"
         self._lock = _path_lock(self.path)
         self._file_lock = _process_lock(self.path)
@@ -499,7 +505,9 @@ def delete_replay_events_for_conversation(
     for path in root.glob("*.jsonl"):
         if path.resolve(strict=False) in excluded:
             continue
-        store = WebSocketReplayEventStore(session_id=path.stem, root_dir=root)
+        if not is_valid_session_storage_key(path.stem):
+            continue
+        store = WebSocketReplayEventStore(session_id=path.stem, root_dir=root, storage_key=path.stem)
         try:
             removed += store.delete_for_conversation(owner)
         except OSError as exc:

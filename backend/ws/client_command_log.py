@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.atomic_io import atomic_write_text, canonical_file_path_key
+from backend.ws.session_key import is_valid_session_storage_key, session_storage_key
 from filelock import FileLock
 
 logger = logging.getLogger(__name__)
@@ -46,10 +47,15 @@ class ClientCommandDedupStore:
     re-run obvious side effects after a reconnect/backend refresh.
     """
 
-    def __init__(self, *, session_id: str, root_dir: Path) -> None:
+    def __init__(self, *, session_id: str, root_dir: Path, storage_key: str | None = None) -> None:
         self.session_id = session_id
         self.root_dir = Path(root_dir)
-        safe_session_id = re.sub(r"[^A-Za-z0-9_-]+", "_", session_id).strip("_") or "session"
+        if storage_key is not None:
+            if not is_valid_session_storage_key(storage_key):
+                raise ValueError("Invalid client command storage key")
+            safe_session_id = storage_key
+        else:
+            safe_session_id = session_storage_key(session_id)
         self.path = self.root_dir / f"{safe_session_id}.jsonl"
         self._lock = _path_lock(self.path)
         self._file_lock = _process_lock(self.path)

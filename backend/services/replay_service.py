@@ -6,8 +6,9 @@ from typing import Any
 
 from backend.conversations.repository import CONVERSATION_DATA_DIR
 from backend.ws.event_log import WebSocketReplayEventStore
+from backend.ws.session_key import SESSION_ID_PATTERN
 
-SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+SESSION_ID_RE = SESSION_ID_PATTERN
 DEFAULT_REPLAY_LIMIT = 500
 MAX_REPLAY_LIMIT = 5_000
 

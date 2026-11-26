@@ -285,7 +285,8 @@ class QueryTerminalTransaction:
             )
 
         if (
-            status == "cancelled" and reason == "interrupted"
+            status == "cancelled"
+            and reason in {"interrupted", "user_interrupted"}
             and self.turn_ctx.run_context.cancel_reason in {"", "user_interrupted"}
         ):
             from backend.hooks.interrupt import interrupt_hook_events

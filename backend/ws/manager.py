@@ -36,6 +36,7 @@ from backend.ws.execution_context import (
     ExecutionUnload,
     ThreadUnloadingState,
 )
+from backend.ws.session_key import SESSION_ID_PATTERN
 
 if TYPE_CHECKING:
     from backend.agent.message import AgentEvent
@@ -44,7 +45,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _SESSION_MCP_MANAGER_UNSET = object()
-SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
 async def _verified_window_binding(websocket: WebSocket, window_instance_id: str, window_owner_id: str) -> str:
