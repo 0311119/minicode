@@ -95,7 +95,9 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
     .mc-sidebar-catalog-search input,
     .mc-new-tab-search-field input,
     .plugin-marketplace-fields input,
-    .chat-search-input
+    .chat-search-input,
+    .voice-dictionary-entry input,
+    .voice-shortcut-capture-input
   ),
   select,
   textarea:not(.composer-textarea, .plugin-marketplace-fields textarea)
@@ -1367,7 +1369,7 @@ html[data-reduced-motion="true"]::view-transition-new(*) {
   }
 
   #root :where(.settings-center-main, .mc-sidebar-right, .panel-content-wrapper)
-    :where(button, input, select, textarea):not(:where(.plugins-settings *, .plugin-marketplace-settings *, .settings-skills-inventory *, .skills-workspace *, .skill-details-dialog *, .plugin-marketplace-dialog *)) {
+    :where(button, input, select, textarea):not(:where(.plugins-settings *, .plugin-marketplace-settings *, .settings-skills-inventory *, .skills-workspace *, .skill-details-dialog *, .plugin-marketplace-dialog *, .voice-dictionary-entry *, .voice-shortcut-capture-input)) {
     font-size: var(--mc-font-body);
   }
 }

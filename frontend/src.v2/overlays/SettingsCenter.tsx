@@ -513,7 +513,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
                 /></div>{licensesOpen && <OpenSourceLicenses onBack={closeLicenses} />}</>
               )}
               {tab === "skills" && <SkillsTab active={settingsOpen && tab === activeTab} loadInventory={settingsOpen && integrationOpen} search={integrationSearch} onSkillsChange={setSkillCount} />}
-              {tab === "voice" && <VoiceSettings active={settingsOpen && tab === activeTab} recordingId={voiceRecordingId} onShowAllRecordings={showAllVoiceRecordings} />}
+              {tab === "voice" && <VoiceSettings active={settingsOpen && tab === activeTab} recordingId={voiceRecordingId} onShowAllRecordings={showAllVoiceRecordings} searchTarget={searchTarget?.tab === "voice" ? searchTarget.sourceTitle ?? searchTarget.title : undefined} />}
               {tab === "computerUse" && <ComputerUseSettings model={computerUse} />}
               {tab === "appshots" && <AppshotsTab active={settingsOpen && tab === activeTab} />}
               {tab === "connectors" && <ConnectorsTab active={settingsOpen && tab === activeTab} search={integrationSearch} editorRequest={mcpEditorRequest}

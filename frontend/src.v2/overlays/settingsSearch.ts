@@ -75,7 +75,8 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
     ["听写语言", "按录音语言识别，也可以指定常用语言。", "language speech recognition dictation 语言 听写 语音 中文 English"],
     ["最近录音", "下载、重试转录或删除最近 20 段本机录音。", "语音 转录 history recordings"],
     ["听写词典", "编辑听写时应识别的词语或短语。", "语音 dictionary 词汇"],
-    ["听写快捷键", "按住即可听写，双击可免提听写。", "dictation hold double tap global 单击 免提"],
+    ["听写快捷键", "按住即可听写，双击可免提听写。", "dictation hold double tap global 免提"],
+    ["单击听写快捷键", "按一下开始，再按一下结束。", "dictation single tap toggle shortcut 快捷键 高级"],
   ]),
   ...options("computerUse", [
     ["始终允许的应用", "管理 MiniCode 如何使用电脑上的其他应用。", "computer use apps approvals always allow 电脑 应用 授权 始终允许"],

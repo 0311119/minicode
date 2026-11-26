@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, Copy, Download, Info, MoreHorizontal, Play, Plus, Square, Trash2 } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
@@ -17,7 +17,7 @@ import "./VoiceSettings.css";
 
 const dictionaryPlaceholders = ["Jane Doe", "Acme Widget", "checkout-form.tsx", "useCartState"];
 
-export function VoiceSettings({ active = true, recordingId, onShowAllRecordings }: { active?: boolean; recordingId?: string | null; onShowAllRecordings?: () => void }) {
+export function VoiceSettings({ active = true, recordingId, onShowAllRecordings, searchTarget }: { active?: boolean; recordingId?: string | null; onShowAllRecordings?: () => void; searchTarget?: string }) {
   const { t: tr, locale } = useI18n();
   const settings = useAppStore((state) => state.workbenchPreferences);
   const realtime = useAppStore((state) => state.runtimeCapabilities?.realtime);
@@ -70,7 +70,10 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings 
   const [revision, setRevision] = useState(0);
   const [native, setNative] = useState<DictationHotkeyState | null>(null);
   const [advanced, setAdvanced] = useState(false);
-  const showToggle = advanced || Boolean(native?.toggleHotkey);
+  const togglePanelId = useId();
+  const searchingToggle = searchTarget === "单击听写快捷键";
+  const showAdvancedControl = !native?.toggleHotkey && !searchingToggle;
+  const showToggle = !showAdvancedControl || advanced;
   const [busy, setBusy] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ record: DictationRecording; anchor: HTMLButtonElement } | null>(null);
   const [dictionaryDraft, setDictionaryDraft] = useState<string[] | null>(null);
@@ -81,9 +84,13 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings 
   const microphoneSupported = Boolean(navigator.mediaDevices?.enumerateDevices);
   const defaultMicrophone = devices.find(device => device.deviceId === "default");
   const microphones = devices.filter(device => device.deviceId !== "default");
-  const defaultMicrophoneLabel = defaultMicrophone?.label ? tr("{v0}（默认）", { v0: defaultMicrophone.label.replace(/^(?:Default|默认)\s*[-—]\s*/i, "") }) : tr("系统默认");
+  const matchedDefaultMicrophone = defaultMicrophone?.groupId
+    ? microphones.find(device => device.groupId && device.groupId === defaultMicrophone.groupId && device.label.trim())
+    : undefined;
+  const defaultMicrophoneName = (matchedDefaultMicrophone?.label ?? defaultMicrophone?.label?.replace(/^(?:Default|默认)\s*[-—]\s*/i, "") ?? "").trim();
   const selectedMicrophone = devices.find(device => device.deviceId === settings.microphoneId);
   const microphoneLabel = settings.microphoneId && !selectedMicrophone ? tr(devices.length === 0 ? "已选择的麦克风" : "不可用的麦克风") : undefined;
+  const microphoneDescription = !settings.microphoneId && defaultMicrophoneName ? defaultMicrophoneName : undefined;
   const microphoneLoading = devicesLoading || microphoneAccessPending;
   const microphoneError = microphoneAccessError || deviceError;
   const refreshMicrophones = useCallback(async () => {
@@ -164,12 +171,12 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings 
   return <><div className="voice-settings-page">
     <section className="settings-group"><h3 className="settings-group-title">{tr("常规")}</h3><div className="settings-card">
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("麦克风")}</div><div className="settings-row-description">{tr(microphoneSupported ? "选择用于听写的输入设备。" : "当前设备不支持选择麦克风。")}</div></div>
-        <div className="settings-row-control voice-settings-device"><SelectMenu ariaLabel={tr("麦克风设备")} className="settings-select" align="end" menuWidth={240} value={settings.microphoneId} selectedLabel={microphoneLabel} disabled={!microphoneSupported || !active} onValueChange={value => update({ microphoneId: value })}
+        <div className="settings-row-control voice-settings-device"><SelectMenu ariaLabel={tr("麦克风设备")} className="settings-select" align="end" menuWidth={240} value={settings.microphoneId} selectedLabel={microphoneLabel} selectedDescription={microphoneDescription} optionDescriptions={defaultMicrophoneName ? { "": defaultMicrophoneName } : undefined} disabled={!microphoneSupported || !active} onValueChange={value => update({ microphoneId: value })}
           onOpen={active ? () => void requestMicrophoneAccess() : undefined}
           status={microphoneLoading ? <div className="voice-microphone-message voice-microphone-loading" role="status"><span className="settings-refresh-spinner"><SettingsSourceIcon icon="spinner" size={12} /></span>{tr("正在加载麦克风")}</div>
             : microphoneError ? <div className="voice-microphone-message voice-microphone-error" role="alert"><span>{tr("无法加载麦克风")}</span><span>{microphoneError}</span></div>
               : devices.length === 0 ? <div className="voice-microphone-message" role="status">{tr("未找到麦克风")}</div> : null}>
-          <option value="">{defaultMicrophoneLabel}</option>
+          <option value="">{tr("系统默认")}</option>
           {microphones.length > 0 && <hr />}
           {microphones.map((device, index) => <option key={device.deviceId} value={device.deviceId}>{device.label || tr("麦克风 {v0}", { v0: index + 1 })}</option>)}
         </SelectMenu></div></div>
@@ -207,8 +214,20 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings 
       </div>
       {serviceError && <div className="voice-settings-observation"><p role="alert">{serviceError}</p><button type="button" className="settings-action-button" onClick={refreshService}>{tr("重试")}</button></div>}
       {native?.available && <>
-        <DictationShortcut mode="hold" active={active} state={native} onState={setNative} descriptionAction={!native.toggleHotkey && <span className="voice-settings-advanced"><button type="button" className="settings-text-button" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>{tr("高级")}{advanced ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</button></span>} />
-        {showToggle && <DictationShortcut mode="toggle" active={active && showToggle} state={native} onState={setNative} />}
+        <DictationShortcut mode="hold" active={active} state={native} onState={setNative} />
+        <div className="voice-advanced-disclosure">
+          {showAdvancedControl && (
+            <div className="settings-row settings-row-compact voice-advanced-row">
+              <button type="button" className="voice-advanced-toggle" aria-expanded={advanced} aria-controls={togglePanelId} onClick={() => setAdvanced(open => !open)}>
+                {advanced ? <ChevronDown size={16} aria-hidden="true" /> : <ChevronRight size={16} aria-hidden="true" />}
+                <span>{tr("高级")}</span>
+              </button>
+            </div>
+          )}
+          <div id={togglePanelId} className="voice-advanced-panel" hidden={!showToggle}>
+            {showToggle && <DictationShortcut mode="toggle" active={active && showToggle} state={native} onState={setNative} />}
+          </div>
+        </div>
       </>}
       {native?.error && <p className="voice-settings-error" role="alert">{native.error}</p>}
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("听写语言")}</div><div className="settings-row-description">{tr("按录音语言识别，也可以指定常用语言。")}</div></div>
@@ -251,19 +270,28 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings 
   </>;
 }
 
-function DictationShortcut({ mode, active, state, onState, descriptionAction }: { mode: "hold" | "toggle"; active: boolean; state: DictationHotkeyState; onState: (state: DictationHotkeyState) => void; descriptionAction?: ReactNode }) {
+function DictationShortcut({ mode, active, state, onState }: { mode: "hold" | "toggle"; active: boolean; state: DictationHotkeyState; onState: (state: DictationHotkeyState) => void }) {
   const { t: tr } = useI18n();
   const [capturing, setCapturing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const errorId = useId();
   const bareModifiers = useRef("");
   const captureButton = useRef<HTMLButtonElement | null>(null);
+  const captureInput = useRef<HTMLInputElement | null>(null);
+  const restoreFocusOnExit = useRef(false);
   const checkingPermissions = useRef(false);
   const endCapture = useRef<(() => Promise<void>) | undefined>(undefined);
   const property = mode === "hold" ? "holdHotkey" : "toggleHotkey";
   const title = mode === "hold" ? tr("听写快捷键") : tr("单击听写快捷键");
+  const captureAriaLabel = mode === "hold" ? tr("听写快捷键录入") : tr("单击听写快捷键录入");
+  const cancelCapture = useCallback((restoreFocus = false) => {
+    restoreFocusOnExit.current = restoreFocus;
+    setCapturing(false);
+  }, []);
   const save = async (value: string) => {
     const native = desktop()!.dictation!;
+    restoreFocusOnExit.current = false;
     setBusy(true); setCapturing(false); setError("");
     try {
       await endCapture.current?.();
@@ -273,7 +301,20 @@ function DictationShortcut({ mode, active, state, onState, descriptionAction }: 
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); }
     finally { setBusy(false); }
   };
-  useEffect(() => { if (!active) setCapturing(false); }, [active]);
+  useEffect(() => {
+    if (!active) {
+      restoreFocusOnExit.current = false;
+      setCapturing(false);
+    }
+  }, [active]);
+  useLayoutEffect(() => {
+    if (capturing && active) {
+      captureInput.current?.focus();
+    } else if (!capturing && restoreFocusOnExit.current) {
+      restoreFocusOnExit.current = false;
+      captureButton.current?.focus();
+    }
+  }, [capturing, active]);
   useEffect(() => {
     if (!capturing || !active) return;
     const native = desktop()!.dictation!;
@@ -293,16 +334,16 @@ function DictationShortcut({ mode, active, state, onState, descriptionAction }: 
     endCapture.current = end;
     const starting = (async () => { await native.suspend(true); if (mac && live) await native.captureShortcut(true); })();
     void starting.catch(reason => { setError(reason instanceof Error ? reason.message : String(reason)); setCapturing(false); });
-    const cancel = () => setCapturing(false);
+    const cancel = () => cancelCapture(false);
     const stopNativeCapture = mac ? native.onCapture(result => {
-      if (!document.hasFocus() || document.activeElement !== captureButton.current) { cancel(); return; }
+      if (!document.hasFocus() || document.activeElement !== captureInput.current) { cancel(); return; }
       if (result.error) { setError(result.error); cancel(); }
       else if (result.value === null) cancel();
       else if (result.value !== undefined) void save(result.value);
     }) : undefined;
     const capture = (event: KeyboardEvent) => {
       event.preventDefault(); event.stopPropagation();
-      if (event.key === "Escape") { setCapturing(false); return; }
+      if (event.key === "Escape") { cancelCapture(true); return; }
       if (mac) return;
       const modifiers = [event.ctrlKey && "Ctrl", event.altKey && "Alt", event.shiftKey && "Shift", event.metaKey && "Win"].filter(Boolean) as string[];
       const bare = ["Control", "Alt", "Shift", "Meta"].includes(event.key);
@@ -320,7 +361,7 @@ function DictationShortcut({ mode, active, state, onState, descriptionAction }: 
       void end().catch(reason => setError(reason instanceof Error ? reason.message : String(reason)));
       if (endCapture.current === end) endCapture.current = undefined;
     };
-  }, [active, capturing]);
+  }, [active, cancelCapture, capturing]);
   const beginCapture = async () => {
     if (checkingPermissions.current) return;
     checkingPermissions.current = true;
@@ -337,8 +378,41 @@ function DictationShortcut({ mode, active, state, onState, descriptionAction }: 
     finally { checkingPermissions.current = false; }
   };
   return <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{title}</div>
-    <div className="settings-row-description voice-shortcut-description"><span>{mode === "hold" ? tr("按住即可听写，双击可免提听写。") : tr("按一下开始，再按一下结束。")}</span>{descriptionAction}</div>{error && <p className="voice-settings-error" role="alert">{error}</p>}</div>
-    <div className="voice-shortcut-control">{!capturing && <span className="voice-shortcut-value">{state[property] || tr("关闭")}</span>}<button ref={captureButton} type="button" className="voice-shortcut-capture" aria-label={title} disabled={busy} data-capturing={capturing} data-shortcut-recording={capturing || undefined} onBlur={() => setCapturing(false)} onClick={() => void beginCapture()}>{capturing ? tr("按下快捷键…") : <SettingsHotkeySourceIcon icon="pencil" />}</button>
-      {state[property] && <button type="button" className="settings-icon-button voice-shortcut-clear" aria-label={tr("清除快捷键")} disabled={busy} onClick={() => void save("")}><SettingsHotkeySourceIcon icon="trash" /></button>}</div>
+    <div className="settings-row-description">{mode === "hold" ? tr("按住即可听写，双击可免提听写。") : tr("按一下开始，再按一下结束。")}</div>{error && <p id={errorId} className="voice-settings-error" role="alert">{error}</p>}</div>
+    <div className="voice-shortcut-control">
+      {capturing ? (
+        <div className="voice-shortcut-capture-group">
+          <input
+            ref={captureInput}
+            type="text"
+            readOnly
+            autoFocus
+            className="voice-shortcut-capture-input"
+            aria-label={captureAriaLabel}
+            aria-describedby={error ? errorId : undefined}
+            aria-invalid={error ? true : undefined}
+            data-capturing="true"
+            data-shortcut-recording="true"
+            data-codex-shortcut-capture="true"
+            value={tr("按下快捷键")}
+            onBlur={() => cancelCapture(false)}
+          />
+          <button
+            type="button"
+            className="settings-action-button voice-shortcut-cancel"
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => cancelCapture(true)}
+          >
+            {tr("取消")}
+          </button>
+        </div>
+      ) : (
+        <>
+          <span className="voice-shortcut-value">{state[property] || tr("关闭")}</span>
+          <button ref={captureButton} type="button" className="voice-shortcut-capture" aria-label={title} disabled={busy} onClick={() => void beginCapture()}><SettingsHotkeySourceIcon icon="pencil" /></button>
+          {state[property] && <button type="button" className="settings-icon-button voice-shortcut-clear" aria-label={tr("清除快捷键")} disabled={busy} onClick={() => void save("")}><SettingsHotkeySourceIcon icon="trash" /></button>}
+        </>
+      )}
+    </div>
   </div>;
 }
