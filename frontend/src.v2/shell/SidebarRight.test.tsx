@@ -2666,4 +2666,85 @@ describe("SidebarRight diagnostics", () => {
     act(() => useAppStore.setState({ conversationId: "conv-order-b", rightStackTab: "tasks" }));
     expect(tabKeys()).toEqual(["diff", "tasks", "files"]);
   });
+
+  it("closes or switches away from an invalidated inspector tab when returning to a conversation without debug focus", async () => {
+    resetSidebarState();
+    vi.stubEnv("DEV", false);
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(
+      new Response(JSON.stringify({ branch: "main", modified: [], staged: [], untracked: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    try {
+      useAppStore.setState({
+        isConnected: true,
+        conversationId: "conv-ret-a",
+        workingDirectory: "/workspace/details-return",
+        composerDraftsReady: true,
+        pendingConversationSwitchId: null,
+        conversations: [
+          { id: "conv-ret-a", title: "A", updatedAt: "" },
+          { id: "conv-ret-b", title: "B", updatedAt: "" },
+          { id: "conv-ret-c", title: "C", updatedAt: "" },
+        ],
+        rightPanelOpen: true,
+        rightStackTab: "inspector",
+        draft: "keep note draft A",
+        inspectorFocus: { kind: "message", id: "note-a", conversationId: "conv-ret-a" },
+        inspectorEntries: [
+          { targetKind: "message", targetId: "note-a", payload: { note: "page note A" }, timestamp: 1 },
+        ],
+      });
+
+      const view = render(<SidebarRight />);
+      expect(await screen.findByRole("tab", { name: /详情/ })).toBeTruthy();
+
+      act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-ret-b" }));
+      expect(screen.queryByRole("tab", { name: /详情/ })).toBeNull();
+      expect(useAppStore.getState().draft).toBe("");
+
+      act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-ret-a" }));
+      await waitFor(() => expect(useAppStore.getState().rightPanelOpen).toBe(false));
+      expect(useAppStore.getState().draft).toBe("keep note draft A");
+      expect(document.getElementById("workbench-right-sidebar")?.getAttribute("data-open")).toBe("false");
+
+      act(() => {
+        useAppStore.getState().addInspectorEntries([
+          { targetKind: "message", targetId: "note-a", payload: { note: "page note A" }, timestamp: 2 },
+        ]);
+        useAppStore.getState().setInspectorFocus({ kind: "message", id: "note-a", conversationId: "conv-ret-a" });
+        useAppStore.getState().setRightStackTab("inspector");
+      });
+      expect(await screen.findByRole("tab", { name: /详情/ })).toBeTruthy();
+      expect(useAppStore.getState().rightPanelOpen).toBe(true);
+
+      act(() => {
+        useAppStore.getState().applyConversationSwitched({ conversationId: "conv-ret-c" });
+        useAppStore.getState().setRightStackTab("tasks");
+      });
+      expect(await screen.findByRole("tab", { name: /上下文/ })).toBeTruthy();
+      act(() => {
+        useAppStore.getState().addInspectorEntries([
+          { targetKind: "message", targetId: "note-c", payload: { note: "page note C" }, timestamp: 3 },
+        ]);
+        useAppStore.getState().setInspectorFocus({ kind: "message", id: "note-c", conversationId: "conv-ret-c" });
+        useAppStore.getState().setRightStackTab("inspector");
+      });
+      expect(await screen.findByRole("tab", { name: /详情/ })).toBeTruthy();
+
+      act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-ret-b" }));
+      act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-ret-c" }));
+      await waitFor(() => expect(screen.queryByRole("tab", { name: /详情/ })).toBeNull());
+      await waitFor(() => {
+        expect(useAppStore.getState().rightPanelOpen).toBe(true);
+        expect(useAppStore.getState().rightStackTab).toBe("tasks");
+      });
+      expect(screen.getByRole("tab", { name: /上下文/ }).getAttribute("aria-selected")).toBe("true");
+      view.unmount();
+    } finally {
+      fetchSpy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
 });

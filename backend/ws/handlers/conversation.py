@@ -3334,6 +3334,7 @@ async def handle_conversation_clear(session: "WebSocketSession", data: dict[str,
                     is_hydrating=False,
                     runtime_snapshot=owner_session.runtime_snapshot(),
                     artifact_store=owner_session.artifact_store,
+                    authoritative_empty=True,
                 ),
                 log_context="conversation.switched",
             )
@@ -3468,6 +3469,7 @@ async def _handle_conversation_truncate_claimed(
                 is_hydrating=False,
                 runtime_snapshot=owner_session.runtime_snapshot(),
                 artifact_store=owner_session.artifact_store,
+                authoritative_empty=not bool(current.transcript),
             ),
             log_context="conversation.switched",
         )

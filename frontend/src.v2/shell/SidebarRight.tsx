@@ -209,6 +209,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const mountedAutomationEditors = useRef(new Set<string>());
   for (const editor of automationEditors) if (editor.open && editor.owner.id === conversationId) mountedAutomationEditors.current.add(editor.id);
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
+  const pendingConversationSwitchId = useAppStore((s) => s.pendingConversationSwitchId);
   const rightPanelExpanded = useAppStore((s) => s.rightPanelExpanded);
   const setRightPanelExpanded = useAppStore((s) => s.setRightPanelExpanded);
   const rightSidebarWidth = useAppStore((s) => s.rightSidebarWidth);
@@ -659,8 +660,58 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   }, [initialTab, visible, orderedTabs, browserTabs, terminalTabs, closeOpenTab]);
   const prevSideChatStateRef = useRef({ open: false, scope: tabScopeKey });
   useEffect(() => {
-    if (rightPanelOpen && (activeTab !== "sidechat" || sideChatOpen)) addOpenTab(activeTab);
-  }, [activeTab, addOpenTab, rightPanelOpen, sideChatOpen, tabScopeKey]);
+    if (
+      rightPanelOpen
+      && (activeTab !== "sidechat" || sideChatOpen)
+      && (activeTab !== "inspector" || debugAllowed || focusedRecordAvailable)
+      && (activeTab !== "diagnostics" || debugAllowed)
+    ) {
+      addOpenTab(activeTab);
+    }
+  }, [activeTab, addOpenTab, debugAllowed, focusedRecordAvailable, rightPanelOpen, sideChatOpen, tabScopeKey]);
+
+  const prevInspectorScopeRef = useRef<string | null>(null);
+  useEffect(() => {
+    const scopeChanged = prevInspectorScopeRef.current !== tabScopeKey;
+    prevInspectorScopeRef.current = tabScopeKey;
+    if (initialTab !== undefined || pendingConversationSwitchId || debugAllowed || focusedRecordAvailable) return;
+    const hasStaleInspectorTab = openTabIds.includes("inspector");
+    const activeStaleInspector = (hasStaleInspectorTab || scopeChanged) && rightPanelOpen && activeTab === "inspector";
+    if (!hasStaleInspectorTab && !activeStaleInspector) return;
+
+    const previousIndex = openTabIds.indexOf("inspector");
+    const nextTabs = openTabIds.filter((id) => id !== "inspector" && tabById.has(id));
+    if (hasStaleInspectorTab) {
+      const scope = tabScopeKeyRef.current;
+      setOpenTabIds(nextTabs);
+      setTabOrderByScope((previous) => removeScopedTabOrderKeys(previous, scope, ["inspector"]));
+    }
+    if (!activeStaleInspector) return;
+    if (nextTabs.length > 0) {
+      const adjacentIndex = previousIndex >= 0
+        ? Math.min(previousIndex, nextTabs.length - 1)
+        : nextTabs.length - 1;
+      setActiveTab(nextTabs[adjacentIndex]);
+      return;
+    }
+    setActiveTab("tasks");
+    if (useAppStore.getState().rightPanelOpen) {
+      toggleRightPanel();
+    }
+  }, [
+    activeTab,
+    debugAllowed,
+    focusedRecordAvailable,
+    initialTab,
+    openTabIds,
+    pendingConversationSwitchId,
+    rightPanelOpen,
+    setActiveTab,
+    setOpenTabIds,
+    tabById,
+    tabScopeKey,
+    toggleRightPanel,
+  ]);
 
   useEffect(() => {
     const prev = prevSideChatStateRef.current;

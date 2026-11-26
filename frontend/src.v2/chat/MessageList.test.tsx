@@ -12,6 +12,7 @@ import { hydrateMessages } from "./transcriptHydration";
 import { projectMessagesToTurns } from "./chatSurfaceState";
 import { ChatTurn } from "./components/ChatTurn";
 import { releaseConversationReadingState } from "./transcriptReadingState";
+import { revealConversationMessage } from "./revealConversationMessage";
 
 vi.mock("../workspace/openWorkspaceFolder", () => ({
   openWorkspaceFolder: vi.fn(),
@@ -1456,6 +1457,95 @@ describe("MessageList cell UI", () => {
         Object.defineProperty(HTMLElement.prototype, "scrollTo", scrollToDescriptor);
       } else {
         delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+      }
+      releaseConversationReadingState(convA);
+      releaseConversationReadingState(convB);
+    }
+  });
+
+  it("scopes source reveal state to its originating owner and clears it across pending switches and drafts", async () => {
+    const convA = "conv-reveal-owner-a";
+    const convB = "conv-reveal-owner-b";
+    const messagesA: ChatMessage[] = [
+      { id: "u-a1", role: "user", content: "Locate in A", artifacts: [], timestamp: 1 },
+      { id: "a-a1", role: "assistant", content: "Source answer A", artifacts: [], timestamp: 2 },
+    ];
+    const messagesB: ChatMessage[] = [
+      { id: "u-b1", role: "user", content: "Turn in B", artifacts: [], timestamp: 3 },
+      { id: "a-b1", role: "assistant", content: "Answer B", artifacts: [], timestamp: 4 },
+    ];
+    useAppStore.setState({
+      conversations: [
+        { id: convA, title: "Reveal A", updatedAt: "" },
+        { id: convB, title: "Reveal B", updatedAt: "" },
+      ],
+      conversationId: convA,
+      activeConversationDraftId: null,
+      pendingConversationSwitchId: null,
+      workingDirectory: "",
+      messages: messagesA,
+      conversationMessages: { [convA]: messagesA, [convB]: messagesB },
+      conversationHistoryPages: {
+        [convA]: { beforeMessageId: "", hasMore: false, loading: false },
+        [convB]: { beforeMessageId: "", hasMore: false, loading: false },
+      },
+      messageRevealTarget: null,
+    });
+    const scrollDescriptor = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+    const scrollIntoViewMock = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoViewMock,
+    });
+    const view = render(<MessageList />);
+    try {
+      await waitFor(() => expect(screen.getByText("Source answer A")).toBeTruthy());
+
+      act(() => {
+        revealConversationMessage(convA, "a-a1");
+      });
+      await waitFor(() => expect(scrollIntoViewMock).toHaveBeenCalled());
+      expect(screen.queryByText("来源消息已载入，但当前视图无法显示这条记录。")).toBeNull();
+      scrollIntoViewMock.mockClear();
+
+      act(() => {
+        useAppStore.setState({ pendingConversationSwitchId: convB, messages: messagesB });
+      });
+      expect(screen.queryByText("来源消息已载入，但当前视图无法显示这条记录。")).toBeNull();
+
+      act(() => {
+        useAppStore.setState({ messages: messagesA });
+        useAppStore.getState().applyConversationSwitched({ conversationId: convB });
+      });
+      await waitFor(() => expect(screen.getByText("Answer B")).toBeTruthy());
+      expect(screen.queryByText("来源消息已载入，但当前视图无法显示这条记录。")).toBeNull();
+      expect(scrollIntoViewMock).not.toHaveBeenCalled();
+
+      act(() => {
+        useAppStore.setState({ activeConversationDraftId: "draft-reveal", conversationId: null, messages: [] });
+      });
+      expect(screen.queryByText("来源消息已载入，但当前视图无法显示这条记录。")).toBeNull();
+
+      act(() => {
+        useAppStore.setState({ activeConversationDraftId: null });
+        useAppStore.getState().applyConversationSwitched({ conversationId: convA });
+      });
+      await waitFor(() => expect(screen.getByText("Source answer A")).toBeTruthy());
+      act(() => {
+        revealConversationMessage(convA, "a-a1");
+      });
+      await waitFor(() => expect(scrollIntoViewMock).toHaveBeenCalled());
+      act(() => {
+        revealConversationMessage(convA, "missing-in-a");
+      });
+      expect(await screen.findByText("找不到来源消息，它可能已被删除。")).toBeTruthy();
+    } finally {
+      view.unmount();
+      if (scrollDescriptor) {
+        Object.defineProperty(HTMLElement.prototype, "scrollIntoView", scrollDescriptor);
+      } else {
+        delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
       }
       releaseConversationReadingState(convA);
       releaseConversationReadingState(convB);

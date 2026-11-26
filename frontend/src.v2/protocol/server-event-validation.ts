@@ -1820,6 +1820,7 @@ const hasValidSemanticPayload = (
       && ((switchedId === null && conversation === null) || Boolean(switchedId) || Boolean(conversationId))
       && (!switchedId || !conversationId || String(switchedId) === conversationId)
       && (!('is_hydrating' in value) || typeof value.is_hydrating === "boolean")
+      && (!('authoritative_empty' in value) || typeof value.authoritative_empty === "boolean")
       && (!('session' in value) || value.session === null || value.session === undefined || isRuntimeSessionSnapshot(value.session))
       && isOptionalIsoTimestamp(value, "snapshot_at");
   }

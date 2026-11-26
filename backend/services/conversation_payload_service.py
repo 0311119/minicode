@@ -322,11 +322,12 @@ def build_conversation_switched_payload(
     is_hydrating: bool,
     runtime_snapshot: dict[str, Any],
     artifact_store: Any | None = None,
+    authoritative_empty: bool = False,
 ) -> dict[str, Any]:
     projected = project_public_conversation(conversation, transcript_limit=80)
     if artifact_store is not None:
         projected = restore_tool_artifact_sources(projected, artifact_store)
-    return {
+    payload: dict[str, Any] = {
         "type": "conversation.switched",
         "conversation_id": conversation.id,
         "conversation": projected,
@@ -334,6 +335,9 @@ def build_conversation_switched_payload(
         "session": runtime_snapshot,
         "snapshot_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
     }
+    if authoritative_empty:
+        payload["authoritative_empty"] = True
+    return payload
 
 
 def build_side_chat_created_data(conversation: Any, source_conversation_id: str) -> dict[str, Any]:

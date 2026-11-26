@@ -7,7 +7,8 @@ import type { ServerEvent } from "../protocol/events";
 import type { TurnDiffState } from "../stores/types";
 import { pushToast } from "../overlays/ToastContainer";
 
-vi.mock("../protocol/ws-outbox", () => ({
+vi.mock("../protocol/ws-outbox", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../protocol/ws-outbox")>()),
   sendClientCommand: vi.fn(() => true),
   resolveClientCommandResult: vi.fn(() => false),
 }));
@@ -410,5 +411,82 @@ describe("conversation.delete result", () => {
 
     expect(Object.keys(useAppStore.getState().turnDiffs)).toEqual(["conv-command"]);
     expect(Object.keys(useAppStore.getState().pendingProviderProgress)).toEqual([`conv-command${sep}m2`]);
+  });
+});
+
+describe("clear command result", () => {
+  it("clears cached history and stale references for a background or active conversation while preserving drafts", () => {
+    const bgMessages = [{ id: "m-bg-1", role: "user" as const, content: "BG", artifacts: [], timestamp: 1 }];
+    const activeMessages = [{ id: "m-act-1", role: "user" as const, content: "Active", artifacts: [], timestamp: 2 }];
+    const bgDiff = { threadId: "conv-bg", turnId: "t-bg", updatedAt: 1, diff: "--- a\n+++ b" } as unknown as TurnDiffState;
+    const actDiff = { threadId: "conv-command", turnId: "t-act", updatedAt: 2, diff: "--- c\n+++ d" } as unknown as TurnDiffState;
+    useAppStore.setState({
+      conversationId: "conv-command",
+      messages: activeMessages,
+      conversationMessages: { "conv-bg": bgMessages, "conv-command": activeMessages },
+      conversationHistoryPages: {
+        "conv-bg": { beforeMessageId: "m-bg-0", hasMore: true, loading: false },
+        "conv-command": { beforeMessageId: "m-act-0", hasMore: true, loading: false },
+      },
+      turnDiffs: { "conv-bg": bgDiff, "conv-command": actDiff },
+      messageRevealTarget: { conversationId: "conv-bg", messageId: "m-bg-1", requestId: "rev-bg" },
+      quotedMessage: { messageId: "m-act-1", role: "user", text: "Active" },
+      draft: "Unsent active draft",
+      conversationWorkbenchStates: {
+        "conv-bg": {
+          draft: "Unsent bg draft",
+          attachments: [],
+          selectedMentions: [],
+          selectedSkills: [],
+          quotedMessage: { messageId: "m-bg-1", role: "user", text: "BG" },
+          inspectorEntries: [{ targetKind: "message", targetId: "bg-note", payload: {}, timestamp: 1 }],
+          inspectorFocus: { kind: "message", id: "bg-note", conversationId: "conv-bg" },
+        } as unknown as NonNullable<ReturnType<typeof useAppStore.getState>["conversationWorkbenchStates"][string]>,
+      },
+    });
+
+    // Replayed clear result must not wipe fresher local messages.
+    handleCommandResultEvent({
+      type: "command.result",
+      command: "clear",
+      level: "info",
+      message: "Cleared",
+      replayed: true,
+      data: { conversation_id: "conv-bg" },
+    } as unknown as ServerEvent);
+    expect(useAppStore.getState().conversationMessages["conv-bg"]).toEqual(bgMessages);
+
+    // Live clear result wipes background conversation cache & stale references while leaving active conversation intact.
+    handleCommandResultEvent({
+      type: "command.result",
+      command: "clear",
+      level: "info",
+      message: "Cleared",
+      data: { conversation_id: "conv-bg" },
+    } as unknown as ServerEvent);
+    const afterBg = useAppStore.getState();
+    expect(afterBg.conversationMessages["conv-bg"]).toEqual([]);
+    expect(afterBg.conversationHistoryPages["conv-bg"]).toEqual({ beforeMessageId: "", hasMore: false, loading: false });
+    expect(afterBg.turnDiffs["conv-bg"]).toBeUndefined();
+    expect(afterBg.messageRevealTarget).toBeNull();
+    expect(afterBg.conversationWorkbenchStates["conv-bg"].draft).toBe("Unsent bg draft");
+    expect(afterBg.conversationWorkbenchStates["conv-bg"].quotedMessage).toBeNull();
+    expect(afterBg.messages).toEqual(activeMessages);
+    expect(afterBg.quotedMessage?.messageId).toBe("m-act-1");
+
+    // Live clear result on active conversation clears messages/quoted/turnDiff while preserving draft.
+    handleCommandResultEvent({
+      type: "command.result",
+      command: "clear",
+      level: "info",
+      message: "Cleared",
+      data: { conversation_id: "conv-command" },
+    } as unknown as ServerEvent);
+    const afterActive = useAppStore.getState();
+    expect(afterActive.messages).toEqual([]);
+    expect(afterActive.conversationMessages["conv-command"]).toEqual([]);
+    expect(afterActive.quotedMessage).toBeNull();
+    expect(afterActive.turnDiffs["conv-command"]).toBeUndefined();
+    expect(afterActive.draft).toBe("Unsent active draft");
   });
 });

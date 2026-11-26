@@ -903,6 +903,7 @@ function buildTurn(
       : presentedTerminalStatus === "failed"
         ? "failed"
         : presentedTerminalStatus === "partial"
+          || (presentedTerminalStatus === "interrupted" && assistantMessage.terminationReason === "runtime_interrupted")
           ? "partial"
           : presentedTerminalStatus === "interrupted"
             ? "interrupted"

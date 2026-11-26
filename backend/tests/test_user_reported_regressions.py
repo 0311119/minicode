@@ -710,9 +710,11 @@ def test_truncate_remains_successful_when_usage_refresh_fails(
         runtime_snapshot=lambda: {},
     )
     session = SimpleNamespace(
+        ws_manager=None,
         conversation_runtime=SimpleNamespace(rewind_to_user_turn=Mock(return_value=current)),
         emit_command_result=AsyncMock(),
     )
+    monkeypatch.setattr(conversation_handlers, "_all_resource_sessions", lambda _session: [owner])
     monkeypatch.setattr(conversation_handlers, "_all_live_sessions", lambda _session: [owner])
     monkeypatch.setattr(conversation_handlers, "_schedule_long_term_memory_forgetting", Mock())
     monkeypatch.setattr(conversation_handlers, "_broadcast_conversation_lists", AsyncMock(return_value=[]))
@@ -855,3 +857,103 @@ def test_tree_sitter_loader_calls_the_declared_entrypoint(monkeypatch) -> None:
         assert called == [attr_name], (
             f"{language}: expected loader {attr_name!r} to be called, got {called}"
         )
+
+
+def test_clear_and_empty_truncate_mark_switched_payload_authoritative_empty(
+    monkeypatch,
+    tmp_path,
+    request,
+) -> None:
+    from backend.services.conversation_payload_service import build_conversation_switched_payload
+
+    artifacts = ArtifactStore(storage_dir=tmp_path / "artifacts")
+    request.addfinalizer(artifacts.shutdown)
+    conversation_id = "conv-auth-empty"
+    existing = ConversationRecord(
+        id=conversation_id,
+        title="Existing",
+        transcript=[{"id": "u1", "role": "user", "content": "hi"}],
+        revision=1,
+        context_snapshot={},
+    )
+    cleared = ConversationRecord(
+        id=conversation_id,
+        title="Existing",
+        transcript=[],
+        revision=2,
+        context_snapshot={},
+    )
+    non_empty_truncated = ConversationRecord(
+        id=conversation_id,
+        title="Existing",
+        transcript=[{"id": "u0", "role": "user", "content": "kept"}],
+        revision=3,
+        context_snapshot={},
+    )
+    sent_payloads: list[dict] = []
+
+    async def capture_payload(payload: dict, **_kwargs) -> None:
+        sent_payloads.append(payload)
+
+    state = {"current": existing}
+    session = SimpleNamespace(
+        session_id="owner",
+        is_connected=True,
+        ws_manager=None,
+        cleanup_tasks=set(),
+        active_conversation_id=conversation_id,
+        artifact_store=artifacts,
+        conversation_repo=SimpleNamespace(
+            get_conversation=lambda _cid: state["current"],
+            clear_conversation=lambda _cid, context_snapshot=None: (
+                state.__setitem__("current", cleared) or cleared
+            ),
+        ),
+        conversation_runtime=SimpleNamespace(
+            rewind_to_user_turn=lambda **_kwargs: state["current"],
+        ),
+        background_manager=SimpleNamespace(destroy_for_conversation=AsyncMock(return_value=0)),
+        terminal_manager=SimpleNamespace(destroy_sessions_for_conversation=AsyncMock(return_value=0)),
+        load_active_conversation_snapshot=Mock(),
+        sync_permission_mode_with_active_conversation=Mock(),
+        send_payload=AsyncMock(side_effect=capture_payload),
+        runtime_snapshot=lambda: {},
+        emit_command_result=AsyncMock(),
+    )
+    monkeypatch.setattr(conversation_handlers, "_all_resource_sessions", lambda _s: [session])
+    monkeypatch.setattr(conversation_handlers, "_all_live_sessions", lambda _s: [session])
+    monkeypatch.setattr(conversation_handlers, "_conversation_has_active_run", lambda *_a: False)
+    monkeypatch.setattr(conversation_handlers, "_stop_conversation_run", AsyncMock(return_value=True))
+    monkeypatch.setattr(conversation_handlers, "_try_claim_conversation_mutation", lambda *_a, **_kw: object())
+    monkeypatch.setattr(conversation_handlers, "_release_conversation_mutation", lambda _c: None)
+    monkeypatch.setattr(conversation_handlers, "_schedule_long_term_memory_forgetting", Mock())
+    monkeypatch.setattr(conversation_handlers, "_purge_conversation_runtime_state", AsyncMock(return_value=({}, [])))
+    monkeypatch.setattr(conversation_handlers, "_clear_context_builder", Mock())
+    monkeypatch.setattr(conversation_handlers, "_broadcast_conversation_lists", AsyncMock(return_value=[]))
+    monkeypatch.setattr("backend.preview.launcher.stop_preview_launches_for_conversation", AsyncMock(return_value=0))
+    monkeypatch.setattr(session_handlers, "emit_session_usage_snapshot", AsyncMock())
+
+    asyncio.run(conversation_handlers.handle_conversation_clear(session, {"conversation_id": conversation_id}))
+    assert len(sent_payloads) == 1
+    assert sent_payloads[0]["type"] == "conversation.switched"
+    assert sent_payloads[0]["authoritative_empty"] is True
+    assert sent_payloads[0]["conversation"]["transcript"] == []
+
+    # Truncating all messages emits authoritative_empty=True; partial truncate omits it.
+    sent_payloads.clear()
+    state["current"] = cleared
+    asyncio.run(conversation_handlers._handle_conversation_truncate_claimed(
+        session, SimpleNamespace(conversation_id=conversation_id, message_id="u1"), existing,
+    ))
+    assert sent_payloads[0].get("authoritative_empty") is True
+
+    sent_payloads.clear()
+    state["current"] = non_empty_truncated
+    asyncio.run(conversation_handlers._handle_conversation_truncate_claimed(
+        session, SimpleNamespace(conversation_id=conversation_id, message_id="u2"), existing,
+    ))
+    assert "authoritative_empty" not in sent_payloads[0]
+
+    # Ordinary switch payload leaves authoritative_empty unset so partial hydration still guards cache.
+    ordinary_switch = build_conversation_switched_payload(cleared, is_hydrating=True, runtime_snapshot={})
+    assert "authoritative_empty" not in ordinary_switch

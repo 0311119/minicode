@@ -121,13 +121,27 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const revealTarget = useAppStore((s) => previewConversationId ? null : s.messageRevealTarget);
   const hydrating = useAppStore((s) => Boolean(!previewConversationId && conversationId && s.conversationHydration[conversationId]?.isHydrating));
   const pendingConversationSwitchId = useAppStore((s) => s.pendingConversationSwitchId);
+  const activeConversationDraftId = useAppStore((s) => s.activeConversationDraftId);
   const workingDirectory = useAppStore((s) => previewConversationId
     ? conversationWorkspacePath(s.conversations.find(item => item.id === previewConversationId)) : s.workingDirectory);
   const hasVisibleActiveConversationFlag = useAppStore((s) => hasVisibleActiveConversation(conversationId, s.conversations));
   const turnDiff = useAppStore((s) => conversationId ? s.turnDiffs[conversationId] : undefined);
-  const [sourceMessage, setSourceMessage] = useState<{ id: string; requestId: string } | null>(null);
-  const [revealStatus, setRevealStatus] = useState("");
+  const [sourceMessage, setSourceMessage] = useState<{ conversationId: string; id: string; requestId: string } | null>(null);
+  const [revealStatus, setRevealStatus] = useState<{ conversationId: string; text: string } | null>(null);
   const startedReveal = useRef<string | null>(null);
+  const settledRevealRequestRef = useRef<string | null>(null);
+  const ownedSourceMessage = !pendingConversationSwitchId
+    && !activeConversationDraftId
+    && conversationId
+    && sourceMessage?.conversationId === conversationId
+    ? sourceMessage
+    : null;
+  const visibleRevealStatus = !pendingConversationSwitchId
+    && !activeConversationDraftId
+    && conversationId
+    && revealStatus?.conversationId === conversationId
+    ? revealStatus.text
+    : "";
   const historyScrollRef = useRef<{
     conversationId: string | null;
     scrollTop: number;
@@ -171,7 +185,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     || pendingDraftMessage
     || retainedDraftInputs.length
     || messages.at(-1)?.role === "user"
-    || sourceMessage
+    || ownedSourceMessage
     || revealTarget
     || historyScrollRef.current
     || deferredTranscript.conversationId !== conversationId
@@ -206,7 +220,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const navigationHoldRef = useRef(false);
   const [navigationReveal, setNavigationReveal] = useState<{ id: string; signal: AbortSignal; resolve: () => void } | null>(null);
   const followPausedRef = useRef(false);
-  followPausedRef.current = Boolean(previewConversationId) || searchActive || Boolean(sourceMessage);
+  followPausedRef.current = Boolean(previewConversationId) || searchActive || Boolean(ownedSourceMessage);
   const [showAllHistory, setShowAllHistory] = useState(readingState?.viewport?.showAllHistory ?? false);
   const visibleHistoryRef = useRef(showAllHistory);
   visibleHistoryRef.current = showAllHistory;
@@ -260,10 +274,10 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   // the previous reply by moving it from a tail container into history.
   const tailTurn = turns.at(-1) ?? null;
   const liveTurn = isStreaming && tailTurn?.status === "streaming" ? tailTurn : null;
-  const reserveLatestReply = Boolean(tailTurn?.userCell && !searchActive && !sourceMessage);
+  const reserveLatestReply = Boolean(tailTurn?.userCell && !searchActive && !ownedSourceMessage);
   // DOM Range search needs all loaded turns, not just the current viewport.
   // Use the existing full-history renderer only while the user searches.
-  const shouldVirtualize = !searchActive && !sourceMessage && turns.length > MAX_TURNS_WITHOUT_VIRTUALIZATION + 1;
+  const shouldVirtualize = !searchActive && !ownedSourceMessage && turns.length > MAX_TURNS_WITHOUT_VIRTUALIZATION + 1;
   const historicalTurns = shouldVirtualize ? turns.slice(0, -MAX_TURNS_WITHOUT_VIRTUALIZATION) : [];
   const recentTurns = shouldVirtualize ? turns.slice(-MAX_TURNS_WITHOUT_VIRTUALIZATION) : turns;
   const latestTimelineMessagesRef = useRef(timelineMessages);
@@ -289,50 +303,98 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
 
   useEffect(() => {
     setSourceMessage(null);
-    setRevealStatus("");
+    setRevealStatus(null);
+    settledRevealRequestRef.current = null;
+    if (pendingConversationSwitchId || activeConversationDraftId || revealTarget?.conversationId !== conversationId) {
+      startedReveal.current = null;
+    }
     setRetainedSelection((current) => (
       current.conversationId === conversationId && current.turnIds.length === 0
         ? current
         : { conversationId, turnIds: [] }
     ));
-  }, [conversationId]);
+  }, [conversationId, pendingConversationSwitchId, activeConversationDraftId]);
   useEffect(() => {
-    if (!revealTarget || revealTarget.conversationId !== conversationId || pendingConversationSwitchId || hydrating || historyPage?.loading || startedReveal.current === revealTarget.requestId) return;
+    if (
+      !revealTarget
+      || !conversationId
+      || revealTarget.conversationId !== conversationId
+      || pendingConversationSwitchId
+      || activeConversationDraftId
+      || hydrating
+      || historyPage?.loading
+      || startedReveal.current === revealTarget.requestId
+    ) return;
     cancelBottomScroll();
     startedReveal.current = revealTarget.requestId;
+    settledRevealRequestRef.current = null;
     const ownerState = useAppStore.getState();
     const chat = ownerState.panelSlots.find((slot) => slot.kind === "chat");
     if (chat) ownerState.focusPanel(chat.id);
-    setRevealStatus(tr("正在定位来源消息…"));
+    setRevealStatus({ conversationId: revealTarget.conversationId, text: tr("正在定位来源消息…") });
     isNearBottom.current = false;
     setIsFollowing(false);
     setShowScrollBtn(true);
     void loadRevealMessage(revealTarget).then((result) => {
-      if (useAppStore.getState().messageRevealTarget?.requestId !== revealTarget.requestId) return;
+      const latest = useAppStore.getState();
+      if (
+        latest.messageRevealTarget?.requestId !== revealTarget.requestId
+        || latest.conversationId !== revealTarget.conversationId
+        || latest.pendingConversationSwitchId
+        || latest.activeConversationDraftId
+      ) return;
       if (result === "found") {
         setShowAllHistory(true);
-        setSourceMessage({ id: revealTarget.messageId, requestId: revealTarget.requestId });
+        setSourceMessage({
+          conversationId: revealTarget.conversationId,
+          id: revealTarget.messageId,
+          requestId: revealTarget.requestId,
+        });
       } else {
-        setRevealStatus(result === "missing" ? tr("找不到来源消息，它可能已被删除。") : tr("来源历史加载失败，请再次点击“回到对话”重试。"));
+        settledRevealRequestRef.current = revealTarget.requestId;
+        setRevealStatus({
+          conversationId: revealTarget.conversationId,
+          text: result === "missing"
+            ? tr("找不到来源消息，它可能已被删除。")
+            : tr("来源历史加载失败，请再次点击“回到对话”重试。"),
+        });
         useAppStore.setState({ messageRevealTarget: null });
       }
     });
-  }, [cancelBottomScroll, revealTarget, conversationId, pendingConversationSwitchId, hydrating, historyPage?.loading]);
+  }, [cancelBottomScroll, revealTarget, conversationId, pendingConversationSwitchId, activeConversationDraftId, hydrating, historyPage?.loading]);
   useLayoutEffect(() => {
-    if (!sourceMessage) return;
+    if (!ownedSourceMessage || settledRevealRequestRef.current === ownedSourceMessage.requestId || hydrating) return;
+    const latest = useAppStore.getState();
+    if (
+      latest.conversationId !== ownedSourceMessage.conversationId
+      || latest.pendingConversationSwitchId
+      || latest.activeConversationDraftId
+    ) return;
     cancelBottomScroll();
-    const target = [...(contentRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [])].find((element) => element.dataset.messageId === sourceMessage.id);
+    const target = [...(contentRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [])]
+      .find((element) => element.dataset.messageId === ownedSourceMessage.id);
     if (!target) {
-      const queued = useAppStore.getState().messages.find((message) => message.id === sourceMessage.id)?.queueState === "queued";
-      setRevealStatus(queued ? tr("来源消息仍在队列中，执行后会出现在对话中。") : tr("来源消息已载入，但当前视图无法显示这条记录。"));
-      if (useAppStore.getState().messageRevealTarget?.requestId === sourceMessage.requestId) useAppStore.setState({ messageRevealTarget: null });
+      settledRevealRequestRef.current = ownedSourceMessage.requestId;
+      const queued = latest.messages.find((message) => message.id === ownedSourceMessage.id)?.queueState === "queued";
+      setRevealStatus({
+        conversationId: ownedSourceMessage.conversationId,
+        text: queued
+          ? tr("来源消息仍在队列中，执行后会出现在对话中。")
+          : tr("来源消息已载入，但当前视图无法显示这条记录。"),
+      });
+      if (latest.messageRevealTarget?.requestId === ownedSourceMessage.requestId) {
+        useAppStore.setState({ messageRevealTarget: null });
+      }
       return;
     }
-    target.scrollIntoView({ block: "center", behavior: programmaticScrollBehavior(useAppStore.getState()) });
+    settledRevealRequestRef.current = ownedSourceMessage.requestId;
+    target.scrollIntoView({ block: "center", behavior: programmaticScrollBehavior(latest) });
     ref.current?.focus({ preventScroll: true });
-    setRevealStatus("");
-    if (useAppStore.getState().messageRevealTarget?.requestId === sourceMessage.requestId) useAppStore.setState({ messageRevealTarget: null });
-  }, [cancelBottomScroll, sourceMessage, showAllHistory, reducedMotion]);
+    setRevealStatus(null);
+    if (latest.messageRevealTarget?.requestId === ownedSourceMessage.requestId) {
+      useAppStore.setState({ messageRevealTarget: null });
+    }
+  }, [cancelBottomScroll, ownedSourceMessage, hydrating, showAllHistory, reducedMotion]);
   const firstHistoricalTurnId = historicalTurns[0]?.id;
   const lastHistoricalTurnId = historicalTurns.at(-1)?.id;
   // TanStack includes getItemKey identity in its measurement cache key. Keep
@@ -786,7 +848,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       startLatestTurn();
     }
     else if (latest?.role === "assistant") followBottom();
-  }, [followBottom, startLatestTurn, messages, searchActive, shouldShowMessages, sourceMessage]);
+  }, [followBottom, startLatestTurn, messages, searchActive, shouldShowMessages, ownedSourceMessage]);
 
   useEffect(() => {
     const content = contentRef.current;
@@ -818,7 +880,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         className="mc-message-list-top-fade"
         data-testid="message-list-top-fade"
       />
-      {revealStatus && <div role="status" className="chat-reveal-status">{revealStatus}</div>}
+      {visibleRevealStatus && <div role="status" className="chat-reveal-status">{visibleRevealStatus}</div>}
       <div
         ref={ref}
         data-testid="message-list-scroll"

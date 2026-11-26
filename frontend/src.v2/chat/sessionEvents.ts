@@ -1012,6 +1012,59 @@ export const applyActiveStreamSnapshot = (session: RuntimeSessionSnapshot) => {
   });
 };
 
+export const applyAuthoritativeEmptyConversationReset = (
+  conversationId: string,
+  options: { resetMessages?: boolean; clearPagination?: boolean } = {},
+) => {
+  const id = conversationId.trim();
+  if (!id) return;
+  if (options.resetMessages) {
+    const current = useAppStore.getState();
+    current.hydrateConversationMessages(id, [], {
+      activate: current.conversationId === id,
+      isStreaming: false,
+      confirmedUserMessageIds: [],
+    });
+  }
+  useAppStore.setState((state) => {
+    const nextTurnDiffs = { ...state.turnDiffs };
+    delete nextTurnDiffs[id];
+    const existingWorkbench = state.conversationWorkbenchStates[id];
+    const nextWorkbenches = existingWorkbench
+      ? {
+          ...state.conversationWorkbenchStates,
+          [id]: {
+            ...existingWorkbench,
+            quotedMessage: null,
+            inspectorEntries: [],
+            inspectorFocus: null,
+          },
+        }
+      : state.conversationWorkbenchStates;
+    return {
+      turnDiffs: nextTurnDiffs,
+      ...(options.clearPagination !== false
+        ? {
+            conversationHistoryPages: {
+              ...state.conversationHistoryPages,
+              [id]: { beforeMessageId: "", hasMore: false, loading: false },
+            },
+          }
+        : {}),
+      messageRevealTarget: state.messageRevealTarget?.conversationId === id
+        ? null
+        : state.messageRevealTarget,
+      quotedMessage: state.conversationId === id ? null : state.quotedMessage,
+      ...(state.conversationId === id
+        ? { inspectorEntries: [], inspectorFocus: null }
+        : state.inspectorFocus?.conversationId === id
+          ? { inspectorFocus: null }
+          : {}),
+      conversationWorkbenchStates: nextWorkbenches,
+    };
+  });
+};
+
 const hydrateActiveConversation = (
   conversation: ConversationPayload | null | undefined,
   activeConversationId?: string,
@@ -1074,6 +1127,12 @@ const hydrateActiveConversation = (
     }));
   }
   if (transcript) {
+    const authoritativeEmpty = Boolean(
+      options.forceAuthoritative
+      && Array.isArray(transcript)
+      && transcript.length === 0
+      && !options.preserveStreamingAssistant,
+    );
     const cachedMessages = useAppStore.getState().conversationMessages[conversationId]
       ?? (useAppStore.getState().conversationId === conversationId ? useAppStore.getState().messages : []);
     if (
@@ -1098,6 +1157,12 @@ const hydrateActiveConversation = (
         { activate, isStreaming: messages.some((message) => Boolean(message.isStreaming)),
           confirmedUserMessageIds: hydrated.filter(message => message.role === "user").map(message => message.id) },
       );
+      if (authoritativeEmpty) {
+        applyAuthoritativeEmptyConversationReset(conversationId, {
+          resetMessages: false,
+          clearPagination: !conversation,
+        });
+      }
     }
   }
   restoreProviderInspectorFromTranscript(
@@ -1797,8 +1862,9 @@ export const handleSessionEvent = (
       const activate = !superseded && matchingDraftOwner
         && (!pendingConversationId || switchedConversationId === pendingConversationId);
       const forceAuthoritative = Boolean(
-        switchedConversationId
-        && pendingAuthoritativeConversationResets.delete(switchedConversationId),
+        ev.authoritative_empty
+        || (switchedConversationId
+          && pendingAuthoritativeConversationResets.delete(switchedConversationId)),
       );
       if (switchedConversationId && !superseded) {
         useAppStore.getState().setConversationHydration(
@@ -1809,7 +1875,7 @@ export const handleSessionEvent = (
       }
       if (!activate) {
         if (ev.conversation) hydrateActiveConversation(ev.conversation, switchedConversationId, undefined,
-          { activate: false, preserveStreamingAssistant: true, forceAuthoritative });
+          { activate: false, preserveStreamingAssistant: !ev.authoritative_empty, forceAuthoritative });
       } else if (ev.conversation_id === null && ev.conversation === null) {
         clearActiveConversationView({ preserveMode: (ev as unknown as { archive_navigation?: string }).archive_navigation === "home" });
       } else if (ev.conversation?.archived || ev.conversation?.conversation_type === "side_chat") {
@@ -1819,8 +1885,9 @@ export const handleSessionEvent = (
         const activeStreamIds = Array.isArray(ev.session?.active_stream_conversation_ids)
           ? ev.session.active_stream_conversation_ids
           : [];
-        const preserveStreamingAssistant = activeStreamIds.includes(nextConversationId)
-          || (activeStreamIds.length === 0 && Boolean(ev.session?.active_task_id));
+        const preserveStreamingAssistant = !ev.authoritative_empty
+          && (activeStreamIds.includes(nextConversationId)
+            || (activeStreamIds.length === 0 && Boolean(ev.session?.active_task_id)));
         hydrateActiveConversation(ev.conversation, nextConversationId, undefined, {
           preserveStreamingAssistant,
           forceAuthoritative,

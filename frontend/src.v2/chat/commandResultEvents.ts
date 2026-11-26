@@ -2,7 +2,9 @@ import { useAppStore } from "../stores";
 import { clearGitReviewSelection } from "./diff/git-review-selection";
 import { clearReviewExpansion } from "./diff/review-expansion-state";
 import type { CommandResultEvent, ServerEvent } from "../protocol/events";
+import { isReplayedEvent } from "../protocol/events";
 import * as wsOutbox from "../protocol/ws-outbox";
+import { applyAuthoritativeEmptyConversationReset } from "./sessionEvents";
 import { pushToast } from "../overlays/ToastContainer";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { openAutomations } from "../lib/automations-navigation";
@@ -258,6 +260,9 @@ export const handleCommandResultEvent = (e: ServerEvent): boolean => {
   handleUserMessageAdmission(ev);
   if (ev.command === "clear" && wsOutbox.commandResultSucceeded(ev) && typeof ev.data?.conversation_id === "string") {
     clearDiffCommentScope(ev.data.conversation_id);
+    if (!isReplayedEvent(ev)) {
+      applyAuthoritativeEmptyConversationReset(ev.data.conversation_id, { resetMessages: true });
+    }
   }
   if (ev.command === "conversation.delete" && ev.data?.deleted === true && typeof ev.data.conversation_id === "string") {
     const id = ev.data.conversation_id;

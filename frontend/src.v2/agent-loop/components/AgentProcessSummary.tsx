@@ -38,15 +38,24 @@ export function AgentProcessSummary({
       ? durationLabel
         ? t("你在 {duration} 后停止了", { duration: durationLabel })
         : t("你已停止")
-      : durationLabel
-        ? t("用时 {duration}", { duration: durationLabel })
-        : t("本轮已完成");
+      : status === "partial"
+        ? durationLabel
+          ? t("处理未完成（用时 {duration}）", { duration: durationLabel })
+          : t("处理未完成")
+        : status === "failed"
+          ? durationLabel
+            ? t("处理失败（用时 {duration}）", { duration: durationLabel })
+            : t("处理失败")
+          : durationLabel
+            ? t("用时 {duration}", { duration: durationLabel })
+            : t("本轮已完成");
   const accessibleStatusLabel = displayLabel || t("处理完成");
   const content = (
     <span className="agent-loop-process-summary-body">
       <span className="chat-turn-process-summary-text">
         <span
           className="agent-loop-process-summary-status"
+          data-status={status}
           data-running={running && !durationLabel ? "true" : undefined}
         >
           <span className="agent-loop-process-summary-status-label">

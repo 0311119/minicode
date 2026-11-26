@@ -350,6 +350,7 @@ export interface ConversationSwitchedEvent {
   conversation_id?: string | null;
   conversation?: ConversationRecordPayload | null;
   is_hydrating?: boolean;
+  authoritative_empty?: boolean;
   context_pending?: boolean;
   capabilities_pending?: boolean;
   capabilities_deferred?: boolean;

@@ -2023,3 +2023,17 @@ it("accepts complete official-agent turn and summary protocol frames without war
   expect(warn).not.toHaveBeenCalled();
   warn.mockRestore();
 });
+
+it("validates optional authoritative_empty boolean flag on conversation.switched", () => {
+  const validSwitched = {
+    type: "conversation.switched",
+    conversation_id: "c1",
+    is_hydrating: false,
+    authoritative_empty: true,
+    conversation: { id: "c1", title: "C1", transcript: [] },
+  };
+  expect(normalizeInboundServerEvent(validSwitched)).toMatchObject({ authoritative_empty: true });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  expect(normalizeInboundServerEvent({ ...validSwitched, authoritative_empty: "true" })).toBeNull();
+  warn.mockRestore();
+});

@@ -3,6 +3,8 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AgentProcessSummary } from "./AgentProcessSummary";
+import { projectMessagesToTurns } from "../../chat/chatSurfaceState";
+import type { ChatMessage } from "../../stores/types";
 
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 
@@ -136,8 +138,8 @@ describe("AgentProcessSummary", () => {
     expect(screen.queryByText(/个工具|个失败/)).toBeNull();
   });
 
-  it("keeps non-success terminal states formatted consistently without fabricating failure labels", () => {
-    render(
+  it("shows localized failed and incomplete labels with or without elapsed seconds and never labels crash recovery completed", () => {
+    const view = render(
       <AgentProcessSummary
         status="failed"
         processExpanded={false}
@@ -147,8 +149,97 @@ describe("AgentProcessSummary", () => {
       />,
     );
 
-    expect(screen.getByRole("status", { name: "用时 1秒" })).toBeTruthy();
-    expect(screen.getByText("用时 1秒")).toBeTruthy();
-    expect(screen.queryByText("处理失败")).toBeNull();
+    expect(screen.getByRole("status", { name: "处理失败（用时 1秒）" })).toBeTruthy();
+    expect(screen.getByText("处理失败（用时 1秒）")).toBeTruthy();
+    expect(view.container.querySelector('.agent-loop-process-summary-status[data-status="failed"]')).toBeTruthy();
+    expect(view.container.querySelector(".agent-loop-process-summary-icon")).toBeNull();
+    expect(screen.queryByText(/已完成/)).toBeNull();
+
+    view.rerender(
+      <AgentProcessSummary
+        status="failed"
+        processExpanded={false}
+        hasTimelineItems={false}
+        durationMs={500}
+        onToggle={() => undefined}
+      />,
+    );
+    expect(screen.getByRole("status", { name: "处理失败" })).toBeTruthy();
+
+    view.rerender(
+      <AgentProcessSummary
+        status="partial"
+        processExpanded={false}
+        hasTimelineItems
+        durationMs={138}
+        onToggle={() => undefined}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
+    expect(screen.getByText("处理未完成")).toBeTruthy();
+    expect(view.container.querySelector('.agent-loop-process-summary-status[data-status="partial"]')).toBeTruthy();
+    expect(screen.queryByText(/已完成|你已停止/)).toBeNull();
+
+    view.rerender(
+      <AgentProcessSummary
+        status="partial"
+        processExpanded={true}
+        hasTimelineItems
+        durationMs={5_000}
+        onToggle={() => undefined}
+      />,
+    );
+    expect(screen.getByText("处理未完成（用时 5秒）")).toBeTruthy();
+    expect(screen.queryByText(/已完成|你已停止/)).toBeNull();
+  });
+
+  it("maps crash-recovered partial and runtime_interrupted assistant messages to partial turn status distinct from manual stop", () => {
+    const partialMessages: ChatMessage[] = [
+      { id: "u-crash-1", role: "user", content: "Run crash check", artifacts: [], timestamp: 100 },
+      {
+        id: "a-crash-1",
+        role: "assistant",
+        content: "",
+        artifacts: [],
+        timestamp: 200,
+        durationMs: 138,
+        terminalStatus: "partial",
+        terminationReason: "run_in_progress",
+        blocks: [
+          {
+            type: "tool_call",
+            record: { id: "call-1", name: "run_command", args: { command: "sleep 90" }, status: "partial", resultKind: "command" },
+          },
+          { type: "text", itemId: "iter:1:agent-message:1", content: "Partial output preserved", source: "model_final", status: "completed", isStreaming: false },
+        ],
+      },
+    ];
+    const [partialTurn] = projectMessagesToTurns(partialMessages, false, "/repo");
+    expect(partialTurn.status).toBe("partial");
+    expect(partialTurn.committedCells.some((cell) => cell.kind === "exec" && cell.status === "partial")).toBe(true);
+    expect(partialTurn.finalAnswerCell?.markdownSource).toContain("Partial output preserved");
+
+    const runtimeInterruptedMessages: ChatMessage[] = [
+      { id: "u-crash-2", role: "user", content: "Second run", artifacts: [], timestamp: 300 },
+      {
+        id: "a-crash-2",
+        role: "assistant",
+        content: "",
+        artifacts: [],
+        timestamp: 400,
+        durationMs: 250,
+        terminalStatus: "interrupted",
+        terminationReason: "runtime_interrupted",
+        blocks: [],
+      },
+    ];
+    const [interruptedCrashTurn] = projectMessagesToTurns(runtimeInterruptedMessages, false, "/repo");
+    expect(interruptedCrashTurn.status).toBe("partial");
+
+    const [manualStopTurn] = projectMessagesToTurns([
+      { id: "u-stop", role: "user", content: "Manual stop", artifacts: [], timestamp: 500 },
+      { id: "a-stop", role: "assistant", content: "", artifacts: [], timestamp: 600, terminalStatus: "interrupted", terminationReason: "user_cancelled", blocks: [] },
+    ], false, "/repo");
+    expect(manualStopTurn.status).toBe("interrupted");
   });
 });

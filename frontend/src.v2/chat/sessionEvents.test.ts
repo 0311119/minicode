@@ -3647,3 +3647,109 @@ describe("session snapshots drop prompts the backend no longer holds", () => {
     expect(ordered[4].queueState).toBe("queued");
   });
 });
+
+describe("authoritative empty resets clear stale history without disturbing drafts or sibling owners", () => {
+  it("replaces cached messages and history references on authoritative_empty switched events", () => {
+    const staleMessages: ChatMessage[] = [
+      { id: "m-old-u", role: "user", content: "Old fact", artifacts: [], timestamp: 10 },
+      { id: "m-old-a", role: "assistant", content: "Old answer", artifacts: [], timestamp: 20 },
+    ];
+    const otherMessages: ChatMessage[] = [
+      { id: "m-other-u", role: "user", content: "Keep other", artifacts: [], timestamp: 15 },
+    ];
+    const turnDiff: TurnDiffState = { threadId: "conv-clear-a", turnId: "t1", diff: "--- a\n+++ b", updatedAt: 1 };
+    const otherDiff: TurnDiffState = { threadId: "conv-clear-b", turnId: "t2", diff: "--- c\n+++ d", updatedAt: 2 };
+    useAppStore.setState({
+      conversationId: "conv-clear-a",
+      pendingConversationSwitchId: null,
+      pendingConversationCreateId: null,
+      conversations: [
+        { id: "conv-clear-a", title: "A", updatedAt: "", revision: 1 },
+        { id: "conv-clear-b", title: "B", updatedAt: "", revision: 1 },
+      ],
+      messages: staleMessages,
+      conversationMessages: { "conv-clear-a": staleMessages, "conv-clear-b": otherMessages },
+      conversationHistoryPages: {
+        "conv-clear-a": { beforeMessageId: "m-older", hasMore: true, loading: false },
+        "conv-clear-b": { beforeMessageId: "m-b-older", hasMore: true, loading: false },
+      },
+      turnDiffs: { "conv-clear-a": turnDiff, "conv-clear-b": otherDiff },
+      messageRevealTarget: { conversationId: "conv-clear-a", messageId: "m-old-a", requestId: "rev-1" },
+      quotedMessage: { messageId: "m-old-a", role: "assistant", text: "Old answer" },
+      draft: "Unsent draft A",
+      attachments: [{ id: "att-1", name: "note.txt", path: "/tmp/note.txt" }],
+      inspectorEntries: [{ targetKind: "message", targetId: "note-old", payload: { old: true }, timestamp: 1 }],
+      inspectorFocus: { kind: "message", id: "note-old", conversationId: "conv-clear-a" },
+    });
+
+    handleSessionEvent({
+      type: "conversation.switched",
+      conversation_id: "conv-clear-a",
+      is_hydrating: false,
+      authoritative_empty: true,
+      conversation: {
+        id: "conv-clear-a",
+        title: "A",
+        revision: 2,
+        transcript: [],
+        transcript_page: { before_message_id: null, has_more: false },
+      },
+      session: { active_task_id: "bg-task-on-b", active_stream_conversation_ids: [] },
+    } as unknown as ServerEvent, { textStreamBuffer: makeBuffer(), thinkingStreamBuffer: makeBuffer() });
+
+    const state = useAppStore.getState();
+    expect(state.messages).toEqual([]);
+    expect(state.conversationMessages["conv-clear-a"]).toEqual([]);
+    expect(state.conversationHistoryPages["conv-clear-a"]).toEqual({ beforeMessageId: "", hasMore: false, loading: false });
+    expect(state.turnDiffs["conv-clear-a"]).toBeUndefined();
+    expect(state.messageRevealTarget).toBeNull();
+    expect(state.quotedMessage).toBeNull();
+    expect(state.inspectorEntries).toEqual([]);
+    expect(state.inspectorFocus).toBeNull();
+    expect(state.draft).toBe("Unsent draft A");
+    expect(state.attachments).toHaveLength(1);
+    expect(state.conversationMessages["conv-clear-b"]).toEqual(otherMessages);
+    expect(state.conversationHistoryPages["conv-clear-b"]).toEqual({ beforeMessageId: "m-b-older", hasMore: true, loading: false });
+    expect(state.turnDiffs["conv-clear-b"]).toEqual(otherDiff);
+
+    // Subsequent new turn hydrates cleanly without old deleted turns.
+    handleSessionEvent({
+      type: "conversation.switched",
+      conversation_id: "conv-clear-a",
+      is_hydrating: false,
+      conversation: {
+        id: "conv-clear-a",
+        title: "A",
+        revision: 3,
+        transcript: [
+          { id: "m-new-u", role: "user", content: "Fresh question", timestamp: 30 },
+          { id: "m-new-a", role: "assistant", content: "Fresh answer", timestamp: 31 },
+        ],
+      },
+    } as unknown as ServerEvent, { textStreamBuffer: makeBuffer(), thinkingStreamBuffer: makeBuffer() });
+    expect(useAppStore.getState().messages.map((message) => message.id)).toEqual(["m-new-u", "m-new-a"]);
+  });
+
+  it("still preserves cached history when a non-authoritative switched snapshot omits transcript entries", () => {
+    const cached: ChatMessage[] = [
+      { id: "m-keep-u", role: "user", content: "Keep", artifacts: [], timestamp: 10 },
+    ];
+    useAppStore.setState({
+      conversationId: "conv-cache",
+      pendingConversationSwitchId: null,
+      conversations: [{ id: "conv-cache", title: "Cache", updatedAt: "", revision: 1 }],
+      messages: cached,
+      conversationMessages: { "conv-cache": cached },
+    });
+
+    handleSessionEvent({
+      type: "conversation.switched",
+      conversation_id: "conv-cache",
+      is_hydrating: true,
+      conversation: { id: "conv-cache", title: "Cache", revision: 1, transcript: [] },
+    } as unknown as ServerEvent, { textStreamBuffer: makeBuffer(), thinkingStreamBuffer: makeBuffer() });
+
+    expect(useAppStore.getState().messages).toEqual(cached);
+    expect(useAppStore.getState().conversationMessages["conv-cache"]).toEqual(cached);
+  });
+});
