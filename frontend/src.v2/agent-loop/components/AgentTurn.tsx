@@ -28,6 +28,8 @@ export const AgentTurn = memo(function AgentTurn({
   turn,
   renderCell,
   defaultProcessExpanded,
+  allowCollapseBeforeFinal = false,
+  foldOnCompleteOnly = false,
   hasMoreHistory = false,
   onLoadHistory,
   persistentContent,
@@ -36,20 +38,23 @@ export const AgentTurn = memo(function AgentTurn({
   turn: AgentLoopTurnProjection;
   renderCell: RenderAgentCell;
   defaultProcessExpanded?: boolean;
+  allowCollapseBeforeFinal?: boolean;
+  foldOnCompleteOnly?: boolean;
   hasMoreHistory?: boolean;
   onLoadHistory?: () => void;
   persistentContent?: React.ReactNode;
   collapsedContent?: React.ReactNode;
 }) {
-  // Live and incomplete work starts open. Only a complete final answer folds
-  // it automatically. The parent's toggle and explicitly opened evidence
-  // retain the parent; child details keep their independent reading choices.
+  // Live and pre-final work stays inline and open. Only readable final-answer
+  // start (or completed item in child transcript mode) reveals and collapses the
+  // whole-turn disclosure, while retaining explicit reader choices.
   const { t } = useI18n();
-  const initialProcessExpanded = !turn.hasCompleteFinalAnswer
+  const finalBoundaryReached = foldOnCompleteOnly ? turn.hasCompleteFinalAnswer : turn.hasFinalAnswerStarted;
+  const initialProcessExpanded = !finalBoundaryReached
     ? true
-    : defaultProcessExpanded ?? turn.initialProcessExpanded;
+    : defaultProcessExpanded ?? !finalBoundaryReached;
   const [processPreference, setProcessPreference, userToggled] = useTranscriptReadingPreference("process", {
-    complete: turn.hasCompleteFinalAnswer,
+    complete: finalBoundaryReached,
     expanded: initialProcessExpanded,
   });
   const searching = useTranscriptSearch();
@@ -61,15 +66,25 @@ export const AgentTurn = memo(function AgentTurn({
     return [items.slice(0, boundary), items.slice(boundary)] as const;
   }, [turn.workItems]);
   const [protectedDetailReading, protectDetailReading] = useProcessDetailReading(turn.id);
-  const reachedCompleteAnswer = turn.hasCompleteFinalAnswer && !processPreference.complete;
-  const lostCompleteAnswer = !turn.hasCompleteFinalAnswer && processPreference.complete;
-  // Completion belongs to the saved reading choice, so it also folds when a
-  // virtualized row first mounts after the final item arrived offscreen.
-  const nextExpanded = reachedCompleteAnswer && !userToggled.current ? defaultProcessExpanded ?? false
-    : lostCompleteAnswer && !userToggled.current ? true
+  const reachedFinalAnswerStart = finalBoundaryReached && !processPreference.complete;
+  const lostFinalAnswerStart = !finalBoundaryReached && processPreference.complete;
+  // Final-answer disclosure belongs to the saved reading choice, so it also folds when a
+  // virtualized row first mounts after the final item started offscreen.
+  const nextExpanded = reachedFinalAnswerStart && !userToggled.current ? defaultProcessExpanded ?? false
+    : lostFinalAnswerStart && !userToggled.current ? true
     : processPreference.expanded;
-  const processExpanded = searching || nextExpanded
-    || turn.hasCompleteFinalAnswer && protectedDetailReading && !userToggled.current;
+  const standaloneNotice = !turn.userCell && openingUserItems.length === 0 && turn.status === "completed"
+    && turn.processCells.length > 0
+    && turn.processCells.every((cell) => cell.kind === "status_notice" || cell.kind === "context_compaction");
+  const canShowProcessDisclosure = !standaloneNotice && (
+    turn.status !== "running"
+    || finalBoundaryReached
+    || Boolean(allowCollapseBeforeFinal)
+  );
+  const processExpanded = !canShowProcessDisclosure
+    ? true
+    : searching || nextExpanded
+      || finalBoundaryReached && protectedDetailReading && !userToggled.current;
   const previouslyExpanded = useRef(false);
   useEffect(() => {
     if (processExpanded && !previouslyExpanded.current) onLoadHistory?.();
@@ -80,16 +95,16 @@ export const AgentTurn = memo(function AgentTurn({
   }, [setProcessPreference]);
 
   useEffect(() => {
-    if (!reachedCompleteAnswer && !lostCompleteAnswer) return;
+    if (!reachedFinalAnswerStart && !lostFinalAnswerStart) return;
     const next = {
-      complete: turn.hasCompleteFinalAnswer,
+      complete: finalBoundaryReached,
       expanded: nextExpanded,
     };
     setProcessPreference(next);
   }, [
-    turn.hasCompleteFinalAnswer,
-    reachedCompleteAnswer,
-    lostCompleteAnswer,
+    finalBoundaryReached,
+    reachedFinalAnswerStart,
+    lostFinalAnswerStart,
     nextExpanded,
     setProcessPreference,
   ]);
@@ -155,11 +170,10 @@ export const AgentTurn = memo(function AgentTurn({
   const showProcessStack =
     turn.hasProcessContent &&
     processExpanded && (visibleTimelineCells.length > 0 || hasMoreHistory);
-  const standaloneNotice = !turn.userCell && openingUserItems.length === 0 && turn.status === "completed"
-    && turn.processCells.length > 0
-    && turn.processCells.every((cell) => cell.kind === "status_notice" || cell.kind === "context_compaction");
   const firstProcessItemId = partitionedWorkItems?.find((entry) => entry.kind === "process")?.item.id;
-  const processSummary = standaloneNotice ? null : (
+  const showProcessSummary = canShowProcessDisclosure
+    && (hasTimelineItems || (turn.status !== "running" && turn.hasProcessContent));
+  const processSummary = showProcessSummary ? (
     <AgentProcessSummary
       status={turn.status}
       processExpanded={processExpanded}
@@ -172,7 +186,7 @@ export const AgentTurn = memo(function AgentTurn({
         setProcessExpanded(!processExpanded);
       }}
     />
-  );
+  ) : null;
   const fileChanges = diffCells.length > 0 && turn.status !== "running" ? (
     <section className="chat-turn-diff-zone agent-loop-diff-area" data-zone="diff" aria-label="文件修改">
       {diffCells.map((cell) => renderCell({ key: cell.id, cell }))}
@@ -199,11 +213,11 @@ export const AgentTurn = memo(function AgentTurn({
         <section
           className="chat-turn-process agent-loop-process agent-loop-work-area"
           data-zone="work"
-          data-active={turn.status === "running" && !turn.hasCompleteFinalAnswer ? "true" : "false"}
+          data-active={turn.status === "running" && !finalBoundaryReached ? "true" : "false"}
           data-collapsed={!processExpanded ? "true" : "false"}
           aria-label="Agent 处理进度"
         >
-          {(turn.hasProcessContent || hasTimelineItems) && processSummary}
+          {processSummary}
           {!processExpanded && collapsedContent}
 
           {partitionedWorkItems ? (

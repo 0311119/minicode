@@ -4,6 +4,7 @@ import { acknowledgeMessageUpdate, messageCollectionUpdate, messageTopologyKey, 
 import {
   getContentBlocks,
   getPresentedContentBlocks,
+  isExplicitFinalAnswerSource,
   isFinalAnswerBlock,
   isLegacyTextBlock,
 } from "../lib/content-blocks";
@@ -898,6 +899,7 @@ function buildTurn(
     committedCells: assistantMessage.toolPage?.remaining ? committedCells.filter((cell) => cell.kind !== "diff") : committedCells,
     activeCell,
     finalAnswerCell,
+    hasPostFinalActivity: Boolean(projection.hasPostFinalActivity),
     status: assistantMessage.isStreaming
       ? "streaming"
       : presentedTerminalStatus === "failed"
@@ -1055,6 +1057,18 @@ function positionsForCells(cells: CommittedCellState[]): Map<string, number> {
 
 function updateTurnCells(base: ChatTurnState, message: ChatMessage): ChatTurnState | null {
   const update = streamingMessageUpdate(message)!;
+  if (
+    base.hasPostFinalActivity
+    || Boolean(base.finalAnswerCell)
+    || (base.activeCell?.kind === "streaming_assistant_tail"
+      && isExplicitFinalAnswerSource(base.activeCell.source)
+      && Array.from(update.changes.keys()).some((blockIndex) => {
+        const changed = message.blocks?.[blockIndex];
+        return !(changed?.type === "text" && changed.delivery !== "async" && isExplicitFinalAnswerSource(changed.source));
+      }))
+  ) {
+    return null;
+  }
   const positions = positionsForCells(base.committedCells);
   let committedCells = base.committedCells;
   let activeCell = base.activeCell;

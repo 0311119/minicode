@@ -306,13 +306,13 @@ describe("real item/terminal disclosure and child roles", () => {
   });
 
   it.each([false,true])("keeps the parent's explicit live toggle across completion, transcript=%s", (child) => {
-    const {rerender}=render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    const {rerender}=render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} allowCollapseBeforeFinal />);
     fireEvent.click(screen.getByRole("button", { name:"收起处理步骤" }));
     fireEvent.click(screen.getByRole("button", { name:"展开处理步骤" }));
-    complete();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    complete();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} allowCollapseBeforeFinal />);
     expect(screen.getByRole("button", { name:"收起处理步骤" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name:"收起处理步骤" }));
-    done();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    done();rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} allowCollapseBeforeFinal />);
     expect(screen.getByRole("button", { name:"展开处理步骤" })).toBeTruthy();
   });
 
@@ -498,5 +498,93 @@ describe("real item/terminal disclosure and child roles", () => {
     rerender(<ChatTurn turn={turn()} />);
     expect(screen.getByText("我会先查询来源并核对日期。")).toBeTruthy();
     expect(screen.getByLabelText("Agent 处理进度").getAttribute("data-collapsed")).toBe("false");
+  });
+
+  it("keeps pre-final phases inline without premature disclosure and folds as soon as readable model_final starts", () => {
+    useAppStore.setState({
+      conversationId: "phases",
+      isStreaming: true,
+      conversationStreaming: { phases: true },
+      messages: [
+        { id: "u1", role: "user", content: "检查项目文件", timestamp: 1_000 },
+        { id: "a1", role: "assistant", content: "", timestamp: 1_100, runStartedAt: 1_000, isStreaming: true, turnId: "t-phases", blocks: [] },
+      ],
+    });
+    const phaseTurn = () => projectMessagesToTurns(useAppStore.getState().messages, useAppStore.getState().isStreaming)[0];
+    const emitPhase = (event: Record<string, unknown>) => handleChatStreamEvent(event as ServerEvent, "phases", handlers);
+
+    // main-01: waiting before any block arrives — inline thinking only, no 处理中 / 已处理 toggle
+    const { rerender } = render(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    const waitingStatus = screen.getByRole("status");
+    expect(waitingStatus.querySelector(".process-shimmer")?.textContent).toContain("正在思考");
+    expect(screen.queryByRole("status", { name: "处理中" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "展开处理步骤" })).toBeNull();
+
+    // main-02: reasoning summary delta
+    emitPhase({ type: "reasoning_summary.delta", conversation_id: "phases", message_id: "a1", turn_id: "t-phases", delta: "**Checking readme**" });
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    expect(screen.queryByRole("status", { name: "处理中" })).toBeNull();
+
+    // main-03: commentary preamble
+    emitPhase({ type: "item.completed", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      item: { id: "c1", type: "agent_message", text: "我会先读取目标文件。", source: "commentary", status: "completed" } });
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.getByText("我会先读取目标文件。")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+
+    // main-04 / main-05 / main-06: tool running then settled before final
+    emitPhase({ type: "tool_call", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      id: "tool-read", name: "read_file", args: { file_path: "README.md" }, status: "running", seq: 1 });
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    emitPhase({ type: "tool_result", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      id: "tool-read", name: "read_file", status: "success", success: true, output: "ok", seq: 2 });
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.getByText("我会先读取目标文件。")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+
+    // pending tail must NOT collapse or reveal whole-turn disclosure
+    useAppStore.getState().startAgentMessage("pending-1", "phases", "a1", "pending");
+    useAppStore.getState().appendAgentMessageDelta("pending-1", "临时探测输出", "phases", "a1", "pending");
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.queryByRole("button", { name: "展开处理步骤" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    emitPhase({ type: "item.completed", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      item: { id: "pending-1", type: "agent_message", text: "临时探测输出", source: "commentary", status: "completed" } });
+
+    // main-07: model_final starts streaming readable text (not yet completed) -> disclosure appears & folds immediately
+    emitPhase({ type: "item.started", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      item: { id: "final-1", type: "agent_message", text: "", source: "model_final", status: "in_progress" } });
+    useAppStore.getState().appendAgentMessageDelta("final-1", "首段最终结论已经可读。", "phases", "a1", "model_final");
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    const liveFolded = screen.getByRole("button", { name: "展开处理步骤" });
+    expect(liveFolded.getAttribute("aria-expanded")).toBe("false");
+    expect(liveFolded.textContent).toMatch(/^已处理 /);
+    expect(screen.getByText("首段最终结论已经可读。")).toBeTruthy();
+    expect(screen.queryByText("我会先读取目标文件。")).toBeNull();
+
+    // Post-final tool activity reopens process inline without whole-turn toggle
+    emitPhase({ type: "item.completed", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      item: { id: "final-1", type: "agent_message", text: "首段最终结论已经可读。", source: "model_final", status: "completed" } });
+    emitPhase({ type: "tool_call", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      id: "tool-post", name: "run_command", args: { command: "pwd" }, status: "running", seq: 3 });
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.getByText("我会先读取目标文件。")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "展开处理步骤" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+
+    // main-08 / main-09: post-final finishes, second model_final commits, then done completes turn
+    emitPhase({ type: "tool_result", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      id: "tool-post", name: "run_command", status: "success", success: true, output: "/work", exit_code: 0, seq: 4 });
+    emitPhase({ type: "item.completed", conversation_id: "phases", message_id: "a1", turn_id: "t-phases",
+      item: { id: "final-2", type: "agent_message", text: "补充验证已完成。", source: "model_final", status: "completed" }, finish_reason: "stop" });
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.getByRole("button", { name: "展开处理步骤" }).textContent).toMatch(/^已处理 /);
+    emitPhase({ type: "done", conversation_id: "phases", message_id: "a1", turn_id: "t-phases", status: "completed", duration_ms: 4_000, usage: {} });
+    rerender(<ChatTurn turn={phaseTurn()} conversationId="phases" />);
+    expect(screen.getByRole("button", { name: "展开处理步骤" }).textContent).toMatch(/^用时 /);
+    expect(screen.getByText(/补充验证已完成。/)).toBeTruthy();
   });
 });

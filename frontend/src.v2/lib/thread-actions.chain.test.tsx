@@ -24,6 +24,7 @@ import { DEFAULT_SHORTCUT_BINDINGS } from "./keyboard-shortcuts";
 import { canExecuteThreadAction, captureThreadActionOwner, executeThreadAction, THREAD_ACTION_EVENTS } from "./thread-actions";
 import { automaticReadHolds } from "../chat/threadReadState";
 import { LS } from "../stores/shared-helpers";
+import { dispatchQueuedMessageHistory, resetQueuedMessageHistoryForTests, waitForQueuedMessageHistory } from "../composer/queued-message-undo";
 
 const KeyboardHarness = () => { useKeyboardShortcuts(); return null; };
 const DesktopHarness = () => { useDesktopEvents(); return null; };
@@ -62,7 +63,7 @@ beforeEach(() => {
   });
   automaticReadHolds.clear();
 });
-afterEach(() => { cleanup(); window.__MINICODE_RUNTIME__ = undefined; localStorage.removeItem(LS.shortcutBindings); });
+afterEach(() => { cleanup(); resetQueuedMessageHistoryForTests(); window.__MINICODE_RUNTIME__ = undefined; localStorage.removeItem(LS.shortcutBindings); });
 
 const expectSixActions = async () => {
   await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(3));
@@ -405,5 +406,138 @@ describe("new source chat action chains", () => {
     }
     expect(mocks.copy).not.toHaveBeenCalled(); expect(mocks.send).not.toHaveBeenCalled();
     expect(mocks.confirm).not.toHaveBeenCalled(); expect(mocks.remove).not.toHaveBeenCalled();
+  });
+
+  it("records pin and unpin app undo transactions and restores neighbor placement with Cmd+Z / Cmd+Shift+Z", async () => {
+    useAppStore.setState({
+      isStreaming: false,
+      conversationId: "A",
+      pinnedConversationIds: ["P1", "A", "P2"],
+      conversations: [
+        { id: "P1", title: "Pin 1", workspaceRoot: "C:/P1", updatedAt: "today", pinned: true },
+        { id: "A", title: "Chat A", workspaceRoot: "C:/project/A", updatedAt: "today", pinned: true },
+        { id: "P2", title: "Pin 2", workspaceRoot: "C:/P2", updatedAt: "today", pinned: true },
+      ],
+    });
+    const nonEditBtn = document.createElement("button");
+    document.body.appendChild(nonEditBtn);
+    nonEditBtn.focus();
+    render(<KeyboardHarness />);
+
+    await executeThreadAction("toggleThreadPin", captureThreadActionOwner()!);
+    expect(mocks.send).toHaveBeenCalledWith({ type: "conversation.pin.set", conversation_id: "A", pinned: false }, "conversation.pin.set");
+    act(() => {
+      useAppStore.setState({
+        pinnedConversationIds: ["P1", "P2"],
+        conversations: [
+          { id: "P1", title: "Pin 1", workspaceRoot: "C:/P1", updatedAt: "today", pinned: true },
+          { id: "A", title: "Chat A", workspaceRoot: "C:/project/A", updatedAt: "today", pinned: false },
+          { id: "P2", title: "Pin 2", workspaceRoot: "C:/P2", updatedAt: "today", pinned: true },
+        ],
+      });
+    });
+
+    fireEvent.keyDown(nonEditBtn, { key: "z", code: "KeyZ", ctrlKey: true });
+    await act(async () => { await waitForQueuedMessageHistory(); });
+    expect(mocks.send).toHaveBeenCalledWith({
+      type: "conversation.pin.set",
+      conversation_id: "A",
+      pinned: true,
+      before_conversation_id: "P2",
+    }, "conversation.pin.set");
+
+    fireEvent.keyDown(nonEditBtn, { key: "z", code: "KeyZ", ctrlKey: true, shiftKey: true });
+    await act(async () => { await waitForQueuedMessageHistory(); });
+    expect(mocks.send).toHaveBeenLastCalledWith({
+      type: "conversation.pin.set",
+      conversation_id: "A",
+      pinned: false,
+    }, "conversation.pin.set");
+    nonEditBtn.remove();
+  });
+
+  it("undoes and redoes header archive back to B when triggered on home via menu event or Cmd+Z without keeping native undo hijack", async () => {
+    useAppStore.setState({
+      isStreaming: false,
+      conversationId: "B",
+      pinnedConversationIds: ["P1", "B"],
+      conversations: [
+        { id: "P1", title: "Pin 1", workspaceRoot: "C:/P1", updatedAt: "today", pinned: true },
+        { id: "B", title: "Chat B", workspaceRoot: "C:/project/B", updatedAt: "today", pinned: true },
+      ],
+    });
+    const originalSwitch = useAppStore.getState().requestConversationSwitch;
+    const requestSwitch = vi.fn();
+    useAppStore.setState({ requestConversationSwitch: requestSwitch });
+    render(<><KeyboardHarness /><DesktopHarness /></>);
+    try {
+      await executeThreadAction("archiveThread", captureThreadActionOwner()!);
+      expect(mocks.send).toHaveBeenCalledWith({
+        type: "conversation.archive",
+        conversation_id: "B",
+        archived: true,
+        archive_navigation: "home",
+      }, "conversation.archive");
+      act(() => {
+        useAppStore.setState({
+          conversationId: null,
+          pinnedConversationIds: ["P1"],
+          conversations: [
+            { id: "P1", title: "Pin 1", workspaceRoot: "C:/P1", updatedAt: "today", pinned: true },
+            { id: "B", title: "Chat B", workspaceRoot: "C:/project/B", updatedAt: "today", pinned: true, archived: true },
+          ],
+        });
+      });
+
+      fireEvent(window, new Event("undo-app-action"));
+      await act(async () => { await waitForQueuedMessageHistory(); });
+      expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: "conversation.unarchive",
+        conversation_id: "B",
+        archived: false,
+        restore_pin: true,
+      }), "conversation.unarchive");
+      expect(requestSwitch).toHaveBeenCalledWith("B");
+      expect(mocks.toast).toHaveBeenCalledWith("已恢复聊天", "success");
+
+      fireEvent(window, new Event("redo-app-action"));
+      await act(async () => { await waitForQueuedMessageHistory(); });
+      expect(mocks.send).toHaveBeenLastCalledWith({
+        type: "conversation.archive",
+        conversation_id: "B",
+        archived: true,
+        archive_navigation: "home",
+      }, "conversation.archive");
+    } finally {
+      useAppStore.setState({ requestConversationSwitch: originalSwitch });
+    }
+  });
+
+  it("does not register fake undo transactions on rejection, confirmation cancel, or expiry and surfaces undo errors", async () => {
+    mocks.send.mockResolvedValueOnce({ type: "command.result", level: "error", message: "pin rejected" });
+    await executeThreadAction("toggleThreadPin", captureThreadActionOwner()!);
+    expect(dispatchQueuedMessageHistory("undo")).toBe(false);
+
+    mocks.confirm.mockResolvedValueOnce(false);
+    await executeThreadAction("archiveThread", captureThreadActionOwner()!);
+    expect(dispatchQueuedMessageHistory("undo")).toBe(false);
+
+    const now = Date.now();
+    const spy = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      await executeThreadAction("toggleThreadPin", captureThreadActionOwner()!);
+      spy.mockReturnValue(now + 60_001);
+      expect(dispatchQueuedMessageHistory("undo")).toBe(false);
+
+      spy.mockReturnValue(now);
+      await executeThreadAction("toggleThreadPin", captureThreadActionOwner()!);
+      mocks.send.mockResolvedValueOnce({ type: "command.result", level: "error", message: "backend undo failed" });
+      expect(dispatchQueuedMessageHistory("undo")).toBe(true);
+      await act(async () => { await waitForQueuedMessageHistory(); });
+      expect(mocks.toast).toHaveBeenCalledWith("backend undo failed", "error");
+      expect(dispatchQueuedMessageHistory("redo")).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

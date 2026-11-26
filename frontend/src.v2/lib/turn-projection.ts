@@ -2,6 +2,7 @@ import type { ContentBlock } from "../stores/types";
 import { projectSourceAssistantText } from "./source-assistant-text";
 import {
   isCompletedAgentMessageBlock,
+  isExplicitFinalAnswerSource,
   isFinalAnswerBlock,
   isLegacyTextBlock,
 } from "./content-blocks";
@@ -95,6 +96,7 @@ export interface TurnProjection {
   durationMs: number;
   hasFailure: boolean;
   hasPendingUserAction: boolean;
+  hasPostFinalActivity?: boolean;
 }
 
 export interface ProjectTurnOptions {
@@ -440,6 +442,11 @@ export function projectTurn(
   const userInputs: Array<{ userMessageId: string; segment: number }> = [];
   let segment = 0;
   let imageGroup: TurnActivityItem | null = null;
+  let sawFinalCandidate = false;
+  let activeFinalAfterward = false;
+  const markPostFinalActivity = () => {
+    if (sawFinalCandidate) activeFinalAfterward = false;
+  };
   blocks.forEach((block, index) => {
     // A typed lifecycle owns its persisted progress mirror.
     if (block.type === "progress" && block.toolCallId && typedToolIds.has(block.toolCallId)) return;
@@ -454,12 +461,14 @@ export function projectTurn(
     // Transport receipts have no independent transcript item.
     if (!imageView && !codeModeWrapper && !transientProgress) imageGroup = null;
     if (block.type === "user_input") {
+      markPostFinalActivity();
       segment += 1;
       userInputs.push({ userMessageId: block.userMessageId, segment });
       return;
     }
     if (block.type === "guardian_assessment") {
       if (block.review.status === "approved" || attachedIds.has(block.review.id)) return;
+      markPostFinalActivity();
       const review = block.review;
       activityItems.push({ id: review.id, kind: "guardianReview", review, blocks: [block],
         status: review.status === "in_progress" ? "running" : "completed", startedAt: review.started_at_ms,
@@ -468,8 +477,11 @@ export function projectTurn(
       return;
     }
     if (block.type === "guardian_warning") {
-      if (block.interruption) activityItems.push({ id: `guardian-warning:${index}`, kind: "guardianWarning", blocks: [block],
-        content: block.message, status: "info", hasFailure: false, hasPendingUserAction: false, segment });
+      if (block.interruption) {
+        markPostFinalActivity();
+        activityItems.push({ id: `guardian-warning:${index}`, kind: "guardianWarning", blocks: [block],
+          content: block.message, status: "info", hasFailure: false, hasPendingUserAction: false, segment });
+      }
       return;
     }
     if (block.type === "tool_call") {
@@ -492,6 +504,7 @@ export function projectTurn(
       // and the canonical transcript without creating another UI item.
       if (codeModeWrapper) return;
       if (!block.record.temporaryRemoved) {
+        markPostFinalActivity();
         const item = { ...projectToolBlock(block, segment), automaticApprovalReviews: attachedReviews.get(block.record.id), guardianPatchFiles: attachedPatchFiles.get(block.record.id) };
         if (imageView && imageGroup) {
           imageGroup.blocks.push(block);
@@ -514,11 +527,13 @@ export function projectTurn(
     if (block.type === "progress") {
       if (!options.includeHiddenActivity && block.toolName === "wait_agent") {
         if (block.status === "failed" || block.status === "partial" && (block.errorMessage?.trim() || block.detail?.trim())) {
+          markPostFinalActivity();
           activityItems.push(progressItem(block, segment));
         }
         return;
       }
       if (isProviderStreamError(block)) {
+        markPostFinalActivity();
         const item = { ...progressItem(block, segment), status: "info" as const, hasFailure: false };
         const previous = activityItems.at(-1);
         const previousProgress = previous?.progress?.at(-1);
@@ -538,11 +553,13 @@ export function projectTurn(
       if (["tool_exec", "tool_wait"].includes(block.toolName || "")) return;
       if (isProviderRequestProgress(block)) {
         if (block.status === "failed" && block.errorMessage?.trim()) {
+          markPostFinalActivity();
           activityItems.push({ ...progressItem(block, segment), title: "错误详情", summary: undefined });
         }
         return;
       }
       if (!isVisibleActivity(block, Boolean(options.includeHiddenActivity))) return;
+      if (String(block.stage || "") !== "usage_limit") markPostFinalActivity();
       activityItems.push(progressItem(block, segment));
       return;
     }
@@ -556,6 +573,7 @@ export function projectTurn(
       const collapsible = !providerReasoning && !block.source;
       segment += 1;
       if (summary || (transient && isActiveReasoning) || collapsible) {
+        markPostFinalActivity();
         activityItems.push({
           id: `thinking-${index}`,
           kind: thinkingKind(block),
@@ -578,6 +596,7 @@ export function projectTurn(
     if (block.type === "process") {
       if (block.status === "retracted") return;
       if (block.itemKind === "context_compaction") {
+        markPostFinalActivity();
         activityItems.push({ id: block.id, kind: "contextCompaction", blocks: [block],
           status: block.status === "running" ? "running" : block.status === "interrupted" ? "cancelled" : "completed",
           itemKind: block.itemKind, source: block.source, startedAt: block.startedAt ?? block.timestamp,
@@ -591,6 +610,7 @@ export function projectTurn(
       // a visible timeline row between real tool groups.
       if (isContentFreeNarration(block.content)) return;
       if (isToolProtocolSummary(block.content, typedToolNames)) return;
+      markPostFinalActivity();
       if (
         block.itemKind === "process_text"
         && ["model", "commentary", "model_preamble", "post_tool", "runtime"].includes(String(block.source || ""))
@@ -633,6 +653,7 @@ export function projectTurn(
     if (block.type === "text" && block.delivery === "async") return;
     if (block.type === "text" && block.source === "retained") {
       if (block.content.trim()) {
+        markPostFinalActivity();
         segment += 1;
         activityItems.push(narrationItem(block, index, segment, block.isStreaming ? "running" : "completed"));
       }
@@ -641,16 +662,22 @@ export function projectTurn(
     if (block.type === "text" && block.isStreaming === true) {
       const source = String(block.source || "");
       if (VISIBLE_NARRATION_SOURCES.has(source) && !isContentFreeNarration(block.content)) {
+        markPostFinalActivity();
         segment += 1;
         activityItems.push(narrationItem(block, index, segment, "running"));
       } else if (source === "runtime") {
+        markPostFinalActivity();
         segment += 1;
+      } else if (isExplicitFinalAnswerSource(block.source) && Boolean(block.content.trim())) {
+        sawFinalCandidate = true;
+        activeFinalAfterward = true;
       }
       return;
     }
     if (block.type === "text" && VISIBLE_NARRATION_SOURCES.has(String(block.source || ""))) {
       if (isContentFreeNarration(block.content)) return;
       if (isToolProtocolSummary(block.content, typedToolNames)) return;
+      markPostFinalActivity();
       segment += 1;
       activityItems.push(narrationItem(
         block,
@@ -668,10 +695,17 @@ export function projectTurn(
       if (!block.content.trim() || block.source === "cancelled") return;
       if (isContentFreeNarration(block.content)) return;
       if (isToolProtocolSummary(block.content, typedToolNames)) return;
+      markPostFinalActivity();
       segment += 1;
       return;
     }
-    if (block.type === "text" && isProjectedFinalAnswer(block)) segment += 1;
+    if (block.type === "text" && isProjectedFinalAnswer(block)) {
+      segment += 1;
+      if (block.content.trim() || !block.isStreaming) {
+        sawFinalCandidate = true;
+        activeFinalAfterward = true;
+      }
+    }
   });
 
   for (const item of activityItems) {
@@ -709,6 +743,8 @@ export function projectTurn(
             ? "completed"
             : "empty";
 
+  const hasPostFinalActivity = Boolean(options.isStreaming && sawFinalCandidate && !activeFinalAfterward);
+
   return {
     activityItems,
     ...(userInputs.length ? { userInputs } : {}),
@@ -718,5 +754,6 @@ export function projectTurn(
     durationMs,
     hasFailure: terminalFailed || hasActivityFailure,
     hasPendingUserAction: activityItems.some((item) => item.hasPendingUserAction),
+    ...(hasPostFinalActivity ? { hasPostFinalActivity: true } : {}),
   };
 }

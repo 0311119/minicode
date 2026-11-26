@@ -18,6 +18,7 @@ const DEFAULT_PARTITION = "persist:minicode-browser";
 const GUEST_WEB_PREFERENCES = {
   contextIsolation: true, preload: path.join(__dirname, "browser-password-preload.js"),
   nodeIntegration: false, sandbox: true, partition: DEFAULT_PARTITION, spellcheck: true,
+  allowRunningInsecureContent: true,
 };
 const ID_PATTERN = /^[a-zA-Z0-9_-]{1,96}$/;
 const CONTROL_DEFAULT_MAX_CHARS = 20_000;
@@ -40,21 +41,26 @@ const configuredSessions = new WeakSet();
 const entriesByWebContentsId = new Map();
 const SITE_PERMISSIONS = new Set(["clipboard-read", "geolocation", "media", "notifications"]);
 const SITE_CATEGORIES = [
-  { id: "camera", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"] },
-  { id: "microphone", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"] },
-  { id: "geolocation", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"] },
-  { id: "notifications", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"] },
-  { id: "clipboard-read", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"] },
-  { id: "mediaKeySystem", defaultSetting: "allow", allowedSettings: ["allow", "block"] },
-  { id: "sound", defaultSetting: "allow", allowedSettings: ["allow", "block"] },
-  { id: "images", defaultSetting: "allow", allowedSettings: ["allow", "block"] },
-  { id: "javascript", defaultSetting: "allow", allowedSettings: ["allow", "block"] },
-  { id: "usb", defaultSetting: "ask", allowedSettings: ["ask", "block"] },
+  { id: "camera", group: "permissions", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "microphone", group: "permissions", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "geolocation", group: "permissions", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "notifications", group: "permissions", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "clipboard-read", group: "permissions", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "automaticDownloads", group: "additionalPermissions", defaultSetting: "ask", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "usb", group: "additionalPermissions", defaultSetting: "ask", allowedSettings: ["ask", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "javascript", group: "content", defaultSetting: "allow", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "images", group: "content", defaultSetting: "allow", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "popups", group: "content", defaultSetting: "block", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "sound", group: "content", defaultSetting: "allow", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  { id: "pdfDocuments", group: "additionalContent", defaultSetting: "open-in-browser", allowedSettings: ["open-in-browser", "download"], defaultSettings: ["open-in-browser", "download"], supportsDefaultChoice: true, supportsSiteExceptions: false, prefKey: "plugins.always_open_pdf_externally" },
+  { id: "insecureContent", group: "additionalContent", defaultSetting: "block", allowedSettings: ["allow", "block"], defaultSettings: ["block"], supportsDefaultChoice: false, supportsSiteExceptions: true },
+  { id: "mediaKeySystem", group: "additionalContent", defaultSetting: "allow", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
 ];
 const LEGACY_SITE_CATEGORIES = { media: ["camera", "microphone"], geolocation: ["geolocation"], notifications: ["notifications"], "clipboard-read": ["clipboard-read"] };
 const sessionDeviceGrants = new Map();
 let browserSettingsPath = "";
 let browserSettingsLoaded = false;
+let browserGuestMode = false;
 const DEFAULT_BROWSER_SETTINGS = { downloadDirectory: null, promptForDownloadLocation: false,
   browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, sitePermissions: {} };
 let browserSettings = { ...DEFAULT_BROWSER_SETTINGS };
@@ -67,7 +73,8 @@ let browserPersonalData = null;
 
 const browserText = (english, chinese) => /^zh(?:[-_](?:cn|sg|hans.*))?$/i.test(getLocale()) ? chinese : english;
 const PERMISSION_LABELS = { camera: ["camera", "摄像头"], microphone: ["microphone", "麦克风"], geolocation: ["location", "位置"],
-  notifications: ["notifications", "通知"], "clipboard-read": ["clipboard", "剪贴板"], mediaKeySystem: ["protected content IDs", "受保护内容 ID"], usb: ["USB devices", "USB 设备"] };
+  notifications: ["notifications", "通知"], "clipboard-read": ["clipboard", "剪贴板"], automaticDownloads: ["automatic downloads", "自动下载多个文件"],
+  mediaKeySystem: ["protected content IDs", "受保护内容 ID"], usb: ["USB devices", "USB 设备"] };
 const getActiveDownloadIds = () => [...downloadItems.keys()];
 
 function downloadsPath() { return path.join(path.dirname(settingsPath()), "browser-downloads.json"); }
@@ -222,6 +229,12 @@ function init(deps = {}) {
     downloadRecords = null;
     sessionDeviceGrants.clear();
     browserUseSessionGrants.clear();
+    browserGuestMode = false;
+  }
+  if (typeof deps.isGuestSession === "function") {
+    browserGuestMode = Boolean(deps.isGuestSession());
+  } else if (typeof deps.guestMode === "boolean") {
+    browserGuestMode = deps.guestMode;
   }
 }
 
@@ -251,6 +264,7 @@ function normalizeBrowserSettings(raw) {
   if (raw.browserUse == null && raw.downloadPolicy === "block") browserUse.defaultOriginPolicy.downloads = "deny";
   return { downloadDirectory: raw.downloadDirectory ?? null, promptForDownloadLocation: raw.promptForDownloadLocation ?? raw.downloadPolicy === "ask",
     browserEnabled: raw.browserEnabled ?? true, deviceToolbarAlwaysOnNewTabs: raw.deviceToolbarAlwaysOnNewTabs ?? false,
+    ...(typeof raw.alwaysOpenPdfExternally === "boolean" ? { alwaysOpenPdfExternally: raw.alwaysOpenPdfExternally } : {}),
     sitePermissions, ...(raw.sitePolicy ? { sitePolicy: raw.sitePolicy } : {}), browserUse };
 }
 
@@ -271,6 +285,9 @@ function readSitePolicy() {
       for (const [category, setting] of Object.entries(settings)) { validateSiteDecision(category, setting); origins[origin][category] = setting; }
     }
   }
+  if (!raw?.defaults?.pdfDocuments && typeof browserSettings.alwaysOpenPdfExternally === "boolean") {
+    defaults.pdfDocuments = browserSettings.alwaysOpenPdfExternally ? "download" : "open-in-browser";
+  }
   const devices = raw?.devices ?? [];
   if (!Array.isArray(devices) || devices.some(device => !device || typeof device.id !== "string" || normalizeOrigin(device.origin) !== device.origin
     || typeof device.name !== "string" || typeof device.deviceKey !== "string")) throw new Error("Saved browser device permissions are invalid.");
@@ -280,6 +297,12 @@ function readSitePolicy() {
 function validateSiteDecision(category, setting, defaultScope = false) {
   const definition = SITE_CATEGORIES.find(item => item.id === category);
   if (!definition || !definition.allowedSettings.includes(setting)) throw new Error("Unsupported browser site permission setting.");
+  if (defaultScope && definition.supportsDefaultChoice === false && setting !== definition.defaultSetting) {
+    throw new Error("This browser setting can only be configured for individual websites.");
+  }
+  if (!defaultScope && definition.supportsSiteExceptions === false) {
+    throw new Error("This browser setting does not support per-site exceptions.");
+  }
   if (defaultScope && setting === "allow" && definition.allowedSettings.includes("ask")) throw new Error("This browser permission can only be allowed for an individual website.");
 }
 
@@ -289,16 +312,29 @@ function effectiveSiteSetting(origin, category, policy = readSitePolicy()) {
 
 function getSitePolicy() {
   const policy = readSitePolicy();
-  return { categories: SITE_CATEGORIES.map(({ id, allowedSettings }) => ({ id, allowedSettings, defaultSettings: allowedSettings.includes("ask") ? ["ask", "block"] : allowedSettings })), defaults: policy.defaults,
+  return {
+    categories: SITE_CATEGORIES.map(({ id, group, allowedSettings, defaultSettings, supportsDefaultChoice, supportsSiteExceptions, prefKey }) => ({
+      id, group, allowedSettings, defaultSettings, supportsDefaultChoice, supportsSiteExceptions, ...(prefKey ? { prefKey } : {}),
+    })),
+    defaults: policy.defaults,
+    alwaysOpenPdfExternally: policy.defaults.pdfDocuments === "download",
+    guestMode: browserGuestMode,
     sites: Object.entries(policy.origins).filter(([, settings]) => Object.keys(settings).length).map(([origin, settings]) => ({ origin, settings })).sort((left, right) => left.origin.localeCompare(right.origin)),
-    devices: [...policy.devices, ...sessionDeviceGrants.values()].map(({ id, origin, name }) => ({ id, origin, name })) };
+    devices: [...policy.devices, ...sessionDeviceGrants.values()].map(({ id, origin, name }) => ({ id, origin, name })),
+  };
 }
 
 function setSitePolicy({ origin: rawOrigin, category, setting }) {
   const definition = SITE_CATEGORIES.find(item => item.id === category);
   if (!definition) throw new Error("Unsupported browser site permission category.");
+  if (category === "pdfDocuments" && browserGuestMode) {
+    throw new Error("PDF document settings cannot be changed in guest mode.");
+  }
   const origin = rawOrigin === undefined ? undefined : normalizeOrigin(rawOrigin);
   if (rawOrigin !== undefined && !origin) throw new Error("Browser site permissions require a valid HTTP or HTTPS origin.");
+  if (origin !== undefined && definition.supportsSiteExceptions === false) {
+    throw new Error("This browser setting does not support per-site exceptions.");
+  }
   if (setting !== "default") validateSiteDecision(category, setting, origin === undefined);
   const policy = readSitePolicy();
   if (origin === undefined) policy.defaults[category] = setting === "default" ? definition.defaultSetting : setting;
@@ -313,7 +349,12 @@ function setSitePolicy({ origin: rawOrigin, category, setting }) {
     // media grant would re-enable a permission after Reset to default.
     delete legacy[origin];
   }
-  saveBrowserSettings({ ...browserSettings, sitePermissions: legacy, sitePolicy: policy });
+  saveBrowserSettings({
+    ...browserSettings,
+    sitePermissions: legacy,
+    alwaysOpenPdfExternally: policy.defaults.pdfDocuments === "download",
+    sitePolicy: policy,
+  });
   for (const entry of views.values()) {
     if (origin && setting === "default") entry.documentGrants.get(origin)?.delete(category);
     applyAudioPolicy(entry);
@@ -414,7 +455,7 @@ function permissionCategories(permission, details) {
     const types = details.mediaTypes ?? (details.mediaType && details.mediaType !== "unknown" ? [details.mediaType] : ["video", "audio"]);
     return types.map(type => type === "video" ? "camera" : "microphone");
   }
-  return SITE_CATEGORIES.some(item => item.id === permission && !["sound", "images", "javascript"].includes(permission)) ? [permission] : [];
+  return SITE_CATEGORIES.some(item => item.id === permission && !["sound", "images", "javascript", "popups", "pdfDocuments", "insecureContent", "automaticDownloads"].includes(permission)) ? [permission] : [];
 }
 
 function requestGuestPermission(contents, permission, callback, details) {
@@ -915,6 +956,78 @@ function contentPolicyOrigin(details, owner) {
   return outermostFrameOrigin(details, owner) || normalizeOrigin(details?.url);
 }
 
+function resolveDownloadSavePath(entry, item, grant) {
+  if (browserSettings.promptForDownloadLocation && !grant) {
+    const options = {
+      title: browserText("Save download file", "保存下载文件"),
+      defaultPath: availableDownloadPath(item.getFilename()),
+    };
+    const owner = entry.window;
+    if (!owner || owner.isDestroyed()) return null;
+    const savePath = dialog.showSaveDialogSync(owner, options);
+    if (!savePath) return null;
+    return savePath;
+  }
+  return availableDownloadPath(item.getFilename());
+}
+
+function registerDownloadRecord(entry, item, grant) {
+  listDownloads();
+  const record = { id: randomUUID(), filename: path.basename(item.getSavePath()), url: item.getURL(), path: item.getSavePath(),
+    conversationId: entry.conversationId, windowInstanceId: entry.windowInstanceId, tabId: entry.id, isUserInitiated: grant === null,
+    state: "progressing", receivedBytes: 0, totalBytes: item.getTotalBytes(), startedAt: Date.now() };
+  downloadRecords.unshift(record);
+  downloadItems.set(record.id, item);
+  saveDownloads();
+  publishDownloads();
+  item.on("updated", (_event, state) => {
+    Object.assign(record, { state: state === "progressing" && item.isPaused() ? "paused" : state,
+      path: item.getSavePath(), filename: path.basename(item.getSavePath()),
+      receivedBytes: item.getReceivedBytes(), totalBytes: item.getTotalBytes() });
+    publishDownloads();
+  });
+  item.once("done", (_event, state) => {
+    Object.assign(record, { state, path: item.getSavePath(), filename: path.basename(item.getSavePath()), receivedBytes: item.getReceivedBytes() });
+    downloadItems.delete(record.id);
+    saveDownloads();
+    publishDownloads();
+  });
+}
+
+async function promptAutomaticDownloads(entry, item, origin) {
+  const owner = entry.window;
+  if (!owner || owner.isDestroyed()) { item.cancel?.(); return; }
+  const host = new URL(origin).hostname;
+  try {
+    const { response } = await dialog.showMessageBox(owner, {
+      type: "question",
+      message: browserText(`Allow ${host} to download multiple files automatically?`, `允许 ${host} 自动下载多个文件吗？`),
+      buttons: [browserText("Block", "阻止"), browserText("Allow this time", "本次允许"), browserText("Allow", "允许")],
+      defaultId: 0, cancelId: 0, noLink: true,
+    });
+    if (views.get(entry.key) !== entry || entry.view.webContents.isDestroyed()) { item.cancel?.(); return; }
+    if (response === 0) {
+      setSitePolicy({ origin, category: "automaticDownloads", setting: "block" });
+      item.cancel?.();
+      return;
+    }
+    if (response === 1) {
+      const granted = entry.documentGrants.get(origin) ?? new Set();
+      granted.add("automaticDownloads");
+      entry.documentGrants.set(origin, granted);
+    } else if (response === 2) {
+      setSitePolicy({ origin, category: "automaticDownloads", setting: "allow" });
+    }
+    const savePath = resolveDownloadSavePath(entry, item, null);
+    if (!savePath) { item.cancel?.(); return; }
+    item.setSavePath(savePath);
+    item.resume?.();
+    registerDownloadRecord(entry, item, null);
+  } catch {
+    item.cancel?.();
+  }
+}
+
 function configureGuestSession(session) {
   if (!session || configuredSessions.has(session)) return;
   configuredSessions.add(session);
@@ -936,42 +1049,44 @@ function configureGuestSession(session) {
     if (grant && browserUseDecision(permissionDocument(browserSettings), entry.view.webContents.getURL() || entry.url, "download") === "deny") {
       event.preventDefault(); item.cancel(); return;
     }
-    if (browserSettings.promptForDownloadLocation && !grant) {
-      const options = {
-        title: browserText("Save download file", "保存下载文件"),
-        defaultPath: availableDownloadPath(item.getFilename()),
-      };
-      const owner = entry.window;
-      if (!owner || owner.isDestroyed()) { event.preventDefault(); return; }
-      const savePath = dialog.showSaveDialogSync(owner, options);
-      if (!savePath) {
-        event.preventDefault();
-        return;
+    if (!grant) {
+      const pageOrigin = normalizeOrigin(entry.view.webContents.getURL() || entry.url) || normalizeOrigin(item.getURL());
+      const now = Date.now();
+      const seq = entry.userActivationSeq ?? 0;
+      const sameBurst = Boolean(
+        pageOrigin
+        && entry.downloadBurstOrigin === pageOrigin
+        && entry.downloadBurstSeq === seq
+        && now - (entry.downloadBurstAt ?? 0) <= 10_000,
+      );
+      if (!sameBurst) {
+        entry.downloadBurstOrigin = pageOrigin;
+        entry.downloadBurstSeq = seq;
+        entry.downloadBurstCount = 1;
+        entry.downloadBurstAt = now;
+      } else {
+        entry.downloadBurstCount += 1;
+        entry.downloadBurstAt = now;
+        const autoSetting = pageOrigin ? effectiveSiteSetting(pageOrigin, "automaticDownloads") : "ask";
+        const sessionAllowed = Boolean(pageOrigin && entry.documentGrants.get(pageOrigin)?.has("automaticDownloads"));
+        if (autoSetting === "block") {
+          event.preventDefault(); item.cancel(); return;
+        }
+        if (autoSetting === "ask" && !sessionAllowed && pageOrigin) {
+          item.pause?.();
+          item.setSavePath(availableDownloadPath(item.getFilename()));
+          void promptAutomaticDownloads(entry, item, pageOrigin);
+          return;
+        }
       }
-      item.setSavePath(savePath);
-    } else {
-      item.setSavePath(availableDownloadPath(item.getFilename()));
     }
-    listDownloads();
-    const record = { id: randomUUID(), filename: path.basename(item.getSavePath()), url: item.getURL(), path: item.getSavePath(),
-      conversationId: entry.conversationId, windowInstanceId: entry.windowInstanceId, tabId: entry.id, isUserInitiated: grant === null,
-      state: "progressing", receivedBytes: 0, totalBytes: item.getTotalBytes(), startedAt: Date.now() };
-    downloadRecords.unshift(record);
-    downloadItems.set(record.id, item);
-    saveDownloads();
-    publishDownloads();
-    item.on("updated", (_event, state) => {
-      Object.assign(record, { state: state === "progressing" && item.isPaused() ? "paused" : state,
-        path: item.getSavePath(), filename: path.basename(item.getSavePath()),
-        receivedBytes: item.getReceivedBytes(), totalBytes: item.getTotalBytes() });
-      publishDownloads();
-    });
-    item.once("done", (_event, state) => {
-      Object.assign(record, { state, path: item.getSavePath(), filename: path.basename(item.getSavePath()), receivedBytes: item.getReceivedBytes() });
-      downloadItems.delete(record.id);
-      saveDownloads();
-      publishDownloads();
-    });
+    const savePath = resolveDownloadSavePath(entry, item, grant);
+    if (!savePath) {
+      event.preventDefault();
+      return;
+    }
+    item.setSavePath(savePath);
+    registerDownloadRecord(entry, item, grant);
   });
   // Keep a compact, per-tab request history for page diagnostics.  The log is
   // intentionally metadata-only: request/response headers and bodies can
@@ -985,10 +1100,27 @@ function configureGuestSession(session) {
     const directives = [];
     if (effectiveSiteSetting(origin, "javascript") === "block") directives.push("script-src 'none'");
     if (effectiveSiteSetting(origin, "images") === "block") directives.push("img-src 'none'");
-    if (!directives.length) { callback({}); return; }
     const headers = details.responseHeaders ?? {};
-    const key = Object.keys(headers).find(name => name.toLowerCase() === "content-security-policy") ?? "Content-Security-Policy";
-    callback({ responseHeaders: { ...headers, [key]: [...(headers[key] ?? []), directives.join("; ")] } });
+    const contentTypeKey = Object.keys(headers).find(name => name.toLowerCase() === "content-type");
+    const contentTypeRaw = contentTypeKey ? headers[contentTypeKey] : [];
+    const contentTypes = Array.isArray(contentTypeRaw) ? contentTypeRaw : [contentTypeRaw];
+    const isPdfResponse = contentTypes.some(value => /^application\/pdf(?:\s*;|$)/i.test(String(value || "").trim()));
+    const forcePdfDownload = isPdfResponse && effectiveSiteSetting(origin, "pdfDocuments") === "download";
+    if (!directives.length && !forcePdfDownload) { callback({}); return; }
+    const nextHeaders = { ...headers };
+    if (directives.length) {
+      const key = Object.keys(nextHeaders).find(name => name.toLowerCase() === "content-security-policy") ?? "Content-Security-Policy";
+      nextHeaders[key] = [...(nextHeaders[key] ?? []), directives.join("; ")];
+    }
+    if (forcePdfDownload) {
+      const dispositionKey = Object.keys(nextHeaders).find(name => name.toLowerCase() === "content-disposition") ?? "Content-Disposition";
+      const existing = nextHeaders[dispositionKey];
+      const existingValues = Array.isArray(existing) ? existing : existing ? [existing] : [];
+      const firstValue = String(existingValues[0] || "").trim();
+      const paramsMatch = firstValue.match(/^[^;]+(;[\s\S]*)$/);
+      nextHeaders[dispositionKey] = [`attachment${paramsMatch ? paramsMatch[1] : ""}`];
+    }
+    callback({ responseHeaders: nextHeaders });
   });
   if (webRequest?.onBeforeRequest) {
     webRequest.onBeforeRequest(navigationFilter, (details, callback) => {
@@ -998,8 +1130,17 @@ function configureGuestSession(session) {
         owner.networkStarted.set(details.id, Date.now());
       }
       if (details.resourceType !== "mainFrame") {
-        const blocked = details.resourceType === "image" && owner && effectiveSiteSetting(contentPolicyOrigin(details, owner), "images") === "block";
-        callback({ cancel: Boolean(blocked) });
+        const pageOrigin = owner ? (outermostFrameOrigin(details, owner) || contentPolicyOrigin(details, owner)) : "";
+        let isMixedContent = false;
+        if (pageOrigin.startsWith("https://")) {
+          try {
+            const subProtocol = new URL(String(details.url || "")).protocol;
+            isMixedContent = subProtocol === "http:" || subProtocol === "ws:";
+          } catch { /* ignore malformed subresource URL */ }
+        }
+        const blockedMixed = isMixedContent && effectiveSiteSetting(pageOrigin, "insecureContent") !== "allow";
+        const blockedImages = details.resourceType === "image" && owner && effectiveSiteSetting(contentPolicyOrigin(details, owner), "images") === "block";
+        callback({ cancel: Boolean(blockedMixed || blockedImages) });
         return;
       }
       const entry = entriesByWebContentsId.get(Number(details.webContentsId));
@@ -1382,6 +1523,17 @@ function capturePresentedPage(entry, control) {
   });
 }
 
+function noteUserActivation(entry) {
+  entry.lastUserActivationAt = Date.now();
+  entry.userActivationRemaining = 1;
+  entry.userActivationSeq = (entry.userActivationSeq ?? 0) + 1;
+}
+
+function hasRecentUserActivation(entry, windowMs = 5000) {
+  return (entry.userActivationRemaining ?? 0) > 0
+    && Date.now() - (entry.lastUserActivationAt ?? 0) <= windowMs;
+}
+
 function attachViewEvents(entry) {
   const webContents = entry.view.webContents;
   attachGuestAutofill(entry, () => browserPersonalData, { Menu, dialog, text: browserText, appendDesktopLog });
@@ -1391,42 +1543,72 @@ function attachViewEvents(entry) {
     if (details.isMainFrame) {
       entry.documentVersion++;
       entry.fileChoosers.clear();
+      entry.pageLoaded = false;
+      entry.downloadBurstCount = 0;
+      entry.downloadBurstOrigin = "";
     }
   });
 
-  webContents.setWindowOpenHandler(({ url, disposition, referrer, postBody }) => {
+  webContents.setWindowOpenHandler((details) => {
+    const { url, disposition, referrer, postBody } = details;
     const decision = assessNavigationTarget(url, entry.conversationId, entry);
-    if (decision.allowed || decision.requiresPrivateNetworkApproval) {
-      return { action: "allow", outlivesOpener: true, overrideBrowserWindowOptions: { webPreferences: GUEST_WEB_PREFERENCES }, createWindow: options => {
-        const child = createViewEntry({ id: randomUUID(), conversationId: entry.conversationId,
-          windowInstanceId: entry.windowInstanceId, mainWindow: entry.window, url }, options);
-        child.agentControls = new Map(entry.agentControls);
-        child.activeBrowserRequests = new Map(entry.activeBrowserRequests);
-        child.manualNavigation = entry.manualNavigation;
-        if (approvedPrivateOrigin(entry, url)) child.approvedPrivateOrigins.add(normalizeOrigin(url));
-        emit(child, "page", { active: disposition !== "background-tab", insertToRightOfTabId: entry.id });
-        if (!options.webContents) {
-          // OpenURLFromTab supplies the original destination/referrer/body but
-          // no guest to adopt. Custom createWindow owns this first navigation.
-          void child.view.webContents.loadURL(url, { httpReferrer: referrer,
-            ...(postBody && { postData: postBody.data,
-              extraHeaders: `content-type: ${postBody.contentType}${postBody.boundary != null ? `; boundary=${postBody.boundary}` : ""}` }),
-          }).catch(error => {
-            // did-fail-load publishes the native failure to the original page.
-            appendDesktopLog(`[desktop] embedded browser child navigation rejected: ${error.message}`);
-          });
-        }
-        return child.view.webContents;
-      } };
+    if (!decision.allowed && !decision.requiresPrivateNetworkApproval) {
+      return { action: "deny" };
     }
-    return { action: "deny" };
+    const sourceOrigin = normalizeOrigin(webContents.getURL() || entry.url);
+    const popupSetting = effectiveSiteSetting(sourceOrigin, "popups");
+    if (popupSetting !== "allow") {
+      const activated = details.userGesture === true || hasRecentUserActivation(entry, 5000);
+      if (!activated) return { action: "deny" };
+      if (details.userGesture !== true) {
+        entry.userActivationRemaining = Math.max(0, (entry.userActivationRemaining ?? 0) - 1);
+      }
+    }
+    return { action: "allow", outlivesOpener: true, overrideBrowserWindowOptions: { webPreferences: GUEST_WEB_PREFERENCES }, createWindow: options => {
+      const child = createViewEntry({ id: randomUUID(), conversationId: entry.conversationId,
+        windowInstanceId: entry.windowInstanceId, mainWindow: entry.window, url }, options);
+      child.agentControls = new Map(entry.agentControls);
+      child.activeBrowserRequests = new Map(entry.activeBrowserRequests);
+      child.manualNavigation = entry.manualNavigation;
+      if (approvedPrivateOrigin(entry, url)) child.approvedPrivateOrigins.add(normalizeOrigin(url));
+      emit(child, "page", { active: disposition !== "background-tab", insertToRightOfTabId: entry.id });
+      if (!options.webContents) {
+        // OpenURLFromTab supplies the original destination/referrer/body but
+        // no guest to adopt. Custom createWindow owns this first navigation.
+        void child.view.webContents.loadURL(url, { httpReferrer: referrer,
+          ...(postBody && { postData: postBody.data,
+            extraHeaders: `content-type: ${postBody.contentType}${postBody.boundary != null ? `; boundary=${postBody.boundary}` : ""}` }),
+        }).catch(error => {
+          // did-fail-load publishes the native failure to the original page.
+          appendDesktopLog(`[desktop] embedded browser child navigation rejected: ${error.message}`);
+        });
+      }
+      return child.view.webContents;
+    } };
   });
 
   webContents.on("will-navigate", (event, url) => {
     const decision = assessNavigationTarget(url, entry.conversationId, entry);
-    if (decision.allowed || decision.requiresPrivateNetworkApproval) return;
-    event.preventDefault();
-    emit(entry, "error", { error: decision.reason || "已阻止不安全的页面跳转。" });
+    if (!decision.allowed && !decision.requiresPrivateNetworkApproval) {
+      event.preventDefault();
+      emit(entry, "error", { error: decision.reason || "已阻止不安全的页面跳转。" });
+      return;
+    }
+    const sourceOrigin = normalizeOrigin(webContents.getURL() || entry.url);
+    const targetOrigin = normalizeOrigin(url);
+    if (
+      entry.pageLoaded
+      && !entry.manualNavigation
+      && !pendingNavigations.has(entry.key)
+      && sourceOrigin
+      && targetOrigin
+      && sourceOrigin !== targetOrigin
+      && effectiveSiteSetting(sourceOrigin, "popups") !== "allow"
+      && Date.now() - (entry.lastUserActivationAt ?? 0) > 1500
+    ) {
+      event.preventDefault();
+      emit(entry, "error", { error: browserText("Blocked automatic cross-site redirect without user activation.", "已阻止未经用户交互的跨站自动重定向。") });
+    }
   });
   webContents.on("will-redirect", (event, url, _isInPlace, isMainFrame) => {
     if (!isMainFrame) return;
@@ -1437,10 +1619,16 @@ function attachViewEvents(entry) {
   });
   webContents.on("did-start-loading", () => emit(entry, "loading"));
   webContents.on("before-mouse-event", (_event, mouse) => {
-    if (mouse?.type === "mouseDown" && entry.presented) emit(entry, "pointer-down");
+    if (mouse?.type === "mouseDown") {
+      noteUserActivation(entry);
+      if (entry.presented) emit(entry, "pointer-down");
+    }
   });
   webContents.on("before-input-event", (event, input) => {
     if (input.type !== "keyDown" || input.isComposing) return;
+    if (!["Shift", "Control", "Alt", "Meta"].includes(input.key)) {
+      noteUserActivation(entry);
+    }
     const mac = platform === "darwin";
     const primary = mac ? input.meta && !input.control && !input.alt : input.control && !input.meta && !input.alt;
     const secondary = mac ? input.control && !input.meta && !input.alt : input.alt && !input.control && !input.meta;
@@ -1464,7 +1652,13 @@ function attachViewEvents(entry) {
     if (key === "p") { event.preventDefault(); emit(entry, "print-request"); }
   });
   webContents.on("found-in-page", (_event, result) => emit(entry, "find-result", { findResult: result }));
-  webContents.on("did-stop-loading", () => emit(entry, "updated"));
+  webContents.on("did-stop-loading", () => {
+    entry.pageLoaded = true;
+    emit(entry, "updated");
+  });
+  webContents.on("did-finish-load", () => {
+    entry.pageLoaded = true;
+  });
   webContents.on("did-navigate", (_event, url) => {
     dismissGuestPermissions(entry);
     if (entry.blobDownload && normalizeOrigin(url) !== entry.blobDownload.origin) entry.blobDownload = null;
@@ -1547,6 +1741,8 @@ function createViewEntry({ id, conversationId, windowInstanceId, mainWindow, url
     fileChoosers: new Map(), webMcpGeneration: 0, webMcpRegistrations: new Map(),
     permissionRequests: new Set(), permissionPrompt: null, agentControls: new Map(), activeBrowserRequests: new Map(), manualNavigation: false, allowedDownload: null,
     blobDownload: null, browserDebugger: null,
+    lastUserActivationAt: 0, userActivationRemaining: 0, userActivationSeq: 0, pageLoaded: false,
+    downloadBurstSeq: -1, downloadBurstCount: 0, downloadBurstOrigin: "", downloadBurstAt: 0,
     approvedPrivateOrigins: new Set(),
     layoutBound: false, presented: false, captureWaiters: new Set(), captureInFlight: false,
   };
@@ -1794,6 +1990,7 @@ async function clearBrowsingData(request = ["cookies", "siteData", "cache", "dow
     const next = {
       ...browserSettings,
       sitePermissions: {},
+      alwaysOpenPdfExternally: false,
       sitePolicy: {
         defaults: Object.fromEntries(SITE_CATEGORIES.map(category => [category.id, category.defaultSetting])),
         origins: {},

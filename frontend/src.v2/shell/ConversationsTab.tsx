@@ -36,6 +36,7 @@ import { projectExecutionRoot, projectOwnsWorkspace } from "../lib/project-regis
 import { ProjectMarkerIcon } from "../components/ProjectMarker";
 import { fromMarkdown, markdownNodeText } from "../lib/markdown";
 import { setConversationArchived } from "../chat/archiveConversation";
+import { executeArchiveWithUndo, executePinWithUndo } from "../lib/thread-undo";
 import { EraserBadge } from "../lib/codex-source-icons";
 import { ActivityViewOptions, readActivityViewOptions, writeActivityViewOptions, type ActivityViewOptionsState } from "./ActivityViewOptions";
 import { getWebSocket } from "../hooks/useWebSocket";
@@ -584,9 +585,18 @@ export const ConversationsTab = memo(function ConversationsTab({
     if (archived && running && !await showConfirm({ title: tr("停止并归档此聊天？"),
       message: tr("归档会停止所有正在进行的工作。你可以稍后在设置中恢复该聊天。"), confirmLabel: tr("停止并归档"), danger: true })) return;
     try {
-      const result = await setConversationArchived(id, archived);
-      if (!wsOutbox.commandResultSucceeded(result)) {
-        pushToast(result.message || "Unable to update the conversation archive state.", "error", 6000);
+      if (archived) {
+        await executeArchiveWithUndo({
+          conversationId: id,
+          archiveCommand: setConversationArchived,
+          isSucceeded: wsOutbox.commandResultSucceeded,
+          onError: (message) => pushToast(message, "error", 6000),
+        });
+      } else {
+        const result = await setConversationArchived(id, archived);
+        if (!wsOutbox.commandResultSucceeded(result)) {
+          pushToast(result.message || "Unable to update the conversation archive state.", "error", 6000);
+        }
       }
     } catch (error) {
       pushToast(
@@ -732,7 +742,15 @@ export const ConversationsTab = memo(function ConversationsTab({
     void copyText(`minicode://conversation?conversation_id=${encodeURIComponent(id)}`, tr("复制深度链接"));
   }, [tr]);
   const setPinned = useCallback((id: string, pinned: boolean) => {
-    void runMenuCommand({ type: "conversation.pin.set", conversation_id: id, pinned });
+    void executePinWithUndo({
+      conversationId: id,
+      pinned,
+      sendPinCommand: (command) => wsOutbox.sendClientCommandAwaitResult(command, command.type, { silent: true }),
+      isSucceeded: wsOutbox.commandResultSucceeded,
+      onError: (message) => pushToast(message, "error", 6000),
+    }).catch((error) => {
+      pushToast(error instanceof Error ? error.message : String(error), "error", 6000);
+    });
   }, []);
   const setReadState = useCallback((id: string, hasUnreadTurn: boolean, expectedRevision: string) => {
     void setThreadReadState(id, hasUnreadTurn, expectedRevision).then(result => {

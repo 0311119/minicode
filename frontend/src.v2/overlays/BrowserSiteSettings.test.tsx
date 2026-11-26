@@ -78,3 +78,88 @@ it("device management exposes only paired metadata and revokes the selected nati
   await waitFor(() => expect(screen.queryByRole("button", { name: "移除设备授权 Fixture device", exact: true })).toBeNull());
   expect(screen.queryByText("侵入式广告")).toBeNull();
 });
+
+const fullPolicy = (guestMode = false): BrowserSitePolicy => ({
+  categories: [
+    { id: "camera", group: "permissions", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "microphone", group: "permissions", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "geolocation", group: "permissions", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "notifications", group: "permissions", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "clipboard-read", group: "permissions", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "automaticDownloads", group: "additionalPermissions", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "usb", group: "additionalPermissions", allowedSettings: ["ask", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "javascript", group: "content", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "images", group: "content", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "popups", group: "content", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "sound", group: "content", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+    { id: "pdfDocuments", group: "additionalContent", allowedSettings: ["open-in-browser", "download"], defaultSettings: ["open-in-browser", "download"], supportsDefaultChoice: true, supportsSiteExceptions: false, prefKey: "plugins.always_open_pdf_externally" },
+    { id: "insecureContent", group: "additionalContent", allowedSettings: ["allow", "block"], defaultSettings: ["block"], supportsDefaultChoice: false, supportsSiteExceptions: true },
+    { id: "mediaKeySystem", group: "additionalContent", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  ],
+  defaults: {
+    camera: "ask", microphone: "ask", geolocation: "ask", notifications: "ask", "clipboard-read": "ask",
+    automaticDownloads: "ask", usb: "ask", javascript: "allow", images: "allow", popups: "block", sound: "allow",
+    pdfDocuments: "open-in-browser", insecureContent: "block", mediaKeySystem: "allow",
+  },
+  alwaysOpenPdfExternally: false,
+  guestMode,
+  sites: [{ origin: "https://example.test", settings: { camera: "allow" } }],
+  devices: [],
+});
+
+const showWithBreadcrumb = () => render(<BrowserPersonalDataSettings section="sites" active breadcrumb={(current, onCurrentClick, trailing) => <nav>{onCurrentClick ? <button type="button" onClick={onCurrentClick}>{current}</button> : <span>{current}</span>}{trailing}</nav>} />);
+
+it("renders four Codex groups with collapsible additional sections and non-uniform popups, automaticDownloads, pdfDocuments, and insecureContent subpages", async () => {
+  state.policy = fullPolicy(false);
+  showWithBreadcrumb();
+
+  expect(await screen.findByRole("button", { name: "弹出式窗口和重定向 阻止", exact: true })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "自动下载 询问", exact: true })).toBeNull();
+  expect(screen.queryByRole("button", { name: "PDF 文档 在浏览器中打开 PDF", exact: true })).toBeNull();
+  expect(screen.queryByRole("button", { name: "不安全内容 默认阻止", exact: true })).toBeNull();
+
+  // Additional permissions accordion -> automaticDownloads
+  fireEvent.click(screen.getByRole("button", { name: "其他权限", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "自动下载 询问", exact: true }));
+  expect(screen.getByText("控制网站是否可以自动下载多个文件。")).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox", { name: "添加网站", exact: true }), { target: { value: "https://downloads.test" } });
+  fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
+  await waitFor(() => expect(api.setSitePolicy).toHaveBeenCalledWith({ origin: "https://downloads.test", category: "automaticDownloads", setting: "allow" }));
+
+  // Return to overview -> open additional content -> pdfDocuments (global only, no site exception UI)
+  fireEvent.click(screen.getByRole("button", { name: "网站设置", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "其他内容设置", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "PDF 文档 在浏览器中打开 PDF", exact: true }));
+  expect(screen.queryByRole("textbox", { name: "添加网站", exact: true })).toBeNull();
+  expect(screen.queryByRole("searchbox")).toBeNull();
+  expect(screen.queryByText("已保存的网站权限")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "PDF 文档，当前：在浏览器中打开 PDF", exact: true }));
+  fireEvent.click(within(await screen.findByRole("listbox", { name: "PDF 文档", exact: true })).getByRole("option", { name: "下载 PDF", exact: true }));
+  await waitFor(() => expect(api.setSitePolicy).toHaveBeenCalledWith({ category: "pdfDocuments", setting: "download" }));
+
+  // insecureContent subpage: no global allow/block select, only explanatory text + site exceptions
+  fireEvent.click(screen.getByRole("button", { name: "网站设置", exact: true }));
+  expect(screen.getByRole("button", { name: "其他内容设置", exact: true }).getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "不安全内容 默认阻止", exact: true }));
+  expect(screen.queryByRole("button", { name: /^不安全内容，当前：/ })).toBeNull();
+  expect(screen.getByText("默认阻止（HTTPS 页面不加载不安全的 HTTP 内容）")).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox", { name: "添加网站", exact: true }), { target: { value: "https://mixed.test" } });
+  fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
+  await waitFor(() => expect(api.setSitePolicy).toHaveBeenCalledWith({ origin: "https://mixed.test", category: "insecureContent", setting: "allow" }));
+
+  // Single-site detail excludes pdfDocuments
+  fireEvent.click(screen.getByRole("button", { name: "网站设置", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "https://example.test", exact: true }));
+  expect(screen.queryByText("PDF 文档")).toBeNull();
+  expect(screen.getByRole("button", { name: /^弹出式窗口和重定向，当前：/ })).toBeTruthy();
+});
+
+it("disables pdfDocuments preference changes in guest mode", async () => {
+  state.policy = fullPolicy(true);
+  showWithBreadcrumb();
+  fireEvent.click(await screen.findByRole("button", { name: "其他内容设置", exact: true }));
+  fireEvent.click(screen.getByRole("button", { name: "PDF 文档 在浏览器中打开 PDF", exact: true }));
+  expect(screen.getByText("访客模式下无法更改 PDF 打开偏好。")).toBeTruthy();
+  const trigger = screen.getByRole("button", { name: "PDF 文档，当前：在浏览器中打开 PDF", exact: true }) as HTMLButtonElement;
+  expect(trigger.disabled).toBe(true);
+});

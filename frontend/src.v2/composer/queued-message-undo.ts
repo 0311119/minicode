@@ -3,13 +3,20 @@ import { pushToast } from "../overlays/ToastContainer";
 import { focusedEditContext, tryFocusedComposerHistory, type EditHistoryDirection } from "./composer-edit-history";
 import { translateApp } from "../i18n";
 
-type QueueUndoAction = {
+export type QueueUndoAction = {
   ownerId: string;
   expiresAfterMs: number;
   undo(): Promise<void>;
   redo(): Promise<void>;
   onFinalize?(): void;
+  /** Default true for queued messages; thread actions opt out and own navigation. */
+  switchToOwnerOnRestore?: boolean;
+  undoToast?: string | null;
+  redoToast?: string | null;
+  onUndoSuccess?(): void;
+  onRedoSuccess?(): void;
 };
+export type AppUndoAction = QueueUndoAction;
 type Entry = QueueUndoAction & { side: EditHistoryDirection | "pending"; expiresAt: number;
   timer?: ReturnType<typeof setTimeout>; live: boolean };
 const entries: Entry[] = [];
@@ -45,7 +52,7 @@ function expire(entry: Entry) {
   entry.timer = setTimeout(() => remove(entry), entry.expiresAfterMs);
 }
 
-/** Queue actions alone participate; this does not capture other app changes. */
+/** Shared bounded app undo/redo stack for queue edits and thread lifecycle actions. */
 export const recordQueuedMessageUndo = (action: QueueUndoAction) => {
   nextOrder++;
   for (const entry of [...entries]) if (entry.side === "redo") remove(entry);
@@ -55,6 +62,7 @@ export const recordQueuedMessageUndo = (action: QueueUndoAction) => {
   publish();
   return { invalidate: () => remove(entry) };
 };
+export const recordAppUndo = recordQueuedMessageUndo;
 
 export const dispatchQueuedMessageHistory = (direction: EditHistoryDirection): boolean => {
   for (const entry of [...entries]) if (entry.expiresAt <= Date.now()) remove(entry);
@@ -75,9 +83,17 @@ export const dispatchQueuedMessageHistory = (direction: EditHistoryDirection): b
       entry.side = direction === "undo" ? "redo" : "undo";
       expire(entry);
       publish();
-      const state = useAppStore.getState();
-      if (state.conversationId !== entry.ownerId && !state.sideChats[entry.ownerId]) state.requestConversationSwitch(entry.ownerId);
-      if (direction === "undo") pushToast(translateApp("排队消息已恢复"), "success");
+      if (entry.switchToOwnerOnRestore !== false) {
+        const state = useAppStore.getState();
+        if (state.conversationId !== entry.ownerId && !state.sideChats[entry.ownerId]) state.requestConversationSwitch(entry.ownerId);
+      }
+      if (direction === "undo") {
+        entry.onUndoSuccess?.();
+        if (entry.undoToast !== null) pushToast(entry.undoToast ?? translateApp("排队消息已恢复"), "success");
+      } else {
+        entry.onRedoSuccess?.();
+        if (entry.redoToast) pushToast(entry.redoToast, "success");
+      }
     } catch (error) {
       remove(entry);
       pushToast(error instanceof Error ? error.message : String(error), "error");

@@ -1744,6 +1744,18 @@ async def handle_conversation_archive(session: "WebSocketSession", data: dict[st
 
 async def handle_conversation_unarchive(session: "WebSocketSession", data: dict[str, Any]) -> bool:
     conversation_id = str(data.get("conversation_id", ""))
+    restore_pin = data.get("restore_pin")
+    if restore_pin is not None and not isinstance(restore_pin, bool):
+        from backend.ws.command_results import emit_command_error
+        await emit_command_error(session, "conversation.unarchive", "restore_pin must be a boolean",
+            data={"conversation_id": conversation_id})
+        return True
+    before_conversation_id = data.get("before_conversation_id")
+    if before_conversation_id is not None and not isinstance(before_conversation_id, str):
+        from backend.ws.command_results import emit_command_error
+        await emit_command_error(session, "conversation.unarchive", "before_conversation_id must be a string",
+            data={"conversation_id": conversation_id})
+        return True
     updated = await to_thread_cancel_safe(session.conversation_repo.set_archived, conversation_id, False)
     if updated is None:
         await emit_conversation_not_found(session, conversation_id)
@@ -1755,6 +1767,15 @@ async def handle_conversation_unarchive(session: "WebSocketSession", data: dict[
             data={"conversation_id": conversation_id},
         )
         return True
+    if restore_pin and getattr(updated, "pinned", False) and before_conversation_id is not None:
+        pinned_record = await to_thread_cancel_safe(
+            session.conversation_repo.set_conversation_pinned,
+            conversation_id,
+            True,
+            before_conversation_id=before_conversation_id,
+        )
+        if pinned_record is not None:
+            updated = pinned_record
     projection_errors = await _broadcast_conversation_lists(session)
     await session.emit_command_result(
         "conversation.unarchive",
@@ -1767,6 +1788,7 @@ async def handle_conversation_unarchive(session: "WebSocketSession", data: dict[
         data={
             "conversation_id": conversation_id,
             "archived": False,
+            "pinned": bool(getattr(updated, "pinned", False)),
             "revision": int(getattr(updated, "revision", 0) or 0),
             "projection_errors": projection_errors,
         },

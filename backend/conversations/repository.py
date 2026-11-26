@@ -1974,13 +1974,30 @@ class ConversationRepository:
             self._cache_record(record)
             return record
 
-    def set_conversation_pinned(self, conversation_id: str, pinned: bool) -> ConversationRecord | None:
+    def set_conversation_pinned(
+        self,
+        conversation_id: str,
+        pinned: bool,
+        *,
+        before_conversation_id: str | None = None,
+    ) -> ConversationRecord | None:
         def mutate(record: ConversationRecord) -> bool:
             if pinned:
                 self.thread_sections.remove_thread(record.id)
             if record.pinned == pinned:
+                if pinned and before_conversation_id and before_conversation_id != record.id:
+                    self._update_pinned_order_membership(
+                        record.id,
+                        True,
+                        before_conversation_id=before_conversation_id,
+                    )
+                    return True
                 return False
-            self._update_pinned_order_membership(record.id, pinned)
+            self._update_pinned_order_membership(
+                record.id,
+                pinned,
+                before_conversation_id=before_conversation_id,
+            )
             record.pinned = pinned
             record.pinned_at = utc_now_iso() if pinned else ""
             return True
@@ -2004,13 +2021,22 @@ class ConversationRepository:
             return {"pinned_conversation_ids": self._ordered_pinned_ids(conversations, saved["thread_ids"]),
                     "pinned_sort_mode": saved["sort_mode"]}
 
-    def _update_pinned_order_membership(self, conversation_id: str, pinned: bool) -> None:
+    def _update_pinned_order_membership(
+        self,
+        conversation_id: str,
+        pinned: bool,
+        *,
+        before_conversation_id: str | None = None,
+    ) -> None:
         with file_mutation_locks([self._pinned_order_path]):
             saved = self._read_pinned_order()
             identifiers = self._ordered_pinned_ids(self.list_conversations(), saved["thread_ids"])
             identifiers = [identifier for identifier in identifiers if identifier != conversation_id]
             if pinned:
-                identifiers.append(conversation_id)
+                if before_conversation_id and before_conversation_id in identifiers:
+                    identifiers.insert(identifiers.index(before_conversation_id), conversation_id)
+                else:
+                    identifiers.append(conversation_id)
             atomic_write_text(self._pinned_order_path, json.dumps({**saved, "thread_ids": identifiers}, ensure_ascii=False), encoding="utf-8")
 
     def reorder_pinned_conversations(self, moved_id: str, before_id: str | None, visible_ids: list[str]) -> list[str]:

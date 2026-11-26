@@ -131,6 +131,48 @@ class ThreadSectionStore:
                 section["item_keys"].insert(section["item_keys"].index(source_key) + 1, "thread:" + destination_id)
                 self._write(sections)
 
+    def find_thread_placement(self, conversation_id):
+        key = "thread:" + conversation_id
+        with file_mutation_locks([self.path]):
+            for section in self._read():
+                if key in section["item_keys"]:
+                    return {"section_id": section["id"], "item_keys": list(section["item_keys"])}
+            return None
+
+    def restore_thread_placement(self, conversation_id, section_id, *, before_item_key=None, previous_item_keys=None):
+        key = "thread:" + conversation_id
+        with file_mutation_locks([self.path]):
+            sections = self._read()
+            destination = next((section for section in sections if section["id"] == section_id), None)
+            if destination is None:
+                return False
+            for section in sections:
+                section["item_keys"] = [item for item in section["item_keys"] if item != key]
+            existing = destination["item_keys"]
+            existing_set = set(existing)
+            target_before = before_item_key if before_item_key is not None and before_item_key in existing_set else None
+            if target_before is None and previous_item_keys and key in previous_item_keys:
+                previous_index = previous_item_keys.index(key)
+                next_surviving = next(
+                    (candidate for candidate in previous_item_keys[previous_index + 1:] if candidate in existing_set),
+                    None,
+                )
+                if next_surviving is not None:
+                    target_before = next_surviving
+                else:
+                    prev_surviving = next(
+                        (candidate for candidate in reversed(previous_item_keys[:previous_index]) if candidate in existing_set),
+                        None,
+                    )
+                    if prev_surviving is not None:
+                        prev_pos = existing.index(prev_surviving)
+                        if prev_pos + 1 < len(existing):
+                            target_before = existing[prev_pos + 1]
+            position = len(existing) if target_before is None else existing.index(target_before)
+            existing.insert(position, key)
+            self._write(sections)
+            return True
+
     def remove_thread(self, conversation_id):
         key = "thread:" + conversation_id
         with file_mutation_locks([self.path]):
