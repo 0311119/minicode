@@ -14,7 +14,8 @@ import { useDesktopEvents } from "../hooks/useDesktopEvents";
 import { ContextMenu } from "../components/ContextMenu";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { hydrateMessages } from "../chat/transcriptHydration";
-import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, openLocalFileInBrowser, openWebInBrowser, refreshWebInBrowser, returnToBrowserPage } from "../chat/openWebInBrowser";
+import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, isBackgroundBrowserPage, openLocalFileInBrowser, openWebInBrowser, projectBrowserRequestEvent, refreshWebInBrowser, returnToBrowserPage, subscribeBrowserRequests } from "../chat/openWebInBrowser";
+import { readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
 const preferencesMock = vi.hoisted(() => ({ current: null as { showFullUrl: boolean; localUrlOpenTarget?: string; urlOpenTarget?: string; annotationScreenshotsMode?: string } | null }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: preferencesMock.current, error: "", update: vi.fn() }) }));
 vi.mock("./browser-annotation-capture", () => ({ captureBrowserAnnotationAttachments: vi.fn(async () => ({ attachments: [], attachmentRefs: [], composerAttachments: [] })) }));
@@ -1945,5 +1946,291 @@ describe("BrowserPanel", () => {
     preferencesMock.current = { showFullUrl: false, localUrlOpenTarget: "in-app-browser", urlOpenTarget: "in-app-browser", annotationScreenshotsMode: "always" };
     view.rerender(<BrowserPanel />);
     expect(address.value).toBe("127.0.0.1:64890/visual/page?owner=address-audit#anchor");
+  });
+
+  it.each([true, false])("keeps same-URL middle links independent without changing the selected tab, address or focus when visible=%s", async visible => {
+    runtimeMocks.list.mockReset().mockResolvedValue([page("middle-source", "Middle source", "https://same.example/", true)]);
+    runtimeMocks.navigate.mockReset().mockImplementation(async (owner, id, url) => ({ ...page(id, "Native page", url), conversationId: owner }));
+    useAppStore.setState({ rightPanelOpen: visible, rightStackTab: visible ? "browser" : "tasks", rightStackTabLocked: true, draft: "Preserve authored chat" });
+    const view = render(<PanelVisibilityContext.Provider value={visible}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await screen.findByRole("tab", { name: "Middle source" });
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.activeId).toBe("middle-source"));
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    act(() => address.focus());
+    fireEvent.change(address, { target: { value: "https://unsent.example/keep-this-address" } });
+    const loading = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReturnValueOnce(loading.promise);
+    runtimeMocks.activate.mockClear(); runtimeMocks.setBounds.mockClear();
+    let target!: EmbeddedBrowserState;
+    const unsubscribe = subscribeBrowserRequests(request => { if (request.kind === "background") target = { ...request.target }; });
+    act(() => { expect(openWebInBrowser("https://same.example/", { conversationId: "conv-browser", disposition: "new-background-tab" })).toBe(true); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledExactlyOnceWith("conv-browser", target.id, "https://same.example/"));
+    act(() => emitNative({ ...page(target.id, "Early middle title", "https://same.example/"), type: "loading", loading: true }));
+    await screen.findByRole("tab", { name: "Early middle title" });
+    expect(target.id).not.toBe("middle-source");
+    expect(screen.getByRole("tab", { name: "Middle source" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getByRole("tab", { name: "Early middle title" }).getAttribute("aria-selected")).toBe("false");
+    expect(address.value).toBe("https://unsent.example/keep-this-address");
+    expect(document.activeElement).toBe(address);
+    await act(async () => { loading.resolve(page(target.id, "Loaded middle title", "https://same.example/")); });
+    await screen.findByRole("tab", { name: "Loaded middle title" });
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    expect(screen.getByRole("tab", { name: "Middle source" }).getAttribute("aria-selected")).toBe("true");
+    expect(readBrowserWorkbench("conv-browser")).toMatchObject({ activeId: "middle-source", tabs: [
+      { id: "middle-source", draftUrl: "https://unsent.example/keep-this-address" }, { id: target.id },
+    ] });
+    expect(useAppStore.getState()).toMatchObject({ rightPanelOpen: visible, rightStackTab: visible ? "browser" : "tasks", rightStackTabLocked: true, draft: "Preserve authored chat" });
+    expect(document.activeElement).toBe(address);
+    expect(runtimeMocks.activate).not.toHaveBeenCalled();
+    expect(runtimeMocks.setBounds.mock.calls.some(([bounds]) => bounds.id === target.id)).toBe(false);
+    act(() => emitNative({ ...page(target.id, "Loaded middle title", "https://same.example/"), type: "closed" }));
+    expect(screen.queryByRole("tab", { name: "Loaded middle title" })).toBeNull();
+    expect(isBackgroundBrowserPage(target)).toBe(false);
+    expect(address.value).toBe("https://unsent.example/keep-this-address");
+    unsubscribe(); view.unmount();
+  });
+
+  it("preserves a dirty blank for middle-click and creates another same-URL foreground tab for Shift-middle", async () => {
+    runtimeMocks.list.mockReset().mockResolvedValue([]);
+    runtimeMocks.navigate.mockReset().mockImplementation(async (owner, id, url) => ({ ...page(id, "Loaded link", url), conversationId: owner }));
+    useAppStore.setState({ rightPanelOpen: true, rightStackTab: "browser" });
+    render(<BrowserPanel />);
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.tabs).toHaveLength(1));
+    const originalId = readBrowserWorkbench("conv-browser")!.activeId;
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    act(() => address.focus());
+    fireEvent.change(address, { target: { value: "unfinished original address" } });
+    let backgroundId = "", foregroundId = "";
+    const unsubscribe = subscribeBrowserRequests(request => {
+      if (request.kind === "background") backgroundId = request.target.id;
+      if (request.kind === "open" && request.targetId) foregroundId = request.targetId;
+    });
+    act(() => { openWebInBrowser("https://same.example/", { disposition: "new-background-tab" }); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.tabs).toHaveLength(2));
+    expect(readBrowserWorkbench("conv-browser")).toMatchObject({ activeId: originalId, tabs: [
+      { id: originalId, url: "", draftUrl: "unfinished original address" }, { id: backgroundId, url: "https://same.example/" },
+    ] });
+    expect(address.value).toBe("unfinished original address");
+    expect(document.activeElement).toBe(address);
+    act(() => { openWebInBrowser("https://same.example/", { disposition: "new-tab" }); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(foregroundId));
+    expect(new Set([originalId, backgroundId, foregroundId]).size).toBe(3);
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    expect(readBrowserWorkbench("conv-browser")?.tabs[0]).toMatchObject({ id: originalId, url: "", draftUrl: "unfinished original address" });
+    expect(runtimeMocks.navigate).toHaveBeenLastCalledWith("conv-browser", foregroundId, "https://same.example/");
+    act(() => { openWebInBrowser("https://same.example/"); });
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(backgroundId));
+    expect(screen.getAllByRole("tab")).toHaveLength(3);
+    expect(runtimeMocks.navigate).toHaveBeenCalledTimes(2);
+    unsubscribe();
+  });
+
+  it("adopts a background page opened before a hidden panel mounts without a second navigation or stale pending title", async () => {
+    runtimeMocks.list.mockReset().mockResolvedValue([]);
+    const loading = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReset().mockReturnValueOnce(loading.promise);
+    let target!: EmbeddedBrowserState;
+    const unsubscribe = subscribeBrowserRequests(request => { if (request.kind === "background") target = { ...request.target }; });
+    openWebInBrowser("https://before-mount.example/", { conversationId: "conv-browser", disposition: "new-background-tab" });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1));
+    expect(readBrowserWorkbench("conv-browser")?.activeId).toBe("");
+    projectBrowserRequestEvent({ ...page(target.id, "Early native title", "https://before-mount.example/"), type: "loading", loading: true });
+    runtimeMocks.list.mockResolvedValueOnce([{ ...page(target.id, "Early native title", "https://before-mount.example/"), loading: true }]);
+    render(<PanelVisibilityContext.Provider value={false}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await screen.findByRole("tab", { name: "Early native title" });
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.tabs).toHaveLength(2));
+    const saved = readBrowserWorkbench("conv-browser")!;
+    expect(saved.activeId).not.toBe(target.id);
+    expect(saved.tabs.find(tab => tab.id === saved.activeId)).toMatchObject({ url: "", draftUrl: "" });
+    expect(screen.getByRole("tab", { name: "Early native title" }).getAttribute("aria-selected")).toBe("false");
+    runtimeMocks.activate.mockClear(); runtimeMocks.setBounds.mockClear();
+    await act(async () => { loading.resolve(page(target.id, "Ready native title", "https://before-mount.example/")); });
+    await screen.findByRole("tab", { name: "Ready native title" });
+    expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(saved.activeId);
+    expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1);
+    expect(runtimeMocks.activate).not.toHaveBeenCalled();
+    expect(runtimeMocks.setBounds.mock.calls.some(([bounds]) => bounds.id === target.id)).toBe(false);
+    expect(useAppStore.getState()).toMatchObject({ rightPanelOpen: false, rightStackTab: "tasks" });
+    unsubscribe();
+  });
+
+  it("keeps a real blank and early background native state when a stale native listing finishes later", async () => {
+    const listing = pending<ReturnType<typeof page>[]>();
+    const loading = pending<EmbeddedBrowserState>();
+    runtimeMocks.list.mockReset().mockReturnValueOnce(listing.promise);
+    runtimeMocks.navigate.mockReset().mockReturnValueOnce(loading.promise);
+    render(<><PanelVisibilityContext.Provider value={false}><BrowserPanel /></PanelVisibilityContext.Provider><input aria-label="Hydration chat focus" /></>);
+    await waitFor(() => expect(runtimeMocks.list).toHaveBeenCalledWith("conv-browser"));
+    const focus = screen.getByRole("textbox", { name: "Hydration chat focus" });
+    act(() => focus.focus());
+    let target!: EmbeddedBrowserState;
+    const unsubscribe = subscribeBrowserRequests(request => { if (request.kind === "background") target = { ...request.target }; });
+    act(() => { openWebInBrowser("https://hydration.example/", { disposition: "new-background-tab" }); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1));
+    act(() => emitNative({ ...page(target.id, "Fresh background event", "https://hydration.example/"), type: "loading", loading: true }));
+    await act(async () => { listing.resolve([page(target.id, "Stale list title", "https://hydration.example/")]); });
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.tabs).toHaveLength(2));
+    expect(screen.getByRole("tab", { name: "Fresh background event" }).getAttribute("aria-selected")).toBe("false");
+    expect(screen.queryByRole("tab", { name: "Stale list title" })).toBeNull();
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    expect(address.value).toBe("");
+    expect(document.activeElement).toBe(focus);
+    const saved = readBrowserWorkbench("conv-browser")!;
+    expect(saved.tabs.find(tab => tab.id === saved.activeId)).toMatchObject({ url: "", draftUrl: "" });
+    runtimeMocks.activate.mockClear(); runtimeMocks.setBounds.mockClear();
+    await act(async () => { loading.resolve(page(target.id, "Fresh loaded event", "https://hydration.example/")); });
+    await screen.findByRole("tab", { name: "Fresh loaded event" });
+    expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(saved.activeId);
+    expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1);
+    expect(runtimeMocks.activate).not.toHaveBeenCalled();
+    expect(runtimeMocks.setBounds.mock.calls.some(([bounds]) => bounds.id === target.id)).toBe(false);
+    unsubscribe();
+  });
+
+  it("finishes an authorized background open only in its original workbench after the selected conversation changes", async () => {
+    runtimeMocks.list.mockReset().mockResolvedValue([]);
+    const loading = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReset().mockReturnValueOnce(loading.promise);
+    render(<PanelVisibilityContext.Provider value={false}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.tabs).toHaveLength(1));
+    let target!: EmbeddedBrowserState;
+    const unsubscribe = subscribeBrowserRequests(request => { if (request.kind === "background") target = { ...request.target }; });
+    act(() => { openWebInBrowser("https://old-owner.example/", { conversationId: "conv-browser", disposition: "new-background-tab" }); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1));
+    writeBrowserWorkbench("next-owner", { activeId: "next-blank", tabs: [
+      { id: "next-blank", title: "Next blank", url: "", draftUrl: "next owner's unsent address" },
+    ] });
+    act(() => useAppStore.setState({ conversationId: "next-owner", draft: "Next owner's authored message", rightPanelOpen: false, rightStackTab: "tasks" }));
+    await screen.findByRole("tab", { name: "Next blank" });
+    await waitFor(() => expect(runtimeMocks.list).toHaveBeenCalledWith("next-owner"));
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    act(() => address.focus());
+    const before = readBrowserWorkbench("next-owner");
+    runtimeMocks.activate.mockClear(); runtimeMocks.setBounds.mockClear();
+    await act(async () => { loading.resolve(page(target.id, "Old owner completed", "https://old-owner.example/")); });
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.tabs.find(tab => tab.id === target.id)?.title).toBe("Old owner completed"));
+    expect(readBrowserWorkbench("next-owner")).toEqual(before);
+    expect(screen.queryByRole("tab", { name: "Old owner completed" })).toBeNull();
+    expect(address.value).toBe("next owner's unsent address");
+    expect(document.activeElement).toBe(address);
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "next-owner", draft: "Next owner's authored message", rightPanelOpen: false, rightStackTab: "tasks" });
+    expect(runtimeMocks.activate).not.toHaveBeenCalled();
+    expect(runtimeMocks.setBounds.mock.calls.some(([bounds]) => bounds.id === target.id)).toBe(false);
+    unsubscribe();
+  });
+
+  it.each([false, true])("cancels a pending background navigation before any loading event, native close event first=%s", async eventFirst => {
+    runtimeMocks.list.mockReset().mockResolvedValue([page("pending-close-source", "Pending close source", "https://source.example/", true)]);
+    const loading = pending<EmbeddedBrowserState>();
+    const closing = pending<boolean>();
+    runtimeMocks.navigate.mockReset().mockReturnValueOnce(loading.promise);
+    runtimeMocks.close.mockReset().mockReturnValueOnce(closing.promise);
+    const ref = createRef<BrowserPanelHandle>();
+    const onTabClosed = vi.fn();
+    useAppStore.setState({ draft: "Preserve chat during pending close" });
+    render(<PanelVisibilityContext.Provider value={false}><BrowserPanel ref={ref} onTabClosed={onTabClosed} /></PanelVisibilityContext.Provider>);
+    await screen.findByRole("tab", { name: "Pending close source" });
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.activeId).toBe("pending-close-source"));
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    act(() => address.focus());
+    fireEvent.change(address, { target: { value: "https://source.example/unfinished-address" } });
+    let target!: EmbeddedBrowserState;
+    const unsubscribe = subscribeBrowserRequests(request => { if (request.kind === "background") target = { ...request.target }; });
+    act(() => { openWebInBrowser("https://dns-pending.example/", { disposition: "new-background-tab" }); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledExactlyOnceWith("conv-browser", target.id, "https://dns-pending.example/"));
+    expect(isBackgroundBrowserPage(target)).toBe(true);
+    expect(screen.getAllByRole("tab")).toHaveLength(2);
+    runtimeMocks.activate.mockClear(); runtimeMocks.setBounds.mockClear();
+
+    let result!: Promise<boolean>;
+    act(() => { result = ref.current!.close(target.id); });
+    // Native DNS/private-network confirmation can be pending before a page
+    // exists and before its first loading event. Close must cancel that request.
+    expect(runtimeMocks.close).toHaveBeenCalledExactlyOnceWith("conv-browser", target.id);
+    if (eventFirst) act(() => emitNative({ ...target, type: "closed" }));
+    await act(async () => { closing.resolve(true); expect(await result).toBe(true); });
+    expect(isBackgroundBrowserPage(target)).toBe(false);
+    await act(async () => { loading.resolve(page(target.id, "Late cancelled background response", "https://dns-pending.example/")); });
+
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(screen.queryByRole("tab", { name: "Late cancelled background response" })).toBeNull();
+    expect(onTabClosed).toHaveBeenCalledExactlyOnceWith(target.id, false);
+    expect(readBrowserWorkbench("conv-browser")).toMatchObject({ activeId: "pending-close-source", tabs: [
+      { id: "pending-close-source", draftUrl: "https://source.example/unfinished-address" },
+    ] });
+    expect(document.activeElement).toBe(address);
+    expect(address.value).toBe("https://source.example/unfinished-address");
+    expect(useAppStore.getState()).toMatchObject({ draft: "Preserve chat during pending close", rightPanelOpen: false, rightStackTab: "tasks" });
+    expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1);
+    expect(runtimeMocks.activate).not.toHaveBeenCalled();
+    expect(runtimeMocks.setBounds.mock.calls.some(([bounds]) => bounds.id === target.id)).toBe(false);
+    const replay: unknown[] = [];
+    const stopReplay = subscribeBrowserRequests(request => replay.push(request));
+    expect(replay).toEqual([]);
+    stopReplay(); unsubscribe();
+  });
+
+  it("retains a pending background page and its owner when native close is rejected before loading", async () => {
+    runtimeMocks.list.mockReset().mockResolvedValue([page("rejected-close-source", "Rejected close source", "https://source.example/", true)]);
+    const loading = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReset().mockReturnValueOnce(loading.promise);
+    runtimeMocks.close.mockReset().mockResolvedValueOnce(false);
+    const ref = createRef<BrowserPanelHandle>();
+    const onTabClosed = vi.fn();
+    render(<PanelVisibilityContext.Provider value={false}><BrowserPanel ref={ref} onTabClosed={onTabClosed} /></PanelVisibilityContext.Provider>);
+    await screen.findByRole("tab", { name: "Rejected close source" });
+    let target!: EmbeddedBrowserState;
+    const unsubscribe = subscribeBrowserRequests(request => { if (request.kind === "background") target = { ...request.target }; });
+    act(() => { openWebInBrowser("https://pending-kept.example/", { disposition: "new-background-tab" }); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1));
+    await act(async () => { expect(await ref.current!.close(target.id)).toBe(false); });
+    expect(runtimeMocks.close).toHaveBeenCalledExactlyOnceWith("conv-browser", target.id);
+    expect(isBackgroundBrowserPage(target)).toBe(true);
+    expect(onTabClosed).not.toHaveBeenCalled();
+    await act(async () => { loading.resolve(page(target.id, "Pending page kept by native", "https://pending-kept.example/")); });
+    expect(screen.getByRole("tab", { name: "Pending page kept by native" }).getAttribute("aria-selected")).toBe("false");
+    expect(screen.getByRole("tab", { name: "Rejected close source" }).getAttribute("aria-selected")).toBe("true");
+    expect(readBrowserWorkbench("conv-browser")?.tabs).toHaveLength(2);
+    unsubscribe();
+  });
+
+  it("removes only the failed background page while retaining its source tab, unsent address and focus", async () => {
+    runtimeMocks.list.mockReset().mockResolvedValue([page("failure-source", "Failure source", "https://source.example/", true)]);
+    const loading = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReset().mockReturnValueOnce(loading.promise);
+    runtimeMocks.close.mockReset().mockResolvedValue(true);
+    useAppStore.setState({ draft: "Keep failure source draft" });
+    render(<PanelVisibilityContext.Provider value={false}><BrowserPanel /></PanelVisibilityContext.Provider>);
+    await screen.findByRole("tab", { name: "Failure source" });
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.activeId).toBe("failure-source"));
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    act(() => address.focus());
+    fireEvent.change(address, { target: { value: "https://failure-source.example/unsent" } });
+    let target!: EmbeddedBrowserState;
+    const unsubscribe = subscribeBrowserRequests(request => { if (request.kind === "background") target = { ...request.target }; });
+    act(() => { openWebInBrowser("https://failing.example/", { disposition: "new-background-tab" }); });
+    await waitFor(() => expect(runtimeMocks.navigate).toHaveBeenCalledTimes(1));
+    act(() => emitNative({ ...page(target.id, "Failed background page", "https://failing.example/"), type: "loading", loading: true }));
+    await screen.findByRole("tab", { name: "Failed background page" });
+    runtimeMocks.activate.mockClear(); runtimeMocks.setBounds.mockClear();
+    await act(async () => { loading.reject(new Error("Rejected background navigation")); });
+    await waitFor(() => expect(runtimeMocks.close).toHaveBeenCalledExactlyOnceWith("conv-browser", target.id));
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "Failed background page" })).toBeNull());
+    expect(isBackgroundBrowserPage(target)).toBe(false);
+    expect(readBrowserWorkbench("conv-browser")).toMatchObject({ activeId: "failure-source", tabs: [
+      { id: "failure-source", draftUrl: "https://failure-source.example/unsent" },
+    ] });
+    expect(screen.getAllByRole("tab")).toHaveLength(1);
+    expect(address.value).toBe("https://failure-source.example/unsent");
+    expect(document.activeElement).toBe(address);
+    expect(useAppStore.getState()).toMatchObject({ draft: "Keep failure source draft", rightPanelOpen: false, rightStackTab: "tasks" });
+    expect(runtimeMocks.activate).not.toHaveBeenCalled();
+    expect(runtimeMocks.setBounds.mock.calls.some(([bounds]) => bounds.id === target.id)).toBe(false);
+    const replay: unknown[] = [];
+    const stopReplay = subscribeBrowserRequests(request => replay.push(request));
+    expect(replay).toEqual([]);
+    stopReplay(); unsubscribe();
   });
 });

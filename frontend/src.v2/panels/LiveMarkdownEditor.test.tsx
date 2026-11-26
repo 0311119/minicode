@@ -7,6 +7,8 @@ import { LiveMarkdownEditor, type MarkdownEditorSession } from "./LiveMarkdownEd
 import type { EditorTextSurface } from "./editor-text-surface";
 import { useAgentEditReview } from "./useAgentEditReview";
 import { LanguageProvider } from "../i18n";
+import { EditorView } from "@codemirror/view";
+import { THEME_FONTS_READY } from "../lib/theme-fonts";
 
 beforeAll(() => {
   // JSDOM has no layout engine; CodeMirror's range measurement still needs the
@@ -33,6 +35,80 @@ const fixture = (source: string) => {
 };
 
 describe("LiveMarkdownEditor", () => {
+  it("remeasures fractional UI and code typography and loaded faces without replacing the view, draft or Undo history", () => {
+    const source = "# Title\n\nFirst paragraph\n\nSecond paragraph\n\nLast line";
+    const state = fixture(source);
+    const mounted = vi.fn(state.props.onMount);
+    const measurement = vi.spyOn(EditorView.prototype, "requestMeasure");
+    try {
+      const rendered = render(<LiveMarkdownEditor {...state.props} onMount={mounted} codeFontSize={12} />);
+      const editor = state.editor();
+      const input = screen.getByRole("textbox", { name: "Markdown 实时编辑器" });
+      const cm = rendered.container.querySelector<HTMLElement>(".cm-editor")!;
+      const nativeView = EditorView.findFromDOM(cm);
+      const scroll = rendered.container.querySelector<HTMLElement>(".cm-scroller")!;
+      act(() => editor.executeEdits("typing", [{ range: { startLineNumber: 3, startColumn: 6, endLineNumber: 3, endColumn: 6 }, text: " draft" }]));
+      const draft = state.value();
+      const range = { startLineNumber: 3, startColumn: 2, endLineNumber: 5, endColumn: 6 };
+      act(() => editor.setSelection!(range));
+      scroll.scrollTop = 170;
+      scroll.scrollLeft = 24;
+      const before = measurement.mock.calls.length;
+      rendered.rerender(<LiveMarkdownEditor {...state.props} value={draft} onMount={mounted} textScale={14.555 / 14} codeFontSize={13.555}
+        fonts={{ ui: "Fixture UI", code: "Fixture Mono", uiFace: { family: "Fixture UI", fullName: "Fixture UI Medium", postscriptName: "FixtureUI-Medium" } }} />);
+      expect(state.editor()).toBe(editor);
+      expect(EditorView.findFromDOM(cm)).toBe(nativeView);
+      expect(screen.getByRole("textbox", { name: "Markdown 实时编辑器" })).toBe(input);
+      expect(mounted).toHaveBeenCalledOnce();
+      expect(measurement.mock.calls.length).toBeGreaterThan(before);
+      const host = rendered.container.querySelector<HTMLElement>(".live-markdown-editor")!;
+      expect(host.style.getPropertyValue("--live-md-font-size")).toBe("14.555px");
+      expect(host.style.getPropertyValue("--live-md-code-font-size")).toBe("13.555px");
+      expect(editor.getSelection()).toEqual(range);
+      expect([scroll.scrollTop, scroll.scrollLeft]).toEqual([170, 24]);
+      expect(state.onChange).toHaveBeenCalledExactlyOnceWith(draft);
+      const afterScale = measurement.mock.calls.length;
+      act(() => window.dispatchEvent(new Event(THEME_FONTS_READY)));
+      expect(measurement.mock.calls.length).toBeGreaterThan(afterScale);
+      expect(editor.getSelection()).toEqual(range);
+      expect([scroll.scrollTop, scroll.scrollLeft]).toEqual([170, 24]);
+      expect(state.onChange).toHaveBeenCalledOnce();
+      act(() => editor.getAction!("undo")!.run());
+      expect(state.value()).toBe(source);
+      act(() => editor.getAction!("redo")!.run());
+      expect(state.value()).toBe(draft);
+    } finally { measurement.mockRestore(); }
+  });
+
+  it("uses the actual editable Markdown cascade for UI typography, headings and rendered table cells", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const style = document.createElement("style");
+    style.textContent = readFileSync(resolve(process.cwd(), "src.v2/panels/LiveMarkdownEditor.css"), "utf8");
+    document.head.appendChild(style);
+    try {
+      const state = fixture("# Title\n\nA **bold** paragraph.\n\n| A | B |\n|---|---|\n| 1 | 2 |");
+      const { container } = render(<LiveMarkdownEditor {...state.props} />);
+      const scroll = container.querySelector<HTMLElement>(".cm-scroller")!;
+      expect(getComputedStyle(scroll).boxSizing).toBe("border-box");
+      expect(getComputedStyle(scroll).padding).toBe("0px 16px 64px");
+      expect(getComputedStyle(scroll).fontFamily).toBe("var(--font-ui)");
+      expect(getComputedStyle(scroll).lineHeight).toBe("1.4");
+      const content = container.querySelector<HTMLElement>(".cm-content")!;
+      expect(getComputedStyle(content).padding).toBe("0px");
+      expect(getComputedStyle(content).maxWidth).toBe("none");
+      expect(getComputedStyle(container.querySelector<HTMLElement>(".cm-line")!).padding).toBe("2px 0px");
+      expect(getComputedStyle(container.querySelector<HTMLElement>(".live-md-heading")!).fontWeight).toBe("500");
+      expect(getComputedStyle(container.querySelector<HTMLElement>(".live-md-strong")!).fontWeight).toBe("600");
+      const table = await screen.findByRole("table");
+      expect(table.closest("[data-markdown-block]")!.getAttribute("data-markdown-block")).toBe("table");
+      const header = table.querySelector<HTMLElement>("th")!;
+      expect(getComputedStyle(header).padding).toBe("8px 12px");
+      expect(getComputedStyle(header).fontWeight).toBe("600");
+      expect(getComputedStyle(header).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    } finally { style.remove(); }
+  });
+
   it("updates locale labels while preserving the editor document and native undo", () => {
     const state = fixture("# Title\n\n- [ ] Task\n");
     const mounted = vi.fn(state.props.onMount);
@@ -181,14 +257,20 @@ describe("LiveMarkdownEditor", () => {
   it("keeps tables and code blocks editable by returning their source on click", async () => {
     const source = "Intro\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```js\nconst count = 1\n```";
     const state = fixture(source);
-    render(<LiveMarkdownEditor {...state.props} />);
+    const { container } = render(<LiveMarkdownEditor {...state.props} />);
     const table = await screen.findByRole("table");
     expect(table.textContent).toContain("A");
+    expect(table.closest("[data-markdown-block]")!.getAttribute("data-markdown-block")).toBe("table");
+    expect(container.querySelector("pre")!.closest("[data-markdown-block]")!.getAttribute("data-markdown-block")).toBe("code");
     fireEvent.mouseDown(table, { button: 0 });
     await waitFor(() => expect(screen.queryByRole("table")).toBeNull());
     expect(state.editor().getSelection()).toEqual({ startLineNumber: 3, startColumn: 1, endLineNumber: 3, endColumn: 1 });
+    expect(container.querySelector(".live-md-source-table")!.getAttribute("data-markdown-block")).toBe("table");
+    expect(container.querySelector(".live-md-source-table")!.classList.contains("live-md-source-code")).toBe(false);
     expect(state.onChange).not.toHaveBeenCalled();
     act(() => state.editor().setPosition!({ lineNumber: 8, column: 15 }));
+    expect(container.querySelector(".live-md-source-code-first")!.textContent).toBe("```js");
+    expect(container.querySelector(".live-md-source-code-last")!.textContent).toBe("```");
     expect(state.editor().getPosition()).toEqual({ lineNumber: 8, column: 15 });
     expect(state.editor().getModel()!.getValueInRange({ startLineNumber: 7, startColumn: 1, endLineNumber: 9, endColumn: 4 })).toBe("```js\nconst count = 1\n```");
   });

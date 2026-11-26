@@ -63,6 +63,8 @@ import { sendChatMessage } from "../chat/sendChatMessage";
 import { captureSteerTurnId } from "../lib/steer-command";
 import {
   acknowledgeBrowserRequest,
+  discardClosedBrowserPresentation,
+  isBackgroundBrowserPage,
   subscribeBrowserRequests,
 } from "../chat/openWebInBrowser";
 import "./BrowserPanel.css";
@@ -480,7 +482,12 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     const generation = ++ownerGenerationRef.current;
     const saved = conversationId ? readBrowserWorkbench(conversationId) : null;
     const initialTabs = saved?.tabs.length ? saved.tabs.map(tab => ({ ...blankTab(tab.id), ...tab })) : [blankTab()];
-    savedPagesToRestoreRef.current = new Set(initialTabs.filter(tab => tab.url).map(tab => tab.id));
+    // A hidden panel has no selected browser page when its only saved pages
+    // were opened in the background. Retain the panel's normal blank surface.
+    if (!browserVisibleRef.current && saved && !saved.activeId && initialTabs.every(tab =>
+      isBackgroundBrowserPage({ id: tab.id, conversationId }))) initialTabs.unshift(blankTab());
+    savedPagesToRestoreRef.current = new Set(initialTabs.filter(tab => tab.url
+      && !isBackgroundBrowserPage({ id: tab.id, conversationId })).map(tab => tab.id));
     const initialTab = initialTabs.find(tab => tab.id === saved?.activeId) ?? initialTabs[0];
     placeholderTab.current = initialTab.id;
     createdIdsRef.current.clear();
@@ -512,6 +519,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         || !Array.isArray(targets)
       ) return;
       const observedIds = new Set(createdIdsRef.current);
+      const onlyBackgroundTargets = targets.length > 0 && targets.every(target =>
+        isBackgroundBrowserPage({ id: target.id, conversationId }));
       const restoredTabs = targets.map((target) => {
         if (!createdIdsRef.current.has(target.id) && target.url && target.url !== "about:blank") {
           visibleIdsRef.current.add(target.id);
@@ -524,12 +533,15 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         const liveTabs = new Map(current.map((tab) => [tab.id, tab]));
         const nativeTabs = new Map(restoredTabs.map(tab => [tab.id, tab]));
         return [
-          ...current.filter(tab => saved || createdIdsRef.current.has(tab.id)).map(tab => observedIds.has(tab.id) ? tab : nativeTabs.get(tab.id) ?? tab),
+          ...current.filter(tab => saved || createdIdsRef.current.has(tab.id)
+            || (onlyBackgroundTargets && tab.id === activeIdRef.current && !tab.url))
+            .map(tab => observedIds.has(tab.id) ? tab : nativeTabs.get(tab.id) ?? tab),
           ...restoredTabs.filter(tab => !liveTabs.has(tab.id)),
           ...(targets.length === 0 && !saved && !current.some(tab => createdIdsRef.current.has(tab.id)) ? [initialTab] : []),
         ];
       });
-      const activeTarget = targets.find((target) => target.active) ?? targets[0];
+      const foregroundTargets = targets.filter(target => !isBackgroundBrowserPage({ id: target.id, conversationId }));
+      const activeTarget = foregroundTargets.find((target) => target.active) ?? foregroundTargets[0];
       if (activeTarget && !saved && (!createdIdsRef.current.has(activeIdRef.current) || activeIdRef.current === initialTab.id)) {
         activeIdRef.current = activeTarget.id;
         setActiveId(activeTarget.id);
@@ -797,13 +809,13 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     if (visibleIdsRef.current.has(activeId)) window.requestAnimationFrame(syncBounds);
   }, [activeId, browserHydrated, performNativeNavigation, reconcileNativeTab, syncBounds]);
 
-  const openTab = useCallback((requestedUrl = "") => {
-    const reusableBlank = requestedUrl
+  const openTab = useCallback((requestedUrl = "", newTabId?: string) => {
+    const reusableBlank = requestedUrl && !newTabId
       ? tabsRef.current.find((tab) => !tab.url && !visibleIdsRef.current.has(tab.id))
       : undefined;
     const tab = requestedUrl
       ? {
-          ...(reusableBlank ?? blankTab()),
+          ...(reusableBlank ?? blankTab(newTabId)),
           url: requestedUrl,
           draftUrl: requestedUrl,
           pendingNavigationUrl: requestedUrl,
@@ -826,6 +838,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   }, [performNativeNavigation]);
 
   const removeClosedTab = useCallback((tabId: string) => {
+    discardClosedBrowserPresentation({ id: tabId, conversationId: ownerRef.current });
     visibleIdsRef.current.delete(tabId);
     createdIdsRef.current.delete(tabId);
     savedPagesToRestoreRef.current.delete(tabId);
@@ -907,7 +920,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       });
       if (!knownTab) {
         setViewports(current => ({ ...current, [event.id]: alwaysShowDeviceToolbar.current ? { ...DEFAULT_DEVICE_VIEWPORT } : null }));
-        if (event.active !== false) {
+        if (event.active !== false && !isBackgroundBrowserPage(event)) {
           activeIdRef.current = event.id;
           setActiveId(event.id);
         }
@@ -1064,6 +1077,39 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         });
         return;
       }
+      if (request.kind === "background") {
+        const target = request.target;
+        if (request.phase === "failed") {
+          removeClosedTab(target.id);
+          return;
+        }
+        const existing = tabsRef.current.some(tab => tab.id === target.id);
+        savedPagesToRestoreRef.current.delete(target.id);
+        if (request.phase === "ready") {
+          createdIdsRef.current.add(target.id);
+          if (target.url && target.url !== "about:blank") visibleIdsRef.current.add(target.id);
+        }
+        if (request.phase !== "pending" || !createdIdsRef.current.has(target.id)) {
+          setTabs(current => existing
+            ? current.map(tab => tab.id === target.id ? updateTabFromEvent(tab, target) : tab)
+            : [...current, updateTabFromEvent(blankTab(target.id), target)]);
+        }
+        if (!existing) setViewports(current => ({ ...current,
+          [target.id]: alwaysShowDeviceToolbar.current ? { ...DEFAULT_DEVICE_VIEWPORT } : null }));
+        // Persist the real current selection synchronously before the helper's
+        // navigation can publish its first native loading event.
+        writeBrowserWorkbench(conversationId, { activeId: activeIdRef.current,
+          tabs: tabsRef.current.map(({ id, title, url, draftUrl, faviconUrl }) => ({ id, title, url, draftUrl, faviconUrl })),
+          layout: browserWorkbenchLayout(useAppStore.getState()) });
+        if (request.phase === "ready" && activeIdRef.current === target.id) {
+          const generation = ownerGenerationRef.current;
+          void Promise.resolve(embeddedBrowserActivate(conversationId, target.id)).then(() => {
+            if (ownerRef.current === conversationId && ownerGenerationRef.current === generation
+              && activeIdRef.current === target.id) syncBounds();
+          }).catch(() => {});
+        }
+        return;
+      }
       if (request.kind === "present") {
         const target = request.target;
         createdIdsRef.current.add(target.id);
@@ -1079,6 +1125,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         return;
       }
       if (request.kind === "open") {
+        if (request.targetId) {
+          openTab(request.url, request.targetId);
+          return;
+        }
         // Present the existing native target. Explicit new tabs are created by
         // the tab control; readiness events must not multiply the same page.
         const existing = tabsRef.current.find((tab) => tab.url === request.url);
@@ -1116,7 +1166,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         }
       }
     });
-  }, [browserHydrated, conversationId, openTab, performNativeNavigation, runNavigationAction, setTabs, syncBounds, browserVisible]);
+  }, [browserHydrated, conversationId, openTab, performNativeNavigation, removeClosedTab, runNavigationAction, setTabs, syncBounds, browserVisible]);
 
   const closeTab = async (tabId: string): Promise<boolean> => {
     const index = tabsRef.current.findIndex((tab) => tab.id === tabId);
@@ -1124,7 +1174,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     const owner = ownerRef.current;
     const generation = ownerGenerationRef.current;
     if (!owner) return false;
-    if (createdIdsRef.current.has(tabId) || navigationRequestsRef.current.has(tabId)) {
+    if (createdIdsRef.current.has(tabId) || navigationRequestsRef.current.has(tabId)
+      || isBackgroundBrowserPage({ id: tabId, conversationId: owner })) {
       try {
         const closed = await embeddedBrowserClose(owner, tabId);
         if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;

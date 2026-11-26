@@ -2,7 +2,7 @@ import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { lazy, Suspense } from "react";
 import type { EditorProps as MonacoEditorProps } from "@monaco-editor/react";
-import { ArrowLeft, ArrowRight, Braces, ChevronRight, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, RefreshCw, Sparkles, X } from "../lib/icons";
+import { ArrowLeft, ArrowRight, Braces, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, RefreshCw, Sparkles, X } from "../lib/icons";
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
@@ -301,7 +301,7 @@ const createMarkdownPreviewComponents = (
         <a
           {...props}
           href={`#${target}`}
-          style={{ color: "var(--accent-primary)" }}
+          className={[props.className, "live-md-link"].filter(Boolean).join(" ")}
           onClick={(event) => {
             event.preventDefault();
             const element = document.getElementById(target);
@@ -317,7 +317,7 @@ const createMarkdownPreviewComponents = (
         href={href ? `${resourceUrl}${asset.fragment}` : props.href}
         target="_blank"
         rel="noreferrer"
-        style={{ color: "var(--accent-primary)" }}
+        className={[props.className, "live-md-link"].filter(Boolean).join(" ")}
       />
     );
   },
@@ -344,50 +344,15 @@ const createMarkdownPreviewComponents = (
       />
     );
   },
-  pre: (props: React.HTMLAttributes<HTMLPreElement>) => (
-    <pre
-      {...props}
-      style={{
-        overflowX: "auto",
-        margin: "10px 0",
-        padding: "12px 14px",
-        borderRadius: "var(--radius-sm, 6px)",
-        border: "1px solid var(--border-subtle)",
-        background: "var(--surface-soft)",
-        ...props.style,
-      }}
-    />
-  ),
-  code: (props: React.HTMLAttributes<HTMLElement>) => (
-    <code
-      {...props}
-      style={{
-        fontFamily: "var(--font-mono)",
-        fontSize: "0.92em",
-        ...props.style,
-      }}
-    />
-  ),
+  pre: (props: React.HTMLAttributes<HTMLPreElement>) => <pre {...props} />,
+  code: (props: React.HTMLAttributes<HTMLElement>) => <code {...props} />,
   table: (props: React.TableHTMLAttributes<HTMLTableElement>) => (
-    <div style={{ overflowX: "auto", margin: "10px 0" }}>
-      <table {...props} style={{ borderCollapse: "collapse", width: "100%", ...props.style }} />
+    <div className="live-md-table-scroll">
+      <table {...props} />
     </div>
   ),
-  th: (props: React.ThHTMLAttributes<HTMLTableCellElement>) => (
-    <th
-      {...props}
-      style={{
-        border: "1px solid var(--border-subtle)",
-        padding: "6px 10px",
-        background: "var(--surface-soft)",
-        textAlign: "left",
-        ...props.style,
-      }}
-    />
-  ),
-  td: (props: React.TdHTMLAttributes<HTMLTableCellElement>) => (
-    <td {...props} style={{ border: "1px solid var(--border-subtle)", padding: "6px 10px", ...props.style }} />
-  ),
+  th: (props: React.ThHTMLAttributes<HTMLTableCellElement>) => <th {...props} />,
+  td: (props: React.TdHTMLAttributes<HTMLTableCellElement>) => <td {...props} />,
   h1: heading(1),
   h2: heading(2),
   h3: heading(3),
@@ -443,6 +408,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const appearanceColors = useAppStore((s) => s.appearanceColors);
   const appearanceThemes = useAppStore((s) => s.appearanceThemes);
   const codeTextScale = useAppStore((s) => s.codeTextScale);
+  const codeFontBase = useAppStore((s) => s.codeFontBase);
+  const textScale = useAppStore((s) => s.textScale);
+  const codeFontSize = Number((codeFontBase * codeTextScale).toFixed(12));
   const reducedMotion = useAppStore((s) => s.reducedMotion);
   const predictionUsage = useAppStore((s) => s.inlineCompletionUsage);
   const workingDirectory = useAppStore((s) => s.workingDirectory);
@@ -1377,7 +1345,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   <span className="editor-tab-file-icon shrink-0" style={{ color: fileGlyphColor(tab.path) }} aria-hidden="true">
                     {fileIcon(tab.path, { size: 16, className: "editor-tab-file-icon-svg" })}
                   </span>
-                <span className="overflow-hidden text-ellipsis whitespace-nowrap text-xs">
+                <span className="overflow-hidden text-ellipsis whitespace-nowrap">
                   {tab.pinned ? "· " : ""}{basename(tab.path)}
                 </span>
                 </button>
@@ -1409,14 +1377,18 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             <button type="button" aria-label={tr("前进到下一位置")} title={tr("前进 · Alt+→")} disabled={navigation.index >= navigation.entries.length - 1} onClick={() => navigateHistory(1)}><ArrowRight size={14} /></button>
           </div>
           <nav aria-label={tr("文件路径")} title={activeDisplayPath} className="mc-editor-breadcrumbs">
-            <ol className="flex items-center gap-1 min-w-0 overflow-hidden">
-              {activePathSegments.map((segment, index) => (
-                <li key={index} className="inline-flex items-center gap-1 min-w-0" style={{ color: index === activePathSegments.length - 1 ? "var(--text-secondary)" : undefined }}>
-                  {index > 0 && <ChevronRight size={12} className="shrink-0" aria-hidden="true" />}
-                  <span className="overflow-hidden text-ellipsis whitespace-nowrap">{segment}</span>
-                </li>
-              ))}
-            </ol>
+            <div className="mc-editor-breadcrumb-capsule">
+              <div className="mc-editor-breadcrumb-content">
+                <ol className="flex items-center min-w-0 overflow-hidden">
+                  {activePathSegments.map((segment, index) => (
+                    <li key={index} className="inline-flex items-center min-w-0">
+                      {index > 0 && <span className="mc-editor-breadcrumb-separator shrink-0" aria-hidden="true">/</span>}
+                      <span className="overflow-hidden text-ellipsis whitespace-nowrap">{segment}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            </div>
           </nav>
           {hasActiveSelection && (
             <button
@@ -1490,7 +1462,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   sessions={markdownSessions.current}
                   value={activeTab.content}
                   readOnly={Boolean(activeTab.readOnly)}
-                  textScale={codeTextScale}
+                  textScale={textScale}
+                  codeFontSize={codeFontSize}
+                  fonts={appearanceThemes[resolvedTheme]?.fonts}
                   wordWrap={wordWrap}
                   scopeId={markdownScopeId}
                   components={markdownPreviewComponents}
@@ -1560,8 +1534,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   automaticLayout: true,
                   readOnly: Boolean(activeTab.readOnly),
                   fontFamily: codeFontFamily(),
-                  fontSize: Math.round(14 * codeTextScale),
-                  lineHeight: Math.round(22 * codeTextScale),
+                  fontSize: codeFontSize,
+                  lineHeight: Math.round(codeFontSize * 1.8),
                   minimap: { enabled: minimap },
                   scrollBeyondLastLine: false,
                   wordWrap: wordWrap ? "on" : "off",
@@ -1575,8 +1549,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   renderLineHighlight: "all",
                   renderWhitespace: "selection",
                   roundedSelection: false,
-                  padding: { top: 12, bottom: 20 },
-                  lineNumbersMinChars: 4,
+                  padding: { top: 0, bottom: 16 },
+                  lineNumbersMinChars: 1,
                   lineDecorationsWidth: 12,
                   renderFinalNewline: "dimmed",
                   folding: true,

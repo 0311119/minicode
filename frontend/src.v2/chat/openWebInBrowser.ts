@@ -1,7 +1,14 @@
 import { useAppStore } from "../stores";
 import { parseHttpUrl, parseLocalFileUrl } from "../lib/network-target";
-import type { EmbeddedBrowserState } from "../desktop/runtime";
-import { browserOwnerId } from "../stores/browser-workbench";
+import { embeddedBrowserClose, embeddedBrowserNavigate, isDesktop, type EmbeddedBrowserState } from "../desktop/runtime";
+import { browserOwnerId, currentBrowserOwnerId, projectBrowserWorkbenchEvent, readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
+import { pushToast } from "../overlays/ToastContainer";
+
+export type BrowserOpenDisposition = "new-tab" | "new-background-tab";
+export interface BrowserOpenOptions {
+  conversationId?: string;
+  disposition?: BrowserOpenDisposition;
+}
 
 interface BrowserRequestBase {
   id: number;
@@ -10,7 +17,8 @@ interface BrowserRequestBase {
 }
 
 type BrowserRequest = BrowserRequestBase & (
-  | { kind: "open" }
+  | { kind: "open"; targetId?: string }
+  | { kind: "background"; target: EmbeddedBrowserState; phase: "pending" | "ready" | "failed" }
   | { kind: "new" }
   | { kind: "focus-address" }
   | { kind: "resume"; targetId: string }
@@ -23,6 +31,9 @@ type BrowserRequestListener = (request: BrowserRequest) => void;
 const listeners = new Set<BrowserRequestListener>();
 let requestSequence = 0;
 const pendingRequests = new Map<number, BrowserRequest>();
+// Only live/in-flight background pages retain a marker. Their native Close
+// event retires it; a draft adoption migrates the same owner and page id.
+const backgroundOwners = new Map<string, string>();
 type AddressBarFocusHandler = () => boolean;
 const addressBarFocusHandlers: AddressBarFocusHandler[] = [];
 
@@ -38,11 +49,14 @@ export function isPreviewableHttpUrl(value: string): boolean {
   return parseHttpUrl(value) !== null;
 }
 
-export function openWebInBrowser(url: string): boolean {
+export function openWebInBrowser(url: string, options?: BrowserOpenOptions): boolean {
   const parsedUrl = parseHttpUrl(url);
   if (!parsedUrl) return false;
-  const conversationId = browserOwnerId(useAppStore.getState());
-  return openBrowserUrl(parsedUrl, conversationId);
+  const state = useAppStore.getState();
+  const conversationId = options?.conversationId ?? browserOwnerId(state);
+  if (options?.conversationId !== undefined && conversationId !== browserOwnerId(state)) return false;
+  if ((options?.conversationId !== undefined || options?.disposition) && state.pendingConversationSwitchId) return false;
+  return openBrowserUrl(parsedUrl, conversationId, options?.disposition);
 }
 
 export function openLocalFileInBrowser(url: string, conversationId: string): boolean {
@@ -50,13 +64,84 @@ export function openLocalFileInBrowser(url: string, conversationId: string): boo
   return parsedUrl ? openBrowserUrl(parsedUrl, conversationId) : false;
 }
 
-function openBrowserUrl(parsedUrl: URL, conversationId: string): boolean {
+function openBrowserUrl(parsedUrl: URL, conversationId: string, disposition?: BrowserOpenDisposition): boolean {
   if (!conversationId) return false;
+  if (disposition === "new-background-tab") return openBackgroundBrowserUrl(parsedUrl.toString(), conversationId);
   const state = useAppStore.getState();
   if (conversationId === browserOwnerId(state)) state.setRightStackTab("browser");
-  const request: BrowserRequest = { kind: "open", id: ++requestSequence, url: parsedUrl.toString(), conversationId };
+  const request: BrowserRequest = { kind: "open", id: ++requestSequence, url: parsedUrl.toString(), conversationId,
+    ...(disposition === "new-tab" ? { targetId: `manual:${crypto.randomUUID()}` } : {}) };
   pendingRequests.set(request.id, request);
   listeners.forEach((listener) => listener(request));
+  return true;
+}
+
+export function isBackgroundBrowserPage(target: Pick<EmbeddedBrowserState, "id" | "conversationId">): boolean {
+  const owner = backgroundOwners.get(target.id);
+  return owner !== undefined && owner === currentBrowserOwnerId(target.conversationId);
+}
+
+/** Preserve the selected workbench even before a BrowserPanel is mounted. */
+export function projectBrowserRequestEvent(event: EmbeddedBrowserState): void {
+  const background = isBackgroundBrowserPage(event);
+  const owner = background ? currentBrowserOwnerId(event.conversationId) : event.conversationId;
+  const activeId = background ? readBrowserWorkbench(owner)?.activeId ?? "" : "";
+  projectBrowserWorkbenchEvent(background ? { ...event, conversationId: owner, active: false } : event);
+  // The shared projector chooses a first tab for an empty activeId even when
+  // active:false. A background open must preserve that empty selection too.
+  if (background && event.type !== "closed") {
+    const saved = readBrowserWorkbench(owner);
+    if (saved && saved.activeId !== activeId) writeBrowserWorkbench(owner, { ...saved, activeId });
+  }
+  if (event.type === "closed") discardClosedBrowserPresentation(event);
+}
+
+function openBackgroundBrowserUrl(url: string, conversationId: string): boolean {
+  if (!isDesktop()) return false;
+  const targetId = `manual:${crypto.randomUUID()}`;
+  const request: Extract<BrowserRequest, { kind: "background" }> = {
+    kind: "background", id: ++requestSequence, url, conversationId, phase: "pending",
+    target: { id: targetId, conversationId, type: "page", url, title: "新标签页", active: false,
+      loading: true, canGoBack: false, canGoForward: false },
+  };
+  backgroundOwners.set(targetId, conversationId);
+  pendingRequests.set(request.id, request);
+  projectBrowserRequestEvent(request.target);
+  listeners.forEach(listener => listener(request));
+  // Native create/navigate starts hidden and never focuses the page. The
+  // helper owns this one navigation even if no panel can consume requests yet.
+  void Promise.resolve().then(() => {
+    const owner = backgroundOwners.get(targetId);
+    return owner ? embeddedBrowserNavigate(owner, targetId, url) : undefined;
+  }).then(target => {
+    const owner = backgroundOwners.get(targetId);
+    if (!owner) return;
+    if (!target || target.id !== targetId || currentBrowserOwnerId(target.conversationId) !== owner) {
+      throw new Error("Desktop browser did not confirm the background navigation.");
+    }
+    request.conversationId = owner;
+    request.phase = "ready";
+    request.target = { ...target, conversationId: owner, active: false };
+    projectBrowserRequestEvent(request.target);
+    listeners.forEach(listener => listener(request));
+  }).catch(async error => {
+    const owner = backgroundOwners.get(targetId);
+    if (!owner) return;
+    const state = useAppStore.getState();
+    if (browserOwnerId(state) === owner && !state.pendingConversationSwitchId) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+    }
+    // Retire only this newly-created page. Keep the marker until native Close
+    // finishes so loading/error events already in transit cannot select it.
+    await Promise.resolve().then(() => embeddedBrowserClose(owner, targetId)).catch(() => false);
+    const finalOwner = backgroundOwners.get(targetId) ?? owner;
+    if (finalOwner !== owner) await Promise.resolve().then(() => embeddedBrowserClose(finalOwner, targetId)).catch(() => false);
+    request.conversationId = finalOwner;
+    request.phase = "failed";
+    request.target = { ...request.target, conversationId: finalOwner, type: "closed", loading: false };
+    projectBrowserRequestEvent(request.target);
+    listeners.forEach(listener => listener(request));
+  });
   return true;
 }
 
@@ -124,16 +209,27 @@ export function discardInactiveBrowserPresentation(): void {
   }
 }
 
-export function discardClosedBrowserPresentation(target: EmbeddedBrowserState): void {
+export function discardClosedBrowserPresentation(target: Pick<EmbeddedBrowserState, "id" | "conversationId">): void {
+  if (isBackgroundBrowserPage(target)) backgroundOwners.delete(target.id);
   for (const [id, request] of pendingRequests) {
     if (request.kind === "present" && request.target.id === target.id
       && request.conversationId === target.conversationId) pendingRequests.delete(id);
+    if (request.kind === "background" && request.target.id === target.id
+      && currentBrowserOwnerId(request.conversationId) === currentBrowserOwnerId(target.conversationId)) pendingRequests.delete(id);
   }
 }
 
 export function transferDraftBrowserRequests(fromOwner: string, toOwner: string): void {
+  for (const [id, owner] of backgroundOwners) {
+    if (owner === fromOwner) backgroundOwners.set(id, toOwner);
+  }
   for (const [id, request] of pendingRequests) {
-    if (request.conversationId === fromOwner) pendingRequests.set(id, { ...request, conversationId: toOwner });
+    if (request.conversationId !== fromOwner) continue;
+    if (request.kind === "background") {
+      request.conversationId = toOwner;
+      request.target = { ...request.target, conversationId: toOwner };
+      pendingRequests.set(id, request);
+    } else pendingRequests.set(id, { ...request, conversationId: toOwner });
   }
 }
 
@@ -149,6 +245,7 @@ export function acknowledgeBrowserRequest(id: number): void {
 
 export function __resetOpenWebInBrowserForTests(): void {
   pendingRequests.clear();
+  backgroundOwners.clear();
   requestSequence = 0;
   listeners.clear();
   addressBarFocusHandlers.length = 0;

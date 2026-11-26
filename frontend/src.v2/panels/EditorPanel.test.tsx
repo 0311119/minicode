@@ -63,7 +63,14 @@ vi.mock("@monaco-editor/react", async () => {
       onChange?: (value: string) => void;
       onMount: (editor: unknown) => void;
       beforeMount?: (monaco: unknown) => void;
-      options?: { readOnly?: boolean; fontFamily?: string; fontSize?: number };
+      options?: {
+        readOnly?: boolean;
+        fontFamily?: string;
+        fontSize?: number;
+        lineHeight?: number;
+        padding?: { top?: number; bottom?: number };
+        lineNumbersMinChars?: number;
+      };
     }) {
       const inputRef = ReactModule.useRef<HTMLTextAreaElement>(null);
       const propsRef = ReactModule.useRef({ value, path });
@@ -157,6 +164,10 @@ vi.mock("@monaco-editor/react", async () => {
         "data-language": language,
         "data-font-family": options?.fontFamily,
         "data-font-size": options?.fontSize,
+        "data-line-height": options?.lineHeight,
+        "data-padding-top": options?.padding?.top,
+        "data-padding-bottom": options?.padding?.bottom,
+        "data-line-number-min-chars": options?.lineNumbersMinChars,
         value,
         readOnly: options?.readOnly,
         onChange: (event: React.ChangeEvent<HTMLTextAreaElement>) => onChange?.(event.currentTarget.value),
@@ -176,10 +187,10 @@ vi.mock("./LiveMarkdownEditor", async () => {
   const Monaco = (await import("@monaco-editor/react")).default;
   return {
     LiveMarkdownEditor: (props: {
-      documentId: string; value: string; readOnly: boolean;
+      documentId: string; value: string; readOnly: boolean; textScale: number; codeFontSize: number;
       components: import("react-markdown").Components; urlTransform: (url: string) => string;
       onChange: (value: string) => void; onMount: (editor: unknown) => void;
-    }) => <div data-testid="live-markdown-editor">
+    }) => <div className="live-markdown-editor" data-testid="live-markdown-editor" data-ui-text-scale={props.textScale} data-code-font-size={props.codeFontSize}>
       <Monaco value={props.value} path={`minicode-editor://buffer/${props.documentId}`} onChange={props.onChange} onMount={props.onMount} options={{ readOnly: props.readOnly }} />
       <ReactMarkdown remarkPlugins={[remarkGfm]} components={props.components} urlTransform={props.urlTransform}>{props.value}</ReactMarkdown>
     </div>,
@@ -256,6 +267,9 @@ describe("EditorPanel", () => {
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
     useAppStore.setState({
       themeMode: "dark",
+      codeFontBase: 12,
+      codeTextScale: 1,
+      textScale: 1,
       conversationId: null,
       workingDirectory: "C:\\projects\\demo",
       editorOpenRequests: [],
@@ -545,7 +559,7 @@ describe("EditorPanel", () => {
     }
   });
 
-  it("applies the exact selected code face to Monaco while retaining Cursor size, model and unsaved text", async () => {
+  it("applies the exact selected code face to Monaco while retaining Codex size, model and unsaved text", async () => {
     const removeTokens = installAppThemeTokens();
     try {
       useAppStore.setState({ codeTextScale: 1, codeFontBase: 12 });
@@ -561,13 +575,69 @@ describe("EditorPanel", () => {
       expect(screen.getByTestId("monaco-editor")).toBe(editor);
       expect(editor.getAttribute("data-font-family")).toContain("MiniCode selected FixtureMono-MediumOblique");
       expect(editor.getAttribute("data-font-family")).not.toContain("var(");
-      expect(editor.getAttribute("data-font-size")).toBe("14");
+      expect(editor.getAttribute("data-font-size")).toBe("12");
       expect(editor.value).toBe("unsaved face consumer");
       expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
       expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
     } finally {
       cleanup(); applyAppearanceColors("dark", emptyAppearanceColors()); removeTokens();
     }
+  });
+
+  it.each([[8, 14], [12, 22], [14.5, 26], [15, 27], [24, 43]])("uses the effective %spx code size and %spx line height without changing an unsaved model", async (size, height) => {
+    const savedRoot = document.documentElement.style.cssText;
+    const savedBody = document.body.style.cssText;
+    try {
+      vi.mocked(readWorkspaceFile).mockResolvedValue({ path: "sized.ts", content: "first line\nsecond line", content_hash: "source" });
+      useAppStore.getState().openEditorFile("sized.ts", "sized.ts", { exact: true });
+      render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      const model = editor.getAttribute("data-model-path");
+      fireEvent.change(editor, { target: { value: "unsaved line\nsecond line" } });
+      editor.setSelectionRange(2, 18); fireEvent.select(editor);
+      act(() => useAppStore.getState().setCodeTextScale(size / 12));
+      expect(screen.getByTestId("monaco-editor")).toBe(editor);
+      expect(editor.getAttribute("data-model-path")).toBe(model);
+      expect(editor.getAttribute("data-font-size")).toBe(String(size));
+      expect(editor.getAttribute("data-line-height")).toBe(String(height));
+      expect(editor.getAttribute("data-padding-top")).toBe("0");
+      expect(editor.getAttribute("data-padding-bottom")).toBe("16");
+      expect(editor.getAttribute("data-line-number-min-chars")).toBe("1");
+      act(() => useAppStore.getState().setTextScale(16 / 14));
+      expect(editor.getAttribute("data-font-size")).toBe(String(size));
+      expect(editor.value).toBe("unsaved line\nsecond line");
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 18]);
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+    } finally { document.documentElement.style.cssText = savedRoot; document.body.style.cssText = savedBody; }
+  });
+
+  it("subscribes to codeFontBase independently of the stored scale", async () => {
+    vi.mocked(readWorkspaceFile).mockResolvedValue({ path: "base.ts", content: "const base = 1;", content_hash: "source" });
+    useAppStore.getState().openEditorFile("base.ts", "base.ts", { exact: true });
+    render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor");
+    act(() => useAppStore.setState({ codeFontBase: 14.5 }));
+    expect(screen.getByTestId("monaco-editor")).toBe(editor);
+    expect(editor.getAttribute("data-font-size")).toBe("14.5");
+    expect(editor.getAttribute("data-line-height")).toBe("26");
+  });
+
+  it("passes the UI size and independent code size to Markdown while retaining its source and selection", async () => {
+    const source = "# Title\n\nA paragraph";
+    vi.mocked(readWorkspaceFile).mockResolvedValue({ path: "sized.md", content: source, content_hash: "source" });
+    useAppStore.getState().openEditorFile("sized.md", "sized.md", { exact: true });
+    render(<EditorPanel />);
+    const markdown = await screen.findByTestId("live-markdown-editor");
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    fireEvent.change(editor, { target: { value: source + " draft" } });
+    editor.setSelectionRange(3, 18); fireEvent.select(editor);
+    act(() => useAppStore.setState({ textScale: 14.555 / 14, codeTextScale: 13.555 / 12 }));
+    expect(screen.getByTestId("live-markdown-editor")).toBe(markdown);
+    expect(Number(markdown.getAttribute("data-ui-text-scale")) * 14).toBeCloseTo(14.555, 12);
+    expect(markdown.getAttribute("data-code-font-size")).toBe("13.555");
+    expect(editor.value).toBe(source + " draft");
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([3, 18]);
+    expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
   });
 
   it("recovers unsaved text and native reading position after an editor and workspace-cache restart", async () => {
@@ -1486,8 +1556,121 @@ describe("EditorPanel", () => {
     await screen.findByTestId("monaco-editor");
     const breadcrumb = screen.getByRole("navigation", { name: "文件路径" });
     expect(breadcrumb.getAttribute("title")).toBe("src/components/App.tsx");
-    expect(breadcrumb.textContent).toBe("srccomponentsApp.tsx");
+    expect(breadcrumb.textContent).toBe("src/components/App.tsx");
+    const separators = breadcrumb.querySelectorAll(".mc-editor-breadcrumb-separator");
+    expect(separators).toHaveLength(2);
+    for (const separator of separators) {
+      expect(separator.textContent).toBe("/");
+      expect(separator.getAttribute("aria-hidden")).toBe("true");
+    }
     expect(breadcrumb.textContent).not.toContain("projects");
+  });
+
+  it("renders the native file chrome and Markdown link colors across file changes", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const style = document.createElement("style");
+    style.textContent = ["EditorChrome.css", "EditorActions.css", "LiveMarkdownEditor.css"]
+      .map((file) => readFileSync(resolve(process.cwd(), "src.v2/panels", file), "utf8")).join("\n");
+    document.head.appendChild(style);
+    try {
+      useAppStore.setState({
+        editorTabs: [
+          { id: "chrome-code", path: "src/App.tsx", content: "const app = 1;", original: "const app = 1;", loading: false },
+          { id: "chrome-markdown", path: "docs/readme.md", content: "| Link |\n|---|\n| [Jump](#target) |\n\n# Target", original: "| Link |\n|---|\n| [Jump](#target) |\n\n# Target", loading: false },
+        ],
+        activeTabPath: "src/App.tsx",
+      });
+      const { container } = render(<EditorPanel />);
+      await screen.findByTestId("monaco-editor");
+      const codeTab = screen.getByRole("tab", { name: "App.tsx" });
+      const markdownTab = screen.getByRole("tab", { name: "readme.md" });
+      const codeFrame = codeTab.closest<HTMLElement>(".editor-tab")!;
+      const markdownFrame = markdownTab.closest<HTMLElement>(".editor-tab")!;
+      expect(getComputedStyle(codeFrame).color).toBe("var(--text-primary)");
+      expect(getComputedStyle(markdownFrame).color).toBe("var(--text-tertiary)");
+      expect([getComputedStyle(codeFrame).height, getComputedStyle(codeFrame).borderRadius]).toEqual(["32px", "10px"]);
+      const close = codeFrame.querySelector<HTMLButtonElement>(".editor-tab-close")!;
+      expect([getComputedStyle(close).width, getComputedStyle(close).height, getComputedStyle(close).insetInlineEnd]).toEqual(["20px", "20px", "7px"]);
+      const toolbar = container.querySelector<HTMLElement>(".mc-editor-toolbar")!;
+      expect([getComputedStyle(toolbar).padding, getComputedStyle(toolbar).gap]).toEqual(["8px", "6px"]);
+      const breadcrumb = screen.getByRole("navigation", { name: "文件路径" });
+      const capsule = breadcrumb.querySelector<HTMLElement>(".mc-editor-breadcrumb-capsule")!;
+      expect([getComputedStyle(capsule).height, getComputedStyle(capsule).padding, getComputedStyle(capsule).borderRadius]).toEqual(["32px", "2px", "9999px"]);
+      expect(getComputedStyle(capsule).boxShadow).toBe("var(--codex-shadow-viewer-surface)");
+      expect(getComputedStyle(breadcrumb.querySelector(".mc-editor-breadcrumb-content")!).paddingInline).toBe("8px 4px");
+      expect(getComputedStyle(breadcrumb.querySelector("ol")!).padding).toBe("0px");
+      expect(getComputedStyle(breadcrumb.querySelector("ol")!).marginInlineEnd).toBe("4px");
+      const separator = breadcrumb.querySelector<HTMLElement>(".mc-editor-breadcrumb-separator")!;
+      expect(getComputedStyle(separator).color).toBe("var(--text-tertiary)");
+      expect(getComputedStyle(separator).marginInline).toBe("4px");
+      const filename = breadcrumb.querySelector<HTMLElement>("li:last-child")!;
+      expect(getComputedStyle(filename).fontWeight).toBe("500");
+      expect(getComputedStyle(filename).flexShrink).toBe("0");
+      // The initial max-width is none; JSDOM can omit unset initial values.
+      expect(getComputedStyle(filename).maxWidth || "none").toBe("none");
+      fireEvent.click(markdownTab);
+      const jump = await screen.findByRole("link", { name: "Jump" });
+      expect(breadcrumb.querySelector("li:last-child span:last-child")!.textContent).toBe("readme.md");
+      expect(getComputedStyle(breadcrumb.querySelector("li:last-child")!).maxWidth || "none").toBe("none");
+      expect(getComputedStyle(codeFrame).color).toBe("var(--text-tertiary)");
+      expect(getComputedStyle(markdownFrame).color).toBe("var(--text-primary)");
+      expect(jump.classList.contains("live-md-link")).toBe(true);
+      expect(getComputedStyle(jump).color).toBe("var(--text-info)");
+      expect(getComputedStyle(jump).textDecoration).toBe("underline");
+      fireEvent.click(jump);
+      expect(HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
+      expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Target" }));
+    } finally { style.remove(); }
+  });
+
+  it("keeps hovered editor frames transparent while the 8px background layer draws the surface under application CSS", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const sourceRoot = resolve(process.cwd(), "src.v2");
+    const main = readFileSync(resolve(sourceRoot, "main.tsx"), "utf8");
+    const imports = Array.from(main.matchAll(/^import\s+["']([^"']+\.css)["'];/gm), (match) => match[1]);
+    const styles = [...imports, "./panels/EditorChrome.css", "./panels/EditorActions.css", "./panels/LiveMarkdownEditor.css"];
+    const style = document.createElement("style");
+    // JSDOM has no pointer hit testing or pseudo-element boxes. Project only
+    // these selectors with the same specificity; all declarations and their
+    // order come from the actual application and lazy editor styles above.
+    style.textContent = styles.map((file) => readFileSync(resolve(sourceRoot, file), "utf8")
+      .replace(/:hover\b/g, "[data-css-hover]")
+      .replace(/::before\b/g, " > output")).join("\n");
+    document.head.appendChild(style);
+    const outside = document.createElement("div");
+    outside.className = "editor-tab";
+    outside.setAttribute("data-css-hover", "");
+    document.body.appendChild(outside);
+    try {
+      useAppStore.setState({
+        editorTabs: ["first.ts", "second.ts"].map((path) => ({ id: path, path, content: "const value = 1;", original: "const value = 1;", loading: false })),
+        activeTabPath: "first.ts",
+      });
+      render(<EditorPanel />);
+      await screen.findByTestId("monaco-editor");
+      const frame = screen.getByRole("tab", { name: "second.ts" }).closest<HTMLElement>(".editor-tab")!;
+      const before = document.createElement("output");
+      before.setAttribute("aria-hidden", "true");
+      frame.prepend(before);
+      frame.addEventListener("mouseover", () => frame.setAttribute("data-css-hover", ""));
+      frame.addEventListener("mouseout", () => frame.removeAttribute("data-css-hover"));
+      expect(getComputedStyle(frame).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+      expect(getComputedStyle(frame).borderRadius).toBe("10px");
+      expect(getComputedStyle(before).borderRadius).toBe("8px");
+      expect(getComputedStyle(before).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+      fireEvent.mouseOver(frame);
+      expect(["transparent", "rgba(0, 0, 0, 0)"]).toContain(getComputedStyle(frame).background);
+      expect(getComputedStyle(frame).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+      expect(getComputedStyle(before).background).toBe("var(--codex-background-secondary-ghost-hover)");
+      expect(getComputedStyle(before).inset).toBe("0px");
+      // The shared reset hover remains effective outside this editor scope.
+      expect(getComputedStyle(outside).background).toBe("var(--surface-hover)");
+      fireEvent.mouseOut(frame);
+      expect(getComputedStyle(frame).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+      expect(getComputedStyle(before).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+    } finally { outside.remove(); style.remove(); }
   });
 
   it("lets a text file use C++ syntax without changing its content or another file's language", async () => {

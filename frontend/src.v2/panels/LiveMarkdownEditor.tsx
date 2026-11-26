@@ -12,6 +12,7 @@ import { gotoLine, openSearchPanel, search, searchKeymap } from "@codemirror/sea
 import { decodeMarkdownFragment, markdownHeadingSlug } from "../lib/markdown";
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { WorkspaceBufferTransaction } from "./applyWorkspaceBufferEdits";
+import { THEME_FONTS_READY, type ThemeFonts } from "../lib/theme-fonts";
 import "./LiveMarkdownEditor.css";
 
 interface LiveMarkdownEditorProps {
@@ -20,6 +21,8 @@ interface LiveMarkdownEditorProps {
   value: string;
   readOnly: boolean;
   textScale: number;
+  codeFontSize?: number;
+  fonts?: ThemeFonts;
   wordWrap?: boolean;
   components: Components;
   urlTransform: (url: string) => string;
@@ -45,6 +48,7 @@ export type MarkdownEditorSession = {
 type SourceRange = { from: number; to: number };
 type LineRange = { startLineNumber: number; startColumn: number; endLineNumber: number; endColumn: number };
 type ReviewDecoration = { range: LineRange; options: { className?: string } };
+type MarkdownBlockKind = "code" | "table" | "horizontal-rule";
 
 const focusChanged = StateEffect.define<boolean>();
 const reviewChanged = StateEffect.define<ReviewDecoration[]>();
@@ -115,9 +119,9 @@ function MarkdownBlock({ source, props, measure }: { source: string; props: Live
 
 class RenderedMarkdown extends WidgetType {
   private root: Root | null = null;
-  constructor(readonly source: string, readonly from: number, readonly props: LiveMarkdownEditorProps, readonly block: boolean) { super(); }
+  constructor(readonly source: string, readonly from: number, readonly props: LiveMarkdownEditorProps, readonly block: boolean, readonly kind?: MarkdownBlockKind) { super(); }
   eq(other: RenderedMarkdown) {
-    return this.source === other.source && this.from === other.from
+    return this.source === other.source && this.from === other.from && this.kind === other.kind
       && this.props.components === other.props.components
       && this.props.resolveUrl === other.props.resolveUrl
       && this.props.urlTransform === other.props.urlTransform
@@ -127,6 +131,7 @@ class RenderedMarkdown extends WidgetType {
     const element: HTMLElement = document.createElement(this.block ? "div" : "span");
     element.className = `md-prose live-md-rendered ${this.block ? "live-md-block" : "live-md-inline-image"}`;
     element.setAttribute("data-markdown-source", String(this.from));
+    if (this.kind) element.setAttribute("data-markdown-block", this.kind);
     element.addEventListener("mousedown", (event) => {
       if (this.props.readOnly || event.button !== 0 || (event.target as HTMLElement).closest("a")) return;
       event.preventDefault();
@@ -211,11 +216,19 @@ function buildMarkdownDecorations(state: EditorState, props: LiveMarkdownEditorP
           }
         }
       } else if (name === "Table" || name === "FencedCode" || name === "CodeBlock" || name === "HorizontalRule") {
+        const kind: MarkdownBlockKind = name === "Table" ? "table" : name === "HorizontalRule" ? "horizontal-rule" : "code";
         if (!active) {
-          decorations.push(Decoration.replace({ widget: new RenderedMarkdown(text, node.from, props, true), block: true }).range(node.from, node.to));
+          decorations.push(Decoration.replace({ widget: new RenderedMarkdown(text, node.from, props, true, kind), block: true }).range(node.from, node.to));
           return false;
         }
-        lineClass(node.from, node.to, "live-md-source-block");
+        const first = state.doc.lineAt(node.from).number;
+        const last = state.doc.lineAt(node.to).number;
+        for (let line = first; line <= last; line += 1) {
+          decorations.push(Decoration.line({
+            class: `live-md-source-block live-md-source-${kind}${kind === "code" && line === first ? " live-md-source-code-first" : ""}${kind === "code" && line === last ? " live-md-source-code-last" : ""}`,
+            attributes: { "data-markdown-block": kind },
+          }).range(state.doc.line(line).from));
+        }
       } else if (name === "Image") {
         if (!active) {
           decorations.push(Decoration.replace({ widget: new RenderedMarkdown(text, node.from, props, false) }).range(node.from, node.to));
@@ -474,5 +487,23 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
     viewRef.current!.dispatch({ effects: wrapConfig.current.reconfigure(props.wordWrap === false ? [] : EditorView.lineWrapping) });
   }, [props.wordWrap]);
 
-  return <div ref={hostRef} className="live-markdown-editor flex-1 min-h-0" style={{ "--live-md-scale": props.textScale } as React.CSSProperties} />;
+  useLayoutEffect(() => {
+    // Typography changes only require measuring this view; its document and
+    // history stay in their existing state and compartments.
+    viewRef.current?.requestMeasure();
+  }, [props.textScale, props.codeFontSize, props.fonts]);
+  useEffect(() => {
+    const measure = () => viewRef.current?.requestMeasure();
+    window.addEventListener(THEME_FONTS_READY, measure);
+    document.fonts?.addEventListener?.("loadingdone", measure);
+    return () => {
+      window.removeEventListener(THEME_FONTS_READY, measure);
+      document.fonts?.removeEventListener?.("loadingdone", measure);
+    };
+  }, []);
+
+  return <div ref={hostRef} className="live-markdown-editor flex-1 min-h-0" style={{
+    "--live-md-font-size": `${Number((14 * props.textScale).toFixed(12))}px`,
+    "--live-md-code-font-size": props.codeFontSize === undefined ? undefined : `${props.codeFontSize}px`,
+  } as React.CSSProperties} />;
 };

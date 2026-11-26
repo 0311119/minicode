@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import { TipProvider } from "../../components/Tooltip";
 import { WebsiteLink } from "./WebsiteLink";
 
@@ -151,5 +152,53 @@ describe("native website hover preview", () => {
     fireEvent.pointerLeave(preview, { clientX: 210, clientY: 244 });
     fireEvent.pointerMove(document.body, { clientX: 10, clientY: 10 });
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it.each([
+    { preview: false, shiftKey: false }, { preview: false, shiftKey: true },
+    { preview: true, shiftKey: false }, { preview: true, shiftKey: true },
+  ])("routes middle click exactly once with its owner from preview=$preview, Shift=$shiftKey", ({ preview, shiftKey }) => {
+    const primary = vi.fn(), auxiliary = vi.fn();
+    render(<WebsiteLink href={href} conversationId="thread-owner" onClick={primary} onAuxClick={auxiliary}>结算校验 #497</WebsiteLink>);
+    const anchor = preview ? hover().querySelector<HTMLAnchorElement>("a")! : trigger();
+    const event = new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1, shiftKey });
+    expect(fireEvent(anchor, event)).toBe(false);
+    expect(event.defaultPrevented).toBe(true);
+    expect(auxiliary).toHaveBeenCalledOnce();
+    expect(primary).not.toHaveBeenCalled();
+    expect(openPreferred).toHaveBeenCalledExactlyOnceWith(href, "thread-owner", {
+      ctrlKey: false, metaKey: false, altKey: false, shiftKey,
+    }, { disposition: shiftKey ? "new-tab" : "new-background-tab" });
+  });
+
+  it.each([false, true])("honors caller aux cancellation in preview=%s without invoking the primary handler", preview => {
+    const primary = vi.fn(), auxiliary = vi.fn((event: ReactMouseEvent) => event.preventDefault());
+    render(<WebsiteLink href={href} conversationId="thread-owner" onClick={primary} onAuxClick={auxiliary}>结算校验 #497</WebsiteLink>);
+    const anchor = preview ? hover().querySelector<HTMLAnchorElement>("a")! : trigger();
+    fireEvent(anchor, new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
+    expect(auxiliary).toHaveBeenCalledOnce();
+    expect(primary).not.toHaveBeenCalled();
+    expect(openPreferred).not.toHaveBeenCalled();
+  });
+
+  it("leaves non-middle auxiliary clicks to the caller", () => {
+    const auxiliary = vi.fn();
+    render(<WebsiteLink href={href} onAuxClick={auxiliary}>结算校验 #497</WebsiteLink>);
+    const event = new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 2 });
+    expect(fireEvent(trigger(), event)).toBe(true);
+    expect(auxiliary).toHaveBeenCalledOnce();
+    expect(openPreferred).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { platform: "Win32", ctrlKey: true, metaKey: false, shiftKey: false },
+    { platform: "MacIntel", ctrlKey: false, metaKey: true, shiftKey: true },
+  ])("uses Ot7V's platform-primary disposition on $platform", ({ platform, ctrlKey, metaKey, shiftKey }) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    render(<WebsiteLink href={href} conversationId="thread-owner">结算校验 #497</WebsiteLink>);
+    fireEvent.click(trigger(), { ctrlKey, metaKey, shiftKey });
+    expect(openPreferred).toHaveBeenCalledExactlyOnceWith(href, "thread-owner", {
+      ctrlKey, metaKey, altKey: false, shiftKey,
+    }, { disposition: shiftKey ? "new-tab" : "new-background-tab" });
   });
 });

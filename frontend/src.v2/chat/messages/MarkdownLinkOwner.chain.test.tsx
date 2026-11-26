@@ -26,3 +26,24 @@ it("passes the rendered message's owner into the asynchronous desktop web opener
   expect(native.external).not.toHaveBeenCalled();
   expect(useAppStore.getState()).toMatchObject({ conversationId: "new-owner", workingDirectory: "C:/New", draft: "Keep new draft" });
 });
+
+it.each([
+  { shiftKey: false, pending: false }, { shiftKey: true, pending: false },
+  { shiftKey: false, pending: true }, { shiftKey: true, pending: true },
+])("rejects a middle-click preference result after owner invalidation, Shift=$shiftKey pending=$pending", async ({ shiftKey, pending }) => {
+  let finish!: (value: unknown) => void;
+  native.get.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  useAppStore.setState({ conversationId: "message-owner", pendingConversationSwitchId: null, draft: "Original draft", rightStackTab: "tasks" });
+  render(<MarkdownRenderer content="[Original web page](https://example.com/original)" conversationId="message-owner" />);
+  fireEvent(screen.getByRole("link", { name: "Original web page" }), new MouseEvent("auxclick", {
+    bubbles: true, cancelable: true, button: 1, shiftKey,
+  }));
+  await waitFor(() => expect(native.get).toHaveBeenCalledTimes(1));
+  useAppStore.setState({ conversationId: pending ? "message-owner" : "new-owner",
+    pendingConversationSwitchId: pending ? "new-owner" : null, draft: "Keep current draft" });
+  finish({ externalBrowserLinkShortcut: "unassigned", urlOpenTarget: "external-browser", localUrlOpenTarget: "external-browser" });
+  await waitFor(() => expect(pushToast).toHaveBeenCalledWith("会话已切换，请回到原请求后打开链接。", "error"));
+  expect(native.inApp).not.toHaveBeenCalled();
+  expect(native.external).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ rightStackTab: "tasks", draft: "Keep current draft" });
+});

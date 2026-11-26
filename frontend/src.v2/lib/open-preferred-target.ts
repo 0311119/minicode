@@ -1,5 +1,6 @@
 import { desktop, getDesktopPreferences, isDesktop, openExternal, type DesktopPreferences, type FileOpenTargetId, type OpenPreferredPathOptions } from "../desktop/runtime";
-import { openWebInBrowser } from "../chat/openWebInBrowser";
+import { openWebInBrowser, type BrowserOpenDisposition } from "../chat/openWebInBrowser";
+import { browserOwnerId } from "../stores/browser-workbench";
 import { openWorkspaceSourceFile } from "../workspace/openWorkspaceFolder";
 import { normalizeWorkspacePath, workspaceRootsEqual } from "./workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
@@ -40,19 +41,30 @@ export async function openPreferredWorkspace(workspaceRoot: string, targetId: Fi
   } catch (error) { pushToast(error instanceof Error ? error.message : String(error), "error"); }
 }
 
-export async function openPreferredWebLink(url: string, conversationId?: string, click?: LinkClickModifiers): Promise<boolean> {
+export interface WebLinkOpenOptions {
+  disposition?: BrowserOpenDisposition;
+  openTarget?: "in-app-browser" | "external-browser";
+}
+
+export async function openPreferredWebLink(url: string, conversationId?: string, click?: LinkClickModifiers, options?: WebLinkOpenOptions): Promise<boolean> {
   if (!isDesktop()) { window.open(url, "_blank", "noopener,noreferrer"); return true; }
+  const owner = conversationId ?? browserOwnerId(useAppStore.getState());
   try {
     const parsed = new URL(url);
     const preferences = await getDesktopPreferences();
     const local = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
-    const target = click && matchesExternalBrowserClick(click, preferences.externalBrowserLinkShortcut)
-      ? "external-browser" : local ? preferences.localUrlOpenTarget : preferences.urlOpenTarget;
-    if (conversationId !== undefined && (useAppStore.getState().conversationId !== conversationId || useAppStore.getState().pendingConversationSwitchId)) {
+    // er4: explicit targets and the exact external shortcut precede a new
+    // tab's native in-app destination; ordinary clicks retain URL preferences.
+    const target = options?.openTarget ?? (click && matchesExternalBrowserClick(click, preferences.externalBrowserLinkShortcut)
+      ? "external-browser" : options?.disposition ? "in-app-browser" : local ? preferences.localUrlOpenTarget : preferences.urlOpenTarget);
+    const state = useAppStore.getState();
+    if ((owner && browserOwnerId(state) !== owner) || state.pendingConversationSwitchId) {
       throw new Error("会话已切换，请回到原请求后打开链接。");
     }
     if (target === "external-browser") await openExternal(url);
-    else if (!openWebInBrowser(url)) throw new Error("请先选择一个对话，再打开内置浏览器页面。");
+    else if (!(options?.disposition ? openWebInBrowser(url, { conversationId: owner, disposition: options.disposition }) : openWebInBrowser(url))) {
+      throw new Error("请先选择一个对话，再打开内置浏览器页面。");
+    }
     return true;
   } catch (error) { pushToast(error instanceof Error ? error.message : String(error), "error"); return false; }
 }

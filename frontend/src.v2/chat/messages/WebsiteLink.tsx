@@ -20,27 +20,41 @@ export function WebsiteLink({ conversationId, ...props }: AnchorHTMLAttributes<H
   conversationId?: string;
 }) {
   const { t } = useI18n();
-  const activate = (event: MouseEvent<HTMLAnchorElement>) => {
-    props.onClick?.(event);
-    if (event.defaultPrevented) return;
+  const open = (event: MouseEvent<HTMLAnchorElement>) => {
     if (isDesktop()) {
       event.preventDefault();
-      void openPreferredWebLink(props.href, conversationId, {
+      const modifiers = {
         ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, shiftKey: event.shiftKey,
+      };
+      // Ot7V.h: the platform primary modifier and middle button open an
+      // independent tab; Shift determines whether that tab is foregrounded.
+      const newTab = event.button === 1 || (/Mac/i.test(navigator.platform) ? event.metaKey : event.ctrlKey);
+      if (newTab) void openPreferredWebLink(props.href, conversationId, modifiers, {
+        disposition: event.shiftKey ? "new-tab" : "new-background-tab",
       });
+      else void openPreferredWebLink(props.href, conversationId, modifiers);
     } else if (openWebTarget(props.href)) event.preventDefault();
+  };
+  const activate = (event: MouseEvent<HTMLAnchorElement>) => {
+    props.onClick?.(event);
+    if (!event.defaultPrevented) open(event);
+  };
+  const activateAux = (event: MouseEvent<HTMLAnchorElement>) => {
+    // ZtSy.G calls the caller's auxiliary handler before handling button 1.
+    props.onAuxClick?.(event);
+    if (!event.defaultPrevented && event.button === 1 && isDesktop()) open(event);
   };
   const content = <span className="md-website-preview-header">
     <BrandIcon value={props.href} websiteUrl={props.href} fallback="web" size={16} className="md-website-preview-icon" />
     <span className="md-website-preview-host">{new URL(props.href).hostname}</span>
     <a href={props.href} rel="noreferrer" className="md-website-preview-open"
-      aria-label={t("打开网站")} onClick={activate}>
+      aria-label={t("打开网站")} onClick={activate} onAuxClick={activateAux}>
       {t("打开")}<OpenLink size={16} aria-hidden="true" />
     </a>
   </span>;
   return <Tip content={content} side={previewSide} align="start" sideOffset={4} delayDuration={700}
     interactive inline maxWidth={360} contentClassName="md-website-preview" contentLabel={props.href}>
-    <a {...props} rel="noreferrer" className="md-web-link" onClick={activate}>
+    <a {...props} rel="noreferrer" className="md-web-link" onClick={activate} onAuxClick={activateAux}>
       <span className="md-web-link-label" data-layout="inline-flow">{props.children}</span>
     </a>
   </Tip>;

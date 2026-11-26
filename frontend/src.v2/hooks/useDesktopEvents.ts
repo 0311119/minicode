@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useAppStore } from "../stores";
 import { desktopNotificationConversationVisible, isDesktop, onEmbeddedBrowserEvent, openManagedSettingsTarget, runtime } from "../desktop/runtime";
-import { discardClosedBrowserPresentation, discardInactiveBrowserPresentation, focusBrowserAddressBar, openNewBrowserTab, presentExistingBrowserPage } from "../chat/openWebInBrowser";
+import { discardClosedBrowserPresentation, discardInactiveBrowserPresentation, focusBrowserAddressBar, openNewBrowserTab, presentExistingBrowserPage, projectBrowserRequestEvent } from "../chat/openWebInBrowser";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { openSettings } from "../lib/settings-navigation";
 import { useDesktopTerminalMirror } from "./useDesktopTerminalMirror";
@@ -15,7 +15,7 @@ import { routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { installDesktopVoiceControl } from "../desktop/voice-control";
 import { captureThreadActionOwner, executeThreadAction, THREAD_ACTION_EVENTS, THREAD_ACTION_IDS } from "../lib/thread-actions";
 import { isModalTarget, isTopLevelModalOpen } from "../lib/shortcut-context";
-import { browserOwnerId, projectBrowserWorkbenchEvent, readBrowserWorkbench, saveBrowserWorkbenchLayout } from "../stores/browser-workbench";
+import { browserOwnerId, readBrowserWorkbench, saveBrowserWorkbenchLayout } from "../stores/browser-workbench";
 import { automaticReadHolds, setThreadReadState } from "../chat/threadReadState";
 import { commandResultSucceeded } from "../protocol/ws-outbox";
 import { dispatchImagePreviewZoomCommand, imagePreviewIsOpen, subscribeImagePreviewContext, type ImagePreviewZoomCommand } from "../lib/image-preview-zoom";
@@ -345,7 +345,7 @@ export const useDesktopEvents = () => {
     void desktopRuntime?.windowControls.getState().then(updateNativeFocus);
     document.addEventListener("visibilitychange", hideViewedNotifications);
     const removeBrowserListener = onEmbeddedBrowserEvent((event) => {
-      projectBrowserWorkbenchEvent(event);
+      projectBrowserRequestEvent(event);
       if (event.type === "presentation-requested") presentExistingBrowserPage(event);
       if (event.type === "closed") discardClosedBrowserPresentation(event);
     });

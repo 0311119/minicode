@@ -2,30 +2,31 @@
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
-  gap: 2px;
+  gap: 6px;
 }
 .mc-editor-actions button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  color: var(--text-muted);
+  color: var(--text-primary);
   border: 0;
-  border-radius: 4px;
+  border-radius: 9999px;
   background: transparent;
+  box-shadow: none;
   cursor: pointer;
   transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 .mc-editor-actions button:hover {
   color: var(--text-primary);
-  background: var(--surface-hover);
+  background: var(--codex-background-secondary-ghost-hover);
 }
 
 .mc-editor-actions button[aria-pressed="true"] {
   color: var(--text-primary);
-  background: color-mix(in oklch, var(--text-primary) 5%, transparent);
+  background: var(--codex-background-secondary-ghost-hover);
 }
 
 .mc-editor-index-status {
@@ -54,4 +55,4 @@
 .editor-tab:focus-within .editor-tab-dirty { display: none; }
 .editor-tab:hover .editor-tab-dismiss,
 .editor-tab:focus-within .editor-tab-dismiss { display: block; }
-.editor-tab-close:hover { background: var(--surface-hover); }
+.editor-tab-close:hover { background: var(--codex-background-secondary-ghost-hover); }

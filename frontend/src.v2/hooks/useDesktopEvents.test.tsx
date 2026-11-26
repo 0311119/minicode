@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { useDesktopEvents } from "./useDesktopEvents";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
-import { __resetOpenWebInBrowserForTests, subscribeBrowserRequests } from "../chat/openWebInBrowser";
+import { __resetOpenWebInBrowserForTests, isBackgroundBrowserPage, openWebInBrowser, subscribeBrowserRequests } from "../chat/openWebInBrowser";
+import { readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
+import type { EmbeddedBrowserState } from "../desktop/runtime";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 import { registerImagePreviewZoomHandler, retainImagePreviewContext } from "../lib/image-preview-zoom";
 
@@ -27,6 +29,7 @@ vi.hoisted(() => {
 });
 
 const settingsMocks = vi.hoisted(() => ({ openTarget: vi.fn(), toast: vi.fn() }));
+const nativeBrowser = vi.hoisted(() => ({ navigate: vi.fn(), close: vi.fn(), listeners: new Set<(event: EmbeddedBrowserState) => void>() }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: settingsMocks.toast }));
 
 vi.mock("../desktop/runtime", async load => ({
@@ -34,7 +37,12 @@ vi.mock("../desktop/runtime", async load => ({
   isDesktop: () => true,
   desktop: () => null,
   openManagedSettingsTarget: settingsMocks.openTarget,
-  onEmbeddedBrowserEvent: () => () => {},
+  embeddedBrowserNavigate: nativeBrowser.navigate,
+  embeddedBrowserClose: nativeBrowser.close,
+  onEmbeddedBrowserEvent: (listener: (event: EmbeddedBrowserState) => void) => {
+    nativeBrowser.listeners.add(listener);
+    return () => { nativeBrowser.listeners.delete(listener); };
+  },
 }));
 
 vi.mock("../workspace/openWorkspaceFolder", () => ({
@@ -60,6 +68,11 @@ const originalActions = {
 describe("useDesktopEvents open actions", () => {
   beforeEach(() => {
     __resetOpenWebInBrowserForTests();
+    nativeBrowser.listeners.clear();
+    nativeBrowser.navigate.mockReset().mockImplementation(async (conversationId: string, id: string, url: string) => ({
+      conversationId, id, url, type: "updated", title: "Native background page", loading: false, canGoBack: false, canGoForward: false,
+    }));
+    nativeBrowser.close.mockReset().mockResolvedValue(true);
     settingsMocks.openTarget.mockReset().mockResolvedValue(true);
     settingsMocks.toast.mockReset();
     useAppStore.setState({
@@ -602,5 +615,74 @@ describe("useDesktopEvents open actions", () => {
       rightStackTab: "browser",
       rightStackTabLocked: true,
     });
+  });
+
+  it.each([false, true])("projects raw native background events without selecting a tab or moving focus with savedBlank=%s", async savedBlank => {
+    if (savedBlank) writeBrowserWorkbench("native-current", {
+      activeId: "authored-blank", tabs: [{ id: "authored-blank", title: "Authored blank", url: "", draftUrl: "Unsubmitted blank address" }],
+      layout: { rightPanelOpen: false, rightPanelExpanded: false, rightStackTab: "tasks", rightStackTabLocked: true },
+    });
+    const view = render(<><Harness /><input aria-label="Authored focus" /></>);
+    const focused = view.getByRole("textbox", { name: "Authored focus" });
+    act(() => focused.focus());
+    let resolve!: (target: EmbeddedBrowserState) => void;
+    nativeBrowser.navigate.mockReturnValueOnce(new Promise<EmbeddedBrowserState>(done => { resolve = done; }));
+    let target!: EmbeddedBrowserState;
+    const phases: string[] = [];
+    const unsubscribe = subscribeBrowserRequests(request => {
+      if (request.kind === "background") { target = { ...request.target }; phases.push(request.phase); }
+    });
+    act(() => { expect(openWebInBrowser("https://background.example/", { conversationId: "native-current", disposition: "new-background-tab" })).toBe(true); });
+    await waitFor(() => expect(nativeBrowser.navigate).toHaveBeenCalledExactlyOnceWith("native-current", target.id, "https://background.example/"));
+    const early: EmbeddedBrowserState = { id: target.id, conversationId: "native-current", url: "https://background.example/",
+      title: "Early native background", type: "loading", loading: true, canGoBack: false, canGoForward: false };
+    expect(early).not.toHaveProperty("active");
+    act(() => { for (const listener of [...nativeBrowser.listeners]) listener(early); });
+    expect(readBrowserWorkbench("native-current")?.activeId).toBe(savedBlank ? "authored-blank" : "");
+    expect(readBrowserWorkbench("native-current")?.tabs.find(tab => tab.id === target.id)?.title).toBe("Early native background");
+    if (savedBlank) expect(readBrowserWorkbench("native-current")?.tabs[0]).toMatchObject({ id: "authored-blank", url: "", draftUrl: "Unsubmitted blank address" });
+    await act(async () => { resolve({ ...early, type: "updated", title: "Ready native background", loading: false }); });
+    await waitFor(() => expect(phases).toEqual(["pending", "ready"]));
+    expect(readBrowserWorkbench("native-current")?.activeId).toBe(savedBlank ? "authored-blank" : "");
+    expect(readBrowserWorkbench("native-current")?.tabs).toHaveLength(savedBlank ? 2 : 1);
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "native-current", rightPanelOpen: false, rightStackTab: "tasks", draft: "Current unsent 中文" });
+    if (savedBlank) expect(readBrowserWorkbench("native-current")?.layout).toMatchObject({ rightPanelOpen: false, rightStackTab: "tasks", rightStackTabLocked: true });
+    expect(document.activeElement).toBe(focused);
+    expect(settingsMocks.openTarget).not.toHaveBeenCalled();
+    act(() => { for (const listener of [...nativeBrowser.listeners]) listener({ ...early, type: "closed", loading: false }); });
+    expect(isBackgroundBrowserPage(target)).toBe(false);
+    expect(readBrowserWorkbench("native-current")?.activeId).toBe(savedBlank ? "authored-blank" : "");
+    expect(readBrowserWorkbench("native-current")?.tabs).toHaveLength(savedBlank ? 1 : 0);
+    const replay: unknown[] = [];
+    const stopReplay = subscribeBrowserRequests(request => replay.push(request));
+    expect(replay).toEqual([]);
+    stopReplay(); unsubscribe();
+  });
+
+  it("retires an in-flight background request on native Close and ignores its late navigation completion", async () => {
+    const view = render(<><Harness /><input aria-label="Current chat focus" /></>);
+    const focused = view.getByRole("textbox", { name: "Current chat focus" });
+    act(() => focused.focus());
+    let resolve!: (target: EmbeddedBrowserState) => void;
+    nativeBrowser.navigate.mockReturnValueOnce(new Promise<EmbeddedBrowserState>(done => { resolve = done; }));
+    let target!: EmbeddedBrowserState;
+    const phases: string[] = [];
+    const unsubscribe = subscribeBrowserRequests(request => {
+      if (request.kind === "background") { target = { ...request.target }; phases.push(request.phase); }
+    });
+    act(() => { openWebInBrowser("https://closing-background.example/", { disposition: "new-background-tab" }); });
+    await waitFor(() => expect(nativeBrowser.navigate).toHaveBeenCalledTimes(1));
+    act(() => { for (const listener of [...nativeBrowser.listeners]) listener({ ...target, type: "closed" }); });
+    expect(isBackgroundBrowserPage(target)).toBe(false);
+    expect(readBrowserWorkbench("native-current")).toMatchObject({ activeId: "", tabs: [] });
+    await act(async () => { resolve({ ...target, type: "updated", title: "Closed late response", loading: false }); });
+    expect(phases).toEqual(["pending"]);
+    expect(readBrowserWorkbench("native-current")).toMatchObject({ activeId: "", tabs: [] });
+    expect(useAppStore.getState()).toMatchObject({ rightPanelOpen: false, rightStackTab: "tasks", draft: "Current unsent 中文" });
+    expect(document.activeElement).toBe(focused);
+    const replay: unknown[] = [];
+    const stopReplay = subscribeBrowserRequests(request => replay.push(request));
+    expect(replay).toEqual([]);
+    stopReplay(); unsubscribe();
   });
 });
