@@ -174,22 +174,72 @@
   padding: 2px 0;
 }
 
-/* GFM task lists (- [ ] / - [x]) render a checkbox, so they must not also
-   show a disc/number marker. remark-gfm tags the <ul> and <li> for us. */
-.md-prose ul.contains-task-list {
-  list-style: none;
-  padding-left: 0;
-}
+/* GFM task controls mirror the native read-only default checkbox. */
 .md-prose li.task-list-item {
-  list-style: none;
-}
-.md-prose li.task-list-item input[type="checkbox"] {
-  margin-right: 6px;
-  vertical-align: middle;
+  --markdown-task-checkbox-margin: 0;
+  padding-inline-start: 0;
+  list-style-type: none;
 }
 
-.md-prose blockquote > p {
-  font-weight: var(--fw-regular);
+.md-prose li.task-list-item:has(> p, > [data-markdown-list-item-content]) {
+  --markdown-task-checkbox-margin: var(--markdown-space);
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.md-prose li.task-list-item.task-list-item > :first-child {
+  margin-top: var(--markdown-task-checkbox-margin);
+}
+
+.md-prose li.task-list-item > :not(:first-child) {
+  grid-column: 2;
+}
+
+.md-prose .md-task-checkbox-wrap {
+  position: relative;
+  display: inline-flex;
+  margin-inline-end: calc(var(--spacing-1) * 1.5);
+  vertical-align: -0.125rem;
+  cursor: default;
+}
+
+.md-prose .md-task-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: var(--icon-secondary-size, 14px);
+  height: var(--icon-secondary-size, 14px);
+  padding: 0;
+  border: 1px solid var(--border-medium);
+  border-radius: var(--radius-xs, 0.25rem);
+  background: transparent;
+  color: inherit;
+  box-shadow: 0 1px 2px -1px #00000014;
+  outline: none;
+  opacity: 1;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
+.md-prose .md-task-checkbox[aria-checked="true"] {
+  background-color: var(--codex-background-control);
+  color: var(--text-primary);
+}
+
+.md-prose .md-task-checkbox-indicator {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  align-items: center;
+  justify-content: center;
+  color: currentColor;
+}
+
+.md-prose .md-task-checkbox-indicator > svg {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
 }
 
 .md-prose strong {
@@ -400,7 +450,6 @@
 .md-prose h6 {
   font-family: var(--font-prose);
   letter-spacing: 0;
-  line-height: var(--leading-snug);
 }
 
 .md-prose pre,

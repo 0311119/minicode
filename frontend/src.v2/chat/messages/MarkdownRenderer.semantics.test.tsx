@@ -2,15 +2,22 @@
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { readMarkdownClipboard } from "../../lib/markdown-clipboard";
+import { useAppStore } from "../../stores";
 
 const writeClipboard = vi.fn().mockResolvedValue(undefined);
 const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+let motionPreference: Pick<ReturnType<typeof useAppStore.getState>, "reducedMotionPreference" | "reducedMotion">;
 beforeEach(() => {
   writeClipboard.mockClear();
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: writeClipboard } });
+  const state = useAppStore.getState();
+  motionPreference = { reducedMotionPreference: state.reducedMotionPreference, reducedMotion: state.reducedMotion };
+  useAppStore.setState({ reducedMotionPreference: "off", reducedMotion: false });
 });
 afterEach(() => {
   cleanup();
+  useAppStore.setState(motionPreference);
   if (clipboardDescriptor) Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
   else Reflect.deleteProperty(navigator, "clipboard");
 });
@@ -71,6 +78,148 @@ describe.each([false, true])("Markdown semantics, streaming=%s", (isStreaming) =
     expect(view.getByRole("listitem").textContent).toBe("item");
   });
 
+  it("labels the native read-only task controls and keeps loose paragraphs beside their own checkbox", () => {
+    const source = "- [ ] 待完成任务\n- [x] 已完成任务\n\n- [ ] 多段任务第一段\n\n  多段任务第二段";
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const tasks = [
+      view.getByRole("checkbox", { name: "待完成任务" }),
+      view.getByRole("checkbox", { name: "已完成任务" }),
+      view.getByRole("checkbox", { name: "多段任务第一段 多段任务第二段" }),
+    ];
+    expect(tasks.map((task) => task.getAttribute("aria-checked"))).toEqual(["false", "true", "false"]);
+    for (const task of tasks) {
+      expect(task.tagName).toBe("BUTTON");
+      expect(task).toHaveProperty("disabled", true);
+      expect(task.parentElement?.parentElement?.tagName).toBe("LI");
+      expect(task.closest("p")).toBeNull();
+      const before = task.getAttribute("aria-checked");
+      fireEvent.click(task);
+      fireEvent.keyDown(task, { key: " ", code: "Space" });
+      fireEvent.keyUp(task, { key: " ", code: "Space" });
+      expect(task.getAttribute("aria-checked")).toBe(before);
+    }
+    expect(tasks[0].querySelector("svg")).toBeNull();
+    expect(tasks[1].querySelector('svg[data-source-icon="checkmark-lg-bold-12"]')).not.toBeNull();
+    expect([...tasks[2].closest("li")!.querySelectorAll(":scope > p")].map((paragraph) => paragraph.textContent)).toEqual(["多段任务第一段", "多段任务第二段"]);
+    expect(view.container.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+
+  it("keeps native Markdown in each task label without borrowing a neighboring item's text", () => {
+    const source = "- [ ] **父任务**\n\n  第二段 [链接](https://example.com)\n\n  - [x] 子任务\n- [ ] 相邻任务";
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const tasks = view.getAllByRole("checkbox");
+    expect(tasks.map((task) => task.getAttribute("aria-label"))).toEqual([
+      "**父任务**\n\n第二段 [链接](https://example.com)\n\n- [x] 子任务",
+      "子任务",
+      "相邻任务",
+    ]);
+    expect(view.getByRole("checkbox", { name: "**父任务** 第二段 [链接](https://example.com) - [x] 子任务" })).toBe(tasks[0]);
+    expect(view.getByRole("checkbox", { name: "子任务" })).toBe(tasks[1]);
+    expect(view.getByRole("checkbox", { name: "相邻任务" })).toBe(tasks[2]);
+  });
+
+  it("retains task source labels through quoted and ordered list containers", () => {
+    const source = "> 7. [ ] **引用任务**\n>\n>    引用第二段\n> 8. [x] 引用相邻项\n\n10. [ ] 外层任务\n    - [x] 内层任务\n11. 普通编号项";
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const tasks = view.getAllByRole("checkbox");
+    expect(tasks.map((task) => task.getAttribute("aria-label")?.trim())).toEqual([
+      "**引用任务**\n\n引用第二段", "引用相邻项", "外层任务\n- [x] 内层任务", "内层任务",
+    ]);
+    const lists = [...view.container.querySelectorAll("ol")];
+    expect(lists.map((list) => list.getAttribute("start"))).toEqual(["7", "10"]);
+    expect(lists[0].classList.contains("md-task-list")).toBe(true);
+    expect(lists[1].classList.contains("md-ordered-list")).toBe(true);
+  });
+
+  it.each([1, 2, 3, 4, 5, 6])("preserves native heading edges in task content for level %s", (level) => {
+    const source = `- [ ] ${"#".repeat(level)} 任务标题`;
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const item = view.getByRole("listitem");
+    const heading = view.getByRole("heading", { name: "任务标题", level });
+    const content = item.querySelector("[data-markdown-list-item-content]");
+    if (level <= 3) {
+      expect(content?.getAttribute("data-starts-with-heading")).toBe("true");
+      expect(content?.getAttribute("data-ends-with-heading")).toBe("true");
+      expect(heading.parentElement).toBe(content);
+    } else {
+      expect(content).toBeNull();
+      expect(heading.parentElement).toBe(item);
+    }
+    expect(item.firstElementChild?.className).toBe("md-task-checkbox-wrap");
+    expect(view.getByRole("checkbox").getAttribute("aria-label")).toBe(`${"#".repeat(level)} 任务标题`);
+  });
+
+  it("keeps native task headings, closing hashes, inline formatting and document-wide references", () => {
+    const source = '- [ ] ### **粗体** [参考][ref] `literal ###` ###\n\n[ref]: https://example.com/source "真实标题"';
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const heading = view.getByRole("heading", { name: "粗体 参考 literal ###", level: 3 });
+    expect(heading.querySelector("strong")?.textContent).toBe("粗体");
+    expect(heading.querySelector("code")?.textContent).toBe("literal ###");
+    const reference = view.getByRole("link", { name: "参考" });
+    expect(reference.getAttribute("href")).toBe("https://example.com/source");
+    expect(reference.getAttribute("title")).toBe("真实标题");
+    expect(view.getByRole("checkbox").getAttribute("aria-label")).toBe("### **粗体** [参考][ref] `literal ###` ###");
+    expect(view.container.textContent).not.toContain("[ref]:");
+  });
+
+  it("keeps an escaped reference identifier in a task heading bound to its actual document definition", () => {
+    const source = String.raw`- [ ] # [标题][a\]b]` + "\n\n" + String.raw`[a\]b]: https://example.com/escaped "实际标题"`;
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const heading = view.getByRole("heading", { name: "标题", level: 1 });
+    const reference = view.getByRole("link", { name: "标题" });
+    expect(reference.closest("h1")).toBe(heading);
+    expect(reference.getAttribute("href")).toBe("https://example.com/escaped");
+    expect(reference.getAttribute("title")).toBe("实际标题");
+  });
+
+  it("retains quoted CRLF task source positions for Chinese fallback formatting and heading navigation", () => {
+    const source = "> - [ ] ## 前**加粗。**后 ##\r\n>   后续 *段落*\r\n\r\n[跳转](#前加粗后)";
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const heading = view.getByRole("heading", { name: "前加粗。后", level: 2 });
+    expect(heading.querySelector("strong")?.textContent).toBe("加粗。");
+    expect(view.container.querySelector("em")?.textContent).toBe("段落");
+    const scroll = vi.fn();
+    heading.scrollIntoView = scroll;
+    fireEvent.click(view.getByRole("link", { name: "跳转" }));
+    expect(scroll).toHaveBeenCalledWith({ behavior: "smooth", block: "start" });
+    expect(document.activeElement).toBe(heading);
+    const itemContent = heading.closest("[data-markdown-list-item-content]");
+    expect(itemContent?.getAttribute("data-starts-with-heading")).toBe("true");
+    expect(itemContent?.hasAttribute("data-ends-with-heading")).toBe(false);
+  });
+
+  it.each([
+    { source: "- [ ] # **标题未闭合\n  续段闭合**", title: "**标题未闭合", tail: "续段闭合**" },
+    { source: "- [ ] # `literal\n  end`", title: "`literal", tail: "end`" },
+  ])("keeps first-line task heading inline syntax from crossing into its following text: $title", ({ source, title, tail }) => {
+    const view = render(<MarkdownRenderer content={source} isStreaming={isStreaming} />);
+    const heading = view.getByRole("heading", { name: title, level: 1 });
+    expect(heading.textContent).toBe(title);
+    expect(view.container.textContent).toContain(tail);
+    expect(view.container.querySelector("strong, code")).toBeNull();
+  });
+
+  it("uses the caller's math parser in a task heading", () => {
+    const view = render(<MarkdownRenderer content="- [ ] ## $E=mc^2$" isStreaming={isStreaming} />);
+    expect(view.container.querySelector("h2 .katex")).not.toBeNull();
+    expect(view.container.querySelector('h2 annotation[encoding="application/x-tex"]')?.textContent).toBe("E=mc^2");
+    expect(view.container.querySelector(".katex-error")).toBeNull();
+  });
+
+  it("projects the rendered custom task controls back into rich clipboard checkbox semantics", () => {
+    const view = render(<MarkdownRenderer content={"- [ ] 待办\n- [x] 完成"} isStreaming={isStreaming} />);
+    const before = view.container.innerHTML;
+    const copied = readMarkdownClipboard(view.container)!;
+    expect(copied["text/plain"]).toBe("- [ ] 待办\n- [x] 完成");
+    const html = document.createElement("div");
+    html.innerHTML = copied["text/html"];
+    const checkboxes = [...html.querySelectorAll('input[type="checkbox"]')];
+    expect(checkboxes.map((checkbox) => checkbox.hasAttribute("checked"))).toEqual([false, true]);
+    expect(checkboxes.every((checkbox) => checkbox.hasAttribute("disabled"))).toBe(true);
+    expect(html.querySelector("button, svg, .md-task-checkbox-wrap")).toBeNull();
+    expect(view.container.innerHTML).toBe(before);
+  });
+
   it("renders simple inline math with no other syntax", () => {
     const view = render(<MarkdownRenderer content="$x+y$" isStreaming={isStreaming} />);
     expect(view.container.querySelector(".katex")).not.toBeNull();
@@ -98,6 +247,20 @@ describe.each([false, true])("Markdown semantics, streaming=%s", (isStreaming) =
     const view = render(<MarkdownRenderer content="[README.md]()" isStreaming={isStreaming} knownFilePaths={["README.md"]} />);
     expect(view.container.querySelector(".md-file-chip")).toBeNull();
   });
+});
+
+it("updates only each task's source label while streaming and preserves its control on settlement", () => {
+  const view = render(<MarkdownRenderer content="- [ ] **第一项" isStreaming />);
+  const first = view.getByRole("checkbox");
+  const source = "- [ ] **第一项**\n- [x] 第二项\n\n  第二项补充段落";
+  view.rerender(<MarkdownRenderer content={source} isStreaming />);
+  expect(view.getByRole("checkbox", { name: "**第一项**" })).toBe(first);
+  const second = view.getByRole("checkbox", { name: "第二项 第二项补充段落" });
+  expect(second.getAttribute("aria-checked")).toBe("true");
+  view.rerender(<MarkdownRenderer content={source} isStreaming={false} />);
+  expect(view.getByRole("checkbox", { name: "**第一项**" })).toBe(first);
+  expect(view.getByRole("checkbox", { name: "第二项 第二项补充段落" })).toBe(second);
+  expect(view.getAllByRole("checkbox").every((task) => (task as HTMLButtonElement).disabled)).toBe(true);
 });
 
 describe("literal code source", () => {
@@ -133,7 +296,7 @@ it("settles a mixed streamed document to the same structures as a complete docum
     "访问 https://example.com 或 [参考][ref]。", "", "[ref]: https://example.com/reference", "",
   ].join("\n");
   const shape = (element: HTMLElement) => Object.fromEntries([
-    "h4", "strong", "em", "del", ".katex", "table", "thead", "tbody tr", "input[type=checkbox]",
+    "h4", "strong", "em", "del", ".katex", "table", "thead", "tbody tr", "button[role=checkbox]",
     "blockquote", "pre", "a", ".md-file-chip", ".md-file-link-icon",
   ].map((selector) => [selector, element.querySelectorAll(selector).length]));
   const complete = render(<MarkdownRenderer content={content} />);

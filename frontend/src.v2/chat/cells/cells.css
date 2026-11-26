@@ -2767,50 +2767,71 @@ button.diff-cell-file-path:hover {
    live here.
    ════════════════════════════════════════════════════════ */
 
+.md-prose {
+  --markdown-font-size: var(--mc-font-reading);
+  --markdown-line-height: calc(var(--markdown-font-size) * 1.625);
+  --markdown-space: calc(var(--markdown-font-size) / 4);
+  --border-medium: var(--color-border-strong, light-dark(color-mix(in oklab, var(--codex-base-ink) 12%, transparent), color-mix(in oklab, var(--codex-base-ink) 16%, transparent)));
+}
+
 .md-prose h1 {
-  margin-top: 1.2em;
-  margin-bottom: 0.6em;
-  font-size: 1.5em;
+  margin: calc(var(--markdown-space) * 4) 0 calc(var(--markdown-space) * 2);
+  font-size: calc(var(--markdown-font-size) * 1.5);
   font-weight: var(--fw-semibold);
-  line-height: var(--leading-tight);
+  line-height: calc(var(--markdown-space) * 8);
   letter-spacing: 0;
 }
 
 .md-prose h2 {
-  margin-top: 1.05em;
-  margin-bottom: 0.4em;
-  font-size: 1.25em;
+  margin: calc(var(--markdown-space) * 4) 0 var(--markdown-space);
+  font-size: calc(var(--markdown-font-size) * 1.25);
   font-weight: var(--fw-semibold);
-  line-height: var(--leading-tight);
+  line-height: calc(var(--markdown-space) * 7);
   letter-spacing: 0;
 }
 
 .md-prose h3 {
-  margin-top: 1.08em;
-  margin-bottom: 0.4em;
-  font-size: 1.125em;
+  margin: calc(var(--markdown-space) * 4) 0 var(--markdown-space);
+  font-size: calc(var(--markdown-font-size) * 1.125);
   font-weight: var(--fw-semibold);
-  line-height: var(--leading-snug);
+  line-height: calc(var(--markdown-space) * 7);
 }
 
-.md-prose :is(h4, h5, h6) {
-  margin-top: 1em;
-  margin-bottom: 0.4em;
-  line-height: var(--leading-snug);
+.md-prose h4 {
+  margin: calc(var(--markdown-space) * 4) 0 0;
+  font-size: var(--markdown-font-size);
+  font-weight: var(--fw-semibold);
+  line-height: calc(var(--markdown-space) * 6);
+}
+
+.md-prose :is(h5, h6) {
+  margin: 0;
+  font-size: var(--markdown-font-size);
+  font-weight: var(--fw-semibold);
+  line-height: var(--markdown-line-height);
 }
 
 .md-prose p {
-  margin-top: 0;
-  margin-bottom: 0.25em;
-  line-height: inherit;
+  margin: 0 0 var(--markdown-space);
+  font-size: var(--markdown-font-size);
+  line-height: var(--markdown-line-height);
 }
 
 .md-body > p:where(:not(:first-child)) {
-  margin-top: 0.5em;
+  margin-top: calc(var(--markdown-space) * 2);
 }
 
 .md-body > p + p {
-  margin-block: 1em;
+  margin-block: calc(var(--markdown-space) * 4);
+}
+
+.md-body > :is(h1, h2, h3, h4) + p,
+.md-body > p + :is(ul, ol) {
+  margin-top: 0;
+}
+
+.md-body > :is(ul, ol) + :is(h1, h2, h3, h4, h5, h6) {
+  margin-top: calc(var(--markdown-space) * 4);
 }
 
 .md-prose code {
@@ -2841,30 +2862,114 @@ button.diff-cell-file-path:hover {
 .md-prose ul,
 .md-prose ol {
   margin: 0;
-  padding-inline-start: 1lh;
+  padding-inline-start: var(--markdown-line-height);
+  list-style-position: outside;
+  font-size: var(--markdown-font-size);
+  line-height: var(--markdown-line-height);
+}
+
+.md-prose .md-unordered-list {
+  list-style-type: disc;
+}
+
+.md-prose .md-list .md-unordered-list {
+  list-style-type: circle;
+}
+
+.md-prose .md-list .md-list .md-unordered-list {
+  list-style-type: square;
+}
+
+.md-prose .md-ordered-list {
+  list-style-type: decimal;
+}
+
+.md-prose .md-task-list {
+  padding-inline-start: 0;
+  list-style-type: none;
 }
 
 .md-prose li {
+  display: list-item;
   margin: 0;
-  padding-inline-start: 0.375em;
-  line-height: inherit;
+  padding-inline-start: calc(var(--markdown-space) * 1.5);
+  font-size: var(--markdown-font-size);
+  line-height: var(--markdown-line-height);
 }
 
-.md-prose li > p {
+.md-prose :is(ul, ol) > li::marker {
+  color: currentColor;
+  font-weight: var(--fw-semibold);
+}
+
+.md-prose li > :first-child:not(h1, h2, h3) {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.md-prose :is(li, [data-markdown-list-item-content]) > :last-child:not(h1, h2, h3) {
+  margin-bottom: 0;
+}
+
+.md-prose :is(li, [data-markdown-list-item-content])[data-starts-with-heading] > :nth-child(1 of h1, h2, h3) {
+  margin-top: 0;
+}
+
+.md-prose :is(li, [data-markdown-list-item-content])[data-ends-with-heading] > :nth-last-child(1 of h1, h2, h3) {
+  margin-bottom: 0;
+}
+
+.md-prose :is(li, [data-markdown-list-item-content]) > p {
   margin: 0;
 }
 
-.md-prose li > p + p {
-  margin-top: 1em;
+.md-prose :is(li, [data-markdown-list-item-content]) > p + p {
+  margin-top: calc(var(--markdown-space) * 4);
+}
+
+.md-prose li > :is(ul, ol) {
+  margin-top: 0;
+  margin-bottom: 0;
 }
 
 .md-prose blockquote {
-  margin: 1.2em 0;
-  padding: 0.5em 0 0.5em 1em;
-  border-left: 3px solid var(--accent-primary);
-  background: color-mix(in oklch, var(--accent-primary) 4%, transparent);
-  color: var(--text-secondary);
-  font-style: italic;
+  position: relative;
+  margin: 0 0 calc(var(--markdown-space) * 2);
+  padding-block: calc(var(--markdown-space) * 2);
+  padding-inline-start: calc(var(--markdown-space) * 6);
+  border: 0;
+  background: transparent !important;
+  color: inherit;
+  font-style: normal;
+  line-height: calc(var(--markdown-space) * 6);
+}
+
+.md-prose blockquote > :first-child {
+  margin-top: 0;
+}
+
+.md-prose blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.md-prose blockquote > p {
+  margin: 0;
+  font-weight: 400;
+}
+
+.md-prose blockquote > p::before,
+.md-prose blockquote > p::after {
+  content: none;
+}
+
+.md-prose blockquote::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block: calc(var(--markdown-space) * 2);
+  width: var(--markdown-space);
+  border-radius: calc(var(--markdown-space) / 2);
+  background-color: var(--border-medium);
 }
 
 .md-prose a {
@@ -2887,10 +2992,16 @@ button.diff-cell-file-path:hover {
 }
 
 .md-prose hr {
-  height: 1px;
-  margin: 2em 0;
+  clear: both;
+  height: 0;
+  margin: calc(var(--markdown-space) * 7) 0;
   border: 0;
-  background: linear-gradient(to right, transparent, var(--border-subtle), transparent);
+  border-top: 1px solid var(--border-medium);
+  background: transparent;
+}
+
+.md-prose hr + :where(*) {
+  margin-top: 0;
 }
 
 .md-prose .md-table-wrap {

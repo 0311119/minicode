@@ -2,6 +2,7 @@ import { Children, isValidElement, memo, useState, useCallback, useEffect, useId
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { decodeString } from "micromark-util-decode-string";
+import { marked, type Tokens } from "marked";
 import { formatHex } from "culori";
 import { StreamingMarkdownPartition, type MarkdownPart } from "./streamingMarkdown";
 import {
@@ -23,6 +24,7 @@ import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import { fileIcon } from "../../lib/file-icons";
 import { userAttachmentFileIcon } from "../components/user-attachment-icons";
+import { createSourceIconFactory } from "../../lib/source-icon";
 import { useAppStore } from "../../stores";
 import { programmaticScrollBehavior } from "../../stores/shared-helpers";
 import type { Citation } from "../../stores/types";
@@ -83,10 +85,23 @@ interface Props {
 type MarkdownNode = {
   type?: string;
   value?: string;
+  checked?: boolean | null;
+  depth?: number;
   url?: string;
   identifier?: string;
+  label?: string | null;
+  referenceType?: string;
   children?: MarkdownNode[];
-  position?: { start: { offset?: number }; end: { offset?: number } };
+  data?: { hProperties?: Record<string, unknown> };
+  position?: { start: { offset?: number; line?: number; column?: number }; end: { offset?: number; line?: number; column?: number } };
+};
+
+type MarkdownHtmlNode = {
+  type: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  children?: MarkdownHtmlNode[];
 };
 
 type ResolvedTheme = "light" | "dark";
@@ -168,6 +183,147 @@ const normalizeFallbackStrongMarkers = () => (tree: MarkdownNode, file: { toStri
 
   visit(tree);
 };
+
+function preserveTaskListLabels(this: { parse(source: string): MarkdownNode }) {
+  const parse = this.parse.bind(this);
+  return (tree: MarkdownNode, file: { toString(): string }) => {
+    const source = file.toString();
+    const definitions: string[] = [];
+    const collectDefinitions = (node: MarkdownNode): void => {
+      if ((node.type === "definition" || node.type === "footnoteDefinition") && node.identifier) {
+        const label = node.identifier.replace(/[\r\n]/g, " ");
+        definitions.push(node.type === "definition" ? `[${label}]: /` : `[^${label}]: reference`);
+      }
+      node.children?.forEach(collectDefinitions);
+    };
+    collectDefinitions(tree);
+    const visit = (node: MarkdownNode): void => {
+      if (node.type === "listItem" && typeof node.checked === "boolean") {
+        const start = node.position?.start.offset;
+        const end = node.position?.end.offset;
+        if (start !== undefined && end !== undefined) {
+          const prefix = source.slice(source.lastIndexOf("\n", start - 1) + 1, start);
+          const quoteCount = (prefix.match(/>/g) ?? []).length;
+          const indentation = quoteCount ? prefix.slice(prefix.lastIndexOf(">") + 1).replace(/^[\t ]/, "").length : prefix.length;
+          const stripPrefix = (raw: string): string => {
+            let line = raw;
+            for (let quote = 0; quote < quoteCount; quote++) line = line.replace(/^[\t ]*>[\t ]?/, "");
+            return line.replace(new RegExp(`^[\\t ]{0,${indentation}}`), "");
+          };
+          const itemSource = source.slice(start, end).split("\n").map((line, index) => {
+            return index === 0 ? line : stripPrefix(line);
+          }).join("\n");
+          // The native JcEh caller labels each checkbox with marked's own item
+          // text, retaining that item's Markdown and excluding its siblings.
+          const list = marked.lexer(itemSource).find((token): token is Tokens.List => token.type === "list");
+          if (list?.type === "list" && list.items[0]?.task) {
+            const item = list.items[0];
+            node.data = { ...node.data, hProperties: { ...node.data?.hProperties, "data-markdown-task-label": item.text } };
+            const firstToken = item.tokens.find((token) => token.type !== "space");
+            const paragraph = node.children?.[0];
+            const paragraphStart = paragraph?.position?.start.offset;
+            const paragraphEnd = paragraph?.position?.end.offset;
+            if (firstToken?.type === "heading" && paragraph?.type === "paragraph" && paragraphStart !== undefined && paragraphEnd !== undefined) {
+              const listIndent = /^(?:[-+*]|\d+[.)])[\t ]+/.exec(itemSource)?.[0].length ?? 0;
+              const offsets: { start: number; removed: number }[] = [];
+              let offset = paragraphStart;
+              const fragment = source.slice(paragraphStart, paragraphEnd).split("\n").map((raw, index) => {
+                const line = index === 0 ? raw : stripPrefix(raw).replace(new RegExp(`^[\\t ]{0,${listIndent}}`), "");
+                offsets.push({ start: offset, removed: raw.length - line.length });
+                offset += raw.length + 1;
+                return line;
+              }).join("\n");
+              if (/^ {0,3}#{1,6}(?:[\t ]|$)/.test(fragment)) {
+                // Reuse this caller's configured GFM/math parser for the first
+                // task paragraph. Context definitions only preserve reference
+                // recognition; the real document definitions remain untouched.
+                const parsed = parse(`${fragment}\n\n${definitions.join("\n")}`);
+                const replacements = parsed.children?.filter((child) => (child.position?.start.offset ?? Infinity) < fragment.length) ?? [];
+                if (replacements[0]?.type === "heading" && replacements[0].depth === firstToken.depth) {
+                  const original = new Map<string, MarkdownNode>();
+                  const key = (node: MarkdownNode) => `${node.type}:${node.position?.start.offset}:${node.position?.end.offset}`;
+                  const remember = (node: MarkdownNode): void => { original.set(key(node), node); node.children?.forEach(remember); };
+                  paragraph.children?.forEach(remember);
+                  const sameInline = (left: MarkdownNode, right: MarkdownNode): boolean => left.type === right.type
+                    && left.value === right.value && left.url === right.url && left.identifier === right.identifier
+                    && left.label === right.label && left.referenceType === right.referenceType
+                    && (left.children?.length ?? 0) === (right.children?.length ?? 0)
+                    && (left.children?.every((child, index) => sameInline(child, right.children![index])) ?? true);
+                  const relocate = (current: MarkdownNode): MarkdownNode => {
+                    if (current.position) {
+                      for (const point of [current.position.start, current.position.end]) {
+                        const line = (point.line ?? 1) - 1;
+                        const mapping = offsets[line];
+                        if (!mapping) continue;
+                        const column = (point.column ?? 1) - 1;
+                        point.offset = mapping.start + mapping.removed + column;
+                        point.column = (line === 0 ? paragraph.position?.start.column ?? 1 : 1) + mapping.removed + column;
+                        point.line = (paragraph.position?.start.line ?? 1) + line;
+                      }
+                    }
+                    current.children = current.children?.map(relocate);
+                    const previous = original.get(key(current));
+                    return previous && sameInline(previous, current) ? previous : current;
+                  };
+                  node.children!.splice(0, 1, ...replacements.map(relocate));
+                }
+              }
+            }
+          }
+        }
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
+
+const normalizeTaskListStructure = () => (tree: MarkdownHtmlNode) => {
+  const isHeading = (node: MarkdownHtmlNode | undefined) => node?.type === "element" && /^(?:h1|h2|h3)$/.test(node.tagName ?? "");
+  const meaningful = (node: MarkdownHtmlNode) => node.type !== "text" || Boolean(node.value?.trim());
+  const visit = (node: MarkdownHtmlNode): void => {
+    if (node.type === "element" && node.tagName === "li" && node.children) {
+      const properties = node.properties ??= {};
+      const classes = Array.isArray(properties.className) ? properties.className : [];
+      const task = classes.includes("task-list-item");
+      let checkbox: MarkdownHtmlNode | undefined;
+      if (task) {
+        const paragraph = node.children.find((child) => child.type === "element" && child.tagName === "p");
+        const parent = paragraph?.children?.some((child) => child.tagName === "input" && child.properties?.type === "checkbox") ? paragraph : node;
+        const index = parent.children?.findIndex((child) => child.tagName === "input" && child.properties?.type === "checkbox") ?? -1;
+        if (index >= 0) {
+          checkbox = parent.children!.splice(index, 1)[0];
+          const following = parent.children![index];
+          if (following?.type === "text" && following.value?.startsWith(" ")) following.value = following.value.slice(1);
+          if (parent === paragraph && !parent.children!.some(meaningful)) node.children.splice(node.children.indexOf(parent), 1);
+          checkbox.properties = { ...checkbox.properties, ariaLabel: properties["data-markdown-task-label"] };
+        }
+        delete properties["data-markdown-task-label"];
+      }
+      const content = node.children.filter(meaningful);
+      const headingEdges = {
+        ...(isHeading(content[0]) ? { "data-starts-with-heading": true } : {}),
+        ...(isHeading(content.at(-1)) ? { "data-ends-with-heading": true } : {}),
+      };
+      if (checkbox) {
+        node.children = content.some(isHeading)
+          ? [checkbox, { type: "element", tagName: "div", properties: { "data-markdown-copy": "contents", "data-markdown-list-item-content": "", ...headingEdges }, children: node.children }]
+          : [checkbox, ...node.children];
+      } else {
+        Object.assign(properties, headingEdges);
+      }
+    }
+    node.children?.forEach(visit);
+  };
+  visit(tree);
+};
+
+const MarkdownTaskCheckmark = createSourceIconFactory({
+  "checkmark-lg-bold-12": {
+    viewBox: "0 0 12 12",
+    body: '<path d="M9.24743 2.02422C9.48262 1.68338 9.9495 1.5978 10.2904 1.83281C10.6312 2.0681 10.717 2.53491 10.4818 2.87578L5.69275 9.81719L5.69177 9.81621C5.40014 10.2394 4.79685 10.2966 4.432 9.93438L1.59411 7.11797C1.30019 6.82623 1.29854 6.35143 1.59021 6.05742C1.88196 5.76349 2.35675 5.7618 2.65075 6.05352L4.9154 8.30059L9.24743 2.02422Z" fill="currentColor"/>',
+  },
+})(["checkmark-lg-bold-12"]);
 
 const CODE_FILE_EXTENSIONS = [
   "astro",
@@ -1391,13 +1547,7 @@ const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownP
     const base = markdownHeadingSlug(textFromReactNode(props.children));
     const id = headingId(base, node?.position?.start?.line);
     const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
-    const className = level === 1
-      ? "text-[length:1.5em] font-semibold"
-      : level === 2
-        ? "text-[length:1.25em] font-semibold"
-        : level === 3
-          ? "text-[length:1.125em] font-semibold"
-          : "text-[length:1em] font-semibold";
+    const className = `md-heading${props.className ? ` ${props.className}` : ""}`;
     return <Tag {...props} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
   };
 const markdownComponents: MarkdownComponents = {
@@ -1531,18 +1681,31 @@ const markdownComponents: MarkdownComponents = {
   },
 
   pre: ({ children }) => <>{children}</>,
-  input: ({ node: _node, checked, ...props }) => <input {...props} checked={checked} role="checkbox" aria-checked={Boolean(checked)} />,
+  input: ({ node: _node, checked, type, ...props }) => type === "checkbox" ? (
+    <div className="md-task-checkbox-wrap" data-markdown-copy="contents">
+      <button type="button" className="md-task-checkbox" role="checkbox"
+        aria-label={props["aria-label"]} aria-checked={Boolean(checked)}
+        data-state={checked ? "checked" : "unchecked"} disabled>
+        {checked && <span className="md-task-checkbox-indicator" data-state="checked">
+          <MarkdownTaskCheckmark size={12} aria-hidden="true" />
+        </span>}
+      </button>
+    </div>
+  ) : <input {...props} type={type} checked={checked} />,
   p: ({ node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLParagraphElement>>) => (
     <p {...props} className="md-paragraph" />
   ),
   ul: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLUListElement>>) => (
-    <ul {...props} className={`my-2 pl-5 list-disc marker:text-[var(--text-muted)]${className ? ` ${className}` : ""}`} />
+    <ul {...props} className={`md-list ${className?.includes("contains-task-list") ? "md-task-list" : "md-unordered-list"}${className ? ` ${className}` : ""}`} />
   ),
-  ol: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLOListElement>>) => (
-    <ol {...props} className={`my-2 pl-5 list-decimal marker:text-[var(--text-muted)]${className ? ` ${className}` : ""}`} />
-  ),
+  ol: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLOListElement>>) => {
+    const items = Children.toArray(props.children).filter(isValidElement);
+    const allTasks = className?.includes("contains-task-list") && items.length > 0
+      && items.every((item) => (item.props as { className?: string }).className?.includes("task-list-item"));
+    return <ol {...props} className={`md-list ${allTasks ? "md-task-list" : "md-ordered-list"}${className ? ` ${className}` : ""}`} />;
+  },
   li: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLLIElement>>) => (
-    <li {...props} className={`mb-1 leading-[var(--leading-normal)]${className ? ` ${className}` : ""}`} />
+    <li {...props} className={`md-list-item${className ? ` ${className}` : ""}`} />
   ),
   table: ({ node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLTableElement>>) => (
     <MeasuredMarkdownBlock className="md-table-wrap">
@@ -1556,9 +1719,9 @@ const markdownComponents: MarkdownComponents = {
     <td {...props} className="border border-[var(--border-subtle)] px-2.5 py-1.5" />
   ),
   blockquote: ({ node: _node, ...props }: MarkdownElementProps<React.BlockquoteHTMLAttributes<HTMLQuoteElement>>) => (
-    <blockquote {...props} className="border border-[var(--border-subtle)] rounded-[10px] bg-[var(--surface-soft)] px-3.5 py-2.5 my-2 text-[var(--text-secondary)]" />
+    <blockquote {...props} className="md-blockquote" />
   ),
-  hr: () => <hr className="border-0 h-px my-4 bg-gradient-to-r from-transparent via-[var(--border-subtle)] to-transparent" />,
+  hr: () => <hr className="md-horizontal-rule" />,
 
   h1: heading(1),
   h2: heading(2),
@@ -1578,11 +1741,13 @@ const markdownComponents: MarkdownComponents = {
 
 const remarkPlugins: MarkdownRemarkPlugins = [
   [remarkGfm, { singleTilde: false }],
+  preserveTaskListLabels,
   remarkMath,
   normalizeFallbackStrongMarkers,
 ];
 
 const rehypePlugins: MarkdownRehypePlugins = [
+  normalizeTaskListStructure,
   [rehypeKatex, { strict: false, throwOnError: false }],
 ];
 

@@ -1306,7 +1306,7 @@ describe("MarkdownRenderer", () => {
 
     const ul = container.querySelector("ul");
     expect(ul).toBeTruthy();
-    expect(ul?.className).toContain("list-disc");
+    expect(ul?.className).toContain("md-unordered-list");
     expect(screen.getByText("one")).toBeTruthy();
     expect(screen.getByText("two")).toBeTruthy();
   });
@@ -1319,11 +1319,12 @@ describe("MarkdownRenderer", () => {
   });
 
   it("renders ordered lists with decimal markers", () => {
-    const { container } = render(<MarkdownRenderer content={"1. first\n2. second"} />);
+    const { container } = render(<MarkdownRenderer content={"7. first\n8. second"} />);
 
     const ol = container.querySelector("ol");
     expect(ol).toBeTruthy();
-    expect(ol?.className).toContain("list-decimal");
+    expect(ol?.className).toContain("md-ordered-list");
+    expect(ol?.getAttribute("start")).toBe("7");
     expect(screen.getByText("first")).toBeTruthy();
   });
 
@@ -1395,8 +1396,8 @@ describe("MarkdownRenderer", () => {
   it("renders GFM task lists with checkboxes and preserves marker-suppression classes", () => {
     const { container } = render(<MarkdownRenderer content={"- [ ] todo\n- [x] done"} />);
 
-    // Checkbox replaces the bullet; both items render an input
-    const checkboxes = container.querySelectorAll('input[type="checkbox"]');
+    // The native read-only checkbox replaces the task marker.
+    const checkboxes = container.querySelectorAll('button[role="checkbox"]');
     expect(checkboxes.length).toBe(2);
     // The GFM class names must survive className merging so the CSS can strip markers
     expect(container.querySelector("ul.contains-task-list")).toBeTruthy();
