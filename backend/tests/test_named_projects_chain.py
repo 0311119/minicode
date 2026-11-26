@@ -136,3 +136,30 @@ def test_existing_local_attachment_refreshes_project_roots_but_preserves_host_ow
             if owner is not None: await owner.aclose()
             await manager.close()
     asyncio.run(run())
+
+
+def test_promoting_secondary_source_to_primary_updates_execution_root_across_reload(monkeypatch, tmp_path):
+    store = setup_store(monkeypatch, tmp_path)
+    first, second = tmp_path / "Alpha", tmp_path / "Beta"
+    first.mkdir(); second.mkdir()
+    published = []
+    async def send(payload, **_kwargs): published.append(payload)
+    monkeypatch.setattr(routes_projects._state, "ws_manager", SimpleNamespace(iter_sessions=lambda: [SimpleNamespace(is_connected=True, send_payload=send)]))
+    app = FastAPI(); app.include_router(routes_projects.router)
+    with TestClient(app) as client:
+        created = client.post("/api/projects", json={"name": "Two roots", "source_folders": [str(first), str(second)]})
+        assert created.status_code == 200
+        project = created.json()["project"]
+        promoted = client.patch("/api/projects", json={"path": project["path"], "source_folders": [str(second), str(first)]})
+        assert promoted.status_code == 200
+        assert promoted.json()["project"]["path"] == str(first)
+        assert promoted.json()["project"]["source_folders"] == [str(second), str(first)]
+    reloaded = RecentProjectStore(store._store_path).list()
+    assert len(reloaded) == 1
+    assert reloaded[0].path == str(first)
+    assert reloaded[0].source_folders == [str(second), str(first)]
+    assert reloaded[0].execution_root == str(second)
+    assert local_project_source_roots(second) == (second, first)
+    repo = ConversationRepository(tmp_path / "chats")
+    legacy_chat = repo.create_conversation(workspace_root=str(first), execution_cwd=str(first))
+    assert legacy_chat.project_id == str(first)

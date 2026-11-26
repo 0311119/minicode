@@ -21,6 +21,8 @@ export const createControlPlaneSlice: StateCreator<AppStore, [], [], ControlPlan
   guidelineReloadsByConversation: {},
   providerOAuthFlowsByConversation: {},
   recentWorkspaces: [],
+  recentWorkspacesStatus: "idle",
+  recentWorkspacesError: null,
   setConversationHydration: (conversationId, isHydrating, updatedAt = Date.now()) => {
     const owner = conversationId.trim();
     if (!owner) return;
@@ -168,6 +170,12 @@ export const createControlPlaneSlice: StateCreator<AppStore, [], [], ControlPlan
   setRecentWorkspaces: (workspaces) => set({
     recentWorkspaces: workspaces
       .filter((workspace) => Boolean(workspace.path.trim())),
+    recentWorkspacesStatus: "loaded",
+    recentWorkspacesError: null,
+  }),
+  setRecentWorkspacesStatus: (status, error = null) => set({
+    recentWorkspacesStatus: status,
+    recentWorkspacesError: status === "error" ? (error ?? null) : null,
   }),
   clearConversationControlPlaneState: (conversationId) => {
     const owner = conversationId.trim();

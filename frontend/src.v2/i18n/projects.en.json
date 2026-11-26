@@ -19,5 +19,18 @@
   "归档聊天": "Archive chats",
   "归档“{name}”中的所有聊天？": "Archive all chats in “{name}”?",
   "取消置顶项目": "Unpin project",
-  "置顶项目": "Pin project"
+  "置顶项目": "Pin project",
+  "升序排列": "Ascending",
+  "降序排列": "Descending",
+  "暂无项目": "No projects",
+  "没有匹配的项目或聊天": "No matching projects or chats",
+  "正在加载项目…": "Loading projects...",
+  "无法加载项目": "Unable to load projects",
+  "暂无聊天": "No chats",
+  "{projectName} 中的最近聊天": "Recent chats in {projectName}",
+  "主文件夹": "Primary",
+  "设为主要": "Make primary",
+  "将 {name} 设为主文件夹": "Make {name} primary",
+  "MiniCode 会在主文件夹中查找 AGENTS.md、config.toml 和技能文件": "MiniCode looks in the primary folder for AGENTS.md, config.toml, and skill files",
+  "MiniCode 会在主文件夹中查找 AGENTS.md、config.toml 和技能文件，并将其用作新聊天的默认工作目录。": "MiniCode looks in the primary folder for AGENTS.md, config.toml, and skill files, and uses it as the default working directory for new chats."
 }

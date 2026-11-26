@@ -2335,6 +2335,8 @@ export interface ProviderOAuthFlowProjection {
   eventSeq?: number;
 }
 
+export type RecentWorkspacesStatus = "idle" | "loading" | "loaded" | "error";
+
 export interface ControlPlaneSlice {
   conversationHydration: Record<string, ConversationHydrationProjection>;
   permissionRulesByConversation: Record<string, PermissionRulesProjection>;
@@ -2344,6 +2346,8 @@ export interface ControlPlaneSlice {
   guidelineReloadsByConversation: Record<string, GuidelinesReloadProjection>;
   providerOAuthFlowsByConversation: Record<string, Record<string, ProviderOAuthFlowProjection>>;
   recentWorkspaces: RecentWorkspaceProjection[];
+  recentWorkspacesStatus: RecentWorkspacesStatus;
+  recentWorkspacesError: string | null;
   setConversationHydration: (conversationId: string, isHydrating: boolean, updatedAt?: number) => void;
   setPermissionRulesProjection: (projection: PermissionRulesProjection) => void;
   recordCheckpointProjection: (checkpoint: CheckpointProjectionRecord, updatedAt?: number) => void;
@@ -2354,6 +2358,7 @@ export interface ControlPlaneSlice {
   setProviderOAuthFlow: (projection: ProviderOAuthFlowProjection) => void;
   clearProviderOAuthFlow: (conversationId: string, provider?: string) => void;
   setRecentWorkspaces: (workspaces: RecentWorkspaceProjection[]) => void;
+  setRecentWorkspacesStatus: (status: RecentWorkspacesStatus, error?: string | null) => void;
   clearConversationControlPlaneState: (conversationId: string) => void;
 }
 

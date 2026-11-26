@@ -11,6 +11,13 @@ export const projectWorkspaceRoots = (project: RecentWorkspaceProjection): strin
   return sources.length ? sources : [project.managedWorkspaceRoot || project.path];
 };
 export const projectExecutionRoot = (project: RecentWorkspaceProjection): string => projectWorkspaceRoots(project)[0];
+
+/** Move a selected source folder to index 0 while preserving all other sources in order. */
+export const promotePrimarySourceFolder = (folders: readonly string[], target: string): string[] => {
+  const chosen = folders.find((folder) => workspaceRootsEqual(folder, target));
+  if (!chosen) return [...folders];
+  return [chosen, ...folders.filter((folder) => !workspaceRootsEqual(folder, chosen))];
+};
 export const projectOwnsWorkspace = (project: RecentWorkspaceProjection, root: string): boolean => projectWorkspaceRoots(project).some(folder => workspaceRootsEqual(folder, root));
 export const projectOwnsConversation = (project: RecentWorkspaceProjection, conversation: Pick<ConversationMeta, "projectId" | "worktreePath" | "workspaceRoot">): boolean =>
   conversation.projectId !== undefined && conversation.projectId !== null

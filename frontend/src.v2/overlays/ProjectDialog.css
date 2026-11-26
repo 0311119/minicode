@@ -17,9 +17,17 @@
 .mc-project-name-input input:focus-visible { outline: none !important; border-color: transparent !important; box-shadow: none !important; }
 .mc-project-source-folders { display: grid; gap: 10px; }
 .mc-project-source-folders h3 { margin: 0; font-family: var(--font-ui); font-size: var(--text-base); font-weight: var(--fw-medium, 500); line-height: 20px; }
+.mc-project-source-hint { margin: -4px 0 0; color: var(--text-muted); font-size: var(--text-xs); line-height: 18px; }
 .mc-project-source-folders > button { justify-self: start; }
 .mc-project-source-folder { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.mc-project-source-folder > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-family: var(--font-ui); font-size: var(--text-sm); font-weight: var(--font-ui-weight, 430); line-height: 20px; }
+.mc-project-source-folder > svg,
+.mc-project-source-folder > button { flex: none; }
+.mc-project-source-folder > .mc-project-source-folder-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-family: var(--font-ui); font-size: var(--text-sm); font-weight: var(--font-ui-weight, 430); line-height: 20px; }
+.mc-project-source-primary-badge { flex: none; display: inline-flex; align-items: center; height: 24px; padding: 0 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); color: var(--text-secondary); font-size: var(--text-xs); font-weight: var(--fw-medium, 500); line-height: 16px; cursor: default; }
+.mc-project-source-make-primary { flex: none; height: 24px; padding: 0 8px; font-size: var(--text-xs); opacity: 0; transition: opacity var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast); }
+.mc-project-source-folder:hover .mc-project-source-make-primary,
+.mc-project-source-folder:focus-within .mc-project-source-make-primary,
+.mc-project-source-make-primary:focus-visible { opacity: 1; }
 .mc-project-dialog [role="alert"] { margin: 0; color: var(--state-danger); font-size: var(--text-xs); line-height: 16px; }
 .mc-project-dialog footer { display: flex; justify-content: flex-end; gap: 10px; }
 .mc-project-dialog footer .settings-action-button { height: 32px; padding: 0 14px; border-radius: var(--radius-full); }
