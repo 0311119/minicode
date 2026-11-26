@@ -219,4 +219,60 @@ describe("directory picking on the original Source", () => {
     expect(document.activeElement).toBe(directory); expect(mocks.search).toHaveBeenCalledOnce();
     expect((queryInput() as HTMLInputElement).value).toBe("needle"); expect(useAppStore.getState().draft).toBe("authored draft");
   });
+
+  it("ignores keyCode 229 and isComposing navigation/Enter across matches and history until composition finishes", async () => {
+    const second: FileContentSearchMatch = { ...line, path: `${target.root}/src/second.ts`, relativePath: "src/second.ts", line: 9, column: 6 };
+    mocks.search.mockImplementation(() => events({ type: "match", match: line }, { type: "match", match: second }, done));
+    const onNavigate = vi.fn();
+    render(<FileContentSearch target={{ ...target, initialQuery: "候选" }} onNavigate={onNavigate} />);
+    await screen.findByRole("option", { name: `${line.path}:3` });
+    await screen.findByRole("option", { name: `${second.path}:9` });
+
+    const input = queryInput() as HTMLInputElement;
+    const initialDescendant = input.getAttribute("aria-activedescendant");
+    for (const keyInit of [
+      { key: "Enter", keyCode: 229 },
+      { key: "ArrowDown", keyCode: 229 },
+      { key: "ArrowUp", keyCode: 229 },
+      { key: "Enter", isComposing: true },
+      { key: "ArrowDown", isComposing: true },
+    ]) {
+      fireEvent.keyDown(input, keyInit);
+      expect(onNavigate).not.toHaveBeenCalled();
+      expect(useAppStore.getState().workspaceFileTabs).toEqual([]);
+      expect(input.getAttribute("aria-activedescendant")).toBe(initialDescendant);
+      expect(useFileContentSearchHistory.getState().groups).toEqual([]);
+      expect(useAppStore.getState().draft).toBe("authored draft");
+      expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved needle");
+    }
+
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(onNavigate).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({
+      owner,
+      path: "selected/src/second.ts",
+      workspaceRoot: target.root,
+      line: 9,
+      column: 6,
+    });
+  });
+
+  it("ignores IME composing keys when query history list is shown", () => {
+    const key = fileContentSearchHistoryKey("local", [owner.executionCwd]);
+    useFileContentSearchHistory.getState().remember(key, "first history", "*.ts", true);
+    useFileContentSearchHistory.getState().remember(key, "second history", "*.ts", true);
+    render(<FileContentSearch target={{ owner, root: owner.executionCwd }} />);
+    const input = queryInput() as HTMLInputElement;
+    const initialDescendant = input.getAttribute("aria-activedescendant");
+
+    fireEvent.keyDown(input, { key: "ArrowDown", keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    expect(input.value).toBe("");
+    expect(input.getAttribute("aria-activedescendant")).toBe(initialDescendant);
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input.value).toBe("second history");
+  });
 });

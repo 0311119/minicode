@@ -5,6 +5,7 @@ import { useAppStore, waitComposerDraftRecovery, waitEditorDraftRecovery } from 
 import { flushComposerDrafts } from "../stores/composer-drafts";
 import { flushEditorDrafts } from "../stores/editor-drafts";
 import type { ScheduledTaskEntry } from "../stores/types";
+import { LanguageProvider } from "../i18n";
 import { ThreadAutomationPanel } from "./ThreadAutomationPanel";
 import { SchedulerTab } from "./SchedulerTab";
 import { ScheduledTasksPage } from "./ScheduledTasksPage";
@@ -280,5 +281,89 @@ describe("ThreadAutomationPanel", () => {
       availableModelOptions: [{ model: "B-model", reasoningEffortLevels: ["medium"], defaultReasoningEffort: "medium" }] }));
     expect(options()).toEqual(["late-model"]);
     expect((screen.getByLabelText("定时任务模型") as HTMLSelectElement).value).toBe("late-model");
+  });
+
+  it.each([
+    {
+      locale: "zh-CN" as const,
+      promptLabel: "提示词",
+      ruleTriggerLabel: "编辑计划规则",
+      dialogTitle: "编辑计划规则",
+      invalidRuleText: "请输入有效的 RRULE",
+      saveLabel: "保存",
+    },
+    {
+      locale: "en-US" as const,
+      promptLabel: "Prompts",
+      ruleTriggerLabel: "Edit schedule rule",
+      dialogTitle: "Edit schedule rule",
+      invalidRuleText: "Enter a valid RRULE",
+      saveLabel: "Save",
+    },
+  ])("keeps unsaved RRULE drafts open during IME composing Escape in $locale and restores focus on plain Escape", async ({
+    locale,
+    promptLabel,
+    ruleTriggerLabel,
+    dialogTitle,
+    invalidRuleText,
+    saveLabel,
+  }) => {
+    vi.useFakeTimers();
+    const original = "RRULE:FREQ=MONTHLY;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0";
+    const onClose = vi.fn();
+    render(
+      <LanguageProvider locale={locale}>
+        <ThreadAutomationPanel editor={editor(makeTask({ schedule: original }))} onClose={onClose} />
+      </LanguageProvider>,
+    );
+
+    const promptField = screen.getByLabelText(promptLabel) as HTMLTextAreaElement;
+    fireEvent.change(promptField, { target: { value: "Keep outer automation prompt draft" } });
+
+    const ruleButton = screen.getByRole("button", { name: ruleTriggerLabel });
+    ruleButton.focus();
+    fireEvent.click(ruleButton);
+
+    const dialog = screen.getByRole("dialog", { name: dialogTitle });
+    const textarea = within(dialog).getByLabelText("RRULE") as HTMLTextAreaElement;
+    const draftRrule = "RRULE:FREQ=中文未完成候选";
+    fireEvent.change(textarea, { target: { value: draftRrule } });
+    expect(within(dialog).getByText(invalidRuleText)).toBeTruthy();
+    expect(within(dialog).getByRole("button", { name: saveLabel })).toHaveProperty("disabled", true);
+    textarea.focus();
+
+    for (const imeInit of [{ key: "Escape", isComposing: true }, { key: "Escape", keyCode: 229 }]) {
+      fireEvent.keyDown(textarea, imeInit);
+      expect(screen.getByRole("dialog", { name: dialogTitle })).toBe(dialog);
+      expect(textarea.value).toBe(draftRrule);
+      expect(within(dialog).getByText(invalidRuleText)).toBeTruthy();
+      expect(document.activeElement).toBe(textarea);
+      expect(promptField.value).toBe("Keep outer automation prompt draft");
+      expect(onClose).not.toHaveBeenCalled();
+      expect(mutations()).toHaveLength(0);
+    }
+
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: dialogTitle })).toBeNull();
+    expect(promptField.value).toBe("Keep outer automation prompt draft");
+    expect(document.activeElement).toBe(ruleButton);
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(mutations()).toHaveLength(1);
+
+    fireEvent.click(ruleButton);
+    const reopened = screen.getByRole("dialog", { name: dialogTitle });
+    const reopenedInput = within(reopened).getByLabelText("RRULE") as HTMLTextAreaElement;
+    expect(reopenedInput.value).toBe(original);
+    const updatedRule = "RRULE:FREQ=WEEKLY;BYDAY=MO;BYHOUR=10;BYMINUTE=15";
+    fireEvent.change(reopenedInput, { target: { value: updatedRule } });
+    const saveButton = within(reopened).getByRole("button", { name: saveLabel });
+    expect(saveButton).toHaveProperty("disabled", false);
+    fireEvent.click(saveButton);
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(mocks.send).toHaveBeenLastCalledWith(
+      expect.objectContaining({ type: "scheduler.update", schedule: updatedRule }),
+      "scheduler.update",
+    );
   });
 });

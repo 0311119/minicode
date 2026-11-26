@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../../i18n";
 import { useAppStore } from "../../stores";
 import { DiagnosticsTab } from "./DiagnosticsTab";
 
@@ -84,4 +85,157 @@ it("does not apply another workspace's doctor projection to the current project"
   expect(screen.queryByText("foreign-project")).toBeNull();
   expect(screen.queryByText("MCP · foreign")).toBeNull();
   expect(screen.queryByText("工作区需要处理")).toBeNull();
+});
+
+it("localizes healthy diagnostics, multi-issue controls/navigation, HTTP errors, offline state, and live en<->zh switching without extra fetches or losing expansion/draft", async () => {
+  const { sendClientCommand } = await import("../../protocol/ws-outbox");
+  useAppStore.setState({
+    isConnected: true,
+    connectionPhase: "connected",
+    workingDirectory: "/work/alpha-repo",
+    workspaceGit: { branch: "feat/i18n", currentPath: "/work/alpha-repo", modified: [], staged: [], untracked: [] },
+    currentModel: "gpt-audit",
+    draft: "KEEP_DIAGNOSTICS_LOCALE_DRAFT",
+    modelsOpen: false,
+    settingsOpen: false,
+    settingsTab: "general",
+  });
+
+  diagnose.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({
+      backend: { status: "ok", active_sessions: 2 },
+      llm: { provider: "custom", active_model: "gpt-audit" },
+      mcp: [],
+      workspace: { root: "/work/alpha-repo", exists: true, writable: true },
+      capabilities: {
+        tools: [{ name: "read_file" }],
+        commands: [{ name: "/compact" }],
+        skills: [{ name: "verify" }],
+        summary: { tools_total: 1, direct_tools: 1, mcp_proxy_tools: 1, skill_catalog: true, mcp_resource_bridge: true, deferred_bridge: false },
+        permission: { sandbox_status: { probe_status: "ready", backend: "seatbelt", backend_available: true, filesystem_isolated: true, network_isolated: true, deny_read_isolated: false, fail_closed: false, unavailable_action: "none" } },
+      },
+    }),
+  });
+
+  const view = render(<LanguageProvider locale="en-US"><DiagnosticsTab /></LanguageProvider>);
+  expect(await screen.findByText("All checked components are healthy.")).toBeTruthy();
+  expect(screen.getByText("Run diagnostics")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Refresh" })).toBeTruthy();
+  expect(screen.getAllByText("OK").length).toBeGreaterThanOrEqual(2);
+  expect(screen.getByText("0 sessions")).toBeTruthy();
+  expect(screen.getByText("0 servers")).toBeTruthy();
+  expect(screen.getByText("Web compatibility mode")).toBeTruthy();
+  expect(screen.getByText("gpt-audit")).toBeTruthy();
+  expect(screen.getByText("alpha-repo")).toBeTruthy();
+  expect(screen.getByText("feat/i18n")).toBeTruthy();
+  expect(view.container.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+
+  diagnose.mockResolvedValueOnce({
+    ok: true,
+    json: async () => ({
+      backend: { status: "ok", active_sessions: 1 },
+      llm: { provider: "openai", active_model: "" },
+      mcp: [{ name: "oauth-mcp", status: "connected", phase: "expired", error: "token expired" }],
+      workspace: { root: "/work/alpha-repo", exists: true, writable: false },
+      capabilities: {
+        tools: [{ name: "shell" }],
+        tool_views: [
+          { name: "shell", exposure: "core", direct: true },
+          { name: "defer_tool", exposure: "deferred" },
+          { name: "script_tool", exposure: "code_mode_only" },
+          { name: "hidden_tool", exposure: "hidden" },
+        ],
+        summary: { tools_total: 4, direct_tools: 1, commands: 1, skills: 1 },
+        permission: {
+          sandbox_status: {
+            probe_status: "failed",
+            backend: "seatbelt",
+            backend_available: false,
+            filesystem_isolated: false,
+            network_isolated: false,
+            deny_read_isolated: false,
+            fail_closed: true,
+            unavailable_action: "run_unsandboxed",
+            reason: "seatbelt disabled in container",
+          },
+        },
+      },
+    }),
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("4 items need attention")).toBeTruthy();
+  const region = screen.getByRole("region", { name: "Components needing attention" });
+  expect(within(region).getByText("No model selected")).toBeTruthy();
+  expect(within(region).getByText("Workspace needs attention")).toBeTruthy();
+  expect(within(region).getByText("MCP · oauth-mcp")).toBeTruthy();
+  expect(within(region).getByText("Execution isolation needs attention")).toBeTruthy();
+
+  const summary = screen.getByText("Show runtime capabilities and raw diagnostics");
+  const details = summary.closest("details")!;
+  fireEvent.click(summary);
+  expect(details.open).toBe(true);
+  expect(screen.getByText("Sandbox capabilities")).toBeTruthy();
+  expect(screen.getByText("Agent capabilities")).toBeTruthy();
+  expect(screen.getByText("Capability inventory")).toBeTruthy();
+  expect(screen.getByText("Tool exposure")).toBeTruthy();
+  expect(screen.getByText("Fail closed")).toBeTruthy();
+  expect(screen.getByText("Run directly under permission policy (no OS isolation)")).toBeTruthy();
+  expect(screen.getAllByText("seatbelt disabled in container").length).toBeGreaterThanOrEqual(1);
+  expect(view.container.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+
+  fireEvent.click(within(region).getByRole("button", { name: "Open model settings" }));
+  expect(useAppStore.getState().modelsOpen).toBe(true);
+  fireEvent.click(within(region).getByRole("button", { name: "Open MCP settings" }));
+  expect(useAppStore.getState().settingsTab).toBe("connectors");
+  fireEvent.click(within(region).getAllByRole("button", { name: "Open environment settings" })[0]);
+  expect(useAppStore.getState().settingsTab).toBe("advanced");
+
+  const diagnoseCallsBeforeLocaleSwitch = diagnose.mock.calls.length;
+  view.rerender(<LanguageProvider locale="zh-CN"><DiagnosticsTab /></LanguageProvider>);
+  expect(screen.getByText("运行诊断")).toBeTruthy();
+  expect(screen.getByText("4 项需要处理")).toBeTruthy();
+  expect(screen.getByRole("region", { name: "需要处理的组件" })).toBeTruthy();
+  expect(screen.getByText("展开运行能力和原始诊断")).toBeTruthy();
+  expect(details.open).toBe(true);
+  expect(diagnose).toHaveBeenCalledTimes(diagnoseCallsBeforeLocaleSwitch);
+
+  view.rerender(<LanguageProvider locale="en-US"><DiagnosticsTab /></LanguageProvider>);
+  expect(screen.getByText("Run diagnostics")).toBeTruthy();
+  expect(screen.getByText("4 items need attention")).toBeTruthy();
+  expect(details.open).toBe(true);
+  expect(diagnose).toHaveBeenCalledTimes(diagnoseCallsBeforeLocaleSwitch);
+
+  diagnose.mockResolvedValueOnce({ ok: false, status: 503, statusText: "Service Unavailable", text: async () => "Backend Doctor Timeout Raw Error" });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("Diagnostics incomplete")).toBeTruthy();
+  const errorRegion = screen.getByRole("region", { name: "Components needing attention" });
+  expect(within(errorRegion).getByRole("button", { name: "Open environment settings" })).toBeTruthy();
+  expect(screen.getByText("Backend Doctor Timeout Raw Error")).toBeTruthy();
+
+  const healthyDoctorPayload = {
+    backend: { status: "ok", active_sessions: 2 },
+    llm: { provider: "custom", active_model: "gpt-audit" },
+    mcp: [],
+    workspace: { root: "/work/alpha-repo", exists: true, writable: true },
+    capabilities: {
+      tools: [{ name: "read_file" }],
+      commands: [{ name: "/compact" }],
+      skills: [{ name: "verify" }],
+      summary: { tools_total: 1, direct_tools: 1, mcp_proxy_tools: 1, skill_catalog: true, mcp_resource_bridge: true, deferred_bridge: false },
+      permission: { sandbox_status: { probe_status: "ready", backend: "seatbelt", backend_available: true, filesystem_isolated: true, network_isolated: true, deny_read_isolated: false, fail_closed: false, unavailable_action: "none" } },
+    },
+  };
+  diagnose.mockResolvedValueOnce({ ok: true, json: async () => healthyDoctorPayload });
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  expect(await screen.findByText("All checked components are healthy.")).toBeTruthy();
+
+  vi.mocked(sendClientCommand).mockClear();
+  diagnose.mockResolvedValueOnce({ ok: true, json: async () => healthyDoctorPayload });
+  act(() => useAppStore.setState({ isConnected: false, connectionPhase: "failed", connectionError: "WebSocket lost" }));
+  await waitFor(() => expect(screen.getByText("Connection failed")).toBeTruthy());
+  expect(screen.getByText("WebSocket lost")).toBeTruthy();
+  expect(sendClientCommand).not.toHaveBeenCalled();
+  expect(useAppStore.getState().draft).toBe("KEEP_DIAGNOSTICS_LOCALE_DRAFT");
 });

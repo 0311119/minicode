@@ -66,4 +66,75 @@ describe("Files controls to command menu to captured file tab", () => {
     expect(signal.aborted).toBe(true);
     expect(screen.queryByRole("dialog", { name: "在文件中查找" })).toBeNull();
   });
+
+  it("keeps the workspace search menu open during keyCode 229 and isComposing keys, then navigates on plain Enter", async () => {
+    vi.mocked(searchFileContent).mockImplementation(() => (async function* (): AsyncGenerator<FileContentSearchEvent> {
+      yield {
+        type: "match",
+        match: {
+          path: `${target.root}/src/one.ts`,
+          root: target.root,
+          relativePath: "src/one.ts",
+          line: 2,
+          column: 3,
+          preview: "候选 one",
+          matchRanges: [{ start: 0, end: 2 }],
+        },
+      };
+      yield {
+        type: "match",
+        match: {
+          path: `${target.root}/src/two.ts`,
+          root: target.root,
+          relativePath: "src/two.ts",
+          line: 4,
+          column: 5,
+          preview: "候选 two",
+          matchRanges: [{ start: 0, end: 2 }],
+        },
+      };
+      yield { type: "done", limited: false };
+    })());
+
+    act(() => useAppStore.getState().openWorkspaceSearch({ ...target, initialQuery: "候选" }));
+    render(<CommandPalette />);
+    const dialog = await screen.findByRole("dialog", { name: "在文件中查找" });
+    await screen.findByRole("option", { name: `${target.root}/src/one.ts:2` });
+    await screen.findByRole("option", { name: `${target.root}/src/two.ts:4` });
+    const input = screen.getByRole("combobox", { name: "在文件中查找" }) as HTMLInputElement;
+    const initialDescendant = input.getAttribute("aria-activedescendant");
+
+    for (const imeEvent of [
+      { key: "Enter", keyCode: 229 },
+      { key: "ArrowDown", keyCode: 229 },
+      { key: "Enter", keyCode: 229 },
+      { key: "ArrowDown", isComposing: true },
+      { key: "Enter", isComposing: true },
+      { key: "Escape", keyCode: 229 },
+      { key: "Escape", isComposing: true },
+    ]) {
+      fireEvent.keyDown(input, imeEvent);
+      expect(screen.getByRole("dialog", { name: "在文件中查找" })).toBe(dialog);
+      expect(useAppStore.getState().workspaceSearchTarget).not.toBeNull();
+      expect(useAppStore.getState().workspaceFileTabs).toEqual([]);
+      expect(input.getAttribute("aria-activedescendant")).toBe(initialDescendant);
+      expect(useFileContentSearchHistory.getState().groups).toEqual([]);
+      expect(useAppStore.getState().draft).toBe("keep draft");
+      expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved");
+    }
+
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "在文件中查找" })).toBeNull());
+    expect(useAppStore.getState().workspaceFileTabs[0]).toMatchObject({
+      owner,
+      path: "selected/src/two.ts",
+      workspaceRoot: target.root,
+      line: 4,
+      column: 5,
+      transient: true,
+    });
+    expect(useAppStore.getState().draft).toBe("keep draft");
+    expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved");
+  });
 });

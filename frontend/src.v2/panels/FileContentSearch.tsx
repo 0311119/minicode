@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ContextMenu } from "../components/ContextMenu";
 import { pickWorkspaceDirectory } from "../desktop/runtime";
 import { useI18n, type TranslationKey } from "../i18n";
@@ -15,6 +15,13 @@ import { FileContentChevronIcon, FileContentHistoryIcon, FileContentMatchIcon } 
 import { fileContentSearchDisplay, fileContentSearchHistoryKey, useFileContentSearchHistory,
   type FileContentSearchDisplay, type FileContentSearchResult } from "./file-content-search-state";
 import "./FileContentSearch.css";
+
+const isImeComposing = (event: ReactKeyboardEvent<HTMLElement>): boolean =>
+  event.nativeEvent.isComposing
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent.keyCode === 229
+  || event.key === "Process";
 
 const EMPTY_RESULT: FileContentSearchResult = { matches: [], loading: false, limited: false, error: null };
 const ERROR_MESSAGES = {
@@ -186,7 +193,7 @@ function FileContentSearchScope({ target, projectName, onNavigate }: { target: W
         aria-activedescendant={itemCount ? `${resultsId}-${selection}` : undefined}
         spellCheck={false} autoComplete="off" placeholder={t("files.search.title")} value={query}
         onChange={event => setQuery(event.target.value)} onKeyDown={event => {
-          if (event.nativeEvent.isComposing) return;
+          if (isImeComposing(event)) return;
           if (event.key === "ArrowDown" || event.key === "ArrowUp") {
             event.preventDefault();
             setActive(value => itemCount ? (value + (event.key === "ArrowDown" ? 1 : -1) + itemCount) % itemCount : 0);
@@ -205,7 +212,7 @@ function FileContentSearchScope({ target, projectName, onNavigate }: { target: W
           maxLength={256} spellCheck={false} autoComplete="off" value={fileMask}
           onChange={event => remember(historyKey, undefined, event.target.value, false)}
           onBlur={() => remember(historyKey, undefined, fileMask, true)} onKeyDown={event => {
-            if (event.nativeEvent.isComposing) return;
+            if (isImeComposing(event)) return;
             if (event.key === "Enter") {
               event.preventDefault(); event.stopPropagation(); remember(historyKey, undefined, fileMask, true); queryInput.current!.focus();
             } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {

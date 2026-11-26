@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useI18n, type Translate } from "../i18n";
 import { SelectMenu } from "../components/SelectMenu";
@@ -8,6 +8,13 @@ import {
   type AutomationScheduleDraft, type AutomationScheduleMode, type AutomationWeekday,
   type CustomFrequency, type CustomScheduleDraft,
 } from "../lib/automation-schedule";
+
+const isImeComposing = (event: ReactKeyboardEvent<HTMLElement>): boolean =>
+  event.nativeEvent.isComposing
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent.keyCode === 229
+  || event.key === "Process";
 
 const weekdayLabels = (tr: Translate) => [tr("星期一"), tr("星期二"), tr("星期三"), tr("星期四"), tr("星期五"), tr("星期六"), tr("星期日")];
 const frequencyOptions = (tr: Translate) => [
@@ -113,7 +120,18 @@ function AutomationRuleDialog({ initialValue, onClose, onSave }: { initialValue:
   const valid = Boolean(parseAutomationRRule(value));
   return createPortal(<div className="mc-dialog-backdrop automation-dialog-backdrop" role="presentation" onClick={onClose}>
     <div ref={ref} className="mc-dialog-panel automation-dialog automation-rule-dialog" role="dialog" aria-modal="true" aria-labelledby={id} aria-describedby={`${id}-description`} tabIndex={-1}
-      onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); } }}>
+      onClick={event => event.stopPropagation()} onKeyDown={event => {
+        if (event.key !== "Escape") return;
+        if (isImeComposing(event)) {
+          event.stopPropagation();
+          return;
+        }
+        if (!event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+      }}>
       <div className="automation-dialog-heading"><h2 id={id}>{tr("编辑计划规则")}</h2><p id={`${id}-description`}>{tr("使用 RRULE 定义自定义计划")}</p></div>
       <div className="automation-dialog-section"><label className="automation-rrule-label" htmlFor={`${id}-rrule`}>RRULE</label>
       <textarea id={`${id}-rrule`} className="automation-rrule" value={value} onChange={event => setValue(event.target.value)} rows={5} spellCheck={false}

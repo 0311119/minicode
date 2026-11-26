@@ -55,6 +55,16 @@ const highlightMatch = (label: string, query: string): React.ReactNode => {
   );
 };
 
+function isImeComposing(event: ReactKeyboardEvent<HTMLElement>): boolean {
+  return (
+    event.nativeEvent.isComposing
+    || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+    || event.keyCode === 229
+    || event.nativeEvent.keyCode === 229
+    || event.key === "Process"
+  );
+}
+
 function CommandMenuSurface({ label, close, onKeyDown, children }: {
   label: string;
   close: () => void;
@@ -65,9 +75,17 @@ function CommandMenuSurface({ label, close, onKeyDown, children }: {
   return <div className="overlay-backdrop unified-search-backdrop" onClick={close}>
     <div ref={dialogRef} className="modal-content command-palette-surface unified-search-dialog" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
       onClick={event => event.stopPropagation()} onKeyDown={event => {
-        if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
-          event.preventDefault(); event.stopPropagation(); close();
-          return;
+        if (event.key === "Escape") {
+          if (isImeComposing(event)) {
+            event.stopPropagation();
+            return;
+          }
+          if (!event.defaultPrevented) {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+            return;
+          }
         }
         onKeyDown?.(event);
       }}>
