@@ -30,6 +30,7 @@ export type CommonServerEventType =
   | "mcp.progress"
   // Scheduler
   | "scheduler.list"
+  | "scheduler.changed"
   | "scheduler.heartbeat.renderer_state.request"
   // Session / control plane
   | "session.restored"
@@ -352,6 +353,10 @@ export interface SchedulerListEvent {
   request_id?: string;
   tasks?: { id: string; name: string; prompt: string; schedule: string; execution_workspace_root?: string | null; projectless_base?: string | null; provider?: string | null; model?: string | null; reasoning_effort?: string | null; timezone?: string; isolation?: "worktree" | "workspace"; conversation_id?: string; kind?: "cron" | "heartbeat"; notification_policy?: "failed_runs_only" | null; permission_mode: string; enabled: boolean; last_run_at?: string | null; next_run_at?: string | null; created_at?: string; workspace_root?: string; last_run_id?: string | null; last_run_status?: string | null; last_error?: string | null }[];
   runs?: { id: string; task_id: string; scheduled_at: string; started_at?: string; finished_at?: string | null; status: string; conversation_id?: string; workspace_root?: string; execution_workspace_root?: string | null; result_summary?: string; error?: string; message_id?: string; completion_notification?: CompletionNotification | null }[];
+}
+
+export interface SchedulerChangedEvent {
+  type: "scheduler.changed";
 }
 
 export interface HeartbeatRendererStateRequestEvent {

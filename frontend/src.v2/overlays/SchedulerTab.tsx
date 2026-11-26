@@ -10,7 +10,7 @@ import { showConfirm } from "./DialogService";
 import { SelectMenu } from "../components/SelectMenu";
 import { reportCommandFailure } from "./commandFeedback";
 import { workspaceRootsEqual } from "../lib/workspace-path";
-import { openAutomations, useAutomationSettingsIntent, useThreadAutomationEditors, type ThreadAutomationEditor } from "../lib/automations-navigation";
+import { openAutomations, subscribeSchedulerChanges, useAutomationSettingsIntent, useThreadAutomationEditors, type ThreadAutomationEditor } from "../lib/automations-navigation";
 import type { ScheduledTaskEntry, ScheduledTaskRunEntry } from "../stores/types";
 import { ThreadAutomationPanel } from "./ThreadAutomationPanel";
 import { formatScheduledTimestamp, parseAutomationRRule } from "../lib/automation-schedule";
@@ -210,6 +210,18 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
     });
     return () => { cancelled = true; };
   }, [active, conversationId, workingDirectory, isConnected, refreshVersion, settingsIntent]);
+
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const connectedRef = useRef(isConnected);
+  connectedRef.current = isConnected;
+  const settingsIntentRef = useRef(Boolean(settingsIntent));
+  settingsIntentRef.current = Boolean(settingsIntent);
+  useEffect(() => subscribeSchedulerChanges(() => {
+    if (activeRef.current && connectedRef.current && settingsIntentRef.current) {
+      setRefreshVersion((version) => version + 1);
+    }
+  }), []);
 
   const addTask = async () => {
     const name = newTaskName.trim();

@@ -272,24 +272,92 @@ class AppBootstrap:
         invalidate_status_cache()
         await self.ws_manager.broadcast_event(AgentEvent("skills/changed", {}))
 
+    async def _scoped_scheduler_workspace_root(self, session: Any) -> str:
+        lifecycle = getattr(session, "session_lifecycle", None)
+        if lifecycle is None:
+            return ""
+        current_getter = getattr(lifecycle, "current_workspace_root", None)
+        mounted = current_getter() if callable(current_getter) else None
+        if mounted is not None:
+            return str(mounted).strip()
+
+        active_id = str(getattr(session, "active_conversation_id", "") or "").strip()
+        if not active_id:
+            return ""
+
+        workspace_context = getattr(lifecycle, "workspace_context", None)
+        session_mounted = (
+            getattr(workspace_context, "root_path", None)
+            if workspace_context is not None
+            else getattr(lifecycle, "workspace_root", None)
+        )
+        if session_mounted is None or str(session_mounted).startswith("file:"):
+            return ""
+
+        repository = getattr(session, "conversation_repo", None)
+        target = repository.get_conversation_summary(active_id) if repository is not None else None
+        if target is None or not getattr(target, "git_isolated", False):
+            return ""
+
+        root_for_conv = getattr(lifecycle, "workspace_root_for_conversation", None)
+        directory = root_for_conv(target) if callable(root_for_conv) else None
+        if directory is None:
+            return ""
+
+        try:
+            resolved_mounted = Path(session_mounted).expanduser().resolve()
+            project_id = str(getattr(target, "project_id", "") or "").strip()
+            if project_id and not project_id.startswith("file:"):
+                if Path(project_id).expanduser().resolve() == resolved_mounted:
+                    return str(resolved_mounted)
+            from backend.services.workspace_service import main_worktree_root
+
+            target_dir = Path(directory).expanduser()
+            same_repo = await asyncio.to_thread(
+                lambda: main_worktree_root(target_dir) == main_worktree_root(resolved_mounted)
+            )
+            return str(resolved_mounted) if same_repo else ""
+        except (OSError, RuntimeError, ValueError):
+            return ""
+
     async def _broadcast_scheduled_task_state(self) -> None:
         if self.task_scheduler is None:
             return
+        from contextlib import nullcontext
+
+        from backend.agent.message import AgentEvent
+        from backend.services.scheduler_service import list_scheduled_tasks
+
         sessions = list(getattr(self.ws_manager, "_sessions", {}).values())
         for session in sessions:
             if not session.is_connected:
                 continue
             try:
-                workspace_root = str(session.session_lifecycle.current_workspace_root() or "")
-                payload = {
-                    "type": "scheduler.list",
-                    "tasks": self.task_scheduler.list_tasks(workspace_root=workspace_root),
-                    "runs": self.task_scheduler.list_runs(workspace_root=workspace_root),
-                    "conversation_id": str(getattr(session, "active_conversation_id", "") or ""),
-                    "workspace_root": workspace_root,
-                }
-                await session.send_payload(payload, log_context="scheduler.list")
-                await session.send_conversation_list()
+                outbox = getattr(session, "event_outbox", None)
+                command_scope = (
+                    outbox.bind_client_command("", "")
+                    if outbox is not None and hasattr(outbox, "bind_client_command")
+                    else nullcontext()
+                )
+                with command_scope:
+                    await session.send_event(AgentEvent("scheduler.changed", {}))
+                    active_conversation_id = str(getattr(session, "active_conversation_id", "") or "").strip()
+                    workspace_root = await self._scoped_scheduler_workspace_root(session)
+                    if workspace_root and active_conversation_id:
+                        snapshot = list_scheduled_tasks(
+                            self.task_scheduler,
+                            workspace_root=workspace_root,
+                            target_conversation_id=active_conversation_id,
+                        )
+                        payload = {
+                            "type": "scheduler.list",
+                            "tasks": snapshot.tasks,
+                            "runs": snapshot.runs,
+                            "conversation_id": active_conversation_id,
+                            "workspace_root": workspace_root,
+                        }
+                        await session.send_payload(payload, log_context="scheduler.list")
+                    await session.send_conversation_list()
             except Exception:
                 logger.debug("Failed to broadcast scheduler update", exc_info=True)
 

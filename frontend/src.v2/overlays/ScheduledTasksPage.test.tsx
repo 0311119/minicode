@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import type { ScheduledTaskEntry, ScheduledTaskRunEntry } from "../stores/types";
 import { closeAutomations, getAutomationsPageState, openAutomations, toggleAutomationsSidebar } from "../lib/automations-navigation";
+import { handlePeripheralEvent } from "../chat/peripheralEvents";
+import type { ServerEvent } from "../protocol/events";
 import { ScheduledTasksPage } from "./ScheduledTasksPage";
 
 const mocks = vi.hoisted(() => ({ send: vi.fn(), toast: vi.fn(), confirm: vi.fn(), preferences: vi.fn() }));
@@ -377,5 +379,164 @@ describe("ScheduledTasksPage local navigation and editor chain", () => {
       model: "model-two",
       reasoning_effort: "medium",
     });
+  });
+
+  it("refreshes open global details from scheduler.changed across empty-root broadcasts, foreign owners, failures, cancellations, paging, and reconnect without polluting active workspace fences", async () => {
+    let globalTasks: ScheduledTaskEntry[] = [task("A", "C:/A", "chat-A"), task("B", "C:/B", "chat-B", false)];
+    let globalRuns: ScheduledTaskRunEntry[] = [];
+    let olderLoaded = false;
+
+    mocks.send.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "scheduler.list") {
+        return ack("scheduler.list", { tasks: globalTasks, runs: globalRuns });
+      }
+      if (command.type === "scheduler.run_now") {
+        globalRuns = [{
+          id: "live-run-1",
+          task_id: "A",
+          status: "running",
+          scheduled_at: "2026-11-26T03:44:38Z",
+          started_at: "2026-11-26T03:44:38Z",
+          finished_at: null,
+          conversation_id: "run-chat-live-1",
+          workspace_root: "C:/A",
+          result_summary: "",
+        }, ...globalRuns];
+        return ack("scheduler.run_now", { task_id: "A" });
+      }
+      if (command.type === "scheduler.history") {
+        olderLoaded = true;
+        return ack("scheduler.history", {
+          runs: [{
+            id: "older-paged-run",
+            task_id: "A",
+            status: "completed",
+            scheduled_at: "2026-11-25T01:00:00Z",
+            started_at: "2026-11-25T01:00:00Z",
+            finished_at: "2026-11-25T01:00:02Z",
+            conversation_id: "run-chat-older",
+            workspace_root: "C:/A",
+            result_summary: "Older paged A result",
+          }],
+          next_offset: 2,
+          has_more: false,
+        });
+      }
+      return ack(String(command.type), {});
+    });
+
+    const view = await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /A task/ }));
+    const rowA = screen.getByRole("button", { name: /A task/ }).closest("[role=listitem]")!;
+    fireEvent.click(within(rowA as HTMLElement).getByRole("button", { name: "已安排任务操作" }));
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "立即运行" })); });
+
+    // 1) Acceptance receipt transitions detail row to running before completion arrives.
+    const history = () => screen.getByRole("region", { name: "运行历史" });
+    expect(within(history()).getByText("running")).toBeTruthy();
+    expect(history().querySelector('[data-run-status="running"]')).toBeTruthy();
+
+    // Load an older paginated history page and ensure it survives live updates.
+    await act(async () => { fireEvent.click(within(history()).getByRole("button", { name: "显示更多运行记录" })); });
+    expect(olderLoaded).toBe(true);
+    expect(within(history()).getByText("Older paged A result")).toBeTruthy();
+
+    // 2) Empty-workspace / foreign scoped scheduler.list broadcasts remain fenced out, while scheduler.changed refreshes open detail to completed without leaving or sending scheduler.update.
+    globalRuns = globalRuns.map(run => run.id === "live-run-1"
+      ? { ...run, status: "completed", finished_at: "2026-11-26T03:44:39Z", result_summary: "R46 scheduled result" }
+      : run);
+    act(() => {
+      handlePeripheralEvent({ type: "scheduler.list", conversation_id: "chat-A", workspace_root: "", tasks: [], runs: [] } as ServerEvent);
+      handlePeripheralEvent({ type: "scheduler.list", conversation_id: "other-chat", workspace_root: "C:/other", tasks: [], runs: [] } as ServerEvent);
+    });
+    expect(useAppStore.getState().scheduledTasks).toEqual(tasksA);
+    expect(within(history()).getByText("running")).toBeTruthy();
+
+    await act(async () => {
+      handlePeripheralEvent({ type: "scheduler.changed" } as ServerEvent);
+    });
+    expect(within(history()).getByText("R46 scheduled result")).toBeTruthy();
+    expect(history().querySelector('[data-run-status="completed"]')).toBeTruthy();
+    expect(within(history()).getByText("Older paged A result")).toBeTruthy();
+    expect(mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.update")).toHaveLength(0);
+
+    // 3) Switching active chat to owner B keeps A's open global detail updating on failed and cancelled runs while B's scoped store remains isolated.
+    act(() => {
+      useAppStore.setState({ conversationId: "chat-B", workingDirectory: "C:/B", scheduledTasks: tasksB, scheduledTaskRuns: [] });
+    });
+    globalRuns = [{
+      id: "live-run-fail",
+      task_id: "A",
+      status: "failed",
+      scheduled_at: "2026-11-26T03:45:00Z",
+      started_at: "2026-11-26T03:45:00Z",
+      finished_at: "2026-11-26T03:45:01Z",
+      conversation_id: "run-chat-fail",
+      workspace_root: "C:/A",
+      result_summary: "",
+      error: "Real failure exit 2",
+    }, ...globalRuns];
+    await act(async () => {
+      handlePeripheralEvent({ type: "scheduler.changed" } as ServerEvent);
+    });
+    expect(within(history()).getByText("failed: Real failure exit 2")).toBeTruthy();
+    expect(history().querySelector('[data-run-status="failed"]')).toBeTruthy();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "chat-B", workingDirectory: "C:/B", scheduledTasks: tasksB, scheduledTaskRuns: [] });
+
+    globalRuns = [{
+      id: "live-run-cancel",
+      task_id: "A",
+      status: "cancelled",
+      scheduled_at: "2026-11-26T03:46:00Z",
+      started_at: "2026-11-26T03:46:00Z",
+      finished_at: "2026-11-26T03:46:01Z",
+      conversation_id: "run-chat-cancel",
+      workspace_root: "C:/A",
+      result_summary: "",
+    }, ...globalRuns];
+    await act(async () => {
+      handlePeripheralEvent({ type: "scheduler.changed" } as ServerEvent);
+    });
+    expect(within(history()).getByText("cancelled")).toBeTruthy();
+    expect(history().querySelector('[data-run-status="cancelled"]')).toBeTruthy();
+
+    // 4) Hidden page defers global reads on scheduler.changed, then reopening or reconnecting (cold recovery) fetches fresh terminal state.
+    const listCountBeforeHide = mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.list").length;
+    await act(async () => { view.rerender(<ScheduledTasksPage active={false} />); });
+    globalRuns = [{
+      id: "live-run-hidden",
+      task_id: "A",
+      status: "completed",
+      scheduled_at: "2026-11-26T03:47:00Z",
+      started_at: "2026-11-26T03:47:00Z",
+      finished_at: "2026-11-26T03:47:01Z",
+      conversation_id: "run-chat-hidden",
+      workspace_root: "C:/A",
+      result_summary: "Recovered after reopen",
+    }, ...globalRuns];
+    await act(async () => { handlePeripheralEvent({ type: "scheduler.changed" } as ServerEvent); });
+    expect(mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.list")).toHaveLength(listCountBeforeHide);
+
+    await act(async () => { view.rerender(<ScheduledTasksPage active />); });
+    expect(within(history()).getByText("Recovered after reopen")).toBeTruthy();
+
+    // Disconnect -> changed ignored while offline -> reconnect reloads latest run summary.
+    act(() => { useAppStore.setState({ isConnected: false }); });
+    const countOffline = mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.list").length;
+    await act(async () => { handlePeripheralEvent({ type: "scheduler.changed" } as ServerEvent); });
+    expect(mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.list")).toHaveLength(countOffline);
+    globalRuns = [{
+      id: "live-run-reconnect",
+      task_id: "A",
+      status: "completed",
+      scheduled_at: "2026-11-26T03:48:00Z",
+      started_at: "2026-11-26T03:48:00Z",
+      finished_at: "2026-11-26T03:48:01Z",
+      conversation_id: "run-chat-reconnect",
+      workspace_root: "C:/A",
+      result_summary: "Reconnect recovered A result",
+    }, ...globalRuns];
+    await act(async () => { useAppStore.setState({ isConnected: true }); });
+    expect(within(history()).getByText("Reconnect recovered A result")).toBeTruthy();
   });
 });

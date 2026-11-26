@@ -7,7 +7,7 @@ import { useAppStore } from "../stores";
 import type { ScheduledTaskEntry, ScheduledTaskRunEntry } from "../stores/types";
 import { commandResultSucceeded, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import {
-  closeAutomations, removeThreadAutomationEditor, saveThreadAutomationEditor, useAutomationsPageState, useAutomationSettingsIntent, useThreadAutomationEditors,
+  closeAutomations, removeThreadAutomationEditor, saveThreadAutomationEditor, subscribeSchedulerChanges, useAutomationsPageState, useAutomationSettingsIntent, useThreadAutomationEditors,
   type ThreadAutomationEditor, type ThreadAutomationOwner,
 } from "../lib/automations-navigation";
 import { formatScheduledTimestamp, readAutomationSchedule, readCustomSchedule } from "../lib/automation-schedule";
@@ -46,8 +46,6 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
   const conversationId = useAppStore(state => state.conversationId);
   const workingDirectory = useAppStore(state => state.workingDirectory);
   const permissionMode = useAppStore(state => state.permissionMode);
-  const inventory = useAppStore(state => state.scheduledTasks);
-  const runInventory = useAppStore(state => state.scheduledTaskRuns);
   const isConnected = useAppStore(state => state.isConnected);
   const sidebarWidth = useAppStore(state => state.leftSidebarExpandedWidth);
   const threadEditors = useThreadAutomationEditors();
@@ -58,7 +56,7 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
       workspaceRoot: conversation.executionCwd || conversation.worktreePath || conversation.workspaceRoot || workingDirectory };
   }, [conversations, conversationId, workingDirectory, permissionMode]);
   const [rows, setRows] = useState<ScheduledTaskRow[]>([]);
-  const [runs, setRuns] = useState(runInventory);
+  const [runs, setRuns] = useState<ScheduledTaskRunEntry[]>([]);
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -90,15 +88,13 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
     return () => { cancelled = true; };
   }, [active, isConnected, reload, tr]);
 
-  const previousInventory = useRef(inventory);
-  useEffect(() => {
-    if (inventory === previousInventory.current) return;
-    previousInventory.current = inventory;
-    setReload(version => version + 1);
-  }, [inventory]);
-  useEffect(() => {
-    setRuns(previous => [...new Map([...previous, ...runInventory].map(run => [run.id, run])).values()]);
-  }, [runInventory]);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const connectedRef = useRef(isConnected);
+  connectedRef.current = isConnected;
+  useEffect(() => subscribeSchedulerChanges(() => {
+    if (activeRef.current && connectedRef.current) setReload(version => version + 1);
+  }), []);
 
   useEffect(() => {
     setRows(previous => previous.map(row => {
@@ -189,8 +185,8 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
     <main className="scheduled-tasks-main" aria-label={tr("定时任务")}>
       {!selectedId && <div className="scheduled-tasks-welcome"><span className="scheduled-tasks-clock" aria-hidden="true">🕗</span><h2>{tr("安排任务")}</h2><p>{tr("MiniCode 可以帮你处理持续性任务，让你不必亲自动手。")}</p><button type="button" className="scheduled-create-button" disabled={!canCreate} title={canCreate ? undefined : tr("请先打开项目任务。")} onClick={createTask}>{tr("新建任务")}</button></div>}
       {editors.filter(entry => !entry.creating).map(({ editor }) => {
-        const currentTask = threadEditors.find(item => item.task?.id === editor.task?.id)?.task
-          ?? rows.find(row => row.task.id === editor.task?.id)?.task
+        const currentTask = rows.find(row => row.task.id === editor.task?.id)?.task
+          ?? threadEditors.find(item => item.task?.id === editor.task?.id)?.task
           ?? editor.task!;
         return <div className="scheduled-task-detail" key={editor.id} hidden={selectedId !== editor.task?.id}>
           <ThreadAutomationPanel editor={{ ...editor, task: currentTask }} inSettings active={active && selectedId === editor.task?.id}
@@ -261,8 +257,8 @@ function ScheduledTaskHistory({ task, owner, recentRuns, active }: {
   const invalidTimezone = formattedRuns.find(item => item.formatted.invalidTimezone)?.formatted.invalidTimezone ?? null;
   return <section className="scheduled-task-history" aria-label={tr("运行历史")}>
     {invalidTimezone && <p className="scheduled-task-note" role="status">{tr("任务时区“{timezone}”无效，已按本地时间显示运行历史。", { timezone: invalidTimezone })}</p>}
-    {formattedRuns.map(({ run, timestamp, formatted }) => <button type="button" key={run.id} disabled={!run.conversation_id} onClick={() => { closeAutomations(); useAppStore.getState().requestConversationSwitch(run.conversation_id!); }}>
-      <span>{run.result_summary || run.status}</span><time dateTime={timestamp}>{formatted.text}</time>
+    {formattedRuns.map(({ run, timestamp, formatted }) => <button type="button" key={run.id} data-run-status={run.status} disabled={!run.conversation_id} onClick={() => { closeAutomations(); useAppStore.getState().requestConversationSwitch(run.conversation_id!); }}>
+      <span>{run.result_summary || (run.status === "failed" && run.error ? `${run.status}: ${run.error}` : run.status)}</span><time dateTime={timestamp}>{formatted.text}</time>
     </button>)}
     {active && (!page || page.has_more) && <button type="button" className="scheduled-history-more" disabled={loading} onClick={() => { void loadMore(); }}>{loading ? tr("正在读取…") : tr("显示更多运行记录")}</button>}
     {error && <p role="alert">{error}</p>}

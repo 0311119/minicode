@@ -1377,7 +1377,7 @@ const PERIPHERAL_EVENT_TYPES = new Set<string>([
   "workspace.project_index.invalidated",
   "terminal.created", "terminal.killed", "terminal.exit", "terminal.list",
   "terminal.snapshot", "mcp_status", "mcp.oauth.login.completed", "env.list", "git.pr_status",
-  "scheduler.list", "background.started", "background.stalled",
+  "scheduler.list", "scheduler.changed", "background.started", "background.stalled",
   "background.completed",
 ]);
 const COMMAND_RESULT_EVENT_TYPES = new Set<string>(["command.result"]);

@@ -75,3 +75,12 @@ export const closeThreadAutomationEditor = (id: string) => publish(editors.map(e
 export const removeThreadAutomationEditor = (id: string) => publish(editors.filter(editor => editor.id !== id));
 export const renameThreadAutomationEditor = (id: string, title: string) => publish(editors.map(editor => editor.id === id ? { ...editor, title } : editor));
 export const saveThreadAutomationEditor = (id: string, task: ScheduledTaskEntry) => publish(editors.map(editor => editor.id === id ? { ...editor, task } : editor));
+
+const schedulerChangeListeners = new Set<() => void>();
+export const publishSchedulerChange = () => {
+  schedulerChangeListeners.forEach(listener => listener());
+};
+export const subscribeSchedulerChanges = (listener: () => void) => {
+  schedulerChangeListeners.add(listener);
+  return () => { schedulerChangeListeners.delete(listener); };
+};

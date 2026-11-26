@@ -141,6 +141,7 @@ ServerEventType = Literal[
     "git.pr_status",
     # Scheduler
     "scheduler.list",
+    "scheduler.changed",
     "scheduler.heartbeat.renderer_state.request",
     # Checkpoints
     "checkpoint.created",

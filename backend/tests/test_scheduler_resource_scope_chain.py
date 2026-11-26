@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from itertools import count
+from pathlib import Path
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +12,7 @@ from starlette.websockets import WebSocketState
 
 from backend.agent.message import UserCommand
 from backend.artifact.store import ArtifactStore
+from backend.bootstrap.app import AppBootstrap
 from backend.config import AppConfig, LLMSettings, PermissionSettings
 from backend.conversations.repository import ConversationRepository
 from backend.permissions.checker import PermissionChecker
@@ -19,6 +22,7 @@ from backend.tools.registry import ToolRegistry
 from backend.ws.command_scope import resolve_command_scope
 from backend.ws.handler import WebSocketSession
 from backend.ws.handlers import mcp as handlers
+from backend.ws.manager import WebSocketManager
 
 
 class Socket:
@@ -367,3 +371,331 @@ async def test_conversation_delete_stops_cancellable_scheduler_claim_and_preserv
     finally:
         stuck_release.set()
         await case.scheduler.destroy_for_conversation(conv2.id)
+
+
+def _init_git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "commit", "--allow-empty", "-m", "init"], cwd=path, check=True, capture_output=True, text=True)
+    return path.resolve()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_on_change_broadcasts_global_invalidation_and_worktree_safe_scoped_snapshots(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", tmp_path / "scheduled_tasks.json")
+    repo_a = _init_git_repo(tmp_path / "project-a")
+    repo_b = _init_git_repo(tmp_path / "project-b")
+    worktree_a = tmp_path / "worktrees" / "wt-a"
+    subprocess.run(["git", "-C", str(repo_a), "worktree", "add", "-b", "wt-a", str(worktree_a)],
+                   check=True, capture_output=True, text=True)
+    worktree_a = worktree_a.resolve()
+
+    repository = ConversationRepository(tmp_path / "conversations")
+    conv_a = repository.create_conversation(conversation_id="conv_sched_a", workspace_root=str(repo_a))
+    conv_b = repository.create_conversation(conversation_id="conv_sched_b", workspace_root=str(repo_b))
+
+    manager = WebSocketManager()
+    bootstrap = AppBootstrap(
+        build_tool_registry=lambda: ToolRegistry(),
+        create_session_llm=lambda *_args, **_kwargs: None,
+        ws_manager=manager,
+        on_mcp_status_change=lambda *_args, **_kwargs: asyncio.sleep(0),
+    )
+    scheduler = TaskScheduler()
+    bootstrap.task_scheduler = scheduler
+    monkeypatch.setattr(handlers, "_get_scheduler", lambda _session: scheduler)
+
+    scheduled_count = 0
+    completed_count = 0
+    broadcasts_settled = asyncio.Event()
+    broadcasts_settled.set()
+
+    def tracked_on_change():
+        nonlocal scheduled_count
+        scheduled_count += 1
+        broadcasts_settled.clear()
+
+        async def _run():
+            nonlocal completed_count
+            try:
+                await bootstrap._broadcast_scheduled_task_state()
+            finally:
+                completed_count += 1
+                if completed_count >= scheduled_count:
+                    broadcasts_settled.set()
+
+        return _run()
+
+    scheduler.set_on_change(tracked_on_change)
+
+    created_sessions: list[WebSocketSession] = []
+
+    def make_session(session_id: str, conversation_id: str | None, mounted_root: Path | None):
+        socket = Socket()
+        root_for_checker = mounted_root or tmp_path
+        session = WebSocketSession(
+            session_id=session_id,
+            websocket=socket,
+            llm=None,
+            artifact_store=ArtifactStore(storage_dir=tmp_path / f"artifacts-{session_id}"),
+            tool_registry=ToolRegistry(),
+            permission_checker=PermissionChecker(PermissionSettings(), root_for_checker),
+            config=AppConfig(llm=LLMSettings(api_key="fixture", model="test-model")),
+            mcp_manager=None,
+            ws_manager=manager,
+        )
+        session.conversation_repo = repository
+        session.active_conversation_id = conversation_id
+        session.session_lifecycle.workspace_root = mounted_root
+        manager._sessions[session_id] = session
+        created_sessions.append(session)
+        return session, socket
+
+    session_a, socket_a = make_session("sess-a", conv_a.id, repo_a)
+    session_b, socket_b = make_session("sess-b", conv_b.id, repo_b)
+    session_c, socket_c = make_session("sess-c", None, None)
+
+    cmd_seq = count()
+
+    async def dispatch_cmd(host: WebSocketSession, transport: Socket, command_type: str, **fields):
+        cid = f"sched-cmd-{next(cmd_seq)}"
+        cmd = UserCommand.from_ws_message({"type": command_type, "client_command_id": cid, **fields})
+        assert await host.command_dispatcher._dispatch_client_command(cmd, host.connection_generation)
+        await host.event_outbox.drain_delivery()
+        receipt = next(m for m in transport.messages if m.get("type") == "command.result" and m.get("client_command_id") == cid)
+        return receipt, cid
+
+    try:
+        task_b = scheduler.add_task("Task B", "Inspect B", "0 10 * * *", workspace_root=str(repo_b), conversation_id=conv_b.id, kind="heartbeat")
+        task_a = scheduler.add_task("Task A", "Inspect A", "0 9 * * *", workspace_root=str(repo_a), conversation_id=conv_a.id, kind="heartbeat")
+        await asyncio.wait_for(broadcasts_settled.wait(), timeout=2)
+
+        phase_gate = asyncio.Event()
+        hold_run = False
+        next_outcome: dict[str, str] = {"status": "completed", "summary": "R46 scheduled result", "error": ""}
+
+        async def on_fire(t, r):
+            # Simulate first-run worktree creation rebinding while session_a keeps repo_a mounted.
+            if repository.get_conversation(conv_a.id).worktree_path != str(worktree_a):
+                repository.update_workspace_binding(
+                    conv_a.id,
+                    workspace_root=str(worktree_a),
+                    git_branch="wt-a",
+                    worktree_path=str(worktree_a),
+                    git_isolated=True,
+                )
+            if r.start_receipt is not None and not r.start_receipt.done():
+                r.start_receipt.set_result({"status": "started", "turn_id": r.id})
+            if hold_run:
+                await phase_gate.wait()
+            return {
+                "status": next_outcome["status"],
+                "workspace_root": str(repo_a),
+                "execution_workspace_root": str(worktree_a),
+                "conversation_id": conv_a.id,
+                "summary": next_outcome["summary"],
+                "error": next_outcome["error"],
+            }
+
+        scheduler._on_fire = on_fire
+        scheduler.set_heartbeat_gate(lambda t, manual=False: None)
+
+        # 1) run_now receipt distinguishes running acceptance from completion, then completed reaches global & scoped A without empty root.
+        for sock in (socket_a, socket_b, socket_c):
+            sock.messages.clear()
+        hold_run = True
+        phase_gate.clear()
+        run_receipt, _ = await dispatch_cmd(session_a, socket_a, "scheduler.run_now", task_id=task_a.id, owner_conversation_id=conv_a.id, workspace_root=str(repo_a))
+        assert run_receipt["level"] == "info"
+        assert session_a.session_lifecycle.current_workspace_root() is None  # mounted repo_a != worktree_a
+
+        global_running, _ = await dispatch_cmd(session_a, socket_a, "scheduler.list", scheduler_scope="global")
+        running_a = next(r for r in global_running["data"]["runs"] if r["task_id"] == task_a.id)
+        assert running_a["status"] in {"pending", "running"} and running_a["finished_at"] is None
+
+        phase_gate.set()
+        worker_a = scheduler._run_tasks[running_a["id"]]
+        await asyncio.wait_for(worker_a, timeout=2)
+        await asyncio.sleep(0)
+        await asyncio.wait_for(broadcasts_settled.wait(), timeout=2)
+        for sess in created_sessions:
+            await sess.event_outbox.drain_delivery()
+
+        for sock in (socket_a, socket_b, socket_c):
+            changed = [m for m in sock.messages if m.get("type") == "scheduler.changed"]
+            assert changed, f"expected scheduler.changed on {sock}"
+            assert all(not m.get("client_command_id") for m in changed)
+
+        assert not [m for m in socket_c.messages if m.get("type") == "scheduler.list"], "no-workspace session must never receive empty scheduler.list"
+        assert not [m for m in socket_a.messages if m.get("type") == "scheduler.list" and m.get("workspace_root") == ""]
+
+        unsolicited_a = [m for m in socket_a.messages if m.get("type") == "scheduler.list" and not m.get("client_command_id")]
+        assert unsolicited_a[-1]["workspace_root"] == str(repo_a)
+        assert unsolicited_a[-1]["conversation_id"] == conv_a.id
+        completed_a = next(r for r in unsolicited_a[-1]["runs"] if r["id"] == running_a["id"])
+        assert completed_a["status"] == "completed" and completed_a["result_summary"] == "R46 scheduled result"
+
+        unsolicited_b = [m for m in socket_b.messages if m.get("type") == "scheduler.list" and not m.get("client_command_id")]
+        assert all(m["workspace_root"] == str(repo_b) and [t["id"] for t in m["tasks"]] == [task_b.id] and m["runs"] == [] for m in unsolicited_b)
+
+        global_done, _ = await dispatch_cmd(session_a, socket_a, "scheduler.list", scheduler_scope="global")
+        global_run_done = next(r for r in global_done["data"]["runs"] if r["id"] == running_a["id"])
+        assert global_run_done["status"] == "completed" and global_run_done["result_summary"] == "R46 scheduled result"
+
+        # 2) Failed run end-state reaches both global invalidation and scoped A without empty-root or cross-owner leakage.
+        for sock in (socket_a, socket_b, socket_c):
+            sock.messages.clear()
+        hold_run = False
+        next_outcome = {"status": "failed", "summary": "", "error": "Real failure exit 2"}
+        run_fail = scheduler.run_now(task_a.id, workspace_root=str(repo_a))
+        assert run_fail is not None
+        await asyncio.wait_for(scheduler._run_tasks[run_fail.id], timeout=2)
+        await asyncio.sleep(0)
+        await asyncio.wait_for(broadcasts_settled.wait(), timeout=2)
+        for sess in created_sessions:
+            await sess.event_outbox.drain_delivery()
+
+        assert any(m.get("type") == "scheduler.changed" for m in socket_a.messages)
+        assert not [m for m in socket_c.messages if m.get("type") == "scheduler.list"]
+        unsolicited_a_fail = [m for m in socket_a.messages if m.get("type") == "scheduler.list" and not m.get("client_command_id")]
+        failed_row = next(r for r in unsolicited_a_fail[-1]["runs"] if r["id"] == run_fail.id)
+        assert failed_row["status"] == "failed" and failed_row["error"] == "Real failure exit 2"
+
+        # 3) Cancelled run end-state broadcasts scheduler.changed and scoped cancellation without empty root.
+        for sock in (socket_a, socket_b, socket_c):
+            sock.messages.clear()
+        hold_run = True
+        phase_gate.clear()
+        run_cancel = scheduler.run_now(task_a.id, workspace_root=str(repo_a))
+        assert run_cancel is not None
+        cancel_worker = scheduler._run_tasks[run_cancel.id]
+        await asyncio.wait_for(run_cancel.start_receipt, timeout=2)
+        assert scheduler.cancel_run(run_cancel.id, workspace_root=str(repo_a)) is True
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(cancel_worker, timeout=2)
+        await asyncio.sleep(0)
+        await asyncio.wait_for(broadcasts_settled.wait(), timeout=2)
+        for sess in created_sessions:
+            await sess.event_outbox.drain_delivery()
+
+        assert any(m.get("type") == "scheduler.changed" for m in socket_a.messages)
+        unsolicited_a_cancel = [m for m in socket_a.messages if m.get("type") == "scheduler.list" and not m.get("client_command_id")]
+        cancelled_row = next(r for r in unsolicited_a_cancel[-1]["runs"] if r["id"] == run_cancel.id)
+        assert cancelled_row["status"] == "cancelled"
+
+        # 4) Cross-project mismatch safety: session_b mounted on repo_b pointing to A's worktree conversation must NEVER receive repo_b scheduler.list labeled for A.
+        conv_mismatch = repository.create_conversation(
+            conversation_id="conv_sched_mismatch",
+            workspace_root=str(repo_a),
+            worktree_path=str(worktree_a),
+            git_isolated=True,
+        )
+        session_b.active_conversation_id = conv_mismatch.id
+        assert await bootstrap._scoped_scheduler_workspace_root(session_b) == ""
+
+        # 5) Cold recovery control: a fresh TaskScheduler + fresh session preserves terminal runs and summaries.
+        restored = TaskScheduler()
+        monkeypatch.setattr(handlers, "_get_scheduler", lambda _session: restored)
+        cold_session, cold_socket = make_session("sess-cold", None, None)
+        cold_global, _ = await dispatch_cmd(cold_session, cold_socket, "scheduler.list", scheduler_scope="global")
+        by_id = {r["id"]: r for r in cold_global["data"]["runs"]}
+        assert by_id[running_a["id"]]["status"] == "completed" and by_id[running_a["id"]]["result_summary"] == "R46 scheduled result"
+        assert by_id[run_fail.id]["status"] == "failed" and by_id[run_fail.id]["error"] == "Real failure exit 2"
+        assert by_id[run_cancel.id]["status"] == "cancelled"
+        cold_hist, _ = await dispatch_cmd(cold_session, cold_socket, "scheduler.history", scheduler_scope="global", task_workspace_root=str(repo_a), task_id=task_a.id)
+        assert {r["id"] for r in cold_hist["data"]["runs"]} == {running_a["id"], run_fail.id, run_cancel.id}
+    finally:
+        phase_gate.set()
+        for worker in list(scheduler._run_tasks.values()):
+            if not worker.done():
+                worker.cancel()
+        if scheduler._run_tasks:
+            await asyncio.gather(*scheduler._run_tasks.values(), return_exceptions=True)
+        for sess in created_sessions:
+            await drain_commands(sess)
+            await sess.run_manager.shutdown_notification_wakes()
+            sess.run_manager.close_durable_queue()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_on_change_includes_main_root_heartbeat_when_session_mounted_on_existing_worktree(tmp_path, monkeypatch):
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", tmp_path / "scheduled_tasks.json")
+    repo_main = _init_git_repo(tmp_path / "repo-main")
+    wt_existing = tmp_path / "worktrees" / "wt-existing"
+    subprocess.run(["git", "-C", str(repo_main), "worktree", "add", "-b", "wt-existing", str(wt_existing)],
+                   check=True, capture_output=True, text=True)
+    wt_existing = wt_existing.resolve()
+
+    repository = ConversationRepository(tmp_path / "conversations")
+    conv_wt = repository.create_conversation(
+        conversation_id="conv_existing_wt",
+        workspace_root=str(wt_existing),
+        execution_cwd=str(wt_existing),
+        worktree_path=str(wt_existing),
+        git_isolated=True,
+    )
+    manager = WebSocketManager()
+    bootstrap = AppBootstrap(
+        build_tool_registry=lambda: ToolRegistry(),
+        create_session_llm=lambda *_args, **_kwargs: None,
+        ws_manager=manager,
+        on_mcp_status_change=lambda *_args, **_kwargs: asyncio.sleep(0),
+    )
+    scheduler = TaskScheduler()
+    bootstrap.task_scheduler = scheduler
+    socket = Socket()
+    session = WebSocketSession(
+        session_id="sess-existing-wt",
+        websocket=socket,
+        llm=None,
+        artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts-wt"),
+        tool_registry=ToolRegistry(),
+        permission_checker=PermissionChecker(PermissionSettings(), wt_existing),
+        config=AppConfig(llm=LLMSettings(api_key="fixture", model="test-model")),
+        mcp_manager=None,
+        ws_manager=manager,
+    )
+    session.conversation_repo = repository
+    session.active_conversation_id = conv_wt.id
+    session.session_lifecycle.workspace_root = wt_existing
+    manager._sessions[session.session_id] = session
+
+    try:
+        # Heartbeat task lives on repo_main while session runs inside wt_existing.
+        task = scheduler.add_task("Main root heartbeat", "Check existing worktree", "0 9 * * *",
+                                  workspace_root=str(repo_main), conversation_id=conv_wt.id, kind="heartbeat")
+
+        async def on_fire(_t, _r):
+            return {
+                "status": "completed",
+                "workspace_root": str(repo_main),
+                "execution_workspace_root": str(wt_existing),
+                "conversation_id": conv_wt.id,
+                "summary": "Existing worktree completed",
+                "error": "",
+            }
+
+        scheduler._on_fire = on_fire
+        scheduler.set_heartbeat_gate(lambda t, manual=False: None)
+
+        run = scheduler.run_now(task.id, workspace_root=str(repo_main))
+        assert run is not None
+        await asyncio.wait_for(scheduler._run_tasks[run.id], timeout=2)
+        socket.messages.clear()
+        await bootstrap._broadcast_scheduled_task_state()
+        await session.event_outbox.drain_delivery()
+
+        assert any(m.get("type") == "scheduler.changed" for m in socket.messages)
+        snapshots = [m for m in socket.messages if m.get("type") == "scheduler.list"]
+        assert len(snapshots) == 1
+        assert snapshots[0]["workspace_root"] == str(wt_existing)
+        assert snapshots[0]["conversation_id"] == conv_wt.id
+        assert [t["id"] for t in snapshots[0]["tasks"]] == [task.id]
+        assert any(r["id"] == run.id and r["status"] == "completed" and r["result_summary"] == "Existing worktree completed"
+                   for r in snapshots[0]["runs"])
+    finally:
+        await drain_commands(session)
+        await session.run_manager.shutdown_notification_wakes()
+        session.run_manager.close_durable_queue()

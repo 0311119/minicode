@@ -260,6 +260,7 @@ export type {
   McpLifecycleEvent,
   McpProgressEvent,
   SchedulerListEvent,
+  SchedulerChangedEvent,
   HeartbeatRendererStateRequestEvent,
   SkillsListEvent,
   SkillsMarketplaceListEvent,
@@ -430,6 +431,7 @@ export interface UntypedServerEvent {
     | "diff.git_revert_file"
     | "diff.git_revert_all"
     | "scheduler.list"
+    | "scheduler.changed"
     | "scheduler.heartbeat.renderer_state.request"
     | "workspace.recent.list"
     | "workspace.imported"
@@ -733,6 +735,7 @@ import type {
   McpLifecycleEvent,
   McpProgressEvent,
   SchedulerListEvent,
+  SchedulerChangedEvent,
   HeartbeatRendererStateRequestEvent,
   SkillsListEvent,
   SkillsMarketplaceListEvent,
@@ -831,6 +834,7 @@ type ServerEventPayload =
   | PermissionModeUpdatedEvent
   | PermissionRulesUpdatedEvent
   | SchedulerListEvent
+  | SchedulerChangedEvent
   | HeartbeatRendererStateRequestEvent
   | FileChangedEvent
   | WorkspaceProjectIndexInvalidatedEvent
@@ -1240,6 +1244,7 @@ export const SERVER_EVENT_TYPES: ReadonlySet<ServerEventType> = new Set<ServerEv
   "mcp.progress",
   "scheduler.heartbeat.renderer_state.request",
   "scheduler.list",
+  "scheduler.changed",
   "session.restored",
   "session.replay",
   "session.synced",
