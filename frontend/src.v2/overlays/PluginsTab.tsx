@@ -512,7 +512,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
 
   const busy = Boolean(activeOperation) || loading;
   const q = (search ?? query).trim().toLocaleLowerCase();
-  const filteredPlugins = useMemo(() => plugins.filter((plugin) => !q || `${plugin.name} ${plugin.displayName} ${plugin.description}`.toLocaleLowerCase().includes(q)), [plugins, q]);
+  const filteredPlugins = useMemo(() => plugins.filter((plugin) => !q || `${plugin.id || ""} ${plugin.name} ${plugin.displayName || ""} ${plugin.description || ""}`.toLocaleLowerCase().includes(q)), [plugins, q]);
   const installedPluginIds = useMemo(() => new Set(plugins.map(plugin => plugin.id || plugin.name)), [plugins]);
   const directorySources = useMemo(() => marketplaces.filter(source => (source.directory ?? "personal") === directory), [marketplaces, directory]);
   const directoryTabs = useMemo<readonly ("public" | "personal")[]>(() => {

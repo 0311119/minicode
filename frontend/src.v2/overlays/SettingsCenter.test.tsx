@@ -3070,4 +3070,37 @@ describe("SettingsCenter search IME Escape and narrow layout", () => {
     fireEvent.change(searchbox, { target: { value: "" } });
     expect(nav.getAttribute("data-search-active")).toBeNull();
   });
+
+  it("applies integrationSearch when openSettings navigates to plugins and clears pending search afterward", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/plugins/marketplaces")) return Response.json({ marketplaces: [] });
+      if (url.includes("/api/plugins")) {
+        return Response.json({
+          plugins_enabled: true,
+          plugins: [
+            { id: "target@external-claude", name: "Target", description: "Imported plugin", path: "/p/target", enabled: true },
+            { id: "other@external-claude", name: "Other", description: "Other plugin", path: "/p/other", enabled: true },
+          ],
+        });
+      }
+      return Response.json({});
+    });
+    try {
+      act(() => { useAppStore.setState({ settingsOpen: true, settingsTab: "import" }); });
+      render(<SettingsCenter />);
+      act(() => { openSettings("plugins", { integrationSearch: "target@external-claude" }); });
+
+      const searchInput = await screen.findByRole("textbox", { name: "搜索插件" }) as HTMLInputElement;
+      expect(searchInput.value).toBe("target@external-claude");
+      await waitFor(() => expect(screen.getByText("Target")).toBeTruthy());
+      expect(screen.queryByText("Other")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
+      expect(searchInput.value).toBe("");
+      await waitFor(() => expect(screen.getByText("Other")).toBeTruthy());
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
 });

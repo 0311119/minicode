@@ -13,13 +13,14 @@ import "./ProjectDialog.css";
 import "./ImportSettingsTab.css";
 import { projectOwnsWorkspace, projectWorkspaceRoots } from "../lib/project-registry";
 import { openManagedSettingsTarget } from "../desktop/runtime";
+import { openSettings } from "../lib/settings-navigation";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import { ImportProviderIcon } from "./ImportProviderIcon";
 import { captureExtensionSettingsOwner, extensionSettingsOwnerMatches, publishExtensionSettingsChange } from "../lib/extension-settings-events";
 
 type ItemType = "sessions" | "projects" | "instructions" | "settings" | "skills" | "plugins" | "mcp" | "agents" | "hooks" | "commands" | "memory";
 type Item = { id: string; provider_id: string; item_type: ItemType; title: string; source_path: string; target_path: string; workspace_root: string; supported: boolean; reason: string };
-type ImportResult = Item & { status: "success" | "skipped" | "unsupported" | "error"; message: string };
+type ImportResult = Item & { status: "success" | "skipped" | "unsupported" | "error"; message: string; conversation_id?: string; plugin_id?: string; message_count?: number; source_name?: string; project_name?: string };
 type ImportOutcome = { results: ImportResult[]; setup_errors?: string[]; workspace_root?: string };
 type ImportReceipt = ImportOutcome & { history: History & { workspace_root: string } };
 type ImportProgress = ImportOutcome & { id: string | null; detection_id?: string; status: "running" | "success" | "error" | "unchanged"; items: Item[]; error?: string };
@@ -38,6 +39,7 @@ const EN = {
   syncDescription: "Applies to all connected sources and projects", syncFutureHint: "Changes apply to future syncs. Content already imported stays in MiniCode", syncSaveError: "Couldn’t save sync preferences. Try again", syncShowAll: "Show all categories", syncShowAllDetail: "Choose what to sync when new categories become available", syncAllCategories: "Sync all categories", syncAllCategoriesDetail: "Include categories detected now and in the future", syncEmptyHint: "Select at least one category. To stop syncing, turn off “Keep imports in sync”.", syncCommandHint: "Imported as skills",
   issuesSummary: "{count} items couldn't be imported", issuesExpand: "View details",
   history: "Import history", automatic: "Automatic sync", viewMore: "View more", noneSelected: "No content selected", categories: { sessions: "Chat sessions", projects: "Projects", instructions: "Instructions", settings: "Settings", skills: "Skills", plugins: "Plugins", mcp: "MCP servers", agents: "Agents", hooks: "Hooks", commands: "Commands", memory: "Memory" },
+  openChat: "Open chat", openNamedChat: "Open {title}", openUntitledChat: "Open untitled chat", openItem: "Open {item}", openInSkills: "Open in Skills", openMcpSettings: "Open MCP settings", openPlugin: "Open plugin", openFile: "Open file", reviewHooks: "Manage imported hooks", openHooksSettings: "Open hooks settings",
   status: { success: "Imported", skipped: "Skipped", unsupported: "Unsupported", error: "Failed" },
 };
 const ZH: typeof EN = {
@@ -51,6 +53,7 @@ const ZH: typeof EN = {
   syncDescription: "应用于所有已连接的来源和项目", syncFutureHint: "更改适用于之后的同步。已导入的内容会保留在 MiniCode 中", syncSaveError: "无法保存同步偏好设置，请重试", syncShowAll: "显示全部类别", syncShowAllDetail: "选择新增类别可用时要同步的内容", syncAllCategories: "同步全部类别", syncAllCategoriesDetail: "包含当前与未来检测到的全部类别", syncEmptyHint: "请至少选择一个类别。如需停止同步，请关闭“保持导入同步”。", syncCommandHint: "将作为技能导入",
   issuesSummary: "检测到 {count} 项无法导入的内容", issuesExpand: "查看详情",
   history: "导入历史", automatic: "自动同步", viewMore: "查看更多", noneSelected: "未选择内容", categories: { sessions: "聊天会话", projects: "项目", instructions: "指令", settings: "设置", skills: "技能", plugins: "插件", mcp: "MCP 服务", agents: "Agent", hooks: "Hook", commands: "命令", memory: "记忆" },
+  openChat: "打开聊天", openNamedChat: "打开 {title}", openUntitledChat: "打开未命名聊天", openItem: "打开 {item}", openInSkills: "在技能中打开", openMcpSettings: "打开 MCP 设置", openPlugin: "打开插件", openFile: "打开文件", reviewHooks: "管理已导入的 Hook", openHooksSettings: "打开 Hook 设置",
   status: { success: "已导入", skipped: "已跳过", unsupported: "不支持", error: "导入失败" },
 };
 
@@ -137,7 +140,10 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const [syncError, setSyncError] = useState("");
   const [customize, setCustomize] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
+  const [historyOpenError, setHistoryOpenError] = useState("");
   const sequence = useRef(0);
+  const progressRef = useRef(progress);
+  progressRef.current = progress;
   const activeOwnedDetection = ownedDetection
     && ownedDetection.rootsKey === rootsKey
     && extensionSettingsOwnerMatches(ownedDetection.backendOwner)
@@ -189,6 +195,7 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
     if (!active) return;
     setSelection(null);
     setError("");
+    setHistoryOpenError("");
     void load();
     return () => { sequence.current++; };
   }, [active, rootsKey]);
@@ -250,12 +257,72 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const detectionIssues = Array.isArray(detection?.issues) ? detection.issues : [];
   const detectedProviders = stateProviders.filter(provider => detectionItems.some(item => item.provider_id === provider.id));
   const connected = Array.isArray(state?.connected_provider_ids) && state.connected_provider_ids.length > 0;
+  const consumeResult = (targetProgress: ImportProgress) => {
+    const matchesCurrent = progressRef.current === targetProgress;
+    setProgress(current => (current === targetProgress ? null : current));
+    if (matchesCurrent) {
+      const currentState = useAppStore.getState();
+      if (currentState.settingsOpen) currentState.toggleSettings();
+    }
+  };
+  const openImportedConversation = (targetConversationId: string) => {
+    const currentState = useAppStore.getState();
+    currentState.requestConversationSwitch(targetConversationId);
+    if (currentState.settingsOpen) useAppStore.setState({ settingsOpen: false });
+  };
+  const openHistoryFileTarget = async (history: History, result: ImportResult) => {
+    const owner = useAppStore.getState().workingDirectory || result.workspace_root || history.workspace_root || "";
+    setHistoryOpenError("");
+    try {
+      await openManagedSettingsTarget({ kind: "import-item", importId: history.id, itemId: result.id, workspaceRoot: owner });
+    } catch (reason) {
+      setHistoryOpenError(reason instanceof Error ? reason.message : String(reason));
+    }
+  };
+  const renderHistoryItemAction = (history: History, result: ImportResult) => {
+    if (result.status !== "success") return null;
+    if (result.item_type === "sessions") {
+      const targetConversationId = result.conversation_id?.trim();
+      if (!targetConversationId) return null;
+      return <button type="button" className="settings-action-button"
+        aria-label={result.title ? text.openNamedChat.replace("{title}", result.title) : text.openUntitledChat}
+        onClick={() => openImportedConversation(targetConversationId)}>{text.openChat}</button>;
+    }
+    if (result.item_type === "skills") {
+      const targetName = result.target_path ? shortSourceName(result.target_path).split("/").pop() || "" : "";
+      const skillQuery = (targetName || result.title).trim();
+      if (!skillQuery) return null;
+      return <button type="button" className="settings-action-button"
+        aria-label={text.openItem.replace("{item}", result.title || skillQuery)}
+        onClick={() => openSettings("skills", { integrationSearch: skillQuery })}>{text.openInSkills}</button>;
+    }
+    if (result.item_type === "mcp") {
+      const serverName = result.title?.trim();
+      if (!serverName) return null;
+      return <button type="button" className="settings-action-button"
+        aria-label={text.openItem.replace("{item}", serverName)}
+        onClick={() => openSettings("connectors", { integrationSearch: serverName })}>{text.openMcpSettings}</button>;
+    }
+    if (result.item_type === "plugins") {
+      const pluginQuery = (result.plugin_id || result.title)?.trim();
+      if (!pluginQuery) return null;
+      return <button type="button" className="settings-action-button"
+        aria-label={text.openItem.replace("{item}", result.title || pluginQuery)}
+        onClick={() => openSettings("plugins", { integrationSearch: pluginQuery })}>{text.openPlugin}</button>;
+    }
+    if (IMPORTED_HISTORY_FILE_TYPES.includes(result.item_type) && result.target_path?.trim()) {
+      return <button type="button" className="settings-action-button"
+        aria-label={text.openItem.replace("{item}", result.title || shortSourceName(result.target_path))}
+        onClick={() => { void openHistoryFileTarget(history, result); }}>{text.openFile}</button>;
+    }
+    return null;
+  };
   const closeSelection = () => {
     setSelection(null);
     void load();
   };
   const selectionDialog = <ImportSelectionDialog key={detection?.detection_id || "detecting"} text={text} providers={detectedProviders} preselectedProvider={selection?.provider} detection={detection} loading={loading} error={error} busy={importing || Boolean(state?.running_import)} onClose={closeSelection} onRetry={() => void load()} onImport={apply} />;
-  const resultDialog = active && progress && <ImportedFilesDialog text={text} progress={progress} onClose={() => { setProgress(null); void load(); }} />;
+  const resultDialog = active && progress && <ImportedFilesDialog text={text} progress={progress} onClose={() => { setProgress(null); void load(); }} onConsumeResult={consumeResult} />;
   if (variant === "general-row") {
     const busy = importing || Boolean(state?.running_import);
     const hasImports = detectionItems.some(item => item.supported);
@@ -325,17 +392,29 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
               <span>{Object.entries(text.status).map(([status, label]) => { const count = results.filter(result => result.status === status).length; return count ? `${label}：${count}` : ""; }).filter(Boolean).join(" · ")}</span>
             </summary>
             <div className="settings-import-history-items">
-              {results.map((result, index) => <p key={`${result.id}:${index}`}>
-                <strong>{text.status[result.status]} · {result.title}</strong>
-                <br />
-                <span>{result.message || shortSourceName(result.target_path)}</span>
-              </p>)}
+              {results.map((result, index) => {
+                const action = renderHistoryItemAction(history, result);
+                return <div key={`${result.id}:${index}`} className="settings-import-history-item">
+                  <div className="settings-import-history-item-copy">
+                    <strong>{text.status[result.status]} · {result.title}</strong>
+                    <br />
+                    <span>{result.message || shortSourceName(result.target_path)}</span>
+                  </div>
+                  {action}
+                </div>;
+              })}
+              {itemType === "hooks" && results.some(result => result.status === "success") && (
+                <div className="settings-import-history-footer">
+                  <span>{text.reviewHooks}</span>
+                  <button type="button" className="settings-action-button" onClick={() => openSettings("hooks")}>{text.openHooksSettings}</button>
+                </div>
+              )}
             </div>
           </details>)}
           {history.setup_errors?.map((message, index) => <p key={`setup-${index}`} role="alert">{message}</p>)}
         </div>
       </details>;
-    })}</div>{!showAllHistory && stateHistory.length > 3 && <button type="button" className="settings-action-button" onClick={() => setShowAllHistory(true)}>{text.viewMore}</button>}</section>}
+    })}</div>{historyOpenError && <p className="settings-import-error" role="alert">{historyOpenError}</p>}{!showAllHistory && stateHistory.length > 3 && <button type="button" className="settings-action-button" onClick={() => setShowAllHistory(true)}>{text.viewMore}</button>}</section>}
     {active && selection && selectionDialog}
     {resultDialog}
     {active && customize && syncState && <SyncSelectionDialog text={text} itemTypes={Array.isArray(state?.item_types) ? state.item_types : []} selected={syncItemTypes} initialAllCategories={syncState.sync_all_categories ?? false} busy={syncSaving} error={syncError} onChange={() => setSyncError("")} onClose={() => setCustomize(false)} onSave={(types, all) => void saveSync(syncState.enabled, types, all)} />}
@@ -415,8 +494,9 @@ function ImportSelectionDialog({ text, providers, preselectedProvider, detection
 }
 
 const IMPORTED_FILE_TYPES: ItemType[] = ["instructions", "settings", "mcp", "agents", "hooks", "commands"];
+const IMPORTED_HISTORY_FILE_TYPES: ItemType[] = ["instructions", "settings", "agents", "commands"];
 
-function ImportedFilesDialog({ text, progress, onClose }: { text: typeof EN; progress: ImportProgress; onClose: () => void }) {
+function ImportedFilesDialog({ text, progress, onClose, onConsumeResult }: { text: typeof EN; progress: ImportProgress; onClose: () => void; onConsumeResult: (target: ImportProgress) => void }) {
   const dialog = useFocusTrap(true);
   const content = useRef<HTMLDivElement>(null);
   const [showScroll, setShowScroll] = useState(false);
@@ -429,15 +509,16 @@ function ImportedFilesDialog({ text, progress, onClose }: { text: typeof EN; pro
   const updateScroll = () => { const element = content.current!; setShowScroll(element.scrollHeight - element.scrollTop - element.clientHeight > 8); };
   const openImportedFile = async (item: ImportResult) => {
     const owner = progress.workspace_root ?? useAppStore.getState().workingDirectory;
+    const targetProgress = progress;
     setOpenError("");
     try {
       const opened = await openManagedSettingsTarget({ kind: "import-item", importId: progress.id!, itemId: item.id, workspaceRoot: owner });
-      if (opened && dialog.current) {
-        onClose();
-        const state = useAppStore.getState();
-        if (state.settingsOpen) state.toggleSettings();
+      if (opened) {
+        onConsumeResult(targetProgress);
       }
-    } catch (reason) { setOpenError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) {
+      if (dialog.current) setOpenError(reason instanceof Error ? reason.message : String(reason));
+    }
   };
   useEffect(() => {
     const frame = requestAnimationFrame(updateScroll);

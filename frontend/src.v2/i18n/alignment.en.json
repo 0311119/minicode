@@ -78,5 +78,6 @@
   "确定放弃 {v0} 的此修改块吗？此操作无法撤销。": "Discard this hunk in {v0}? This cannot be undone.",
   "存在合并冲突": "Merge conflict",
   "此文件存在未解决的合并冲突，请先解决冲突后再暂存或取消暂存。": "File has merge conflicts. Resolve conflicts before staging or unstaging.",
-  "请先解决合并冲突后再执行全部操作": "Resolve merge conflicts before running bulk actions"
+  "请先解决合并冲突后再执行全部操作": "Resolve merge conflicts before running bulk actions",
+  "尚无运行记录": "No runs yet"
 }

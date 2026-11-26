@@ -612,6 +612,8 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
               path: normalizedPath,
               preview: target?.preview,
               ...(target?.exact || /[/\\]/.test(path) ? { exact: true } : {}),
+              ...(target?.workspaceOwner ? { workspaceOwner: target.workspaceOwner } : {}),
+              ...(target?.retryOnError ? { retryOnError: true } : {}),
               ...(line ? { line } : {}),
               ...(column ? { column } : {}),
               ...(target?.endLine ? { endLine: target.endLine, endColumn: target.endColumn } : {}),

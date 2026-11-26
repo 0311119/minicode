@@ -1237,8 +1237,18 @@ export const openManagedSettingsTarget = (request: ManagedSettingsTarget) => {
       const { translateApp } = await import("../i18n");
       throw new Error(translateApp("工作区已切换，请返回原工作区后打开配置文件。"));
     }
-    registeredSettingsEditorRoutes.set(registeredSettingsEditorKey(result.path, owner), { session_id: sessionId!, conversation_id: "" });
-    state.openEditorFile(result.path, undefined, { exact: true, preview: false });
+    const registeredOwner: WorkspaceRequestOwner | undefined = sessionId
+      ? { session_id: sessionId, conversation_id: "" }
+      : undefined;
+    if (registeredOwner) {
+      registeredSettingsEditorRoutes.set(registeredSettingsEditorKey(result.path, owner), registeredOwner);
+    }
+    state.openEditorFile(result.path, undefined, {
+      exact: true,
+      preview: false,
+      retryOnError: true,
+      ...(registeredOwner ? { workspaceOwner: registeredOwner } : {}),
+    });
     if (useAppStore.getState().settingsOpen) useAppStore.setState({ settingsOpen: false });
     return true as const;
   })();

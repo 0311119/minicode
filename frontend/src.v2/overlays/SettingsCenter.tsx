@@ -11,7 +11,7 @@ import { LeftSidebarResizeHandle, useLeftSidebarResize } from "../shell/useLeftS
 import { XmarkCircleFill } from "../lib/codex-source-icons";
 import { runtime } from "../desktop/runtime";
 import { openDictationProviderSettings } from "../lib/dictation-preferences";
-import { openModelsAccounts } from "../lib/settings-navigation";
+import { openModelsAccounts, consumePendingIntegrationSearch } from "../lib/settings-navigation";
 import { pushToast } from "./ToastContainer";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { useEscapeKey } from "../hooks/useFocusTrap";
@@ -139,6 +139,22 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const [integrationSearch, setIntegrationSearch] = useState("");
   const integrationSearchInput = useRef<HTMLInputElement>(null);
   const integrationTabsRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const applyPendingSearch = (explicit?: string) => {
+      const pending = consumePendingIntegrationSearch();
+      const next = explicit ?? pending;
+      if (next === null || next === undefined) return;
+      setSearchTarget(null);
+      setIntegrationSearch(next);
+    };
+    applyPendingSearch();
+    const onSetIntegrationSearch = (event: Event) => {
+      const detail = (event as CustomEvent<{ search?: string }>).detail;
+      applyPendingSearch(detail?.search);
+    };
+    window.addEventListener("settings:set-integration-search", onSetIntegrationSearch);
+    return () => window.removeEventListener("settings:set-integration-search", onSetIntegrationSearch);
+  }, [settingsOpen, activeTab]);
   const [licensesOpen, setLicensesOpen] = useState(false);
   const generalBeforeLicenses = useRef(0);
   const openLicenses = useCallback(() => { generalBeforeLicenses.current = contentRef.current?.scrollTop || 0; setLicensesOpen(true); }, []);

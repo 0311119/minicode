@@ -119,7 +119,8 @@ def add_scheduled_task(scheduler: Any, data: dict[str, Any], *, workspace_root: 
     except (ValueError, RuntimeError) as exc:
         raise SchedulerServiceError(str(exc)) from exc
     snapshot = list_scheduled_tasks(scheduler, workspace_root=workspace_root)
-    return SchedulerTaskMutationResult(snapshot.tasks, snapshot.runs, task.to_dict())
+    record = next((item for item in snapshot.tasks if item["id"] == task.id), task.to_dict())
+    return SchedulerTaskMutationResult(snapshot.tasks, snapshot.runs, record)
 
 
 def update_scheduled_task(scheduler: Any, data: dict[str, Any], *, workspace_root: str | None) -> SchedulerTaskMutationResult:

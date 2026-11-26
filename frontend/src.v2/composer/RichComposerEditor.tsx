@@ -159,9 +159,18 @@ function plugins(placeholder: () => string, plainTextMode: boolean, editorHistor
   ];
 }
 
-function convertMode(view: EditorView, plainTextMode: boolean, referenceMentions: boolean) {
+function convertMode(
+  view: EditorView,
+  plainTextMode: boolean,
+  referenceMentions: boolean,
+  preservedRichDocument?: RichComposerDocument["document"],
+) {
   const value = serializeComposerDocument(view.state.doc, !plainTextMode);
-  const document = plainTextMode ? literalComposerDocument(value, referenceMentions) : parseComposerMarkdown(value, referenceMentions);
+  const document = plainTextMode
+    ? literalComposerDocument(value, referenceMentions)
+    : preservedRichDocument
+      ? schema.nodeFromJSON(preservedRichDocument)
+      : parseComposerMarkdown(value, referenceMentions);
   const transaction = view.state.tr;
   // Converting to plain text retains the code body in history while adding literal fences.
   if (plainTextMode) {
@@ -193,6 +202,8 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
   const committedDocument = useRef(props.document);
   const composing = useRef(false);
   const plainTextMode = useRef(props.plainTextMode);
+  const sourceRichRef = useRef<{ markdown: string; document: RichComposerDocument["document"] } | null>(null);
+  const modeConvertingRef = useRef(false);
   const editorHistory = useRef<Plugin>();
   const compositionEndTimer = useRef<ReturnType<typeof setTimeout>>();
   const referenceViews = useRef(new Map<HTMLElement, { id: number; reference: InlineComposerReference }>());
@@ -205,7 +216,12 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
       end: markdownOffset(view.state.doc, view.state.selection.to, plainTextMode.current), composing: composing.current };
   };
   const publishDocument = () => {
-    const document = { ...richDocumentState(viewRef.current!.state.doc, plainTextMode.current), selection: readSelection() };
+    const view = viewRef.current!;
+    const preservedRich = plainTextMode.current
+      && sourceRichRef.current?.markdown === serializeComposerDocument(view.state.doc, true)
+      ? sourceRichRef.current.document
+      : undefined;
+    const document = { ...richDocumentState(view.state.doc, plainTextMode.current, preservedRich), selection: readSelection() };
     committed.current = document.markdown;
     committedDocument.current = document;
     latest.current.onChange(document.markdown, readSelection(), document);
@@ -215,6 +231,9 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
     if (view.composing || composing.current) return;
     // Empty drafts omit their document in the store; that echo is not a replace.
     if (current.value !== committed.current || current.document && current.document.document !== committedDocument.current?.document) {
+      sourceRichRef.current = plainTextMode.current && current.document?.plainTextMode && current.document.sourceRichDocument && current.document.markdown === current.value
+        ? { markdown: current.document.markdown, document: current.document.sourceRichDocument }
+        : null;
       const document = restoreComposerDocument(current.value, current.document, plainTextMode.current, current.referenceMentions);
       const selection = current.document?.selection;
       view.updateState(EditorState.create({ schema, doc: document,
@@ -226,14 +245,37 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
     }
     if (current.plainTextMode !== plainTextMode.current) {
       const selection = readSelection();
+      const referenceMentions = current.referenceMentions !== false;
+      const currentPlainMarkdown = plainTextMode.current ? serializeComposerDocument(view.state.doc, true) : "";
+      const preservedRichDocument = !current.plainTextMode
+        ? (sourceRichRef.current?.markdown === currentPlainMarkdown
+          ? sourceRichRef.current.document
+          : current.document?.plainTextMode && current.document.markdown === currentPlainMarkdown
+            ? current.document.sourceRichDocument
+            : undefined)
+        : undefined;
+      if (current.plainTextMode) {
+        const plainDraft = literalComposerDocument(serializeComposerDocument(view.state.doc, false), referenceMentions);
+        sourceRichRef.current = {
+          markdown: serializeComposerDocument(plainDraft, true),
+          document: view.state.doc.toJSON(),
+        };
+      } else {
+        sourceRichRef.current = null;
+      }
       view.updateState(view.state.reconfigure({ plugins: plugins(() => latest.current.placeholder, current.plainTextMode, editorHistory.current!) }));
-      const transaction = convertMode(view, current.plainTextMode, current.referenceMentions !== false);
+      const transaction = convertMode(view, current.plainTextMode, referenceMentions, preservedRichDocument);
       plainTextMode.current = current.plainTextMode;
       transaction.setSelection(TextSelection.between(
         transaction.doc.resolve(documentPosition(transaction.doc, selection.start, plainTextMode.current)),
         transaction.doc.resolve(documentPosition(transaction.doc, selection.end, plainTextMode.current))));
-      view.dispatch(transaction);
-      if (!transaction.docChanged) publishDocument();
+      modeConvertingRef.current = true;
+      try {
+        view.dispatch(transaction);
+        if (!transaction.docChanged) publishDocument();
+      } finally {
+        modeConvertingRef.current = false;
+      }
     }
     const references = current.references ?? [];
     const removed = new Set(previousReferences.current.map(composerReferenceKey));
@@ -301,6 +343,9 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
   }), []);
   useLayoutEffect(() => {
     let disposed = false;
+    sourceRichRef.current = props.plainTextMode && props.document?.plainTextMode && props.document.sourceRichDocument && props.document.markdown === props.value
+      ? { markdown: props.document.markdown, document: props.document.sourceRichDocument }
+      : null;
     const initial = restoreComposerDocument(props.value, props.document, props.plainTextMode, props.referenceMentions);
     const initialSelection = TextSelection.between(initial.resolve(documentPosition(initial, props.initialSelection.start, props.plainTextMode)),
       initial.resolve(documentPosition(initial, props.initialSelection.end, props.plainTextMode)));
@@ -314,6 +359,9 @@ export const RichComposerEditor = forwardRef<ComposerInputHandle, Props>((props,
         "data-plain": String(props.plainTextMode),
         class: "composer-textarea composer-rich-text ProseMirror", spellcheck: "true" },
       dispatchTransaction(transaction) {
+        if (!modeConvertingRef.current && transaction.docChanged) {
+          sourceRichRef.current = null;
+        }
         view.updateState(view.state.apply(transaction));
         if (transaction.docChanged) publishDocument();
         else if (transaction.selectionSet) latest.current.onSelectionChange(committed.current, readSelection());

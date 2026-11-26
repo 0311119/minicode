@@ -110,7 +110,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
       writeLS(LS.editorReviewKept, JSON.stringify(agentEditReviewKept));
       return { agentEditReviewKept };
     }),
-    openEditorTab: (path, { activate = true, preview = false } = {}) =>
+    openEditorTab: (path, { activate = true, preview = false, workspaceOwner, retryOnError = false } = {}) =>
       set((s) => {
         const normalizedPath = normalizeEditorPath(path, s.workingDirectory);
         const existing = s.editorTabs.find((t) => editorPathsEqual(t.path, normalizedPath, s.workingDirectory));
@@ -120,14 +120,47 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           activeEditorOpenRequestId: null,
         } : {};
         if (existing) {
+          const hasUnsavedEdits = existing.content !== existing.original
+            || Boolean(existing.draftRestored)
+            || Boolean(existing.draftRestorePending);
+          if (retryOnError && !existing.loading && Boolean(existing.error) && !hasUnsavedEdits) {
+            return {
+              ...selection,
+              editorTabs: s.editorTabs.map((tab) => (
+                tab === existing
+                  ? {
+                      ...tab,
+                      loading: true,
+                      error: null,
+                      recoveryPending: false,
+                      workspaceOwner: workspaceOwner ?? tab.workspaceOwner,
+                      lastActivated: activate ? Date.now() : tab.lastActivated,
+                      preview: preview && tab.preview,
+                    }
+                  : tab
+              )),
+            };
+          }
           if (!existing.externalChanged || !isPreviewableMediaPath(normalizedPath)) {
-            return { ...selection, editorTabs: s.editorTabs.map((tab) => tab === existing ? { ...tab, lastActivated: activate ? Date.now() : tab.lastActivated, preview: preview && tab.preview } : tab) };
+            return {
+              ...selection,
+              editorTabs: s.editorTabs.map((tab) => (
+                tab === existing
+                  ? {
+                      ...tab,
+                      ...(workspaceOwner ? { workspaceOwner } : {}),
+                      lastActivated: activate ? Date.now() : tab.lastActivated,
+                      preview: preview && tab.preview,
+                    }
+                  : tab
+              )),
+            };
           }
           return {
             ...selection,
             editorTabs: s.editorTabs.map((tab) => (
               editorPathsEqual(tab.path, existing.path, s.workingDirectory)
-                ? { ...tab, externalChanged: false }
+                ? { ...tab, ...(workspaceOwner ? { workspaceOwner } : {}), externalChanged: false }
                 : tab
             )),
           };
@@ -144,6 +177,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           loadWarning: null,
           sizeBytes: undefined,
           readOnly: false,
+          ...(workspaceOwner ? { workspaceOwner } : {}),
           preview: preview && s.workbenchPreferences.previewTabs,
           lastActivated: activate ? Date.now() : 0,
         };

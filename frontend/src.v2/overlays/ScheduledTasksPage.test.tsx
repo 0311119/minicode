@@ -568,4 +568,122 @@ describe("ScheduledTasksPage local navigation and editor chain", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "搜索定时任务" }), { target: { value: "does-not-match" } });
     expect(screen.getByText("没有匹配的定时任务").getAttribute("role")).toBe("status");
   });
+
+  it("keeps a paused task with future remaining runs out of Completed even after manual run_now", async () => {
+    const pausedFuture: ScheduledTaskEntry = {
+      ...task("paused-future", "C:/A", "", false),
+      kind: "cron",
+      name: "Future COUNT=2 Task",
+      schedule: "DTSTART;TZID=America/New_York:20990101T090000\nRRULE:FREQ=MONTHLY;COUNT=2;BYMONTHDAY=1",
+      last_run_at: "2026-11-26T00:00:00Z",
+      next_run_at: null,
+      schedule_exhausted: false,
+    };
+    const legacyPaused: ScheduledTaskEntry = {
+      ...task("legacy-paused", "C:/A", "", false),
+      kind: "cron",
+      name: "Legacy Paused Without Flag",
+      last_run_at: "2026-11-26T00:00:00Z",
+      next_run_at: null,
+    };
+    const exhaustedDone: ScheduledTaskEntry = {
+      ...task("exhausted-done", "C:/A", "", false),
+      kind: "cron",
+      name: "Exhausted COUNT=2 Task",
+      last_run_at: "2020-02-01T09:00:00Z",
+      next_run_at: null,
+      schedule_exhausted: true,
+    };
+    let currentTasks = [pausedFuture, legacyPaused, exhaustedDone];
+    mocks.send.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "scheduler.list") return ack("scheduler.list", { tasks: currentTasks, runs: [] });
+      if (command.type === "scheduler.toggle") {
+        currentTasks = currentTasks.map(item => item.id === command.task_id
+          ? { ...item, enabled: Boolean(command.enabled), next_run_at: command.enabled ? "2099-01-01T14:00:00+00:00" : null }
+          : item);
+        return ack("scheduler.toggle", { task: currentTasks.find(item => item.id === command.task_id) });
+      }
+      return ack(String(command.type), {});
+    });
+
+    await renderPage();
+    const list = screen.getByRole("navigation", { name: "已安排任务文件夹" });
+    expect(within(list).getByRole("button", { name: /Exhausted COUNT=2 Task/ }).textContent).toContain("已完成");
+    expect(within(list).getByRole("button", { name: /Exhausted COUNT=2 Task/ }).textContent).not.toContain("已暂停");
+
+    fireEvent.click(screen.getByRole("button", { name: "筛选任务" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "已完成" }));
+    expect(within(list).queryByRole("button", { name: /Future COUNT=2 Task/ })).toBeNull();
+    expect(within(list).queryByRole("button", { name: /Legacy Paused Without Flag/ })).toBeNull();
+    expect(within(list).getByRole("button", { name: /Exhausted COUNT=2 Task/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "筛选任务" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "已暂停" }));
+    expect(within(list).getByRole("button", { name: /Future COUNT=2 Task/ })).toBeTruthy();
+    expect(within(list).getByRole("button", { name: /Legacy Paused Without Flag/ })).toBeTruthy();
+    expect(within(list).queryByRole("button", { name: /Exhausted COUNT=2 Task/ })).toBeNull();
+
+    const row = within(list).getByRole("button", { name: /Future COUNT=2 Task/ }).closest("[role=listitem]")!;
+    fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "已安排任务操作" }));
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "恢复" })); });
+    expect(within(list).queryByRole("button", { name: /Future COUNT=2 Task/ })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "筛选任务" }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "进行中" }));
+    expect(within(list).getByRole("button", { name: /Future COUNT=2 Task/ })).toBeTruthy();
+  });
+
+  it("renders loading, error, and explicit status empty states in task run history", async () => {
+    const neverRun: ScheduledTaskEntry = { ...task("never-run", "C:/A", "", false), kind: "cron", name: "Never Run Task" };
+    const withRun: ScheduledTaskEntry = { ...task("with-run", "C:/A", "", true), kind: "cron", name: "With Run Task" };
+    const existingRun: ScheduledTaskRunEntry = {
+      id: "run-existing",
+      task_id: withRun.id,
+      status: "completed",
+      scheduled_at: "2026-11-26T00:00:00Z",
+      started_at: "2026-11-26T00:00:00Z",
+      conversation_id: "conv-existing",
+      workspace_root: "C:/A",
+      result_summary: "Real run output",
+    };
+    let resolveHistory!: (value: ReturnType<typeof ack>) => void;
+    let historyCall = 0;
+    mocks.send.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "scheduler.list") return ack("scheduler.list", { tasks: [neverRun, withRun], runs: [existingRun] });
+      if (command.type === "scheduler.history") {
+        historyCall += 1;
+        if (historyCall === 1) return new Promise(resolve => { resolveHistory = resolve; });
+        return ack("scheduler.history", { runs: [], next_offset: 0, has_more: false });
+      }
+      return ack(String(command.type), {});
+    });
+
+    await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /Never Run Task/ }));
+    const historyRegion = screen.getByRole("region", { name: "运行历史" });
+    expect(within(historyRegion).queryByText("尚无运行记录")).toBeNull();
+
+    fireEvent.click(within(historyRegion).getByRole("button", { name: "显示更多运行记录" }));
+    const loadingBtn = within(historyRegion).getByRole("button", { name: "正在读取…" });
+    expect(loadingBtn).toHaveProperty("disabled", true);
+    expect(within(historyRegion).queryByText("尚无运行记录")).toBeNull();
+
+    await act(async () => {
+      resolveHistory({ type: "command.result", command: "scheduler.history", level: "error", message: "History backend failed", data: {} });
+    });
+    expect(within(historyRegion).getByRole("alert").textContent).toContain("History backend failed");
+    expect(within(historyRegion).queryByText("尚无运行记录")).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(within(historyRegion).getByRole("button", { name: "显示更多运行记录" }));
+    });
+    expect(within(historyRegion).queryByRole("alert")).toBeNull();
+    expect(within(historyRegion).getByText("尚无运行记录").getAttribute("role")).toBe("status");
+    expect(within(historyRegion).queryByRole("button", { name: "显示更多运行记录" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: /With Run Task/ }));
+    const activeHistoryRegion = screen.getByRole("region", { name: "运行历史" });
+    expect(within(activeHistoryRegion).queryByText("尚无运行记录")).toBeNull();
+    expect(within(activeHistoryRegion).getByRole("button", { name: /Real run output/ })).toBeTruthy();
+  });
 });

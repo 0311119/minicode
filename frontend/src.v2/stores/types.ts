@@ -712,6 +712,8 @@ export interface EditorOpenRequest {
   id: string;
   path: string;
   exact?: boolean;
+  workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner;
+  retryOnError?: boolean;
   line?: number;
   column?: number;
   endLine?: number;
@@ -803,6 +805,7 @@ export interface ScheduledTaskEntry {
   enabled: boolean;
   last_run_at?: string | null;
   next_run_at?: string | null;
+  schedule_exhausted?: boolean;
   created_at?: string;
   workspace_root?: string;
   last_run_id?: string | null;
@@ -952,7 +955,7 @@ export interface WorkspaceSlice {
   releaseTerminalSessionTerminating: (sessionId: string) => void;
   setTerminalRemovalFeedback: (conversationId: string, feedback: TerminalRemovalFeedback | null) => void;
   restoreFailedTerminalSession: (owner: string, session: TerminalSessionInfo, feedback: TerminalRemovalFeedback) => void;
-  openEditorFile: (path: string, label?: string, target?: { line?: number; column?: number; endLine?: number; endColumn?: number; exact?: boolean; preview?: boolean }) => void;
+  openEditorFile: (path: string, label?: string, target?: { line?: number; column?: number; endLine?: number; endColumn?: number; exact?: boolean; preview?: boolean; workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner; retryOnError?: boolean }) => void;
   consumeEditorOpenRequest: (id: string) => void;
   toggleSideChat: () => void;
   closeSideChat: () => void;
@@ -2455,7 +2458,7 @@ export interface EditorSlice {
   consumeEditorBufferTransactions: (path: string, workspaceRoot: string) => void;
   agentEditReviewKept: Record<string, string[]>;
   keepAgentEditBlocks: (scope: string, blockKeys: string[]) => void;
-  openEditorTab: (path: string, options?: { activate?: boolean; preview?: boolean }) => void;
+  openEditorTab: (path: string, options?: { activate?: boolean; preview?: boolean; workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner; retryOnError?: boolean }) => void;
   closeEditorTab: (path: string) => void;
   closeOtherEditorTabs: (path: string) => void;
   closeAllEditorTabs: () => void;
