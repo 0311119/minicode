@@ -66,23 +66,30 @@ it("applies all three motion preferences and continues following real system cha
   expect(useAppStore.getState()).toMatchObject({ reducedMotionPreference: "off", reducedMotion: false });
 });
 
-it("preserves local family and face choices through color-theme import/export and peer restore", async () => {
-  const fonts = { ui: '"Authored UI"', content: null, code: '"Authored Code"',
-    uiFace: { family: "Authored UI", fullName: "Authored UI Condensed", postscriptName: "AuthoredUI-Condensed" } };
+it("restores shared family and face choices after local changes and through peer restore", async () => {
+  const fonts = { ui: '"Authored UI"', content: '"Authored Reading"', code: '"Authored Code"',
+    uiFace: { family: "Authored UI", fullName: "Authored UI Condensed", postscriptName: "AuthoredUI-Condensed" },
+    contentFace: { family: "Authored Reading", fullName: "Authored Reading Italic", postscriptName: "AuthoredReading-Italic" },
+    codeFace: { family: "Authored Code", fullName: "Authored Code Medium", postscriptName: "AuthoredCode-Medium" } };
   await useAppStore.getState().patchAppearanceTheme("dark", { fonts });
   expect(readAppearanceVariant("dark").theme).toMatchObject({ codeThemeId: "codex", fonts });
   expect(useAppStore.getState().appearanceColors.dark).toBeNull();
   const snapshot = { codeThemeId: "github" as const, theme: { ...defaultThemePreferences("dark"), accent: "#2468ac", surface: "#101010", ink: "#eeeeee" } };
-  const exported = JSON.parse(exportThemeString({ ...snapshot, theme: { ...snapshot.theme, fonts } }, "dark").slice(15));
-  expect(exported.theme.fonts).toEqual({ ui: null, code: null });
-  await useAppStore.getState().importAppearanceTheme("dark", parseThemeString(exportThemeString(snapshot, "dark"), "dark"));
+  const shared = exportThemeString({ ...snapshot, theme: { ...snapshot.theme, fonts } }, "dark");
+  expect(JSON.parse(shared.slice(15)).theme.fonts).toEqual(fonts);
+  await useAppStore.getState().patchAppearanceTheme("dark", { fonts: { ui: "Different UI", content: "Different Reading", code: "Different Code" } });
+  expect(document.documentElement.style.getPropertyValue("--font-ui")).toContain('"Different UI"');
+  await useAppStore.getState().importAppearanceTheme("dark", parseThemeString(shared, "dark"));
   expect(useAppStore.getState().appearanceThemes.dark?.fonts).toEqual(fonts);
+  expect(readAppearanceVariant("dark").theme?.fonts).toEqual(fonts);
   expect(document.documentElement.style.getPropertyValue("--font-ui")).toContain("MiniCode selected AuthoredUI-Condensed");
+  expect(document.documentElement.style.getPropertyValue("--font-prose")).toContain("MiniCode selected AuthoredReading-Italic");
+  expect(document.documentElement.style.getPropertyValue("--font-mono")).toContain("MiniCode selected AuthoredCode-Medium");
   notify(LS.appearanceDark); expect(useAppStore.getState().appearanceThemes.dark?.fonts).toEqual(fonts);
 });
 
 it("still saves theme colors and contrast when an already saved local face can no longer load", async () => {
-  const fonts = { ui: '"Saved Special Font"', content: null, code: null,
+  const fonts = { ui: '"Saved Special Font"', code: null,
     uiFace: { family: "Saved Special Font", fullName: "Saved Special Font Medium", postscriptName: "SavedSpecial-Medium" } };
   await useAppStore.getState().patchAppearanceTheme("dark", { fonts });
   const unavailable = new Error("The saved local font file was removed");
@@ -91,7 +98,7 @@ it("still saves theme colors and contrast when an already saved local face can n
   Object.defineProperty(document, "fonts", { configurable: true, value: { add } });
   vi.stubGlobal("FontFace", class { async load() { throw unavailable; } });
   const snapshot = { codeThemeId: "github" as const,
-    theme: { ...defaultThemePreferences("dark"), accent: "#2468ac", surface: "#101010", ink: "#eeeeee" } };
+    theme: { ...defaultThemePreferences("dark"), accent: "#2468ac", surface: "#101010", ink: "#eeeeee", fonts } };
   await useAppStore.getState().importAppearanceTheme("dark", parseThemeString(exportThemeString(snapshot, "dark"), "dark"));
   await useAppStore.getState().patchAppearanceTheme("dark", { contrast: 82 });
   useAppStore.getState().setAppearanceColor("dark", "accent", "#ddee66");
@@ -120,4 +127,30 @@ it("resets only Source Advanced preferences while preserving visual UI family, p
   expect(useAppStore.getState().workbenchPreferences.proseSize).toBe(21);
   for (const key of ["draft", "attachments", "editorTabs", "workspaceComposerDrafts"] as const) expect(useAppStore.getState()[key]).toBe(before[key]);
   state.resetAdvancedAppearance(true); expect(useAppStore.getState().appearanceThemes.dark?.opaqueWindows).toBe(false);
+});
+
+it.each([11, 14, 14.5, 16])("applies peer UI size %spx and keeps code size independent through a legacy workbench event", size => {
+  const savedBody = document.body.style.cssText;
+  try {
+    useAppStore.getState().setCodeTextScale(2);
+    localStorage.setItem(LS.textScale, String(size / 14));
+    notify(LS.textScale);
+    expect(useAppStore.getState().textScale * 14).toBeCloseTo(size, 12);
+    for (const element of [document.documentElement, document.body]) {
+      expect(element.style.getPropertyValue("--font-ui-size")).toBe(`${size}px`);
+      expect(element.style.getPropertyValue("--text-base")).toBe(`${Math.round(size)}px`);
+    }
+    expect(document.documentElement.style.getPropertyValue("--font-code-size")).toBe("24px");
+    document.documentElement.style.setProperty("--mc-font-reading", "20px");
+    document.body.style.setProperty("--prose-font-size", "20px");
+    localStorage.setItem("minicode.workbench.preferences", JSON.stringify({ proseSize: 20, tabSize: 2 }));
+    notify("minicode.workbench.preferences");
+    for (const element of [document.documentElement, document.body]) {
+      expect(element.style.getPropertyValue("--mc-font-reading")).toBe("");
+      expect(element.style.getPropertyValue("--prose-font-size")).toBe("");
+      expect(element.style.getPropertyValue("--font-ui-size")).toBe(`${size}px`);
+    }
+    expect(useAppStore.getState().workbenchPreferences).toMatchObject({ proseSize: 20, tabSize: 2 });
+    expect(document.documentElement.style.getPropertyValue("--font-code-size")).toBe("24px");
+  } finally { document.body.style.cssText = savedBody; }
 });

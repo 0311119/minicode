@@ -10,6 +10,7 @@ import { emptyAppearanceThemes } from "../lib/appearance-themes";
 import type { DesktopPreferences, DesktopPreferencesPatch, DockIconPreviews, MiniCodeDesktop } from "../desktop/runtime";
 import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
 import { pushToast } from "./ToastContainer";
+import CodeThemeHighlighter from "../chat/messages/CodeThemeHighlighter";
 
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { writable: true,
   value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
@@ -23,7 +24,7 @@ beforeEach(() => {
   useAppStore.setState({ ...readAppearancePreferences(), appearanceColors: emptyAppearanceColors(), appearanceThemes: emptyAppearanceThemes() });
   useAppStore.getState().setThemeMode("dark");
 });
-afterEach(() => { cleanup(); localStorage.clear(); removeTokens(); native.api = undefined; vi.clearAllMocks(); });
+afterEach(() => { cleanup(); localStorage.clear(); removeTokens(); native.api = undefined; vi.restoreAllMocks(); vi.clearAllMocks(); });
 
 function bindAppearanceNative(platform = "darwin", previews: DockIconPreviews | null = {
   appDefault: "data:image/png;base64,default", minicodeLight: "data:image/png;base64,light", minicodeDark: "data:image/png;base64,dark",
@@ -145,7 +146,7 @@ it("hides platform controls outside macOS and hides Dock choices when host previ
   expect(screen.queryByRole("radiogroup", { name: "Dock 图标" })).toBeNull();
 });
 
-it("rounds UI and code font-size display values and dynamically updates contrast slider track", () => {
+it("shows stored UI and code sizes and dynamically updates contrast slider track", () => {
   act(() => {
     useAppStore.getState().setTextScale(15 / 14);
     useAppStore.getState().setCodeTextScale(15 / 12);
@@ -156,4 +157,102 @@ it("rounds UI and code font-size display values and dynamically updates contrast
   expect(screen.getByRole("spinbutton", { name: "代码字体大小" })).toHaveProperty("value", "15");
   const slider = screen.getByRole("slider", { name: "深色对比度" }) as HTMLInputElement;
   expect(slider.style.background).toContain("60%");
+});
+
+it.each([11, 14, 14.5, 14.555, 16])("commits %spx UI sizes without rounding the base or reviving legacy prose overrides", size => {
+  const savedBody = document.body.style.cssText;
+  try {
+    useAppStore.getState().setTextScale(1);
+    document.documentElement.style.setProperty("--mc-font-reading", "20px");
+    document.body.style.setProperty("--prose-font-size", "20px");
+    useAppStore.getState().setWorkbenchPreferences({ proseSize: 20 });
+    render(<AppearanceTab />);
+    fireEvent.click(screen.getByText("高级").closest("summary")!);
+    const input = screen.getByRole("spinbutton", { name: "界面字号" });
+    fireEvent.change(input, { target: { value: String(size) } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(input).toHaveProperty("value", String(size));
+    expect(readAppearancePreferences().textScale * 14).toBeCloseTo(size, 12);
+    for (const element of [document.documentElement, document.body]) {
+      expect(element.style.getPropertyValue("--font-ui-size")).toBe(`${size}px`);
+      expect(element.style.getPropertyValue("--text-base")).toBe(`${Math.round(size)}px`);
+      expect(element.style.getPropertyValue("--text-sm")).toBe(`${Math.round(size * 13 / 14)}px`);
+      expect(element.style.getPropertyValue("--text-xs")).toBe(`${Math.round(size * 12 / 14)}px`);
+      expect(element.style.getPropertyValue("--mc-font-reading")).toBe("");
+      expect(element.style.getPropertyValue("--prose-font-size")).toBe("");
+    }
+    expect(useAppStore.getState().workbenchPreferences.proseSize).toBe(20);
+    expect(JSON.parse(localStorage.getItem("minicode.workbench.preferences")!)).toMatchObject({ proseSize: 20 });
+  } finally { document.body.style.cssText = savedBody; }
+});
+
+it.each([8, 12, 13.555, 24])("commits %spx to the actual code-size variable while preserving a rendered code selection", size => {
+  const source = "first line\n  second line";
+  useAppStore.getState().setCodeTextScale(1);
+  render(<><AppearanceTab /><CodeThemeHighlighter language="text" resolvedTheme="dark" isStreaming>{source}</CodeThemeHighlighter></>);
+  fireEvent.click(screen.getByText("高级").closest("summary")!);
+  const code = document.querySelector("pre code")!;
+  const text = document.createTreeWalker(code, NodeFilter.SHOW_TEXT).nextNode()!;
+  const range = document.createRange();
+  range.setStart(text, 0); range.setEnd(text, 5);
+  const selection = window.getSelection()!; selection.removeAllRanges(); selection.addRange(range);
+  try {
+    const input = screen.getByRole("spinbutton", { name: "代码字体大小" });
+    fireEvent.change(input, { target: { value: String(size) } });
+    fireEvent.blur(input);
+    expect(input).toHaveProperty("value", String(size));
+    expect(document.documentElement.style.getPropertyValue("--font-code-size")).toBe(`${size}px`);
+    expect(document.documentElement.style.getPropertyValue("--code-font-size")).toBe(`${size}px`);
+    expect(readAppearancePreferences().codeFontBase * readAppearancePreferences().codeTextScale).toBeCloseTo(size, 12);
+    act(() => useAppStore.getState().setTextScale(16 / 14));
+    expect(document.documentElement.style.getPropertyValue("--font-code-size")).toBe(`${size}px`);
+    expect(document.querySelector("pre code")).toBe(code);
+    expect((code as HTMLElement).style.font).toBe("inherit");
+    expect(code.textContent).toBe(source);
+    expect(selection.anchorNode).toBe(text);
+    expect(selection.toString()).toBe("first");
+  } finally { selection.removeAllRanges(); }
+});
+
+it.each([
+  { preference: "on", systemReduced: false, transitions: false },
+  { preference: "on", systemReduced: true, transitions: false },
+  { preference: "system", systemReduced: true, transitions: false },
+  { preference: "system", systemReduced: false, transitions: true },
+  { preference: "off", systemReduced: true, transitions: true },
+  { preference: "off", systemReduced: false, transitions: true },
+] as const)("saves mouse and keyboard theme changes under $preference / OS reduce=$systemReduced", ({ preference, systemReduced, transitions }) => {
+  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query === "(prefers-reduced-motion: reduce)" && systemReduced,
+    addEventListener() {}, removeEventListener() {} }));
+  try {
+    useAppStore.getState().setReducedMotionPreference(preference);
+    const transition = vi.spyOn(document, "startViewTransition").mockImplementation(((update: () => void) => { update(); }) as Document["startViewTransition"]);
+    render(<AppearanceTab />);
+    const light = screen.getByRole("radio", { name: "浅色", exact: true });
+    fireEvent.click(light);
+    expect(useAppStore.getState().themeMode).toBe("light");
+    expect(localStorage.getItem("minicode.theme")).toBe("light");
+    light.focus();
+    fireEvent.keyDown(screen.getByRole("radiogroup", { name: "应用主题" }), { key: "ArrowRight" });
+    expect(useAppStore.getState().themeMode).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(localStorage.getItem("minicode.theme")).toBe("dark");
+    expect(transition).toHaveBeenCalledTimes(transitions ? 2 : 0);
+    transition.mockRestore();
+  } finally { vi.unstubAllGlobals(); }
+});
+
+it("saves a theme when the browser has no View Transition API", () => {
+  const descriptor = Object.getOwnPropertyDescriptor(document, "startViewTransition");
+  Object.defineProperty(document, "startViewTransition", { configurable: true, value: undefined });
+  try {
+    useAppStore.getState().setReducedMotionPreference("off");
+    render(<AppearanceTab />);
+    fireEvent.click(screen.getByRole("radio", { name: "浅色", exact: true }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(localStorage.getItem("minicode.theme")).toBe("light");
+  } finally {
+    if (descriptor) Object.defineProperty(document, "startViewTransition", descriptor);
+    else Reflect.deleteProperty(document, "startViewTransition");
+  }
 });

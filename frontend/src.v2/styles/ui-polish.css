@@ -9,7 +9,7 @@
   --mc-font-caption: var(--text-xs);
   --mc-font-secondary: var(--text-sm);
   --mc-font-body: var(--text-base);
-  --mc-font-reading: var(--text-base);
+  --mc-font-reading: var(--font-ui-size, var(--text-base));
   --mc-font-heading: var(--text-heading-sm);
   --mc-control-radius: var(--radius-md);
   --mc-card-radius: var(--radius-lg);
@@ -1364,6 +1364,15 @@ html[data-reduced-motion="true"] :where(:not(.mc-navigation-rail button))::after
   animation-duration: 0.01ms !important;
   animation-iteration-count: 1 !important;
   transition-duration: 0.01ms !important;
+}
+
+html[data-reduced-motion="true"]::view-transition,
+html[data-reduced-motion="true"]::view-transition-group(*),
+html[data-reduced-motion="true"]::view-transition-image-pair(*),
+html[data-reduced-motion="true"]::view-transition-old(*),
+html[data-reduced-motion="true"]::view-transition-new(*) {
+  animation: none !important;
+  transition: none !important;
 }
 
 @media (max-width: 760px) {

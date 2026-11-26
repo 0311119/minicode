@@ -1,6 +1,6 @@
 {
   "sourceSha256": "799331dde54905c4df5e360f23a9621141759e2c0acb230aeab909f9904b646f",
-  "method": "Original retained Source registry parsed without invoking loaders; reviewed pure Mya then Nya computes seeds from independently statically decoded exact theme assets. Fonts excluded by the existing MiniCode user preference. Full-theme SHA256 sorts object keys lexically and preserves every array entry and rule order. No MiniCode implementation generates expectations.",
+  "method": "Original retained Source registry parsed without invoking loaders; reviewed pure Mya then Nya computes seeds from independently statically decoded exact theme assets. Optional font patches independently decoded from native AVc2 without invoking the module; absent slots remain absent and explicit nulls are retained. Full-theme SHA256 sorts object keys lexically and preserves every array entry and rule order. No MiniCode implementation generates expectations.",
   "cases": [
     {
       "id": "ayu",
@@ -723,7 +723,10 @@
         },
         "surface": "#0f0f11",
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "ui": "Inter"
+        }
       }
     },
     {
@@ -749,7 +752,10 @@
         },
         "surface": "#fcfcfd",
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "ui": "Inter"
+        }
       }
     },
     {
@@ -774,7 +780,10 @@
           "skill": "#3b82f6"
         },
         "surface": "#111827",
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "ui": "Satoshi"
+        }
       }
     },
     {
@@ -800,7 +809,11 @@
         },
         "surface": "#040805",
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": null,
+          "ui": "ui-monospace, \"SFMono-Regular\", \"SF Mono\", Menlo, Consolas, \"Liberation Mono\", monospace"
+        }
       }
     },
     {
@@ -826,7 +839,11 @@
         },
         "surface": "#191919",
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": null,
+          "ui": null
+        }
       }
     },
     {
@@ -852,7 +869,11 @@
         },
         "surface": "#ffffff",
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": null,
+          "ui": null
+        }
       }
     },
     {
@@ -878,7 +899,12 @@
         },
         "surface": "#343541",
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": null,
+          "content": "Arial, sans-serif",
+          "ui": "Arial, sans-serif"
+        }
       }
     },
     {
@@ -929,7 +955,11 @@
         },
         "surface": "#f5f3ed",
         "opaqueWindows": false,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": null,
+          "ui": null
+        }
       }
     },
     {
@@ -955,7 +985,11 @@
         },
         "surface": "#101010",
         "opaqueWindows": false,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": "\"Jetbrains Mono\"",
+          "ui": "Inter"
+        }
       }
     },
     {
@@ -981,7 +1015,11 @@
         },
         "surface": "#ffffff",
         "opaqueWindows": false,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": "\"Jetbrains Mono\"",
+          "ui": "Inter"
+        }
       }
     },
     {
@@ -1006,7 +1044,11 @@
           "skill": "#7055f6"
         },
         "surface": "#2d2935",
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": null,
+          "ui": null
+        }
       }
     },
     {
@@ -1058,7 +1100,11 @@
         "surface": "#000000",
         "contrast": 50,
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": "\"Geist Mono\", ui-monospace, \"SFMono-Regular\"",
+          "ui": "Geist, Inter"
+        }
       }
     },
     {
@@ -1085,7 +1131,11 @@
         "surface": "#ffffff",
         "contrast": 40,
         "opaqueWindows": true,
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": "\"Geist Mono\", ui-monospace, \"SFMono-Regular\"",
+          "ui": "Geist, Inter"
+        }
       }
     },
     {
@@ -1110,7 +1160,10 @@
           "skill": "#5482ff"
         },
         "surface": "#1f1f24",
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": "\"SFMono-Medium\""
+        }
       }
     },
     {
@@ -1135,8 +1188,12 @@
           "skill": "#0e0eff"
         },
         "surface": "#ffffff",
-        "accentSource": "custom"
+        "accentSource": "custom",
+        "fonts": {
+          "code": "\"SFMono-Regular\""
+        }
       }
     }
-  ]
+  ],
+  "fontSourceSha256": "e54824db256a05f2ec971fc0cd993571f995ff7b8ecadbc12ac6868c91589b39"
 }

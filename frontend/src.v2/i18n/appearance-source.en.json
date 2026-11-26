@@ -1,4 +1,12 @@
 {
+  "选择应用中显示的颜色和字体": "Choose the colors and fonts shown in the app",
+  "颜色模式": "Color mode",
+  "使用浅色或深色模式，或跟随系统设置": "Use light or dark colors, or follow your system setting",
+  "先选择一个预设，再调整其颜色和字体": "Start with a preset, then adjust its colors and fonts",
+  "设置高亮显示和选中控件的颜色": "Set the color for highlights and selected controls",
+  "设置应用内容的背景颜色": "Set the color behind app content",
+  "选择主要文本颜色": "Choose the main text color",
+  "设置菜单和控件的字体": "Set the font for menus and controls",
   "正在读取字体…": "Loading fonts…",
   "{font}自定义值": "Custom value for {font}",
   "使用自定义字体值": "Use custom font value",

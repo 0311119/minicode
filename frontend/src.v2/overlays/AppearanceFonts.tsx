@@ -117,8 +117,8 @@ export function AppearanceFonts({ variant, fonts, onChange, advanced = false, ac
     const familyAria = t("{variant}{font}", { variant: variantLabel, font: key === "ui" ? t("界面字体") : label });
     const styleAria = t("{variant}{font}样式", { variant: variantLabel, font: key === "ui" ? t("界面字体") : label });
     const defaultLabel = t(key === "content" ? "与界面字体相同" : "系统");
-    return <div className="settings-row settings-row-compact" key={key} data-font-variant={variant}><div className="settings-row-copy"><div className="settings-row-title">{label}</div></div>
-      <div className="appearance-font-controls">
+    return <div className="settings-row settings-row-compact" key={key} data-font-variant={variant}><div className="settings-row-copy"><div className="settings-row-title">{label}</div>{!advanced && <div className="settings-row-description">{t("设置菜单和控件的字体")}</div>}</div>
+      <div className="settings-row-control appearance-font-controls">
         {loading ? <span role="status" aria-label={t("正在读取字体…")}><LoaderCircle className="settings-spin" size={13} aria-hidden="true" /></span> : <>
           {!(advanced && key === "ui") && (families?.length ? <SelectMenu className="settings-select appearance-font-picker" value={firstFamily ? cssFontFamily(firstFamily) : value || ""}
             ariaLabel={familyAria} align="end" menuWidth={240} menuMaxHeight={350} disabled={!active} onValueChange={family => update(key, family || null)}>

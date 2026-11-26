@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { z } from "zod";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
+import { reducedMotionFor } from "../stores/shared-helpers";
 import { EditorPreferencesSettings } from "./EditorPreferencesSettings";
 import { AppearanceColors, AppearanceWindowCapabilitiesProvider, useAppearanceTranslucency } from "./AppearanceColors";
 import { AppearanceFontCatalogProvider } from "./AppearanceFonts";
@@ -102,24 +103,33 @@ function AppearanceSettings({ active }: { active: boolean }) {
   return <>
     <section className="settings-group settings-appearance-theme">
       <h3 className="settings-group-title">{t("视觉风格")}</h3>
-      <div className="settings-card"><div className="settings-row settings-mode-row">
-        <div className="settings-row-copy"><div className="settings-row-title">{t("模式")}</div></div>
-        <div className="settings-theme-grid" role="radiogroup" aria-label={t("应用主题")} onKeyDown={onRadioGroupKeyDown}>
+      <div className="settings-appearance-theme-content"><div className="settings-card"><div className="settings-row settings-row-nested settings-mode-row">
+        <div className="settings-row-copy"><div className="settings-row-title">{t("颜色模式")}</div><div className="settings-row-description">{t("使用浅色或深色模式，或跟随系统设置")}</div></div>
+        <div className="settings-row-control"><div className="settings-theme-grid" role="radiogroup" aria-label={t("应用主题")} onKeyDown={onRadioGroupKeyDown}>
           {THEMES.map(({ id, label }) => <button key={id} type="button" className="settings-theme-card" data-theme-preview={id}
             data-active={String(themeMode === id)} role="radio" aria-checked={themeMode === id} tabIndex={themeMode === id ? 0 : -1} aria-label={t(label)}
-            onClick={() => { document.startViewTransition(() => useAppStore.getState().setThemeMode(id)); }}>
+            onClick={() => {
+              const state = useAppStore.getState();
+              const apply = () => state.setThemeMode(id);
+              if (!reducedMotionFor(state.reducedMotionPreference) && typeof document.startViewTransition === "function") {
+                document.startViewTransition(apply);
+              } else apply();
+            }}>
             <span className="settings-theme-preview" aria-hidden="true"><AppearanceModePreview mode={id} /></span>
           </button>)}
+        </div></div>
+      </div>
+        <div className="settings-appearance-theme-variants">
+          {variants.map(variant => <AppearanceColors key={variant} variant={variant} separateModes={separateModes} active={active} />)}
         </div>
       </div></div>
-      {variants.map(variant => <AppearanceColors key={variant} variant={variant} separateModes={separateModes} active={active} />)}
     </section>
     <EditorPreferencesSettings canReset={canReset} resetting={resetting} onReset={reset}>
       <section className="settings-group"><div className="settings-card">
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("界面字号")}</div><div className="settings-row-description">{t("调整 MiniCode 的基础字号")}</div></div>
-          <span className="settings-row-control"><AppearanceFontSizeInput label={t("界面字号")} min={11} max={16} value={Math.round(14 * textScale * 100) / 100} onCommit={value => useAppStore.getState().setTextScale(value / 14)} /><span className="appearance-font-size-unit">px</span></span></div>
+          <span className="settings-row-control"><AppearanceFontSizeInput label={t("界面字号")} min={11} max={16} value={Number((14 * textScale).toFixed(12))} onCommit={value => useAppStore.getState().setTextScale(value / 14)} /><span className="appearance-font-size-unit">px</span></span></div>
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("代码字体大小")}</div><div className="settings-row-description">{t("调整聊天和差异视图中代码使用的基础字号")}</div></div>
-          <span className="settings-row-control"><AppearanceFontSizeInput label={t("代码字体大小")} min={8} max={24} value={Math.round(codeBase * codeScale * 100) / 100} onCommit={value => useAppStore.getState().setCodeTextScale(value / codeBase)} /><span className="appearance-font-size-unit">px</span></span></div>
+          <span className="settings-row-control"><AppearanceFontSizeInput label={t("代码字体大小")} min={8} max={24} value={Number((codeBase * codeScale).toFixed(12))} onCommit={value => useAppStore.getState().setCodeTextScale(value / codeBase)} /><span className="appearance-font-size-unit">px</span></span></div>
       </div></section>
       <section className="settings-group"><div className="settings-card">
         <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{t("减少动态效果")}</div><div className="settings-row-description">{t("减少动画效果或匹配系统设置")}</div></div>

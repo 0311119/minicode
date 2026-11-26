@@ -400,6 +400,130 @@ describe("SettingsCenter reasoning effort visibility", () => {
     expect(useAppStore.getState().themeMode).toBe("system");
   });
 
+  it.each(["zh-CN", "en-US"] as const)("renders the audited Appearance descriptions in %s beside their real controls", async locale => {
+    // deEH/vpdO row messages; the page subtitle follows the audited Chinese copy.
+    const text = locale === "zh-CN" ? {
+      appearance: "外观", page: "选择应用中显示的颜色和字体", mode: "颜色模式",
+      descriptions: ["使用浅色或深色模式，或跟随系统设置", "先选择一个预设，再调整其颜色和字体", "设置高亮显示和选中控件的颜色", "设置应用内容的背景颜色", "选择主要文本颜色", "设置菜单和控件的字体"],
+    } : {
+      appearance: "Appearance", page: "Choose the colors and fonts shown in the app", mode: "Color mode",
+      descriptions: ["Use light or dark colors, or follow your system setting", "Start with a preset, then adjust its colors and fonts", "Set the color for highlights and selected controls", "Set the color behind app content", "Choose the main text color", "Set the font for menus and controls"],
+    };
+    act(() => useAppStore.getState().setThemeMode("light"));
+    const view = render(<LanguageProvider locale={locale}><SettingsCenter /></LanguageProvider>);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: text.appearance, exact: true }));
+      await act(async () => { await vi.dynamicImportSettled(); });
+      const page = document.querySelector<HTMLElement>('.settings-center-main[data-settings-panel="appearance"]')!;
+      const pageContent = within(page);
+      expect(pageContent.getByText(text.page).parentElement).toBe(page.querySelector(".settings-page-heading-copy"));
+      const modeRow = pageContent.getByText(text.descriptions[0]).closest<HTMLElement>(".settings-row")!;
+      expect(within(modeRow).getByText(text.mode)).toBeTruthy();
+      const chooser = within(modeRow).getByRole("radiogroup");
+      expect(within(chooser).getAllByRole("radio")).toHaveLength(3);
+      expect(chooser.parentElement).toBe(modeRow.querySelector(".settings-row-control"));
+      const variants = modeRow.parentElement!.querySelector(".settings-appearance-theme-variants");
+      expect(modeRow.nextElementSibling).toBe(variants);
+      expect(variants!.querySelectorAll(".settings-appearance-colors")).toHaveLength(1);
+      for (const description of text.descriptions) {
+        const copy = pageContent.getByText(description);
+        expect(copy.classList.contains("settings-row-description")).toBe(true);
+        const row = copy.closest<HTMLElement>(".settings-row")!;
+        expect(row.querySelector(".settings-row-copy > .settings-row-title")).toBeTruthy();
+        const control = row.querySelector<HTMLElement>(".settings-row-control")!;
+        expect(control).toBeTruthy();
+        expect(control.parentElement).toBe(row);
+        expect(copy.parentElement!.contains(control)).toBe(false);
+        expect(control.querySelector('button, input, [role="radiogroup"]')).toBeTruthy();
+      }
+    } finally { view.rerender(<LanguageProvider locale="zh-CN">{null}</LanguageProvider>); }
+  });
+
+  it("uses the actual Appearance stylesheet cascade for nested and compact rows", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const previousTextScale = useAppStore.getState().textScale;
+    const style = document.createElement("style");
+    style.textContent = ["SettingsCenter.css", "AppearanceColors.css"].map(file => readFileSync(resolve(process.cwd(), "src.v2/overlays", file), "utf8")).join("\n");
+    document.head.appendChild(style);
+    try {
+      act(() => { useAppStore.getState().setTextScale(1); useAppStore.getState().setThemeMode("light"); });
+      render(<SettingsCenter />);
+      fireEvent.click(screen.getByRole("button", { name: "外观", exact: true }));
+      await act(async () => { await vi.dynamicImportSettled(); });
+      const visual = document.querySelector<HTMLElement>(".settings-appearance-theme")!;
+      const mode = visual.querySelector<HTMLElement>(".settings-mode-row")!;
+      const colors = visual.querySelector<HTMLElement>(".settings-appearance-colors")!;
+      const theme = colors.querySelector<HTMLElement>(".appearance-theme-heading")!;
+      const header = visual.querySelector<HTMLElement>(".settings-group-title")!;
+      // F1Ti applies default-1 to text-sm; AWNZ inherits its 1.25/.875 line-height.
+      const rootStyle = getComputedStyle(document.documentElement);
+      expect(rootStyle.getPropertyValue("--font-ui-size")).toBe("14px");
+      expect(rootStyle.getPropertyValue("--text-sm")).toBe("13px");
+      const rows = visual.querySelectorAll<HTMLElement>(".settings-row");
+      expect(rows).toHaveLength(6);
+      for (const row of rows) {
+        for (const text of row.querySelectorAll<HTMLElement>(".settings-row-title, .settings-row-description")) {
+          const computed = getComputedStyle(text);
+          const size = computed.fontSize.replace(/var\(\s*(--[\w-]+)\s*\)/g, (_variable, token: string) => rootStyle.getPropertyValue(token));
+          expect(size).toBe("13px");
+          expect(Number.parseFloat(computed.lineHeight.replace(/^calc\(/, ""))).toBeCloseTo(1.25 / .875, 5);
+        }
+      }
+      // JSDOM checks the real cascade declarations; Chromium verifies wrapping and bounds.
+      expect(getComputedStyle(header).minHeight).toBe("46px");
+      expect(getComputedStyle(header).paddingBottom).toBe("6px");
+      // JSDOM does not expand var() border shorthands, so read the last matching declaration.
+      const headerBorder = Array.from(style.sheet!.cssRules)
+        .filter((rule): rule is CSSStyleRule => "selectorText" in rule)
+        .filter(rule => !rule.selectorText.includes("::") && rule.style.getPropertyValue("border-bottom") && header.matches(rule.selectorText))
+        .map(rule => rule.style.getPropertyValue("border-bottom")).at(-1);
+      expect(headerBorder).toBe("1px solid var(--codex-border-default)");
+      expect(getComputedStyle(mode).paddingBlock).toBe("8px");
+      expect(getComputedStyle(mode).gap).toBe("12px");
+      expect(getComputedStyle(theme).minHeight).toBe("40px");
+      expect(getComputedStyle(theme).paddingBlock).toBe("8px");
+      expect(getComputedStyle(colors).marginTop).toBe("0px");
+      for (const row of colors.querySelectorAll<HTMLElement>(".settings-row-compact")) {
+        expect(getComputedStyle(row).minHeight).not.toBe("44px");
+        expect(getComputedStyle(row).gap).toBe("16px");
+        expect(getComputedStyle(row).paddingBlock).toBe("8px");
+        expect(getComputedStyle(row.querySelector<HTMLElement>(".settings-row-control")!).minWidth).toMatch(/^min\(160px,\s*40cqw\)$/);
+        expect(getComputedStyle(row.querySelector<HTMLElement>(".settings-row-copy")!).gap).toBe("4px");
+      }
+      expect(getComputedStyle(visual.querySelector<HTMLElement>(".settings-appearance-theme-variants")!).gap).toBe("var(--padding-panel)");
+    } finally { style.remove(); act(() => useAppStore.getState().setTextScale(previousTextScale)); }
+  });
+
+  it("keeps Appearance descriptions and independent theme sections through dark/light and separate-mode changes", async () => {
+    act(() => useAppStore.getState().setThemeMode("light"));
+    render(<SettingsCenter />);
+    fireEvent.click(screen.getByRole("button", { name: "外观", exact: true }));
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const visual = document.querySelector<HTMLElement>(".settings-appearance-theme")!;
+    const copy = ["先选择一个预设，再调整其颜色和字体", "设置高亮显示和选中控件的颜色", "设置应用内容的背景颜色", "选择主要文本颜色", "设置菜单和控件的字体"];
+    fireEvent.click(within(visual).getByRole("radio", { name: "深色" }));
+    expect(within(visual).getByRole("textbox", { name: "深色背景颜色" })).toBeTruthy();
+    for (const description of copy) expect(within(visual).getAllByText(description)).toHaveLength(1);
+    fireEvent.click(document.querySelector<HTMLElement>('[data-settings-tab="appearance"] .settings-appearance-advanced-trigger')!);
+    const separate = screen.getByRole("switch", { name: "分别设置浅色和深色模式" });
+    fireEvent.click(separate);
+    expect(separate.getAttribute("aria-checked")).toBe("true");
+    const light = within(visual).getByRole("region", { name: "浅色主题" });
+    const dark = within(visual).getByRole("region", { name: "深色主题" });
+    const headings = [light, dark].map(section => within(section).getByRole("heading", { level: 2 }));
+    expect(new Set(headings.map(heading => heading.id)).size).toBe(2);
+    for (const [section, input] of [[light, "浅色背景颜色"], [dark, "深色背景颜色"]] as const) {
+      expect(within(section).getByRole("textbox", { name: input })).toBeTruthy();
+      for (const description of copy) expect(within(section).getByText(description)).toBeTruthy();
+    }
+    fireEvent.click(separate);
+    expect(separate.getAttribute("aria-checked")).toBe("false");
+    expect(within(visual).getAllByRole("heading", { level: 2 })).toHaveLength(1);
+    expect(within(visual).getByRole("textbox", { name: "深色背景颜色" })).toBeTruthy();
+    for (const description of copy) expect(within(visual).getAllByText(description)).toHaveLength(1);
+  });
+
   it("hides portals from the retained Appearance page without discarding its unsubmitted input", async () => {
     act(() => useAppStore.getState().setThemeMode("light"));
     render(<SettingsCenter />);

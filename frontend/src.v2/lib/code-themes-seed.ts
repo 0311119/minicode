@@ -1,9 +1,11 @@
 import type { ThemeRegistrationRaw } from "@shikijs/core";
 import type { CodeThemeVariant } from "./code-themes";
+import type { ThemeFontsPatch } from "./theme-fonts";
 
 export type CodeThemeChromeSeed = {
   contrast?: number;
   opaqueWindows?: boolean;
+  fonts?: ThemeFontsPatch;
   accent: string;
   accentSource: "chatgpt" | "custom";
   ink: string;
@@ -111,6 +113,7 @@ export function codeThemeChromeSeed(theme: ThemeRegistrationRaw, variant: CodeTh
   const primary = chrome?.accent ?? accent(theme, surface, ink) ?? original.accent;
   return { ...(chrome?.contrast === undefined ? {} : { contrast: chrome.contrast }),
     ...(chrome?.opaqueWindows === undefined ? {} : { opaqueWindows: chrome.opaqueWindows }),
+    ...(chrome?.fonts === undefined ? {} : { fonts: { ...chrome.fonts } }),
     accent: primary, accentSource: "custom", surface, ink, semanticColors: {
     diffAdded: chrome?.semanticColors?.diffAdded ?? firstColor(theme.colors, addedKeys) ?? semanticCandidate(theme, surface, ink, { min: 80, max: 170 }, 125) ?? original.semanticColors.diffAdded,
     diffRemoved: chrome?.semanticColors?.diffRemoved ?? firstColor(theme.colors, removedKeys) ?? semanticCandidate(theme, surface, ink, { min: 345, max: 15 }, 0) ?? original.semanticColors.diffRemoved,

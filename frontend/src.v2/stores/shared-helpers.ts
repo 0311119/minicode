@@ -187,7 +187,8 @@ export const applyTextScale = (s: number) => {
   const scale = Number.isFinite(s) && s > 0 ? s : 1;
   const entries: Array<readonly [string, string]> = [
     ["--app-text-scale", String(scale)],
-    ["--font-ui-size", `${Math.round(UI_TEXT_SIZE_BASE * scale)}px`],
+    // The stored scale can introduce floating-point noise; F1Ti preserves the base size itself.
+    ["--font-ui-size", `${Number((UI_TEXT_SIZE_BASE * scale).toFixed(12))}px`],
     ...F1TI_TEXT_SIZE_BASES.map(([token, base]) => [token, `${Math.round(base * scale)}px`] as const),
   ];
   // Match Codex F1Ti: apply UI size & rounded tokens to root and body without altering html font-size (16px rem).
@@ -196,9 +197,14 @@ export const applyTextScale = (s: number) => {
 };
 
 export const applyCodeTextScale = (s: number, base = initialCodeFontBase()) => {
-  document.documentElement.style.setProperty("--code-text-scale", String(s));
-  document.documentElement.style.setProperty("--code-font-base", `${base}px`);
-  document.documentElement.style.setProperty("--code-font-size", `${base * s}px`);
+  if (typeof document === "undefined") return;
+  const size = `${Number((base * s).toFixed(12))}px`;
+  setStylePropertiesIfChanged(document.documentElement, [
+    ["--code-text-scale", String(s)],
+    ["--code-font-base", `${base}px`],
+    ["--font-code-size", size],
+    ["--code-font-size", size],
+  ]);
 };
 
 export const applyReducedMotion = (reduced: boolean) => {

@@ -45,8 +45,10 @@ export function migrateWorkbenchPreferences(stored: Partial<WorkbenchPreferences
   return { ...defaultWorkbenchPreferences, ...preferences,
     dictationDictionary: preferences.dictationDictionary ?? (speechVocabulary?.trim() ? [speechVocabulary.trim()] : []) };
 }
-export function applyWorkbenchPreferences(preferences: WorkbenchPreferences) {
-  const style = document.documentElement.style;
-  style.setProperty("--mc-font-reading", preferences.proseSize + "px");
-  style.setProperty("--prose-font-size", preferences.proseSize + "px");
+export function applyWorkbenchPreferences(_preferences: WorkbenchPreferences) {
+  // Appearance now owns chat typography. Keep legacy proseSize data without repainting it.
+  for (const element of [document.documentElement, document.body]) {
+    element?.style.removeProperty("--mc-font-reading");
+    element?.style.removeProperty("--prose-font-size");
+  }
 }

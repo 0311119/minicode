@@ -66,3 +66,38 @@ it.each([
     removeTokens(); localStorage.clear(); window.matchMedia = originalMatchMedia;
   }
 });
+
+it.each([[11, 24], [14.5, 24], [14.555, 13.555], [16, 24]])("restores a saved %spx base and %spx code without a legacy prose override", async (size, codeSize) => {
+  localStorage.clear();
+  localStorage.setItem("minicode.textScale", String(size / 14));
+  localStorage.setItem("minicode.codeFontBase", "12");
+  localStorage.setItem("minicode.codeTextScale", String(codeSize / 12));
+  localStorage.setItem("minicode.workbench.preferences", JSON.stringify({ proseSize: 20, tabSize: 2 }));
+  const root = document.documentElement;
+  const savedRoot = root.style.cssText, savedBody = document.body.style.cssText;
+  const addedListeners = vi.spyOn(window, "addEventListener");
+  for (const element of [root, document.body]) {
+    element.style.setProperty("--mc-font-reading", "20px");
+    element.style.setProperty("--prose-font-size", "20px");
+  }
+  try {
+    vi.resetModules();
+    const { useAppStore, waitComposerDraftRecovery, waitEditorDraftRecovery } = await import(".");
+    await Promise.all([waitComposerDraftRecovery(), waitEditorDraftRecovery()]);
+    expect(useAppStore.getState().settingsOpen).toBe(false);
+    expect(useAppStore.getState().textScale * 14).toBeCloseTo(size, 12);
+    expect(useAppStore.getState().workbenchPreferences).toMatchObject({ proseSize: 20, tabSize: 2 });
+    for (const element of [root, document.body]) {
+      expect(element.style.getPropertyValue("--font-ui-size")).toBe(`${size}px`);
+      expect(element.style.getPropertyValue("--text-base")).toBe(`${Math.round(size)}px`);
+      expect(element.style.getPropertyValue("--mc-font-reading")).toBe("");
+      expect(element.style.getPropertyValue("--prose-font-size")).toBe("");
+    }
+    expect(root.style.getPropertyValue("--font-code-size")).toBe(`${codeSize}px`);
+    expect(JSON.parse(localStorage.getItem("minicode.workbench.preferences")!)).toMatchObject({ proseSize: 20 });
+  } finally {
+    for (const [type, listener, options] of addedListeners.mock.calls) window.removeEventListener(type, listener, options);
+    addedListeners.mockRestore();
+    root.style.cssText = savedRoot; document.body.style.cssText = savedBody; localStorage.clear();
+  }
+});

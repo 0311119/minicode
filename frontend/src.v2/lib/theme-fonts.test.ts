@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 import { afterEach, expect, it, vi } from "vitest";
 import { appearanceThemeSelectionSchema } from "./appearance-themes";
-import { codeFontFamily, cssFontFamily, firstFontFamily, fontStack, prepareThemeFonts, terminalFontFamily, themeFontAlias } from "./theme-fonts";
+import { codeFontFamily, cssFontFamily, firstFontFamily, fontStack, mergeThemeFonts, normalizeThemeFonts, prepareThemeFonts, terminalFontFamily, themeFontAlias } from "./theme-fonts";
 
 const documentFontsDescriptor = Object.getOwnPropertyDescriptor(document, "fonts");
 afterEach(() => {
@@ -18,6 +18,39 @@ it("retains quoted family lists and binds a local face only to its actual family
   expect(fontStack('"Fixture, Fancy", serif', face)).toContain(cssFontFamily(themeFontAlias(face)));
   expect(fontStack("Other font", face)).not.toContain("selected");
   expect(fontStack("var(--my-font)")).toBe("var(--my-font)");
+});
+
+it("normalizes complete Source fonts without rewriting stacks or retaining faces for default families", () => {
+  const face = { family: "Fixture Family", fullName: "Fixture Family Heavy", postscriptName: "Fixture-Heavy" };
+  const authored = { code: '  "Fixture Mono", ui-monospace  ', ui: "  Fixture UI  ", content: " \t ",
+    codeFace: face, contentFace: face, uiFace: face };
+  const before = structuredClone(authored);
+  expect(normalizeThemeFonts(authored)).toEqual({ code: '"Fixture Mono", ui-monospace', ui: "Fixture UI", content: null,
+    codeFace: face, uiFace: face });
+  expect(authored).toEqual(before);
+  expect(normalizeThemeFonts()).toEqual({ code: null, ui: null });
+  expect(normalizeThemeFonts(null)).toEqual({ code: null, ui: null });
+  expect(normalizeThemeFonts({ code: null, ui: " ", content: null, codeFace: face, uiFace: face, contentFace: face }))
+    .toEqual({ code: null, ui: null });
+  expect(normalizeThemeFonts({ code: "Mono", ui: "UI", content: " Reading ", contentFace: face }))
+    .toEqual({ code: "Mono", ui: "UI", content: "Reading", contentFace: face });
+});
+
+it("merges partial font patches and invalidates only the explicitly patched family's old face", () => {
+  const uiFace = { family: "UI", fullName: "UI Condensed", postscriptName: "UI-Condensed" };
+  const contentFace = { family: "Reading", fullName: "Reading Italic", postscriptName: "Reading-Italic" };
+  const codeFace = { family: "Mono", fullName: "Mono Medium", postscriptName: "Mono-Medium" };
+  const fonts = { code: "Mono", ui: "UI", content: "Reading", uiFace, contentFace, codeFace };
+  const before = structuredClone(fonts);
+  expect(mergeThemeFonts(fonts)).toBe(fonts);
+  expect(mergeThemeFonts(fonts, { ui: "Inter" })).toEqual({ code: "Mono", ui: "Inter", content: "Reading", contentFace, codeFace });
+  expect(mergeThemeFonts(fonts, { code: null })).toEqual({ code: null, ui: "UI", content: "Reading", uiFace, contentFace });
+  expect(mergeThemeFonts(fonts, { code: "Mono", codeFace: undefined }).codeFace).toBeUndefined();
+  expect(mergeThemeFonts(fonts, { content: null }).contentFace).toBeUndefined();
+  expect(mergeThemeFonts(fonts, { ui: "UI", uiFace })).toEqual(fonts);
+  const newFace = { ...uiFace, postscriptName: "UI-Heavy" };
+  expect(mergeThemeFonts(fonts, { uiFace: newFace })).toEqual({ ...fonts, uiFace: newFace });
+  expect(fonts).toEqual(before);
 });
 
 it("loads the exact native PostScript/full-name face once and persists its complete identity", async () => {

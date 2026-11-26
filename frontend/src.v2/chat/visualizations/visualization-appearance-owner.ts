@@ -105,9 +105,9 @@ export function resolveOrdinaryVisualizationAppearance({ variant, colors, select
   owner.style.colorScheme = variant;
   owner.setAttribute("aria-hidden", "true");
   for (const [name, value] of Object.entries(variables)) owner.style.setProperty(name, value);
-  const uiSize = Math.round(14 * textScale);
-  for (const [name, value] of Object.entries({ "--font-ui-size": `${uiSize}px`, "--text-base": `${uiSize}px`,
-    "--text-sm": `${Math.round(uiSize * 13 / 14)}px`, "--text-xs": `${Math.round(uiSize * 12 / 14)}px`,
+  const uiSize = Number((14 * textScale).toFixed(12));
+  for (const [name, value] of Object.entries({ "--font-ui-size": `${uiSize}px`, "--text-base": `${Math.round(14 * textScale)}px`,
+    "--text-sm": `${Math.round(13 * textScale)}px`, "--text-xs": `${Math.round(12 * textScale)}px`,
     "--cursor-interaction": pointerCursors ? "pointer" : "default" })) owner.style.setProperty(name, value);
   for (const [key, property] of [["ui", "--font-ui-family"], ["code", "--font-code-family"], ["content", "--font-content-family"]] as const) {
     const family = theme.fonts[key];

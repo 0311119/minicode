@@ -51,7 +51,7 @@ import {
 import { clampTextScale } from "../lib/text-scale";
 import { defaultAppearanceColors, effectiveAppearanceColors, type AppearanceVariant } from "../lib/appearance-colors";
 import { defaultThemePreferences } from "../lib/appearance-themes";
-import { prepareThemeFonts } from "../lib/theme-fonts";
+import { mergeThemeFonts, normalizeThemeFonts, prepareThemeFonts } from "../lib/theme-fonts";
 import { formatDiffCommentsPrompt, type DiffComment } from "../lib/diff-comments";
 import { APPEARANCE_STORAGE_KEYS, readAppearanceStorage, readAppearanceVariant, writeAppearanceVariant, type SavedAppearanceVariant } from "../lib/appearance-storage";
 import { loadCodeTheme, type CodeThemeId } from "../lib/code-themes";
@@ -299,7 +299,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
     const { prepareCodeHighlighting } = await import("../lib/code-highlighting");
     await prepareCodeHighlighting(snapshot.codeThemeId, variant);
     const theme = snapshot.theme;
-    const fonts = theme === undefined ? undefined : theme.fonts ?? previous.theme?.fonts;
+    const fonts = theme === undefined ? undefined : normalizeThemeFonts(theme.fonts);
     await prepareThemeFonts(fonts);
     // A newer local edit or another window owns the latest value while the
     // highlighter is loading; its configuration must not be overwritten.
@@ -449,8 +449,10 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   setCodeThemeId: async (variant, codeThemeId) => {
     const revision = ++themeEditRevision[variant];
     const previous = readAppearanceVariant(variant);
-    const theme = codeThemeId === "codex" ? undefined : {
-      ...(previous.theme ?? defaultThemePreferences(variant)), ...(await loadCodeTheme(codeThemeId, variant)).chromeSeed,
+    const seed = codeThemeId === "codex" ? undefined : (await loadCodeTheme(codeThemeId, variant)).chromeSeed;
+    const theme = seed === undefined ? undefined : {
+      ...(previous.theme ?? defaultThemePreferences(variant)), ...seed,
+      fonts: mergeThemeFonts(normalizeThemeFonts(previous.theme?.fonts), seed.fonts),
     };
     if (revision !== themeEditRevision[variant]) return;
     await saveAppearanceTheme(variant, { codeThemeId, theme }, revision, previous);
@@ -459,7 +461,8 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   patchAppearanceTheme: async (variant, patch) => {
     const revision = ++themeEditRevision[variant];
     const previous = readAppearanceVariant(variant);
-    const theme = { codeThemeId: "codex" as const, ...defaultThemePreferences(variant), ...previous.theme, ...patch };
+    const theme = { codeThemeId: "codex" as const, ...defaultThemePreferences(variant), ...previous.theme, ...patch,
+      fonts: mergeThemeFonts(normalizeThemeFonts(previous.theme?.fonts), patch.fonts) };
     await prepareThemeFonts(theme.fonts);
     if (revision !== themeEditRevision[variant] || JSON.stringify(previous) !== JSON.stringify(readAppearanceVariant(variant))) return;
     const colors = previous.colors ?? (patch.contrast !== undefined

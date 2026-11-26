@@ -1,11 +1,12 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { emptyAppearanceColors, applyAppearanceColors } from "../lib/appearance-colors";
 import { syncSystemTheme, useAppStore } from "../stores";
 import { LS, initialAppearanceColors } from "../stores/shared-helpers";
 import { AppearanceColors } from "./AppearanceColors";
+import { LanguageProvider } from "../i18n";
 import { copyText } from "../lib/clipboard";
 import { parseThemeString } from "../lib/theme-sharing";
 
@@ -196,4 +197,33 @@ it("shows and shares native raw white ink while the default dark page renders gr
   expect(document.documentElement.style.getPropertyValue("--text-primary")).toBe("#ffffff");
   fireEvent.click(screen.getByRole("button", { name: "复制深色主题" }));
   expect(parseThemeString(vi.mocked(copyText).mock.lastCall![0], "dark").theme.ink).toBe("#ffffff");
+});
+
+
+it.each(["zh-CN", "en-US"] as const)("keeps native theme and color descriptions with their controls in %s across both variants", locale => {
+  const descriptions = locale === "zh-CN"
+    ? ["先选择一个预设，再调整其颜色和字体", "设置高亮显示和选中控件的颜色", "设置应用内容的背景颜色", "选择主要文本颜色", "设置菜单和控件的字体"]
+    : ["Start with a preset, then adjust its colors and fonts", "Set the color for highlights and selected controls", "Set the color behind app content", "Choose the main text color", "Set the font for menus and controls"];
+  const title = locale === "zh-CN" ? "主题" : "Theme";
+  const page = (variant: "light" | "dark") => <LanguageProvider locale={locale}><AppearanceColors variant={variant} /></LanguageProvider>;
+  const view = render(page("light"));
+  try {
+    for (const variant of ["light", "dark"] as const) {
+      view.rerender(page(variant));
+      const region = screen.getByRole("region", { name: title });
+      const heading = within(region).getByRole("heading", { name: title, level: 2 });
+      expect(region.getAttribute("aria-labelledby")).toBe(heading.id);
+      for (const description of descriptions) {
+        const text = within(region).getByText(description);
+        const row = text.closest<HTMLElement>(".settings-row")!;
+        expect(row.querySelector(".settings-row-copy > .settings-row-title")).toBeTruthy();
+        expect(row.querySelector(".settings-row-control")).toBeTruthy();
+        expect(row.querySelector('.settings-row-control button, .settings-row-control input')).toBeTruthy();
+      }
+      const variantLabel = locale === "zh-CN" ? (variant === "light" ? "浅色" : "深色") : (variant === "light" ? "Light" : "Dark");
+      const inputLabel = locale === "zh-CN" ? variantLabel + "背景颜色" : variantLabel + " background color";
+      const background = within(region).getByRole("textbox", { name: inputLabel });
+      expect(background.closest(".settings-row")).toBe(within(region).getByText(descriptions[2]).closest(".settings-row"));
+    }
+  } finally { view.rerender(<LanguageProvider locale="zh-CN">{null}</LanguageProvider>); }
 });

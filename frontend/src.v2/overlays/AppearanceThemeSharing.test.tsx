@@ -63,13 +63,38 @@ it("imports inside the Settings focus trap, restores its trigger and clears on r
   fireEvent.change(input, { target: { value: exportThemeString(snapshot, "light") } });
   expect(submit.disabled).toBe(false);
   await act(async () => { fireEvent.click(submit); });
-  expect(onImport).toHaveBeenCalledWith("light", snapshot);
+  expect(onImport).toHaveBeenCalledWith("light", {
+    ...snapshot, theme: { ...snapshot.theme, fonts: { code: null, ui: null } },
+  });
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).toBe(trigger);
   expect(mocks.toast).toHaveBeenCalledWith("已导入浅色主题", "success");
   fireEvent.click(trigger);
   expect((screen.getByRole("textbox") as HTMLInputElement).value).toBe("");
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("copies and restores all selected font families and local faces after the displayed theme changes", async () => {
+  const fonts = {
+    ui: "Arial", content: "Georgia", code: "Menlo",
+    uiFace: { family: "Arial", fullName: "Arial Bold", postscriptName: "Arial-BoldMT" },
+    contentFace: { family: "Georgia", fullName: "Georgia Italic", postscriptName: "Georgia-Italic" },
+    codeFace: { family: "Menlo", fullName: "Menlo Bold", postscriptName: "Menlo-Bold" },
+  };
+  const original = { ...snapshot, theme: { ...snapshot.theme, fonts } };
+  const onImport = vi.fn(() => true);
+  const view = render(<AppearanceThemeSharing variant="light" snapshot={original} onImport={onImport} />);
+  fireEvent.click(screen.getByRole("button", { name: "复制浅色主题" }));
+  const copied = mocks.copyText.mock.calls[0][0] as string;
+  expect(JSON.parse(copied.slice("codex-theme-v1:".length)).theme.fonts).toEqual(fonts);
+  view.rerender(<AppearanceThemeSharing variant="light" snapshot={{
+    ...snapshot, theme: { ...snapshot.theme, fonts: { ui: "Verdana", code: "Monaco" } },
+  }} onImport={onImport} />);
+  fireEvent.click(screen.getByRole("button", { name: "导入浅色主题" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "浅色主题分享字符串" }), { target: { value: copied } });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入主题" })); });
+  expect(onImport).toHaveBeenCalledWith("light", original);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 

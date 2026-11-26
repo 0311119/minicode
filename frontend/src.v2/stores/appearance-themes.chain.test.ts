@@ -1,11 +1,13 @@
 /* @vitest-environment jsdom */
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
-import { applyAppearanceColors, defaultAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
+import { applyAppearanceColors, defaultAppearanceColors, effectiveAppearanceColors, emptyAppearanceColors, type AppearanceVariant } from "../lib/appearance-colors";
 import { emptyAppearanceThemes, type AppearanceThemeSelection } from "../lib/appearance-themes";
 import { loadCodeTheme } from "../lib/code-themes";
 import { readAppearanceStorage, readAppearanceVariant } from "../lib/appearance-storage";
 import { exportThemeString, parseThemeString } from "../lib/theme-sharing";
+import { normalizeThemeFonts, type ThemeFontsPatch } from "../lib/theme-fonts";
+import codeThemeReference from "../lib/code-themes-reference-seeds.json";
 import { LS, initialAppearanceColors, initialAppearanceThemes, applyTheme } from "./shared-helpers";
 import { useAppStore } from ".";
 
@@ -45,16 +47,16 @@ it("commits the real theme seed together, retains both variants and leaves draft
   expect(document.documentElement.style.getPropertyValue("--editor-font-family")).toBe("Authored font");
 });
 
-it("imports contrast and semantic colors, restores them on startup and never writes font preferences", async () => {
+it("imports fonts together with contrast and semantic colors and restores their typography on startup", async () => {
   const { chromeSeed } = await loadCodeTheme("github", "dark");
-  const snapshot = { codeThemeId: "github" as const, theme: { ...chromeSeed, contrast: 85, opaqueWindows: true } };
+  const snapshot = { codeThemeId: "github" as const, theme: { ...chromeSeed, fonts: normalizeThemeFonts(chromeSeed.fonts), contrast: 85, opaqueWindows: true } };
   const share = JSON.parse(exportThemeString(snapshot, "dark").slice(15));
-  share.theme.fonts = { code: "Other code font", ui: "Other UI font" };
+  share.theme.fonts = { code: "Other code font", content: "Other reading font", ui: "Other UI font" };
   expect(await useAppStore.getState().importAppearanceTheme("dark", parseThemeString(`codex-theme-v1:${JSON.stringify(share)}`, "dark"))).toBe(true);
-  expect(initialAppearanceThemes().dark).toMatchObject({ contrast: 85, opaqueWindows: true });
+  expect(initialAppearanceThemes().dark).toMatchObject({ contrast: 85, opaqueWindows: true, fonts: share.theme.fonts });
   expect(localStorage.getItem(LS.textScale)).toBeNull();
   expect(localStorage.getItem(LS.codeTextScale)).toBeNull();
-  expect(localStorage.getItem(LS.appearanceDark)).not.toContain("Other");
+  expect(localStorage.getItem(LS.appearanceDark)).toContain("Other");
   const selectedBackground = document.documentElement.style.getPropertyValue("--surface-base");
   applyAppearanceColors("dark", emptyAppearanceColors());
   expect(document.documentElement.dataset.codeTheme).toBeUndefined();
@@ -64,6 +66,9 @@ it("imports contrast and semantic colors, restores them on startup and never wri
   applyTheme("dark", readAppearanceStorage());
   expect(document.documentElement.dataset.codeTheme).toBe("github");
   expect(document.documentElement.style.getPropertyValue("--surface-base")).toBe(selectedBackground);
+  expect(document.documentElement.style.getPropertyValue("--font-ui")).toContain('"Other UI font"');
+  expect(document.documentElement.style.getPropertyValue("--font-prose")).toContain('"Other reading font"');
+  expect(document.documentElement.style.getPropertyValue("--font-mono")).toContain('"Other code font"');
   expect(document.documentElement.style.getPropertyValue("--text-info")).not.toBe("");
 });
 
@@ -76,7 +81,7 @@ it("propagates a failed persistence write without claiming a committed import", 
     original.call(this, key, value);
   });
   await expect(useAppStore.getState().importAppearanceTheme("dark", {
-    codeThemeId: "github", theme: { ...chromeSeed, contrast: 60, opaqueWindows: false },
+    codeThemeId: "github", theme: { ...chromeSeed, fonts: normalizeThemeFonts(chromeSeed.fonts), contrast: 60, opaqueWindows: false },
   })).rejects.toBe(failure);
   expect(initialAppearanceThemes().dark).toBeNull();
   expect(useAppStore.getState().appearanceThemes.dark).toBeNull();
@@ -245,4 +250,84 @@ it.each(["light", "dark"] as const)("restores the %s Codex defaults after an aut
   expect(document.documentElement.style.getPropertyValue("--desktop-shell-background")).toBe(under);
   expect(document.documentElement.dataset.codeTheme).toBeUndefined();
   expect(readAppearanceVariant(peer)).toEqual(savedPeer);
+});
+
+const referenceFonts = (id: string, variant: AppearanceVariant): ThemeFontsPatch => {
+  const source = codeThemeReference.cases.find(item => item.id === id && item.variant === variant);
+  if (!source || !("fonts" in source.seed)) throw new Error(`Missing independently extracted font patch: ${id}/${variant}`);
+  return source.seed.fonts;
+};
+
+it.each(["light", "dark"] as const)("applies native UI-only and code-only preset patches in %s without dropping untouched families or faces", async variant => {
+  const state = useAppStore.getState();
+  const peer = variant === "light" ? "dark" : "light";
+  const authored = { ui: "Fixture UI", content: "Fixture Reading", code: "Fixture Mono",
+    uiFace: { family: "Fixture UI", fullName: "Fixture UI Heavy", postscriptName: "FixtureUI-Heavy" },
+    contentFace: { family: "Fixture Reading", fullName: "Fixture Reading Italic", postscriptName: "FixtureReading-Italic" },
+    codeFace: { family: "Fixture Mono", fullName: "Fixture Mono Medium", postscriptName: "FixtureMono-Medium" } };
+  await state.patchAppearanceTheme(peer, { fonts: authored });
+  await state.patchAppearanceTheme(variant, { fonts: authored });
+  const savedPeer = readAppearanceVariant(peer);
+  const before = useAppStore.getState();
+  state.setThemeMode(variant);
+  await state.setCodeThemeId(variant, "linear");
+  const { uiFace: _uiFace, ...withoutUIFace } = authored;
+  const linearFonts = { ...withoutUIFace, ...referenceFonts("linear", variant) };
+  expect(readAppearanceVariant(variant).theme?.fonts).toEqual(linearFonts);
+  expect(document.documentElement.style.getPropertyValue("--font-ui")).toBe('"Inter", var(--font-app)');
+  expect(document.documentElement.style.getPropertyValue("--font-mono")).toContain("FixtureMono-Medium");
+  await state.setCodeThemeId(variant, "xcode");
+  const { codeFace: _codeFace, ...withoutChangedFaces } = linearFonts;
+  const xcodeFonts = { ...withoutChangedFaces, ...referenceFonts("xcode", variant) };
+  expect(readAppearanceVariant(variant).theme?.fonts).toEqual(xcodeFonts);
+  expect(readAppearanceVariant(peer)).toEqual(savedPeer);
+  applyTheme(variant, readAppearanceStorage());
+  expect(initialAppearanceThemes()[variant]?.fonts).toEqual(xcodeFonts);
+  expect(document.documentElement.style.getPropertyValue("--font-ui")).toBe('"Inter", var(--font-app)');
+  expect(document.documentElement.style.getPropertyValue("--font-mono")).toBe(`${referenceFonts("xcode", variant).code}, var(--font-mono-default)`);
+  expect(document.documentElement.style.getPropertyValue("--font-prose")).toContain("FixtureReading-Italic");
+  for (const key of ["draft", "attachments", "workspaceComposerDrafts", "editorTabs", "conversationWorkbenchStates"] as const)
+    expect(useAppStore.getState()[key]).toBe(before[key]);
+});
+
+it("persists native Matrix to OG font changes and restores the ChatGPT defaults without retaining stale faces", async () => {
+  const state = useAppStore.getState();
+  const authored = { ui: "Fixture UI", content: "Fixture Reading", code: "Fixture Mono",
+    uiFace: { family: "Fixture UI", fullName: "Fixture UI Heavy", postscriptName: "FixtureUI-Heavy" },
+    contentFace: { family: "Fixture Reading", fullName: "Fixture Reading Italic", postscriptName: "FixtureReading-Italic" },
+    codeFace: { family: "Fixture Mono", fullName: "Fixture Mono Medium", postscriptName: "FixtureMono-Medium" } };
+  await state.patchAppearanceTheme("dark", { fonts: authored });
+  const before = useAppStore.getState();
+  await state.setCodeThemeId("dark", "matrix");
+  expect(readAppearanceVariant("dark").theme?.fonts).toEqual({ ...referenceFonts("matrix", "dark"),
+    content: authored.content, contentFace: authored.contentFace });
+  expect(document.documentElement.style.getPropertyValue("--font-ui")).toBe(`${referenceFonts("matrix", "dark").ui}, var(--font-app)`);
+  expect(document.documentElement.style.getPropertyValue("--font-mono")).toBe("");
+  await state.setCodeThemeId("dark", "og");
+  expect(readAppearanceVariant("dark").theme?.fonts).toEqual(referenceFonts("og", "dark"));
+  applyTheme("dark", readAppearanceStorage());
+  expect(initialAppearanceThemes().dark?.fonts).toEqual(referenceFonts("og", "dark"));
+  expect(document.documentElement.style.getPropertyValue("--font-ui")).toBe("Arial, sans-serif, var(--font-app)");
+  expect(document.documentElement.style.getPropertyValue("--font-prose")).toBe("Arial, sans-serif, var(--font-app)");
+  await state.setCodeThemeId("dark", "codex");
+  expect(readAppearanceVariant("dark")).toEqual({ colors: null, theme: null });
+  for (const font of ["--font-ui", "--font-prose", "--font-mono"])
+    expect(document.documentElement.style.getPropertyValue(font)).toBe("");
+  for (const key of ["draft", "attachments", "workspaceComposerDrafts", "editorTabs", "conversationWorkbenchStates"] as const)
+    expect(useAppStore.getState()[key]).toBe(before[key]);
+});
+
+it("imports explicit default fonts instead of retaining old local families and faces", async () => {
+  const state = useAppStore.getState();
+  const face = { family: "Fixture UI", fullName: "Fixture UI Heavy", postscriptName: "FixtureUI-Heavy" };
+  await state.patchAppearanceTheme("dark", { fonts: { code: "Fixture Mono", content: "Fixture Reading", ui: "Fixture UI", uiFace: face } });
+  const { chromeSeed } = await loadCodeTheme("github", "dark");
+  const snapshot = { codeThemeId: "github" as const, theme: { ...chromeSeed, contrast: 60, opaqueWindows: false,
+    fonts: { code: null, content: null, ui: null, uiFace: face } } };
+  expect(await state.importAppearanceTheme("dark", parseThemeString(exportThemeString(snapshot, "dark"), "dark"))).toBe(true);
+  expect(readAppearanceVariant("dark").theme?.fonts).toEqual({ code: null, ui: null });
+  applyTheme("dark", readAppearanceStorage());
+  expect(initialAppearanceThemes().dark?.fonts).toEqual({ code: null, ui: null });
+  for (const font of ["--font-ui", "--font-prose", "--font-mono"])
+    expect(document.documentElement.style.getPropertyValue(font)).toBe("");
 });

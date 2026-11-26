@@ -3,6 +3,7 @@ import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppearanceFontCatalogProvider, AppearanceFonts } from "./AppearanceFonts";
+import { LanguageProvider } from "../i18n";
 import type { ThemeFonts, SystemFontFamily } from "../lib/theme-fonts";
 
 const native = vi.hoisted(() => ({ families: vi.fn(), changed: vi.fn() }));
@@ -164,4 +165,23 @@ it("keeps the manual font menu anchored through settings scrolling and detaches 
   bounds.mockClear();
   fireEvent.scroll(window);
   expect(bounds).not.toHaveBeenCalled();
+});
+
+
+it.each(["zh-CN", "en-US"] as const)("keeps the native menu-font description with the live family selector in %s", async locale => {
+  const description = locale === "zh-CN" ? "设置菜单和控件的字体" : "Set the font for menus and controls";
+  const label = locale === "zh-CN" ? "浅色界面字体" : "Light UI font";
+  const view = render(<LanguageProvider locale={locale}><Harness /></LanguageProvider>);
+  try {
+    const row = screen.getByText(description).closest<HTMLElement>(".settings-row")!;
+    expect(row.querySelector(".settings-row-copy > .settings-row-title")).toBeTruthy();
+    const control = row.querySelector<HTMLElement>(".settings-row-control")!;
+    const trigger = await within(control).findByRole("button");
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("listbox", { name: label });
+    fireEvent.click(within(menu).getByRole("option", { name: "Fixture UI", exact: true }));
+    expect(native.changed).toHaveBeenLastCalledWith(expect.objectContaining({ ui: '"Fixture UI"' }));
+    expect(screen.getByText(description).closest(".settings-row")).toBe(row);
+    expect(row.querySelector(".settings-row-control")).toBe(control);
+  } finally { view.rerender(<LanguageProvider locale="zh-CN">{null}</LanguageProvider>); }
 });

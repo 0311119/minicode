@@ -108,6 +108,15 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"])::view-transition,
+  html:not([data-reduced-motion="false"])::view-transition-group(*),
+  html:not([data-reduced-motion="false"])::view-transition-image-pair(*),
+  html:not([data-reduced-motion="false"])::view-transition-old(*),
+  html:not([data-reduced-motion="false"])::view-transition-new(*) {
+    animation: none !important;
+    transition: none !important;
+  }
+
   html:not([data-reduced-motion="false"]) .rolling-number,
   html:not([data-reduced-motion="false"]) .rolling-number-stack {
     animation: none !important;

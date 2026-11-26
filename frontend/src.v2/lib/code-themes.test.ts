@@ -21,6 +21,7 @@ describe("actual Source code theme catalog", () => {
   it("offers only complete upstream presets and filters variants before selection or import", () => {
     expect(CODE_THEME_CATALOG).toHaveLength(29);
     expect(variants).toHaveLength(44);
+    expect(reference.cases.filter(item => "fonts" in item.seed)).toHaveLength(15);
     expect(reference.cases.map(item => `${item.id}:${item.variant}`).sort())
       .toEqual(variants.map(item => `${item.id}:${item.variant}`).sort());
     expect(codeThemesForVariant("light").map(theme => theme.id)).not.toContain("nord");
@@ -42,7 +43,6 @@ describe("actual Source code theme catalog", () => {
     expect((loaded.theme.tokenColors ?? loaded.theme.settings).length).toBe(expected.tokenRuleCount);
     expect(Object.keys(loaded.theme.semanticTokenColors ?? {})).toHaveLength(expected.semanticTokenCount);
     expect(loaded.chromeSeed).toEqual(id === "codex" ? nativeCodexDefaults[variant] : expected.seed);
-    expect(loaded.chromeSeed).not.toHaveProperty("fonts");
     expect(loaded.source).toEqual(expected.source);
   });
 });

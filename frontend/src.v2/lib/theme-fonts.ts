@@ -8,7 +8,30 @@ export const themeFontsSchema = z.object({
 });
 export type ThemeFontFace = z.infer<typeof themeFontFaceSchema>;
 export type ThemeFonts = z.infer<typeof themeFontsSchema>;
+export type ThemeFontsPatch = Partial<ThemeFonts>;
 export const THEME_FONTS_READY = "minicode:theme-fonts-ready";
+
+/** lf1q.xB normalizes the complete theme while retaining authored CSS stacks. */
+export function normalizeThemeFonts(fonts?: ThemeFontsPatch | null): ThemeFonts {
+  const family = (value: string | null | undefined) => value?.trim() || null;
+  const normalized: ThemeFonts = { code: family(fonts?.code), ui: family(fonts?.ui) };
+  if (normalized.code !== null && fonts?.codeFace != null) normalized.codeFace = fonts.codeFace;
+  if (fonts?.content != null) normalized.content = family(fonts.content);
+  if (normalized.content != null && fonts?.contentFace != null) normalized.contentFace = fonts.contentFace;
+  if (normalized.ui !== null && fonts?.uiFace != null) normalized.uiFace = fonts.uiFace;
+  return normalized;
+}
+
+/** lf1q.Zz invalidates a saved face whenever that family is explicitly patched. */
+export function mergeThemeFonts(fonts: ThemeFonts, patch?: ThemeFontsPatch | null): ThemeFonts {
+  if (patch == null) return fonts;
+  const merged = { ...fonts, ...patch };
+  for (const key of ["code", "content", "ui"] as const) {
+    const face = `${key}Face` as const;
+    if (patch[key] !== undefined && patch[face] === undefined) delete merged[face];
+  }
+  return merged;
+}
 
 export function firstFontFamily(value: string | null | undefined): string | undefined {
   if (!value) return undefined;

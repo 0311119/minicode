@@ -113,14 +113,15 @@ function ColorControl({ label, value, onChange, active }: { label: string; value
 }
 
 const roles = [
-  { role: "accent", label: "强调色", input: "{variant}强调色" },
-  { role: "surface", label: "背景", input: "{variant}背景颜色" },
-  { role: "ink", label: "前景", input: "{variant}前景颜色" },
-] as const satisfies readonly { role: AppearanceColorRole; label: string; input: string }[];
+  { role: "accent", label: "强调色", description: "设置高亮显示和选中控件的颜色", input: "{variant}强调色" },
+  { role: "surface", label: "背景", description: "设置应用内容的背景颜色", input: "{variant}背景颜色" },
+  { role: "ink", label: "前景", description: "选择主要文本颜色", input: "{variant}前景颜色" },
+] as const satisfies readonly { role: AppearanceColorRole; label: string; description: string; input: string }[];
 
 export function AppearanceColors({ advanced = false, variant: requestedVariant, separateModes = false, active = true }: { advanced?: boolean; variant?: AppearanceVariant; separateModes?: boolean; active?: boolean } = {}) {
   const { t } = useI18n();
   const resolved = useAppStore(state => state.resolvedTheme);
+  const titleId = useId();
   const variant = requestedVariant || resolved;
   const colors = useAppStore(state => state.appearanceColors);
   const setColor = useAppStore(state => state.setAppearanceColor);
@@ -183,13 +184,13 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
         </div></div>
       </div>
   </div></section>;
-  return <section className="settings-card settings-appearance-colors" aria-label={t("主题")}>
-    <div className="settings-row settings-row-compact appearance-theme-heading"><h4 className="settings-row-title">{separateModes ? t("{variant}主题", { variant: variantLabel }) : t("主题")}</h4><div className="appearance-theme-heading-controls">
+  return <section className="settings-card settings-appearance-colors" aria-labelledby={titleId}>
+    <div className="settings-row settings-row-nested appearance-theme-heading"><div className="settings-row-copy"><h2 id={titleId} className="settings-row-title">{separateModes ? t("{variant}主题", { variant: variantLabel }) : t("主题")}</h2><div className="settings-row-description">{t("先选择一个预设，再调整其颜色和字体")}</div></div><div className="settings-row-control appearance-theme-heading-controls">
       <AppearanceThemeSharing key={variant} variant={variant} snapshot={snapshot} onImport={importTheme} active={active} />
       <AppearanceCodeThemePicker variant={variant} colors={effective} value={codeThemeId} onSelect={id => setCodeThemeId(variant, id)} active={active} />
     </div></div>
-    {roles.map(({ role, label, input }) => <div className="settings-row settings-row-compact" key={role}>
-      <div className="settings-row-copy"><div className="settings-row-title">{t(label)}</div></div>
+    {roles.map(({ role, label, description, input }) => <div className="settings-row settings-row-compact" key={role}>
+      <div className="settings-row-copy"><div className="settings-row-title">{t(label)}</div><div className="settings-row-description">{t(description)}</div></div>
       <div className="settings-row-control">
         {role === "accent" && <AppearanceAccentPicker variant={variant} accentSource={accentSource} onDefaultSelect={resetToDefaultAccent} onCustomSelect={() => setColor(variant, "accent", effective.accent)} active={active} />}
         {(role !== "accent" || accentSource !== "chatgpt") && <ColorControl key={`${variant}:${role}`} label={t(input, { variant: variantLabel })}
