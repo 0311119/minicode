@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, Folder, X } from "../lib/icons";
 import { useI18n } from "../i18n";
@@ -20,6 +20,13 @@ export function ProjectDialogHost() {
   const close = () => useAppStore.setState({ projectEditTarget: null });
   return target ? <ProjectDialog key={target} project={target === "create" ? undefined : project} onClose={close} onSaved={close} /> : null;
 }
+
+const isImeComposing = (event: ReactKeyboardEvent<HTMLElement>): boolean =>
+  event.nativeEvent.isComposing
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent.keyCode === 229
+  || event.key === "Process";
 
 export function ProjectDialog({ project, onClose, onSaved }: { project?: RecentWorkspaceProjection; onClose: () => void; onSaved: () => void }) {
   const { t } = useI18n();
@@ -46,7 +53,23 @@ export function ProjectDialog({ project, onClose, onSaved }: { project?: RecentW
     finally { setSaving(false); }
   };
   return createPortal(<div ref={dialog} className="mc-project-dialog-backdrop" onClick={() => { if (!saving) onClose(); }}><form className="mc-project-dialog" role="dialog" aria-modal="true" aria-label={project ? t("编辑项目") : t("创建项目")} tabIndex={-1}
-    onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!saving) onClose(); } }} onSubmit={event => { event.preventDefault(); void save(); }}>
+    onClick={event => event.stopPropagation()} onKeyDown={event => {
+      if (event.key !== "Escape") return;
+      if (isImeComposing(event)) {
+        event.stopPropagation();
+        return;
+      }
+      if (event.defaultPrevented) return;
+      if (menu) {
+        event.preventDefault();
+        event.stopPropagation();
+        setMenu(null);
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving) onClose();
+    }} onSubmit={event => { event.preventDefault(); void save(); }}>
     <h2>{project ? t("编辑项目") : t("创建项目")}</h2>
     <div className="mc-project-name-input"><ProjectMarker name={name || t("新项目")} appearance={appearance} onChange={setAppearance} /><input aria-label={t("项目名称")} placeholder={t("项目名称")} value={name} autoFocus required disabled={saving} onChange={event => setName(event.target.value)} /></div>
     <section className="mc-project-source-folders">

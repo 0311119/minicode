@@ -7,6 +7,8 @@ const {
   fetchWorkspaceGitStatusMock,
   sendClientCommandAwaitResultMock,
   sendClientCommandMock,
+  allowDebugMenuMock,
+  saveBlobFileMock,
 } = vi.hoisted(() => ({
   fetchWorkspaceGitStatusMock: vi.fn(async () => ({
     branch: 'main',
@@ -16,6 +18,16 @@ const {
   })),
   sendClientCommandAwaitResultMock: vi.fn(),
   sendClientCommandMock: vi.fn(() => true),
+  allowDebugMenuMock: vi.fn(() => true),
+  saveBlobFileMock: vi.fn(async () => true),
+}))
+
+vi.mock('../../lib/desktop-debug', () => ({
+  allowDebugMenu: () => allowDebugMenuMock(),
+}))
+
+vi.mock('../../lib/save-blob', () => ({
+  saveBlobFile: (...args: unknown[]) => saveBlobFileMock(...args),
 }))
 
 vi.mock('../../desktop/runtime', () => ({
@@ -38,6 +50,7 @@ vi.mock('../../protocol/ws-outbox', () => ({
   sendClientCommandAwaitResult: sendClientCommandAwaitResultMock,
 }))
 
+import { LanguageProvider } from '../../i18n'
 import { useAppStore } from '../../stores'
 import { InspectorTab } from './InspectorTab'
 
@@ -61,6 +74,8 @@ const successfulPermissionResult = () => ({
 
 describe('InspectorTab control-plane refresh', () => {
   beforeEach(() => {
+    allowDebugMenuMock.mockReset().mockReturnValue(true)
+    saveBlobFileMock.mockReset().mockResolvedValue(true)
     fetchWorkspaceGitStatusMock.mockReset().mockResolvedValue({ branch: 'main', modified: [], staged: [], untracked: [] })
     sendClientCommandMock.mockReset()
     sendClientCommandMock.mockReturnValue(true)
@@ -378,5 +393,187 @@ describe('InspectorTab control-plane refresh', () => {
     expect(screen.queryByText('0 in / 0 out / 0 reasoning')).toBeNull()
     expect(screen.queryByText('unknown · retention off · store n/a')).toBeNull()
     expect(document.body.textContent).toContain('"finish_reason": "end_turn"')
+  })
+
+  it('localizes the dev InspectorTab across en-US and zh-CN switches without extra Git fetches, keeping expansion, filter, replay copy, download, and draft', async () => {
+    const writeText = vi.fn(async () => {})
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    useAppStore.setState({
+      draft: 'INSPECTOR_LOCALE_DRAFT',
+      runtimeCapabilities: { feature_flags: { agent_trace_export_v1: { enabled: true } } },
+      contextUsage: {
+        used: 200,
+        limit: 1000,
+        ledger: {
+          estimated_tokens: 150,
+          actual_tokens: 200,
+          compaction_count: 1,
+          native_attachment_tokens: 10,
+          native_attachment_count: 1,
+          entries: [
+            { category: 'history', label: 'history', estimated_tokens: 100, item_count: 4, source_count: 1, sources: ['chat'] },
+          ],
+        },
+      },
+      messages: [{
+        id: 'msg-en-1',
+        role: 'assistant',
+        content: 'done',
+        timestamp: 100,
+        artifacts: [],
+        toolCalls: [{ id: 'tool-1', name: 'read_file', args: { path: 'a.ts' }, status: 'completed', startedAt: 100, finishedAt: 250 }],
+      }],
+      inspectorEntries: [{
+        targetKind: 'provider',
+        targetId: 'trace-en-1',
+        conversationId: 'conv-inspector',
+        timestamp: 200,
+        payload: {
+          kind: 'provider_trace',
+          provider: 'openai',
+          model: 'gpt-audit-en',
+          usage: { input_tokens: 50, output_tokens: 20 },
+        },
+      }],
+      usageTotals: { input: 50, output: 20, cacheRead: 10, cacheWrite: 5, reasoning: 0, turns: 1 },
+    })
+
+    const view = render(<LanguageProvider locale="en-US"><InspectorTab /></LanguageProvider>)
+    expect(await screen.findByText('Clean')).toBeTruthy()
+    expect(screen.getByText('Safety & recovery')).toBeTruthy()
+    expect(screen.getByText('Current run')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /Advanced diagnostics/ })).toBeTruthy()
+    expect(view.container.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy path' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('C:\\Desktop\\MiniCode'))
+
+    fireEvent.click(screen.getByRole('button', { name: /Advanced diagnostics/ }))
+    const region = screen.getByRole('region', { name: 'Advanced diagnostics' })
+    expect(region).toBeTruthy()
+    expect(screen.getByText('Run timeline')).toBeTruthy()
+    expect(screen.getByText('Performance metrics')).toBeTruthy()
+    expect(screen.getByText('Raw diagnostics')).toBeTruthy()
+    expect(screen.getByText('History')).toBeTruthy()
+    for (const label of ['All', 'Model', 'Tool', 'Cache', 'Usage']) {
+      expect(screen.getByRole('button', { name: label })).toBeTruthy()
+    }
+    expect(view.container.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy session replay' }))
+    expect(await screen.findByText('No active session')).toBeTruthy()
+
+    const downloadJsonlButtons = screen.getAllByRole('button', { name: 'Download JSONL' })
+    fireEvent.click(downloadJsonlButtons[0])
+    await waitFor(() => expect(saveBlobFileMock).toHaveBeenCalled())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Model' }))
+    expect(fetchWorkspaceGitStatusMock).toHaveBeenCalledTimes(1)
+
+    view.rerender(<LanguageProvider locale="zh-CN"><InspectorTab /></LanguageProvider>)
+    expect(screen.getByRole('region', { name: '高级诊断' })).toBeTruthy()
+    expect(screen.getByText('安全与恢复')).toBeTruthy()
+    expect(screen.getByText('原始诊断')).toBeTruthy()
+    expect(screen.getByText('当前没有活动会话')).toBeTruthy()
+    expect(screen.getByRole('button', { name: '模型' })).toBeTruthy()
+    expect(fetchWorkspaceGitStatusMock).toHaveBeenCalledTimes(1)
+
+    view.rerender(<LanguageProvider locale="en-US"><InspectorTab /></LanguageProvider>)
+    expect(screen.getByRole('region', { name: 'Advanced diagnostics' })).toBeTruthy()
+    expect(screen.getByText('Safety & recovery')).toBeTruthy()
+    expect(screen.getByText('No active session')).toBeTruthy()
+    expect(fetchWorkspaceGitStatusMock).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().draft).toBe('INSPECTOR_LOCALE_DRAFT')
+    vi.unstubAllGlobals()
+  })
+
+  it('localizes release focusedOnly ProviderTraceDetails labels in en-US and zh-CN without hiding raw values', () => {
+    allowDebugMenuMock.mockReturnValue(false)
+    useAppStore.setState({
+      inspectorEntries: [{
+        targetKind: 'provider',
+        targetId: 'trace-release-focused',
+        conversationId: 'conv-inspector',
+        timestamp: 1,
+        payload: {
+          kind: 'provider_trace',
+          provider: 'anthropic',
+          model: 'claude-opus-release',
+          finish_reason: 'refusal',
+          raw_usage: {
+            service_tier: 'priority',
+            inference_geo: 'us',
+            cache_creation: { ephemeral_5m_input_tokens: 2, ephemeral_1h_input_tokens: 4 },
+            server_tool_use: { web_search_requests: 3, web_fetch_requests: 1 },
+          },
+          search_sources: [{ title: 'Release', url: 'https://example.test/release' }],
+          citations: [{ source: 'anthropic:document:abc', title: 'Doc', label: 'p1', range: [1, 1] }],
+          refusal: { type: 'refusal', category: 'policy', explanation_available: true, explanation: 'SECRET_EXPLANATION' },
+        },
+      }],
+      inspectorFocus: { kind: 'provider', id: 'trace-release-focused', conversationId: 'conv-inspector' },
+    })
+
+    const view = render(<LanguageProvider locale="en-US"><InspectorTab /></LanguageProvider>)
+    expect(screen.getByText('Cache TTL')).toBeTruthy()
+    expect(screen.getByText('Hosted tools')).toBeTruthy()
+    expect(screen.getByText('Service tier')).toBeTruthy()
+    expect(screen.getByText('Provider sources')).toBeTruthy()
+    expect(screen.getByText('Provider citations')).toBeTruthy()
+    expect(screen.getByText('Refusal')).toBeTruthy()
+    expect(screen.getByText('claude-opus-release')).toBeTruthy()
+    expect(screen.getByText('5m 2 · 1h 4')).toBeTruthy()
+    expect(view.container.textContent).not.toMatch(/[\u4e00-\u9fff]/)
+    expect(view.container.textContent).not.toContain('SECRET_EXPLANATION')
+
+    view.rerender(<LanguageProvider locale="zh-CN"><InspectorTab /></LanguageProvider>)
+    expect(screen.getByText('缓存 TTL')).toBeTruthy()
+    expect(screen.getByText('托管工具')).toBeTruthy()
+    expect(screen.getByText('服务层')).toBeTruthy()
+    expect(screen.getByText('Provider 来源')).toBeTruthy()
+    expect(screen.getByText('Provider 引用')).toBeTruthy()
+    expect(screen.getByText('拒绝')).toBeTruthy()
+  })
+
+  it('preserves owner attribution for late JSONL imports containing malformed lines after conversation switch', async () => {
+    const { providerTraceExportPackage } = await import('../../chat/providerTrace')
+    const validLine = JSON.stringify(providerTraceExportPackage({
+      provider: 'custom',
+      model: 'late-imported-owner-model',
+      request_id: 'req-late-owner',
+      usage: { input_tokens: 7, output_tokens: 3 },
+    }))
+    let resolveRead!: (value: string) => void
+    const pendingFile = {
+      text: () => new Promise<string>((resolve) => { resolveRead = resolve }),
+    } as unknown as File
+
+    const view = render(<LanguageProvider locale="en-US"><InspectorTab /></LanguageProvider>)
+    fireEvent.click(screen.getByRole('button', { name: /Advanced diagnostics/ }))
+    const fileInput = view.container.querySelector('input[type="file"]') as HTMLInputElement
+    fireEvent.change(fileInput, { target: { files: [pendingFile] } })
+
+    act(() => {
+      useAppStore.setState({
+        conversationId: 'conv-other',
+        conversations: [
+          { id: 'conv-inspector', title: 'Original', updatedAt: '2026-08-15T00:00:00Z', workspaceRoot: 'C:\\Desktop\\MiniCode' },
+          { id: 'conv-other', title: 'Other', updatedAt: '2026-08-15T00:00:00Z', workspaceRoot: 'C:\\Desktop\\MiniCode' },
+        ],
+      })
+    })
+
+    await act(async () => {
+      resolveRead(`{bad json line\n${validLine}\n`)
+      await Promise.resolve()
+    })
+
+    expect(view.container.textContent).not.toContain('late-imported-owner-model')
+    expect(useAppStore.getState().inspectorEntries.some(
+      (entry) => entry.conversationId === 'conv-inspector' && entry.targetKind === 'provider',
+    )).toBe(true)
+
+    act(() => useAppStore.setState({ conversationId: 'conv-inspector' }))
+    expect(view.container.textContent).toContain('late-imported-owner-model')
   })
 })

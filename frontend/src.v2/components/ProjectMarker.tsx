@@ -1,10 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { DEFAULT_PROJECT_APPEARANCE, PROJECT_COLORS, PROJECT_ICONS, type ProjectAppearance } from "../lib/project-appearance";
 import "./ProjectMarker.css";
+
+const isImeComposing = (event: ReactKeyboardEvent<HTMLElement>): boolean =>
+  event.nativeEvent.isComposing
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent.keyCode === 229
+  || event.key === "Process";
 
 export function ProjectMarkerIcon({ appearance, size = 18 }: { appearance?: ProjectAppearance | null; size?: number }) {
   const theme = useAppStore(state => state.resolvedTheme);
@@ -36,7 +43,19 @@ export function ProjectMarker({ name, appearance, onChange }: { name: string; ap
   const select = (marker: ProjectAppearance["marker"]) => { onChange({ ...current, marker }); setOpen(false); trigger.current!.focus(); };
   return <>
     <button ref={trigger} type="button" className="mc-project-icon" aria-label={t("更改 {name} 的标记", { name })} aria-haspopup="dialog" aria-expanded={open} onClick={event => { event.stopPropagation(); setOpen(!open); }}><ProjectMarkerIcon appearance={appearance} /></button>
-    {open && createPortal(<div ref={panel} role="dialog" aria-label={t("项目标记")} className="mc-project-marker-picker" style={{ left: Math.max(8, Math.min(bounds!.left, window.innerWidth - 336)), top: Math.max(8, Math.min(bounds!.bottom + 6, window.innerHeight - 370)) }} onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setOpen(false); trigger.current!.focus(); } }}>
+    {open && createPortal(<div ref={panel} role="dialog" aria-label={t("项目标记")} className="mc-project-marker-picker" style={{ left: Math.max(8, Math.min(bounds!.left, window.innerWidth - 336)), top: Math.max(8, Math.min(bounds!.bottom + 6, window.innerHeight - 370)) }} onClick={event => event.stopPropagation()} onKeyDown={event => {
+      if (event.key !== "Escape") return;
+      if (isImeComposing(event)) {
+        event.stopPropagation();
+        return;
+      }
+      if (!event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        trigger.current!.focus();
+      }
+    }}>
       <div className="mc-project-marker-tabs"><button type="button" aria-pressed={tab === "icons"} onClick={() => setTab("icons")}>{t("图标")}</button><button type="button" aria-pressed={tab === "emoji"} onClick={() => setTab("emoji")}>{t("表情符号")}</button></div>
       <input aria-label={t("搜索标记")} placeholder={t("搜索标记")} value={query} onChange={event => setQuery(event.target.value)} />
       <div className="mc-project-marker-colors">{Object.keys(PROJECT_COLORS).map(color => <button type="button" key={color} aria-label={color} aria-pressed={current.color === color} style={{ background: PROJECT_COLORS[color as keyof typeof PROJECT_COLORS][0] }} onClick={() => onChange({ ...current, color: color as ProjectAppearance["color"] })} />)}</div>

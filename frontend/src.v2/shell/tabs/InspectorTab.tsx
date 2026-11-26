@@ -25,12 +25,22 @@ import { getToolCallsFromMessage } from '../../lib/content-blocks'
 import { safeJsonParse } from '../../lib/safe-parse'
 import { allowDebugMenu } from '../../lib/desktop-debug'
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from '../../protocol/ws-outbox'
+import { useI18n, type Translate } from '../../i18n'
+
+type SessionReplayStatus =
+  | { kind: 'idle' }
+  | { kind: 'no_session' }
+  | { kind: 'loading' }
+  | { kind: 'copied'; count: number }
+  | { kind: 'not_copied' }
+  | { kind: 'error'; message: string }
 
 export const InspectorTab = () => (
   allowDebugMenu() ? <InspectorTabContent /> : <DetailsTab traceExportEnabled={false} focusedOnly />
 )
 
 const InspectorTabContent = () => {
+  const { t } = useI18n()
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities)
   const traceExportEnabled = capabilityFeatureEnabled(runtimeCapabilities, 'agent_trace_export_v1', false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
@@ -46,13 +56,13 @@ const InspectorTabContent = () => {
         style={advancedToggleStyle}
       >
         <span style={{ display: 'grid', gap: 2 }}>
-          <strong style={{ color: 'var(--text-primary)', fontSize: 'var(--text-sm)', fontWeight: 'var(--fw-medium)' }}>高级诊断</strong>
-          <small style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)' }}>面向开发者的事件、性能和原始请求信息</small>
+          <strong style={{ color: 'var(--text-primary)', fontSize: 'var(--text-sm)', fontWeight: 'var(--fw-medium)' }}>{t('inspector.advancedTitle')}</strong>
+          <small style={{ color: 'var(--text-muted)', fontSize: 'var(--text-xs)' }}>{t('inspector.advancedHint')}</small>
         </span>
         <ChevronDown size={16} style={{ transform: advancedOpen ? 'rotate(180deg)' : 'none', transition: 'transform var(--transition-fast)' }} />
       </button>
       {advancedOpen && (
-        <section aria-label="高级诊断" style={{ display: 'grid', gap: 16 }}>
+        <section aria-label={t('inspector.advancedTitle')} style={{ display: 'grid', gap: 16 }}>
           <RunTimelineSection traceExportEnabled={traceExportEnabled} />
           <RuntimeMetricsSection />
           <DetailsTab traceExportEnabled={traceExportEnabled} />
@@ -63,6 +73,9 @@ const InspectorTabContent = () => {
 }
 
 const ControlPlaneSection = () => {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  tRef.current = t
   const conversationId = useAppStore((state) => state.conversationId)
   const conversations = useAppStore((state) => state.conversations)
   const workingDirectory = useAppStore((state) => state.workingDirectory)
@@ -77,6 +90,7 @@ const ControlPlaneSection = () => {
   const conversation = conversations.find((item) => item.id === conversationId)
   const workspaceRoot = conversation?.executionCwd || conversation?.worktreePath || conversation?.workspaceRoot || workingDirectory
   const [controlPlaneRefreshError, setControlPlaneRefreshError] = useState<string | null>(null)
+  const [controlPlaneErrorKind, setControlPlaneErrorKind] = useState<'disconnected' | 'rules_failed' | null>(null)
   const [isRefreshingControlPlane, setIsRefreshingControlPlane] = useState(false)
   const refreshRequestRef = useRef(0)
 
@@ -84,6 +98,7 @@ const ControlPlaneSection = () => {
     if (!isConnected || !conversationId || !workspaceRoot) return
     const requestId = ++refreshRequestRef.current
     setControlPlaneRefreshError(null)
+    setControlPlaneErrorKind(null)
     setIsRefreshingControlPlane(true)
 
     const checkpointListSent = sendClientCommand({
@@ -100,7 +115,8 @@ const ControlPlaneSection = () => {
 
     try {
       if (!checkpointListSent || !runCheckpointListSent) {
-        throw new Error('连接已中断，未能发送全部刷新请求')
+        if (refreshRequestRef.current === requestId) setControlPlaneErrorKind('disconnected')
+        throw new Error(tRef.current('inspector.control.disconnectedError'))
       }
       const permissionResult = await sendClientCommandAwaitResult({
         type: 'conversation.permission.rules.list',
@@ -114,7 +130,11 @@ const ControlPlaneSection = () => {
         && !Array.isArray(permissionResult.data.rules),
       )
       if (!commandResultSucceeded(permissionResult) || resultConversationId !== conversationId || !hasRulesPayload) {
-        throw new Error(permissionResult.message || '权限规则读取失败')
+        if (permissionResult.message) {
+          throw new Error(permissionResult.message)
+        }
+        if (refreshRequestRef.current === requestId) setControlPlaneErrorKind('rules_failed')
+        throw new Error(tRef.current('inspector.control.rulesLoadFailed'))
       }
     } catch (error) {
       if (refreshRequestRef.current === requestId) {
@@ -130,6 +150,7 @@ const ControlPlaneSection = () => {
       refreshRequestRef.current += 1
       setIsRefreshingControlPlane(false)
       setControlPlaneRefreshError(null)
+      setControlPlaneErrorKind(null)
       return
     }
     void refreshControlPlane(true)
@@ -141,15 +162,21 @@ const ControlPlaneSection = () => {
     ...(permissions?.sessionDeny ?? []).map((rule) => rule.pattern).filter(Boolean),
     ...(permissions?.sessionOverrides ?? []).map((rule) => `${rule.pattern}: ${rule.level}`).filter(Boolean),
   ]
+  const displayControlPlaneError =
+    controlPlaneErrorKind === 'disconnected'
+      ? t('inspector.control.disconnectedError')
+      : controlPlaneErrorKind === 'rules_failed'
+        ? t('inspector.control.rulesLoadFailed')
+        : controlPlaneRefreshError
 
   return (
     <div style={{ display: 'grid', gap: 8 }}>
       <div style={sectionHeaderWithActionsStyle}>
-        <SectionLabel label="安全与恢复" />
+        <SectionLabel label={t('inspector.control.section')} />
         {conversationId && workspaceRoot && (
           <SmallButton
             icon={<Database size={14} />}
-            label={isRefreshingControlPlane ? '正在刷新…' : '刷新检查点'}
+            label={isRefreshingControlPlane ? t('inspector.control.refreshing') : t('inspector.control.refreshCheckpoints')}
             onClick={() => void refreshControlPlane(false)}
             disabled={!isConnected || isRefreshingControlPlane}
           />
@@ -157,32 +184,39 @@ const ControlPlaneSection = () => {
       </div>
       <InfoCard>
         {!isConnected && conversationId && workspaceRoot && (
-          <InfoRow label="控制面" value="后端未连接 · 重连后自动刷新" tone="warning" />
+          <InfoRow label={t('inspector.control.label')} value={t('inspector.control.offline')} tone="warning" />
         )}
         {isConnected && isRefreshingControlPlane && (
-          <InfoRow label="控制面" value="正在读取权限规则和检查点…" tone="accent" />
+          <InfoRow label={t('inspector.control.label')} value={t('inspector.control.loading')} tone="accent" />
         )}
-        {controlPlaneRefreshError && (
+        {displayControlPlaneError && (
           <InfoRow
-            label="控制面"
-            value={`刷新失败 · ${controlPlaneRefreshError}`}
-            title={controlPlaneRefreshError}
+            label={t('inspector.control.label')}
+            value={t('inspector.control.refreshFailed', { error: displayControlPlaneError })}
+            title={displayControlPlaneError}
             tone="warning"
           />
         )}
         {hydration && (
           <InfoRow
-            label="会话恢复"
-            value={hydration.isHydrating ? '正在恢复上下文和运行状态' : `已完成 · ${new Date(hydration.updatedAt).toLocaleTimeString()}`}
+            label={t('inspector.control.sessionRestore')}
+            value={hydration.isHydrating
+              ? t('inspector.control.hydrating')
+              : t('inspector.control.hydrated', { time: new Date(hydration.updatedAt).toLocaleTimeString() })}
             tone={hydration.isHydrating ? 'accent' : 'muted'}
           />
         )}
         {permissions && (
           <>
-            <InfoRow label="权限模式" value={`${permissions.mode} · ${permissions.contextSource}`} mono />
+            <InfoRow label={t('inspector.control.permissionMode')} value={`${permissions.mode} · ${permissions.contextSource}`} mono />
             <InfoRow
-              label="权限规则"
-              value={`会话拒绝 ${permissions.sessionDeny.length} · 覆盖 ${permissions.sessionOverrides.length} · 系统拒绝 ${permissions.systemDeny.length} · 临时允许 ${permissions.sessionPromptRules.length}`}
+              label={t('inspector.control.permissionRules')}
+              value={t('inspector.control.permissionSummary', {
+                sessionDeny: permissions.sessionDeny.length,
+                sessionOverrides: permissions.sessionOverrides.length,
+                systemDeny: permissions.systemDeny.length,
+                sessionPromptRules: permissions.sessionPromptRules.length,
+              })}
               tone={permissions.sessionDeny.length + permissions.systemDeny.length > 0 ? 'warning' : 'muted'}
               title={permissionPatterns.join('\n') || undefined}
             />
@@ -190,124 +224,165 @@ const ControlPlaneSection = () => {
         )}
         {guidelineReload && (
           <InfoRow
-            label="项目指令"
-            value={`${guidelineReload.path || '指令源'} 已重载 · 下一回合生效 · ${new Date(guidelineReload.updatedAt).toLocaleTimeString()}`}
+            label={t('inspector.control.projectInstructions')}
+            value={t('inspector.control.reloadedNextTurn', {
+              source: guidelineReload.path || t('inspector.control.instructionSource'),
+              time: new Date(guidelineReload.updatedAt).toLocaleTimeString(),
+            })}
             tone="accent"
             mono
           />
         )}
         <InfoRow
-          label="文件检查点"
-          value={checkpointCollection ? `${checkpointCollection.checkpoints.length} 个 · ${new Date(checkpointCollection.updatedAt).toLocaleTimeString()} 更新` : '尚未读取'}
+          label={t('inspector.control.fileCheckpoints')}
+          value={checkpointCollection
+            ? t('inspector.control.fileCheckpointsValue', {
+                count: checkpointCollection.checkpoints.length,
+                time: new Date(checkpointCollection.updatedAt).toLocaleTimeString(),
+              })
+            : t('inspector.control.notRead')}
           tone={checkpointCollection?.checkpoints.length ? 'accent' : 'muted'}
         />
         {latestCheckpoints.map((checkpoint) => (
           <InfoRow
             key={checkpoint.id}
-            label={checkpoint.toolName || '写入保护'}
-            value={`${checkpoint.paths.length} 个路径 · ${checkpoint.paths.slice(0, 2).join(', ') || '无路径'} · ${new Date(checkpoint.createdAt).toLocaleTimeString()}`}
+            label={checkpoint.toolName || t('inspector.control.writeProtect')}
+            value={t('inspector.control.checkpointPaths', {
+              count: checkpoint.paths.length,
+              paths: checkpoint.paths.slice(0, 2).join(', ') || t('inspector.control.noPaths'),
+              time: new Date(checkpoint.createdAt).toLocaleTimeString(),
+            })}
             title={`${checkpoint.id}\n${checkpoint.paths.join('\n')}`}
             mono
           />
         ))}
         {runCheckpointCollection && (
           <InfoRow
-            label="运行检查点"
-            value={`${runCheckpointCollection.checkpoints.length} 个快照 · ${runCheckpointCollection.runs.length} 个运行 · ${runCheckpointCollection.subagents.length} 个子 Agent`}
+            label={t('inspector.control.runCheckpoints')}
+            value={t('inspector.control.runCheckpointsValue', {
+              checkpoints: runCheckpointCollection.checkpoints.length,
+              runs: runCheckpointCollection.runs.length,
+              subagents: runCheckpointCollection.subagents.length,
+            })}
           />
         )}
         {resume && (
           <InfoRow
-            label="最近恢复"
+            label={t('inspector.control.lastResume')}
             value={resume.resumed
-              ? `${resume.checkpointRunId || '未知运行'} · 第 ${resume.iteration ?? 0} 轮${resume.stoppedReason ? ` · 原因 ${resume.stoppedReason}` : ''}`
-              : resume.message || '没有可恢复运行'}
+              ? t('inspector.control.resumeSummary', {
+                  runId: resume.checkpointRunId || t('inspector.control.unknownRun'),
+                  iteration: resume.iteration ?? 0,
+                  reasonSuffix: resume.stoppedReason ? t('inspector.control.resumeReasonSuffix', { reason: resume.stoppedReason }) : '',
+                })
+              : resume.message || t('inspector.control.noResumableRun')}
             tone={resume.resumed ? 'accent' : 'muted'}
           />
         )}
-        {recentWorkspaces.length > 0 && <InfoRow label="最近工作区" value={`${recentWorkspaces.length} 个已记录`} />}
+        {recentWorkspaces.length > 0 && (
+          <InfoRow label={t('inspector.control.recentWorkspaces')} value={t('inspector.control.recordedCount', { count: recentWorkspaces.length })} />
+        )}
       </InfoCard>
     </div>
   )
 }
 
 const RunOverviewSection = () => {
+  const { t } = useI18n()
   const messages = usePanelMessages()
   const agentProgress = useAppStore((s) => s.agentProgress)
   const replayEvents = useMemo(() => buildRunReplayEvents(messages, agentProgress), [messages, agentProgress])
   const summary = useMemo(() => buildRunReplaySummary(replayEvents), [replayEvents])
   const status = summary.outcome === 'needs_attention'
-    ? `${summary.failedOrBlocked} 项需要处理`
+    ? t('inspector.run.needsAttention', { count: summary.failedOrBlocked })
     : summary.outcome === 'running'
-      ? `${summary.running} 项进行中`
+      ? t('inspector.run.runningCount', { count: summary.running })
       : summary.outcome === 'pending'
-        ? `${summary.pending} 项等待中`
+        ? t('inspector.run.pendingCount', { count: summary.pending })
         : summary.outcome === 'completed'
-          ? '已完成'
-          : '尚未开始'
+          ? t('inspector.run.completed')
+          : t('inspector.run.notStarted')
   return (
     <div style={{ display: 'grid', gap: 8 }}>
-      <SectionLabel label="本次运行" />
+      <SectionLabel label={t('inspector.run.section')} />
       <InfoCard>
-        <InfoRow label="状态" value={status} tone={summary.outcome === 'needs_attention' ? 'warning' : summary.outcome === 'running' ? 'accent' : 'muted'} />
-        {replayEvents.length > 0 && <InfoRow label="活动" value={`${replayEvents.length} 条`} />}
-        {summary.spanMs != null && <InfoRow label="耗时" value={`${(summary.spanMs / 1000).toFixed(1)} 秒`} mono />}
+        <InfoRow label={t('inspector.run.status')} value={status} tone={summary.outcome === 'needs_attention' ? 'warning' : summary.outcome === 'running' ? 'accent' : 'muted'} />
+        {replayEvents.length > 0 && <InfoRow label={t('inspector.run.activity')} value={t('inspector.run.eventCount', { count: replayEvents.length })} />}
+        {summary.spanMs != null && <InfoRow label={t('inspector.run.duration')} value={t('inspector.run.seconds', { seconds: (summary.spanMs / 1000).toFixed(1) })} mono />}
       </InfoCard>
     </div>
   )
 }
 
 const RunTimelineSection = ({ traceExportEnabled }: { traceExportEnabled: boolean }) => {
+  const { t } = useI18n()
+  const tRef = useRef(t)
+  tRef.current = t
   const messages = usePanelMessages()
   const agentProgress = useAppStore((s) => s.agentProgress)
   const conversationId = useAppStore((s) => s.conversationId)
   const [expanded, setExpanded] = useState(false)
-  const [sessionReplayStatus, setSessionReplayStatus] = useState('')
+  const [sessionReplayStatus, setSessionReplayStatus] = useState<SessionReplayStatus>({ kind: 'idle' })
   const replayEvents = useMemo(() => buildRunReplayEvents(messages, agentProgress), [messages, agentProgress])
-  const replaySummary = useMemo(() => buildRunReplaySummary(replayEvents), [replayEvents])
+  const replaySummary = useMemo(() => buildRunReplaySummary(replayEvents), [messages, agentProgress])
   const exportJsonl = () => runTimelineExportJsonl(messages, agentProgress)
   const replayJsonl = () => runTimelineReplayJsonl(messages, agentProgress)
   const copySessionReplay = async () => {
     const sessionId = getWebSocket()?.sessionId
     if (!sessionId) {
-      setSessionReplayStatus('当前没有活动会话')
+      setSessionReplayStatus({ kind: 'no_session' })
       return
     }
-    setSessionReplayStatus('正在读取会话记录…')
+    setSessionReplayStatus({ kind: 'loading' })
     try {
       const payload = await fetchReplayExport({ sessionId, conversationId, limit: 500 })
-      if (await copyText(JSON.stringify(payload, null, 2), '会话记录')) setSessionReplayStatus(`已复制 ${payload.event_count} 条会话事件`)
-      else setSessionReplayStatus('会话记录未复制')
+      if (await copyText(JSON.stringify(payload, null, 2), tRef.current('inspector.timelineSection.sessionName'))) {
+        setSessionReplayStatus({ kind: 'copied', count: payload.event_count })
+      } else {
+        setSessionReplayStatus({ kind: 'not_copied' })
+      }
     } catch (error) {
-      setSessionReplayStatus(error instanceof Error ? error.message : String(error))
+      setSessionReplayStatus({ kind: 'error', message: error instanceof Error ? error.message : String(error) })
     }
   }
+  const sessionReplayStatusText =
+    sessionReplayStatus.kind === 'no_session'
+      ? t('inspector.timelineSection.noActiveSession')
+      : sessionReplayStatus.kind === 'loading'
+        ? t('inspector.timelineSection.loadingSession')
+        : sessionReplayStatus.kind === 'copied'
+          ? t('inspector.timelineSection.copiedSessionEvents', { count: sessionReplayStatus.count })
+          : sessionReplayStatus.kind === 'not_copied'
+            ? t('inspector.timelineSection.sessionCopyFailed')
+            : sessionReplayStatus.kind === 'error'
+              ? sessionReplayStatus.message
+              : ''
   return (
     <div style={{ display: 'grid', gap: 8 }}>
       <div style={sectionHeaderWithActionsStyle}>
-        <SectionLabel label="运行记录" />
+        <SectionLabel label={t('inspector.timelineSection.section')} />
         <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
           <SmallButton
             icon={<TerminalSquare size={14} />}
-            label={expanded ? '收起事件' : '查看最近事件'}
+            label={expanded ? t('inspector.timelineSection.collapse') : t('inspector.timelineSection.expand')}
             onClick={() => setExpanded((value) => !value)}
           />
         {traceExportEnabled && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <SmallButton icon={<Copy size={14} />} label="复制 JSONL" onClick={() => void copyText(exportJsonl(), 'JSONL', '已复制 JSONL')} />
-            <SmallButton icon={<Download size={14} />} label="下载 JSONL" onClick={() => downloadText('minicode-run-timeline.jsonl', exportJsonl(), 'application/x-ndjson')} />
-            <SmallButton icon={<Copy size={14} />} label="复制回放" onClick={() => void copyText(replayJsonl(), '回放', '已复制回放')} />
-            <SmallButton icon={<Download size={14} />} label="下载回放" onClick={() => downloadText('minicode-run-replay.jsonl', replayJsonl(), 'application/x-ndjson')} />
-            <SmallButton icon={<Copy size={14} />} label="复制会话回放" onClick={() => void copySessionReplay()} />
+            <SmallButton icon={<Copy size={14} />} label={t('inspector.timelineSection.copyJsonl')} onClick={() => void copyText(exportJsonl(), 'JSONL', t('inspector.timelineSection.copiedJsonl'))} />
+            <SmallButton icon={<Download size={14} />} label={t('inspector.timelineSection.downloadJsonl')} onClick={() => downloadText('minicode-run-timeline.jsonl', exportJsonl(), 'application/x-ndjson')} />
+            <SmallButton icon={<Copy size={14} />} label={t('inspector.timelineSection.copyReplay')} onClick={() => void copyText(replayJsonl(), t('inspector.timelineSection.replayName'), t('inspector.timelineSection.copiedReplay'))} />
+            <SmallButton icon={<Download size={14} />} label={t('inspector.timelineSection.downloadReplay')} onClick={() => downloadText('minicode-run-replay.jsonl', replayJsonl(), 'application/x-ndjson')} />
+            <SmallButton icon={<Copy size={14} />} label={t('inspector.timelineSection.copySessionReplay')} onClick={() => void copySessionReplay()} />
           </div>
         )}
         </div>
       </div>
-      {traceExportEnabled && sessionReplayStatus && <div style={sessionReplayStatusStyle}>{sessionReplayStatus}</div>}
+      {traceExportEnabled && sessionReplayStatusText && <div style={sessionReplayStatusStyle}>{sessionReplayStatusText}</div>}
       <InfoCard>
-        <InfoRow label="事件" value={replayEvents.length === 0 ? '暂无运行事件' : `${replayEvents.length} 条`} mono />
-        <InfoRow label="状态" value={replaySummary.outcome === 'needs_attention' ? `${replaySummary.failedOrBlocked} 项需要处理` : replaySummary.outcome === 'running' ? `${replaySummary.running} 项进行中` : replaySummary.outcome === 'pending' ? `${replaySummary.pending} 项等待中` : replaySummary.outcome === 'completed' ? '已完成' : '空闲'} tone={replaySummary.outcome === 'needs_attention' ? 'warning' : replaySummary.outcome === 'running' ? 'accent' : 'muted'} />
-        <InfoRow label="耗时" value={replaySummary.spanMs == null ? '—' : `${(replaySummary.spanMs / 1000).toFixed(1)} 秒`} mono />
+        <InfoRow label={t('inspector.timelineSection.eventsLabel')} value={replayEvents.length === 0 ? t('inspector.timelineSection.noEvents') : t('inspector.run.eventCount', { count: replayEvents.length })} mono />
+        <InfoRow label={t('inspector.run.status')} value={replaySummary.outcome === 'needs_attention' ? t('inspector.run.needsAttention', { count: replaySummary.failedOrBlocked }) : replaySummary.outcome === 'running' ? t('inspector.run.runningCount', { count: replaySummary.running }) : replaySummary.outcome === 'pending' ? t('inspector.run.pendingCount', { count: replaySummary.pending }) : replaySummary.outcome === 'completed' ? t('inspector.run.completed') : t('inspector.run.idle')} tone={replaySummary.outcome === 'needs_attention' ? 'warning' : replaySummary.outcome === 'running' ? 'accent' : 'muted'} />
+        <InfoRow label={t('inspector.run.duration')} value={replaySummary.spanMs == null ? '—' : t('inspector.run.seconds', { seconds: (replaySummary.spanMs / 1000).toFixed(1) })} mono />
       </InfoCard>
       {expanded && (
         <div style={timelineShellStyle}>
@@ -322,15 +397,16 @@ const RunTimelineSection = ({ traceExportEnabled }: { traceExportEnabled: boolea
 }
 
 const ReplayPreview = ({ events, summary }: { events: RunReplayEvent[]; summary: RunReplaySummary }) => {
+  const { t } = useI18n()
   const visibleEvents = events.slice(0, 8)
   return (
     <div style={{ display: 'grid', gap: 8 }}>
-      <SectionLabel label="回放预览" />
+      <SectionLabel label={t('inspector.replay.section')} />
       <InfoCard>
-        <InfoRow label="事件" value={`${summary.events} 条可回放`} mono />
-        <InfoRow label="覆盖率" value={`${summary.coveragePercent}% 有计时 · ${summary.phases.join(', ') || '无阶段'}`} tone={summary.coveragePercent >= 95 ? 'accent' : 'warning'} mono />
-        <InfoRow label="结果" value={replayOutcomeLabel(summary)} tone={summary.outcome === 'needs_attention' ? 'warning' : summary.outcome === 'completed' ? 'accent' : 'muted'} />
-        <InfoRow label="耗时" value={summary.spanMs == null ? '—' : `${(summary.spanMs / 1000).toFixed(2)} 秒`} mono />
+        <InfoRow label={t('inspector.timelineSection.eventsLabel')} value={t('inspector.replay.replayableCount', { count: summary.events })} mono />
+        <InfoRow label={t('inspector.replay.coverage')} value={t('inspector.replay.coverageValue', { percent: summary.coveragePercent, phases: summary.phases.join(', ') || t('inspector.replay.noPhases') })} tone={summary.coveragePercent >= 95 ? 'accent' : 'warning'} mono />
+        <InfoRow label={t('inspector.replay.outcome')} value={replayOutcomeLabel(summary, t)} tone={summary.outcome === 'needs_attention' ? 'warning' : summary.outcome === 'completed' ? 'accent' : 'muted'} />
+        <InfoRow label={t('inspector.run.duration')} value={summary.spanMs == null ? '—' : t('inspector.run.seconds', { seconds: (summary.spanMs / 1000).toFixed(2) })} mono />
       </InfoCard>
       <div style={replayListStyle}>
         {visibleEvents.map((event) => (
@@ -342,7 +418,7 @@ const ReplayPreview = ({ events, summary }: { events: RunReplayEvent[]; summary:
           </div>
         ))}
         {events.length > visibleEvents.length && (
-          <div style={replayMoreStyle}>另有 {events.length - visibleEvents.length} 条回放事件</div>
+          <div style={replayMoreStyle}>{t('inspector.replay.moreEvents', { count: events.length - visibleEvents.length })}</div>
         )}
       </div>
     </div>
@@ -352,6 +428,7 @@ const ReplayPreview = ({ events, summary }: { events: RunReplayEvent[]; summary:
 // ── Context Tab ────────────────────────────────────────────────
 
 const ContextTab = () => {
+  const { t } = useI18n()
   const conversationId = useAppStore((s) => s.conversationId)
   const conversations = useAppStore((s) => s.conversations)
   const workingDirectory = useAppStore((s) => s.workingDirectory)
@@ -359,7 +436,6 @@ const ContextTab = () => {
   const contextUsage = useAppStore((s) => s.contextUsage)
   const terminalSessions = useAppStore((s) => s.terminalSessions)
   const activeEditorPath = useAppStore((s) => s.activeEditorPath)
-  const setRightStackTab = useAppStore((s) => s.setRightStackTab)
 
   const [gitStatus, setGitStatus] = useState<WorkspaceGitStatusResponse | null>(null)
   const [gitLoading, setGitLoading] = useState(false)
@@ -368,10 +444,10 @@ const ContextTab = () => {
 
   const conversation = conversations.find((c) => c.id === conversationId)
   const workspacePath = conversation?.executionCwd || conversation?.worktreePath || conversation?.workspaceRoot || workingDirectory || workspaceGit?.currentPath || ''
-  const branch = conversation?.gitBranch || workspaceGit?.branch || '无分支'
+  const rawBranch = conversation?.gitBranch || workspaceGit?.branch || ''
   const hasWorkspacePath = Boolean(workspacePath.trim())
-  const displayWorkspace = workspaceDisplayName(workspacePath, '本机')
-  const displayBranch = branchDisplayName(branch) || '无分支'
+  const displayWorkspace = workspaceDisplayName(workspacePath, t('inspector.context.thisComputer'))
+  const displayBranch = branchDisplayName(rawBranch)
   const contextPercent = contextUsage && contextUsage.limit > 0 ? Math.round((contextUsage.used / contextUsage.limit) * 100) : null
   const contextLedger = contextUsage?.ledger
   const visibleLedgerEntries = contextLedger?.entries.filter((entry) =>
@@ -422,83 +498,93 @@ const ContextTab = () => {
     <div style={{ display: 'grid', gap: 10 }}>
       {hasSessionRows && (
         <>
-          <SectionLabel label="会话" />
+          <SectionLabel label={t('inspector.context.session')} />
           <InfoCard>
-            <InfoRow label="任务" value={conversation?.title || conversationId || '未命名'} />
+            <InfoRow label={t('inspector.context.task')} value={conversation?.title || conversationId || t('inspector.context.unnamed')} />
             {hasWorkspacePath && (
               <InfoRow
-                label="工作区模式"
-                value={conversation?.gitIsolated || workspaceGit?.isWorktree ? '隔离工作区' : '共享工作区'}
+                label={t('inspector.context.workspaceMode')}
+                value={conversation?.gitIsolated || workspaceGit?.isWorktree ? t('inspector.context.isolatedWorkspace') : t('inspector.context.sharedWorkspace')}
                 tone={conversation?.gitIsolated || workspaceGit?.isWorktree ? 'accent' : 'muted'}
               />
             )}
-            {displayBranch !== '无分支' && <InfoRow label="分支" value={displayBranch} mono />}
+            {displayBranch && <InfoRow label={t('inspector.context.branch')} value={displayBranch} mono />}
           </InfoCard>
         </>
       )}
       {hasWorkspaceRows && (
         <>
-          <SectionLabel label="工作区" />
+          <SectionLabel label={t('inspector.context.workspace')} />
           <InfoCard>
-            <InfoRow label="位置" value={displayWorkspace} mono />
+            <InfoRow label={t('inspector.context.location')} value={displayWorkspace} mono />
             <InfoRow
-              label="更改"
-              value={gitLoading ? '检查中…' : gitError ? '暂不可用' : changedCount == null ? '未知' : changedCount === 0 ? '无更改' : `${changedCount} 项`}
+              label={t('inspector.context.changes')}
+              value={gitLoading ? t('inspector.context.checking') : gitError ? t('inspector.context.unavailable') : changedCount == null ? t('inspector.context.unknown') : changedCount === 0 ? t('inspector.context.noChanges') : t('inspector.context.changeCount', { count: changedCount })}
               tone={gitError || (changedCount && changedCount > 0) ? 'warning' : 'muted'}
             />
             {gitError && (
               <div style={{ color: 'var(--state-warning)', background: 'color-mix(in oklch, var(--state-warning) 9%, transparent)', border: '1px solid color-mix(in oklch, var(--state-warning) 32%, transparent)', borderRadius: 'var(--radius-sm, 4px)', padding: '6px 8px', fontSize: 'var(--text-xs)', lineHeight: 1.4 }}>
-                无法读取 Git 状态：{gitError}
+                {t('inspector.context.gitReadError', { error: gitError })}
               </div>
             )}
             <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
-              <SmallButton icon={<FolderOpen size={14} />} label="打开位置" disabled={!isDesktop()} onClick={() => void revealPath(workspacePath)} />
-              <SmallButton icon={<Copy size={14} />} label="复制路径" onClick={() => void copyText(workspacePath, '路径', '已复制路径')} />
-              <SmallButton icon={<GitBranch size={14} />} label="刷新" onClick={refreshGitStatus} disabled={gitLoading} />
+              <SmallButton icon={<FolderOpen size={14} />} label={t('inspector.context.openLocation')} disabled={!isDesktop()} onClick={() => void revealPath(workspacePath)} />
+              <SmallButton icon={<Copy size={14} />} label={t('inspector.context.copyPath')} onClick={() => void copyText(workspacePath, t('inspector.context.pathLabel'), t('inspector.context.copiedPath'))} />
+              <SmallButton icon={<GitBranch size={14} />} label={t('inspector.context.refresh')} onClick={refreshGitStatus} disabled={gitLoading} />
             </div>
           </InfoCard>
         </>
       )}
       {hasRuntimeRows && (
         <>
-          <SectionLabel label="运行环境" />
+          <SectionLabel label={t('inspector.context.runtimeEnv')} />
           <InfoCard>
             {contextPercent != null && (
-              <InfoRow label="上下文" value={`${contextPercent}% (${contextUsage?.used}/${contextUsage?.limit})`} tone={contextPercent >= 85 ? 'warning' : 'muted'} />
+              <InfoRow label={t('inspector.context.contextLabel')} value={`${contextPercent}% (${contextUsage?.used}/${contextUsage?.limit})`} tone={contextPercent >= 85 ? 'warning' : 'muted'} />
             )}
             {contextUsage?.compactedAt && (
               <InfoRow
-                label="最近压缩"
-                value={`${new Date(contextUsage.compactedAt).toLocaleTimeString()}：${contextUsage.compactSummary || '已完成'}`}
+                label={t('inspector.context.lastCompaction')}
+                value={t('inspector.context.compactionValue', {
+                  time: new Date(contextUsage.compactedAt).toLocaleTimeString(),
+                  summary: contextUsage.compactSummary || t('inspector.context.completed'),
+                })}
                 tone="accent"
               />
             )}
-            {terminalSessions.length > 0 && <InfoRow label="终端" value={String(terminalSessions.length)} />}
-            {activeEditorPath && <InfoRow label="编辑器" value={activeEditorPath} mono />}
+            {terminalSessions.length > 0 && <InfoRow label={t('inspector.context.terminal')} value={String(terminalSessions.length)} />}
+            {activeEditorPath && <InfoRow label={t('inspector.context.editor')} value={activeEditorPath} mono />}
             {terminalSessions.length > 0 && (
-              <SmallButton icon={<TerminalSquare size={14} />} label="打开终端" onClick={() => useAppStore.getState().openBottomTab('terminal')} />
+              <SmallButton icon={<TerminalSquare size={14} />} label={t('inspector.context.openTerminal')} onClick={() => useAppStore.getState().openBottomTab('terminal')} />
             )}
           </InfoCard>
         </>
       )}
       {contextLedger && (
         <>
-          <SectionLabel label="上下文用量" />
+          <SectionLabel label={t('inspector.context.usageSection')} />
           <InfoCard>
-            <InfoRow label="估算" value={`${formatNumber(contextLedger.estimated_tokens)} 令牌`} mono />
-            <InfoRow label="实际" value={`${formatNumber(contextLedger.actual_tokens)} 令牌`} mono />
-            <InfoRow label="压缩次数" value={String(contextLedger.compaction_count)} mono />
+            <InfoRow label={t('inspector.context.estimated')} value={t('inspector.context.tokenCount', { tokens: formatNumber(contextLedger.estimated_tokens) })} mono />
+            <InfoRow label={t('inspector.context.actual')} value={t('inspector.context.tokenCount', { tokens: formatNumber(contextLedger.actual_tokens) })} mono />
+            <InfoRow label={t('inspector.context.compactions')} value={String(contextLedger.compaction_count)} mono />
             <InfoRow
-              label="原生附件"
-              value={`${formatNumber(contextLedger.native_attachment_tokens)} 令牌 · ${contextLedger.native_attachment_count} 项`}
+              label={t('inspector.context.nativeAttachments')}
+              value={t('inspector.context.tokensAndItems', {
+                tokens: formatNumber(contextLedger.native_attachment_tokens),
+                count: contextLedger.native_attachment_count,
+              })}
               mono
               tone={contextLedger.native_attachment_count > 0 ? 'accent' : 'muted'}
             />
             {visibleLedgerEntries.map((entry) => (
               <InfoRow
                 key={entry.category}
-                label={localizedLedgerLabel(entry.label)}
-                value={`${formatNumber(entry.estimated_tokens)} 令牌 · ${entry.item_count} 项 · ${entry.source_count} 个来源`}
+                label={localizedLedgerLabel(entry.label, t)}
+                value={t('inspector.context.ledgerValue', {
+                  tokens: formatNumber(entry.estimated_tokens),
+                  items: entry.item_count,
+                  sources: entry.source_count,
+                })}
                 mono
                 title={entry.sources.length > 0 ? entry.sources.join(', ') : undefined}
               />
@@ -513,6 +599,7 @@ const ContextTab = () => {
 // ── Details Tab ────────────────────────────────────────────────
 
 const RuntimeMetricsSection = () => {
+  const { t } = useI18n()
   const messages = usePanelMessages()
   const agentProgress = useAppStore((s) => s.agentProgress)
   const inspectorEntries = useAppStore((s) => s.inspectorEntries)
@@ -526,25 +613,26 @@ const RuntimeMetricsSection = () => {
   if (!summary.hasSignals) return null
   return (
     <div style={{ display: 'grid', gap: 8 }}>
-      <SectionLabel label="性能指标" />
+      <SectionLabel label={t('inspector.metrics.section')} />
       <InfoCard>
-        <InfoRow label="首字时间" value={formatMaybeMs(summary.ttftMs)} mono tone={metricTone(summary.ttftMs, 2500)} />
-        <InfoRow label="工具启动" value={formatMaybeMs(summary.avgToolStartLatencyMs)} mono tone={metricTone(summary.avgToolStartLatencyMs, 500)} />
-        <InfoRow label="工具执行" value={formatMaybeMs(summary.avgToolExecMs)} mono />
-        <InfoRow label="缓存收益" value={`${formatNumber(summary.cacheSavedMs)} ms${summary.cacheHitRate == null ? '' : ` · 命中 ${summary.cacheHitRate}%`}`} mono tone={summary.cacheSavedMs > 0 ? 'accent' : 'muted'} />
-        <InfoRow label="批处理" value={summary.batchedGroups > 0 ? `${summary.batchedTools} 个工具 / ${summary.batchedGroups} 组` : '未分组调度'} tone={summary.batchedGroups > 0 ? 'accent' : 'muted'} />
-        <InfoRow label="协作" value={coordinationMetricLabel(summary)} tone={summary.subagentSignals > 0 ? 'accent' : 'muted'} />
-        <InfoRow label="预热" value={summary.prefetchSignals > 0 ? `${summary.prefetchSignals} 个缓存信号` : '无预热信号'} tone={summary.prefetchSignals > 0 ? 'accent' : 'muted'} />
-        <InfoRow label="停顿" value={summary.stallSignals > 0 ? `${summary.stallSignals} 个信号` : '无'} tone={summary.stallSignals > 0 ? 'warning' : 'muted'} />
-        <InfoRow label="恢复" value={summary.recoveryTotal > 0 ? `${summary.recoverySucceeded}/${summary.recoveryTotal} 成功` : '未触发恢复'} tone={summary.recoveryTotal > summary.recoverySucceeded ? 'warning' : summary.recoveryTotal > 0 ? 'accent' : 'muted'} />
-        <InfoRow label="审批等待" value={summary.approvalSignals > 0 ? `${summary.approvalSignals} 次` : '无'} tone={summary.approvalSignals > 0 ? 'warning' : 'muted'} />
-        <InfoRow label="追踪完整度" value={summary.traceCompleteness == null ? '—' : `${summary.traceCompleteness}% 有计时`} tone={summary.traceCompleteness != null && summary.traceCompleteness < 95 ? 'warning' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.ttft')} value={formatMaybeMs(summary.ttftMs)} mono tone={metricTone(summary.ttftMs, 2500)} />
+        <InfoRow label={t('inspector.metrics.toolStart')} value={formatMaybeMs(summary.avgToolStartLatencyMs)} mono tone={metricTone(summary.avgToolStartLatencyMs, 500)} />
+        <InfoRow label={t('inspector.metrics.toolExec')} value={formatMaybeMs(summary.avgToolExecMs)} mono />
+        <InfoRow label={t('inspector.metrics.cacheSaved')} value={`${formatNumber(summary.cacheSavedMs)} ms${summary.cacheHitRate == null ? '' : t('inspector.metrics.cacheHitSuffix', { rate: summary.cacheHitRate })}`} mono tone={summary.cacheSavedMs > 0 ? 'accent' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.batch')} value={summary.batchedGroups > 0 ? t('inspector.metrics.batchedValue', { tools: summary.batchedTools, groups: summary.batchedGroups }) : t('inspector.metrics.unbatched')} tone={summary.batchedGroups > 0 ? 'accent' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.coordination')} value={coordinationMetricLabel(summary, t)} tone={summary.subagentSignals > 0 ? 'accent' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.prefetch')} value={summary.prefetchSignals > 0 ? t('inspector.metrics.prefetchSignals', { count: summary.prefetchSignals }) : t('inspector.metrics.noPrefetch')} tone={summary.prefetchSignals > 0 ? 'accent' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.stall')} value={summary.stallSignals > 0 ? t('inspector.metrics.signalCount', { count: summary.stallSignals }) : t('inspector.metrics.none')} tone={summary.stallSignals > 0 ? 'warning' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.recovery')} value={summary.recoveryTotal > 0 ? t('inspector.metrics.recoverySuccess', { succeeded: summary.recoverySucceeded, total: summary.recoveryTotal }) : t('inspector.metrics.noRecovery')} tone={summary.recoveryTotal > summary.recoverySucceeded ? 'warning' : summary.recoveryTotal > 0 ? 'accent' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.approvalWait')} value={summary.approvalSignals > 0 ? t('inspector.metrics.timesCount', { count: summary.approvalSignals }) : t('inspector.metrics.none')} tone={summary.approvalSignals > 0 ? 'warning' : 'muted'} />
+        <InfoRow label={t('inspector.metrics.traceCompleteness')} value={summary.traceCompleteness == null ? '—' : t('inspector.metrics.timedPercent', { percent: summary.traceCompleteness })} tone={summary.traceCompleteness != null && summary.traceCompleteness < 95 ? 'warning' : 'muted'} />
       </InfoCard>
     </div>
   )
 }
 
 const DetailsTab = ({ traceExportEnabled, focusedOnly = false }: { traceExportEnabled: boolean; focusedOnly?: boolean }) => {
+  const { t } = useI18n()
   const allLiveEntries = useAppStore((s) => s.inspectorEntries)
   const messages = usePanelMessages()
   const conversationId = useAppStore((s) => s.conversationId)
@@ -622,6 +710,14 @@ const DetailsTab = ({ traceExportEnabled, focusedOnly = false }: { traceExportEn
     : <pre style={jsonBlockStyle}>{JSON.stringify(focusedEntry.payload, null, 2)}</pre>)
   if (focusedOnly) return focusedDetails || null
 
+  const filterLabels = {
+    all: t('inspector.details.filter.all'),
+    provider: t('inspector.details.filter.provider'),
+    tool: t('inspector.details.filter.tool'),
+    cache: t('inspector.details.filter.cache'),
+    usage: t('inspector.details.filter.usage'),
+  } as const
+
   return (
     <div style={{ display: 'grid', gap: 10 }}>
       <input
@@ -634,38 +730,38 @@ const DetailsTab = ({ traceExportEnabled, focusedOnly = false }: { traceExportEn
           event.target.value = ''
         }}
       />
-      <SectionLabel label="原始诊断" />
+      <SectionLabel label={t('inspector.details.section')} />
       {!focusedEntry && inspectorEntries.length === 0 && (
         <InfoCard>
-          <InfoRow label="记录" value="暂无诊断记录" />
-          <SmallButton icon={<Upload size={14} />} label="导入 JSONL" onClick={() => importRef.current?.click()} />
+          <InfoRow label={t('inspector.details.records')} value={t('inspector.details.noRecords')} />
+          <SmallButton icon={<Upload size={14} />} label={t('inspector.details.importJsonl')} onClick={() => importRef.current?.click()} />
         </InfoCard>
       )}
       {(focusedEntry || inspectorEntries.length > 0) && (
         <>
           {providerEntries.length > 0 && (
             <InfoCard>
-              <InfoRow label="模型调用" value={`${providerEntries.length} 次`} />
-              <InfoRow label="计量轮次" value={`${usageTotals.turns} 轮`} />
-              <InfoRow label="令牌" value={`${formatNumber(usageTotals.input)} 输入 / ${formatNumber(usageTotals.output)} 输出`} mono />
-              <InfoRow label="提示词" value={`${formatNumber(promptCacheOrdinaryInputTokens(usageTotals))} 普通 · ${formatNumber(usageTotals.cacheRead)} 缓存读取 · ${formatNumber(usageTotals.cacheWrite)} 缓存写入 · ${formatNumber(promptCacheEffectivePromptTokens(usageTotals))} 总量`} mono />
-              <InfoRow label="缓存" value={`${sessionCacheHit == null ? 'n/a' : `${Math.round(sessionCacheHit)}%`} 命中 · 读取 ${formatNumber(usageTotals.cacheRead)} · 写入 ${formatNumber(usageTotals.cacheWrite)}`} tone={sessionCacheHit ? 'accent' : 'muted'} />
-              <InfoRow label="推理令牌" value={formatNumber(usageTotals.reasoning ?? 0)} mono />
+              <InfoRow label={t('inspector.details.modelCalls')} value={t('inspector.metrics.timesCount', { count: providerEntries.length })} />
+              <InfoRow label={t('inspector.details.meteredTurns')} value={t('inspector.details.turnsCount', { count: usageTotals.turns })} />
+              <InfoRow label={t('inspector.details.tokens')} value={t('inspector.details.tokensValue', { input: formatNumber(usageTotals.input), output: formatNumber(usageTotals.output) })} mono />
+              <InfoRow label={t('inspector.details.prompt')} value={t('inspector.details.promptValue', { ordinary: formatNumber(promptCacheOrdinaryInputTokens(usageTotals)), read: formatNumber(usageTotals.cacheRead), write: formatNumber(usageTotals.cacheWrite), total: formatNumber(promptCacheEffectivePromptTokens(usageTotals)) })} mono />
+              <InfoRow label={t('inspector.details.cache')} value={t('inspector.details.cacheValue', { hit: sessionCacheHit == null ? 'n/a' : `${Math.round(sessionCacheHit)}%`, read: formatNumber(usageTotals.cacheRead), write: formatNumber(usageTotals.cacheWrite) })} tone={sessionCacheHit ? 'accent' : 'muted'} />
+              <InfoRow label={t('inspector.details.reasoningTokens')} value={formatNumber(usageTotals.reasoning ?? 0)} mono />
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 7 }}>
                 {traceExportEnabled && (
                   <>
-                    <SmallButton icon={<Copy size={14} />} label="复制 JSONL" onClick={() => void copyText(providerTraceExportJsonl(providerRaws), 'JSONL', '已复制 JSONL')} />
-                    <SmallButton icon={<Download size={14} />} label="下载 JSONL" onClick={() => downloadText('minicode-provider-traces.jsonl', providerTraceExportJsonl(providerRaws), 'application/x-ndjson')} />
+                    <SmallButton icon={<Copy size={14} />} label={t('inspector.timelineSection.copyJsonl')} onClick={() => void copyText(providerTraceExportJsonl(providerRaws), 'JSONL', t('inspector.timelineSection.copiedJsonl'))} />
+                    <SmallButton icon={<Download size={14} />} label={t('inspector.timelineSection.downloadJsonl')} onClick={() => downloadText('minicode-provider-traces.jsonl', providerTraceExportJsonl(providerRaws), 'application/x-ndjson')} />
                   </>
                 )}
-                <SmallButton icon={<Upload size={14} />} label="导入 JSONL" onClick={() => importRef.current?.click()} />
+                <SmallButton icon={<Upload size={14} />} label={t('inspector.details.importJsonl')} onClick={() => importRef.current?.click()} />
               </div>
             </InfoCard>
           )}
           {providerEntries.length === 0 && (
             <InfoCard>
-              <InfoRow label="模型调用" value="暂无追踪记录" />
-              <SmallButton icon={<Upload size={14} />} label="导入 JSONL" onClick={() => importRef.current?.click()} />
+              <InfoRow label={t('inspector.details.modelCalls')} value={t('inspector.details.noTraceRecords')} />
+              <SmallButton icon={<Upload size={14} />} label={t('inspector.details.importJsonl')} onClick={() => importRef.current?.click()} />
             </InfoCard>
           )}
           {cacheEntries.length > 0 && <CacheDiagnosisCard entries={cacheEntries} />}
@@ -677,7 +773,7 @@ const DetailsTab = ({ traceExportEnabled, focusedOnly = false }: { traceExportEn
                 onClick={() => setFilter(item)}
                 style={filterButtonStyle(filter === item)}
               >
-                {({ all: '全部', provider: '模型', tool: '工具', cache: '缓存', usage: '用量' } as const)[item]}
+                {filterLabels[item]}
               </button>
             ))}
           </div>
@@ -892,20 +988,20 @@ const formatMaybeMs = (value: number | null): string =>
 const metricTone = (value: number | null, warningAt: number): 'warning' | 'muted' =>
   value != null && value >= warningAt ? 'warning' : 'muted'
 
-const coordinationMetricLabel = (summary: RuntimeMetricSummary): string => {
+const coordinationMetricLabel = (summary: RuntimeMetricSummary, t: Translate): string => {
   const parts = [
-    summary.subagentSignals > 0 ? `${summary.subagentSignals} 个子智能体阶段` : '',
-    summary.cacheSpanSignals > 0 ? `${summary.cacheSpanSignals} 个缓存阶段` : '',
+    summary.subagentSignals > 0 ? t('inspector.metrics.subagentPhases', { count: summary.subagentSignals }) : '',
+    summary.cacheSpanSignals > 0 ? t('inspector.metrics.cachePhases', { count: summary.cacheSpanSignals }) : '',
   ].filter(Boolean)
-  return parts.length > 0 ? parts.join(' · ') : '无协作阶段'
+  return parts.length > 0 ? parts.join(' · ') : t('inspector.metrics.noCoordination')
 }
 
-const replayOutcomeLabel = (summary: RunReplaySummary): string => {
-  if (summary.outcome === 'empty') return '暂无回放事件'
-  if (summary.outcome === 'running') return `${summary.running} 项仍在运行`
-  if (summary.outcome === 'pending') return `${summary.pending} 项等待中`
-  if (summary.outcome === 'needs_attention') return `${summary.failedOrBlocked} 项需要处理`
-  return '回放已完成'
+const replayOutcomeLabel = (summary: RunReplaySummary, t: Translate): string => {
+  if (summary.outcome === 'empty') return t('inspector.replay.outcomeEmpty')
+  if (summary.outcome === 'running') return t('inspector.replay.outcomeRunning', { count: summary.running })
+  if (summary.outcome === 'pending') return t('inspector.run.pendingCount', { count: summary.pending })
+  if (summary.outcome === 'needs_attention') return t('inspector.run.needsAttention', { count: summary.failedOrBlocked })
+  return t('inspector.replay.outcomeCompleted')
 }
 
 const cacheMetricRowLabel = (entry: InspectorEntry): string => {
@@ -963,6 +1059,7 @@ const providerEntryRowLabel = (entry: InspectorEntry): string => {
 }
 
 const ProviderTraceDetails = ({ entry, previous, traceExportEnabled }: { entry: InspectorEntry; previous?: InspectorEntry; traceExportEnabled: boolean }) => {
+  const { t } = useI18n()
   const raw = providerRawFromPayload(entry.payload)
   const usage = providerUsageSummary(raw)
   const nativeUsage = providerNativeUsageDetails(raw)
@@ -998,13 +1095,13 @@ const ProviderTraceDetails = ({ entry, previous, traceExportEnabled }: { entry: 
         <InfoRow label="API" value={providerRequestModeSummary(raw)} mono />
         <InfoRow label="Usage" value={`${formatNumber(usage.input)} in / ${formatNumber(usage.output)} out / ${formatNumber(usage.reasoning)} reasoning`} mono />
         <InfoRow label="Cache" value={`${hit == null ? 'n/a' : `${hit}%`} hit · ${formatNumber(ordinaryInput)} ordinary · ${formatNumber(usage.cacheRead)} read · ${formatNumber(usage.cacheWrite)} write · ${formatNumber(promptCacheTotal)} total${usage.cacheDeleted ? ` · ${formatNumber(usage.cacheDeleted)} deleted` : ''}`} tone={hit ? 'accent' : 'muted'} />
-        {hasNativeCacheBreakdown && <InfoRow label="缓存 TTL" value={`5m ${formatNumber(nativeUsage.cache5m)} · 1h ${formatNumber(nativeUsage.cache1h)}`} mono />}
-        {hasHostedToolCounts && <InfoRow label="托管工具" value={`search ${formatNumber(nativeUsage.webSearchRequests)} · fetch ${formatNumber(nativeUsage.webFetchRequests)}`} mono />}
-        {(nativeUsage.serviceTier || nativeUsage.inferenceGeo) && <InfoRow label="服务层" value={[nativeUsage.serviceTier, nativeUsage.inferenceGeo].filter(Boolean).join(' · ')} mono />}
-        {(raw.search_sources?.length ?? 0) > 0 && <InfoRow label="Provider 来源" value={providerSearchSourcesSummary(raw)} />}
-        {citationCount > 0 && <InfoRow label="Provider 引用" value={`${citationCount}${documentCitationCount > 0 ? ` · ${documentCitationCount} document location${documentCitationCount === 1 ? '' : 's'}` : ''}`} />}
+        {hasNativeCacheBreakdown && <InfoRow label={t('inspector.provider.cacheTtl')} value={`5m ${formatNumber(nativeUsage.cache5m)} · 1h ${formatNumber(nativeUsage.cache1h)}`} mono />}
+        {hasHostedToolCounts && <InfoRow label={t('inspector.provider.hostedTools')} value={`search ${formatNumber(nativeUsage.webSearchRequests)} · fetch ${formatNumber(nativeUsage.webFetchRequests)}`} mono />}
+        {(nativeUsage.serviceTier || nativeUsage.inferenceGeo) && <InfoRow label={t('inspector.provider.serviceTier')} value={[nativeUsage.serviceTier, nativeUsage.inferenceGeo].filter(Boolean).join(' · ')} mono />}
+        {(raw.search_sources?.length ?? 0) > 0 && <InfoRow label={t('inspector.provider.sources')} value={providerSearchSourcesSummary(raw)} />}
+        {citationCount > 0 && <InfoRow label={t('inspector.provider.citations')} value={`${citationCount}${documentCitationCount > 0 ? ` · ${documentCitationCount} document location${documentCitationCount === 1 ? '' : 's'}` : ''}`} />}
         {hasProviderContainerMetadata(raw.container) && <InfoRow label="Container" value={providerContainerSummary(raw)} mono />}
-        {hasProviderRefusalMetadata(raw.refusal) && <InfoRow label="拒绝" value={providerRefusalSummary(raw)} tone="warning" />}
+        {hasProviderRefusalMetadata(raw.refusal) && <InfoRow label={t('inspector.provider.refusal')} value={providerRefusalSummary(raw)} tone="warning" />}
         <InfoRow label="Loop" value={providerLoopMetricsSummary(raw)} tone={(raw.loop_metrics?.provider_call_count ?? 0) >= 6 || (raw.loop_metrics?.tool_batch_count ?? 0) >= 5 ? 'warning' : 'muted'} mono />
         <InfoRow label="Cache Key" value={providerCacheDiagnosis(raw)} mono />
         <InfoRow label="Prompt" value={`${summary.instructions_hash || 'no hash'} · ${formatNumber(summary.instructions_len || 0)} chars`} mono />
@@ -1019,10 +1116,10 @@ const ProviderTraceDetails = ({ entry, previous, traceExportEnabled }: { entry: 
         {raw.prompt_cache_diagnostic?.reason && <InfoRow label="Cache Break" value={promptCacheDiagnostic} tone="warning" mono />}
         {traceExportEnabled && (
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 7 }}>
-            <SmallButton icon={<Copy size={14} />} label="复制调用记录" onClick={() => void copyText(exportJson(), '调用记录', '已复制调用记录')} />
-            <SmallButton icon={<Copy size={14} />} label="复制请求 JSON" onClick={() => void copyText(safeRequestJson(), '请求 JSON', '已复制请求 JSON')} />
-            <SmallButton icon={<Copy size={14} />} label="复制 cURL 模板" onClick={() => void copyText(curlSkeleton(), 'cURL 模板', '已复制 cURL 模板')} />
-            <SmallButton icon={<Download size={14} />} label="Download" onClick={() => downloadText(`minicode-provider-trace-${safeFilePart(entry.targetId)}.json`, exportJson(), 'application/json')} />
+            <SmallButton icon={<Copy size={14} />} label={t('inspector.provider.copyTrace')} onClick={() => void copyText(exportJson(), t('inspector.provider.traceName'), t('inspector.provider.copiedTrace'))} />
+            <SmallButton icon={<Copy size={14} />} label={t('inspector.provider.copyRequestJson')} onClick={() => void copyText(safeRequestJson(), t('inspector.provider.requestJsonName'), t('inspector.provider.copiedRequestJson'))} />
+            <SmallButton icon={<Copy size={14} />} label={t('inspector.provider.copyCurl')} onClick={() => void copyText(curlSkeleton(), t('inspector.provider.curlName'), t('inspector.provider.copiedCurl'))} />
+            <SmallButton icon={<Download size={14} />} label={t('inspector.provider.download')} onClick={() => downloadText(`minicode-provider-trace-${safeFilePart(entry.targetId)}.json`, exportJson(), 'application/json')} />
           </div>
         )}
       </InfoCard>
@@ -1100,14 +1197,14 @@ const formatDiffValue = (value: unknown): string => {
 
 const formatNumber = (value: number): string => Math.max(0, Number(value || 0)).toLocaleString()
 
-const localizedLedgerLabel = (label: string): string => ({
-  history: '对话历史',
-  'tool results': '工具结果',
-  tools: '工具定义',
-  system: '系统提示',
-  skills: '技能',
-  retrieved: '检索内容',
-  attachments: '附件',
+const localizedLedgerLabel = (label: string, t: Translate): string => ({
+  history: t('inspector.context.ledger.history'),
+  'tool results': t('inspector.context.ledger.toolResults'),
+  tools: t('inspector.context.ledger.tools'),
+  system: t('inspector.context.ledger.system'),
+  skills: t('inspector.context.ledger.skills'),
+  retrieved: t('inspector.context.ledger.retrieved'),
+  attachments: t('inspector.context.ledger.attachments'),
 }[label.trim().toLowerCase()] ?? label)
 
 const downloadText = async (filename: string, content: string, type: string): Promise<void> => {

@@ -8,6 +8,7 @@ vi.mock("../workspace/openWorkspaceFolder", () => ({ activateWorkspaceFolder: mo
 vi.mock("../protocol/ws-outbox", async load => ({ ...await load<typeof import("../protocol/ws-outbox")>(), sendClientCommand: mocks.sendRecent, sendClientCommandAwaitResult: mocks.send }));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
 import { useAppStore } from "../stores";
+import { LanguageProvider } from "../i18n";
 import { ProjectsPage } from "./ProjectsPage";
 import { ConversationsTab } from "./ConversationsTab";
 import { ProjectDialogHost } from "../overlays/ProjectDialog";
@@ -311,4 +312,158 @@ it("identifies the primary folder, lets keyboard/pointer users promote another s
   expect(screen.getByRole("button", { name: "Existing Alpha chat" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "在项目中开始新聊天" }));
   expect(useAppStore.getState().workingDirectory).toBe("C:/B");
+});
+
+it.each([
+  {
+    locale: "zh-CN" as const,
+    createBtn: "创建",
+    createTitle: "创建项目",
+    editTitle: "编辑项目",
+    nameLabel: "项目名称",
+    addFolderLabel: "添加此电脑上的文件夹",
+    actionsLabel: "项目操作",
+    editMenuLabel: "编辑",
+    markerBtnPrefix: "更改 ",
+    markerDialogLabel: "项目标记",
+    markerSearchLabel: "搜索标记",
+    submitEditLabel: "保存",
+    cancelLabel: "取消",
+  },
+  {
+    locale: "en-US" as const,
+    createBtn: "Create",
+    createTitle: "Create project",
+    editTitle: "Edit project",
+    nameLabel: "Project name",
+    addFolderLabel: "Add folder on this computer",
+    actionsLabel: "Project actions",
+    editMenuLabel: "Edit",
+    markerBtnPrefix: "Change marker for ",
+    markerDialogLabel: "Project marker",
+    markerSearchLabel: "Search symbols",
+    submitEditLabel: "Save",
+    cancelLabel: "Cancel",
+  },
+])("keeps ProjectDialog drafts intact on IME composing Escape in $locale create/edit modes, closes nested popovers first, and preserves draft on save failure", async ({
+  locale,
+  createBtn,
+  createTitle,
+  editTitle,
+  nameLabel,
+  addFolderLabel,
+  actionsLabel,
+  editMenuLabel,
+  markerBtnPrefix,
+  markerDialogLabel,
+  markerSearchLabel,
+  submitEditLabel,
+  cancelLabel,
+}) => {
+  projects = [
+    { path: "C:/Base", name: "Base project", project_type: "project", last_opened: 10, source_folders: ["C:/Base"], pinned: true, named: true },
+  ];
+  useAppStore.setState({
+    isConnected: true,
+    recentWorkspacesStatus: "loaded",
+    recentWorkspaces: [{ path: "C:/Base", name: "Base project", projectType: "project", lastOpened: 10, sourceFolders: ["C:/Base"], pinned: true, named: true }],
+  });
+  mocks.pick.mockResolvedValue("C:/Added");
+
+  render(<LanguageProvider locale={locale}><ProjectsPage /><ProjectDialogHost /></LanguageProvider>);
+
+  // 1. Create mode: composing Escape must not close or drop name/folders.
+  const triggerCreate = screen.getByRole("button", { name: createBtn });
+  triggerCreate.focus();
+  fireEvent.click(triggerCreate);
+
+  const createDialog = screen.getByRole("dialog", { name: createTitle });
+  const createNameInput = within(createDialog).getByRole("textbox", { name: nameLabel }) as HTMLInputElement;
+  fireEvent.change(createNameInput, { target: { value: "项目草稿中" } });
+  fireEvent.click(within(createDialog).getByRole("button", { name: addFolderLabel }));
+  fireEvent.click(screen.getByRole("menuitem", { name: addFolderLabel }));
+  await within(createDialog).findByText("C:/Added");
+
+  createNameInput.focus();
+  for (const imeKey of [{ key: "Escape", isComposing: true }, { key: "Escape", keyCode: 229 }]) {
+    fireEvent.keyDown(createNameInput, imeKey);
+    expect(screen.getByRole("dialog", { name: createTitle })).toBe(createDialog);
+    expect(createNameInput.value).toBe("项目草稿中");
+    expect(within(createDialog).getByText("C:/Added")).toBeTruthy();
+    expect(document.activeElement).toBe(createNameInput);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("keep unsaved");
+  }
+
+  // Nested source menu & marker picker consume composing/plain Escape without closing ProjectDialog.
+  fireEvent.click(within(createDialog).getByRole("button", { name: addFolderLabel }));
+  expect(screen.getByRole("menuitem", { name: addFolderLabel })).toBeTruthy();
+  fireEvent.keyDown(createNameInput, { key: "Escape" });
+  expect(screen.queryByRole("menuitem", { name: addFolderLabel })).toBeNull();
+  expect(screen.getByRole("dialog", { name: createTitle })).toBe(createDialog);
+
+  const markerBtn = within(createDialog).getByRole("button", { name: new RegExp(`^${markerBtnPrefix}`) });
+  fireEvent.click(markerBtn);
+  const markerDialog = screen.getByRole("dialog", { name: markerDialogLabel });
+  const markerSearch = within(markerDialog).getByRole("textbox", { name: markerSearchLabel });
+  fireEvent.keyDown(markerSearch, { key: "Escape", keyCode: 229 });
+  expect(screen.getByRole("dialog", { name: markerDialogLabel })).toBe(markerDialog);
+  fireEvent.keyDown(markerSearch, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: markerDialogLabel })).toBeNull();
+  expect(screen.getByRole("dialog", { name: createTitle })).toBe(createDialog);
+  expect(createNameInput.value).toBe("项目草稿中");
+
+  // Plain Escape now closes create dialog and restores trigger focus without saving.
+  createNameInput.focus();
+  fireEvent.keyDown(createNameInput, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: createTitle })).toBeNull();
+  expect(document.activeElement).toBe(triggerCreate);
+  expect(mocks.fetch).not.toHaveBeenCalled();
+
+  // Host store target flow (used from sidebar): composing Escape keeps projectEditTarget="create".
+  act(() => useAppStore.setState({ projectEditTarget: "create" }));
+  const hostDialog = screen.getByRole("dialog", { name: createTitle });
+  const hostNameInput = within(hostDialog).getByRole("textbox", { name: nameLabel }) as HTMLInputElement;
+  fireEvent.change(hostNameInput, { target: { value: "侧栏草稿" } });
+  fireEvent.keyDown(hostNameInput, { key: "Escape", keyCode: 229 });
+  expect(useAppStore.getState().projectEditTarget).toBe("create");
+  expect(hostNameInput.value).toBe("侧栏草稿");
+  fireEvent.keyDown(hostNameInput, { key: "Escape" });
+  expect(useAppStore.getState().projectEditTarget).toBeNull();
+
+  // 2. Edit mode: composing Escape preserves edited name & added folder; failure retains draft; explicit save submits.
+  fireEvent.click(screen.getByRole("button", { name: actionsLabel }));
+  fireEvent.click(screen.getByRole("menuitem", { name: editMenuLabel }));
+  const editDialog = await screen.findByRole("dialog", { name: editTitle });
+  const editNameInput = within(editDialog).getByRole("textbox", { name: nameLabel }) as HTMLInputElement;
+  fireEvent.change(editNameInput, { target: { value: "编辑中项目" } });
+  fireEvent.click(within(editDialog).getByRole("button", { name: addFolderLabel }));
+  fireEvent.click(screen.getByRole("menuitem", { name: addFolderLabel }));
+  await within(editDialog).findByText("C:/Added");
+
+  editNameInput.focus();
+  for (const imeKey of [{ key: "Escape", isComposing: true }, { key: "Escape", keyCode: 229 }]) {
+    fireEvent.keyDown(editNameInput, imeKey);
+    expect(screen.getByRole("dialog", { name: editTitle })).toBe(editDialog);
+    expect(editNameInput.value).toBe("编辑中项目");
+    expect(within(editDialog).getByText("C:/Added")).toBeTruthy();
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  }
+
+  mocks.fetch.mockRejectedValueOnce(new Error("Save failed offline"));
+  fireEvent.click(within(editDialog).getByRole("button", { name: submitEditLabel, exact: true }));
+  expect(await within(editDialog).findByRole("alert")).toHaveProperty("textContent", "Save failed offline");
+  expect(editNameInput.value).toBe("编辑中项目");
+  expect(within(editDialog).getByText("C:/Added")).toBeTruthy();
+
+  fireEvent.click(within(editDialog).getByRole("button", { name: submitEditLabel, exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: editTitle })).toBeNull());
+  expect(JSON.parse(mocks.fetch.mock.calls[1][1].body)).toEqual({
+    path: "C:/Base",
+    name: "编辑中项目",
+    source_folders: ["C:/Base", "C:/Added"],
+    appearance: null,
+  });
+  expect(useAppStore.getState().draft).toBe("keep unsaved");
+  void cancelLabel;
 });

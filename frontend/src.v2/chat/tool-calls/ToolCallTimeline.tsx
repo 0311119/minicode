@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { useI18n, type Translate } from "../../i18n";
 import { useAppStore } from "../../stores";
 import { getPresentedContentBlocks, getToolCallsFromMessage } from "../../lib/content-blocks";
 import type { CSSProperties } from "react";
@@ -57,6 +58,19 @@ const PHASE_LABELS: Record<TimelinePhase, string> = {
   cache: "缓存",
   recovery: "恢复",
   final: "最终答复",
+};
+
+const timelinePhaseLabel = (phase: TimelinePhase, t: Translate): string => {
+  switch (phase) {
+    case "context": return t("inspector.timeline.phase.context");
+    case "model": return t("inspector.timeline.phase.model");
+    case "tool": return t("inspector.timeline.phase.tool");
+    case "approval": return t("inspector.timeline.phase.approval");
+    case "subagent": return t("inspector.timeline.phase.subagent");
+    case "cache": return t("inspector.timeline.phase.cache");
+    case "recovery": return t("inspector.timeline.phase.recovery");
+    case "final": return t("inspector.timeline.phase.final");
+  }
 };
 
 const PHASE_ORDER: TimelinePhase[] = ["context", "model", "tool", "approval", "subagent", "cache", "recovery", "final"];
@@ -118,6 +132,7 @@ const toolTimelineItemsForMessage = (message: ChatMessage): TimelineItem[] => {
 };
 
 export const ToolCallTimeline = ({ limit = 40 }: { limit?: number } = {}) => {
+  const { t } = useI18n();
   const messages = useAppStore((s) => s.messages);
   const agentProgress = useAppStore((s) => s.agentProgress);
   const isStreaming = useAppStore((s) => s.isStreaming);
@@ -133,7 +148,7 @@ export const ToolCallTimeline = ({ limit = 40 }: { limit?: number } = {}) => {
   if (items.length === 0) {
     return (
       <div style={{ color: "var(--text-muted)", fontSize: "var(--text-sm)", padding: 12 }}>
-        当前会话暂无运行时间线事件。
+        {t("inspector.timeline.empty")}
       </div>
     );
   }
@@ -152,22 +167,25 @@ export const ToolCallTimeline = ({ limit = 40 }: { limit?: number } = {}) => {
           marginBottom: 6,
         }}
       >
-        运行轨迹 · {items.length}{allItems.length > items.length ? ` / ${allItems.length}` : ""} 个事件 ·{" "}
-        跨度 {(span / 1000).toFixed(1)}s
+        {t("inspector.timeline.header", {
+          shown: items.length,
+          totalSuffix: allItems.length > items.length ? ` / ${allItems.length}` : "",
+          seconds: (span / 1000).toFixed(1),
+        })}
       </div>
       {PHASE_ORDER.filter((phase) => grouped[phase]?.length).map((phase) => (
         <section key={phase} style={{ display: "grid", gap: 6 }}>
           <div style={phaseHeaderStyle}>
-            <span>{PHASE_LABELS[phase]}</span>
+            <span>{timelinePhaseLabel(phase, t) || PHASE_LABELS[phase]}</span>
             <span>{grouped[phase].length}</span>
           </div>
           {grouped[phase].map((item) => {
-            const status = statusLabel(item.status);
+            const status = statusLabel(item.status, t);
             const summary = item.summary || "";
             const duration = item.finishedAt
               ? `${((item.finishedAt - item.startedAt) / 1000).toFixed(2)}s`
               : item.status === "running"
-                ? "进行中"
+                ? t("inspector.timeline.inProgress")
                 : "";
             return (
               <div
@@ -388,28 +406,28 @@ function normalizeToolStatus(record: ToolCallRecord): TimelineItem["status"] {
   return record.status === "success" ? "completed" : record.status;
 }
 
-function statusLabel(status: TimelineItem["status"]): string {
+function statusLabel(status: TimelineItem["status"], t: Translate): string {
   switch (status) {
     case "pending":
-      return "准备中";
+      return t("inspector.timeline.status.pending");
     case "pending_approval":
-      return "等待批准";
+      return t("inspector.timeline.status.pending_approval");
     case "completed":
-      return "已完成";
+      return t("inspector.timeline.status.completed");
     case "failed":
-      return "失败";
+      return t("inspector.timeline.status.failed");
     case "timeout":
-      return "超时";
+      return t("inspector.timeline.status.timeout");
     case "blocked":
-      return "已阻止";
+      return t("inspector.timeline.status.blocked");
     case "partial":
-      return "部分完成";
+      return t("inspector.timeline.status.partial");
     case "cancelled":
-      return "已取消";
+      return t("inspector.timeline.status.cancelled");
     case "running":
-      return "运行中";
+      return t("inspector.timeline.status.running");
     default:
-      return "信息";
+      return t("inspector.timeline.status.info");
   }
 }
 
