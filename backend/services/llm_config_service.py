@@ -5,6 +5,7 @@ from typing import Any, Awaitable, Callable
 
 from backend.agent.message import AgentEvent
 from backend.config import (
+    BUILTIN_PROVIDERS,
     AppConfig,
     get_available_models,
     get_custom_settings,
@@ -12,6 +13,7 @@ from backend.config import (
     get_openai_settings,
     get_anthropic_settings,
     get_provider_model_metadata,
+    get_provider_profile_settings,
     load_config,
 )
 from backend.hooks.runtime import run_config_change_hook
@@ -148,9 +150,16 @@ def llm_model_updated_payload(
         )
         provider_id = "openai"
     else:
-        payload_section = runtime_metadata
+        profile_section = get_provider_profile_settings(
+            normalized_provider,
+            settings_data,
+            resolve_credentials=False,
+        )
+        payload_section = profile_section if profile_section is not None else runtime_metadata
         provider_id = str(
-            payload_section.get("provider_id") or normalized_provider
+            payload_section.get("provider_id")
+            or payload_section.get("profile_id")
+            or normalized_provider
         ).strip()
     raw_wire_api = str(
         payload_section.get("wire_api")
@@ -163,11 +172,10 @@ def llm_model_updated_payload(
     }.get(raw_wire_api, raw_wire_api)
     base_url = str(payload_section.get("base_url") or "").strip()
     resolved_models_source = str(models_source or payload_section.get("models_source") or "").strip()
-    if provider_metadata is None and normalized_provider in {
-        "openai",
-        "anthropic",
-        "custom",
-    }:
+    if provider_metadata is None and (
+        normalized_provider in {"openai", "anthropic", "custom"}
+        or bool(payload_section.get("profile_id"))
+    ):
         resolved_metadata = get_provider_model_metadata(
             payload_section,
             selected_model,
@@ -212,6 +220,7 @@ def llm_model_updated_payload(
         "type": "llm.model.updated",
         "provider": normalized_provider,
         "provider_id": provider_id,
+        **({"provider_display_name": str(payload_section.get("display_name") or "").strip()} if str(payload_section.get("display_name") or "").strip() else {}),
         "base_url": base_url,
         "wire_api": wire_api,
         "model": selected_model,
@@ -264,15 +273,73 @@ async def apply_llm_config_update(
     from_slash_command = source.startswith("slash:")
     reasoning_effort = str(data.get("reasoning_effort") or "").strip().lower()
 
-    provider = config_mod._normalize_provider(raw_provider) if raw_provider else "openai"
+    raw_provider_lower = raw_provider.lower()
     config = config_mod.load_config(resolve_credentials=False)
     saved_payload = config_mod.get_llm_settings_payload()
+    profiles = saved_payload.get("provider_profiles") if isinstance(saved_payload.get("provider_profiles"), dict) else {}
+    if raw_provider_lower and raw_provider_lower in profiles:
+        provider = raw_provider_lower
+    else:
+        provider = config_mod._normalize_provider(raw_provider) if raw_provider else "openai"
     notice: CommandResultNotice | None = None
 
     if reasoning_effort:
-        target_provider = str(saved_payload.get("provider") or provider)
-        if target_provider in {"openai", "custom"}:
-            section = saved_payload.get(target_provider)
+        active_id = str(saved_payload.get("active_provider_id") or saved_payload.get("provider") or provider)
+        target_provider = raw_provider_lower if raw_provider_lower in profiles else active_id
+        if target_provider in profiles and isinstance(profiles[target_provider], dict):
+            section = profiles[target_provider]
+            base_bp = str(section.get("provider") or "custom").strip().lower()
+            if base_bp in {"openai", "custom"}:
+                declared_levels = config_mod.provider_reasoning_effort_levels(target_provider, section)
+                if reasoning_effort not in declared_levels:
+                    if not from_slash_command:
+                        notice = CommandResultNotice(
+                            command="effort",
+                            message=(
+                                "Reasoning effort was not applied because the active model "
+                                f"did not declare the '{reasoning_effort}' level."
+                            ),
+                            level="warning",
+                            data={
+                                "reasoning_effort": reasoning_effort,
+                                "applied": False,
+                            },
+                        )
+                    reasoning_effort = ""
+                else:
+                    section_copy = dict(section)
+                    section_copy["reasoning_effort"] = reasoning_effort
+                    hook_result = await config_change_hook(
+                        source="llm",
+                        file_path=str(config_mod.SETTINGS_FILE),
+                    )
+                    raise_if_config_change_blocked(
+                        hook_result,
+                        source="llm",
+                        file_path=str(config_mod.SETTINGS_FILE),
+                    )
+                    config_mod.save_llm_settings({
+                        "profile_id": target_provider,
+                        "profile_mode": "edit",
+                        base_bp: section_copy,
+                    })
+                    config = config_mod.load_config(resolve_credentials=False)
+                    saved_payload = config_mod.get_llm_settings_payload()
+            else:
+                if not from_slash_command:
+                    notice = CommandResultNotice(
+                        command="effort",
+                        message="Reasoning effort applies to OpenAI-compatible providers.",
+                        level="warning",
+                        data={
+                            "reasoning_effort": reasoning_effort,
+                            "applied": False,
+                        },
+                    )
+                reasoning_effort = ""
+        elif str(saved_payload.get("provider") or provider) in {"openai", "custom"}:
+            builtin_target = str(saved_payload.get("provider") or provider)
+            section = saved_payload.get(builtin_target)
             if isinstance(section, dict):
                 declared_levels = config_mod.active_provider_reasoning_effort_levels(
                     saved_payload
@@ -307,7 +374,7 @@ async def apply_llm_config_update(
                     # complete effective payload would refresh unrelated
                     # provider-history entries, including environment-only
                     # local proxy endpoints.
-                    config_mod.save_llm_settings({target_provider: dict(section)})
+                    config_mod.save_llm_settings({builtin_target: dict(section)})
                     config = config_mod.load_config(resolve_credentials=False)
                     saved_payload = config_mod.get_llm_settings_payload()
         else:
@@ -323,10 +390,19 @@ async def apply_llm_config_update(
                 )
             reasoning_effort = ""
 
+    resolved_provider = (
+        raw_provider_lower
+        if raw_provider_lower in profiles
+        else (
+            provider
+            if raw_provider
+            else str(saved_payload.get("active_provider_id") or saved_payload.get("provider") or provider)
+        )
+    )
     return LLMConfigUpdateResult(
         config=config,
         saved_payload=saved_payload,
-        provider=str(saved_payload.get("provider") or provider),
+        provider=resolved_provider,
         reasoning_effort=reasoning_effort,
         notice=notice,
     )

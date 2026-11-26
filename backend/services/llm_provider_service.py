@@ -9,10 +9,17 @@ from backend.config import (
     get_custom_settings,
     get_openai_settings,
     get_provider_model_metadata,
+    get_provider_profile_settings,
     normalize_custom_wire_api,
     resolve_provider_api_key_for_base_url,
 )
-from backend.config_helpers import SettingsError, _get_llm_section, _load_settings_json, validate_provider_base_url
+from backend.config_helpers import (
+    SettingsError,
+    _get_llm_section,
+    _load_settings_json,
+    _profile_api_key,
+    validate_provider_base_url,
+)
 from backend.llm.provider_contracts import normalize_model_limit
 from backend.llm.reasoning_effort import normalize_reasoning_effort, reasoning_effort_levels
 from backend.llm.proxy_policy import normalize_provider_proxy_mode
@@ -320,15 +327,32 @@ async def refresh_llm_models(
     provider = _normalize_provider_value(request.provider)
 
     raw_validation_mode = str(getattr(request, "validation_mode", None) or "").strip().lower()
+    raw_profile_mode = str(getattr(request, "profile_mode", None) or "").strip().lower()
+    raw_profile_id = str(getattr(request, "profile_id", None) or "").strip().lower()
+    if not raw_profile_id:
+        incoming_for_provider = getattr(request, provider, None)
+        raw_profile_id = str(getattr(incoming_for_provider, "profile_id", "") or "").strip().lower()
     raw_llm = _get_llm_section(_load_settings_json())
 
     if provider == "anthropic":
-        current = get_anthropic_settings()
-        raw_saved = raw_llm.get("anthropic") if isinstance(raw_llm.get("anthropic"), dict) else {}
+        matched_profile = (
+            None
+            if raw_profile_mode == "create"
+            else (get_provider_profile_settings(raw_profile_id) if raw_profile_id else None)
+        )
+        if raw_profile_mode == "create":
+            current = {}
+            raw_saved = {}
+        elif matched_profile is not None:
+            current = matched_profile
+            raw_saved = matched_profile
+        else:
+            current = get_anthropic_settings()
+            raw_saved = raw_llm.get("anthropic") if isinstance(raw_llm.get("anthropic"), dict) else {}
         validation_mode = (
             raw_validation_mode
             if raw_validation_mode in {"create", "edit"}
-            else ("edit" if str(raw_saved.get("base_url") or "").strip() else "create")
+            else ("create" if raw_profile_mode == "create" else "edit" if str(raw_saved.get("base_url") or "").strip() else "create")
         )
         proxy_mode = _request_proxy_mode(request.anthropic, current)
         headers = _request_headers(request.anthropic, current)
@@ -341,7 +365,7 @@ async def refresh_llm_models(
             except SettingsError as exc:
                 discovery_failure = _invalid_base_url_discovery_failure(str(exc))
         api_key = request.anthropic.api_key.strip() or (
-            resolve_provider_api_key_for_base_url("anthropic", base_url)
+            (_profile_api_key("anthropic", base_url, profile_id=raw_profile_id) if raw_profile_id else resolve_provider_api_key_for_base_url("anthropic", base_url))
             if not discovery_failure
             else ""
         )
@@ -425,12 +449,24 @@ async def refresh_llm_models(
         }
         return payload
 
-    current = get_custom_settings() if provider == "custom" else get_openai_settings()
-    raw_saved = raw_llm.get(provider) if isinstance(raw_llm.get(provider), dict) else {}
+    matched_profile = (
+        None
+        if raw_profile_mode == "create"
+        else (get_provider_profile_settings(raw_profile_id) if raw_profile_id else None)
+    )
+    if raw_profile_mode == "create":
+        current = {}
+        raw_saved = {}
+    elif matched_profile is not None:
+        current = matched_profile
+        raw_saved = matched_profile
+    else:
+        current = get_custom_settings() if provider == "custom" else get_openai_settings()
+        raw_saved = raw_llm.get(provider) if isinstance(raw_llm.get(provider), dict) else {}
     validation_mode = (
         raw_validation_mode
         if raw_validation_mode in {"create", "edit"}
-        else ("edit" if str(raw_saved.get("base_url") or "").strip() else "create")
+        else ("create" if raw_profile_mode == "create" else "edit" if str(raw_saved.get("base_url") or "").strip() else "create")
     )
     incoming = request.custom if provider == "custom" else request.openai
     proxy_mode = _request_proxy_mode(incoming, current)
@@ -444,7 +480,7 @@ async def refresh_llm_models(
         except SettingsError as exc:
             discovery_failure = _invalid_base_url_discovery_failure(str(exc))
     api_key = incoming.api_key.strip() or (
-        resolve_provider_api_key_for_base_url(provider, base_url)
+        (_profile_api_key(provider, base_url, profile_id=raw_profile_id) if raw_profile_id else resolve_provider_api_key_for_base_url(provider, base_url))
         if not discovery_failure
         else ""
     )

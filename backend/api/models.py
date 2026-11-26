@@ -128,6 +128,7 @@ class UploadResponse(BaseModel):
 
 
 class OpenAISettingsPayload(BaseModel):
+    profile_id: str = ""
     display_name: str = Field(default="", max_length=256)
     api_key: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
@@ -155,6 +156,7 @@ class OpenAISettingsPayload(BaseModel):
 
 
 class AnthropicSettingsPayload(BaseModel):
+    profile_id: str = ""
     display_name: str = Field(default="", max_length=256)
     api_key: str = ""
     headers: dict[str, str] = Field(default_factory=dict)
@@ -178,6 +180,7 @@ class AnthropicSettingsPayload(BaseModel):
 
 
 class CustomSettingsPayload(BaseModel):
+    profile_id: str = ""
     aws: dict[str, Any] | None = None
     display_name: str = Field(default="", max_length=256)
     api_key: str = ""
@@ -208,6 +211,8 @@ class CustomSettingsPayload(BaseModel):
 
 class LLMSettingsUpdateRequest(BaseModel):
     provider: str = "custom"
+    profile_id: str = ""
+    profile_mode: Literal["create", "edit", "activate"] | None = None
     openai: OpenAISettingsPayload = Field(default_factory=OpenAISettingsPayload)
     anthropic: AnthropicSettingsPayload = Field(default_factory=AnthropicSettingsPayload)
     custom: CustomSettingsPayload = Field(default_factory=CustomSettingsPayload)
@@ -218,6 +223,7 @@ class LLMSettingsUpdateRequest(BaseModel):
 class LLMProviderHistoryDeleteRequest(BaseModel):
     provider: str = "custom"
     provider_id: str = ""
+    profile_id: str = ""
     base_url: str = ""
     model: str = ""
     wire_api: str = ""

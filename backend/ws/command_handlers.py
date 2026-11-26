@@ -22,8 +22,15 @@ class SessionCommandHandlersMixin:
     def refresh_llm_selection(self, *, prefer_config: bool = False, config_snapshot=None) -> None:
         """Restore the visible selection without changing a running query's client."""
         from backend.services.llm_config_service import refresh_llm_selection_state
-        from backend.config import load_config
-        from backend.ws.agent_runner import _resolver_accepts_positional_arguments
+        from backend.config import (
+            get_active_provider_id,
+            get_provider_profile_settings,
+            load_config,
+        )
+        from backend.ws.agent_runner import (
+            _resolver_accepts_positional_arguments,
+            _runtime_get_provider,
+        )
 
         workspace_root = self.session_lifecycle.workspace_root_for_conversation()
         scoped_config = config_snapshot if config_snapshot is not None else load_config(cwd=workspace_root, resolve_credentials=False)
@@ -37,9 +44,16 @@ class SessionCommandHandlersMixin:
         models_source_resolver = self._resolve_models_source
 
         def resolve_provider() -> str:
-            if _resolver_accepts_positional_arguments(provider_resolver, scoped_settings):
-                return provider_resolver(scoped_settings)
-            return provider_resolver()
+            resolved = (
+                provider_resolver(scoped_settings)
+                if _resolver_accepts_positional_arguments(provider_resolver, scoped_settings)
+                else provider_resolver()
+            )
+            if resolved == "custom" and isinstance(scoped_settings, dict):
+                active_id = get_active_provider_id(scoped_settings)
+                if active_id and active_id != "custom":
+                    return active_id
+            return resolved
 
         def resolve_models(provider: str) -> Any:
             if _resolver_accepts_positional_arguments(
@@ -67,21 +81,39 @@ class SessionCommandHandlersMixin:
         if task_selection and not prefer_config:
             provider = task_selection["provider"]
             builtin_provider = provider in {"openai", "anthropic", "custom"}
+            profile_exists = bool(
+                isinstance(scoped_settings, dict)
+                and get_provider_profile_settings(
+                    provider,
+                    scoped_settings,
+                    resolve_credentials=False,
+                )
+                is not None
+            )
             self.provider = provider
             self.selected_model = task_selection["model"]
             self._model_override_active = True
             self._provider_override_active = provider != resolve_provider()
+            runtime_provider = _runtime_get_provider(model_runtime, provider)
             self.available_models = (
                 [model.id for model in model_runtime.get_models(provider)]
-                if model_runtime is not None else list(resolve_models(provider)) if builtin_provider else []
+                if model_runtime is not None
+                else list(resolve_models(provider))
+                if (builtin_provider or profile_exists)
+                else []
             )
             if model_runtime is not None and model_runtime.get_registered_provider_config(provider) is not None:
                 self.models_source = "extension"
-            elif builtin_provider:
-                self.models_source = resolve_models_source(provider)
             elif model_runtime is not None:
-                declared_provider = model_runtime.provider_payload(provider)
-                self.models_source = declared_provider["models_source"] if declared_provider else "unavailable"
+                if runtime_provider is None:
+                    self.models_source = "unavailable"
+                elif builtin_provider:
+                    self.models_source = resolve_models_source(provider)
+                else:
+                    declared_provider = model_runtime.provider_payload(provider)
+                    self.models_source = declared_provider["models_source"] if declared_provider else "unavailable"
+            elif builtin_provider or profile_exists:
+                self.models_source = resolve_models_source(provider)
             else:
                 self.models_source = "unavailable"
             self.config = replace(scoped_config, llm=replace(
@@ -238,7 +270,10 @@ class SessionCommandHandlersMixin:
         config_override: Any | None = None,
     ) -> bool:
         from backend.config import load_config
-        from backend.ws.agent_runner import _resolver_accepts_positional_arguments
+        from backend.ws.agent_runner import (
+            _resolver_accepts_positional_arguments,
+            _runtime_get_provider,
+        )
 
         normalized_provider = str(provider or "").strip()
         normalized_model = str(model or "").strip()
@@ -315,7 +350,7 @@ class SessionCommandHandlersMixin:
                 "model.set",
                 model_unavailable_event(normalized_model, available_models),
             )
-            self.refresh_llm_selection(prefer_config=True)
+            self.refresh_llm_selection()
             return False
         from backend.agent.model_execution import ModelExecutionSnapshot
         from backend.llm.model_selection import clamp_model_thinking_level, default_model_thinking_level, model_thinking_levels
@@ -345,11 +380,13 @@ class SessionCommandHandlersMixin:
             effort = default_model_thinking_level(selected_runtime_model or config.llm, supported) or "off"
         effective = clamp_model_thinking_level(effort, supported) or "off"
         config = replace(config, llm=replace(config.llm, reasoning_effort=effective))
-        models_source = (
-            "extension" if model_runtime is not None
-            and model_runtime.get_registered_provider_config(normalized_provider) is not None
-            else resolve_models_source(normalized_provider)
-        )
+        if model_runtime is not None and model_runtime.get_registered_provider_config(normalized_provider) is not None:
+            models_source = "extension"
+        elif normalized_provider not in {"openai", "anthropic", "custom"} and model_runtime is not None:
+            declared_provider = model_runtime.provider_payload(normalized_provider)
+            models_source = str(declared_provider.get("models_source") or "settings") if declared_provider else "unavailable"
+        else:
+            models_source = resolve_models_source(normalized_provider)
         if conversation is not None and manual_override:
             self.conversation_repo.update_model_selection(conversation.id,
                 provider=normalized_provider, model=normalized_model, reasoning_effort=effective,
@@ -391,18 +428,35 @@ class SessionCommandHandlersMixin:
 
     def default_model_selection(self, conversation_id: str | None = None, *, config_snapshot=None) -> tuple[Any, dict[str, str] | None]:
         """Resolve the project's configured model and effort as one selection."""
-        from backend.config import load_config
+        from backend.config import get_active_provider_id, get_provider_profile_settings, load_config
         from backend.llm.capabilities import capabilities_from_settings
         from backend.llm.model_selection import default_model_thinking_level, model_thinking_levels
+        from backend.ws.agent_runner import _runtime_get_provider
 
         owner_id = conversation_id or self.active_conversation_id
         conversation = self.conversation_repo.get_conversation_summary(owner_id) if owner_id else None
         workspace_root = self.session_lifecycle.workspace_root_for_conversation(conversation)
         config = config_snapshot if config_snapshot is not None else load_config(cwd=workspace_root, resolve_credentials=False)
+        scoped_settings = (
+            config.config_layer_stack.effective_config()
+            if config.config_layer_stack is not None
+            else None
+        )
+        runtime = self._model_runtime_for_conversation(owner_id)
         provider, model = config.llm.provider, config.llm.model
+        if isinstance(scoped_settings, dict):
+            active_id = get_active_provider_id(scoped_settings)
+            if active_id and active_id != config.llm.provider:
+                profile = get_provider_profile_settings(
+                    active_id,
+                    scoped_settings,
+                    resolve_credentials=False,
+                )
+                if profile is not None and (runtime is None or _runtime_get_provider(runtime, active_id) is not None):
+                    provider = active_id
+                    model = str(profile.get("model") or model).strip()
         if not model:
             return config, None
-        runtime = self._model_runtime_for_conversation(owner_id)
         definition = runtime.get_model(provider, model) if runtime is not None else None
         if runtime is not None and definition is None:
             return config, None

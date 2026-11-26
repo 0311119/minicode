@@ -1483,3 +1483,175 @@ def test_configured_reasoning_preference_is_not_reported_as_effective_without_me
     assert payload["context_window"] == 272_000
     assert payload["context_window_source"] == "fallback"
     assert payload["context_window_verified"] is False
+
+
+def test_provider_profiles_create_edit_activate_and_shared_url_isolation(monkeypatch, tmp_path):
+    settings_file = tmp_path / "settings.json"
+    vault_file = tmp_path / "vault.json"
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr("backend.vault.store.VAULT_FILE", vault_file)
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(tmp_path / "absent-managed"))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    env_before = set(os.environ)
+
+    try:
+        saved_a = config.save_llm_settings({
+            "profile_mode": "create",
+            "custom": {
+                "display_name": "Service A",
+                "base_url": "https://shared.example/v1",
+                "api_key": "sk-tenant-a",
+                "model": "shared-model",
+                "available_models": ["shared-model"],
+                "wire_api": "chat",
+            },
+        })
+        pid_a = saved_a["saved_profile_id"]
+        assert pid_a
+        assert saved_a["active_provider_id"] == pid_a
+
+        saved_b = config.save_llm_settings({
+            "profile_mode": "create",
+            "custom": {
+                "display_name": "Service B",
+                "base_url": "https://shared.example/v1",
+                "api_key": "sk-tenant-b",
+                "model": "shared-model",
+                "available_models": ["shared-model"],
+                "wire_api": "responses",
+            },
+        })
+        pid_b = saved_b["saved_profile_id"]
+        assert pid_b and pid_b != pid_a
+        # 新建第二张卡既不覆盖第一张卡，也不更改默认指向。
+        assert saved_b["active_provider_id"] == pid_a
+        assert saved_b["provider_profiles"][pid_a]["display_name"] == "Service A"
+        assert saved_b["provider_profiles"][pid_b]["display_name"] == "Service B"
+        history_pids = [entry["profile_id"] for entry in saved_b["provider_history"]]
+        assert pid_a in history_pids and pid_b in history_pids
+
+        prof_a = config.get_provider_profile_settings(pid_a, resolve_credentials=True)
+        prof_b = config.get_provider_profile_settings(pid_b, resolve_credentials=True)
+        assert prof_a is not None and prof_a["api_key"] == "sk-tenant-a"
+        assert prof_b is not None and prof_b["api_key"] == "sk-tenant-b"
+
+        edited_a = config.save_llm_settings({
+            "profile_mode": "edit",
+            "profile_id": pid_a,
+            "custom": {
+                "display_name": "Service A Renamed",
+                "base_url": "https://shared.example/v1",
+                "api_key": "sk-tenant-a-v2",
+                "model": "shared-model",
+                "available_models": ["shared-model"],
+                "wire_api": "responses",
+            },
+        })
+        assert edited_a["saved_profile_id"] == pid_a
+        assert set(edited_a["provider_profiles"]) == {pid_a, pid_b}
+        assert config.get_provider_profile_settings(pid_a, resolve_credentials=True)["api_key"] == "sk-tenant-a-v2"
+        assert config.get_provider_profile_settings(pid_b, resolve_credentials=True)["api_key"] == "sk-tenant-b"
+
+        activated_b = config.save_llm_settings({
+            "profile_mode": "activate",
+            "profile_id": pid_b,
+            "provider": "custom",
+        })
+        assert activated_b["active_provider_id"] == pid_b
+        assert activated_b["provider_profiles"][pid_a]["display_name"] == "Service A Renamed"
+
+        # 删除非默认的 A，不破坏同 URL 的 B 及 B 的凭据。
+        after_delete_a = config.delete_llm_provider_history({
+            "profile_id": pid_a,
+            "provider": "custom",
+            "base_url": "https://shared.example/v1",
+            "clear_api_key": True,
+        })
+        assert pid_a not in after_delete_a["provider_profiles"]
+        assert pid_b in after_delete_a["provider_profiles"]
+        assert after_delete_a["active_provider_id"] == pid_b
+        assert config.get_provider_profile_settings(pid_b, resolve_credentials=True)["api_key"] == "sk-tenant-b"
+
+        # 再创建 C 并删除当前默认的 B：不得静默把 C 顶替成默认。
+        saved_c = config.save_llm_settings({
+            "profile_mode": "create",
+            "custom": {
+                "display_name": "Service C",
+                "base_url": "https://service-c.example/v1",
+                "api_key": "sk-c",
+                "model": "model-c",
+                "available_models": ["model-c"],
+                "wire_api": "chat",
+            },
+        })
+        pid_c = saved_c["saved_profile_id"]
+        after_delete_b = config.delete_llm_provider_history({
+            "profile_id": pid_b,
+            "provider": "custom",
+            "clear_api_key": True,
+        })
+        assert pid_b not in after_delete_b["provider_profiles"]
+        assert pid_c in after_delete_b["provider_profiles"]
+        assert after_delete_b["active_provider_id"] == "custom"
+        assert after_delete_b["custom"]["model"] == ""
+    finally:
+        for key in set(os.environ) - env_before:
+            monkeypatch.delenv(key, raising=False)
+
+
+def test_legacy_custom_slot_migrates_deterministically_and_anchors_legacy_id(monkeypatch, tmp_path):
+    settings_file = tmp_path / "settings.json"
+    vault_file = tmp_path / "vault.json"
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr("backend.vault.store.VAULT_FILE", vault_file)
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(tmp_path / "absent-managed"))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    env_before = set(os.environ)
+
+    try:
+        settings_file.write_text(
+            json.dumps({
+                "llm": {
+                    "provider": "custom",
+                    "custom": {
+                        "display_name": "Legacy Gateway",
+                        "base_url": "https://legacy.invalid/v1",
+                        "model": "shared-model",
+                        "available_models": ["shared-model"],
+                        "wire_api": "chat",
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
+        initial_profiles = config.get_provider_profiles(resolve_credentials=False)
+        assert len(initial_profiles) == 1
+        pid_legacy = next(iter(initial_profiles))
+        assert config.resolve_legacy_custom_provider_id(json.loads(settings_file.read_text()), model="shared-model") == (pid_legacy, False)
+
+        saved_b = config.save_llm_settings({
+            "profile_mode": "create",
+            "provider": "custom",
+            "custom": {
+                "display_name": "New Gateway B",
+                "base_url": "https://new-b.invalid/v1",
+                "api_key": "sk-new-b",
+                "model": "shared-model",
+                "available_models": ["shared-model"],
+                "wire_api": "chat",
+            },
+        })
+        pid_b = saved_b["saved_profile_id"]
+        assert pid_b != pid_legacy
+        raw_disk = json.loads(settings_file.read_text())
+        assert raw_disk["llm"]["legacy_custom_provider_id"] == pid_legacy
+        assert config.resolve_legacy_custom_provider_id(raw_disk, model="shared-model") == (pid_legacy, False)
+
+        config.delete_llm_provider_history({"profile_id": pid_legacy, "provider": "custom", "clear_api_key": True})
+        raw_after_delete = json.loads(settings_file.read_text())
+        assert config.resolve_legacy_custom_provider_id(raw_after_delete, model="shared-model") == (None, True)
+    finally:
+        for key in set(os.environ) - env_before:
+            monkeypatch.delenv(key, raising=False)

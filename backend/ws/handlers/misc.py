@@ -1466,10 +1466,14 @@ async def handle_llm_config_set(session: "WebSocketSession", data: dict[str, Any
     provider = update.provider
     section = saved_payload.get(provider)
     if not isinstance(section, dict):
-        section = {}
+        profiles = saved_payload.get("provider_profiles")
+        if isinstance(profiles, dict) and isinstance(profiles.get(provider), dict):
+            section = profiles[provider]
+        else:
+            section = {}
     available_models = list(section.get("available_models") or get_available_models(provider))
     models_source = str(section.get("models_source") or get_models_source(provider)).strip()
-    selected_model = str(saved_payload.get("active_model") or section.get("model") or "").strip()
+    selected_model = str(data.get("model") or section.get("model") or saved_payload.get("active_model") or "").strip()
     model_runtime_resolver = getattr(session, "_model_runtime_for_conversation", None)
     model_runtime = (
         model_runtime_resolver(conversation_id or None)

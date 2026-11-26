@@ -4273,21 +4273,89 @@ async def handle_permissions_content_rule_add(session: "WebSocketSession", data:
 def _capture_manual_compaction_model(session: "WebSocketSession", current: Any, conversation_id: str):
     from dataclasses import replace
     from backend.agent.model_execution import ModelExecutionSnapshot
-    from backend.config import load_config
+    from backend.config import get_provider_profile_settings, load_config, resolve_legacy_custom_provider_id
     from backend.llm.model_registry import create_session_llm
     from backend.llm.model_selection import config_with_model_budget
     from backend.permissions.checker import PermissionChecker
     from backend.tools.toolsets import ToolsetPolicy
     from backend.agent.tool_schema_derivation import effective_toolset_policy, requested_tool_mode
+    from backend.ws.agent_runner import (
+        _provider_section_for_settings,
+        _raise_if_custom_provider_unavailable,
+        _runtime_get_provider,
+        _upgrade_configured_provider_id,
+    )
 
     workspace_root = session.session_lifecycle.workspace_root_for_conversation(current)
     config = load_config(cwd=workspace_root)
-    selection = current.model_selection
-    provider = selection.get("provider") or config.llm.provider
-    model = selection.get("model") or config.llm.model
+    run_settings = (
+        config.config_layer_stack.effective_config()
+        if config.config_layer_stack is not None
+        else None
+    )
+    model_runtime = session._model_runtime_for_conversation(conversation_id)
+    if model_runtime is not None:
+        model_runtime.refresh(settings_snapshot=run_settings)
+    selection = dict(getattr(current, "model_selection", {}) or {})
+    if selection.get("provider"):
+        provider = str(selection["provider"]).strip()
+    else:
+        provider = _upgrade_configured_provider_id(
+            config.llm.provider,
+            run_settings=run_settings,
+            model_runtime=model_runtime,
+        )
+    if selection.get("provider") == "custom" and isinstance(run_settings, dict):
+        migrated_id, legacy_deleted = resolve_legacy_custom_provider_id(
+            run_settings,
+            model=str(selection.get("model") or "").strip(),
+        )
+        if legacy_deleted:
+            raise RuntimeError(
+                "provider_error_type=model: "
+                "Selected provider 'custom' is no longer available or has been deleted. "
+                "Please select another provider and model."
+            )
+        if migrated_id and (model_runtime is None or _runtime_get_provider(model_runtime, migrated_id) is not None):
+            provider = migrated_id
+    if model_runtime is not None:
+        available_models = [item.id for item in model_runtime.get_models(provider)]
+        if (
+            provider not in {"openai", "anthropic", "custom"}
+            and model_runtime.get_registered_provider_config(provider) is None
+            and _runtime_get_provider(model_runtime, provider) is None
+        ):
+            raise RuntimeError(
+                "provider_error_type=model: "
+                f"Selected provider '{provider}' is no longer available or has been deleted. "
+                "Please select another provider and model."
+            )
+    else:
+        has_profile = bool(
+            isinstance(run_settings, dict)
+            and get_provider_profile_settings(provider, run_settings, resolve_credentials=False) is not None
+        )
+        if provider not in {"openai", "anthropic", "custom"} and not has_profile:
+            raise RuntimeError(
+                "provider_error_type=model: "
+                f"Selected provider '{provider}' is no longer available or has been deleted. "
+                "Please select another provider and model."
+            )
+        available_models = []
+    _raise_if_custom_provider_unavailable(
+        provider,
+        available_models=available_models,
+        models_source="",
+        config=config,
+        settings_data=run_settings,
+        model_runtime=model_runtime,
+    )
+    provider_block = _provider_section_for_settings(provider, run_settings) or {}
+    model = str(selection.get("model") or "").strip() or (
+        str(provider_block.get("model") or "").strip() if isinstance(provider_block, dict) else ""
+    ) or config.llm.model
     config = replace(config, llm=replace(config.llm, provider=provider, model=model,
         reasoning_effort=selection.get("reasoning_effort", config.llm.reasoning_effort)))
-    model_runtime = session._model_runtime_for_conversation(conversation_id)
     config = config_with_model_budget(config, model_runtime=model_runtime, provider=provider, model=model)
     registry = session._conversation_tool_registry(conversation_id).fork()
     policy = ToolsetPolicy.default()
@@ -5290,12 +5358,17 @@ async def _resolve_side_query_model(
     workspace_root: Path | None,
 ) -> tuple[Any, Any]:
     """Resolve the owner conversation's effective config, credentials, and dedicated LLM adapter."""
+    from dataclasses import replace
     from backend.agent.model_execution import capture_model_config
-    from backend.config import load_config
+    from backend.config import get_provider_profile_settings, load_config, resolve_legacy_custom_provider_id
     from backend.llm.model_registry import create_session_llm
     from backend.llm.model_selection import apply_model_thinking_level, config_with_model_budget
     from backend.ws.agent_runner import (
+        _provider_section_for_settings,
+        _raise_if_custom_provider_unavailable,
         _resolver_accepts_positional_arguments,
+        _runtime_get_provider,
+        _upgrade_configured_provider_id,
         get_available_models,
         get_llm_provider,
     )
@@ -5309,8 +5382,11 @@ async def _resolve_side_query_model(
     )
     model_runtime_getter = getattr(session, "_model_runtime_for_conversation", None)
     model_runtime = model_runtime_getter(target.id) if callable(model_runtime_getter) else None
+    if model_runtime is not None:
+        model_runtime.refresh(settings_snapshot=run_settings)
 
     provider_resolver = getattr(session, "_resolve_llm_provider", get_llm_provider)
+    models_source_resolver = getattr(session, "_resolve_models_source", None)
     config_provider = str(getattr(config.llm, "provider", "") or "").strip().lower()
     resolved_provider = str(
         provider_resolver(run_settings)
@@ -5327,6 +5403,11 @@ async def _resolve_side_query_model(
         )
         else config_provider or resolved_provider
     )
+    configured_provider = _upgrade_configured_provider_id(
+        configured_provider,
+        run_settings=run_settings,
+        model_runtime=model_runtime,
+    )
 
     selection = dict(getattr(target, "model_selection", {}) or {})
     is_active = target.id == str(getattr(session, "active_conversation_id", "") or "").strip()
@@ -5336,15 +5417,28 @@ async def _resolve_side_query_model(
         is_active
         and getattr(session, "_provider_override_active", False)
         and model_runtime is not None
-        and model_runtime.get_provider(selected_provider) is not None
+        and _runtime_get_provider(model_runtime, selected_provider) is not None
     )
     run_provider = (
         selection.get("provider")
         or (selected_provider if preserve_provider_override else configured_provider)
     )
+    if selection.get("provider") == "custom" and isinstance(run_settings, dict):
+        migrated_id, legacy_deleted = resolve_legacy_custom_provider_id(
+            run_settings,
+            model=str(selection.get("model") or "").strip(),
+        )
+        if legacy_deleted:
+            raise RuntimeError(
+                "provider_error_type=model: "
+                "Selected provider 'custom' is no longer available or has been deleted. "
+                "Please select another provider and model."
+            )
+        if migrated_id and (model_runtime is None or _runtime_get_provider(model_runtime, migrated_id) is not None):
+            run_provider = migrated_id
 
+    run_models_source = ""
     if model_runtime is not None:
-        model_runtime.refresh(settings_snapshot=run_settings)
         refresh_oauth = getattr(model_runtime, "refresh_oauth_credentials", None)
         if callable(refresh_oauth):
             await refresh_oauth(run_provider)
@@ -5352,33 +5446,58 @@ async def _resolve_side_query_model(
         if callable(refresh_auth):
             await refresh_auth(run_provider)
         run_available_models = [item.id for item in model_runtime.get_models(run_provider)]
-        if (
-            model_runtime.get_registered_provider_config(run_provider) is None
-            and run_provider not in {"openai", "anthropic", "custom"}
-            and model_runtime.get_provider(run_provider) is None
-        ):
+        if model_runtime.get_registered_provider_config(run_provider) is not None:
+            run_models_source = "extension"
+        elif run_provider in {"openai", "anthropic", "custom"}:
+            if models_source_resolver is not None:
+                run_models_source = str(
+                    models_source_resolver(run_provider, run_settings)
+                    if _resolver_accepts_positional_arguments(models_source_resolver, run_provider, run_settings)
+                    else models_source_resolver(run_provider)
+                )
+        else:
+            declared = _runtime_get_provider(model_runtime, run_provider)
+            if declared is None:
+                raise RuntimeError(
+                    "provider_error_type=model: "
+                    f"Selected provider '{run_provider}' is no longer available or has been deleted. "
+                    "Please select another provider and model."
+                )
+            run_models_source = declared.source
+    else:
+        has_profile = bool(
+            isinstance(run_settings, dict)
+            and get_provider_profile_settings(run_provider, run_settings, resolve_credentials=False) is not None
+        )
+        if run_provider not in {"openai", "anthropic", "custom"} and not has_profile:
             raise RuntimeError(
                 "provider_error_type=model: "
-                f"Selected provider '{run_provider}' is unavailable in the active provider model catalog"
+                f"Selected provider '{run_provider}' is no longer available or has been deleted. "
+                "Please select another provider and model."
             )
-    elif run_provider in {"openai", "anthropic", "custom"}:
         models_resolver = getattr(session, "_resolve_available_models", get_available_models)
         run_available_models = list(
             models_resolver(run_provider, run_settings)
             if _resolver_accepts_positional_arguments(models_resolver, run_provider, run_settings)
             else models_resolver(run_provider)
         )
-    else:
-        raise RuntimeError(
-            "provider_error_type=model: "
-            f"Selected provider '{run_provider}' is unavailable in the active provider model catalog"
-        )
+        if models_source_resolver is not None:
+            run_models_source = str(
+                models_source_resolver(run_provider, run_settings)
+                if _resolver_accepts_positional_arguments(models_source_resolver, run_provider, run_settings)
+                else models_source_resolver(run_provider)
+            )
 
-    provider_block = (
-        run_settings.get("llm", {}).get(run_provider, {})
-        if isinstance(run_settings, dict) and isinstance(run_settings.get("llm"), dict)
-        else {}
+    _raise_if_custom_provider_unavailable(
+        run_provider,
+        available_models=run_available_models,
+        models_source=run_models_source,
+        config=config,
+        settings_data=run_settings,
+        model_runtime=model_runtime,
     )
+
+    provider_block = _provider_section_for_settings(run_provider, run_settings) or {}
     config_model = (
         str(provider_block.get("model") or "").strip()
         if isinstance(provider_block, dict)
@@ -5403,6 +5522,14 @@ async def _resolve_side_query_model(
             f"provider_error_type=model: Provider '{run_provider}' requires an explicit model selection"
         )
 
+    if (
+        run_provider != getattr(config.llm, "provider", "")
+        or run_model != getattr(config.llm, "model", "")
+    ):
+        config = replace(
+            config,
+            llm=replace(config.llm, provider=run_provider, model=run_model),
+        )
     side_config = config_with_model_budget(
         config,
         model_runtime=model_runtime,

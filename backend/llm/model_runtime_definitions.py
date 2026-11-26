@@ -1074,11 +1074,82 @@ def _base_model(
 
 
 
+def _build_base_provider_definition(
+    provider_id: str,
+    settings: Mapping[str, Any],
+    *,
+    base_provider: str | None = None,
+) -> dict[str, Any]:
+    """将一条设置段或独立档案构造成 ModelRuntime 基础提供商定义。"""
+    resolved_base = _clean_text(base_provider or provider_id).lower() or provider_id
+    raw_wire = _clean_text(settings.get("wire_api")).lower()
+    if resolved_base == "anthropic" or raw_wire == "anthropic":
+        api = "anthropic-messages"
+    elif raw_wire == "responses":
+        api = "openai-responses"
+    else:
+        api = "openai-completions"
+    models = [
+        _clean_text(item)
+        for item in settings.get("available_models", [])
+        if _clean_text(item)
+    ]
+    configured_model = _clean_text(settings.get("model"))
+    if configured_model and configured_model not in models:
+        models.insert(0, configured_model)
+    max_tokens = int(settings.get("max_tokens") or 0)
+    definition = {
+        "aws": deepcopy(settings.get("aws")),
+        "name": _clean_text(settings.get("display_name")) or provider_id,
+        "api_key": str(settings.get("api_key") or ""),
+        "base_url": _clean_text(settings.get("base_url")),
+        "api": api,
+        "headers": dict(settings.get("default_headers") or ()),
+        "auth_header": bool(settings.get("auth_header", False)),
+        "proxy_mode": _clean_text(settings.get("proxy_mode")) or "inherit",
+        "models": tuple(
+            _base_model(
+                provider_id,
+                model,
+                api=api,
+                base_url=_clean_text(settings.get("base_url")),
+                max_tokens=max_tokens,
+                settings=settings,
+            )
+            for model in models
+        ),
+        "small_fast_model": _clean_text(settings.get("small_fast_model")),
+        "reasoning_effort": _clean_text(settings.get("reasoning_effort")),
+        "responses_reasoning_summary": _clean_text(
+            settings.get("responses_reasoning_summary")
+        )
+        or "off",
+        "thinking_budget": int(settings.get("thinking_budget") or 0) or None,
+        "prompt_cache_retention": _clean_text(
+            settings.get("prompt_cache_retention")
+        ),
+        "model": configured_model,
+        "model_metadata": dict(settings.get("model_metadata") or {}),
+        "reasoning_effort_levels": tuple(
+            _clean_text(item)
+            for item in settings.get("reasoning_effort_levels", ())
+            if _clean_text(item)
+        ),
+    }
+    if base_provider is not None or settings.get("profile_id"):
+        definition["base_provider"] = resolved_base
+        definition["profile_id"] = _clean_text(settings.get("profile_id")) or provider_id
+        if _clean_text(settings.get("models_source")):
+            definition["models_source"] = _clean_text(settings.get("models_source"))
+    return definition
+
+
 def _load_base_providers(
     *,
     openai: Mapping[str, Any],
     anthropic: Mapping[str, Any],
     custom: Mapping[str, Any],
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     definitions: dict[str, dict[str, Any]] = {}
     for provider_id, settings in (
@@ -1086,60 +1157,20 @@ def _load_base_providers(
         ("anthropic", anthropic),
         ("custom", custom),
     ):
-        raw_wire = _clean_text(settings.get("wire_api")).lower()
-        if provider_id == "anthropic" or raw_wire == "anthropic":
-            api = "anthropic-messages"
-        elif raw_wire == "responses":
-            api = "openai-responses"
-        else:
-            api = "openai-completions"
-        models = [
-            _clean_text(item)
-            for item in settings.get("available_models", [])
-            if _clean_text(item)
-        ]
-        configured_model = _clean_text(settings.get("model"))
-        if configured_model and configured_model not in models:
-            models.insert(0, configured_model)
-        max_tokens = int(settings.get("max_tokens") or 0)
-        definitions[provider_id] = {
-            "aws": deepcopy(settings.get("aws")),
-            "name": _clean_text(settings.get("display_name")) or provider_id,
-            "api_key": str(settings.get("api_key") or ""),
-            "base_url": _clean_text(settings.get("base_url")),
-            "api": api,
-            "headers": dict(settings.get("default_headers") or ()),
-            "auth_header": bool(settings.get("auth_header", False)),
-            "proxy_mode": _clean_text(settings.get("proxy_mode")) or "inherit",
-            "models": tuple(
-                _base_model(
-                    provider_id,
-                    model,
-                    api=api,
-                    base_url=_clean_text(settings.get("base_url")),
-                    max_tokens=max_tokens,
-                    settings=settings,
-                )
-                for model in models
-            ),
-            "small_fast_model": _clean_text(settings.get("small_fast_model")),
-            "reasoning_effort": _clean_text(settings.get("reasoning_effort")),
-            "responses_reasoning_summary": _clean_text(
-                settings.get("responses_reasoning_summary")
+        definitions[provider_id] = _build_base_provider_definition(
+            provider_id,
+            settings,
+        )
+    if isinstance(profiles, Mapping):
+        for raw_pid, profile_settings in profiles.items():
+            pid = _clean_text(raw_pid).lower()
+            if not pid or pid in definitions or not isinstance(profile_settings, Mapping):
+                continue
+            definitions[pid] = _build_base_provider_definition(
+                pid,
+                profile_settings,
+                base_provider=str(profile_settings.get("provider") or "custom"),
             )
-            or "off",
-            "thinking_budget": int(settings.get("thinking_budget") or 0) or None,
-            "prompt_cache_retention": _clean_text(
-                settings.get("prompt_cache_retention")
-            ),
-            "model": configured_model,
-            "model_metadata": dict(settings.get("model_metadata") or {}),
-            "reasoning_effort_levels": tuple(
-                _clean_text(item)
-                for item in settings.get("reasoning_effort_levels", ())
-                if _clean_text(item)
-            ),
-        }
     return definitions
 
 

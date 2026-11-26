@@ -27,6 +27,7 @@ from backend.memory.settings import MemorySettings, memory_settings_from_config
 from backend.llm.proxy_policy import normalize_provider_proxy_mode
 
 from backend.config_helpers import (
+    BUILTIN_PROVIDERS,
     _CONFIG_CWD_UNSET,
     ContextWindowResolution,
     DATA_ROOT,
@@ -48,6 +49,7 @@ from backend.config_helpers import (
     _custom_provider_api_key,
     _get_llm_section,
     _global_provider_key_matches_base_url,
+    _has_meaningful_provider_config,
     _history_identity,
     _history_profile_identity,
     _image_api_key_for_base_url,
@@ -66,6 +68,9 @@ from backend.config_helpers import (
     _normalize_proxy_mode,
     _normalize_wire_api,
     _normalized_provider_base_url,
+    _profile_api_key,
+    _profile_image_api_key,
+    _profile_vault_names,
     _provider_api_key_for_base_url,
     _provider_display_name,
     _provider_id_for_history,
@@ -82,6 +87,8 @@ from backend.config_helpers import (
     _vault_api_key,
     _vault_has_scoped_provider_keys,
     _write_settings_json,
+    generate_provider_profile_id,
+    get_active_provider_id,
     get_anthropic_settings,
     get_custom_settings,
     get_image_generation_settings,
@@ -89,10 +96,15 @@ from backend.config_helpers import (
     get_llm_settings_payload,
     get_openai_settings,
     get_provider_model_metadata,
+    get_provider_profile_settings,
+    get_provider_profiles,
+    is_valid_provider_profile_id,
+    legacy_provider_profile_id,
     load_config_layer_stack,
     load_llm_settings,
     normalize_custom_wire_api,
     resolve_context_window_details,
+    resolve_legacy_custom_provider_id,
 )
 from backend.config_providers import (
     _clear_runtime_api_key,
@@ -102,6 +114,7 @@ from backend.config_providers import (
     _credential_deletions,
     _next_image_settings,
     _next_model_metadata,
+    _profile_vault_deletions,
     _set_runtime_api_key,
     _set_runtime_image_api_key,
     _upsert_llm_history,
@@ -465,7 +478,11 @@ def provider_reasoning_effort_levels(
 ) -> tuple[str, ...]:
     """Return the selected model's provider-declared efforts in catalog order."""
 
-    normalized = _normalize_provider(provider)
+    raw_provider = str(provider or "").strip().lower()
+    if raw_provider not in BUILTIN_PROVIDERS and isinstance(section, dict) and section.get("provider"):
+        normalized = _normalize_provider(str(section.get("provider") or "custom"))
+    else:
+        normalized = _normalize_provider(provider)
     if normalized == "anthropic":
         return ()
     data = section if isinstance(section, dict) else {}
@@ -495,6 +512,14 @@ def active_provider_reasoning_effort_levels(
     payload: dict[str, Any] | None = None,
 ) -> tuple[str, ...]:
     settings_payload = payload if isinstance(payload, dict) else get_llm_settings_payload()
+    active_id = str(settings_payload.get("active_provider_id") or settings_payload.get("provider") or get_llm_provider()).strip()
+    profiles = settings_payload.get("provider_profiles")
+    if isinstance(profiles, Mapping) and active_id in profiles and isinstance(profiles[active_id], Mapping):
+        section = dict(profiles[active_id])
+        return provider_reasoning_effort_levels(
+            str(section.get("provider") or "custom"),
+            section,
+        )
     provider = str(settings_payload.get("provider") or get_llm_provider()).strip()
     section = settings_payload.get(_normalize_provider(provider))
     return provider_reasoning_effort_levels(
@@ -544,8 +569,28 @@ def delete_llm_provider_history(
     raw_history = llm_data.get("provider_history", [])
     if not isinstance(raw_history, list):
         raw_history = []
+    raw_profiles = llm_data.get("provider_profiles", {})
+    profiles = (
+        {
+            str(pid).strip().lower(): dict(entry)
+            for pid, entry in raw_profiles.items()
+            if isinstance(entry, dict) and str(pid).strip()
+        }
+        if isinstance(raw_profiles, dict)
+        else {}
+    )
 
-    provider = _normalize_provider(str(payload.get("provider") or "custom"))
+    profile_id = str(payload.get("profile_id") or "").strip().lower()
+    raw_provider = str(payload.get("provider") or "custom").strip()
+    if raw_provider.lower() in profiles:
+        if not profile_id:
+            profile_id = raw_provider.lower()
+        provider = _normalize_provider(str(profiles[profile_id].get("provider") or "custom"))
+    elif profile_id in profiles:
+        provider = _normalize_provider(str(profiles[profile_id].get("provider") or raw_provider or "custom"))
+    else:
+        provider = _normalize_provider(raw_provider or "custom")
+
     base_url = str(payload.get("base_url") or "").strip()
     provider_id = str(payload.get("provider_id") or "").strip()
     model = str(payload.get("model") or "").strip()
@@ -553,7 +598,7 @@ def delete_llm_provider_history(
         payload.get("wire_api")
         or ("anthropic" if provider == "anthropic" else "responses" if provider == "openai" else "chat")
     ).strip()
-    if not (base_url or provider_id or model):
+    if not (profile_id or base_url or provider_id or model):
         raise SettingsError("Provider history deletion requires base_url, provider_id, or model.")
 
     target = {
@@ -562,46 +607,202 @@ def delete_llm_provider_history(
         "wire_api": wire_api,
         "provider_id": provider_id,
         "model": model,
+        "profile_id": profile_id,
     }
+    target_profile = profiles.get(profile_id) if profile_id else None
+    target_scope = _provider_key_scope(
+        base_url or str((target_profile or {}).get("base_url") or "")
+    )
+
     next_history: list[dict[str, Any]] = []
-    removed: list[dict[str, Any]] = []
+    removed_history: list[dict[str, Any]] = []
+    has_explicit_profile_target = bool(
+        is_valid_provider_profile_id(profile_id)
+        and (
+            profile_id in profiles
+            or any(
+                isinstance(entry, dict)
+                and str(entry.get("profile_id") or "").strip().lower() == profile_id
+                for entry in raw_history
+            )
+        )
+    )
     for entry in raw_history:
-        if isinstance(entry, dict) and _history_entry_matches_delete(entry, target):
-            removed.append(entry)
+        if not isinstance(entry, dict):
+            continue
+        entry_pid = str(entry.get("profile_id") or "").strip().lower()
+        if has_explicit_profile_target:
+            matched = entry_pid == profile_id or (
+                not entry_pid
+                and target_profile is not None
+                and _normalize_provider(str(entry.get("provider") or provider)) == provider
+                and _provider_key_scope(str(entry.get("base_url") or "")) == target_scope
+                and bool(target_scope)
+            )
+        else:
+            matched = _history_entry_matches_delete(entry, target)
+        if matched:
+            removed_history.append(entry)
         else:
             next_history.append(entry)
 
-    if not removed:
+    removed_profiles: dict[str, dict[str, Any]] = {}
+    if has_explicit_profile_target and profile_id in profiles:
+        removed_profiles[profile_id] = profiles.pop(profile_id)
+    elif not has_explicit_profile_target:
+        removed_pids = {
+            str(entry.get("profile_id") or "").strip().lower()
+            for entry in removed_history
+            if str(entry.get("profile_id") or "").strip()
+        }
+        for pid in list(profiles):
+            entry = profiles[pid]
+            entry_provider = str(entry.get("provider") or "custom").strip().lower()
+            entry_scope = _provider_key_scope(str(entry.get("base_url") or ""))
+            if pid in removed_pids or (
+                entry_provider == provider
+                and (
+                    (target_scope and entry_scope == target_scope)
+                    or (not target_scope and model and str(entry.get("model") or "").strip() == model)
+                )
+            ):
+                removed_profiles[pid] = profiles.pop(pid)
+
+    removed_slots: list[dict[str, Any]] = []
+    active_custom_id = str(llm_data.get("active_custom_provider_id") or "").strip().lower()
+    raw_custom_slot = llm_data.get("custom")
+    custom_slot_matches = (
+        provider == "custom"
+        and isinstance(raw_custom_slot, dict)
+        and (
+            (has_explicit_profile_target and active_custom_id == profile_id)
+            or (
+                bool(target_scope)
+                and _provider_key_scope(str(raw_custom_slot.get("base_url") or "")) == target_scope
+                and (not has_explicit_profile_target or not active_custom_id or active_custom_id in removed_profiles)
+            )
+        )
+    )
+    if (has_explicit_profile_target and active_custom_id == profile_id) or custom_slot_matches:
+        if (
+            not str(llm_data.get("legacy_custom_provider_id") or "").strip()
+            and isinstance(raw_custom_slot, dict)
+            and _has_meaningful_provider_config(raw_custom_slot)
+        ):
+            llm_data["legacy_custom_provider_id"] = (
+                active_custom_id
+                or profile_id
+                or legacy_provider_profile_id("custom", str(raw_custom_slot.get("base_url") or ""))
+            )
+        llm_data["active_custom_provider_id"] = ""
+        if isinstance(raw_custom_slot, dict):
+            removed_slots.append({"provider": "custom", "profile_id": active_custom_id or profile_id, **raw_custom_slot})
+        llm_data.pop("custom", None)
+
+    active_builtin_profile = str(llm_data.get("active_provider_profile_id") or "").strip().lower()
+    if active_builtin_profile and active_builtin_profile in removed_profiles:
+        llm_data["active_provider_profile_id"] = ""
+        llm_data.pop(provider, None)
+
+    if str(llm_data.get("provider") or "").strip().lower() in removed_profiles:
+        llm_data["provider"] = provider
+
+    if not removed_history and not removed_profiles and not removed_slots:
         raise SettingsError("Saved provider configuration was not found.")
 
     llm_data["provider_history"] = next_history[:16]
-    credential_changes = {}
-    scope_changes = []
+    if profiles:
+        llm_data["provider_profiles"] = profiles
+    else:
+        llm_data.pop("provider_profiles", None)
+
+    credential_changes: dict[str, Any] = {}
+    scope_changes: list[Any] = []
     if bool(payload.get("clear_api_key", True)):
-        retained_image_scopes = {
-            (_normalize_provider(str(entry.get("provider") or provider)), _provider_key_scope(str(entry["image_base_url"])))
-            for entry in next_history
-            if isinstance(entry, dict) and entry.get("image_base_url")
-        }
-        for entry in removed:
-            entry_provider = _normalize_provider(str(entry.get("provider") or provider))
-            entry_base_url = str(entry.get("base_url") or base_url).strip()
-            changes, scopes = _credential_deletions(entry_provider, entry_base_url)
-            credential_changes.update(changes)
-            scope_changes.extend(scopes)
-            if revoked_endpoints is not None and changes:
+        retained_text_scopes: set[tuple[str, str]] = set()
+        retained_image_scopes: set[tuple[str, str]] = set()
+
+        def _record_retained(entry_map: Mapping[str, Any], default_provider: str) -> None:
+            try:
+                p = _normalize_provider(str(entry_map.get("provider") or default_provider))
+            except SettingsError:
+                return
+            t_scope = _provider_key_scope(str(entry_map.get("base_url") or ""))
+            if t_scope:
+                retained_text_scopes.add((p, t_scope))
+            i_url = str(entry_map.get("image_base_url") or "").strip()
+            if i_url:
+                retained_image_scopes.add((p, _provider_key_scope(i_url)))
+
+        for entry in next_history:
+            if isinstance(entry, dict):
+                _record_retained(entry, provider)
+        for entry in profiles.values():
+            _record_retained(entry, provider)
+        for slot_name in ("openai", "anthropic", "custom"):
+            slot_val = llm_data.get(slot_name)
+            if isinstance(slot_val, dict) and _has_meaningful_provider_config(slot_val):
+                _record_retained(slot_val, slot_name)
+
+        removed_records: list[tuple[str, str, str, str]] = []
+        for entry in removed_history:
+            removed_records.append((
+                _normalize_provider(str(entry.get("provider") or provider)),
+                str(entry.get("profile_id") or "").strip().lower(),
+                str(entry.get("base_url") or base_url).strip(),
+                str(entry.get("image_base_url") or "").strip(),
+            ))
+        for pid, entry in removed_profiles.items():
+            removed_records.append((
+                _normalize_provider(str(entry.get("provider") or provider)),
+                pid,
+                str(entry.get("base_url") or base_url).strip(),
+                str(entry.get("image_base_url") or "").strip(),
+            ))
+        for entry in removed_slots:
+            removed_records.append((
+                _normalize_provider(str(entry.get("provider") or provider)),
+                str(entry.get("profile_id") or "").strip().lower(),
+                str(entry.get("base_url") or base_url).strip(),
+                str(entry.get("image_base_url") or "").strip(),
+            ))
+
+        seen_text_deletions: set[tuple[str, str]] = set()
+        seen_image_deletions: set[tuple[str, str]] = set()
+        for entry_provider, entry_pid, entry_base_url, image_base_url in removed_records:
+            if is_valid_provider_profile_id(entry_pid):
+                credential_changes.update(_profile_vault_deletions(entry_pid, entry_base_url, image=False))
+                if image_base_url:
+                    credential_changes.update(_profile_vault_deletions(entry_pid, image_base_url, image=True))
+
+            text_key = (entry_provider, _provider_key_scope(entry_base_url))
+            if text_key not in retained_text_scopes and text_key not in seen_text_deletions:
+                seen_text_deletions.add(text_key)
+                changes, scopes = _credential_deletions(entry_provider, entry_base_url)
+                credential_changes.update(changes)
+                scope_changes.extend(scopes)
+                if revoked_endpoints is not None and (changes or is_valid_provider_profile_id(entry_pid)):
+                    from backend.config_providers import _effective_provider_endpoint
+
+                    endpoint = _effective_provider_endpoint(entry_provider, entry_base_url)
+                    if endpoint and endpoint not in revoked_endpoints:
+                        revoked_endpoints.append(endpoint)
+            elif revoked_endpoints is not None and is_valid_provider_profile_id(entry_pid):
                 from backend.config_providers import _effective_provider_endpoint
 
                 endpoint = _effective_provider_endpoint(entry_provider, entry_base_url)
                 if endpoint and endpoint not in revoked_endpoints:
                     revoked_endpoints.append(endpoint)
-            image_base_url = str(entry.get("image_base_url") or "").strip()
-            if image_base_url and (entry_provider, _provider_key_scope(image_base_url)) not in retained_image_scopes:
-                changes, scopes = _credential_deletions(entry_provider, image_base_url, image=True)
-                credential_changes.update(changes)
-                scope_changes.extend(scopes)
-                if revoked_endpoints is not None and changes and image_base_url not in revoked_endpoints:
-                    revoked_endpoints.append(image_base_url)
+
+            if image_base_url:
+                image_key = (entry_provider, _provider_key_scope(image_base_url))
+                if image_key not in retained_image_scopes and image_key not in seen_image_deletions:
+                    seen_image_deletions.add(image_key)
+                    changes, scopes = _credential_deletions(entry_provider, image_base_url, image=True)
+                    credential_changes.update(changes)
+                    scope_changes.extend(scopes)
+                    if revoked_endpoints is not None and changes and image_base_url not in revoked_endpoints:
+                        revoked_endpoints.append(image_base_url)
 
     return _commit_credential_changes(credential_changes, scope_changes, settings_data, after_publish)
 

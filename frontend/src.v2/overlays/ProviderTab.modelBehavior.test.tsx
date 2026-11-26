@@ -564,3 +564,178 @@ it("blocks query and fragment suffixes on create while allowing query edits with
   expect(requests[3].body.validation_mode).toBe("edit");
   expect((requests[3].body.custom as { base_url: string }).base_url).toBe("http://127.0.0.1:54048/origin-query/v1?region=R43_QUERY");
 });
+
+it("renders multi custom cards independently and isolates create, edit, activate, and delete", async () => {
+  useAppStore.setState({ conversationId: "chat-multi", workingDirectory: "/workspace-multi", currentProvider: "custom-a", currentModel: "shared-model" });
+  const alphaProfile = {
+    profile_id: "custom-a",
+    provider: "custom",
+    display_name: "Gateway Alpha",
+    base_url: "https://shared-gateway.invalid/v1",
+    model: "shared-model",
+    available_models: ["shared-model"],
+    wire_api: "chat" as const,
+    auth_header: false,
+  };
+  const betaProfile = {
+    profile_id: "custom-b",
+    provider: "custom",
+    display_name: "Gateway Beta",
+    base_url: "https://shared-gateway.invalid/v1",
+    model: "shared-model",
+    available_models: ["shared-model"],
+    wire_api: "responses" as const,
+    auth_header: false,
+  };
+  const initialPayload: LLMSettingsPayload = {
+    provider: "custom",
+    active_provider_id: "custom-a",
+    active_custom_provider_id: "custom-a",
+    active_model: "shared-model",
+    custom: alphaProfile,
+    provider_profiles: { "custom-a": alphaProfile, "custom-b": betaProfile },
+    provider_history: [
+      { ...alphaProfile, provider_id: "custom" },
+      { ...betaProfile, provider_id: "custom" },
+    ],
+  };
+
+  const requests: Array<{ url: string; method: string; body: Record<string, unknown> }> = [];
+  let profilesState: Record<string, Record<string, unknown>> = { "custom-a": alphaProfile, "custom-b": betaProfile };
+  let historyState: Array<Record<string, unknown>> = [
+    { ...alphaProfile, provider_id: "custom" },
+    { ...betaProfile, provider_id: "custom" },
+  ];
+  let activeProfileState = "custom-a";
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url, options) => {
+    const method = String(options?.method ?? "GET");
+    const body = JSON.parse(String(options?.body ?? "{}")) as Record<string, unknown>;
+    requests.push({ url: String(url), method, body });
+    if (body.profile_mode === "create") {
+      const gammaProfile = { ...(body.custom as Record<string, unknown>), profile_id: "custom-gamma", provider: "custom" };
+      profilesState = { ...profilesState, "custom-gamma": gammaProfile };
+      historyState = [...historyState, { ...gammaProfile, provider_id: "custom" }];
+      return new Response(JSON.stringify({
+        ...initialPayload,
+        active_provider_id: activeProfileState,
+        active_custom_provider_id: activeProfileState,
+        saved_profile_id: "custom-gamma",
+        custom: profilesState[activeProfileState],
+        provider_profiles: profilesState,
+        provider_history: historyState,
+      }), { status: 200 });
+    }
+    if (body.profile_mode === "edit") {
+      const targetId = String(body.profile_id || "custom-a");
+      const edited = { ...(body.custom as Record<string, unknown>), profile_id: targetId, provider: "custom" };
+      profilesState = { ...profilesState, [targetId]: edited };
+      historyState = historyState.map((item) => (item.profile_id === targetId ? { ...edited, provider_id: "custom" } : item));
+      return new Response(JSON.stringify({
+        ...initialPayload,
+        active_provider_id: activeProfileState,
+        active_custom_provider_id: activeProfileState,
+        saved_profile_id: targetId,
+        custom: profilesState[activeProfileState],
+        provider_profiles: profilesState,
+        provider_history: historyState,
+      }), { status: 200 });
+    }
+    if (body.profile_mode === "activate") {
+      const targetId = String(body.profile_id || "custom-b");
+      activeProfileState = targetId;
+      return new Response(JSON.stringify({
+        ...initialPayload,
+        provider: "custom",
+        active_provider_id: activeProfileState,
+        active_custom_provider_id: activeProfileState,
+        saved_profile_id: activeProfileState,
+        custom: profilesState[activeProfileState],
+        provider_profiles: profilesState,
+        provider_history: historyState,
+      }), { status: 200 });
+    }
+    const deletedId = String(body.profile_id || "");
+    const nextProfiles = { ...profilesState };
+    delete nextProfiles[deletedId];
+    profilesState = nextProfiles;
+    historyState = historyState.filter((item) => item.profile_id !== deletedId);
+    return new Response(JSON.stringify({
+      ...initialPayload,
+      active_provider_id: activeProfileState,
+      active_custom_provider_id: activeProfileState,
+      custom: profilesState[activeProfileState] ?? {},
+      provider_profiles: profilesState,
+      provider_history: historyState,
+    }), { status: 200 });
+  });
+
+  function Harness() {
+    const [state, setState] = useState<LLMSettingsPayload>(initialPayload);
+    const ref = useRef<LLMSettingsPayload | null>(initialPayload);
+    return (
+      <ProviderTab
+        selectedProvider="custom"
+        settingsPayload={state}
+        settingsPayloadRef={ref}
+        onProviderChange={vi.fn()}
+        onSettingsPayloadChange={(next) => {
+          ref.current = next;
+          setState(next);
+        }}
+      />
+    );
+  }
+
+  render(<Harness />);
+
+  expect(screen.getByRole("button", { name: "编辑 Gateway Alpha" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "编辑 Gateway Beta" })).toBeTruthy();
+  expect((screen.getByRole("button", { name: "Gateway Alpha · API 默认" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "将 Gateway Beta 设为 API 默认" }) as HTMLButtonElement).disabled).toBe(false);
+
+  // 1. 新增卡发送 profile_mode="create" 且不携带 profile_id / provider，并用 saved_profile_id 绑定会话。
+  fireEvent.click(screen.getByRole("button", { name: "添加提供商", exact: true }));
+  fireEvent.change(screen.getByRole("textbox", { name: "提供商显示名称" }), { target: { value: "Gateway Gamma" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "接口地址" }), { target: { value: "https://gamma.invalid/v1" } });
+  fireEvent.click(screen.getByRole("button", { name: "添加模型" }));
+  const modelInput = screen.getByPlaceholderText("实际请求模型 ID");
+  fireEvent.change(modelInput, { target: { value: "gamma-1" } });
+  fireEvent.blur(modelInput);
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+
+  await waitFor(() => expect(requests).toHaveLength(1));
+  expect(requests[0].body.profile_mode).toBe("create");
+  expect(requests[0].body.profile_id).toBeUndefined();
+  expect(requests[0].body.provider).toBeUndefined();
+  await waitFor(() => expect(ws.apply).toHaveBeenCalledWith(expect.objectContaining({
+    type: "llm.config.set",
+    provider: "custom-gamma",
+    model: "gamma-1",
+    conversation_id: "chat-multi",
+  }), "llm.config.set", { silent: true }));
+
+  // 2. 编辑卡片改名发送 profile_mode="edit" + 原 profile_id。
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Gateway Alpha" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "提供商显示名称" }), { target: { value: "Gateway Alpha Edited" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+
+  await waitFor(() => expect(requests).toHaveLength(2));
+  expect(requests[1].body.profile_mode).toBe("edit");
+  expect(requests[1].body.profile_id).toBe("custom-a");
+  expect((requests[1].body.custom as { profile_id?: string }).profile_id).toBe("custom-a");
+
+  // 3. 设为默认发送 profile_mode="activate" + profile_id + provider。
+  fireEvent.click(screen.getByRole("button", { name: "将 Gateway Beta 设为 API 默认" }));
+  await waitFor(() => expect(requests).toHaveLength(3));
+  expect(requests[2].body.profile_mode).toBe("activate");
+  expect(requests[2].body.profile_id).toBe("custom-b");
+  expect(requests[2].body.provider).toBe("custom");
+  await waitFor(() => expect((screen.getByRole("button", { name: "Gateway Beta · API 默认" }) as HTMLButtonElement).disabled).toBe(true));
+
+  // 4. 删除卡片发送精确 profile_id。
+  fireEvent.click(screen.getByRole("button", { name: "删除已保存的提供商 Gateway Alpha Edited" }));
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "删除", exact: true }));
+  await waitFor(() => expect(requests).toHaveLength(4));
+  expect(requests[3].method).toBe("DELETE");
+  expect(requests[3].body.profile_id).toBe("custom-a");
+});

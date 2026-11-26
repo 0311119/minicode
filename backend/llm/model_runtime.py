@@ -27,6 +27,7 @@ from backend.config import (
     get_anthropic_settings,
     get_custom_settings,
     get_openai_settings,
+    get_provider_profiles,
     resolve_context_window_details,
 )
 from backend.llm.reasoning_effort import normalize_reasoning_effort, reasoning_effort_wire_value, reasoning_effort_wire_map
@@ -264,6 +265,7 @@ class ModelRuntime:
             openai=get_openai_settings(settings, resolve_credentials=False),
             anthropic=get_anthropic_settings(settings, resolve_credentials=False),
             custom=get_custom_settings(settings, resolve_credentials=False),
+            profiles=get_provider_profiles(settings, resolve_credentials=False),
         )
         providers["gcp"] = base_provider(settings)
         return providers
@@ -2711,10 +2713,24 @@ class ModelRuntime:
         if "api_key" in config:
             return str(config.get("api_key") or "")
         base = self._base_providers.get(provider_id, {})
-        if provider_id in {"openai", "anthropic", "custom"} and not base.get("api_key"):
-            from backend.config_helpers import _provider_api_key_for_base_url
+        if not base.get("api_key"):
+            base_provider = _clean_text(base.get("base_provider")).lower()
+            if provider_id in {"openai", "anthropic", "custom"}:
+                from backend.config_helpers import _profile_api_key
 
-            return _provider_api_key_for_base_url(provider_id, str(base.get("base_url") or ""))
+                return _profile_api_key(
+                    provider_id,
+                    str(base.get("base_url") or ""),
+                    profile_id="",
+                )
+            if base_provider in {"openai", "anthropic", "custom"}:
+                from backend.config_helpers import _profile_api_key
+
+                return _profile_api_key(
+                    base_provider,
+                    str(base.get("base_url") or ""),
+                    profile_id=provider_id,
+                )
         return str(base.get("api_key") or "")
 
     def _raw_provider_headers(self, provider_id: str) -> dict[str, Any]:
@@ -3028,6 +3044,9 @@ class ModelRuntime:
             if clean_id in self._extension_providers or clean_id in self._model_configs:
                 return None
             raise ProviderRegistrationError(f"Unknown provider '{clean_id}'")
+        base_entry = self._base_providers.get(clean_id, {})
+        if _clean_text(base_entry.get("profile_id")) and clean_id not in {"openai", "anthropic", "custom", "gcp"}:
+            return _clean_text(base_entry.get("base_url")) or None
         from backend.config_helpers import _get_llm_section
         settings = _get_llm_section(self._settings_snapshot).get(clean_id, {})
         if clean_id == "gcp":
@@ -3517,7 +3536,8 @@ class ModelRuntime:
             "wire_api": wire_api,
             "proxy_mode": _clean_text(base.get("proxy_mode")) or "inherit",
             "models_source": ("extension" if clean_id in self._extension_providers
-                              else "models_json" if clean_id in self._model_configs else "settings"),
+                              else "models_json" if clean_id in self._model_configs
+                              else _clean_text(base.get("models_source")) or "settings"),
             "reasoning_effort": configured_effort,
             "configured_reasoning_effort": configured_effort,
             "effective_reasoning_effort": effective_effort,

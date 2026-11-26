@@ -108,8 +108,12 @@ const isDraftModelId = (value: string): boolean =>
 
 const cardIdentityForDraft = (
   provider: ProviderId,
-  section: Pick<ProviderSection, "base_url" | "wire_api">,
+  section: Pick<ProviderSection, "profile_id" | "base_url" | "wire_api">,
 ): string => {
+  const profileId = String(section.profile_id || "").trim().toLowerCase();
+  if (profileId) {
+    return `profile::${profileId}`;
+  }
   const endpoint = credentialEndpointIdentity(String(section.base_url || ""));
   return endpoint
     ? `${provider}::${endpoint}`
@@ -124,6 +128,7 @@ const normalizeEffortLevels = (value: unknown): EffortLevel[] => {
 };
 
 type ProviderDraft = {
+  profileId: string;
   aws: ProviderSection["aws"];
   awsEndpoint: string;
   provider: ProviderId;
@@ -154,6 +159,8 @@ type ProviderDraft = {
 
 type ProviderCard = {
   key: string;
+  identity: string;
+  profileId?: string;
   provider: ProviderId;
   title: string;
   subtitle: string;
@@ -190,6 +197,7 @@ export const ProviderTab = ({
   const localDictationProvider = !runtime()?.remoteHost;
   const dictationRevision = useAppStore(state => JSON.stringify([state.workbenchPreferences.speechProvider, state.workbenchPreferences.speechModel]));
   const [provider, setProvider] = useState<ProviderId>(selectedProvider);
+  const [editingProfileId, setEditingProfileId] = useState("");
   const activeConversationId = useAppStore((state) => state.conversationId);
   const oauthFlow = useAppStore((state) => {
     const owner = state.conversationId?.trim();
@@ -285,6 +293,7 @@ export const ProviderTab = ({
   const canSaveProvider = !busy && hasRequiredBaseUrl && hasValidBaseUrl && hasRequiredModel && !hasIncompleteModelMapping;
 
   const draftFromState = (): ProviderDraft => ({
+    profileId: editingProfileId,
     aws: providerAws, awsEndpoint,
     provider,
     displayName,
@@ -313,6 +322,7 @@ export const ProviderTab = ({
   });
 
   const restoreDetailDraft = (draft: ProviderDraft) => {
+    setEditingProfileId(draft.profileId || "");
     setProviderAws(draft.aws); setAwsEndpoint(draft.awsEndpoint);
     setProvider(draft.provider); setDisplayName(draft.displayName); setApiKey(draft.apiKey);
     setProviderHeaders(draft.headers); setProviderAuthHeader(draft.authHeader);
@@ -369,6 +379,7 @@ export const ProviderTab = ({
     const fallback = defaultSectionForProvider(nextProvider);
     loadedEndpointRef.current = credentialEndpointIdentity(section?.base_url ?? fallback.base_url ?? "");
     manualMetadataEditsRef.current.clear();
+    setEditingProfileId(String(section?.profile_id || "").trim().toLowerCase());
     setDisplayName(providerDisplayName(section));
     setApiKey(section?.api_key ?? "");
     setProviderHeaders(section?.headers ?? {});
@@ -490,7 +501,10 @@ export const ProviderTab = ({
       setActiveIdentityOverride(activeCardIdentity || "__unapplied__");
       settingsPayloadRef.current = savedPayload;
       onSettingsPayloadChange?.(savedPayload);
-      const section = savedPayload.custom!;
+      const savedProfileId = String(savedPayload.saved_profile_id || "").trim().toLowerCase();
+      const hasSavedProfile = Boolean(savedProfileId && savedPayload.provider_profiles?.[savedProfileId]);
+      const section = (hasSavedProfile ? savedPayload.provider_profiles![savedProfileId] : undefined) ?? savedPayload.custom!;
+      const appliedProviderId = hasSavedProfile ? savedProfileId : "custom";
       const active = section.model!;
       // A blank composer draft has no durable conversation owner yet. The
       // HTTP save above updates the global provider profile; applying an
@@ -499,15 +513,16 @@ export const ProviderTab = ({
       // conversation. Apply the per-conversation override only once an
       // actual conversation id exists.
       if (conversationId && applyToConversation) {
-        const result = await sendClientCommandAwaitResult({ type: "llm.config.set", provider: "custom", model: active,
+        const result = await sendClientCommandAwaitResult({ type: "llm.config.set", provider: appliedProviderId, model: active,
           conversation_id: conversationId, workspace_root: workspaceRoot, source: "settings.provider.bedrock" }, "llm.config.set", { silent: true });
         if (!commandResultSucceeded(result)) throw new Error(result.message || tr("无法应用到发起会话"));
       }
-      setProvider("custom"); onProviderChange("custom"); applyProviderSection("custom", section);
-      setActiveIdentityOverride(cardIdentityForDraft("custom", section));
-      if (applyToConversation && isCurrentOwner()) useAppStore.setState({ currentProvider: "custom", currentProviderId: "custom", currentModel: active,
+      const nextSectionWithId = hasSavedProfile ? { ...section, profile_id: savedProfileId } : section;
+      setProvider("custom"); onProviderChange("custom"); applyProviderSection("custom", nextSectionWithId);
+      setActiveIdentityOverride(cardIdentityForDraft("custom", nextSectionWithId));
+      if (applyToConversation && isCurrentOwner()) useAppStore.setState({ currentProvider: appliedProviderId, currentProviderId: appliedProviderId, currentModel: active,
         currentProviderBaseUrl: section.base_url ?? "", currentWireApi: "responses",
-        availableModels: selectableModelsForProvider(section.available_models ?? [], active, "custom", section.models_source),
+        availableModels: selectableModelsForProvider(section.available_models ?? [], active, appliedProviderId, section.models_source),
         availableModelLabels: section.model_labels ?? {}, modelsSource: section.models_source ?? "" });
       return await checkBedrockGovCloud();
     } catch (failure) {
@@ -624,9 +639,11 @@ export const ProviderTab = ({
 
   const selectProviderPreset = (id: ProviderId) => {
     if (operationRef.current) return;
+    const retainedProfileId = detailKey.current === "new" ? "" : editingProfileId;
     pinDetailDraft();
     setProvider(id);
     applyProviderSection(id, defaultSectionForProvider(id));
+    setEditingProfileId(retainedProfileId);
     setDisplayName("");
     setApiKey("");
     setModelsStatus("idle");
@@ -667,6 +684,7 @@ export const ProviderTab = ({
       responses_reasoning_summary: "off",
       prompt_cache_retention: "",
     });
+    setEditingProfileId("");
     setDisplayName("");
     setApiKey("");
     setModelsStatus("idle");
@@ -687,6 +705,7 @@ export const ProviderTab = ({
 
   const historyEntryKey = (entry: ProviderHistoryEntry, index = 0) =>
     [
+      entry.profile_id || "",
       entry.provider || backendProvider(provider),
       entry.provider_id || "",
       entry.base_url || "",
@@ -716,6 +735,7 @@ export const ProviderTab = ({
         headers: authHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
           confirm_sensitive_change: true,
+          ...(entry.profile_id ? { profile_id: entry.profile_id } : {}),
           provider: entry.provider || backendProvider(provider),
           provider_id: entry.provider_id || "",
           base_url: entry.base_url || "",
@@ -734,8 +754,10 @@ export const ProviderTab = ({
       const deletedIdentity = cardIdentityForDraft(providerForHistoryEntry(entry), sectionFromHistoryEntry(entry) ?? {});
       detailDrafts.current.delete(deletedIdentity);
       initialDrafts.current.delete(deletedIdentity);
+      setActiveIdentityOverride((current) => (current === deletedIdentity ? "" : current));
       if (detailKey.current === deletedIdentity) {
         detailKey.current = "";
+        setEditingProfileId("");
         clearDetailDraftPin();
         setProviderView("list");
         setSaveError("");
@@ -753,7 +775,7 @@ export const ProviderTab = ({
 
   const payload = (
     draft = draftFromState(),
-    options: { activate?: boolean; includeProvider?: boolean; metadataIdsFilter?: Set<string>; validationMode?: ProviderUrlValidationMode } = {},
+    options: { activate?: boolean; includeProvider?: boolean; metadataIdsFilter?: Set<string>; validationMode?: ProviderUrlValidationMode; profileMode?: "create" | "edit" | "activate" } = {},
   ) => {
     const bp = backendProvider(draft.provider);
     const wireApi = effectiveCustomWireApi(draft.provider, draft.baseUrl, draft.customWireApi);
@@ -774,7 +796,10 @@ export const ProviderTab = ({
     const configuredModelLabels = Object.fromEntries(
       configuredModels.map((id) => [id, id]),
     );
+    const includeProfileId = options.profileMode !== "create" && Boolean(draft.profileId.trim());
+    const normalizedProfileId = includeProfileId ? draft.profileId.trim().toLowerCase() : "";
     const section = {
+      ...(normalizedProfileId ? { profile_id: normalizedProfileId } : {}),
       display_name: draft.displayName.trim(),
       aws: draft.aws && draft.awsEndpoint === credentialEndpointIdentity(draft.baseUrl) ? draft.aws : null,
       ...(draft.apiKey.trim() ? { api_key: draft.apiKey.trim() } : {}),
@@ -810,6 +835,8 @@ export const ProviderTab = ({
     return {
       confirm_sensitive_change: true,
       ...(options.validationMode ? { validation_mode: options.validationMode } : {}),
+      ...(options.profileMode ? { profile_mode: options.profileMode } : {}),
+      ...(normalizedProfileId ? { profile_id: normalizedProfileId } : {}),
       ...(options.activate || options.includeProvider ? { provider: bp } : {}),
       [bp]: section,
     };
@@ -818,6 +845,9 @@ export const ProviderTab = ({
   const saveProvider = async (draft = draftFromState(), options: { activate?: boolean; quiet?: boolean } = {}) => {
     const draftIsBedrock = draft.provider === "custom" && !!draft.aws && credentialEndpointIdentity(draft.baseUrl) === draft.awsEndpoint;
     const draftHasBaseUrl = PROVIDERS.find((item) => item.id === draft.provider)?.hasBaseUrl ?? false;
+    const profileMode: "create" | "edit" | "activate" = options.activate
+      ? "activate"
+      : (detailKey.current === "new" ? "create" : "edit");
     const validationMode: ProviderUrlValidationMode = options.activate
       ? "edit"
       : (detailKey.current === "new" ? "create" : "edit");
@@ -847,7 +877,7 @@ export const ProviderTab = ({
       const res = await fetchWithTimeout(`${apiBase()}/api/llm/settings`, {
         method: "PUT",
         headers: authHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify(payload(draft, { activate: options.activate, validationMode })),
+        body: JSON.stringify(payload(draft, { activate: options.activate, validationMode, profileMode })),
       }, { timeoutMessage: tr("保存提供商配置超时，请重试。") });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -865,7 +895,17 @@ export const ProviderTab = ({
         await saveDictationPreferences({ speechProvider: bp, speechModel: draft.dictationModel.trim(), speechEnabled: Boolean(draft.dictationModel.trim()) });
       }
       if (localDictationProvider) window.dispatchEvent(new CustomEvent("dictation:service-changed", { detail: { provider: bp } }));
-      const section = savedPayload[bp] as ProviderSection | undefined;
+      const savedProfileId = String(
+        savedPayload.saved_profile_id
+        || (!options.activate && profileMode === "edit" ? draft.profileId : "")
+        || (options.activate ? (draft.profileId || savedPayload.active_provider_id || "") : ""),
+      ).trim().toLowerCase();
+      const hasSavedProfile = Boolean(savedProfileId && savedPayload.provider_profiles?.[savedProfileId]);
+      const section = (
+        hasSavedProfile ? savedPayload.provider_profiles![savedProfileId] : undefined
+      ) ?? (savedPayload[bp] as ProviderSection | undefined);
+      const appliedProviderId = hasSavedProfile ? savedProfileId : bp;
+      setEditingProfileId(hasSavedProfile ? savedProfileId : (options.activate ? "" : draft.profileId));
       setProvider(draft.provider);
       onProviderChange(draft.provider);
       setDisplayName(providerDisplayName(section) || draft.displayName);
@@ -901,7 +941,7 @@ export const ProviderTab = ({
       // separate operations. The latter retains the initiating owner across IO.
       if (conversationId && applyToConversation) {
         const result = await sendClientCommandAwaitResult({
-          type: "llm.config.set", provider: bp, model: active || draft.modelName,
+          type: "llm.config.set", provider: appliedProviderId, model: active || draft.modelName,
           conversation_id: conversationId, workspace_root: workspaceRoot,
           source: options.activate ? "settings.provider.activate" : "settings.provider.save",
         }, "llm.config.set", { silent: true });
@@ -910,16 +950,16 @@ export const ProviderTab = ({
       const composerModels = selectableModelsForProvider(
         section?.available_models ?? draft.availableModelList,
         active || draft.modelName,
-        bp,
+        appliedProviderId,
         section?.models_source ?? draft.modelsSource,
       );
       if (applyToConversation && isCurrentOwner()) useAppStore.setState({
-        currentProvider: bp,
+        currentProvider: appliedProviderId,
         currentModel: active || draft.modelName,
         availableModels: composerModels,
         availableModelLabels: identityModelLabels,
         modelsSource: section?.models_source ?? draft.modelsSource ?? "",
-        currentProviderId: bp,
+        currentProviderId: appliedProviderId,
         currentProviderBaseUrl: section?.base_url ?? draft.baseUrl,
         currentWireApi: section?.wire_api ?? effectiveCustomWireApi(
           draft.provider,
@@ -933,6 +973,7 @@ export const ProviderTab = ({
       if (appliedWireApi) setCustomWireApi(appliedWireApi);
       if (options.activate) {
         setActiveIdentityOverride(cardIdentityForDraft(draft.provider, {
+          profile_id: hasSavedProfile ? savedProfileId : undefined,
           base_url: section?.base_url || draft.baseUrl,
           wire_api: section?.wire_api || effectiveCustomWireApi(
             draft.provider,
@@ -954,6 +995,7 @@ export const ProviderTab = ({
         detailDrafts.current.delete(detailKey.current);
         initialDrafts.current.delete(detailKey.current);
         detailKey.current = "";
+        setEditingProfileId("");
         requestAnimationFrame(() => detailTrigger.current?.focus({ preventScroll: true }));
       }
       clearDetailDraftPin();
@@ -984,6 +1026,7 @@ export const ProviderTab = ({
         (section?.wire_api === "anthropic" || section?.wire_api === "responses" ? section.wire_api : "chat") as CustomWireApi,
       );
     return {
+      profileId: String(section?.profile_id || "").trim().toLowerCase(),
       provider: nextProvider,
       aws: section?.aws ?? null,
       awsEndpoint: credentialEndpointIdentity(nextBaseUrl),
@@ -1018,7 +1061,7 @@ export const ProviderTab = ({
 
   const editProviderCard = (card: ProviderCard) => {
     if (operationRef.current) return;
-    const key = cardKeyFor(card.provider, card.section, "saved").replace(/::saved$/, "");
+    const key = card.identity;
     if (providerView === "detail" && detailKey.current === key) { openProviderList(); return; }
     rememberDetail();
     setSaveError("");
@@ -1166,6 +1209,7 @@ export const ProviderTab = ({
           payload(undefined, {
             includeProvider: true,
             validationMode: providerUrlValidationMode,
+            profileMode: detailKey.current === "new" ? "create" : (editingProfileId ? "edit" : undefined),
             ...(endpointChangedFromSaved ? { metadataIdsFilter: manualEditsSnapshot } : {}),
           }),
         ),
@@ -1309,17 +1353,28 @@ export const ProviderTab = ({
   const providerCards = (() => {
     const cards: ProviderCard[] = [];
     const seen = new Set<string>();
+    const seenProfiles = new Set<string>();
+    const profiles = settingsPayload?.provider_profiles ?? {};
     const history = settingsPayload?.provider_history ?? [];
     history.forEach((entry, index) => {
       const entryProvider = providerForHistoryEntry(entry);
-      const section = sectionFromHistoryEntry(entry) ?? defaultSectionForProvider(entryProvider);
-      const identity = cardKeyFor(entryProvider, section, "saved").replace(/::saved$/, "");
+      const entryProfileId = String(entry.profile_id || "").trim().toLowerCase();
+      const profileSection = entryProfileId ? profiles[entryProfileId] : undefined;
+      const baseSection = sectionFromHistoryEntry(entry) ?? defaultSectionForProvider(entryProvider);
+      const section: ProviderSection = profileSection
+        ? { ...baseSection, ...profileSection, profile_id: entryProfileId }
+        : { ...baseSection, ...(entryProfileId ? { profile_id: entryProfileId } : {}) };
+      const identity = cardIdentityForDraft(entryProvider, section);
       if (seen.has(identity)) return;
       seen.add(identity);
+      if (entryProfileId) seenProfiles.add(entryProfileId);
+      const cardEntry = entryProfileId && !entry.profile_id ? { ...entry, profile_id: entryProfileId } : entry;
       cards.push({
         key: cardKeyFor(entryProvider, section, `history-${index}`),
+        identity,
+        profileId: entryProfileId || undefined,
         provider: entryProvider,
-        title: historyLabel(entry),
+        title: cardTitle(entryProvider, section, cardEntry),
         subtitle: section.aws ? "Amazon Bedrock" : providerTypeLabel(entryProvider),
         model: section.model || tr("选择模型"),
         wireApi: effectiveCustomWireApi(
@@ -1328,25 +1383,73 @@ export const ProviderTab = ({
           (section.wire_api === "responses" || section.wire_api === "anthropic" ? section.wire_api : "chat") as CustomWireApi,
         ),
         section,
-        entry,
+        entry: cardEntry,
         historyIndex: index,
         source: "history",
+      });
+    });
+    Object.entries(profiles).forEach(([rawProfileId, rawProfileSection], profileIndex) => {
+      const profileId = String(rawProfileId || "").trim().toLowerCase();
+      if (!profileId || seenProfiles.has(profileId)) return;
+      const entryProvider: ProviderId = rawProfileSection?.provider === "anthropic"
+        ? "anthropic"
+        : rawProfileSection?.provider === "openai"
+          ? "openai"
+          : "custom";
+      const section: ProviderSection = { ...rawProfileSection, profile_id: profileId };
+      const identity = cardIdentityForDraft(entryProvider, section);
+      if (seen.has(identity)) return;
+      seen.add(identity);
+      seenProfiles.add(profileId);
+      const syntheticEntry: ProviderHistoryEntry = {
+        ...section,
+        provider: backendProvider(entryProvider),
+        provider_id: backendProvider(entryProvider),
+        profile_id: profileId,
+      };
+      cards.push({
+        key: `${identity}::profile-${profileIndex}`,
+        identity,
+        profileId,
+        provider: entryProvider,
+        title: cardTitle(entryProvider, section, syntheticEntry),
+        subtitle: section.aws ? "Amazon Bedrock" : providerTypeLabel(entryProvider),
+        model: section.model || tr("选择模型"),
+        wireApi: effectiveCustomWireApi(
+          entryProvider,
+          section.base_url || "",
+          (section.wire_api === "responses" || section.wire_api === "anthropic" ? section.wire_api : "chat") as CustomWireApi,
+        ),
+        section,
+        entry: syntheticEntry,
+        historyIndex: cards.length,
+        source: "saved",
       });
     });
     const activeProvider = toActiveUiProvider(settingsPayload);
     const activeSection = activeProvider ? settingsPayload?.[backendProvider(activeProvider)] : undefined;
     if (activeProvider && activeSection?.model?.trim()) {
-      const identity = cardIdentityForDraft(activeProvider, activeSection);
-      if (!seen.has(identity)) {
+      const activeProfileId = String(
+        settingsPayload?.active_provider_id
+        || (activeProvider === "custom" ? settingsPayload?.active_custom_provider_id : "")
+        || "",
+      ).trim().toLowerCase();
+      const matchedActive = activeProfileId && profiles[activeProfileId]
+        ? { ...activeSection, profile_id: activeProfileId }
+        : activeSection;
+      const identity = cardIdentityForDraft(activeProvider, matchedActive);
+      if (!seen.has(identity) && !(activeProfileId && seenProfiles.has(activeProfileId))) {
         cards.unshift({
-          key: cardKeyFor(activeProvider, activeSection, "saved"),
+          key: cardKeyFor(activeProvider, matchedActive, "saved"),
+          identity,
+          profileId: activeProfileId && profiles[activeProfileId] ? activeProfileId : undefined,
           provider: activeProvider,
-          title: cardTitle(activeProvider, activeSection),
-          subtitle: activeSection.aws ? "Amazon Bedrock" : providerTypeLabel(activeProvider),
-          model: activeSection.model,
-          wireApi: effectiveCustomWireApi(activeProvider, activeSection.base_url || "",
-            activeSection.wire_api === "responses" || activeSection.wire_api === "anthropic" ? activeSection.wire_api : "chat"),
-          section: activeSection,
+          title: cardTitle(activeProvider, matchedActive),
+          subtitle: matchedActive.aws ? "Amazon Bedrock" : providerTypeLabel(activeProvider),
+          model: matchedActive.model || tr("选择模型"),
+          wireApi: effectiveCustomWireApi(activeProvider, matchedActive.base_url || "",
+            matchedActive.wire_api === "responses" || matchedActive.wire_api === "anthropic" ? matchedActive.wire_api : "chat"),
+          section: matchedActive,
           source: "saved",
         });
       }
@@ -1355,11 +1458,33 @@ export const ProviderTab = ({
   })();
 
   const activeCardIdentity = (() => {
+    if (activeIdentityOverride) return activeIdentityOverride;
     const activeProvider = toActiveUiProvider(settingsPayload);
+    const activeProfileId = String(
+      settingsPayload?.active_provider_id
+      || (activeProvider === "custom" ? settingsPayload?.active_custom_provider_id : "")
+      || "",
+    ).trim().toLowerCase();
+    if (activeProfileId && settingsPayload?.provider_profiles?.[activeProfileId]) {
+      return cardIdentityForDraft(activeProvider || "custom", {
+        profile_id: activeProfileId,
+        base_url: settingsPayload.provider_profiles[activeProfileId].base_url,
+        wire_api: settingsPayload.provider_profiles[activeProfileId].wire_api,
+      });
+    }
     const activeSection = activeProvider ? savedOrHistorySectionForUiProvider(settingsPayload, activeProvider) : undefined;
-    return activeIdentityOverride || (activeProvider && activeSection ? cardKeyFor(activeProvider, activeSection, "saved").replace(/::saved$/, "") : "");
+    if (
+      activeProvider === "custom"
+      && !activeSection?.model?.trim()
+      && !activeSection?.base_url?.trim()
+      && !activeSection?.profile_id
+    ) {
+      return "";
+    }
+    return activeProvider && activeSection ? cardIdentityForDraft(activeProvider, activeSection) : "";
   })();
   const draftCardIdentity = cardIdentityForDraft(provider, {
+    profile_id: editingProfileId || undefined,
     base_url: baseUrl,
     wire_api: effectiveWireApi,
   });
@@ -1375,7 +1500,7 @@ export const ProviderTab = ({
   addOAuthTarget(oauthFlow?.verificationUri, tr("设备验证页面"));
   for (const link of oauthFlow?.links ?? []) addOAuthTarget(link.url, link.label || tr("相关页面"));
 
-  const inlineExpanded = providerView !== "list" && providerCards.some(card => card.key.replace(/::(?:saved|history-\d+)$/, "") === detailKey.current);
+  const inlineExpanded = providerView !== "list" && providerCards.some(card => card.identity === detailKey.current);
 
   const providerList = () => (
     <div className="provider-settings" onKeyDown={(event) => {
@@ -1396,7 +1521,7 @@ export const ProviderTab = ({
       {providerCards.length > 0 ? (
         <div className="provider-card-list">
         {providerCards.map((card) => {
-          const cardIdentity = card.key.replace(/::(?:saved|history-\d+)$/, "");
+          const cardIdentity = card.identity;
           const active = activeCardIdentity === cardIdentity;
           const editing = draftCardIdentity === cardIdentity;
           const expanded = providerView !== "list" && detailKey.current === cardIdentity;

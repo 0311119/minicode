@@ -10,11 +10,13 @@ from typing import TYPE_CHECKING
 from backend.config import (
     MINICODE_CAPPED_DEFAULT_MAX_TOKENS,
     LLMSettings,
+    get_active_provider_id,
     get_anthropic_settings,
     get_custom_settings,
     get_llm_provider,
     get_openai_settings,
     get_provider_model_metadata,
+    get_provider_profile_settings,
 )
 from backend.llm.base import LLMAdapter
 from backend.llm.openai_adapter import OpenAIAdapter
@@ -329,6 +331,37 @@ def build_provider_adapter(
             )
         return build_wire_adapter(openai_settings, network_policy=network_policy)
 
+    profile = get_provider_profile_settings(normalized, settings_snapshot)
+    if profile is not None:
+        base_provider = str(profile.get("provider") or "custom").strip().lower()
+        selected_model = str(model_override or profile.get("model") or "").strip()
+        if not selected_model:
+            raise ValueError(f"Selected provider '{normalized}' requires an explicit model selection")
+        from backend.llm.capabilities import is_gpt_image_model
+
+        if (base_provider == "anthropic" or profile.get("wire_api") == "anthropic") and not is_gpt_image_model(selected_model):
+            return build_wire_adapter(
+                _openai_compatible_settings(
+                    profile,
+                    provider=normalized,
+                    model_override=model_override,
+                ),
+                thinking_budget=int(profile.get("thinking_budget") or 0) or None,
+                cache_editing_beta_header=os.getenv(
+                    "MINICODE_ANTHROPIC_CACHE_EDITING_BETA_HEADER", ""
+                ),
+                provider_id=normalized,
+                network_policy=network_policy,
+            )
+        return build_wire_adapter(
+            _openai_compatible_settings(
+                profile,
+                provider=normalized,
+                model_override=model_override,
+            ),
+            network_policy=network_policy,
+        )
+
     raise ValueError(f"Unknown LLM provider '{requested_provider}'")
 
 
@@ -467,7 +500,28 @@ def create_session_llm(
         if model_runtime is not None
         else requested_provider.lower()
     )
-    if model_runtime is None and primary_provider == config.llm.provider:
+    settings_snapshot = (
+        config.config_layer_stack.effective_config()
+        if config.config_layer_stack is not None else None
+    )
+    snapshot_profile = (
+        get_provider_profile_settings(
+            primary_provider,
+            settings_snapshot,
+            resolve_credentials=False,
+        )
+        if isinstance(settings_snapshot, dict)
+        else None
+    )
+    if (
+        model_runtime is None
+        and primary_provider == config.llm.provider
+        and (
+            snapshot_profile is None
+            or not isinstance(settings_snapshot, dict)
+            or get_active_provider_id(settings_snapshot) == primary_provider
+        )
+    ):
         selected_model = str(model_override or config.llm.model).strip()
         if not selected_model:
             raise ValueError(f"Selected provider '{primary_provider}' requires an explicit model selection")
@@ -482,14 +536,11 @@ def create_session_llm(
                 cache_editing_beta_header=os.getenv("MINICODE_ANTHROPIC_CACHE_EDITING_BETA_HEADER", ""),
             )
             return _bind_config_model_request_policy(adapter, config, selected_model)
-    settings_snapshot = (
-        config.config_layer_stack.effective_config()
-        if config.config_layer_stack is not None else None
+    has_snapshot_provider = isinstance(settings_snapshot, dict) and (
+        primary_provider in settings_snapshot.get("llm", {})
+        or snapshot_profile is not None
     )
-    if model_runtime is None and (
-        settings_snapshot is None
-        or primary_provider not in settings_snapshot.get("llm", {})
-    ):
+    if model_runtime is None and (settings_snapshot is None or not has_snapshot_provider):
         raise ValueError(f"Provider '{primary_provider}' is not configured in this session")
     adapter = build_provider_adapter(
         primary_provider,

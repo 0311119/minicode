@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from copy import deepcopy
 from pathlib import Path
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from backend.agent.attachment_policy import AttachmentUnavailableError
@@ -52,7 +53,17 @@ from backend.ws.turn_settings import PreparedTurnSettings
 from backend.agent.model_execution import ModelExecutionSnapshot, capture_model_config
 from backend.agent.turn_state import AgentTurnState, record_user_input_block
 from backend.artifact.store import MAX_CONTENT_LENGTH as MAX_ARTIFACT_CONTENT_CHARS
-from backend.config import AppConfig, get_available_models, get_llm_provider, load_config, load_llm_settings
+from backend.config import (
+    AppConfig,
+    get_active_provider_id,
+    get_available_models,
+    get_llm_provider,
+    get_provider_profile_settings,
+    load_config,
+    load_llm_settings,
+    resolve_legacy_custom_provider_id,
+)
+from backend.config_helpers import _has_meaningful_provider_config
 from backend.conversations.models import CONVERSATION_ID_PATTERN
 from backend.conversations.public_projection import project_public_transcript_message
 from backend.agent.conversation_query_guard import (
@@ -564,6 +575,110 @@ def _config_with_runtime_model_budget(
         provider=provider,
         model=model,
     )
+
+
+def _runtime_get_provider(model_runtime: Any | None, provider_id: str) -> Any | None:
+    """兼容仅实现目录读取方法（如 ModelCatalog）的轻量运行时替身。"""
+    if model_runtime is None:
+        return None
+    getter = getattr(model_runtime, "get_provider", None)
+    if callable(getter):
+        return getter(provider_id)
+    payload_getter = getattr(model_runtime, "provider_payload", None)
+    if callable(payload_getter):
+        try:
+            payload = payload_getter(provider_id)
+        except TypeError:
+            payload = None
+        if isinstance(payload, dict):
+            return SimpleNamespace(source=str(payload.get("models_source") or "settings"))
+    models_getter = getattr(model_runtime, "get_models", None)
+    if callable(models_getter) and list(models_getter(provider_id)):
+        return SimpleNamespace(source="settings")
+    return None
+
+
+def _upgrade_configured_provider_id(
+    configured_provider: str,
+    *,
+    run_settings: dict[str, Any] | None,
+    model_runtime: Any | None,
+) -> str:
+    """将内置默认 provider 名称升级为活跃独立服务卡 profile_id（若存在）。"""
+    clean = str(configured_provider or "").strip().lower()
+    if clean not in {"openai", "anthropic", "custom"} or not isinstance(run_settings, dict):
+        return configured_provider
+    active_id = get_active_provider_id(run_settings)
+    if not active_id or active_id == clean:
+        return configured_provider
+    active_profile = get_provider_profile_settings(
+        active_id,
+        run_settings,
+        resolve_credentials=False,
+    )
+    if (
+        active_profile is not None
+        and active_profile.get("provider") == clean
+        and (model_runtime is None or _runtime_get_provider(model_runtime, active_id) is not None)
+    ):
+        return active_id
+    return configured_provider
+
+
+def _provider_section_for_settings(
+    provider_id: str,
+    settings_data: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """返回指定 provider_id 或内置槽位对应的非敏配置片段。"""
+    if not isinstance(settings_data, dict):
+        return None
+    llm_block = settings_data.get("llm")
+    clean = str(provider_id or "").strip().lower()
+    if clean in {"openai", "anthropic", "custom"}:
+        if isinstance(llm_block, dict) and isinstance(llm_block.get(clean), dict):
+            return llm_block[clean]
+        return None
+    return get_provider_profile_settings(
+        clean,
+        settings_data,
+        resolve_credentials=False,
+    )
+
+
+def _raise_if_custom_provider_unavailable(
+    run_provider: str,
+    *,
+    available_models: list[str],
+    models_source: str,
+    config: Any,
+    settings_data: dict[str, Any] | None,
+    model_runtime: Any | None,
+) -> None:
+    """在自定义 provider 已被清空或无可用目录/端点时明确拒绝运行。"""
+    if run_provider != "custom" or available_models:
+        return
+    base_url = str(getattr(getattr(config, "llm", None), "base_url", "") or "").strip()
+    if models_source == "unavailable" and not base_url:
+        raise RuntimeError(
+            "provider_error_type=model: "
+            "Selected provider 'custom' is no longer available or has been deleted. "
+            "Please select another provider and model."
+        )
+    if isinstance(settings_data, dict):
+        llm_block = settings_data.get("llm")
+        raw_custom = llm_block.get("custom") if isinstance(llm_block, dict) else None
+        has_custom_config = isinstance(raw_custom, dict) and _has_meaningful_provider_config(raw_custom)
+        has_aws = getattr(getattr(config, "llm", None), "aws", None) is not None
+        has_extension_custom = (
+            model_runtime is not None
+            and model_runtime.get_registered_provider_config("custom") is not None
+        )
+        if not base_url and not has_aws and not has_custom_config and not has_extension_custom:
+            raise RuntimeError(
+                "provider_error_type=model: "
+                "Selected provider 'custom' is no longer available or has been deleted. "
+                "Please select another provider and model."
+            )
 
 
 def _schedule_session_llm_close(session: Any, adapter: Any) -> None:
@@ -4576,6 +4691,8 @@ class SessionAgentRunnerMixin:
                 if run_config.config_layer_stack is not None
                 else None
             )
+            if run_model_runtime is not None:
+                run_model_runtime.refresh(settings_snapshot=run_settings)
             provider_resolver = getattr(self, "_resolve_llm_provider", get_llm_provider)
             models_resolver = getattr(self, "_resolve_available_models", get_available_models)
             models_source_resolver = getattr(self, "_resolve_models_source", None)
@@ -4601,19 +4718,49 @@ class SessionAgentRunnerMixin:
                 )
                 else config_provider or resolved_provider
             )
+            configured_provider = _upgrade_configured_provider_id(
+                configured_provider,
+                run_settings=run_settings,
+                model_runtime=run_model_runtime,
+            )
             task_selection = request_snapshot.model_selection
             selected_provider = request_snapshot.selected_provider.strip()
             preserve_provider_override = bool(
                 request_snapshot.provider_override
                 and run_model_runtime is not None
-                and run_model_runtime.get_provider(selected_provider) is not None
+                and _runtime_get_provider(run_model_runtime, selected_provider) is not None
             )
             run_provider = (
                 task_selection.get("provider")
                 or (selected_provider if preserve_provider_override else configured_provider)
             )
+            if task_selection.get("provider") == "custom" and isinstance(run_settings, dict):
+                migrated_id, legacy_deleted = resolve_legacy_custom_provider_id(
+                    run_settings,
+                    model=str(task_selection.get("model") or "").strip(),
+                )
+                if legacy_deleted:
+                    raise RuntimeError(
+                        "provider_error_type=model: "
+                        "Selected provider 'custom' is no longer available or has been deleted. "
+                        "Please select another provider and model."
+                    )
+                if migrated_id and (
+                    run_model_runtime is None
+                    or _runtime_get_provider(run_model_runtime, migrated_id) is not None
+                ):
+                    run_provider = migrated_id
+                    self.conversation_repo.update_model_selection(
+                        conversation.id,
+                        provider=migrated_id,
+                        model=str(task_selection.get("model") or "").strip(),
+                        reasoning_effort=(
+                            task_selection["reasoning_effort"]
+                            if "reasoning_effort" in task_selection
+                            else None
+                        ),
+                    )
             if run_model_runtime is not None:
-                run_model_runtime.refresh(settings_snapshot=run_settings)
                 refresh_oauth = getattr(
                     run_model_runtime,
                     "refresh_oauth_credentials",
@@ -4643,18 +4790,29 @@ class SessionAgentRunnerMixin:
                         else models_source_resolver(run_provider)
                     ) if models_source_resolver else ""
                 else:
-                    declared_provider = run_model_runtime.get_provider(run_provider)
+                    declared_provider = _runtime_get_provider(run_model_runtime, run_provider)
                     if declared_provider is None:
                         raise RuntimeError(
                             "provider_error_type=model: "
-                            f"Selected provider '{run_provider}' is unavailable in the active provider model catalog"
+                            f"Selected provider '{run_provider}' is no longer available or has been deleted. "
+                            "Please select another provider and model."
                         )
                     run_models_source = declared_provider.source
             else:
-                if run_provider not in {"openai", "anthropic", "custom"}:
+                has_profile = bool(
+                    isinstance(run_settings, dict)
+                    and get_provider_profile_settings(
+                        run_provider,
+                        run_settings,
+                        resolve_credentials=False,
+                    )
+                    is not None
+                )
+                if run_provider not in {"openai", "anthropic", "custom"} and not has_profile:
                     raise RuntimeError(
                         "provider_error_type=model: "
-                        f"Selected provider '{run_provider}' is unavailable in the active provider model catalog"
+                        f"Selected provider '{run_provider}' is no longer available or has been deleted. "
+                        "Please select another provider and model."
                     )
                 run_available_models = list(
                     models_resolver(run_provider, run_settings)
@@ -4673,8 +4831,22 @@ class SessionAgentRunnerMixin:
                     else ""
                 )
 
+            _raise_if_custom_provider_unavailable(
+                run_provider,
+                available_models=run_available_models,
+                models_source=run_models_source,
+                config=run_config,
+                settings_data=run_settings,
+                model_runtime=run_model_runtime,
+            )
+
             # Determine model for this run
-            config_model = getattr(run_config.llm, "model", "").strip()
+            run_provider_section = _provider_section_for_settings(run_provider, run_settings)
+            config_model = (
+                str(run_provider_section.get("model") or "").strip()
+                if isinstance(run_provider_section, dict)
+                else ""
+            ) or getattr(run_config.llm, "model", "").strip()
             if task_selection.get("model"):
                 run_model = task_selection["model"]
             elif run_provider != request_snapshot.selected_provider:
@@ -4702,6 +4874,14 @@ class SessionAgentRunnerMixin:
                     f"provider_error_type=model: Provider '{run_provider}' requires an explicit model selection"
                 )
 
+            if (
+                run_provider != getattr(run_config.llm, "provider", "")
+                or run_model != getattr(run_config.llm, "model", "")
+            ):
+                run_config = replace(
+                    run_config,
+                    llm=replace(run_config.llm, provider=run_provider, model=run_model),
+                )
             run_config = _config_with_runtime_model_budget(
                 run_config,
                 model_runtime=run_model_runtime,

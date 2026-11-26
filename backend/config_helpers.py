@@ -14,7 +14,7 @@ from backend.feature_flags import coerce_feature_bool
 from backend.llm.model_catalog import MODEL_CONTEXT_WINDOW_DEFAULT, responses_model_catalog_entry, responses_model_catalog_exact
 from backend.llm.proxy_policy import normalize_provider_proxy_mode
 from backend.llm.provider_contracts import normalize_model_limit, normalize_tool_mode
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
@@ -28,9 +28,11 @@ from urllib.parse import (
     urlsplit,
     urlunsplit,
 )
+import hashlib
 import ipaddress
 import json
 import os
+import re
 import threading
 
 
@@ -187,6 +189,94 @@ def resolve_context_window_details(
         False,
     )
 
+
+
+BUILTIN_PROVIDERS = frozenset({"openai", "anthropic", "custom", "gcp"})
+RESERVED_PROVIDER_IDS = frozenset({
+    "openai",
+    "anthropic",
+    "custom",
+    "custom_anthropic",
+    "gcp",
+    "bedrock",
+    "ollama",
+    "lmstudio",
+    "default",
+})
+_PROVIDER_PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def is_valid_provider_profile_id(value: str) -> bool:
+    """判断字符串是否为合法的独立服务卡 profile_id（非空且不与内置/保留名称冲突）。"""
+    cleaned = str(value or "").strip().lower()
+    return bool(_PROVIDER_PROFILE_ID_RE.match(cleaned) and cleaned not in RESERVED_PROVIDER_IDS)
+
+
+def _profile_slug_seed(display_name: str, base_url: str, base_provider: str) -> str:
+    """根据显示名称或接口地址生成稳定、可读的小写 slug 种子。"""
+    candidate_text = str(display_name or "").strip()
+    if not candidate_text and str(base_url or "").strip():
+        raw_url = str(base_url).strip()
+        try:
+            parsed = urlsplit(raw_url)
+            path_segments = [
+                seg for seg in parsed.path.split("/")
+                if seg and seg.lower() != "v1"
+            ]
+            if path_segments:
+                candidate_text = path_segments[0]
+            elif parsed.hostname:
+                candidate_text = (
+                    f"{parsed.hostname}-{parsed.port}"
+                    if parsed.port is not None
+                    else parsed.hostname
+                )
+        except ValueError:
+            candidate_text = raw_url
+    if not candidate_text:
+        candidate_text = str(base_provider or "custom").strip().lower() or "custom"
+    slug = re.sub(r"[^a-z0-9_-]+", "-", candidate_text.lower()).strip("-_")
+    if not slug or slug in RESERVED_PROVIDER_IDS:
+        base_label = str(base_provider or "custom").strip().lower() or "custom"
+        slug = f"{slug or base_label}-profile"
+    slug = slug[:48].strip("-_")
+    if not slug or slug in RESERVED_PROVIDER_IDS:
+        base_label = str(base_provider or "custom").strip().lower() or "custom"
+        slug = f"{base_label}-profile"
+    return slug
+
+
+def generate_provider_profile_id(
+    existing_ids: Iterable[str],
+    *,
+    display_name: str = "",
+    base_url: str = "",
+    base_provider: str = "custom",
+) -> str:
+    """参照 Codex BE(existingKeys, name) 合同为新服务卡分配不冲突的稳定 ID。"""
+    used = {str(item or "").strip().lower() for item in existing_ids if str(item or "").strip()}
+    base_slug = _profile_slug_seed(display_name, base_url, base_provider)
+    if base_slug not in used and is_valid_provider_profile_id(base_slug):
+        return base_slug
+    index = 2
+    while True:
+        candidate = f"{base_slug[:54].strip('-_') or 'profile'}-{index}"
+        if candidate not in used and is_valid_provider_profile_id(candidate):
+            return candidate
+        index += 1
+
+
+def legacy_provider_profile_id(base_provider: str, base_url: str) -> str:
+    """为尚未携带 profile_id 的旧配置或旧历史卡片生成跨重启确定性 ID。"""
+    normalized_provider = _normalize_provider(base_provider)
+    normalized_url = _normalized_provider_base_url(base_url, collapse_root_v1=True)
+    seed = f"{normalized_provider}::{normalized_url}"
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+    slug = _profile_slug_seed("", base_url, normalized_provider)[:32].strip("-_") or normalized_provider
+    candidate = f"{slug}-{digest}"
+    if is_valid_provider_profile_id(candidate):
+        return candidate
+    return f"profile-{digest}"
 
 
 def _normalize_provider(provider: str) -> str:
@@ -425,6 +515,50 @@ def _provider_api_key_for_base_url(provider: str, base_url: str) -> str:
         if _is_api_key_replacement(saved):
             return saved
     return ""
+
+
+def _profile_vault_names(
+    profile_id: str,
+    base_url: str,
+    *,
+    image: bool = False,
+) -> tuple[str, ...]:
+    """返回独立服务卡的专属凭据槽位名称（与同端点其他卡片隔离）。"""
+    clean_id = str(profile_id or "").strip().lower()
+    if not is_valid_provider_profile_id(clean_id):
+        return ()
+    scope = _provider_key_scope(base_url) or "__default__"
+    digest = hashlib.sha256(f"{clean_id}::{scope}".encode("utf-8")).hexdigest()[:16].upper()
+    prefix = "MINICODE_PROFILE_IMAGE_API_KEY" if image else "MINICODE_PROFILE_API_KEY"
+    return (f"{prefix}_{digest}",)
+
+
+def _profile_api_key(
+    base_provider: str,
+    base_url: str,
+    *,
+    profile_id: str = "",
+) -> str:
+    """优先读取服务卡专属凭据，未命中时透明回退至端点/兼容作用域凭据。"""
+    for vault_name in _profile_vault_names(profile_id, base_url, image=False):
+        value = os.getenv(vault_name, "").strip() or _vault_api_key(vault_name).strip()
+        if _is_api_key_replacement(value):
+            return value
+    return _provider_api_key_for_base_url(base_provider, base_url)
+
+
+def _profile_image_api_key(
+    base_provider: str,
+    image_base_url: str,
+    *,
+    profile_id: str = "",
+) -> str:
+    """优先读取服务卡专属图片 API 凭据，未命中时回退至端点作用域凭据。"""
+    for vault_name in _profile_vault_names(profile_id, image_base_url, image=True):
+        value = os.getenv(vault_name, "").strip() or _vault_api_key(vault_name).strip()
+        if _is_api_key_replacement(value):
+            return value
+    return _image_api_key_for_base_url(base_provider, image_base_url)
 
 
 def _custom_provider_api_key(base_url: str, *, allow_scoped: bool = True) -> str:
@@ -842,6 +976,11 @@ def get_llm_provider(settings_data: dict[str, Any] | None = None) -> str:
     llm_data = _get_llm_section(settings_data)
     configured = llm_data.get("provider")
     if isinstance(configured, str) and configured.strip():
+        clean = configured.strip().lower()
+        if clean not in BUILTIN_PROVIDERS:
+            profiles = get_provider_profiles(settings_data, resolve_credentials=False)
+            if clean in profiles:
+                return str(profiles[clean].get("provider") or "custom")
         return _normalize_provider(configured)
     raw_environment_provider = str(os.getenv("LLM_PROVIDER", "openai") or "").strip()
     return _normalize_provider(raw_environment_provider or "openai")
@@ -916,6 +1055,450 @@ def _history_profile_identity(
     return normalized_provider, normalized_base_url, ""
 
 
+def _has_meaningful_provider_config(provider_data: Mapping[str, Any] | None) -> bool:
+    if not isinstance(provider_data, Mapping):
+        return False
+    return bool(
+        str(provider_data.get("base_url") or "").strip()
+        or str(provider_data.get("model") or "").strip()
+        or provider_data.get("aws") is not None
+        or _coerce_model_list(provider_data.get("available_models"))
+    )
+
+
+def _normalize_provider_profile_section(
+    base_provider: str,
+    provider_data: Mapping[str, Any],
+    *,
+    profile_id: str,
+    resolve_credentials: bool = True,
+) -> dict[str, Any]:
+    """将独立服务卡原始配置归一化为完整运行时配置，绝不读取全局环境变量回退。"""
+    normalized_base = _normalize_provider(base_provider)
+    if normalized_base == "gcp":
+        normalized_base = "custom"
+    raw_wire_default = (
+        "anthropic"
+        if normalized_base == "anthropic"
+        else "responses"
+        if normalized_base == "openai" or provider_data.get("aws") is not None
+        else "chat"
+    )
+    base_url = str(provider_data.get("base_url") or "").strip()
+    aws = provider_data.get("aws")
+    if aws is not None:
+        from backend.llm.bedrock import aws_settings, bedrock_base_url
+
+        aws = aws_settings(aws)
+        if not base_url:
+            base_url = bedrock_base_url(aws)
+
+    wire_api = (
+        "anthropic"
+        if normalized_base == "anthropic"
+        else normalize_custom_wire_api(
+            base_url,
+            str(provider_data.get("wire_api") or raw_wire_default),
+            raw_wire_default,
+        )
+    )
+    normalized_base_url = (
+        _normalize_openai_base_url(base_url)
+        if base_url and wire_api != "anthropic"
+        else base_url
+    )
+    api_key = (
+        _profile_api_key(normalized_base, normalized_base_url or base_url, profile_id=profile_id)
+        if resolve_credentials
+        else ""
+    )
+    available_models = _coerce_model_list(provider_data.get("available_models"))
+    raw_model = str(provider_data.get("model") or "").strip()
+    model = (
+        raw_model
+        if normalized_base in {"openai", "anthropic"}
+        else _select_custom_model(raw_model, available_models)
+    )
+    if model and model not in available_models:
+        available_models.insert(0, model)
+
+    default_max_tokens = (
+        MINICODE_CAPPED_DEFAULT_MAX_TOKENS
+        if (normalized_base == "anthropic" or wire_api == "anthropic")
+        else 0
+    )
+    max_tokens = max(0, _coerce_int(provider_data.get("max_tokens", default_max_tokens), default_max_tokens))
+    if (normalized_base == "anthropic" or wire_api == "anthropic") and max_tokens <= 0:
+        max_tokens = MINICODE_CAPPED_DEFAULT_MAX_TOKENS
+
+    thinking_budget = _coerce_int(provider_data.get("thinking_budget", 0), 0)
+    models_source = str(provider_data.get("models_source") or "").strip()
+    model_metadata = _coerce_model_metadata(provider_data.get("model_metadata"))
+    model_labels = _coerce_model_labels(provider_data.get("model_labels"))
+    resolved_metadata = get_provider_model_metadata(
+        {
+            "model": model,
+            "model_metadata": model_metadata,
+            "reasoning_effort_levels": provider_data.get("reasoning_effort_levels"),
+        },
+        model,
+    )
+    if normalized_base == "anthropic":
+        reasoning_effort = ""
+        reasoning_effort_levels: list[str] = []
+        reasoning_projection = {
+            "configured_reasoning_effort": "",
+            "effective_reasoning_effort": "",
+            "wire_reasoning_effort": "",
+            "reasoning_effort_wire_map": {},
+            "reasoning_effort_supported": False,
+        }
+        responses_reasoning_summary = "off"
+        prompt_cache_retention = ""
+    else:
+        reasoning_effort = str(provider_data.get("reasoning_effort") or "").strip().lower()
+        from backend.llm.reasoning_effort import reasoning_effort_levels as resolve_effort_levels
+
+        reasoning_effort_levels = list(
+            resolve_effort_levels(
+                model,
+                wire_api,
+                resolved_metadata["reasoning_effort_levels"],
+            )
+        )
+        reasoning_projection = _reasoning_effort_projection(
+            model=model,
+            wire_api=wire_api,
+            configured=reasoning_effort,
+            levels=reasoning_effort_levels,
+            default_effort=resolved_metadata["default_reasoning_effort"],
+        )
+        responses_reasoning_summary = str(
+            provider_data.get("responses_reasoning_summary") or "off"
+        ).strip()
+        default_retention = _responses_prompt_cache_retention_default(
+            wire_api == "responses",
+            normalized_base,
+        )
+        prompt_cache_retention = (
+            _normalize_prompt_cache_retention(
+                provider_data.get("prompt_cache_retention", default_retention),
+                default_retention,
+            )
+            if wire_api == "responses"
+            else ""
+        )
+
+    request_material = _provider_request_material({**provider_data, "aws": aws})
+    image_mode = _normalize_image_mode(provider_data.get("image_mode", "inherit"))
+    raw_image_base_url = str(provider_data.get("image_base_url") or "").strip()
+    image_base_url = _normalize_openai_base_url(raw_image_base_url) if raw_image_base_url else ""
+    image_key = (
+        _profile_image_api_key(normalized_base, image_base_url, profile_id=profile_id)
+        if resolve_credentials and image_base_url
+        else ""
+    )
+
+    return {
+        "profile_id": profile_id,
+        "provider": normalized_base,
+        "display_name": _provider_display_name(provider_data),
+        "api_key": api_key,
+        "has_api_key": bool(api_key),
+        "base_url": normalized_base_url,
+        "model": model,
+        "small_fast_model": str(provider_data.get("small_fast_model") or "").strip(),
+        "available_models": available_models,
+        "models_source": models_source,
+        "model_metadata": model_metadata,
+        "model_labels": model_labels,
+        "reasoning_effort": reasoning_effort,
+        **reasoning_projection,
+        "responses_reasoning_summary": responses_reasoning_summary,
+        "max_tokens": max_tokens,
+        "thinking_budget": thinking_budget,
+        "wire_api": wire_api,
+        "proxy_mode": _normalize_proxy_mode(provider_data.get("proxy_mode", "inherit")),
+        "reasoning_effort_levels": reasoning_effort_levels,
+        "prompt_cache_retention": prompt_cache_retention,
+        "context_window": resolved_metadata["context_window"],
+        "context_window_source": resolved_metadata["context_window_source"],
+        "context_window_verified": resolved_metadata["context_window_verified"],
+        "max_context_window": resolved_metadata["max_context_window"],
+        "max_context_window_source": resolved_metadata["max_context_window_source"],
+        "max_context_window_verified": resolved_metadata["max_context_window_verified"],
+        "max_output_tokens": resolved_metadata["max_output_tokens"],
+        "max_output_tokens_source": resolved_metadata["max_output_tokens_source"],
+        "max_output_tokens_verified": resolved_metadata["max_output_tokens_verified"],
+        "default_reasoning_effort": resolved_metadata["default_reasoning_effort"],
+        "default_reasoning_summary": resolved_metadata["default_reasoning_summary"],
+        **request_material,
+        "image_mode": image_mode,
+        "image_api_key": image_key,
+        "has_image_api_key": bool(image_key),
+        "image_base_url": image_base_url,
+        "image_model": str(provider_data.get("image_model") or "").strip(),
+        "image_size": _normalize_image_size(provider_data.get("image_size", "1024x1024")),
+        "image_quality": _normalize_image_quality(provider_data.get("image_quality", "")),
+    }
+
+
+def _matching_profile_id_by_endpoint(
+    profiles: Mapping[str, Mapping[str, Any]],
+    *,
+    base_provider: str,
+    base_url: str,
+    model: str = "",
+) -> str:
+    """仅在迁移无 profile_id 的遗留数据时匹配同类型同端点已有档案。"""
+    scope = _provider_key_scope(base_url)
+    for pid, entry in profiles.items():
+        if str(entry.get("provider") or "") != base_provider:
+            continue
+        entry_url = str(entry.get("base_url") or "")
+        entry_scope = _provider_key_scope(entry_url)
+        if scope and entry_scope == scope:
+            return pid
+        if not scope and not entry_scope and model and str(entry.get("model") or "").strip() == model.strip():
+            return pid
+    return ""
+
+
+def get_provider_profiles(
+    settings_data: dict[str, Any] | None = None,
+    *,
+    resolve_credentials: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """读取全部独立服务卡档案，并按确定性 ID 无损兼容迁移旧 llm.custom 与 provider_history。"""
+    llm_data = _get_llm_section(settings_data)
+    profiles: dict[str, dict[str, Any]] = {}
+
+    raw_profiles = llm_data.get("provider_profiles")
+    if isinstance(raw_profiles, Mapping):
+        for raw_pid, raw_entry in raw_profiles.items():
+            pid = str(raw_pid or "").strip().lower()
+            if not is_valid_provider_profile_id(pid) or not isinstance(raw_entry, Mapping):
+                continue
+            if not _has_meaningful_provider_config(raw_entry):
+                continue
+            try:
+                base_provider = _normalize_provider(str(raw_entry.get("provider") or "custom"))
+            except SettingsError:
+                continue
+            if base_provider == "gcp":
+                continue
+            profiles[pid] = _normalize_provider_profile_section(
+                base_provider,
+                raw_entry,
+                profile_id=pid,
+                resolve_credentials=resolve_credentials,
+            )
+
+    raw_custom = llm_data.get("custom")
+    if isinstance(raw_custom, Mapping) and _has_meaningful_provider_config(raw_custom):
+        custom_url = str(raw_custom.get("base_url") or "").strip()
+        custom_model = str(raw_custom.get("model") or "").strip()
+        active_custom_id = str(llm_data.get("active_custom_provider_id") or "").strip().lower()
+        if is_valid_provider_profile_id(active_custom_id):
+            if active_custom_id not in profiles:
+                profiles[active_custom_id] = _normalize_provider_profile_section(
+                    "custom",
+                    raw_custom,
+                    profile_id=active_custom_id,
+                    resolve_credentials=resolve_credentials,
+                )
+        else:
+            existing_pid = _matching_profile_id_by_endpoint(
+                profiles,
+                base_provider="custom",
+                base_url=custom_url,
+                model=custom_model,
+            )
+            if not existing_pid:
+                candidate = legacy_provider_profile_id("custom", custom_url)
+                if candidate in profiles:
+                    candidate = generate_provider_profile_id(
+                        profiles.keys(),
+                        display_name=_provider_display_name(raw_custom),
+                        base_url=custom_url,
+                        base_provider="custom",
+                    )
+                profiles[candidate] = _normalize_provider_profile_section(
+                    "custom",
+                    raw_custom,
+                    profile_id=candidate,
+                    resolve_credentials=resolve_credentials,
+                )
+
+    raw_history = llm_data.get("provider_history")
+    if isinstance(raw_history, list):
+        builtin_scopes = {}
+        for builtin_name in ("openai", "anthropic"):
+            raw_builtin = llm_data.get(builtin_name)
+            if isinstance(raw_builtin, Mapping) and _has_meaningful_provider_config(raw_builtin):
+                builtin_scopes[builtin_name] = _provider_key_scope(str(raw_builtin.get("base_url") or ""))
+            else:
+                builtin_scopes[builtin_name] = ""
+
+        for raw_entry in raw_history:
+            if not isinstance(raw_entry, Mapping) or not _has_meaningful_provider_config(raw_entry):
+                continue
+            try:
+                entry_provider = _normalize_provider(str(raw_entry.get("provider") or ""))
+            except SettingsError:
+                continue
+            if entry_provider == "gcp":
+                continue
+            entry_pid = str(raw_entry.get("profile_id") or "").strip().lower()
+            if is_valid_provider_profile_id(entry_pid):
+                if entry_pid not in profiles:
+                    profiles[entry_pid] = _normalize_provider_profile_section(
+                        entry_provider,
+                        raw_entry,
+                        profile_id=entry_pid,
+                        resolve_credentials=resolve_credentials,
+                    )
+                continue
+
+            entry_url = str(raw_entry.get("base_url") or "").strip()
+            entry_model = str(raw_entry.get("model") or "").strip()
+            entry_scope = _provider_key_scope(entry_url)
+            if entry_provider == "custom":
+                existing_pid = _matching_profile_id_by_endpoint(
+                    profiles,
+                    base_provider="custom",
+                    base_url=entry_url,
+                    model=entry_model,
+                )
+                if not existing_pid:
+                    candidate = legacy_provider_profile_id("custom", entry_url)
+                    if candidate in profiles:
+                        candidate = generate_provider_profile_id(
+                            profiles.keys(),
+                            display_name=_provider_display_name(raw_entry),
+                            base_url=entry_url,
+                            base_provider="custom",
+                        )
+                    profiles[candidate] = _normalize_provider_profile_section(
+                        "custom",
+                        raw_entry,
+                        profile_id=candidate,
+                        resolve_credentials=resolve_credentials,
+                    )
+            elif entry_scope and builtin_scopes.get(entry_provider) and entry_scope != builtin_scopes[entry_provider]:
+                existing_pid = _matching_profile_id_by_endpoint(
+                    profiles,
+                    base_provider=entry_provider,
+                    base_url=entry_url,
+                    model=entry_model,
+                )
+                if not existing_pid:
+                    candidate = legacy_provider_profile_id(entry_provider, entry_url)
+                    if candidate in profiles:
+                        candidate = generate_provider_profile_id(
+                            profiles.keys(),
+                            display_name=_provider_display_name(raw_entry),
+                            base_url=entry_url,
+                            base_provider=entry_provider,
+                        )
+                    profiles[candidate] = _normalize_provider_profile_section(
+                        entry_provider,
+                        raw_entry,
+                        profile_id=candidate,
+                        resolve_credentials=resolve_credentials,
+                    )
+
+    return profiles
+
+
+def get_provider_profile_settings(
+    profile_id: str,
+    settings_data: dict[str, Any] | None = None,
+    *,
+    resolve_credentials: bool = True,
+) -> dict[str, Any] | None:
+    """精确按 profile_id 查找独立服务卡配置；找不到返回 None，不回退到其他服务卡。"""
+    clean_id = str(profile_id or "").strip().lower()
+    if not clean_id:
+        return None
+    profiles = get_provider_profiles(settings_data, resolve_credentials=resolve_credentials)
+    entry = profiles.get(clean_id)
+    return dict(entry) if entry is not None else None
+
+
+def get_active_provider_id(settings_data: dict[str, Any] | None = None) -> str:
+    """返回新对话默认应使用的精确 provider 身份（优先具体 profile_id）。"""
+    llm_data = _get_llm_section(settings_data)
+    profiles = get_provider_profiles(settings_data, resolve_credentials=False)
+    configured = str(llm_data.get("provider") or "").strip().lower()
+    if configured and configured in profiles:
+        return configured
+    base = get_llm_provider(settings_data)
+    if base == "custom":
+        has_pointer = "active_custom_provider_id" in llm_data
+        active_custom_id = str(llm_data.get("active_custom_provider_id") or "").strip().lower()
+        if active_custom_id:
+            return active_custom_id if active_custom_id in profiles else "custom"
+        raw_custom = llm_data.get("custom")
+        if has_pointer and not (isinstance(raw_custom, Mapping) and _has_meaningful_provider_config(raw_custom)):
+            return "custom"
+        if isinstance(raw_custom, Mapping) and _has_meaningful_provider_config(raw_custom):
+            matched = _matching_profile_id_by_endpoint(
+                profiles,
+                base_provider="custom",
+                base_url=str(raw_custom.get("base_url") or "").strip(),
+                model=str(raw_custom.get("model") or "").strip(),
+            )
+            if matched:
+                return matched
+        return "custom"
+    if base in {"openai", "anthropic"}:
+        active_profile_id = str(llm_data.get("active_provider_profile_id") or "").strip().lower()
+        if active_profile_id and active_profile_id in profiles and profiles[active_profile_id].get("provider") == base:
+            return active_profile_id
+        return base
+    return base
+
+
+def resolve_legacy_custom_provider_id(
+    settings_data: dict[str, Any] | None,
+    *,
+    model: str = "",
+) -> tuple[str | None, bool]:
+    """解析升级前遗留 ``provider='custom'`` 对话应绑定到的唯一精确 profile_id。
+
+    返回 ``(target_profile_id, legacy_deleted)``：
+    - 若 ``legacy_custom_provider_id`` 已记录且仍存活，返回 ``(legacy_id, False)``；
+    - 若 ``legacy_custom_provider_id`` 已记录但已被删除，返回 ``(None, True)``，绝不静默切到其他新建服务；
+    - 若未记录且当前仅有唯一自定义卡片、同时默认指针正指向它（且模型匹配），返回 ``(only_id, False)``；
+    - 其余情况返回 ``(None, False)``。
+    """
+    if not isinstance(settings_data, dict):
+        return None, False
+    llm_data = settings_data.get("llm")
+    if not isinstance(llm_data, dict):
+        return None, False
+    profiles = get_provider_profiles(settings_data, resolve_credentials=False)
+    legacy_id = str(llm_data.get("legacy_custom_provider_id") or "").strip().lower()
+    if legacy_id:
+        if legacy_id in profiles:
+            return legacy_id, False
+        return None, True
+
+    custom_profiles = {
+        pid: entry for pid, entry in profiles.items() if entry.get("provider") == "custom"
+    }
+    if len(custom_profiles) == 1:
+        only_id, only_entry = next(iter(custom_profiles.items()))
+        if get_active_provider_id(settings_data) == only_id:
+            clean_model = str(model or "").strip()
+            entry_model = str(only_entry.get("model") or "").strip()
+            entry_models = _coerce_model_list(only_entry.get("available_models"))
+            if not clean_model or clean_model == entry_model or clean_model in entry_models:
+                return only_id, False
+    return None, False
+
+
 def _llm_history(
     settings_data: dict[str, Any] | None = None,
     *,
@@ -925,6 +1508,7 @@ def _llm_history(
     raw_history = llm_data.get("provider_history", [])
     if not isinstance(raw_history, list):
         return []
+    profiles = get_provider_profiles(settings_data, resolve_credentials=False)
     normalized_history: list[dict[str, Any]] = []
     for raw in raw_history:
         if not isinstance(raw, dict):
@@ -933,6 +1517,25 @@ def _llm_history(
         base_url = str(raw.get("base_url") or "").strip()
         model = str(raw.get("model") or "").strip()
         wire_api = _history_identity(provider, base_url, str(raw.get("wire_api") or ""))[2]
+        raw_profile_id = str(raw.get("profile_id") or "").strip().lower()
+        if is_valid_provider_profile_id(raw_profile_id):
+            resolved_profile_id = raw_profile_id
+        elif provider == "custom":
+            resolved_profile_id = _matching_profile_id_by_endpoint(
+                profiles,
+                base_provider="custom",
+                base_url=base_url,
+                model=model,
+            ) or (legacy_provider_profile_id("custom", base_url) if _has_meaningful_provider_config(raw) else "")
+        elif provider in {"openai", "anthropic"}:
+            resolved_profile_id = _matching_profile_id_by_endpoint(
+                profiles,
+                base_provider=provider,
+                base_url=base_url,
+                model=model,
+            ) or provider
+        else:
+            resolved_profile_id = provider
         responses_defaults_enabled = wire_api == "responses"
         prompt_cache_retention_default = _responses_prompt_cache_retention_default(
             responses_defaults_enabled,
@@ -964,14 +1567,16 @@ def _llm_history(
                 "reasoning_effort_supported": False,
             }
         )
-        api_key = _provider_api_key_for_base_url(provider, base_url)
+        api_key = _profile_api_key(provider, base_url, profile_id=resolved_profile_id)
         request_material = _provider_request_material(raw)
         image_mode = _normalize_image_mode(raw.get("image_mode"))
         image_base_url = str(raw.get("image_base_url") or "").strip()
-        image_key = _image_api_key_for_base_url(provider, image_base_url)
+        image_key = _profile_image_api_key(provider, image_base_url, profile_id=resolved_profile_id)
         entry = {
             "provider": provider,
             "provider_id": _provider_id_for_history(provider, base_url, wire_api),
+            "profile_id": resolved_profile_id,
+            "_has_explicit_profile_id": is_valid_provider_profile_id(raw_profile_id),
             "aws": request_material["aws"],
             "display_name": _provider_display_name(raw),
             "base_url": base_url,
@@ -980,6 +1585,7 @@ def _llm_history(
             "available_models": available_models,
             "models_source": str(raw.get("models_source") or "").strip(),
             "model_metadata": model_metadata,
+            "model_labels": _coerce_model_labels(raw.get("model_labels")),
             "wire_api": wire_api,
             "proxy_mode": _normalize_proxy_mode(raw.get("proxy_mode")),
             "headers": dict(request_material["default_headers"]),
@@ -1024,13 +1630,20 @@ def _llm_history(
         normalized_history.append(entry)
     normalized_history.sort(key=lambda item: float(item.get("updated_at") or 0), reverse=True)
     history: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, ...]] = set()
     for entry in normalized_history:
-        identity = _history_profile_identity(
-            str(entry.get("provider") or ""),
-            str(entry.get("base_url") or ""),
-            str(entry.get("wire_api") or ""),
-        )
+        has_explicit_pid = bool(entry.pop("_has_explicit_profile_id", False))
+        if has_explicit_pid and entry.get("profile_id"):
+            identity: tuple[str, ...] = ("profile", str(entry["profile_id"]))
+        else:
+            identity = (
+                "endpoint",
+                *_history_profile_identity(
+                    str(entry.get("provider") or ""),
+                    str(entry.get("base_url") or ""),
+                    str(entry.get("wire_api") or ""),
+                ),
+            )
         if identity in seen:
             continue
         seen.add(identity)
@@ -1158,6 +1771,20 @@ def _provider_request_material(provider_data: Mapping[str, Any]) -> dict[str, An
 
 def get_openai_settings(settings_data: dict[str, Any] | None = None, *, resolve_credentials: bool = True) -> dict[str, Any]:
     llm_data = _get_llm_section(settings_data)
+    active_profile_id = str(llm_data.get("active_provider_profile_id") or "").strip().lower()
+    raw_profiles = llm_data.get("provider_profiles")
+    active_profile_raw = (
+        raw_profiles.get(active_profile_id)
+        if is_valid_provider_profile_id(active_profile_id) and isinstance(raw_profiles, Mapping)
+        else None
+    )
+    if isinstance(active_profile_raw, Mapping) and str(active_profile_raw.get("provider") or "").strip().lower() == "openai":
+        return _normalize_provider_profile_section(
+            "openai",
+            active_profile_raw,
+            profile_id=active_profile_id,
+            resolve_credentials=resolve_credentials,
+        )
     raw = llm_data.get("openai", {})
     provider_data = raw if isinstance(raw, dict) else {}
 
@@ -1272,6 +1899,20 @@ def get_openai_settings(settings_data: dict[str, Any] | None = None, *, resolve_
 
 def get_anthropic_settings(settings_data: dict[str, Any] | None = None, *, resolve_credentials: bool = True) -> dict[str, Any]:
     llm_data = _get_llm_section(settings_data)
+    active_profile_id = str(llm_data.get("active_provider_profile_id") or "").strip().lower()
+    raw_profiles = llm_data.get("provider_profiles")
+    active_profile_raw = (
+        raw_profiles.get(active_profile_id)
+        if is_valid_provider_profile_id(active_profile_id) and isinstance(raw_profiles, Mapping)
+        else None
+    )
+    if isinstance(active_profile_raw, Mapping) and str(active_profile_raw.get("provider") or "").strip().lower() == "anthropic":
+        return _normalize_provider_profile_section(
+            "anthropic",
+            active_profile_raw,
+            profile_id=active_profile_id,
+            resolve_credentials=resolve_credentials,
+        )
     raw = llm_data.get("anthropic", {})
     provider_data = raw if isinstance(raw, dict) else {}
 
@@ -1352,8 +1993,25 @@ def get_anthropic_settings(settings_data: dict[str, Any] | None = None, *, resol
 def get_custom_settings(settings_data: dict[str, Any] | None = None, *, resolve_credentials: bool = True) -> dict[str, Any]:
     """Read the explicitly configured custom provider transport."""
     llm_data = _get_llm_section(settings_data)
+    active_custom_id = str(llm_data.get("active_custom_provider_id") or "").strip().lower()
+    raw_profiles = llm_data.get("provider_profiles")
+    active_profile_raw = (
+        raw_profiles.get(active_custom_id)
+        if is_valid_provider_profile_id(active_custom_id) and isinstance(raw_profiles, Mapping)
+        else None
+    )
     raw = llm_data.get("custom", {})
-    provider_data = raw if isinstance(raw, dict) else {}
+    if isinstance(active_profile_raw, Mapping) and str(active_profile_raw.get("provider") or "custom").strip().lower() == "custom":
+        provider_data: dict[str, Any] = dict(active_profile_raw)
+        profile_id_for_key = active_custom_id
+    else:
+        provider_data = dict(raw) if isinstance(raw, dict) else {}
+        custom_url = str(provider_data.get("base_url") or "").strip()
+        profile_id_for_key = (
+            legacy_provider_profile_id("custom", custom_url)
+            if _has_meaningful_provider_config(provider_data)
+            else ""
+        )
 
     base_url = str(provider_data.get("base_url") or os.getenv("CUSTOM_BASE_URL", "")).strip()
     aws = provider_data.get("aws")
@@ -1362,7 +2020,17 @@ def get_custom_settings(settings_data: dict[str, Any] | None = None, *, resolve_
         aws = aws_settings(aws)
         if not base_url:
             base_url = bedrock_base_url(aws)
-    api_key = _custom_provider_api_key(base_url) if resolve_credentials else ""
+    if resolve_credentials:
+        api_key = ""
+        for vault_name in _profile_vault_names(profile_id_for_key, base_url, image=False):
+            candidate = os.getenv(vault_name, "").strip() or _vault_api_key(vault_name).strip()
+            if _is_api_key_replacement(candidate):
+                api_key = candidate
+                break
+        if not api_key:
+            api_key = _custom_provider_api_key(base_url)
+    else:
+        api_key = ""
     model = str(provider_data.get("model") or os.getenv("CUSTOM_MODEL", "")).strip()
     small_fast_model = str(
         provider_data.get("small_fast_model")
@@ -1449,6 +2117,14 @@ def get_custom_settings(settings_data: dict[str, Any] | None = None, *, resolve_
         provider_data,
         resolve_credentials=resolve_credentials,
     )
+    if resolve_credentials and profile_id_for_key and image_fields.get("image_base_url"):
+        profile_img_key = _profile_image_api_key(
+            "custom",
+            str(image_fields["image_base_url"]),
+            profile_id=profile_id_for_key,
+        )
+        image_fields["image_api_key"] = profile_img_key
+        image_fields["has_image_api_key"] = bool(profile_img_key)
 
     return {
         "display_name": _provider_display_name(provider_data),
@@ -1503,19 +2179,39 @@ def get_image_generation_settings(
 
     if settings_data is None:
         settings_data = _load_effective_settings_json()
-    selected_provider = _normalize_provider(provider or get_llm_provider(settings_data))
-    if selected_provider == "gcp":
-        section = {"image_mode": "disabled"}
-        inherited_wire_api = "responses"
-    elif selected_provider == "anthropic":
-        section = get_anthropic_settings(settings_data, resolve_credentials=resolve_credentials)
-        inherited_wire_api = "anthropic"
-    elif selected_provider == "custom":
-        section = get_custom_settings(settings_data, resolve_credentials=resolve_credentials)
-        inherited_wire_api = str(section.get("wire_api") or "chat").strip().lower()
+    raw_requested = str(provider or "").strip()
+    target = raw_requested or get_active_provider_id(settings_data)
+    target_lower = target.lower()
+    if target_lower in BUILTIN_PROVIDERS:
+        selected_provider = _normalize_provider(target_lower)
+        if selected_provider == "gcp":
+            section = {"image_mode": "disabled"}
+            inherited_wire_api = "responses"
+        elif selected_provider == "anthropic":
+            section = get_anthropic_settings(settings_data, resolve_credentials=resolve_credentials)
+            inherited_wire_api = "anthropic"
+        elif selected_provider == "custom":
+            section = get_custom_settings(settings_data, resolve_credentials=resolve_credentials)
+            inherited_wire_api = str(section.get("wire_api") or "chat").strip().lower()
+        else:
+            section = get_openai_settings(settings_data, resolve_credentials=resolve_credentials)
+            inherited_wire_api = str(section.get("wire_api") or "responses").strip().lower()
     else:
-        section = get_openai_settings(settings_data, resolve_credentials=resolve_credentials)
-        inherited_wire_api = str(section.get("wire_api") or "responses").strip().lower()
+        profile = get_provider_profile_settings(
+            target_lower,
+            settings_data,
+            resolve_credentials=resolve_credentials,
+        )
+        if profile is None:
+            selected_provider = _normalize_provider(target)
+        else:
+            selected_provider = profile["profile_id"]
+            section = profile
+            inherited_wire_api = (
+                "anthropic"
+                if profile.get("provider") == "anthropic"
+                else str(profile.get("wire_api") or "chat").strip().lower()
+            )
 
     mode = _normalize_image_mode(section.get("image_mode"))
     if api_key_override is not None:
@@ -1763,6 +2459,60 @@ def _normalize_openai_base_url(base_url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, "/v1", parts.query, parts.fragment))
 
 
+def _serialize_profile_payload(
+    section: Mapping[str, Any],
+    *,
+    include_api_keys: bool,
+) -> dict[str, Any]:
+    """将单个独立服务卡或自定义段序列化为前端设置接口契约结构。"""
+    return {
+        "profile_id": str(section.get("profile_id") or ""),
+        "provider": str(section.get("provider") or "custom"),
+        "aws": dict(section["aws"]) if section.get("aws") is not None else None,
+        "display_name": str(section.get("display_name") or ""),
+        "has_api_key": bool(section.get("api_key")),
+        "api_key": str(section.get("api_key") or "") if include_api_keys else "",
+        "headers": dict(section.get("default_headers") or ()),
+        "auth_header": bool(section.get("auth_header", False)),
+        "base_url": str(section.get("base_url") or ""),
+        "model": str(section.get("model") or ""),
+        "small_fast_model": str(section.get("small_fast_model") or ""),
+        "available_models": list(section.get("available_models") or ()),
+        "models_source": str(section.get("models_source") or ""),
+        "model_metadata": dict(section.get("model_metadata") or {}),
+        "model_labels": dict(section.get("model_labels") or {}),
+        "reasoning_effort": str(section.get("reasoning_effort") or ""),
+        "configured_reasoning_effort": str(section.get("configured_reasoning_effort") or ""),
+        "effective_reasoning_effort": str(section.get("effective_reasoning_effort") or ""),
+        "reasoning_effort_supported": bool(section.get("reasoning_effort_supported", False)),
+        "responses_reasoning_summary": str(section.get("responses_reasoning_summary") or "off"),
+        "max_tokens": int(section.get("max_tokens") or 0),
+        "thinking_budget": int(section.get("thinking_budget") or 0),
+        "wire_api": str(section.get("wire_api") or "chat"),
+        "proxy_mode": str(section.get("proxy_mode") or "inherit"),
+        "prompt_cache_retention": str(section.get("prompt_cache_retention") or ""),
+        "reasoning_effort_levels": list(section.get("reasoning_effort_levels") or ()),
+        "context_window": int(section.get("context_window") or 0),
+        "context_window_source": str(section.get("context_window_source") or ""),
+        "context_window_verified": bool(section.get("context_window_verified", False)),
+        "max_context_window": int(section.get("max_context_window") or 0),
+        "max_context_window_source": str(section.get("max_context_window_source") or ""),
+        "max_context_window_verified": bool(section.get("max_context_window_verified", False)),
+        "max_output_tokens": int(section.get("max_output_tokens") or 0),
+        "max_output_tokens_source": str(section.get("max_output_tokens_source") or ""),
+        "max_output_tokens_verified": bool(section.get("max_output_tokens_verified", False)),
+        "default_reasoning_effort": str(section.get("default_reasoning_effort") or ""),
+        "default_reasoning_summary": str(section.get("default_reasoning_summary") or ""),
+        "image_mode": str(section.get("image_mode") or "inherit"),
+        "has_image_api_key": bool(section.get("has_image_api_key", False)),
+        "image_api_key": str(section.get("image_api_key") or "") if include_api_keys else "",
+        "image_base_url": str(section.get("image_base_url") or ""),
+        "image_model": str(section.get("image_model") or ""),
+        "image_size": str(section.get("image_size") or "1024x1024"),
+        "image_quality": str(section.get("image_quality") or ""),
+    }
+
+
 def get_llm_settings_payload(
     settings_data: dict[str, Any] | None = None,
     *,
@@ -1770,10 +2520,25 @@ def get_llm_settings_payload(
 ) -> dict[str, Any]:
     if settings_data is None:
         settings_data = _load_effective_settings_json()
+    llm_data = _get_llm_section(settings_data)
     openai = get_openai_settings(settings_data)
     anthropic = get_anthropic_settings(settings_data)
     custom = get_custom_settings(settings_data)
     provider = get_llm_provider(settings_data)
+    profiles = get_provider_profiles(settings_data, resolve_credentials=True)
+    active_provider_id = get_active_provider_id(settings_data)
+    active_custom_id = str(llm_data.get("active_custom_provider_id") or "").strip().lower()
+    if "active_custom_provider_id" not in llm_data:
+        raw_custom = llm_data.get("custom")
+        if isinstance(raw_custom, Mapping) and _has_meaningful_provider_config(raw_custom):
+            active_custom_id = _matching_profile_id_by_endpoint(
+                profiles,
+                base_provider="custom",
+                base_url=str(raw_custom.get("base_url") or "").strip(),
+                model=str(raw_custom.get("model") or "").strip(),
+            )
+    elif active_custom_id not in profiles:
+        active_custom_id = ""
     active_by_provider = {
         "anthropic": anthropic["model"],
         "custom": custom["model"],
@@ -1785,6 +2550,8 @@ def get_llm_settings_payload(
 
     return {
         "provider": provider,
+        "active_provider_id": active_provider_id,
+        "active_custom_provider_id": active_custom_id,
         "providers": ["openai", "anthropic", "custom", "gcp"],
         "gcp": {"display_name": "Google Cloud Vertex AI", "model": active_by_provider["gcp"],
             "available_models": list(GCP_MODELS), "base_url": vertex_base_url(gcp) if configured(gcp) else "",
@@ -1913,15 +2680,111 @@ def get_llm_settings_payload(
             "image_size": custom["image_size"],
             "image_quality": custom["image_quality"],
         },
+        "provider_profiles": {
+            pid: _serialize_profile_payload(section, include_api_keys=include_api_keys)
+            for pid, section in profiles.items()
+        },
         "provider_history": _llm_history(settings_data, include_api_keys=include_api_keys),
-        "active_model": active_by_provider.get(provider, openai["model"]),
+        "active_model": (
+            str(profiles[active_provider_id].get("model") or "")
+            if active_provider_id in profiles
+            else active_by_provider.get(provider, openai["model"])
+        ),
     }
+
+
+def _build_llm_settings_from_section(
+    section: Mapping[str, Any],
+    *,
+    provider_label: str,
+    settings_data: dict[str, Any],
+    resolve_credentials: bool,
+) -> LLMSettings:
+    """将已归一化的 provider 段或独立档案构造为运行时 LLMSettings。"""
+    model_id = str(section.get("model") or "").strip()
+    model_metadata = get_provider_model_metadata(section, model_id)
+    from backend.llm.capabilities import is_gpt_image_model
+
+    base_provider = str(section.get("provider") or provider_label).strip().lower()
+    raw_wire_api = "anthropic" if base_provider == "anthropic" else str(section.get("wire_api") or "chat").strip().lower()
+    image_config = (
+        get_image_generation_settings(provider_label, settings_data, resolve_credentials=resolve_credentials)
+        if base_provider != "anthropic" and is_gpt_image_model(model_id)
+        else None
+    )
+    if resolve_credentials and section.get("auth_header") and not section.get("api_key"):
+        raise SettingsError(
+            f"auth_header=true requires an API key for the selected provider '{provider_label}'"
+        )
+    if image_config is not None and not image_config["enabled"]:
+        raise SettingsError(str(image_config["reason"]))
+    return LLMSettings(
+        api_key=str(image_config["api_key"] if image_config else section["api_key"]),
+        aws=section.get("aws"),
+        provider=provider_label,
+        base_url=str(image_config["base_url"] if image_config else section["base_url"]),
+        model=model_id,
+        small_fast_model=str(section.get("small_fast_model") or ""),
+        reasoning_effort=str(section.get("reasoning_effort") or ""),
+        responses_reasoning_summary=str(section.get("responses_reasoning_summary") or "off"),
+        max_tokens=section.get("max_tokens", 0),
+        thinking_budget=int(section.get("thinking_budget") or 0),
+        wire_api="chat" if image_config else raw_wire_api,
+        proxy_mode=str(section.get("proxy_mode") or "inherit"),
+        prompt_cache_retention=str(section.get("prompt_cache_retention") or ""),
+        reasoning_effort_levels=tuple(section.get("reasoning_effort_levels") or ()),
+        context_window=section["context_window"],
+        context_window_source=section["context_window_source"],
+        context_window_verified=section["context_window_verified"],
+        max_context_window=section["max_context_window"],
+        max_context_window_source=section["max_context_window_source"],
+        max_context_window_verified=section["max_context_window_verified"],
+        max_output_tokens=section["max_output_tokens"],
+        max_output_tokens_source=section["max_output_tokens_source"],
+        max_output_tokens_verified=section["max_output_tokens_verified"],
+        default_reasoning_effort=section["default_reasoning_effort"],
+        default_reasoning_summary=section["default_reasoning_summary"],
+        supports_custom_tools=model_metadata["supports_custom_tools"],
+        supports_experimental_context=model_metadata["supports_experimental_context"],
+        model_messages=model_metadata["model_messages"],
+        truncation_policy=model_metadata["truncation_policy"],
+        supports_image_detail_original=model_metadata["supports_image_detail_original"],
+        supports_search_tool=model_metadata["supports_search_tool"],
+        supports_hosted_web_search=model_metadata["supports_hosted_web_search"],
+        responses_websocket=model_metadata["responses_websocket"],
+        native_compaction=model_metadata["native_compaction"],
+        comp_hash=model_metadata["comp_hash"],
+        model_instructions=model_metadata["model_instructions"],
+        parallel_tool_calls=model_metadata["parallel_tool_calls"],
+        input_modalities=model_metadata["input_modalities"],
+        tool_mode=model_metadata["tool_mode"],
+        default_headers=tuple(section["default_headers"]),
+        auth_header=bool(section["auth_header"]),
+        image_model=str(image_config["model"] if image_config else ""),
+        image_size=str(image_config["size"] if image_config else section["image_size"]),
+        image_quality=str(image_config["quality"] if image_config else section["image_quality"]),
+    )
 
 
 def load_llm_settings(settings_data: dict[str, Any] | None = None, *, resolve_credentials: bool = True, cwd: Path | None = None) -> LLMSettings:
     """从环境变量与 settings.json 加载 LLM 配置。"""
     if settings_data is None:
         settings_data = _load_effective_settings_json()
+    llm_section = _get_llm_section(settings_data)
+    configured_raw = str(llm_section.get("provider") or "").strip().lower()
+    if configured_raw and configured_raw not in BUILTIN_PROVIDERS:
+        profile = get_provider_profile_settings(
+            configured_raw,
+            settings_data,
+            resolve_credentials=resolve_credentials,
+        )
+        if profile is not None:
+            return _build_llm_settings_from_section(
+                profile,
+                provider_label=profile["profile_id"],
+                settings_data=settings_data,
+                resolve_credentials=resolve_credentials,
+            )
     active_provider = get_llm_provider(settings_data)
 
     if active_provider == "gcp":

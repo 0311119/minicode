@@ -7,7 +7,7 @@ import { visitNavigationRoot } from "../lib/page-navigation";
 import { ServerOff } from "../lib/icons";
 import { useEscapeKey } from "../hooks/useFocusTrap";
 import { officialAgentUnavailableMessage, useOfficialAgentSelection } from "../hooks/useOfficialAgentSelection";
-import { type LLMSettingsPayload, type ProviderId, toUiProvider } from "./settingsShared";
+import { type LLMSettingsPayload, type ProviderId, providerDisplayName, toUiProvider } from "./settingsShared";
 import { formatSettingsLoadError } from "./settingsLoad";
 import "./SettingsCenter.css";
 import "./ModelsAccountsPage.css";
@@ -103,7 +103,7 @@ export const ModelsAccountsPage = memo(function ModelsAccountsPage() {
           <div className="settings-row-copy"><div className="settings-row-title">{t("当前对话")}</div>
             <div className="settings-row-description">{official.error ? t("当前对话账号读取失败") : binding
               ? `${binding.label} · ${official.selection?.models.find(model => model.id === binding.model)?.name || binding.model || t("默认模型")}`
-              : official.selection ? `${t("API 服务")} · ${currentProvider} · ${currentModel || t("默认模型")}`
+              : official.selection ? `${t("API 服务")} · ${providerDisplayName(payload?.provider_profiles?.[currentProvider]) || currentProvider} · ${currentModel || t("默认模型")}`
               : t(official.error ? "当前对话账号读取失败" : "正在读取当前对话账号…")}</div>
             {unavailable && <div className="settings-row-description">{t(unavailable)}</div>}
           </div>

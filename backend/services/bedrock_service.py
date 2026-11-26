@@ -11,7 +11,13 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field
 
-from backend.config import SETTINGS_FILE, get_custom_settings, load_config, save_llm_settings
+from backend.config import (
+    SETTINGS_FILE,
+    get_custom_settings,
+    get_provider_profiles,
+    load_config,
+    save_llm_settings,
+)
 from backend.hooks.runtime import run_config_change_hook, raise_if_config_change_blocked
 from backend.llm.bedrock import aws_session, bedrock_base_url, bedrock_models
 from backend.llm.model_metadata import source_guardian_model_metadata
@@ -66,7 +72,19 @@ class BedrockSetupRequest(BaseModel):
 async def setup_bedrock(request: BedrockSetupRequest):
     if not request.confirm_sensitive_change:
         raise ValueError("LLM settings changes require explicit confirmation")
-    previous = get_custom_settings(resolve_credentials=False)
+    existing_bedrock_id = next(
+        (
+            pid
+            for pid, profile in get_provider_profiles(resolve_credentials=False).items()
+            if profile.get("provider") == "custom" and profile.get("aws") is not None
+        ),
+        "",
+    )
+    previous = (
+        get_provider_profiles(resolve_credentials=False)[existing_bedrock_id]
+        if existing_bedrock_id
+        else get_custom_settings(resolve_credentials=False)
+    )
     previous_aws = previous["aws"]
     aws = dict(previous_aws) if previous_aws is not None else {}
     if aws.get("credential_export") is not None:
@@ -117,11 +135,15 @@ async def setup_bedrock(request: BedrockSetupRequest):
     raise_if_config_change_blocked(hook, source="llm", file_path=str(SETTINGS_FILE))
     models = bedrock_models(aws)
     model = previous["model"] if previous_aws is not None and previous["model"] in models else models[0]
-    payload = {"provider": "custom", "custom": {"display_name": "Amazon Bedrock", "base_url": endpoint,
-        "aws": aws, "wire_api": "responses", "model": model, "available_models": models,
-        "models_source": "source_bedrock_catalog", "model_metadata": {model: source_guardian_model_metadata(model) for model in models},
-        "image_mode": "disabled", "auth_header": previous["auth_header"] if previous_aws is not None else False,
-        "headers": previous["default_headers"] if previous_aws is not None else {}}}
+    payload = {
+        "provider": "custom",
+        "profile_mode": "activate" if existing_bedrock_id else "create",
+        **({"profile_id": existing_bedrock_id} if existing_bedrock_id else {}),
+        "custom": {"display_name": "Amazon Bedrock", "base_url": endpoint,
+            "aws": aws, "wire_api": "responses", "model": model, "available_models": models,
+            "models_source": "source_bedrock_catalog", "model_metadata": {model: source_guardian_model_metadata(model) for model in models},
+            "image_mode": "disabled", "auth_header": previous["auth_header"] if previous_aws is not None else False,
+            "headers": previous["default_headers"] if previous_aws is not None else {}}}
     published = None
     config = None
     revoked_endpoints: list[str] = []

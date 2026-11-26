@@ -27,6 +27,8 @@ export type ProviderModelMetadata = {
 };
 
 export type ProviderSection = {
+  profile_id?: string;
+  provider?: string;
   aws?: { endpoint?: "mantle" | "runtime"; region?: string; profile?: string | null; credential_id?: string } | null;
   display_name?: string;
   name?: string;
@@ -77,15 +79,20 @@ export type ProviderSection = {
 export type ProviderHistoryEntry = ProviderSection & {
   provider?: string;
   provider_id?: string;
+  profile_id?: string;
   updated_at?: number;
 };
 
 export type LLMSettingsPayload = {
   provider?: string;
+  active_provider_id?: string;
+  active_custom_provider_id?: string;
+  saved_profile_id?: string;
   active_model?: string;
   openai?: ProviderSection;
   anthropic?: ProviderSection;
   custom?: ProviderSection;
+  provider_profiles?: Record<string, ProviderSection>;
   provider_history?: ProviderHistoryEntry[];
 };
 
@@ -137,6 +144,9 @@ export const toUiProvider = (payload: unknown): ProviderId => {
   if (rawProvider === "anthropic") return "anthropic";
   if (rawProvider === "openai") return "openai";
   if (rawProvider === "custom") return "custom";
+  const mappedProfileProvider = String(value?.provider_profiles?.[rawProvider]?.provider || "").trim().toLowerCase();
+  if (mappedProfileProvider === "anthropic") return "anthropic";
+  if (mappedProfileProvider === "openai") return "openai";
   return "custom";
 };
 
@@ -195,6 +205,8 @@ export const historyForUiProvider = (
 export const sectionFromHistoryEntry = (entry?: ProviderHistoryEntry): ProviderSection | undefined => {
   if (!entry) return undefined;
     return {
+    profile_id: entry.profile_id,
+    provider: entry.provider,
     aws: entry.aws,
     display_name: entry.display_name,
     name: entry.name,
@@ -245,8 +257,18 @@ export const sectionFromHistoryEntry = (entry?: ProviderHistoryEntry): ProviderS
 export const savedOrHistorySectionForUiProvider = (
   payload: LLMSettingsPayload | null,
   provider: ProviderId,
-): ProviderSection | undefined =>
-  sectionForUiProvider(payload, provider) ?? sectionFromHistoryEntry(historyForUiProvider(payload, provider)[0]);
+): ProviderSection | undefined => {
+  if (!payload) return undefined;
+  const activeProfileId = String(
+    (backendProvider(provider) === "custom" ? payload.active_custom_provider_id : "")
+    || (toUiProvider(payload) === provider ? payload.active_provider_id : "")
+    || "",
+  ).trim().toLowerCase();
+  if (activeProfileId && payload.provider_profiles?.[activeProfileId]) {
+    return { ...payload.provider_profiles[activeProfileId], profile_id: activeProfileId };
+  }
+  return sectionForUiProvider(payload, provider) ?? sectionFromHistoryEntry(historyForUiProvider(payload, provider)[0]);
+};
 
 export const buildModelChoices = (models: string[], current: string): string[] => {
   const merged = [current, ...models]

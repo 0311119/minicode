@@ -89,7 +89,7 @@ def normalize_approval_policy(raw: Any) -> str | dict[str, Any]:
 
 def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[str, str]:
     """Validate and resolve camelCase/legacy model, provider, and effort overrides."""
-    from backend.config import SettingsError
+    from backend.config import SettingsError, get_provider_profile_settings
     from backend.config_helpers import _normalize_provider
 
     data = params or {}
@@ -105,7 +105,11 @@ def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[
         try:
             provider = _normalize_provider(raw_provider)
         except SettingsError as exc:
-            raise ValueError(str(exc)) from exc
+            profile = get_provider_profile_settings(raw_provider, resolve_credentials=False)
+            if profile is not None:
+                provider = profile["profile_id"]
+            else:
+                raise ValueError(str(exc)) from exc
     reasoning_effort = str(data.get("reasoningEffort") or "").strip()
 
     resolved: dict[str, str] = {}
