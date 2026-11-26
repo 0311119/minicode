@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
 import { MoreHorizontal, Plus, Search, X } from "../lib/icons";
 import { SidebarSortSourceIcon } from "../lib/sidebar-sort-icons";
@@ -22,6 +22,13 @@ import "./ScheduledTasksPage.css";
 interface ScheduledTaskRow { task: ScheduledTaskEntry; owner: ThreadAutomationOwner }
 interface PageEditor { editor: ThreadAutomationEditor; creating: boolean }
 type StatusFilter = "all" | "active" | "paused" | "completed";
+
+const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(event.nativeEvent?.isComposing)
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent?.keyCode === 229
+  || event.key === "Process";
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 const labels = (tr: Translate) => ({ all: tr("所有任务"), active: tr("进行中"), paused: tr("已暂停"), completed: tr("已完成") });
 function scheduledTaskStatus(task: ScheduledTaskEntry): Exclude<StatusFilter, "all"> {
@@ -66,6 +73,7 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
   const [query, setQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const searchTriggerRef = useRef<HTMLButtonElement>(null);
   const [filter, setFilter] = useState<StatusFilter>("all");
   const [filterAnchor, setFilterAnchor] = useState<HTMLButtonElement | null>(null);
   const [taskMenu, setTaskMenu] = useState<{ row: ScheduledTaskRow; anchor: HTMLButtonElement } | null>(null);
@@ -170,9 +178,20 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
   return <div className="scheduled-tasks-page">
     <nav className="scheduled-tasks-sidebar" aria-label={tr("已安排任务文件夹")} hidden={!sidebarOpen} style={{ width: sidebarWidth }}>
       <div className="scheduled-sidebar-heading"><h1>{tr("定时任务")}</h1>
-        <button type="button" className="mc-icon-button" aria-label={tr("搜索定时任务")} title={tr("搜索定时任务")} aria-expanded={searchOpen} onClick={() => setSearchOpen(open => !open)}><Search size={16} /></button>
+        <button ref={searchTriggerRef} type="button" className="mc-icon-button" aria-label={tr("搜索定时任务")} title={tr("搜索定时任务")} aria-expanded={searchOpen} onClick={() => setSearchOpen(open => !open)}><Search size={16} /></button>
       </div>
-      {searchOpen && <label className="scheduled-task-search"><Search size={15} /><input ref={searchRef} value={query} aria-label={tr("搜索定时任务")} placeholder={tr("搜索定时任务")} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === "Escape") setSearchOpen(false); }} /></label>}
+      {searchOpen && <label className="scheduled-task-search"><Search size={15} /><input ref={searchRef} value={query} aria-label={tr("搜索定时任务")} placeholder={tr("搜索定时任务")} onChange={event => setQuery(event.target.value)} onKeyDown={event => {
+        if (isImeComposing(event)) {
+          if (event.key === "Escape") event.stopPropagation();
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setSearchOpen(false);
+          searchTriggerRef.current?.focus();
+        }
+      }} /></label>}
       <button type="button" className="scheduled-sidebar-create" title={canCreate ? tr("新建任务") : tr("请先打开项目任务。")} disabled={!canCreate} onClick={createTask}><Plus size={17} />{tr("新建任务")}</button>
       <div className="scheduled-task-group-heading"><span>{filter === "paused" || filter === "completed" ? labels(tr)[filter] : tr("即将执行")}</span>
         <button type="button" className="mc-icon-button" aria-label={tr("筛选任务")} title={tr("筛选任务")} aria-haspopup="menu" aria-expanded={Boolean(filterAnchor)} data-active={filter !== "all"} onClick={event => setFilterAnchor(event.currentTarget)}><SidebarSortSourceIcon kind="sort" /></button>
@@ -230,7 +249,17 @@ function ScheduledTaskCreateDialog({ editor, open, onClose, onSaved }: {
   const id = useId();
   const ref = useFocusTrap(open);
   return createPortal(<div className="mc-dialog-backdrop automation-dialog-backdrop" hidden={!open} style={{ display: open ? undefined : "none" }} onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div ref={ref} className="mc-dialog-panel automation-dialog scheduled-task-create-dialog" role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); } }}>
+    <div ref={ref} className="mc-dialog-panel automation-dialog scheduled-task-create-dialog" role="dialog" aria-modal="true" aria-labelledby={id} tabIndex={-1} onKeyDown={event => {
+      if (isImeComposing(event)) {
+        if (event.key === "Escape") event.stopPropagation();
+        return;
+      }
+      if (event.key === "Escape" && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      }
+    }}>
       <div className="automation-dialog-heading"><h2 id={id}>{tr("设置定时任务")}</h2></div>
       <ThreadAutomationPanel editor={editor} variant="create-dialog" active={open} onClose={onClose} onTaskSaved={onSaved} />
       <button type="button" className="automation-dialog-close" aria-label={tr("关闭对话框")} onClick={onClose}><X size={14} /></button>

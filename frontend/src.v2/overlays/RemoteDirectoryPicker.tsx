@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type KeyboardEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { ArrowUp, Folder, LoaderCircle, X } from "../lib/icons";
 import type { RemoteDirectoryEntries } from "../desktop/runtime";
@@ -12,6 +12,13 @@ interface PickerOptions {
   platform: string;
   listDirectory(path: string | null): Promise<RemoteDirectoryEntries>;
 }
+
+const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(event.nativeEvent?.isComposing)
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent?.keyCode === 229
+  || event.key === "Process";
 
 function isAbsolutePath(path: string, platform: string): boolean {
   return platform === "win32" ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(path) : path.startsWith("/");
@@ -92,7 +99,13 @@ export function RemoteDirectoryPicker({ title, initialDirectoryPath, platform, l
   return <div className="mc-dialog-backdrop remote-directory-backdrop" ref={focus}
     onMouseDown={event => { if (event.target === event.currentTarget) dismiss(); }}>
     <form className="mc-dialog-panel remote-directory-dialog" role="dialog" aria-modal="true" aria-label={label}
-      onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss(); } }}
+      onKeyDown={event => {
+        if (isImeComposing(event)) {
+          if (event.key === "Escape") event.stopPropagation();
+          return;
+        }
+        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); dismiss(); }
+      }}
       onSubmit={event => {
         event.preventDefault();
         if (saving || !isAbsolutePath(candidate.trim(), platform)) return;
@@ -113,7 +126,10 @@ export function RemoteDirectoryPicker({ title, initialDirectoryPath, platform, l
             value={inputValue} disabled={saving} autoFocus onChange={event => {
               setText(event.target.value); setSelectedPath(event.target.value); setEditing(true); setActivePath(null);
             }} onKeyDown={event => {
-              if (event.nativeEvent.isComposing) return;
+              if (isImeComposing(event)) {
+                if (event.key === "Escape") event.stopPropagation();
+                return;
+              }
               if ((event.key === "ArrowDown" || event.key === "ArrowUp") && entries.length && !loading) {
                 event.preventDefault();
                 const index = entries.findIndex(entry => entry.path === activePath);

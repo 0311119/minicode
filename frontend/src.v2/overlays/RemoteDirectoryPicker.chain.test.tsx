@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
 import { pickDirectory, pickWorkspaceDirectory, remoteDirectoryEntries } from "../desktop/runtime";
 import { RemoteDirectoryPicker } from "./RemoteDirectoryPicker";
 
@@ -129,4 +130,86 @@ it("passes native directory errors through and distinguishes local picker failur
   await expect(remoteDirectoryEntries("/remote")).rejects.toBe(failure);
   await expect(pickDirectory()).rejects.toBe(failure);
   await expect(pickDirectory()).resolves.toBeNull();
+});
+
+describe("RemoteDirectoryPicker IME composition guard", () => {
+  afterEach(() => {
+    render(<LanguageProvider locale="zh-CN"><span /></LanguageProvider>);
+    cleanup();
+    document.documentElement.lang = "";
+  });
+
+  it.each([
+    ["zh-CN", "linux", "/audit/remote", "/audit/remote/中文候选未完成草稿", "已选文件夹路径", "使用文件夹", { isComposing: true }],
+    ["zh-CN", "linux", "/audit/remote", "/audit/remote/中文候选未完成草稿", "已选文件夹路径", "使用文件夹", { keyCode: 229, isComposing: false }],
+    ["en-US", "linux", "/audit/remote", "/audit/remote/中文候选未完成草稿", "Selected folder path", "Use folder", { isComposing: true }],
+    ["en-US", "linux", "/audit/remote", "/audit/remote/中文候选未完成草稿", "Selected folder path", "Use folder", { keyCode: 229, isComposing: false }],
+    ["en-US", "win32", "C:\\audit", "C:\\audit\\中文草稿", "Selected folder path", "Use folder", { keyCode: 229, isComposing: false }],
+  ] as const)("keeps picker open and draft intact across composing Escape and keyCode 229 arrows/Enter in %s (%s %j)", async (
+    locale,
+    platform,
+    home,
+    unicodeDraft,
+    inputLabel,
+    confirmLabel,
+    flags,
+  ) => {
+    const trust = vi.fn().mockImplementation(async (path: string) => path);
+    const dirName = unicodeDraft.split(/[\\/]/).at(-1)!;
+    const list = vi.fn().mockImplementation(async (path: string | null) => ({
+      directoryPath: path ?? home,
+      parentPath: null,
+      entries: [folder(unicodeDraft, dirName)],
+    }));
+    window.__MINICODE_RUNTIME__ = {
+      remoteHost: { id: "ime-host", displayName: "Remote", home, platform, kind: "ssh", generation: "g1" },
+      desktop: { workspaceDirectoryEntries: list, trustWorkspace: trust } as never,
+    };
+
+    const trigger = document.createElement("button");
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    let settled: string | null | undefined = undefined;
+    let promise!: Promise<string | null>;
+    render(<LanguageProvider locale={locale}><span /></LanguageProvider>);
+    await act(async () => {
+      promise = pickWorkspaceDirectory().then((res) => { settled = res; return res; });
+    });
+
+    const input = await screen.findByRole("combobox", { name: inputLabel }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: unicodeDraft } });
+    await waitFor(() => expect(screen.queryByRole("option", { name: dirName })).toBeTruthy());
+    input.focus();
+
+    // Candidate Escape, ArrowDown, Enter must not close or move selection
+    expect(fireEvent.keyDown(input, { key: "Escape", ...flags })).toBe(true);
+    expect(settled).toBeUndefined();
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(input.value).toBe(unicodeDraft);
+    expect(document.activeElement).toBe(input);
+    expect(trust).not.toHaveBeenCalled();
+
+    expect(fireEvent.keyDown(input, { key: "ArrowDown", ...flags })).toBe(true);
+    expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    expect(fireEvent.keyDown(input, { key: "Enter", ...flags })).toBe(true);
+    expect(settled).toBeUndefined();
+    expect(trust).not.toHaveBeenCalled();
+
+    // Plain Escape cancels and restores focus to trigger; explicit confirm trusts final path
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(await promise).toBeNull();
+    expect(trust).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(trigger);
+
+    trigger.focus();
+    let confirmPromise!: Promise<string | null>;
+    await act(async () => { confirmPromise = pickWorkspaceDirectory(); });
+    const confirmInput = await screen.findByRole("combobox", { name: inputLabel }) as HTMLInputElement;
+    fireEvent.change(confirmInput, { target: { value: unicodeDraft } });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: confirmLabel })); });
+    expect(await confirmPromise).toBe(unicodeDraft);
+    expect(trust).toHaveBeenCalledExactlyOnceWith(unicodeDraft);
+    trigger.remove();
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
@@ -28,6 +28,12 @@ import { pushToast } from "./ToastContainer";
 import "./thread-automation-panel.css";
 
 const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(event.nativeEvent?.isComposing)
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent?.keyCode === 229
+  || event.key === "Process";
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 const taskKind = (task?: ScheduledTaskEntry) => task?.kind ?? (task && !task.conversation_id ? "cron" : "heartbeat");
 const sourceIcon = (name: string) => <span className="automation-source-icon" aria-hidden="true" style={{ maskImage: `url(${import.meta.env.BASE_URL}apps/automation-${name}.svg)` }} />;
@@ -388,10 +394,15 @@ function AutomationTargetPicker({ editor, taskId, value, label, onChange }: {
     <button ref={trigger} type="button" className="automation-target-trigger" aria-label={tr("定时任务目标")} title={label} aria-haspopup="dialog" aria-expanded={open}
       onClick={() => { setOpen(current => !current); setQuery(""); }}><span>{label}</span><AutomationPanelSourceGlyph icon="chevronDown" /></button>
     {open && <div className="mc-dropdown-menu automation-target-menu" role="dialog" aria-label={tr("搜索聊天")} onKeyDown={event => {
-      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); }
+      if (isImeComposing(event)) {
+        if (event.key === "Escape") event.stopPropagation();
+        return;
+      }
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
       if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key) || event.target instanceof HTMLInputElement && event.key !== "ArrowDown") return;
       event.preventDefault();
       const buttons = Array.from(root.current!.querySelectorAll<HTMLButtonElement>('.automation-target-menu button:not([disabled])'));
+      if (buttons.length === 0) return;
       const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
       buttons[event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length].focus();
     }}>
@@ -415,7 +426,13 @@ function AutomationDeleteDialog({ name, pending, onClose, onConfirm }: { name: s
   const ref = useFocusTrap(true);
   return createPortal(<div className="mc-dialog-backdrop automation-dialog-backdrop" role="presentation" onClick={onClose}>
     <div ref={ref} className="mc-dialog-panel automation-dialog automation-delete-dialog" role="dialog" aria-modal="true" aria-labelledby={id} aria-describedby={`${id}-description`} tabIndex={-1}
-      onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); } }}>
+      onClick={event => event.stopPropagation()} onKeyDown={event => {
+        if (isImeComposing(event)) {
+          if (event.key === "Escape") event.stopPropagation();
+          return;
+        }
+        if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); }
+      }}>
       <div className="automation-dialog-heading"><h2 id={id}>{tr("删除 {name}？", { name })}</h2><p id={`${id}-description`}>{tr("这将永久删除定时任务并停止后续运行。")}</p></div>
       <div className="automation-dialog-actions"><button type="button" disabled={pending} onClick={onClose}>{tr("取消")}</button><button type="button" className="automation-danger-button" disabled={pending} onClick={onConfirm}>{pending ? tr("正在删除…") : tr("删除定时任务")}</button></div>
       {!pending && <button type="button" className="automation-dialog-close" aria-label={tr("关闭")} onClick={onClose}><span className="automation-source-icon" aria-hidden="true" style={{ maskImage: `url(${import.meta.env.BASE_URL}apps/thread-project-remove.svg)` }} /></button>}

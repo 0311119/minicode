@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
 import { useAppStore } from "../stores";
 import { OfficialAgentsSettings } from "./OfficialAgentsSettings";
 
@@ -440,4 +441,130 @@ it("shows masked logged-in email, plan error, and logout action when browser pro
   expect(screen.getByText("free@example.com")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "退出登录" }));
   await waitFor(() => expect(writes().some(([u]) => u.pathname === "/api/official-agents/cursor-err/logout")).toBe(true));
+});
+
+describe("OfficialAgentsSettings env credential IME composition guard", () => {
+  afterEach(() => {
+    render(<LanguageProvider locale="zh-CN"><span /></LanguageProvider>);
+    cleanup();
+    document.documentElement.lang = "";
+  });
+
+  const envProvider = {
+    id: "audit-env-provider",
+    name: "Audit Env Provider",
+    login_mode: "terminal" as const,
+    default_env_vars: ["AUDIT_PRIMARY_TOKEN", "AUDIT_SECONDARY_TOKEN"],
+  };
+  const makeEnvConn = (configured: string[] = []) => ({
+    ...connection,
+    id: "audit-env-account",
+    provider: envProvider.id,
+    name: "Audit Env Account",
+    auth: {
+      status: configured.length ? "signed_in" as const : "signed_out" as const,
+      configured_env_vars: configured,
+      methods: [{
+        id: "env-method",
+        name: "Environment vars",
+        type: "env_var" as const,
+        env_var_names: ["AUDIT_PRIMARY_TOKEN", "AUDIT_SECONDARY_TOKEN"],
+      }],
+    },
+  });
+
+  it.each([
+    ["zh-CN", { isComposing: true }, "保存并验证"],
+    ["zh-CN", { keyCode: 229, isComposing: false }, "保存并验证"],
+    ["en-US", { isComposing: true }, "Save & verify"],
+    ["en-US", { keyCode: 229, isComposing: false }, "Save & verify"],
+  ] as const)("keeps all env drafts untouched on composing Enter in %s (%j) and submits once after composition ends", async (locale, flags, saveLabel) => {
+    let current = makeEnvConn();
+    fixture.fetch.mockImplementation(async (url, init) => {
+      if (init?.method === "POST" && url.pathname.endsWith("/env")) {
+        const body = JSON.parse(String(init.body));
+        current = { ...current, auth: { ...current.auth, configured_env_vars: Object.keys(body.env) } };
+        return response({ connection: current });
+      }
+      if (init?.method === "POST" && url.pathname.endsWith("/refresh")) {
+        return response({ connection: current });
+      }
+      return response({ providers: [envProvider], connections: [current] });
+    });
+
+    render(<LanguageProvider locale={locale}><OfficialAgentsSettings active /></LanguageProvider>);
+    const row = await screen.findByRole("button", { name: "Audit Env Account", exact: true });
+    if (row.getAttribute("aria-expanded") !== "true") fireEvent.click(row);
+
+    const first = screen.getByLabelText("AUDIT_PRIMARY_TOKEN") as HTMLInputElement;
+    const second = screen.getByLabelText("AUDIT_SECONDARY_TOKEN") as HTMLInputElement;
+    fireEvent.change(first, { target: { value: "first-ime-draft" } });
+    fireEvent.change(second, { target: { value: "second-pending-draft" } });
+    first.focus();
+
+    const allowed = fireEvent.keyDown(first, { key: "Enter", ...flags });
+    expect(allowed).toBe(true);
+    expect(writes()).toHaveLength(0);
+    expect(first.value).toBe("first-ime-draft");
+    expect(second.value).toBe("second-pending-draft");
+    expect(document.activeElement).toBe(first);
+
+    fireEvent.keyDown(first, { key: "Enter" });
+    await waitFor(() => expect(writes().map(([u]) => u.pathname)).toEqual([
+      "/api/official-agents/audit-env-account/env",
+      "/api/official-agents/audit-env-account/refresh",
+    ]));
+    expect(JSON.parse(String(writes()[0][1].body))).toEqual({
+      env: { AUDIT_PRIMARY_TOKEN: "first-ime-draft", AUDIT_SECONDARY_TOKEN: "second-pending-draft" },
+    });
+    await waitFor(() => {
+      expect(first.value).toBe("");
+      expect(second.value).toBe("");
+    });
+
+    // Empty env inputs with configured vars must not refresh on composing Enter, only via ordinary Save & verify.
+    fixture.fetch.mockClear();
+    expect(fireEvent.keyDown(first, { key: "Enter", ...flags })).toBe(true);
+    expect(writes()).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: saveLabel }));
+    await waitFor(() => expect(writes().map(([u]) => u.pathname)).toEqual(["/api/official-agents/audit-env-account/refresh"]));
+  });
+
+  it("deduplicates writes while locked and preserves retryable env drafts when save fails", async () => {
+    let finishEnv!: (res: Response) => void;
+    let shouldFail = false;
+    const current = makeEnvConn();
+    fixture.fetch.mockImplementation(async (url, init) => {
+      if (init?.method === "POST" && url.pathname.endsWith("/env")) {
+        if (shouldFail) return response({ detail: "Env save rejected" }, 500);
+        return await new Promise<Response>((resolve) => { finishEnv = resolve; });
+      }
+      if (init?.method === "POST" && url.pathname.endsWith("/refresh")) {
+        return response({ connection: current });
+      }
+      return response({ providers: [envProvider], connections: [current] });
+    });
+
+    render(<LanguageProvider locale="en-US"><OfficialAgentsSettings active /></LanguageProvider>);
+    const row = await screen.findByRole("button", { name: "Audit Env Account", exact: true });
+    if (row.getAttribute("aria-expanded") !== "true") fireEvent.click(row);
+    const first = screen.getByLabelText("AUDIT_PRIMARY_TOKEN") as HTMLInputElement;
+    fireEvent.change(first, { target: { value: "inflight-secret" } });
+
+    fireEvent.keyDown(first, { key: "Enter" });
+    await waitFor(() => expect(writes()).toHaveLength(1));
+    expect(first.disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Save & verify" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(first, { key: "Enter" });
+    expect(writes()).toHaveLength(1);
+
+    await act(async () => finishEnv(response({ connection: current })));
+    await waitFor(() => expect(first.value).toBe(""));
+
+    shouldFail = true;
+    fireEvent.change(first, { target: { value: "retry-after-error" } });
+    fireEvent.keyDown(first, { key: "Enter" });
+    await waitFor(() => expect(writes().filter(([u]) => u.pathname.endsWith("/env"))).toHaveLength(2));
+    expect(first.value).toBe("retry-after-error");
+  });
 });

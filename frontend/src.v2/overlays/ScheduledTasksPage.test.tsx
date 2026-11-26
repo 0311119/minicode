@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
 import { useAppStore } from "../stores";
 import type { ScheduledTaskEntry, ScheduledTaskRunEntry } from "../stores/types";
 import { closeAutomations, getAutomationsPageState, openAutomations, toggleAutomationsSidebar } from "../lib/automations-navigation";
@@ -685,5 +686,110 @@ describe("ScheduledTasksPage local navigation and editor chain", () => {
     const activeHistoryRegion = screen.getByRole("region", { name: "运行历史" });
     expect(within(activeHistoryRegion).queryByText("尚无运行记录")).toBeNull();
     expect(within(activeHistoryRegion).getByRole("button", { name: /Real run output/ })).toBeTruthy();
+  });
+
+  describe("ScheduledTasksPage IME composition guards", () => {
+    afterEach(() => {
+      render(<LanguageProvider locale="zh-CN"><span /></LanguageProvider>);
+      cleanup();
+      document.documentElement.lang = "";
+    });
+
+    it.each([
+      ["zh-CN", "搜索定时任务", { isComposing: true }],
+      ["zh-CN", "搜索定时任务", { keyCode: 229, isComposing: false }],
+      ["en-US", "Search scheduled tasks", { isComposing: true }],
+      ["en-US", "Search scheduled tasks", { keyCode: 229, isComposing: false }],
+    ] as const)("keeps scheduled task search visible with query and focus on composing Escape in %s (%j)", async (locale, searchLabel, flags) => {
+      tasksA = [
+        { ...task("zh-match", "C:/A", "chat-A"), name: "中文匹配任务" },
+        { ...task("other", "C:/A", "chat-A"), name: "Other task" },
+      ];
+      mocks.send.mockImplementation(async (command: Record<string, unknown>) =>
+        command.type === "scheduler.list" ? ack("scheduler.list", { tasks: tasksA, runs: [] }) : ack(String(command.type), {}));
+
+      await act(async () => { render(<LanguageProvider locale={locale}><ScheduledTasksPage /></LanguageProvider>); });
+      const searchBtn = screen.getByRole("button", { name: searchLabel });
+      fireEvent.click(searchBtn);
+      const searchInput = screen.getByRole("textbox", { name: searchLabel }) as HTMLInputElement;
+      fireEvent.change(searchInput, { target: { value: "中文" } });
+      searchInput.focus();
+
+      expect(screen.getByRole("button", { name: /中文匹配任务/ })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /Other task/ })).toBeNull();
+
+      expect(fireEvent.keyDown(searchInput, { key: "Escape", ...flags })).toBe(true);
+      expect(screen.getByRole("textbox", { name: searchLabel })).toBe(searchInput);
+      expect(searchBtn.getAttribute("aria-expanded")).toBe("true");
+      expect(searchInput.value).toBe("中文");
+      expect(document.activeElement).toBe(searchInput);
+      expect(screen.getByRole("button", { name: /中文匹配任务/ })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /Other task/ })).toBeNull();
+      expect(mocks.send.mock.calls.filter(([cmd]) => cmd.type !== "scheduler.list")).toHaveLength(0);
+
+      // Plain Escape closes search and returns focus to search trigger; reopening keeps query until cleared.
+      fireEvent.keyDown(searchInput, { key: "Escape" });
+      expect(screen.queryByRole("textbox", { name: searchLabel })).toBeNull();
+      expect(searchBtn.getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(searchBtn);
+
+      fireEvent.click(searchBtn);
+      const reopenedInput = screen.getByRole("textbox", { name: searchLabel }) as HTMLInputElement;
+      expect(reopenedInput.value).toBe("中文");
+      fireEvent.change(reopenedInput, { target: { value: "" } });
+      expect(screen.getByRole("button", { name: /Other task/ })).toBeTruthy();
+    });
+
+    it.each([
+      ["zh-CN", "定时任务", "新建任务", "设置定时任务", "说明…", "重复计划", "取消", { isComposing: true }],
+      ["zh-CN", "定时任务", "新建任务", "设置定时任务", "说明…", "重复计划", "取消", { keyCode: 229, isComposing: false }],
+      ["en-US", "Scheduled tasks", "New task", "Set up scheduled task", "Instructions…", "Repeat schedule", "Cancel", { isComposing: true }],
+      ["en-US", "Scheduled tasks", "New task", "Set up scheduled task", "Instructions…", "Repeat schedule", "Cancel", { keyCode: 229, isComposing: false }],
+    ] as const)("keeps create dialog open with draft instructions and custom interval on composing Escape in %s", async (
+      locale,
+      mainLabel,
+      createBtnLabel,
+      dialogTitle,
+      descLabel,
+      repeatLabel,
+      cancelLabel,
+      flags,
+    ) => {
+      await act(async () => { render(<LanguageProvider locale={locale}><ScheduledTasksPage /></LanguageProvider>); });
+      const newTaskBtn = within(screen.getByRole("main", { name: mainLabel })).getByRole("button", { name: createBtnLabel });
+      newTaskBtn.focus();
+      fireEvent.click(newTaskBtn);
+
+      const dialog = screen.getByRole("dialog", { name: dialogTitle });
+      const desc = within(dialog).getByLabelText(descLabel) as HTMLTextAreaElement;
+      fireEvent.change(within(dialog).getByLabelText(repeatLabel, { selector: "select" }), { target: { value: "custom" } });
+      const intervalInput = dialog.querySelector<HTMLInputElement>('input[type="number"]')!;
+      fireEvent.change(intervalInput, { target: { value: "3" } });
+      fireEvent.change(desc, { target: { value: "第一行中文说明\n第二行未确认草稿" } });
+      desc.focus();
+
+      expect(fireEvent.keyDown(desc, { key: "Escape", ...flags })).toBe(true);
+      expect(screen.getByRole("dialog", { name: dialogTitle })).toBe(dialog);
+      expect(dialog.closest(".automation-dialog-backdrop")?.hasAttribute("hidden")).toBe(false);
+      expect(desc.value).toBe("第一行中文说明\n第二行未确认草稿");
+      expect(intervalInput.value).toBe("3");
+      expect(document.activeElement).toBe(desc);
+      expect(useAppStore.getState().draft).toBe("A main draft");
+      expect(mocks.send.mock.calls.filter(([cmd]) => cmd.type !== "scheduler.list")).toHaveLength(0);
+
+      // Plain Escape hides the dialog and restores trigger focus while keeping the same textarea owner draft on reopen.
+      fireEvent.keyDown(desc, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: dialogTitle })).toBeNull();
+      expect(desc.isConnected).toBe(true);
+      expect(document.activeElement).toBe(newTaskBtn);
+
+      fireEvent.click(newTaskBtn);
+      const reopened = screen.getByRole("dialog", { name: dialogTitle });
+      expect((within(reopened).getByLabelText(descLabel) as HTMLTextAreaElement)).toBe(desc);
+      expect(desc.value).toBe("第一行中文说明\n第二行未确认草稿");
+      expect(reopened.querySelector<HTMLInputElement>('input[type="number"]')!.value).toBe("3");
+      fireEvent.click(within(reopened).getByRole("button", { name: cancelLabel }));
+      expect(screen.queryByRole("dialog", { name: dialogTitle })).toBeNull();
+    });
   });
 });

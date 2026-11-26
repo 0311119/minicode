@@ -366,4 +366,72 @@ describe("ThreadAutomationPanel", () => {
       "scheduler.update",
     );
   });
+
+  describe("AutomationTargetPicker IME composition guards", () => {
+    afterEach(() => {
+      render(<LanguageProvider locale="zh-CN"><span /></LanguageProvider>);
+      cleanup();
+      document.documentElement.lang = "";
+    });
+
+    it.each([
+      ["zh-CN", "提示词", "定时任务目标", "搜索聊天", "每次新建聊天", { isComposing: true }],
+      ["zh-CN", "提示词", "定时任务目标", "搜索聊天", "每次新建聊天", { keyCode: 229, isComposing: false }],
+      ["en-US", "Prompts", "Scheduled task destination", "Search chats", "New chat each run", { isComposing: true }],
+      ["en-US", "Prompts", "Scheduled task destination", "Search chats", "New chat each run", { keyCode: 229, isComposing: false }],
+    ] as const)("keeps target chat search menu, query and input focus intact on composing Escape and ArrowDown in %s (%j)", async (
+      locale,
+      promptLabel,
+      destBtnLabel,
+      searchLabel,
+      newChatLabel,
+      flags,
+    ) => {
+      mocks.send.mockResolvedValue(ack("scheduler.list", { tasks: [] }));
+      useAppStore.setState({
+        conversations: [
+          { id: owner.id, title: owner.title, workspaceRoot: owner.workspaceRoot, updatedAt: "today", pinned: true },
+          { id: "pane-zh", title: "中文候选目标聊天", workspaceRoot: "C:/A", updatedAt: "today" },
+        ],
+      });
+
+      render(<LanguageProvider locale={locale}><ThreadAutomationPanel editor={editor(makeTask())} inSettings /></LanguageProvider>);
+      const promptField = screen.getByLabelText(promptLabel) as HTMLTextAreaElement;
+      fireEvent.change(promptField, { target: { value: "Keep unsaved prompt draft" } });
+
+      const destTrigger = screen.getByRole("button", { name: destBtnLabel });
+      await act(async () => { fireEvent.click(destTrigger); });
+
+      const menu = screen.getByRole("dialog", { name: searchLabel });
+      const searchInput = within(menu).getByLabelText(searchLabel) as HTMLInputElement;
+      fireEvent.change(searchInput, { target: { value: "中文" } });
+      searchInput.focus();
+
+      expect(fireEvent.keyDown(searchInput, { key: "ArrowDown", ...flags })).toBe(true);
+      expect(document.activeElement).toBe(searchInput);
+      expect(within(menu).getByRole("button", { name: newChatLabel })).not.toBe(document.activeElement);
+
+      expect(fireEvent.keyDown(searchInput, { key: "Escape", ...flags })).toBe(true);
+      expect(screen.getByRole("dialog", { name: searchLabel })).toBe(menu);
+      expect(searchInput.value).toBe("中文");
+      expect(document.activeElement).toBe(searchInput);
+      expect(promptField.value).toBe("Keep unsaved prompt draft");
+      expect(mutations()).toHaveLength(0);
+
+      // Plain ArrowDown moves focus cleanly; plain Escape restores trigger focus; explicit click updates destination.
+      fireEvent.keyDown(searchInput, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(within(menu).getByRole("button", { name: newChatLabel }));
+
+      fireEvent.keyDown(searchInput, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: searchLabel })).toBeNull();
+      expect(document.activeElement).toBe(destTrigger);
+
+      await act(async () => { fireEvent.click(destTrigger); });
+      const reopenedMenu = screen.getByRole("dialog", { name: searchLabel });
+      expect((within(reopenedMenu).getByLabelText(searchLabel) as HTMLInputElement).value).toBe("");
+      fireEvent.click(within(reopenedMenu).getByRole("button", { name: "中文候选目标聊天" }));
+      expect(screen.queryByRole("dialog", { name: searchLabel })).toBeNull();
+      expect(destTrigger.title).toBe("中文候选目标聊天");
+    });
+  });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { ChevronDown, Copy, Download, LockKeyhole, RefreshCw, Terminal, Trash2 } from "../lib/icons";
 import { focusDesktopWindow, isDesktop } from "../desktop/runtime";
 import { useI18n, type Translate, type TranslationKey } from "../i18n";
@@ -35,6 +35,13 @@ type Provider = {
   can_install_managed?: boolean;
   channel_label?: string;
 };
+
+const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
+  Boolean(event.nativeEvent?.isComposing)
+  || Boolean((event as unknown as { isComposing?: boolean }).isComposing)
+  || event.keyCode === 229
+  || event.nativeEvent?.keyCode === 229
+  || event.key === "Process";
 type AuthMethod = {
   id: string;
   name: string;
@@ -714,8 +721,13 @@ export function OfficialAgentsSettings({ active, currentConnectionId }: { active
                                 value={envDrafts[draftKey] ?? ""}
                                 onChange={e => setEnvDrafts(prev => ({ ...prev, [draftKey]: e.target.value }))}
                                 onKeyDown={e => {
+                                  if (isImeComposing(e)) {
+                                    if (e.key === "Escape") e.stopPropagation();
+                                    return;
+                                  }
                                   if (e.key === "Enter") {
                                     e.preventDefault();
+                                    if (locked) return;
                                     void saveEnvSecrets(connection, envNames);
                                   }
                                 }}
