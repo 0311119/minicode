@@ -1,10 +1,17 @@
 import { Children, isValidElement, memo, useState, useCallback, useEffect, useId, useMemo, useRef, createContext, useContext, useDeferredValue } from "react";
-import { createPortal } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { decodeString } from "micromark-util-decode-string";
-import { marked, type Tokens } from "marked";
-import { formatHex } from "culori";
+import { factorySpace } from "micromark-factory-space";
+import type { Code, Construct, Event, Point, State, TokenizeContext } from "micromark-util-types";
+import type {} from "micromark-extension-math";
+import type {} from "remark-parse";
+import type { Root as MarkdownRoot } from "mdast";
+import type { ElementContent as MarkdownHtmlContent } from "hast";
+import type { Processor } from "unified";
+import { Lexer, Marked, Tokenizer as MarkedTokenizer, marked, type Links, type Token as MarkedToken, type Tokens } from "marked";
+import { formatHex, formatRgb } from "culori";
 import { StreamingMarkdownPartition, type MarkdownPart } from "./streamingMarkdown";
 import {
   OrdinaryVisualizationElement,
@@ -20,6 +27,7 @@ import { CodeBlockContent } from "./CodeBlockContent";
 import CodeThemeHighlighter from "./CodeThemeHighlighter";
 import { useMeasuredMarkdownBlock } from "./useMeasuredMarkdownBlock";
 import rehypeKatex from "rehype-katex";
+import katex from "katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
@@ -46,6 +54,9 @@ import { fileWorkspaceOwner, workspaceFileAbsolutePath } from "../../protocol/fi
 import type { WorkspaceFileOwner } from "../../stores/types";
 import { isDesktop, openPath, revealPath } from "../../desktop/runtime";
 import { useContextMenu } from "../../components/useContextMenu";
+import { ContextMenu } from "../../components/ContextMenu";
+import { MoreHorizontal } from "../../lib/codex-source-icons";
+import { saveBlobFile } from "../../lib/save-blob";
 import { copyText } from "../../lib/clipboard";
 import { openPreferredFile } from "../../lib/open-preferred-target";
 import { useI18n } from "../../i18n";
@@ -54,8 +65,13 @@ import { readMarkdownClipboard } from "../../lib/markdown-clipboard";
 import { ResourceCodeIcon, ResourceCopyIcon, ResourceCopiedIcon } from "../../lib/conversation-resource-icons";
 import { DisableWordWrap } from "../../lib/file-viewer-source-icons";
 import { VisualizationExpandIcon } from "../visualizations/VisualizationSourceIcons";
-import { ImageViewCloseIcon } from "../../components/image-preview/image-view-dialog-icons";
+import { resolveOrdinaryVisualizationAppearance } from "../visualizations/visualization-appearance-owner";
+import { nativeVisualizationStyleVariables } from "../visualizations/visualization-theme";
+import { nativeVisualizationSeries } from "../visualizations/native/visualization-series.js";
+import { ImageViewCloseIcon, ImageViewDownloadIcon, ImageViewMinusIcon, ImageViewPlusIcon } from "../../components/image-preview/image-view-dialog-icons";
 import { useImageViewWindowLayout } from "../../components/image-preview/image-view-dialog-window";
+import { computeFitZoomPercent, computeZoomRamp, pinchPoints, wheelZoomPoint, type ImageDimensions } from "../../components/image-preview/image-preview-zoom-core";
+import { registerImagePreviewZoomHandler, retainImagePreviewContext, type ImagePreviewZoomCommand } from "../../lib/image-preview-zoom";
 import { useFocusTrap, useEscapeKey } from "../../hooks/useFocusTrap";
 import { Tip } from "../../components/Tooltip";
 import "../../components/image-preview/image-view-dialog.css";
@@ -95,6 +111,8 @@ interface Props {
 type MarkdownNode = {
   type?: string;
   value?: string;
+  lang?: string | null;
+  alt?: string | null;
   checked?: boolean | null;
   depth?: number;
   url?: string;
@@ -102,7 +120,7 @@ type MarkdownNode = {
   label?: string | null;
   referenceType?: string;
   children?: MarkdownNode[];
-  data?: { hProperties?: Record<string, unknown> };
+  data?: { hName?: string; hProperties?: Record<string, unknown>; hChildren?: MarkdownHtmlContent[] };
   position?: { start: { offset?: number; line?: number; column?: number }; end: { offset?: number; line?: number; column?: number } };
 };
 
@@ -123,6 +141,8 @@ type MarkdownRehypePlugins = NonNullable<React.ComponentProps<typeof ReactMarkdo
 type MarkdownNodePosition = { position?: { start: { line: number }; end: { line: number } } };
 type MarkdownCodeProps = React.HTMLAttributes<HTMLElement> & {
   node?: MarkdownNodePosition;
+  "data-code-fence-open"?: boolean;
+  "data-code-block"?: boolean;
 };
 type MarkdownElementProps<T> = T & { node?: unknown };
 type MarkdownPositionedProps<T> = T & { node?: MarkdownNodePosition };
@@ -529,32 +549,67 @@ const isSafeMermaidCss = (css: string): boolean => {
 const sanitizeMermaidSvg = (rawSvg: string): string => {
   if (!rawSvg.trim().startsWith("<svg")) return "";
   try {
-    const doc = new DOMParser().parseFromString(rawSvg, "image/svg+xml");
-    if (doc.querySelector("parsererror")) return "";
-    doc.querySelectorAll("script, foreignObject, iframe, object, embed, link, meta").forEach((node) => {
+    const openingTag = rawSvg.match(/^\s*<svg\b[^>]*>/)?.[0] ?? "";
+    const namespacedSvg = /\bxmlns\s*=/.test(openingTag) ? rawSvg : rawSvg.replace(/<svg\b/, '<svg xmlns="http://www.w3.org/2000/svg"');
+    const doc = new DOMParser().parseFromString(namespacedSvg, "image/svg+xml");
+    if (doc.querySelector("parsererror") || doc.documentElement.localName !== "svg" || doc.documentElement.namespaceURI !== "http://www.w3.org/2000/svg") return "";
+    const styles = doc.querySelectorAll("style"), firstStyle = styles[0];
+    if (firstStyle && (styles.length > 1 || firstStyle.parentNode !== doc.documentElement || firstStyle.childElementCount > 0)) return "";
+    // Mermaid's strict renderer emits presentation styles on arrows and labels.
+    // Retain that small SVG vocabulary without allowing authored script/SMIL or
+    // arbitrary HTML/CSS to escape the diagram.
+    const allowedTags = new Set(["svg", "g", "defs", "style", "text", "tspan", "title", "desc", "a", "use", "image",
+      "rect", "circle", "ellipse", "polygon", "polyline", "path", "line", "marker", "clippath", "mask", "pattern",
+      "lineargradient", "radialgradient", "stop", "filter", "fegaussianblur", "feoffset", "fecolormatrix", "feblend",
+      "fecomposite", "feflood", "femerge", "femergenode", "fedropshadow"]);
+    doc.querySelectorAll("*").forEach((node) => {
+      if (!allowedTags.has(node.localName.toLowerCase())) node.remove();
+    });
+    doc.querySelectorAll("script, foreignObject, iframe, object, embed, link, meta, animate, animateMotion, animateTransform, set").forEach((node) => {
       node.remove();
     });
     doc.querySelectorAll("style").forEach((node) => {
       if (!isSafeMermaidCss(node.textContent || "")) node.remove();
     });
+    const allowedStyles = new Set(["fill", "stroke", "stroke-width", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap",
+      "stroke-linejoin", "fill-opacity", "stroke-opacity", "opacity", "color", "font-family", "font-size", "font-weight",
+      "font-style", "letter-spacing", "text-anchor", "dominant-baseline", "width", "height", "max-width", "max-height",
+      "rx", "ry", "display", "overflow", "visibility", "marker-start", "marker-mid", "marker-end"]);
     doc.querySelectorAll("*").forEach((node) => {
       for (const attr of Array.from(node.attributes)) {
         const name = attr.name.toLowerCase();
         const value = attr.value || "";
-        if (name.startsWith("on") || name === "style") {
+        if (name.startsWith("on") || name === "xml:base") {
           node.removeAttribute(attr.name);
+          continue;
+        }
+        if (name === "style") {
+          const presentation = document.createElement("span").style;
+          presentation.cssText = value;
+          const retained = document.createElement("span").style;
+          for (const property of Array.from(presentation)) {
+            const declaration = presentation.getPropertyValue(property);
+            if (allowedStyles.has(property) && isSafeMermaidCss(`${property}:${declaration}`)) {
+              retained.setProperty(property, declaration, presentation.getPropertyPriority(property));
+            }
+          }
+          if (retained.cssText) node.setAttribute("style", retained.cssText);
+          else node.removeAttribute("style");
           continue;
         }
         if ((name === "href" || name === "xlink:href") && !isSafeSvgReference(value)) {
           node.removeAttribute(attr.name);
         }
+        if (/url\s*\(/i.test(value) && !isSafeMermaidCss(`${name}:${value}`)) node.removeAttribute(attr.name);
       }
     });
     const viewBox = doc.documentElement.getAttribute("viewBox");
     if (viewBox) {
       const [, , width, height] = viewBox.trim().split(/[\s,]+/);
-      doc.documentElement.setAttribute("width", width);
-      doc.documentElement.setAttribute("height", height);
+      if (Number(width) > 0 && Number(height) > 0 && Number.isFinite(Number(width)) && Number.isFinite(Number(height))) {
+        doc.documentElement.setAttribute("width", width);
+        doc.documentElement.setAttribute("height", height);
+      }
     }
     return new XMLSerializer().serializeToString(doc.documentElement);
   } catch {
@@ -562,62 +617,381 @@ const sanitizeMermaidSvg = (rawSvg: string): string => {
   }
 };
 
-/**
- * Normalize model-authored math before remark-math sees it.
- *
- * Models commonly emit display math as `$$formula$$` on one line, or split a
- * formula over lines with the closing `$$` after prose. That is valid intent
- * but not valid micromark block-math syntax: remark-math then treats the first
- * delimiter as an opener and consumes the rest of the answer as one broken
- * formula. Pair the delimiters here and put them on their own lines. Unpaired
- * delimiters are escaped while a stream is incomplete, so the visible answer
- * remains text until the pair arrives.
- */
-const normalizeDollarMathSegment = (segment: string): string => {
-  let output = "";
-  let cursor = 0;
+type InlineMathMatch = { raw: string; text: string };
 
-  while (cursor < segment.length) {
-    const open = segment.indexOf("$$", cursor);
-    if (open < 0) {
-      output += segment.slice(cursor);
-      break;
-    }
+const hasNestedExplicitMathLink = (tokens: MarkedToken[] = []): boolean => tokens.some(token =>
+  (token.type === "link" && token.raw.startsWith("["))
+  || (token.type !== "image" && "tokens" in token && hasNestedExplicitMathLink(token.tokens)));
 
-    output += segment.slice(cursor, open);
-    const close = segment.indexOf("$$", open + 2);
-    if (close < 0) {
-      // Keep an incomplete stream parseable. The next delta will replace this
-      // escaped marker with a real paired block once its closing delimiter is
-      // present.
-      output += "\\$\\$";
-      output += segment.slice(open + 2);
-      break;
-    }
+// Wwdm uses a separate Marked lexer to check currency crossing link tokens.
+// Keep it isolated from the global lexer used for the native task-list labels.
+const mathLinkGuard = new Marked({
+  gfm: true,
+  breaks: true,
+  tokenizer: {
+    lheading: () => undefined,
+    del: source => source.startsWith("~~") ? false : undefined,
+    link(source) {
+      const token = MarkedTokenizer.prototype.link.call(this, source);
+      // The current Codex lexer rejects explicit nested links (lsky eY).
+      return token?.type === "link" && hasNestedExplicitMathLink(token.tokens) ? undefined : token;
+    },
+    reflink(source, definitions) {
+      const token = MarkedTokenizer.prototype.reflink.call(this, source, definitions);
+      return token?.type === "link" && hasNestedExplicitMathLink(token.tokens) ? undefined : token;
+    },
+  },
+});
 
-    const body = segment.slice(open + 2, close).trim();
-    if (!body) {
-      output += "$$$$";
-    } else {
-      output += `\n\n$$\n${body}\n$$\n\n`;
-    }
-    cursor = close + 2;
+const mathCurrencyEnd = (source: string, offset: number): boolean => {
+  const prefix = source.slice(0, offset);
+  if (/\s[(\p{Pi}*_]+$/u.test(prefix) && !/\s/.test(source.charAt(offset + 1))) return true;
+  const quote = prefix.match(/\s(["'])$/)?.[1];
+  if (quote) {
+    const followingMath = matchSingleDollarMath(source.slice(offset));
+    if (followingMath && source.charAt(offset + followingMath.raw.length) === quote) return true;
   }
-
-  return output;
+  return false;
 };
 
-const normalizeLatexDelimiters = (value: string): string => {
-  return normalizeDollarMathSegment(value)
-    .replace(/\\\[([\s\S]*?)\\\]/g, (_match, body: string) => {
-      const trimmed = body.trim();
-      return trimmed ? `\n\n$$\n${trimmed}\n$$\n\n` : "";
-    })
-    .replace(/\\\(([\s\S]*?)\\\)/g, (_match, body: string) => {
-      const trimmed = body.trim();
-      return trimmed ? `$${trimmed}$` : "";
-    });
+// This is Wwdm's single-dollar boundary contract, including stopping at the
+// first invalid closer rather than consuming a later price/formula delimiter.
+const matchSingleDollarMath = (source: string): InlineMathMatch | undefined => {
+  if (!source.startsWith("$") || source.startsWith("$$") || /^\$\s/.test(source)) return;
+  for (const match of source.matchAll(/\\[\s\S]|\$+|`|\n[ \t]*\n/g)) {
+    const offset = match.index!;
+    const delimiter = match[0];
+    if (offset === 0 || delimiter.startsWith("\\")) continue;
+    const before = source.charAt(offset - 1);
+    const after = source.charAt(offset + 1);
+    if (delimiter !== "$" || /\s/.test(before) || /\d/.test(after)
+      || (before === "/" && /[A-Za-z_{]/.test(after))
+      || (/^\$\d[\d,.]*\p{P}?\s/u.test(source) && mathCurrencyEnd(source, offset))) break;
+    return { raw: source.slice(0, offset + 1), text: source.slice(1, offset) };
+  }
 };
+
+const matchCodexInlineMath = (source: string): InlineMathMatch | undefined => {
+  const opening = source.match(/^(?:\\\(|\\\[|\${2,})/)?.[0];
+  if (!opening) return matchSingleDollarMath(source);
+  const closing = opening === "\\(" ? "\\)" : opening === "\\[" ? "\\]" : opening;
+  let offset = -1;
+  if (opening.startsWith("$")) {
+    for (const match of source.matchAll(/\$+/g)) {
+      if (match.index! > 0 && match[0].length === opening.length) {
+        offset = match.index!;
+        break;
+      }
+    }
+  } else {
+    offset = source.indexOf(closing, opening.length);
+  }
+  if (offset >= 0) {
+    return { raw: source.slice(0, offset + closing.length), text: source.slice(opening.length, offset).trim() };
+  }
+};
+
+const mathGuardLexer = (definitions: Links): Lexer => {
+  const lexer = new Lexer({ ...mathLinkGuard.defaults });
+  lexer.tokens.links = definitions;
+  return lexer;
+};
+
+const mathTokensContainLink = (tokens: MarkedToken[], predicate: (raw: string) => boolean): boolean => {
+  let found = false;
+  mathLinkGuard.walkTokens(tokens, token => {
+    if ((token.type === "link" || token.type === "image") && predicate(token.raw)) found = true;
+  });
+  return found;
+};
+
+const numericMathCrossesLink = (raw: string, source: string, definitions: Links): boolean => {
+  const lexer = mathGuardLexer(definitions);
+  if (mathTokensContainLink(lexer.inlineTokens(raw), link => raw.endsWith(link) || mathCurrencyEnd(source, raw.length - 1))) return true;
+  const tokenizer = lexer.options.tokenizer!;
+  for (const match of raw.matchAll(/!?\[|</g)) {
+    const offset = match.index!;
+    const tail = source.slice(offset);
+    const autolink = match[0] === "<";
+    let continued = source;
+    let link = autolink ? tokenizer.autolink(tail) : tokenizer.link(tail) ?? tokenizer.reflink(tail, definitions);
+    if (!link || link.type === "text") {
+      const partial = raw.slice(offset);
+      if (autolink) {
+        continued = raw + ">";
+        link = tokenizer.autolink(continued.slice(offset));
+      } else {
+        continued = raw + (/\]\(\s*<[^>\n]*$/u.test(partial) ? ">)" : ")".repeat(partial.split("(").length));
+        link = tokenizer.link(continued.slice(offset));
+      }
+    }
+    if (!link) continue;
+    const end = offset + link.raw.length;
+    if (end > raw.length && mathTokensContainLink(lexer.inlineTokens(continued.slice(0, end)), candidate => candidate === link.raw)) return true;
+  }
+  return false;
+};
+
+const mathIsInsideLink = (
+  context: TokenizeContext, events: Event[], start: Point, rest: string, accepted: InlineMathMatch, definitions: Links,
+): boolean => {
+  const singleDollar = /^\$(?!\$)/.test(accepted.raw);
+  const htmlLexer = mathGuardLexer(definitions);
+  for (const [kind, token] of events) {
+    if (kind === "exit" && token.type === "htmlText") htmlLexer.options.tokenizer!.tag(context.sliceSerialize(token));
+  }
+  if (singleDollar && htmlLexer.state.inLink) return true;
+  for (let index = events.length - 1; index >= 0; index--) {
+    const [kind, label] = events[index];
+    if (kind !== "enter" || !["labelLink", "labelImage"].includes(label.type) || label._balanced || label._inactive) continue;
+    const prefix = context.sliceSerialize({ start: label.start, end: start });
+    const lexer = mathGuardLexer(definitions);
+    const tokenizer = lexer.options.tokenizer!;
+    const link = tokenizer.link(prefix + rest) ?? tokenizer.reflink(prefix + rest, definitions);
+    // Native image alt text retains the authored delimiters for all math.
+    if (link?.type === "image" || (singleDollar && link?.type === "link")) return true;
+  }
+  return false;
+};
+
+const isMathLineEnding = (code: Code): boolean => code === -3 || code === -4 || code === -5;
+
+// Add Rv71's bracket flow syntax to the existing math flow tokenizer. Both
+// run inside micromark containers, retaining their prefixes and continuation.
+const bracketMathFlow: Construct = {
+  name: "mathFlow",
+  concrete: true,
+  tokenize(effects, ok, nok) {
+    const context = this;
+    const tail = context.events.at(-1);
+    const indent = tail?.[1].type === "linePrefix" ? tail[2].sliceSerialize(tail[1], true).length : 0;
+    const opening: Construct = {
+      partial: true,
+      tokenize(checkEffects, checkOk, checkNok) {
+        const token = checkEffects.enter("mathFlowFence");
+        const read: State = code => {
+          if (code === null || isMathLineEnding(code)) {
+            checkEffects.exit("mathFlowFence");
+            return /^\\\[[^\]]*$/.test(context.sliceSerialize(token)) ? checkOk(code) : checkNok(code);
+          }
+          checkEffects.consume(code);
+          return read;
+        };
+        return read;
+      },
+    };
+    const nonLazy: Construct = {
+      partial: true,
+      tokenize(checkEffects, checkOk, checkNok) {
+        return code => {
+          if (code === null) return checkOk(code);
+          checkEffects.enter("lineEnding");
+          checkEffects.consume(code);
+          checkEffects.exit("lineEnding");
+          return next => context.parser.lazy[context.now().line] ? checkNok(next) : checkOk(next);
+        };
+      },
+    };
+    const closing: Construct = {
+      partial: true,
+      tokenize(checkEffects, checkOk, checkNok) {
+        const start: State = code => {
+          if (code !== 92) return checkNok(code);
+          checkEffects.enter("mathFlowFence");
+          checkEffects.enter("mathFlowFenceSequence");
+          checkEffects.consume(code);
+          return bracket;
+        };
+        const bracket: State = code => {
+          if (code !== 93) return checkNok(code);
+          checkEffects.consume(code);
+          checkEffects.exit("mathFlowFenceSequence");
+          return factorySpace(checkEffects, end, "whitespace");
+        };
+        const end: State = code => {
+          if (code === null || isMathLineEnding(code)) {
+            checkEffects.exit("mathFlowFence");
+            return checkOk(code);
+          }
+          return checkNok(code);
+        };
+        return factorySpace(checkEffects, start, "linePrefix", 4);
+      },
+    };
+    const start: State = code => {
+      effects.enter("mathFlow");
+      effects.enter("mathFlowFence");
+      return openLine(code);
+    };
+    const openLine: State = code => {
+      if (code === null || isMathLineEnding(code)) {
+        effects.exit("mathFlowFence");
+        return context.interrupt ? ok(code) : effects.attempt(nonLazy, beforeClosing, after)(code);
+      }
+      effects.consume(code);
+      return openLine;
+    };
+    const beforeClosing: State = code => effects.attempt(closing, after, contentStart)(code);
+    const contentStart: State = code => (indent ? factorySpace(effects, content, "linePrefix", indent + 1) : content)(code);
+    const content: State = code => {
+      if (code === null) return after(code);
+      if (isMathLineEnding(code)) return effects.attempt(nonLazy, beforeClosing, after)(code);
+      effects.enter("mathFlowValue");
+      return value(code);
+    };
+    const value: State = code => {
+      if (code === null || isMathLineEnding(code)) {
+        effects.exit("mathFlowValue");
+        return content(code);
+      }
+      effects.consume(code);
+      return value;
+    };
+    const after: State = code => {
+      effects.exit("mathFlow");
+      return ok(code);
+    };
+    return effects.check(opening, start, nok);
+  },
+};
+
+function remarkCodexMath(this: Processor<MarkdownRoot>) {
+  // Rv71 supplies block/multiple-dollar syntax; Wwdm adds guarded single dollars.
+  remarkMath.call(this, { singleDollarTextMath: false });
+  let definitions: Links = {};
+  const definitionsByTree = new WeakMap<MarkdownNode, Links>();
+  const textEnds = new WeakMap<TokenizeContext, Point>();
+  const parse = this.parser!;
+  this.parser = (document, file) => {
+    const previous = definitions;
+    definitions = mathLinkGuard.lexer(document).links;
+    try {
+      const tree = parse(document, file);
+      definitionsByTree.set(tree, definitions);
+      return tree;
+    } finally { definitions = previous; }
+  };
+  const extension = this.data("micromarkExtensions")!.at(-1)!;
+  const inlineMath: Construct = {
+    name: "mathText",
+    previous(code) { return code !== 36 || this.events.at(-1)?.[1].type === "characterEscape"; },
+    tokenize(effects, ok, nok) {
+      const context = this;
+      const cachedEnd = textEnds.get(context);
+      const eventsBefore = cachedEnd ? context.events : context.events.slice();
+      let accepted: InlineMathMatch | undefined;
+      let offset = 0;
+      let inData = false;
+      const candidate = (raw: string, start: Point): InlineMathMatch | undefined => {
+        const match = matchCodexInlineMath(raw);
+        return match && !(mathIsInsideLink(context, eventsBefore, start, raw, match, definitions)
+          || (/^\$\.?\d/.test(raw) && numericMathCrossesLink(match.raw, raw, definitions))) ? match : undefined;
+      };
+      const lookahead: Construct = {
+        partial: true,
+        tokenize(checkEffects, checkOk, checkNok) {
+          const token = checkEffects.enter("mathText");
+          const read: State = code => {
+            if (code === null) {
+              checkEffects.exit("mathText");
+              const raw = context.sliceSerialize(token);
+              textEnds.set(context, token.end);
+              accepted = candidate(raw, token.start);
+              return accepted ? checkOk(code) : checkNok(code);
+            }
+            checkEffects.consume(code);
+            return read;
+          };
+          return read;
+        },
+      };
+      const start: State = code => {
+        effects.enter("mathText");
+        return consume(code);
+      };
+      const consume: State = code => {
+        if (offset >= accepted!.raw.length) {
+          if (inData) effects.exit("mathTextData");
+          effects.exit("mathText");
+          return ok(code);
+        }
+        const ending = isMathLineEnding(code);
+        if (ending) {
+          if (inData) { effects.exit("mathTextData"); inData = false; }
+          effects.enter("lineEnding");
+        } else if (!inData) {
+          effects.enter("mathTextData");
+          inData = true;
+        }
+        effects.consume(code!);
+        if (ending) effects.exit("lineEnding");
+        // Micromark represents CRLF as one code and tabs with virtual spaces.
+        offset += code === -1 ? 0 : code === -3 ? 2 : 1;
+        return consume;
+      };
+      // Later delimiters in this same phrasing buffer can reuse its end point
+      // without repeatedly consuming the rest of a long currency paragraph.
+      if (cachedEnd) {
+        const startPoint = context.now();
+        accepted = candidate(context.sliceSerialize({ start: startPoint, end: cachedEnd }), startPoint);
+        return accepted ? start : nok;
+      }
+      return effects.check(lookahead, start, nok);
+    },
+  };
+  extension.text = { 36: inlineMath, 92: { ...inlineMath, previous: undefined } };
+  extension.flow![92] = bracketMathFlow;
+  this.data("fromMarkdownExtensions")!.push({
+    exit: {
+      mathText(token) {
+        this.resume();
+        const node = this.stack.at(-1);
+        if (node?.type === "inlineMath") {
+          node.value = matchCodexInlineMath(this.sliceSerialize(token))!.text;
+          node.data = { ...node.data, hChildren: [{ type: "text", value: node.value }] };
+        }
+        this.exit(token);
+      },
+    },
+  });
+  return (tree: MarkdownNode, file: { toString(): string }) => {
+    const source = file.toString();
+    const visit = (node: MarkdownNode): void => {
+      if (node.type === "math" || node.type === "inlineMath") {
+        const value = (node.value ?? "").replace(/\r\n?/g, "\n");
+        const display = node.type === "math";
+        node.value = value;
+        node.data = {
+          ...node.data,
+          hName: "span",
+          hProperties: {
+            ...(display ? { className: ["md-math-display"] } : {}),
+            "data-math-source": value,
+            "data-math-display": display,
+          },
+          hChildren: [{
+            type: "element", tagName: "span", properties: { className: [display ? "math-display" : "math-inline"] },
+            children: [{ type: "text", value }],
+          }],
+        };
+      } else if (node.type === "code" && /^(?:math|tex)$/i.test(node.lang ?? "")) {
+        node.lang = "latex";
+      } else if (node.type === "image" || node.type === "imageReference") {
+        const start = node.position?.start.offset;
+        const end = node.position?.end.offset;
+        const raw = start !== undefined && end !== undefined ? source.slice(start, end) : "";
+        if (/\$|\\(?:\(|\[)/.test(raw)) {
+          const lexer = mathGuardLexer(definitionsByTree.get(tree) ?? {});
+          const tokenizer = lexer.options.tokenizer!;
+          const image = tokenizer.link(raw) ?? tokenizer.reflink(raw, lexer.tokens.links);
+          if (image?.type === "image") node.alt = image.text;
+        }
+      }
+      node.children?.forEach(visit);
+    };
+    visit(tree);
+  };
+}
 
 const EnableMarkdownWordWrapIcon = createSourceIconFactory({
   "text-overflow-light-16": {
@@ -657,6 +1031,19 @@ const CopyButton = ({ text, label, className = "code-action-btn", onCopy, onKeyD
   );
 };
 
+const latexPreviewIcon = createSourceIconFactory({
+  "code-light-16": {
+    viewBox: "0 0 16 16",
+    body: '<path d="M3.58126 5.02227C3.75323 4.78888 4.08222 4.73904 4.31564 4.91094C4.54904 5.08293 4.59894 5.41189 4.42696 5.64531L2.65353 8.05156L4.42404 10.4148C4.59781 10.6469 4.55063 10.9754 4.31857 11.1492C4.0865 11.3227 3.75792 11.2757 3.58419 11.0437L1.63888 8.44707C1.46519 8.2148 1.46404 7.89551 1.63595 7.66191L3.58126 5.02227Z" fill="currentColor"/><path d="M11.6887 4.91094C11.9221 4.73894 12.2511 4.78884 12.4231 5.02227L14.3684 7.66191C14.5405 7.89554 14.5392 8.21472 14.3654 8.44707L12.4201 11.0437C12.2463 11.2756 11.9178 11.323 11.6858 11.1492C11.4538 10.9755 11.4067 10.6469 11.5803 10.4148L13.3508 8.05156L11.5774 5.64531C11.4054 5.41196 11.4555 5.08297 11.6887 4.91094Z" fill="currentColor"/><path d="M8.85372 5.10234C8.98163 4.84223 9.2967 4.73532 9.55685 4.86309C9.81654 4.99116 9.92374 5.30528 9.79611 5.56523L7.14669 10.952C7.0187 11.212 6.70467 11.3191 6.44454 11.1912C6.18458 11.0632 6.07753 10.7491 6.20529 10.4891L8.85372 5.10234Z" fill="currentColor"/>',
+  },
+  "eye-light-16": {
+    viewBox: "0 0 16 16",
+    body: '<path d="M8.16885 4.80859C9.93137 4.80882 11.3603 6.23841 11.3603 8.00098C11.36 9.76328 9.93118 11.1922 8.16885 11.1924C6.40633 11.1924 4.97678 9.76342 4.97647 8.00098C4.97647 6.23827 6.40615 4.80859 8.16885 4.80859ZM8.16885 5.85938C6.98604 5.85938 6.02725 6.81817 6.02725 8.00098C6.02756 9.18352 6.98623 10.1426 8.16885 10.1426C9.35128 10.1424 10.3101 9.18339 10.3105 8.00098C10.3105 6.81831 9.35147 5.8596 8.16885 5.85938Z" fill-rule="evenodd" clip-rule="evenodd" fill="currentColor"/><path d="M8.16885 2.14258C11.3719 2.14283 13.9035 4.76035 15.1044 7.00391L15.1054 7.00293C15.4432 7.6258 15.4431 8.37514 15.1054 8.99805C13.9044 11.2416 11.3719 13.8591 8.16885 13.8594C4.96574 13.8593 2.43333 11.2416 1.23233 8.99805L1.17276 8.87988C0.895711 8.28202 0.915602 7.5869 1.23233 7.00293L1.23331 7.00391C2.43428 4.76029 4.9657 2.14266 8.16885 2.14258ZM8.16885 3.19238C5.53817 3.19246 3.28385 5.39481 2.15713 7.50098L2.15518 7.50391C1.98681 7.81461 1.98666 8.1874 2.15518 8.49805L2.15713 8.5C3.28385 10.6062 5.53817 12.8085 8.16885 12.8086C10.7995 12.8083 13.0539 10.6061 14.1806 8.5L14.1825 8.49805C14.3509 8.18746 14.3508 7.81453 14.1825 7.50391L14.1806 7.50098C13.0539 5.39486 10.7995 3.19264 8.16885 3.19238Z" fill-rule="evenodd" clip-rule="evenodd" fill="currentColor"/>',
+  },
+});
+const LatexShowSourceIcon = latexPreviewIcon(["code-light-16"]);
+const LatexShowPreviewIcon = latexPreviewIcon(["eye-light-16"]);
+
 const PlainCodeBlock = ({ text }: { text: string }) => {
   const [wordWrap] = useMarkdownCodeBlockWordWrap();
   return (
@@ -677,106 +1064,959 @@ const MeasuredMarkdownBlock = ({ className, ...props }: React.HTMLAttributes<HTM
   return <div {...props} ref={ref} className={`md-measured-block ${className}`} />;
 };
 
-const CodeBlockFrame = ({ text, language, children }: { text: string; language?: string; children: React.ReactNode }) => {
+const CodeBlockFrame = ({ text, language, children, allowPreview = false, showCopyButton = true }: {
+  text: string; language?: string; children: React.ReactNode; allowPreview?: boolean; showCopyButton?: boolean;
+}) => {
   const { t } = useI18n();
   const [wordWrap, setWordWrap] = useMarkdownCodeBlockWordWrap();
+  const [sourceVisible, setSourceVisible] = useState(false);
+  const canPreview = allowPreview && language?.toLowerCase() === "latex" && text.trim().length > 0
+    && !/\\(?:documentclass\b|begin\s*\{document\})/.test(text);
+  const showingPreview = canPreview && !sourceVisible;
+  const preview = useMemo(() => {
+    if (!canPreview) return null;
+    const trimmed = text.trim();
+    const closingDelimiter = trimmed.startsWith("\\[") ? "\\]" : trimmed.startsWith("\\(") ? "\\)" : null;
+    const closingOffset = closingDelimiter ? trimmed.indexOf(closingDelimiter, 2) : -1;
+    const source = closingOffset >= 0 && closingOffset + 2 === trimmed.length ? trimmed.slice(2, closingOffset).trim() : text;
+    try {
+      return { source, html: katex.renderToString(source, { displayMode: true, strict: "ignore", throwOnError: true }) };
+    } catch {
+      return null;
+    }
+  }, [text, canPreview]);
   const title = wordWrap ? t("禁用自动换行") : t("启用自动换行");
+  const previewTitle = sourceVisible ? t("显示预览") : t("显示源码");
   const label = codeBlockLanguageLabel(language);
   const languageLabel = label === "Plain text" ? t("纯文本") : label;
-  return <MeasuredMarkdownBlock className="code-block-wrapper relative" data-markdown-copy="code-block" data-markdown-copy-text={text}>
-    <div className="code-block-header" data-markdown-copy="exclude" contentEditable={false}>
-      {languageLabel && <ResourceCodeIcon size={20} aria-hidden="true" />}
+  return <MeasuredMarkdownBlock className={`code-block-wrapper relative${canPreview ? " code-block-with-preview" : ""}${showingPreview ? " code-block-showing-preview" : ""}`}
+    data-code-block data-source-visible={canPreview ? sourceVisible : undefined}
+    data-markdown-copy="code-block" data-markdown-copy-text={text}>
+    <div className={`code-block-header${canPreview ? " code-block-preview-header" : ""}`} data-markdown-copy="exclude" contentEditable={false}>
+      {!showingPreview && languageLabel && <ResourceCodeIcon size={20} aria-hidden="true" />}
       <span className="code-block-title">{languageLabel}</span>
-      <div className="code-block-controls" data-code-block-controls role="presentation">
+      <div className="code-block-controls" data-code-block-controls role="presentation"
+        onMouseDown={canPreview ? event => { if (event.currentTarget.contains(event.target as Node)) event.preventDefault(); } : undefined}>
+        {canPreview && <Tip content={previewTitle} delayDuration={250}><button type="button" className="code-action-btn"
+          aria-label={previewTitle} onClick={() => setSourceVisible(visible => !visible)}>
+          {sourceVisible ? <LatexShowPreviewIcon size={16} aria-hidden="true" /> : <LatexShowSourceIcon size={16} aria-hidden="true" />}
+        </button></Tip>}
         <Tip content={title} delayDuration={250}><button type="button" className="code-action-btn"
           aria-label={title} aria-pressed={wordWrap} onClick={() => setWordWrap(previous => !previous)}>
           {wordWrap ? <DisableWordWrap size={16} aria-hidden="true" /> : <EnableMarkdownWordWrapIcon size={16} aria-hidden="true" />}
         </button></Tip>
-        <CopyButton text={text} />
+        {showCopyButton && <CopyButton text={text} />}
       </div>
     </div>
-    {children}
+    <div data-code-block-source hidden={showingPreview} ref={element => { element?.toggleAttribute("inert", Boolean(showingPreview)); }}>{children}</div>
+    {canPreview && <div data-code-block-preview data-markdown-copy={sourceVisible ? "exclude" : "contents"}
+      contentEditable={false} hidden={sourceVisible} ref={element => { element?.toggleAttribute("inert", sourceVisible); }}>
+      {preview ? <span className="md-math-display" data-math-display="true" data-math-source={preview.source}
+        dangerouslySetInnerHTML={{ __html: preview.html }} /> : <div data-code-block-source data-markdown-copy="code-block" dir="ltr">{children}</div>}
+    </div>}
   </MeasuredMarkdownBlock>;
 };
 
-const MermaidBlock = ({ chart, resolvedTheme }: { chart: string; resolvedTheme: ResolvedTheme }) => {
-  const { t } = useI18n();
-  const reactId = useId();
-  const renderId = useMemo(
-    () => `md-mermaid-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`,
-    [reactId],
-  );
-  const [svg, setSvg] = useState<string>("");
-  const [error, setError] = useState<string>("");
+const MarkdownCodeFence = ({ text, language, resolvedTheme, isCodeFenceOpen, allowWideBlocks = false }: {
+  text: string; language?: string; resolvedTheme: ResolvedTheme; isCodeFenceOpen: boolean; allowWideBlocks?: boolean;
+}) => {
+  const name = language?.trim().split(/\s+/, 1)[0].toLowerCase();
+  const canonical = name === "math" || name === "tex" ? "latex" : name;
+  if (canonical === "mermaid") return <MermaidBlock chart={text} resolvedTheme={resolvedTheme}
+    isCodeFenceOpen={isCodeFenceOpen} allowWideBlocks={allowWideBlocks} />;
+  return <CodeBlockFrame text={text} language={canonical ?? language} allowPreview={!isCodeFenceOpen} showCopyButton={!isCodeFenceOpen}>
+    <CodeThemeHighlighter language={canonical ?? "text"} resolvedTheme={resolvedTheme} isStreaming={isCodeFenceOpen}>
+      {text}
+    </CodeThemeHighlighter>
+  </CodeBlockFrame>;
+};
 
+type MermaidEngine = typeof import("mermaid").default;
+type MermaidLayout = import("mermaid").LayoutLoaderDefinition;
+type MermaidThemeVariables = Record<string, string>;
+type MermaidChatTheme = "default" | "blue" | "green" | "yellow" | "pink" | "orange" | "purple" | "black";
+
+// TRyd.g's authored node class colors: [light, dark] x [fill, stroke, text].
+const mermaidNodeClassPalettes: Record<string, readonly [readonly [string, string, string], readonly [string, string, string]]> = {
+  "alpha-0": [["#ffffff","#e6e6e6","#0d0d0d"],["#212121","#3c3c3c","#ffffff"]],
+  "alpha-01": [["#fcfcfc","#e4e4e4","#0d0d0d"],["#242424","#3f3f3f","#ffffff"]],
+  "alpha-02": [["#fafafa","#e2e2e2","#0d0d0d"],["#252525","#404040","#ffffff"]],
+  "alpha-04": [["#f6f6f6","#dedede","#0d0d0d"],["#2a2a2a","#444444","#ffffff"]],
+  "alpha-05": [["#f3f3f3","#dcdcdc","#0d0d0d"],["#2c2c2c","#464646","#ffffff"]],
+  "alpha-06": [["#f1f1f1","#dadada","#0d0d0d"],["#2e2e2e","#474747","#ffffff"]],
+  "alpha-08": [["#ececec","#d5d5d5","#0d0d0d"],["#323232","#4b4b4b","#ffffff"]],
+  "alpha-10": [["#e6e6e6","#d0d0d0","#0d0d0d"],["#383838","#505050","#ffffff"]],
+  "alpha-12": [["#e2e2e2","#cccccc","#0d0d0d"],["#3c3c3c","#545454","#ffffff"]],
+  "alpha-15": [["#dbdbdb","#c6c6c6","#0d0d0d"],["#424242","#595959","#ffffff"]],
+  "alpha-16": [["#d8d8d8","#c3c3c3","#0d0d0d"],["#454545","#5c5c5c","#ffffff"]],
+  "alpha-20": [["#cfcfcf","#bbbbbb","#0d0d0d"],["#4d4d4d","#636363","#ffffff"]],
+  "alpha-25": [["#c2c2c2","#b0b0b0","#0d0d0d"],["#595959","#6d6d6d","#ffffff"]],
+  "alpha-30": [["#b6b6b6","#a5a5a5","#0d0d0d"],["#646464","#777777","#ffffff"]],
+  "alpha-35": [["#ababab","#9b9b9b","#0d0d0d"],["#6e6e6e","#808080","#ffffff"]],
+  "alpha-40": [["#9e9e9e","#8f8f8f","#0d0d0d"],["#7a7a7a","#8a8a8a","#000000"]],
+  "alpha-50": [["#868686","#7a7a7a","#0d0d0d"],["#909090","#9d9d9d","#000000"]],
+  "alpha-60": [["#6e6e6e","#646464","#ffffff"],["#a6a6a6","#b1b1b1","#000000"]],
+  "alpha-70": [["#565656","#4f4f4f","#ffffff"],["#bcbcbc","#c4c4c4","#000000"]],
+  "alpha-base": [["#0d0d0d","#0d0d0d","#ffffff"],["#ffffff","#ffffff","#000000"]],
+  "black": [["#000000","#010101","#ffffff"],["#000000","#1f1f1f","#ffffff"]],
+  "blue": [["#deefff","#9cc4fc","#2c67c5"],["#1d2e3e","#295088","#ffffff"]],
+  "blue-100": [["#a4cdfb","#95b9e3","#0d0d0d"],["#a4cdfb","#afd3fb","#000000"]],
+  "blue-1000": [["#020d18","#030d17","#ffffff"],["#020d18","#212a34","#ffffff"]],
+  "blue-200": [["#63a8f8","#5a98e0","#0d0d0d"],["#63a8f8","#76b3f9","#000000"]],
+  "blue-25": [["#f6fafe","#dee2e5","#0d0d0d"],["#f6fafe","#f7fbfe","#000000"]],
+  "blue-300": [["#539af8","#4c8ce0","#0d0d0d"],["#539af8","#68a6f9","#000000"]],
+  "blue-400": [["#3a83f7","#3577df","#0d0d0d"],["#3a83f7","#5292f8","#000000"]],
+  "blue-50": [["#e8f3fe","#d2dce5","#0d0d0d"],["#e8f3fe","#ebf4fe","#000000"]],
+  "blue-500": [["#2c67c5","#295eb2","#ffffff"],["#2c67c5","#4679cc","#ffffff"]],
+  "blue-600": [["#1f4e94","#1d4786","#ffffff"],["#1f4e94","#3a64a1","#ffffff"]],
+  "blue-700": [["#173e76","#16396b","#ffffff"],["#173e76","#335587","#ffffff"]],
+  "blue-75": [["#d1e5fd","#bdcfe5","#0d0d0d"],["#d1e5fd","#d7e8fd","#000000"]],
+  "blue-800": [["#133463","#12305a","#ffffff"],["#133463","#304d76","#ffffff"]],
+  "blue-900": [["#0c274a","#0c2444","#ffffff"],["#0c274a","#2a4160","#ffffff"]],
+  "blue-950": [["#000e1a","#010e19","#ffffff"],["#000e1a","#1f2b36","#ffffff"]],
+  "blue-a100": [["#b0cdfc","#9fb9e4","#0d0d0d"],["#2b4877","#455e88","#ffffff"]],
+  "blue-a200": [["#89b5fa","#7ca4e2","#0d0d0d"],["#305ca1","#4970ac","#ffffff"]],
+  "blue-a25": [["#f7faff","#dfe2e6","#0d0d0d"],["#222529","#3d4043","#ffffff"]],
+  "blue-a300": [["#619cf9","#588de1","#0d0d0d"],["#356fcc","#4e81d2","#ffffff"]],
+  "blue-a50": [["#deefff","#c9d8e6","#0d0d0d"],["#1d2e3e","#384755","#ffffff"]],
+  "blue-a75": [["#c0e0ff","#aecae6","#0d0d0d"],["#193a59","#35526d","#ffffff"]],
+  "border": [["#e6e6e6","#d0d0d0","#0d0d0d"],["#3c3c3c","#545454","#ffffff"]],
+  "border-strong": [["#dbdbdb","#c6c6c6","#0d0d0d"],["#4d4d4d","#636363","#ffffff"]],
+  "border-subtle": [["#f3f3f3","#dcdcdc","#0d0d0d"],["#2e2e2e","#474747","#ffffff"]],
+  "caution": [["#fefaf0","#fdf6e2","#95611f"],["#42391c","#5e4e18","#d9a337"]],
+  "caution-solid": [["#b8802b","#a77428","#0d0d0d"],["#b8802b","#c18f45","#000000"]],
+  "danger": [["#fff0f0","#ffe2e2","#000000"],["#442626","#612b2a","#ff6764"]],
+  "danger-solid": [["#fa423e","#e23d39","#0d0d0d"],["#fa423e","#fb5955","#000000"]],
+  "discovery": [["#f8f5fe","#f1ebfd","#7849d1"],["#322841","#402e5c","#b897f4"]],
+  "discovery-solid": [["#8952ee","#7c4bd7","#ffffff"],["#8952ee","#9767f0","#ffffff"]],
+  "gray": [["#ededed","#cdcdcd","#303030"],["#181818","#212121","#afafaf"]],
+  "gray-0": [["#ffffff","#e6e6e6","#0d0d0d"],["#0d0d0d","#2a2a2a","#ffffff"]],
+  "gray-100": [["#ededed","#d6d6d6","#0d0d0d"],["#181818","#343434","#ffffff"]],
+  "gray-1000": [["#0d0d0d","#0d0d0d","#ffffff"],["#ffffff","#ffffff","#000000"]],
+  "gray-150": [["#dfdfdf","#cacaca","#0d0d0d"],["#1c1c1c","#383838","#ffffff"]],
+  "gray-200": [["#cdcdcd","#b9b9b9","#0d0d0d"],["#212121","#3c3c3c","#ffffff"]],
+  "gray-25": [["#fcfcfc","#e4e4e4","#0d0d0d"],["#101010","#2d2d2d","#ffffff"]],
+  "gray-250": [["#b9b9b9","#a7a7a7","#0d0d0d"],["#282828","#424242","#ffffff"]],
+  "gray-300": [["#afafaf","#9e9e9e","#0d0d0d"],["#303030","#494949","#ffffff"]],
+  "gray-350": [["#9f9f9f","#909090","#0d0d0d"],["#393939","#515151","#ffffff"]],
+  "gray-400": [["#8f8f8f","#828282","#0d0d0d"],["#414141","#585858","#ffffff"]],
+  "gray-450": [["#767676","#6b6b6b","#000000"],["#4f4f4f","#646464","#ffffff"]],
+  "gray-50": [["#f9f9f9","#e1e1e1","#0d0d0d"],["#131313","#303030","#ffffff"]],
+  "gray-500": [["#5d5d5d","#555555","#ffffff"],["#5d5d5d","#717171","#ffffff"]],
+  "gray-550": [["#4f4f4f","#484848","#ffffff"],["#767676","#878787","#000000"]],
+  "gray-600": [["#414141","#3c3c3c","#ffffff"],["#8f8f8f","#9d9d9d","#000000"]],
+  "gray-650": [["#393939","#353535","#ffffff"],["#9f9f9f","#ababab","#000000"]],
+  "gray-700": [["#303030","#2c2c2c","#ffffff"],["#afafaf","#b9b9b9","#000000"]],
+  "gray-75": [["#f3f3f3","#dcdcdc","#0d0d0d"],["#161616","#323232","#ffffff"]],
+  "gray-750": [["#282828","#252525","#ffffff"],["#b9b9b9","#c2c2c2","#000000"]],
+  "gray-800": [["#212121","#1f1f1f","#ffffff"],["#cdcdcd","#d3d3d3","#000000"]],
+  "gray-850": [["#1c1c1c","#1a1a1a","#ffffff"],["#dcdcdc","#e0e0e0","#000000"]],
+  "gray-900": [["#181818","#171717","#ffffff"],["#ededed","#efefef","#000000"]],
+  "gray-925": [["#161616","#151515","#ffffff"],["#f3f3f3","#f4f4f4","#000000"]],
+  "gray-950": [["#131313","#121212","#ffffff"],["#f3f3f3","#f4f4f4","#000000"]],
+  "gray-975": [["#101010","#101010","#ffffff"],["#f9f9f9","#fafafa","#000000"]],
+  "green": [["#daf4e4","#9dd8a5","#2c6732"],["#1d3827","#35703e","#ffffff"]],
+  "green-100": [["#9fddb1","#90c8a0","#0d0d0d"],["#9fddb1","#abe1ba","#000000"]],
+  "green-1000": [["#041208","#051109","#ffffff"],["#041208","#232f26","#ffffff"]],
+  "green-200": [["#83d197","#77bd89","#0d0d0d"],["#83d197","#92d7a4","#000000"]],
+  "green-25": [["#effaf3","#d8e2dc","#0d0d0d"],["#effaf3","#f1fbf4","#000000"]],
+  "green-300": [["#6bc67f","#61b373","#0d0d0d"],["#6bc67f","#7dcd8f","#000000"]],
+  "green-400": [["#53b559","#4ca451","#0d0d0d"],["#53b559","#68be6d","#000000"]],
+  "green-50": [["#def3e5","#c9dccf","#0d0d0d"],["#def3e5","#e2f4e8","#000000"]],
+  "green-500": [["#48a04c","#429146","#0d0d0d"],["#48a04c","#5eac62","#000000"]],
+  "green-600": [["#3a843f","#35783a","#ffffff"],["#3a843f","#529356","#ffffff"]],
+  "green-700": [["#2c6732","#295e2e","#ffffff"],["#2c6732","#46794b","#ffffff"]],
+  "green-75": [["#c2eace","#b0d3ba","#0d0d0d"],["#c2eace","#c9edd4","#000000"]],
+  "green-800": [["#1f4e25","#1d4723","#ffffff"],["#1f4e25","#3a6440","#ffffff"]],
+  "green-900": [["#14361a","#133219","#ffffff"],["#14361a","#314e36","#ffffff"]],
+  "green-950": [["#011c0b","#021a0b","#ffffff"],["#011c0b","#203829","#ffffff"]],
+  "green-a100": [["#b1deb4","#a0c9a3","#0d0d0d"],["#38643a","#507752","#ffffff"]],
+  "green-a200": [["#98d39b","#8abf8d","#0d0d0d"],["#3f7a43","#568a5a","#ffffff"]],
+  "green-a25": [["#f2f9f2","#dbe1db","#0d0d0d"],["#252d25","#404740","#ffffff"]],
+  "green-a300": [["#7ec883","#72b577","#0d0d0d"],["#46904b","#5c9d61","#000000"]],
+  "green-a50": [["#daf4e4","#c5dcce","#0d0d0d"],["#1d3827","#385041","#ffffff"]],
+  "green-a75": [["#b6eacb","#a5d3b8","#0d0d0d"],["#194d2d","#356347","#ffffff"]],
+  "info": [["#f7faff","#f0f5ff","#000000"],["#1d2e3e","#1a3957","#539af8"]],
+  "info-solid": [["#3a83f7","#3577df","#0d0d0d"],["#3a83f7","#5292f8","#000000"]],
+  "orange": [["#fee7db","#f6b48d","#87401d"],["#442d21","#95532c","#ffffff"]],
+  "orange-100": [["#f4ba96","#dca888","#0d0d0d"],["#f4ba96","#f5c2a3","#000000"]],
+  "orange-1000": [["#1f1209","#1d1109","#ffffff"],["#1f1209","#3a2f27","#ffffff"]],
+  "orange-200": [["#f1a275","#da936a","#0d0d0d"],["#f1a275","#f3ad86","#000000"]],
+  "orange-25": [["#fdf5f1","#e5ddda","#0d0d0d"],["#fdf5f1","#fdf6f3","#000000"]],
+  "orange-300": [["#ef8b57","#d87e4f","#0d0d0d"],["#ef8b57","#f1996b","#000000"]],
+  "orange-400": [["#ee7c37","#d77133","#0d0d0d"],["#ee7c37","#f08c4f","#000000"]],
+  "orange-50": [["#fbe8db","#e3d2c6","#0d0d0d"],["#fbe8db","#fbebdf","#000000"]],
+  "orange-500": [["#d25e28","#be5625","#0d0d0d"],["#d25e28","#d77242","#000000"]],
+  "orange-600": [["#ac4f23","#9c4821","#ffffff"],["#ac4f23","#b6643e","#ffffff"]],
+  "orange-700": [["#87401d","#7b3b1b","#ffffff"],["#87401d","#965738","#ffffff"]],
+  "orange-75": [["#f7d1b8","#dfbda7","#0d0d0d"],["#f7d1b8","#f8d7c1","#000000"]],
+  "orange-800": [["#653218","#5c2e17","#ffffff"],["#653218","#784b34","#ffffff"]],
+  "orange-900": [["#45240d","#3f220d","#ffffff"],["#45240d","#5c3f2a","#ffffff"]],
+  "orange-950": [["#281105","#251106","#ffffff"],["#281105","#422e23","#ffffff"]],
+  "orange-a100": [["#f7c09f","#dfae90","#0d0d0d"],["#834d2c","#926346","#ffffff"]],
+  "orange-a200": [["#f4aa7d","#dc9a72","#0d0d0d"],["#a65c2f","#b17048","#ffffff"]],
+  "orange-a25": [["#fef6f1","#e5deda","#0d0d0d"],["#2f2723","#48413e","#ffffff"]],
+  "orange-a300": [["#f1955d","#da8755","#0d0d0d"],["#c76b33","#ce7d4c","#000000"]],
+  "orange-a50": [["#fee7db","#e5d1c6","#0d0d0d"],["#442d21","#5b473c","#ffffff"]],
+  "orange-a75": [["#feceb6","#e5baa5","#0d0d0d"],["#693921","#7b513c","#ffffff"]],
+  "pink": [["#ffe6f2","#f8b4d4","#000000"],["#452c38","#924e6e","#ffffff"]],
+  "pink-100": [["#fbbfd7","#e3adc2","#0d0d0d"],["#fbbfd7","#fbc7dc","#000000"]],
+  "pink-1000": [["#1d0f15","#1b0f14","#ffffff"],["#1d0f15","#382c31","#ffffff"]],
+  "pink-200": [["#f8a6c8","#e096b5","#0d0d0d"],["#f8a6c8","#f9b1cf","#000000"]],
+  "pink-25": [["#fef8fb","#e5e0e3","#0d0d0d"],["#fef8fb","#fef9fb","#000000"]],
+  "pink-300": [["#f68ebc","#de81aa","#0d0d0d"],["#f68ebc","#f79cc4","#000000"]],
+  "pink-400": [["#f077af","#d96c9e","#0d0d0d"],["#f077af","#f288b9","#000000"]],
+  "pink-50": [["#fdedf4","#e5d6dc","#0d0d0d"],["#fdedf4","#fdeff5","#000000"]],
+  "pink-500": [["#cf6194","#bb5886","#0d0d0d"],["#cf6194","#d574a1","#000000"]],
+  "pink-600": [["#ab4f7a","#9b486f","#ffffff"],["#ab4f7a","#b5648a","#ffffff"]],
+  "pink-700": [["#873e60","#7b3958","#ffffff"],["#873e60","#965573","#ffffff"]],
+  "pink-75": [["#fcd8e7","#e4c3d1","#0d0d0d"],["#fcd8e7","#fcddea","#000000"]],
+  "pink-800": [["#663049","#5d2c43","#ffffff"],["#663049","#79495f","#ffffff"]],
+  "pink-900": [["#462132","#401f2e","#ffffff"],["#462132","#5c3c4b","#ffffff"]],
+  "pink-950": [["#29101c","#26101a","#ffffff"],["#29101c","#432d38","#ffffff"]],
+  "pink-a100": [["#f8c2db","#e0b0c6","#0d0d0d"],["#7e4861","#8e5e74","#ffffff"]],
+  "pink-a200": [["#f6adcf","#de9dbb","#0d0d0d"],["#9d5576","#a96a87","#ffffff"]],
+  "pink-a25": [["#fef4f9","#e5dce1","#0d0d0d"],["#31282c","#4a4246","#ffffff"]],
+  "pink-a300": [["#f498c2","#dc8ab0","#0d0d0d"],["#be628d","#c6759b","#000000"]],
+  "pink-a50": [["#ffe6f2","#e6d0db","#0d0d0d"],["#452c38","#5c4650","#ffffff"]],
+  "pink-a75": [["#ffd4e8","#e6c0d2","#0d0d0d"],["#5f3448","#724d5e","#ffffff"]],
+  "purple": [["#efe5fe","#c1a3f7","#4e2f88"],["#322841","#593b8f","#ffffff"]],
+  "purple-100": [["#c9b1f6","#b6a0de","#0d0d0d"],["#c9b1f6","#d0baf7","#000000"]],
+  "purple-1000": [["#0f0a18","#0f0a17","#ffffff"],["#0f0a18","#2c2834","#ffffff"]],
+  "purple-200": [["#b897f4","#a789dc","#0d0d0d"],["#b897f4","#c1a4f5","#000000"]],
+  "purple-25": [["#f8f5fd","#e0dde5","#0d0d0d"],["#f8f5fd","#f9f6fd","#000000"]],
+  "purple-300": [["#a67df2","#9672db","#0d0d0d"],["#a67df2","#b18df4","#000000"]],
+  "purple-400": [["#8952ee","#7c4bd7","#ffffff"],["#8952ee","#9767f0","#ffffff"]],
+  "purple-50": [["#ede5fc","#d6cfe4","#0d0d0d"],["#ede5fc","#efe8fc","#000000"]],
+  "purple-500": [["#7849d1","#6d43bd","#ffffff"],["#7849d1","#885fd7","#ffffff"]],
+  "purple-600": [["#643cae","#5b379e","#ffffff"],["#643cae","#7754b8","#ffffff"]],
+  "purple-700": [["#4e2f88","#472c7b","#ffffff"],["#4e2f88","#644896","#ffffff"]],
+  "purple-75": [["#ddcffa","#c8bbe2","#0d0d0d"],["#ddcffa","#e1d5fb","#000000"]],
+  "purple-800": [["#3b2366","#36215d","#ffffff"],["#3b2366","#533e79","#ffffff"]],
+  "purple-900": [["#291947","#261841","#ffffff"],["#291947","#43355d","#ffffff"]],
+  "purple-950": [["#160c25","#150c23","#ffffff"],["#160c25","#322a40","#ffffff"]],
+  "purple-a100": [["#cab1f7","#b7a0df","#0d0d0d"],["#50377d","#654f8d","#ffffff"]],
+  "purple-a200": [["#b897f5","#a789dd","#0d0d0d"],["#5f3e9c","#7255a8","#ffffff"]],
+  "purple-a25": [["#f8f5fe","#e0dde5","#0d0d0d"],["#27242d","#413f47","#ffffff"]],
+  "purple-a300": [["#a77df2","#9772db","#0d0d0d"],["#6f46bb","#815cc3","#ffffff"]],
+  "purple-a50": [["#efe5fe","#d8cfe5","#0d0d0d"],["#322841","#4b4258","#ffffff"]],
+  "purple-a75": [["#e1cefd","#cbbae5","#0d0d0d"],["#402e5d","#574771","#ffffff"]],
+  "red": [["#fee1e0","#fc9592","#911e1b"],["#442626","#9b3331","#ffffff"]],
+  "red-100": [["#ffa4a2","#e69593","#0d0d0d"],["#ffa4a2","#ffafad","#000000"]],
+  "red-1000": [["#1f0909","#1d0909","#ffffff"],["#1f0909","#3a2727","#ffffff"]],
+  "red-200": [["#ff8583","#e67977","#0d0d0d"],["#ff8583","#ff9492","#000000"]],
+  "red-25": [["#fff0f0","#e6d9d9","#0d0d0d"],["#fff0f0","#fff2f2","#000000"]],
+  "red-300": [["#ff6764","#e65e5b","#0d0d0d"],["#ff6764","#ff7977","#000000"]],
+  "red-400": [["#fa423e","#e23d39","#0d0d0d"],["#fa423e","#fb5955","#000000"]],
+  "red-50": [["#ffe1e0","#e6cbca","#0d0d0d"],["#ffe1e0","#ffe5e4","#000000"]],
+  "red-500": [["#ff002a","#e60127","#0d0d0d"],["#ff002a","#ff1f44","#000000"]],
+  "red-600": [["#ba2623","#a82321","#ffffff"],["#ba2623","#c2403e","#ffffff"]],
+  "red-700": [["#911e1b","#841c1a","#ffffff"],["#911e1b","#9e3937","#ffffff"]],
+  "red-75": [["#ffc6c5","#e6b3b2","#0d0d0d"],["#ffc6c5","#ffcdcc","#000000"]],
+  "red-800": [["#6e1615","#641514","#ffffff"],["#6e1615","#803231","#ffffff"]],
+  "red-900": [["#4d100e","#46100e","#ffffff"],["#4d100e","#632d2b","#ffffff"]],
+  "red-950": [["#280b0a","#250b0a","#ffffff"],["#280b0a","#422928","#ffffff"]],
+  "red-a100": [["#fda5a3","#e59694","#0d0d0d"],["#89312f","#974a48","#ffffff"]],
+  "red-a200": [["#fc8684","#e47a78","#0d0d0d"],["#ac3634","#b64e4d","#ffffff"]],
+  "red-a25": [["#fff0f0","#e6d9d9","#0d0d0d"],["#322423","#4b3f3e","#ffffff"]],
+  "red-a300": [["#fb6a67","#e3615e","#0d0d0d"],["#cc3b38","#d25350","#ffffff"]],
+  "red-a50": [["#fee1e0","#e5cbca","#0d0d0d"],["#442626","#5b4040","#ffffff"]],
+  "red-a75": [["#fec7c5","#e5b4b2","#0d0d0d"],["#622b2a","#754544","#ffffff"]],
+  "success": [["#f2f9f2","#e6f4e6","#2c6732"],["#1d3827","#194b2d","#53b559"]],
+  "success-solid": [["#48a04c","#429146","#0d0d0d"],["#3a843f","#529356","#ffffff"]],
+  "surface": [["#ffffff","#e6e6e6","#0d0d0d"],["#212121","#3c3c3c","#ffffff"]],
+  "surface-elevated": [["#ffffff","#e6e6e6","#0d0d0d"],["#303030","#494949","#ffffff"]],
+  "surface-elevated-secondary": [["#f9f9f9","#e1e1e1","#0d0d0d"],["#414141","#585858","#ffffff"]],
+  "surface-inverted": [["#0d0d0d","#0d0d0d","#ffffff"],["#ffffff","#ffffff","#000000"]],
+  "surface-secondary": [["#f9f9f9","#e1e1e1","#0d0d0d"],["#181818","#343434","#ffffff"]],
+  "surface-soft": [["#f3f3f3","#dcdcdc","#0d0d0d"],["#323232","#4b4b4b","#ffffff"]],
+  "surface-tertiary": [["#f3f3f3","#dcdcdc","#0d0d0d"],["#131313","#303030","#ffffff"]],
+  "warning": [["#fef6f1","#fdede4","#87401d"],["#442d21","#613721","#ffffff"]],
+  "warning-solid": [["#d25e28","#be5625","#0d0d0d"],["#d25e28","#d77242","#000000"]],
+  "white": [["#ffffff","#e6e6e6","#0d0d0d"],["#ffffff","#ffffff","#000000"]],
+  "yellow": [["#fff6d9","#fbe095","#95611f"],["#42391c","#93782e","#ffffff"]],
+  "yellow-100": [["#fae598","#e2cf8a","#0d0d0d"],["#fae598","#fbe8a5","#000000"]],
+  "yellow-1000": [["#221403","#201304","#ffffff"],["#221403","#3d3122","#ffffff"]],
+  "yellow-200": [["#f9dc78","#e1c76d","#0d0d0d"],["#f9dc78","#fae088","#000000"]],
+  "yellow-25": [["#fefbee","#e5e3d7","#0d0d0d"],["#fefbee","#fefbf0","#000000"]],
+  "yellow-300": [["#f8d45d","#e0c055","#0d0d0d"],["#f8d45d","#f9d971","#000000"]],
+  "yellow-400": [["#f6c543","#deb23d","#0d0d0d"],["#f6c543","#f7cc5a","#000000"]],
+  "yellow-50": [["#fdf6dc","#e5dec7","#0d0d0d"],["#fdf6dc","#fdf7e0","#000000"]],
+  "yellow-500": [["#d9a337","#c49433","#0d0d0d"],["#d9a337","#deae4f","#000000"]],
+  "yellow-600": [["#b8802b","#a77428","#0d0d0d"],["#b8802b","#c18f45","#000000"]],
+  "yellow-700": [["#95611f","#87581d","#ffffff"],["#95611f","#a2743a","#ffffff"]],
+  "yellow-75": [["#fcefbe","#e4d8ac","#0d0d0d"],["#fcefbe","#fcf1c6","#000000"]],
+  "yellow-800": [["#734615","#694014","#ffffff"],["#734615","#845c31","#ffffff"]],
+  "yellow-900": [["#51300c","#4a2c0c","#ffffff"],["#51300c","#66492a","#ffffff"]],
+  "yellow-950": [["#261d00","#231b01","#ffffff"],["#261d00","#40381f","#ffffff"]],
+  "yellow-a100": [["#fbe5aa","#e3cf9a","#0d0d0d"],["#816b30","#907d49","#ffffff"]],
+  "yellow-a200": [["#fadd90","#e2c883","#0d0d0d"],["#9e8135","#aa904e","#000000"]],
+  "yellow-a25": [["#fefaf0","#e5e2d9","#0d0d0d"],["#322e24","#4b473f","#ffffff"]],
+  "yellow-a300": [["#f8d474","#e0c069","#0d0d0d"],["#bf9b3a","#c7a752","#000000"]],
+  "yellow-a50": [["#fff6d9","#e6dec4","#0d0d0d"],["#42391c","#595138","#ffffff"]],
+  "yellow-a75": [["#ffefba","#e6d8a8","#0d0d0d"],["#5d4d18","#716334","#ffffff"]],
+};
+
+// Gm2m.G accepts an explicit chat theme separately from the chrome accent.
+// Mini has no account chatTheme source; callers without that source use the
+// computed accent branch rather than inferring an account theme from its name.
+const mermaidChatPalettes: Record<Exclude<MermaidChatTheme, "default">, Record<ResolvedTheme, { node: string; decision: string; text: string; line: string; label?: string; labelBorder?: string }>> = {
+  blue: { light: { node: "#e5f3ff", decision: "#f5faff", text: "#004f99", line: "#cedbe5" }, dark: { node: "#00284d", decision: "#000e1a", text: "#99ceff", line: "#1a3e5f" } },
+  green: { light: { node: "#d9f4e4", decision: "#edfaf2", text: "#00692a", line: "#c3dccd", labelBorder: "#a6d3b8" }, dark: { node: "#003716", decision: "#021c0c", text: "#8cdfad", line: "#1a4b2d" } },
+  yellow: { light: { node: "#fff6d9", decision: "#fffbed", text: "#6e5400", line: "#e5ddc3" }, dark: { node: "#4d3b00", decision: "#271d00", text: "#ffe48c", line: "#5f4f1a" } },
+  pink: { light: { node: "#ffe8f3", decision: "#fff4f9", text: "#963c67", line: "#e5d1db" }, dark: { node: "#4d1f34", decision: "#29101c", text: "#ffbada", line: "#5f3548" } },
+  orange: { light: { node: "#ffe7d9", decision: "#fff5f0", text: "#6d2e0f", line: "#e5d0c3" }, dark: { node: "#4a2206", decision: "#281105", text: "#ffb790", line: "#5c381f" } },
+  purple: { light: { node: "#efe5fe", decision: "#f9f5fe", text: "#6b3ab4", line: "#d7cee5" }, dark: { node: "#2c184a", decision: "#170c26", text: "#ceb0fb", line: "#412f5c" } },
+  black: { light: { node: "#f3f3f3", decision: "#f9f9f9", text: "#414141", line: "#dbdbdb", label: "#fcfcfc" }, dark: { node: "#181818", decision: "#131313", text: "#e8e8e8", line: "#2f2f2f" } },
+};
+
+export function mermaidThemeVariables(resolvedTheme: ResolvedTheme, chatTheme?: MermaidChatTheme, variables?: Record<string, string>): MermaidThemeVariables {
+  const style = getComputedStyle(document.documentElement);
+  const dark = resolvedTheme === "dark";
+  const fallbackColor = (token: string, light: string, night = light) => {
+    const value = style.getPropertyValue(token).trim() || (dark ? night : light);
+    const rgb = formatRgb(value);
+    return rgb?.startsWith("rgba(") ? rgb : formatHex(value) ?? (dark ? night : light);
+  };
+  const measuring = document.createElement("span");
+  measuring.style.display = "none";
+  document.body.append(measuring);
+  try {
+    const color = (value: string | undefined, fallback: string) => {
+      const authored = value?.trim() || fallback;
+      measuring.style.color = "";
+      measuring.style.color = authored;
+      const computed = getComputedStyle(measuring).color || authored;
+      const rgb = formatRgb(computed) ?? formatRgb(authored);
+      return rgb?.startsWith("rgba(") ? rgb : formatHex(computed) ?? formatHex(authored) ?? fallback;
+    };
+    const inputColor = (name: string, fallback: string) => color(variables?.[name], fallback);
+    const overrideColor = (name: string, fallback: string) => color(style.getPropertyValue(name).trim() || `var(${name}, ${fallback})`, fallback);
+    const surface = inputColor("--background", fallbackColor("--surface-base", "#ffffff", "#181818"));
+    const secondary = inputColor("--secondary", fallbackColor("--surface-soft", "#f5f5f5", "#262626"));
+    const foreground = inputColor("--foreground", fallbackColor("--text-primary", "#1a1c1f", "#ffffff"));
+    const muted = inputColor("--muted-foreground", fallbackColor("--text-secondary", "#686868", "#b4b4b4"));
+    const accent = inputColor("--accent", fallbackColor("--accent-primary", "#339cff"));
+    const border = inputColor("--border", fallbackColor("--border-subtle", "rgba(0, 0, 0, 0.1)", "rgba(255, 255, 255, 0.1)"));
+    const accentForeground = inputColor("--accent-foreground", fallbackColor("--text-on-accent", "#ffffff"));
+    const firstSeries = inputColor("--viz-series-1", fallbackColor("--accent-border", "#339cff"));
+    const fallbackSeries = [firstSeries, ...nativeVisualizationSeries(formatHex(firstSeries) ?? (dark ? "#83c3ff" : "#339cff"), resolvedTheme)];
+    const charts = Array.from({ length: 12 }, (_, index) => overrideColor(`--mermaid-chart-color-${index + 1}`,
+      inputColor(`--viz-series-${index % 6 + 1}`, fallbackSeries[index % 6])));
+    const accentBorder = overrideColor("--mermaid-node-border-color", charts[0]);
+    const nodeColor = overrideColor("--mermaid-node-color", accent);
+    const secondSeries = charts[1] ?? accentBorder;
+    const explicit = chatTheme === undefined ? undefined : mermaidChatPalettes[chatTheme === "default" ? "blue" : chatTheme][resolvedTheme];
+    const palette: { node: string; decision: string; text: string; line: string; label?: string; labelBorder?: string } = explicit ?? { node: nodeColor, decision: surface, text: accentForeground, line: accentBorder };
+    return {
+      fontFamily: variables?.["--font-sans"]?.trim() || getComputedStyle(document.body).fontFamily || "sans-serif",
+      fontSize: variables?.["--font-size-base"]?.trim() || style.getPropertyValue("--font-ui-size").trim() || "14px",
+      background: "transparent", surfaceColor: surface,
+      primaryColor: nodeColor, primaryTextColor: foreground, primaryBorderColor: accentBorder,
+      secondaryColor: secondary, secondaryTextColor: foreground, secondaryBorderColor: secondSeries,
+      tertiaryColor: secondary, tertiaryTextColor: foreground, tertiaryBorderColor: border,
+      textColor: foreground, titleColor: foreground, lineColor: muted, arrowheadColor: muted,
+      mainBkg: nodeColor, nodeBkg: nodeColor, nodeBorder: accentBorder, nodeTextColor: foreground,
+      clusterBkg: secondary, clusterBorder: border, edgeLabelBackground: surface,
+      flowchartNodeColor: overrideColor("--mermaid-node-color", palette.node),
+      flowchartNodeBorderColor: overrideColor("--mermaid-node-border-color", dark ? "rgba(255, 255, 255, 0.1)" : "rgba(0, 0, 0, 0.1)"),
+      flowchartTextColor: palette.text, flowchartDecisionColor: palette.decision,
+      flowchartLineColor: overrideColor("--mermaid-node-border-color", palette.line),
+      flowchartEdgeLabelColor: palette.label ?? palette.decision,
+      flowchartEdgeLabelBorderColor: overrideColor("--mermaid-node-border-color", palette.labelBorder ?? palette.line),
+      actorBkg: nodeColor, actorBorder: accentBorder, actorTextColor: foreground, actorLineColor: muted,
+      signalColor: muted, signalTextColor: foreground, labelBoxBkgColor: surface, labelBoxBorderColor: border,
+      labelTextColor: foreground, loopTextColor: foreground, noteBkgColor: secondary, noteBorderColor: secondSeries, noteTextColor: foreground,
+      sectionBkgColor: secondary, sectionBkgColor2: nodeColor, taskBkgColor: nodeColor, taskBorderColor: accentBorder,
+      activeTaskBkgColor: nodeColor, activeTaskBorderColor: accentBorder, doneTaskBkgColor: secondary, doneTaskBorderColor: border,
+      critBkgColor: secondary, critBorderColor: secondSeries, taskTextColor: foreground, taskTextOutsideColor: foreground,
+      pieTitleTextColor: foreground, pieSectionTextColor: foreground, pieLegendTextColor: foreground,
+      pieStrokeColor: surface, pieStrokeWidth: "2px", pieOuterStrokeColor: surface, pieOuterStrokeWidth: "2px",
+      quadrant1TextFill: foreground, quadrant2TextFill: foreground, quadrant3TextFill: foreground, quadrant4TextFill: foreground,
+      quadrantPointTextFill: foreground, quadrantXAxisTextFill: foreground, quadrantYAxisTextFill: foreground, quadrantTitleFill: foreground,
+      ...Object.fromEntries(charts.map((value, index) => [`cScale${index}`, value])),
+      ...Object.fromEntries(charts.slice(0, 8).map((value, index) => [`fillType${index}`, value])),
+      ...Object.fromEntries(charts.map((value, index) => [`pie${index + 1}`, value])),
+      ...Object.fromEntries(charts.slice(0, 8).map((value, index) => [`git${index}`, value])),
+    };
+  } finally { measuring.remove(); }
+}
+
+const mermaidFlowchartCss = (theme: MermaidThemeVariables) => `
+.node text { font-size:14px; font-weight:600; letter-spacing:normal; fill:${theme.flowchartTextColor}; }
+.edgeLabels text { font-size:13px; font-weight:600; letter-spacing:-0.08px; fill:${theme.flowchartTextColor}; }
+.node tspan[font-weight="normal"], .edgeLabels tspan[font-weight="normal"] { font-weight:600; }
+.edgeLabel .label rect { opacity:1; rx:13px; ry:13px; fill:${theme.flowchartEdgeLabelColor}; stroke:${theme.flowchartEdgeLabelBorderColor}; stroke-width:1px; }
+.node rect, .node circle, .node ellipse, .node polygon, .node path { fill:${theme.flowchartNodeColor}; stroke:${theme.flowchartNodeBorderColor}; stroke-width:1px; }
+.node rect { rx:16px; ry:16px; }
+.mermaid-decision .label-container { fill:${theme.flowchartDecisionColor}; stroke:${theme.flowchartLineColor}; stroke-dasharray:2 2; }
+.edgePaths .flowchart-link { stroke:${theme.lineColor ?? theme.flowchartLineColor}; stroke-width:1px; stroke-linecap:round; stroke-linejoin:round; }
+.marker { fill:${theme.lineColor ?? theme.flowchartLineColor}; stroke:${theme.lineColor ?? theme.flowchartLineColor}; }
+`;
+
+function mermaidShadowLayout(definition: MermaidLayout): MermaidLayout {
+  return { ...definition, loader: async () => {
+    const layout = await definition.loader();
+    return { render: async (data, svg, helpers, options) => {
+      const element = svg.node();
+      if (!element?.parentElement) throw new Error("Missing Mermaid render container");
+      const host = element.ownerDocument.createElement("div");
+      element.parentElement.append(host);
+      const shadow = host.attachShadow({ mode: "open" });
+      shadow.append(element);
+      try {
+        await layout.render(data, svg.selectAll(function () { return [this]; }), { ...helpers,
+          insertMarkers(...args: Parameters<typeof helpers.insertMarkers>) {
+            helpers.insertMarkers(...args);
+            for (const marker of element.querySelectorAll("marker")) host.append(marker.cloneNode(true));
+          },
+          insertEdge(...args: Parameters<typeof helpers.insertEdge>) {
+            const path = helpers.insertEdge(...args);
+            for (const marker of host.querySelectorAll("marker")) {
+              if (!shadow.getElementById(marker.id)) element.append(marker.cloneNode(true));
+            }
+            return path;
+          },
+        }, options);
+      } finally {
+        host.before(element);
+        host.remove();
+      }
+    } };
+  } };
+}
+
+function mermaidFlowchartLayout(elk: MermaidLayout): MermaidLayout {
+  return { ...elk, name: "chatgpt-flowchart", loader: async () => {
+    const layout = await elk.loader();
+    return { render: async (data, svg, helpers, options) => {
+      for (const node of data.nodes) {
+        if (node.isGroup) continue;
+        const shape = String(node.shape);
+        if (["diamond", "diam", "decision", "question"].includes(shape)) {
+          node.shape = "rect";
+          node.cssClasses = `${node.cssClasses ?? ""} mermaid-decision`;
+        }
+        if (["rect", "squareRect", "proc", "process", "rectangle", "rounded", "roundedRect", "event"].includes(String(node.shape))) {
+          node.shape = "rect";
+          node.padding = 16;
+          node.labelPaddingX = 36;
+          node.height = Math.max(node.height ?? 0, 60);
+        }
+      }
+      await layout.render(data, svg, { ...helpers,
+        insertEdge(...args: Parameters<typeof helpers.insertEdge>) {
+          const edge = args[1];
+          const points: { x: number; y: number }[] = edge.points ?? [];
+          const adjusted = points.map(point => ({ ...point }));
+          for (const [index, neighbor, arrow] of [[0, 1, edge.arrowTypeStart], [points.length - 1, points.length - 2, edge.arrowTypeEnd]] as const) {
+            const endpoint = points[index], next = points[neighbor];
+            if (arrow !== "arrow_point" || !endpoint || !next) continue;
+            const x = next.x - endpoint.x, y = next.y - endpoint.y, distance = Math.hypot(x, y);
+            if (!distance) continue;
+            const inset = Math.min(8, Math.max(0, distance / 2 - 4));
+            adjusted[index] = { x: endpoint.x + x / distance * inset, y: endpoint.y + y / distance * inset };
+          }
+          args[1] = { ...edge, points: adjusted };
+          return helpers.insertEdge(...args);
+        },
+        async insertEdgeLabel(...args: Parameters<typeof helpers.insertEdgeLabel>) {
+          const label = await helpers.insertEdgeLabel(...args);
+          const background = label.querySelector<SVGRectElement>("rect.background"), text = label.querySelector<SVGTextElement>("text");
+          if (args[1].label && background && text) {
+            const box = text.getBBox(), height = Math.max(26, box.height + 8), inset = (height - box.height) / 2;
+            background.setAttribute("x", String(box.x - 12));
+            background.setAttribute("y", String(box.y - inset));
+            background.setAttribute("width", String(box.width + 24));
+            background.setAttribute("height", String(height));
+            background.style.removeProperty("stroke");
+            const bounds = label.getBBox();
+            args[1].width = bounds.width;
+            args[1].height = bounds.height;
+            label.parentElement?.setAttribute("transform", `translate(${-bounds.x - bounds.width / 2},${-bounds.y - bounds.height / 2})`);
+          }
+          return label;
+        },
+      }, options);
+      const diagonal = 4.5 / Math.SQRT2, offset = 4 - diagonal;
+      svg.selectAll('marker[id$="-pointEnd"], marker[id*="-pointEnd_"], marker[id$="-pointStart"], marker[id*="-pointStart_"]')
+        .attr("viewBox", "-5 -5 10 10").attr("markerWidth", 10).attr("markerHeight", 10).attr("refX", 0).attr("refY", 0)
+        .selectAll("path").style("fill", "none").style("stroke-width", "1").style("stroke-dasharray", "none").style("stroke-linecap", "round").style("stroke-linejoin", "round");
+      svg.selectAll('marker[id$="-pointEnd"] path, marker[id*="-pointEnd_"] path').attr("d", `M 0 0 L 4 0 M ${offset} ${-diagonal} L 4 0 L ${offset} ${diagonal}`);
+      svg.selectAll('marker[id$="-pointStart"] path, marker[id*="-pointStart_"] path').attr("d", `M 0 0 L -4 0 M ${-offset} ${-diagonal} L -4 0 L ${-offset} ${diagonal}`);
+    } };
+  } };
+}
+
+const mermaidLayoutLoads = new WeakMap<MermaidEngine, Promise<void>>();
+let mermaidRenderQueue: Promise<unknown> = Promise.resolve();
+const mermaidRenderCache = new Map<string, { source: string; promise: Promise<string | null> }>();
+
+async function loadMermaidLayouts(engine: MermaidEngine) {
+  let loading = mermaidLayoutLoads.get(engine);
+  if (!loading) {
+    loading = import("@mermaid-js/layout-elk").then(({ default: layouts }) => {
+      const elk = layouts.find(layout => layout.name === "elk");
+      if (!elk) throw new Error("Missing Mermaid ELK layout");
+      engine.registerLayoutLoaders([...layouts, mermaidFlowchartLayout(elk)].map(mermaidShadowLayout));
+    });
+    mermaidLayoutLoads.set(engine, loading);
+  }
+  await loading;
+}
+
+function sanitizeMermaidThemeCss(css: string): string {
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(css);
+  const rules: string[] = [];
+  for (const rule of sheet.cssRules) {
+    if (!(rule instanceof CSSStyleRule) || !/^\.node\.[\w-]+ (rect|circle|ellipse|polygon|path|text|tspan)$/.test(rule.selectorText)) continue;
+    const declarations = ["fill", "stroke"].flatMap(property => {
+      const value = rule.style.getPropertyValue(property);
+      return /^(?:#[a-f\d]{3,8}|rgba?\([\d.%, /]+\))$/i.test(value) ? [`${property}:${value}`] : [];
+    });
+    if (declarations.length) rules.push(`${rule.selectorText}{${declarations.join(";")}}`);
+  }
+  return rules.join("\n");
+}
+
+function sanitizeMermaidSource(source: string): string | null {
+  let securityOverride = false;
+  const cleaned = source.replace(/%%\{[\s\S]*?\}%%/g, directive => {
+    if (/["']?securityLevel["']?\s*:/i.test(directive)) { securityOverride = true; return ""; }
+    const match = directive.match(/^%%\{\s*(?:init|initialize)\s*:\s*(\{[\s\S]*\})\s*\}%%$/i);
+    if (!match) return "";
+    try {
+      const init = JSON.parse(match[1].replaceAll("'", '"'));
+      if (!init || typeof init !== "object" || Array.isArray(init) || Object.keys(init).some(key => !["theme", "themeCSS", "themeVariables"].includes(key))
+        || init.theme !== undefined && init.theme !== "base" || init.themeCSS !== undefined && typeof init.themeCSS !== "string") return "";
+      const variables = init.themeVariables;
+      if (variables !== undefined && (!variables || typeof variables !== "object" || Array.isArray(variables)
+        || Object.keys(variables).some(key => key !== "sequenceNumberColor"))) return "";
+      const sequenceNumberColor = variables?.sequenceNumberColor;
+      if (variables !== undefined && (typeof sequenceNumberColor !== "string" || !/^#(?:[a-f0-9]{3}|(?:[a-f0-9]{2}){2,4})$/i.test(sequenceNumberColor))) return "";
+      const themeCSS = typeof init.themeCSS === "string" ? sanitizeMermaidThemeCss(init.themeCSS) : "";
+      if (!sequenceNumberColor && !themeCSS) return "";
+      return `%%{init: ${JSON.stringify({ theme: "base", ...(sequenceNumberColor ? { themeVariables: { sequenceNumberColor } } : {}), ...(themeCSS ? { themeCSS } : {}) })}}%%`;
+    } catch { return ""; }
+  }).replace(/^\s*click\s+.*$/gim, "").trim();
+  return securityOverride || !cleaned ? null : cleaned;
+}
+
+async function renderMermaidInStaging(engine: MermaidEngine, diagramId: string, source: string): Promise<string> {
+  const staging = document.createElement("div");
+  staging.inert = true;
+  staging.setAttribute("aria-hidden", "true");
+  staging.setAttribute("data-mermaid-render-staging", diagramId);
+  Object.assign(staging.style, { position: "fixed", inset: "0", visibility: "hidden" });
+  document.body.append(staging);
+  const detached = new Set<Element>();
+  const recordRemoved = (records: MutationRecord[]) => {
+    for (const record of records) for (const node of record.removedNodes) if (node instanceof Element) detached.add(node);
+  };
+  const observer = new MutationObserver(recordRemoved);
+  observer.observe(staging, { childList: true });
+  try {
+    await new Promise<void>(resolve => {
+      const frame = requestAnimationFrame(() => { clearTimeout(fallback); setTimeout(resolve, 0); });
+      const fallback = setTimeout(() => { cancelAnimationFrame(frame); resolve(); }, 50);
+    });
+    const id = document.getElementById(diagramId) ? `${diagramId}-${crypto.randomUUID()}` : diagramId;
+    const result = await engine.render(id, source, staging);
+    if (!result.svg) throw new Error("Invalid Mermaid SVG output");
+    return result.svg;
+  } finally {
+    recordRemoved(observer.takeRecords());
+    observer.disconnect();
+    staging.remove();
+    detached.add(staging);
+    for (const element of detached) {
+      for (const child of element.querySelectorAll("*")) child.replaceChildren();
+      element.replaceChildren();
+    }
+  }
+}
+
+function healMermaidSource(source: string, error: unknown) {
+  let healed = source;
+  const location = (error as { hash?: { token?: string; loc?: { last_line?: number; last_column?: number } } })?.hash;
+  if (location?.token === "CALLBACKNAME" && location.loc && Number.isInteger(location.loc.last_line) && Number.isInteger(location.loc.last_column)) {
+    const uncommented = source.replace(/\r\n?/g, "\n").replace(/^\s*%%(?!{)[^\n]+\n?/gm, "").trimStart();
+    if (/^(?:flowchart|graph)\b/i.test(uncommented) && !uncommented.includes("%%{")) {
+      const lines = uncommented.split("\n"), lineIndex = location.loc.last_line! - 1, column = location.loc.last_column!;
+      const line = lines[lineIndex];
+      if (line && lineIndex >= 0 && column >= 0) {
+        lines[lineIndex] = line.slice(0, column) + line.slice(column).replace(/^call[\t ]+(?=[-=]|<[=-])/, "call");
+        if (lines[lineIndex] !== line) healed = lines.join("\n");
+      }
+    }
+  }
+  if (!/^\s*(?:flowchart|graph)\b/im.test(healed) || !/[()|]/.test(healed)) return healed;
+  const quote = (match: string, id: string, label: string, open: string, close: string) => {
+    if (!/[()|]/.test(label)) return match;
+    const leading = label.match(/^\s*/)?.[0] ?? "", trailing = label.match(/\s*$/)?.[0] ?? "";
+    const text = label.slice(leading.length, label.length - trailing.length);
+    if (!text || text.startsWith('"') && text.endsWith('"')) return match;
+    return `${id}${open}${leading}"${text.replaceAll('"', '\\"')}"${trailing}${close}`;
+  };
+  return healed.replace(/(\b[A-Za-z0-9_][A-Za-z0-9_.:-]*)\[([^\]\n]*)\]/g, (match, id, label) => quote(match, id, label, "[", "]"))
+    .replace(/(\b[A-Za-z0-9_][A-Za-z0-9_.:-]*)\{([^}\n]*)\}/g, (match, id, label) => quote(match, id, label, "{", "}"));
+}
+
+function styleMermaidSvg(raw: string, source: string, theme: MermaidThemeVariables, resolvedTheme: ResolvedTheme, diagramId: string): string | null {
+  const sanitized = sanitizeMermaidSvg(raw);
+  if (!sanitized) return null;
+  const svg = new DOMParser().parseFromString(sanitized, "image/svg+xml").documentElement as unknown as SVGSVGElement;
+  const css = document.defaultView?.CSS;
+  if (resolvedTheme === "dark" && css) {
+    for (const shape of svg.querySelectorAll<SVGElement>('.node > .label-container[style*="fill"], .node > .label-container.outer-path > path[style*="fill"], .pele-node > :is(rect, circle, ellipse, polygon, path)[style*="fill"], .pele-node > g > path[style*="fill"]')) {
+      const fill = shape.style.getPropertyValue("fill");
+      if (!css.supports("color", fill)) continue;
+      if (fill.trim().toLowerCase() !== "transparent") shape.style.setProperty("fill", `color-mix(in oklab, ${fill} 22%, ${theme.surfaceColor})`, "important");
+      shape.closest(".node, .pele-node")?.querySelectorAll<SVGElement>("text, tspan").forEach(text => {
+        text.style.setProperty("fill", theme.textColor, "important");
+      });
+    }
+  }
+  if (source.includes(":::") || /\bclass\s/.test(source)) {
+    const known = new Set<string>();
+    for (const node of svg.querySelectorAll(".node, .pele-node")) {
+      for (const name of node.classList) if (Object.hasOwn(mermaidNodeClassPalettes, name)) known.add(name);
+    }
+    if (known.size) {
+      svg.id ||= diagramId;
+      const style = document.createElementNS("http://www.w3.org/2000/svg", "style");
+      style.textContent = [...known].map(name => {
+        const [fill, stroke, text] = mermaidNodeClassPalettes[name][resolvedTheme === "dark" ? 1 : 0];
+        const selector = `#${CSS.escape(svg.id)} :is(.node,.pele-node).${name}`;
+        return `${selector} :is(rect,circle,ellipse,polygon,path):where(:not(.label *)) {fill:${fill};stroke:${stroke}}\n${selector} [fill="none"]:where(:not(.label *)) {fill:none}\n${selector} [stroke="none"]:where(:not(.label *)) {stroke:none}\n${selector} :where(text,.label,.nodeLabel) {fill:${text};color:${text}}`;
+      }).join("\n");
+      svg.prepend(style);
+    }
+  }
+  return new XMLSerializer().serializeToString(svg);
+}
+
+/** TRyd.g serializes configuration and rendering together, and recovers the FIFO after errors. */
+export function renderMermaidDiagram(engine: MermaidEngine, { source, diagramId, theme, resolvedTheme }: {
+  source: string; diagramId: string; theme: MermaidThemeVariables; resolvedTheme: ResolvedTheme;
+}): Promise<string | null> {
+  const sanitizedSource = sanitizeMermaidSource(source);
+  if (!sanitizedSource) return Promise.resolve(null);
+  const key = `${diagramId}:${resolvedTheme}:${JSON.stringify(theme)}`;
+  const cached = mermaidRenderCache.get(key);
+  if (cached?.source === sanitizedSource) return cached.promise;
+  const task = async () => {
+    await loadMermaidLayouts(engine);
+    const first = sanitizedSource.split("\n").find(line => line.trim() && !line.trim().startsWith("%%"))?.trim() ?? "";
+    const flowchart = /^(?:flowchart|graph)\b/i.test(first);
+    const natural = { useMaxWidth: false };
+    engine.initialize({ startOnLoad: false, securityLevel: "strict", suppressErrorRendering: true, theme: "base", darkMode: resolvedTheme === "dark",
+      themeVariables: theme, fontFamily: theme.fontFamily, htmlLabels: false, layout: flowchart ? "chatgpt-flowchart" : "elk",
+      ...(flowchart ? { themeCSS: mermaidFlowchartCss(theme) } : {}), flowchart: { ...natural, htmlLabels: false },
+      sequence: natural, gantt: natural, journey: natural, class: natural, state: natural, er: natural, pie: natural,
+      quadrantChart: natural, xyChart: natural, requirement: natural, mindmap: natural, kanban: natural, timeline: natural,
+      gitGraph: natural, c4: natural, sankey: natural, block: natural, packet: natural, architecture: natural, radar: natural,
+    });
+    let result: string;
+    try { result = await renderMermaidInStaging(engine, diagramId, sanitizedSource); }
+    catch (error) {
+      const healed = healMermaidSource(sanitizedSource, error);
+      if (healed === sanitizedSource) throw error;
+      result = await renderMermaidInStaging(engine, `${diagramId}-healed`, healed);
+    }
+    return styleMermaidSvg(result, sanitizedSource, theme, resolvedTheme, diagramId);
+  };
+  const rendering = mermaidRenderQueue.then(task);
+  mermaidRenderQueue = rendering.then(() => undefined, () => undefined);
+  const promise = rendering.catch(() => null);
+  mermaidRenderCache.delete(key);
+  mermaidRenderCache.set(key, { source: sanitizedSource, promise });
+  while (mermaidRenderCache.size > 50) mermaidRenderCache.delete(mermaidRenderCache.keys().next().value!);
+  return promise;
+}
+
+function mermaidSvgDimensions(svg: SVGSVGElement | null): ImageDimensions | null {
+  const box = svg?.getAttribute("viewBox")?.trim().split(/[\s,]+/).map(Number);
+  if (!box || box.length !== 4 || !box.every(Number.isFinite) || box[2] <= 0 || box[3] <= 0) return null;
+  return { width: box[2], height: box[3] };
+}
+
+function mermaidSvgSnapshot(svg: SVGSVGElement | null) {
+  const size = mermaidSvgDimensions(svg);
+  if (!svg || !size) return null;
+  const clone = svg.cloneNode(true) as SVGSVGElement;
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  clone.setAttribute("width", String(size.width));
+  clone.setAttribute("height", String(size.height));
+  Object.assign(clone.style, { width: `${size.width}px`, height: `${size.height}px`, maxWidth: "none", maxHeight: "none" });
+  const markup = new XMLSerializer().serializeToString(clone);
+  return { ...size, markup, src: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(markup)}` };
+}
+
+/** M31G.I captures natural viewBox dimensions at 2x, with the current surface behind transparency. */
+export async function captureMermaidPng(svg: SVGSVGElement | null, backgroundColor?: string): Promise<Blob | null> {
+  try {
+    await document.fonts?.ready;
+    const snapshot = mermaidSvgSnapshot(svg);
+    if (!snapshot) return null;
+    const image = new Image();
+    image.src = snapshot.src;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.ceil(2 * image.naturalWidth));
+    canvas.height = Math.max(1, Math.ceil(2 * image.naturalHeight));
+    const context = canvas.getContext("2d");
+    if (!context) return null;
+    const measuring = document.createElement("span");
+    measuring.style.display = "none";
+    measuring.style.backgroundColor = backgroundColor || getComputedStyle(document.documentElement).getPropertyValue("--surface-base").trim() || getComputedStyle(document.body).backgroundColor;
+    document.body.append(measuring);
+    try { context.fillStyle = getComputedStyle(measuring).backgroundColor; }
+    finally { measuring.remove(); }
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const data = canvas.toDataURL("image/png");
+    const bytes = Uint8Array.from(atob(data.slice(data.indexOf(",") + 1)), character => character.charCodeAt(0));
+    return new Blob([bytes], { type: "image/png" });
+  } catch { return null; }
+}
+
+function MermaidPreview({ svg, triggerRef, onClose, onDownload }: {
+  svg: string; triggerRef: React.RefObject<HTMLButtonElement>; onClose: () => void; onDownload: (svg: SVGSVGElement | null) => Promise<boolean>;
+}) {
+  const { t, locale } = useI18n();
+  const layout = useImageViewWindowLayout();
+  const dialogRef = useFocusTrap(true, triggerRef);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
+  const [viewportSize, setViewportSize] = useState<ImageDimensions | null>(null);
+  const size = useMemo(() => {
+    const parsed = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement as unknown as SVGSVGElement;
+    return mermaidSvgDimensions(parsed);
+  }, [svg]);
+  const [customZoom, setCustomZoom] = useState<number | null>(null);
+  const fitZoom = computeFitZoomPercent(size, viewportSize), zoom = customZoom ?? fitZoom, ramp = computeZoomRamp(fitZoom);
+  const minimum = ramp[0], maximum = ramp[ramp.length - 1];
+  const pointer = useRef<{ clientX: number; clientY: number } | null>(null);
+  const pointers = useRef(new Map<number, { clientX: number; clientY: number }>());
+  const pan = useRef<{ pointerId: number; clientX: number; clientY: number; scrollLeft: number; scrollTop: number } | null>(null);
+  const pinch = useRef<{ distance: number; percent: number } | null>(null);
+  useEscapeKey(onClose, true, dialogRef);
+  useEffect(retainImagePreviewContext, []);
+  useEffect(() => {
+    if (!viewport) return;
+    const measure = () => {
+      const bounds = viewport.getBoundingClientRect(), scale = (viewport as HTMLDivElement & { currentCSSZoom?: number }).currentCSSZoom || 1;
+      setViewportSize({ width: bounds.width / scale, height: bounds.height / scale });
+    };
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    measure();
+    return () => observer.disconnect();
+  }, [viewport]);
+  const zoomAt = (percent: number, point?: { clientX: number; clientY: number }) => {
+    const content = contentRef.current;
+    if (!viewport || !content) { setCustomZoom(percent); return; }
+    const bounds = viewport.getBoundingClientRect(), before = content.getBoundingClientRect();
+    const anchor = point ?? { clientX: bounds.left + bounds.width / 2, clientY: bounds.top + bounds.height / 2 };
+    const unit = (value: number) => Math.max(0, Math.min(1, value));
+    const x = before.width ? unit((anchor.clientX - before.left) / before.width) : .5;
+    const y = before.height ? unit((anchor.clientY - before.top) / before.height) : .5;
+    flushSync(() => setCustomZoom(percent));
+    if (!viewport.isConnected || !content.isConnected) return;
+    const after = content.getBoundingClientRect();
+    const windowZoom = (viewport as HTMLDivElement & { currentCSSZoom?: number }).currentCSSZoom || 1;
+    viewport.scrollLeft += (after.left + after.width * x - anchor.clientX) / windowZoom;
+    viewport.scrollTop += (after.top + after.height * y - anchor.clientY) / windowZoom;
+  };
+  const stepZoom = (delta: number) => {
+    if (zoom === null) return;
+    const next = delta > 0 ? ramp.find(value => value > zoom) ?? maximum : [...ramp].reverse().find(value => value < zoom) ?? minimum;
+    zoomAt(next);
+  };
+  const resetZoom = () => {
+    setCustomZoom(null);
+    if (viewport) { viewport.scrollLeft = 0; viewport.scrollTop = 0; }
+  };
+  const zoomCommand = (command: ImagePreviewZoomCommand) => {
+    if (command.type === "step-zoom") stepZoom(command.delta);
+    else resetZoom();
+  };
+  const commandRef = useRef(zoomCommand);
+  commandRef.current = zoomCommand;
+  useEffect(() => registerImagePreviewZoomHandler(command => commandRef.current(command)), []);
+  useEffect(() => {
+    if (!viewport || zoom === null) return;
+    const wheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaMode === 2 ? event.deltaY * 800 : event.deltaY;
+      const next = Math.max(minimum, Math.min(maximum, zoom * Math.exp(-delta / 200)));
+      if (next !== zoom) zoomAt(next, wheelZoomPoint(event, pointer.current, viewport.getBoundingClientRect()));
+    };
+    viewport.addEventListener("wheel", wheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", wheel);
+  });
+  const releasePointer = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType !== "touch") return;
+    pointers.current.delete(event.pointerId);
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+    if (!pointers.current.size) { pan.current = null; pinch.current = null; return; }
+    const remaining = pointers.current.entries().next().value;
+    if (pointers.current.size === 1 && remaining) {
+      const [pointerId, point] = remaining;
+      pan.current = viewport ? { pointerId, ...point, scrollLeft: viewport.scrollLeft, scrollTop: viewport.scrollTop } : null;
+      pinch.current = null;
+      return;
+    }
+    pan.current = null;
+    const pair = pinchPoints(pointers.current);
+    pinch.current = pair && zoom !== null ? { distance: pair.distance, percent: zoom } : null;
+  };
+  return createPortal(<div ref={dialogRef} role="dialog" aria-modal="true" aria-label={t("图表预览")} tabIndex={-1}
+    className="mc-image-view-dialog md-mermaid-preview" data-presentation="classic" data-markdown-copy="exclude"
+    data-windows-electron={layout.windowsElectron || undefined} style={{ "--codex-window-zoom": layout.windowZoom } as React.CSSProperties}
+    onClick={event => event.stopPropagation()} onAuxClick={event => event.stopPropagation()}
+    onPointerDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="mc-image-view-dialog-frame" data-right-window-controls={layout.rightWindowControls || undefined}
+      onPointerDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+      <div className="mc-image-view-dialog-actions">
+        <Tip content={t("下载图像")}><button type="button" className="mc-image-view-dialog-control" aria-label={t("下载图像")}
+          onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
+          onClick={event => { event.stopPropagation(); void onDownload(contentRef.current?.querySelector("svg") ?? null); }}><ImageViewDownloadIcon size={16} /></button></Tip>
+        <button type="button" className="mc-image-view-dialog-control" aria-label={t("关闭图表预览")}
+          onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}
+          onClick={event => { event.stopPropagation(); onClose(); }}><ImageViewCloseIcon size={18} /></button>
+      </div>
+      <div className="md-mermaid-preview-card">
+        <div ref={setViewport} className="mc-image-view-dialog-viewport" data-testid="mermaid-preview-viewport"
+          onPointerDownCapture={event => {
+            pointer.current = { clientX: event.clientX, clientY: event.clientY };
+            if (event.pointerType !== "touch") return;
+            event.currentTarget.setPointerCapture?.(event.pointerId);
+            pointers.current.set(event.pointerId, pointer.current);
+            if (pointers.current.size === 1 && viewport) { pan.current = { pointerId: event.pointerId, ...pointer.current, scrollLeft: viewport.scrollLeft, scrollTop: viewport.scrollTop }; return; }
+            pan.current = null;
+            const pair = pinchPoints(pointers.current);
+            pinch.current = pair && zoom !== null ? { distance: pair.distance, percent: zoom } : null;
+          }}
+          onPointerMoveCapture={event => {
+            pointer.current = { clientX: event.clientX, clientY: event.clientY };
+            if (event.pointerType !== "touch" || !pointers.current.has(event.pointerId)) return;
+            pointers.current.set(event.pointerId, pointer.current);
+            if (pointers.current.size > 1) {
+              event.preventDefault(); event.stopPropagation(); pan.current = null;
+              const pair = pinchPoints(pointers.current), start = pinch.current;
+              if (pair && start) zoomAt(Math.max(minimum, Math.min(maximum, start.percent * pair.distance / start.distance)), pair);
+            } else if (viewport && pan.current?.pointerId === event.pointerId) {
+              event.preventDefault(); event.stopPropagation();
+              viewport.scrollLeft = pan.current.scrollLeft - (event.clientX - pan.current.clientX);
+              viewport.scrollTop = pan.current.scrollTop - (event.clientY - pan.current.clientY);
+            }
+          }} onPointerUpCapture={releasePointer} onPointerCancelCapture={releasePointer}>
+          <div ref={contentRef} className="md-mermaid-preview-svg" data-zoom-percent={zoom ?? undefined}
+            style={size && zoom !== null ? { width: size.width * zoom / 100, height: size.height * zoom / 100 } : undefined}
+            dangerouslySetInnerHTML={{ __html: svg }} />
+        </div>
+      </div>
+      <div className="mc-image-view-dialog-bottom"><div className="mc-image-view-dialog-zoom">
+        <button type="button" className="mc-image-view-dialog-zoom-button" aria-label={t("缩小图像")}
+          disabled={zoom === null || zoom <= minimum} onClick={() => stepZoom(-1)}><ImageViewMinusIcon size={16} /></button>
+        <div className="mc-image-view-dialog-zoom-value"><span>
+          {zoom === null ? null : new Intl.NumberFormat(locale, { style: "percent", maximumFractionDigits: 0 }).format(zoom / 100)}</span></div>
+        <button type="button" className="mc-image-view-dialog-zoom-button" aria-label={t("放大图像")}
+          disabled={zoom === null || zoom >= maximum} onClick={() => stepZoom(1)}><ImageViewPlusIcon size={16} /></button>
+      </div></div>
+    </div>
+  </div>, document.body);
+}
+
+const MermaidBlock = ({ chart, resolvedTheme, isCodeFenceOpen = false, allowWideBlocks = false }: {
+  chart: string; resolvedTheme: ResolvedTheme; isCodeFenceOpen?: boolean; allowWideBlocks?: boolean;
+}) => {
+  const { t } = useI18n();
+  const appearance = useAppStore(state => state.appearanceThemes[resolvedTheme]);
+  const colors = useAppStore(state => state.appearanceColors[resolvedTheme]);
+  const textScale = useAppStore(state => state.textScale);
+  const pointerCursors = useAppStore(state => state.pointerCursors);
+  const reactId = useId(), renderId = `md-mermaid-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
+  const ref = useRef<HTMLDivElement>(null), optionsRef = useRef<HTMLButtonElement>(null), expandRef = useRef<HTMLButtonElement>(null);
+  const [outcome, setOutcome] = useState<{ source: string; svg: string | null; background: string } | null>(null);
+  const [menu, setMenu] = useState(false), [preview, setPreview] = useState<string | null>(null);
+  const source = chart.trim();
+  const settled = !isCodeFenceOpen && outcome?.source === source;
+  const svg = settled ? outcome.svg : null;
+  const displayedSvg = useMemo(() => {
+    if (!svg) return "";
+    const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+    const element = doc.documentElement as unknown as SVGSVGElement;
+    element.setAttribute("role", "img");
+    element.setAttribute("aria-label", t("Mermaid 图表"));
+    element.setAttribute("dir", "ltr");
+    const size = mermaidSvgDimensions(element);
+    if (size) Object.assign(element.style, { width: `${size.width}px`, maxWidth: "100%", height: "auto" });
+    return new XMLSerializer().serializeToString(element);
+  }, [svg, t]);
   useEffect(() => {
     let cancelled = false;
-    setSvg("");
-    setError("");
-
-    import("mermaid")
-      .then(async (module) => {
-        const mermaid = module.default;
-      const rootStyle = getComputedStyle(document.documentElement);
-      // Mermaid's color parser does not accept the OKLCH tokens used by the UI.
-      const tokenColor = (name: string, fallbackLight: string, fallbackDark: string) =>
-        formatHex(rootStyle.getPropertyValue(name).trim()
-          || (resolvedTheme === "light" ? fallbackLight : fallbackDark));
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: "strict",
-        htmlLabels: false,
-        fontFamily: getComputedStyle(document.body).fontFamily,
-        theme: resolvedTheme === "light" ? "default" : "dark",
-        flowchart: { htmlLabels: false },
-        themeVariables: {
-          fontFamily: getComputedStyle(document.body).fontFamily,
-          textColor: tokenColor("--text-primary", "#111827", "#f3f4f6"),
-          primaryTextColor: tokenColor("--text-primary", "#111827", "#f3f4f6"),
-          lineColor: tokenColor("--text-secondary", "#4b5563", "#d1d5db"),
-        },
-      });
-        const rendered = await mermaid.render(renderId, chart);
-        const safeSvg = sanitizeMermaidSvg(rendered.svg);
-        if (!cancelled) {
-          if (safeSvg) setSvg(safeSvg);
-          else setError(t("无法安全呈现 Mermaid 图表。"));
-        }
-      })
-      .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof Error ? err.message : t("无法呈现 Mermaid 图表。"));
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [chart, renderId, resolvedTheme, t]);
-
-  if (error) {
-    return (
-      <div className="space-y-2">
-        <div className="text-[var(--text-xs)] text-[var(--state-warning)] px-3 py-2 bg-[var(--surface-soft)] border border-[var(--border-subtle)] rounded-[var(--radius-sm,6px)]">
-          {t("Mermaid 呈现失败，已显示源代码。")}
-        </div>
-        <PlainCodeBlock text={chart} />
-      </div>
-    );
-  }
-
-  if (!svg) {
-    return <PlainCodeBlock text={chart} />;
-  }
-
-  return (
-    <div
-      className="md-mermaid"
-      data-testid="md-mermaid"
-      role="region"
-      aria-label={t("Mermaid 图表，可上下和左右滚动")}
-      tabIndex={0}
-      dangerouslySetInnerHTML={{ __html: svg }}
-    />
-  );
+    setOutcome(null);
+    setPreview(null);
+    setMenu(false);
+    if (!isCodeFenceOpen) {
+      const native = resolveOrdinaryVisualizationAppearance({ variant: resolvedTheme, colors, selection: appearance, textScale, pointerCursors });
+      const variables = nativeVisualizationStyleVariables(native.appearance, { variant: "inline" });
+      const theme = mermaidThemeVariables(resolvedTheme, undefined, variables);
+      import("mermaid").then(module => renderMermaidDiagram(module.default, { source, diagramId: renderId, theme, resolvedTheme }))
+        .then(rendered => { if (!cancelled) setOutcome({ source, svg: rendered, background: theme.surfaceColor }); })
+        .catch(() => { if (!cancelled) setOutcome({ source, svg: null, background: theme.surfaceColor }); });
+    }
+    return () => { cancelled = true; };
+  }, [source, renderId, isCodeFenceOpen, resolvedTheme, appearance, colors, textScale, pointerCursors]);
+  const download = useCallback(async (element: SVGSVGElement | null) => {
+    try {
+      const png = await captureMermaidPng(element, outcome?.background);
+      if (!png) throw new Error("Preview is not ready for export");
+      return await saveBlobFile(png, "mermaid-diagram.png");
+    } catch { pushToast(t("无法下载预览"), "error"); return false; }
+  }, [t, outcome?.background]);
+  const expand = async () => {
+    try {
+      await document.fonts?.ready;
+      const snapshot = mermaidSvgSnapshot(ref.current?.querySelector(".md-mermaid-svg > svg") ?? null);
+      if (snapshot) setPreview(snapshot.markup);
+    } catch { pushToast(t("无法打开图表预览"), "error"); }
+  };
+  const toggleOptions = () => setMenu(previous => !previous);
+  return <div className={`md-mermaid-block${allowWideBlocks ? " md-mermaid-wide-block" : ""}`}
+    data-markdown-copy={isCodeFenceOpen ? "exclude" : "code-block"}
+    data-markdown-copy-text={isCodeFenceOpen ? undefined : `\`\`\`mermaid\n${chart}\n\`\`\``}
+    data-wide-markdown-block={allowWideBlocks ? "true" : undefined}>
+    <div ref={ref} className="md-mermaid" data-testid="md-mermaid" tabIndex={-1} dir="ltr">
+      {!settled ? isCodeFenceOpen
+        ? <div className="md-mermaid-streaming" data-mermaid-streaming role="status">{t("正在加载图表")}</div>
+        : <div className="md-mermaid-skeleton" aria-hidden="true" />
+        : svg ? <div className="md-mermaid-svg" dangerouslySetInnerHTML={{ __html: displayedSvg }} />
+          : <CodeBlockFrame text={chart} language="mermaid"><PlainCodeBlock text={chart} /></CodeBlockFrame>}
+      {settled && <div className="md-mermaid-controls" data-markdown-copy="exclude" data-visible={Boolean(menu || preview) || undefined}
+        onPointerDown={event => event.stopPropagation()}>
+        <Tip content={t("图表选项")} delayDuration={250}><button ref={optionsRef} type="button" className="md-mermaid-action"
+          aria-label={t("图表选项")} aria-haspopup="menu" aria-expanded={menu} data-state={menu ? "open" : "closed"}
+          onClick={toggleOptions} onKeyDown={event => { if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setMenu(true); } }}>
+          <span className="mc-visualization-icon-compact" aria-hidden="true"><MoreHorizontal size={16} aria-hidden="true" /></span>
+          <span className="mc-visualization-icon-leading" aria-hidden="true"><MoreHorizontal size={20} aria-hidden="true" /></span></button></Tip>
+        <Tip content={t("展开图表")} delayDuration={250}><button ref={expandRef} type="button" className="md-mermaid-action" aria-label={t("展开图表")}
+          aria-haspopup="dialog" aria-expanded={Boolean(preview)} onClick={() => void expand()}><VisualizationExpandIcon /></button></Tip>
+      </div>}
+    </div>
+    {menu && optionsRef.current && <ContextMenu anchor={optionsRef.current} returnFocusTo={optionsRef.current} position={{ x: 0, y: 0 }} side="bottom" align="end" focusFirst
+      ariaLabel={t("图表选项")} className="md-mermaid-menu" style={{ minWidth: 160 }} onClose={() => setMenu(false)} items={[
+        { label: t("复制为代码"), icon: <LatexShowSourceIcon />, onClick: () => { void copyText(chart, t("代码")); } },
+        { label: t("下载图像"), icon: <ImageViewDownloadIcon size={16} />, onClick: () => { void download(ref.current?.querySelector(".md-mermaid-svg > svg") ?? null); } },
+      ]} />}
+    {preview && <MermaidPreview svg={preview} triggerRef={expandRef} onClose={() => setPreview(null)} onDownload={download} />}
+  </div>;
 };
 
 // Hoisted component overrides: stable reference, no re-creation per render.
@@ -1500,17 +2740,49 @@ const MarkdownRenderContext = createContext<{
 } | null>(null);
 
 type MarkdownContainerPrefix = { quote: true } | { indentation: number };
-const markdownContainerSource = (source: string, node?: MarkdownHtmlNode, prefixes: MarkdownContainerPrefix[] = []): string => {
+const markdownContainerSource = (source: string, node?: MarkdownHtmlNode, prefixes: MarkdownContainerPrefix[] = [], trim = true): string => {
   const start = node?.position?.start.offset;
   const end = node?.position?.end.offset;
   if (start === undefined || end === undefined) return "";
-  return source.slice(start, end).split("\n").map((raw, index) => {
+  const normalized = source.slice(start, end).split("\n").map((raw, index) => {
     if (index === 0) return raw;
     let line = raw;
     for (const prefix of prefixes) line = "quote" in prefix ? line.replace(/^[\t ]*>[\t ]?/, "")
       : line.replace(new RegExp(`^[\\t ]{0,${prefix.indentation}}`), "");
     return line;
-  }).join("\n").trim();
+  }).join("\n");
+  return trim ? normalized.trim() : normalized;
+};
+
+const normalizeMarkdownCodeFences = () => (tree: MarkdownHtmlNode, file: { toString(): string }) => {
+  const source = file.toString();
+  const lastBlock = (node: MarkdownHtmlNode): MarkdownHtmlNode | undefined => {
+    for (let index = (node.children?.length ?? 0) - 1; index >= 0; index--) {
+      const child = node.children![index];
+      if (child.type !== "text" || child.value?.trim()) return child;
+    }
+    return undefined;
+  };
+  let tail = lastBlock(tree);
+  while (tail && ["blockquote", "ul", "ol", "li"].includes(tail.tagName ?? "")) tail = lastBlock(tail);
+  const visit = (node: MarkdownHtmlNode, prefixes: MarkdownContainerPrefix[]): void => {
+    if (node.tagName === "blockquote") prefixes = [...prefixes, { quote: true }];
+    if (node.tagName === "li" && node.position?.start.offset !== undefined) {
+      const marker = /^(?:[-+*]|\d+[.)])[\t ]+/.exec(source.slice(node.position.start.offset));
+      if (marker) prefixes = [...prefixes, { indentation: marker[0].length }];
+    }
+    if (node.tagName === "pre") {
+      const code = node.children?.find(child => child.tagName === "code");
+      if (code) {
+        const lines = markdownContainerSource(source, node, prefixes, false).split(/\r\n|\n|\r/);
+        const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[0] ?? "");
+        const closing = opening && lines.length > 1 && new RegExp(`^ {0,3}${opening[1][0]}{${opening[1].length},}[\\t ]*$`).test(lines.at(-1) ?? "");
+        code.properties = { ...code.properties, dataCodeBlock: true, dataCodeFenceOpen: Boolean(node === tail && opening && !closing) };
+      }
+    }
+    node.children?.forEach(child => visit(child, prefixes));
+  };
+  visit(tree, []);
 };
 
 const normalizeMarkdownTables = () => (tree: MarkdownHtmlNode, file: { toString(): string }) => {
@@ -1661,40 +2933,16 @@ const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownP
     return <Tag {...props} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
   };
 const markdownComponents: MarkdownComponents = {
-  code({ className, children, node }: MarkdownCodeProps) {
-    const { resolvedTheme, streamingTail } = useContext(MarkdownRenderContext)!;
+  code({ className, children, node, "data-code-fence-open": fenceOpen, "data-code-block": codeBlock }: MarkdownCodeProps) {
+    const { resolvedTheme, streamingTail, allowWideBlocks } = useContext(MarkdownRenderContext)!;
     const resourceScope = useContext(MarkdownResourceContext);
-    const text = String(children).replace(/\n$/, "");
+    const text = String(children ?? "").replace(/\n$/, "");
     const match = /language-([^\s]+)/.exec(className ?? "");
     const language = match?.[1]?.toLowerCase() ?? "";
     const nodePos = node?.position;
     const isBlock = nodePos && nodePos.end.line > nodePos.start.line;
-    if (language === "mermaid") {
-      return (
-        <div className="code-block-wrapper relative" data-markdown-copy="code-block" data-markdown-copy-text={text}>
-          <div className="code-block-header flex justify-between items-center px-3 py-1 bg-[var(--surface-active)]">
-            <span className="text-[var(--text-xs)] text-[var(--text-muted)] font-[var(--font-mono)]">
-              mermaid
-            </span>
-          </div>
-          <CopyButton text={text} />
-          {streamingTail ? <PlainCodeBlock text={text} /> : <MermaidBlock chart={text} resolvedTheme={resolvedTheme} />}
-        </div>
-      );
-    }
-    if (match || isBlock) {
-      return (
-        <CodeBlockFrame text={text} language={match?.[1]}>
-          <CodeThemeHighlighter
-            language={match?.[1] ?? "text"}
-            resolvedTheme={resolvedTheme}
-            isStreaming={streamingTail}
-          >
-            {text}
-          </CodeThemeHighlighter>
-        </CodeBlockFrame>
-      );
-    }
+    if (match || isBlock || codeBlock) return <MarkdownCodeFence text={text} language={language || undefined}
+      resolvedTheme={resolvedTheme} isCodeFenceOpen={Boolean(streamingTail && fenceOpen)} allowWideBlocks={allowWideBlocks} />;
     const inlineEditorTarget = knownFileTarget(workspaceFileTargetFromHref(text, resourceScope.workspaceRoot, resourceScope.documentDirectory), resourceScope, true);
     if (inlineEditorTarget) {
       return <FileReferenceChip target={inlineEditorTarget} presentation="code" {...resourceScope}>{children}</FileReferenceChip>;
@@ -1857,14 +3105,15 @@ const markdownComponents: MarkdownComponents = {
 const remarkPlugins: MarkdownRemarkPlugins = [
   [remarkGfm, { singleTilde: false }],
   preserveTaskListLabels,
-  remarkMath,
+  remarkCodexMath,
   normalizeFallbackStrongMarkers,
 ];
 
 const rehypePlugins: MarkdownRehypePlugins = [
   normalizeTaskListStructure,
+  normalizeMarkdownCodeFences,
   normalizeMarkdownTables,
-  [rehypeKatex, { strict: false, throwOnError: false }],
+  [rehypeKatex, { strict: "ignore", throwOnError: false }],
 ];
 
 const markdownUrlTransform = (url: string, key: string, scope: MessageResourceScope) => {
@@ -1906,19 +3155,11 @@ const markdownCodeRanges = (value: string): { start: number; end: number }[] => 
 const mayContainMarkdownCode = (value: string): boolean => /[`~]|(?:^|\n)[ \t]*(?: {4}|\t)/.test(value);
 
 const normalizeMarkdownSource = (value: string): string => {
-  if (!/[\\$]/.test(value)) return value;
-  let codeRanges = mayContainMarkdownCode(value) ? markdownCodeRanges(value) : [];
+  if (!value.includes("\\")) return value;
+  const codeRanges = mayContainMarkdownCode(value) ? markdownCodeRanges(value) : [];
   // Rewrite the destination as a whole so code-formatted link labels remain
   // valid, while Windows links shown inside literal code stay untouched.
-  const linked = preserveWindowsMarkdownFileLinks(value, codeRanges);
-  if (linked !== value) codeRanges = mayContainMarkdownCode(linked) ? markdownCodeRanges(linked) : [];
-  let output = "";
-  let cursor = 0;
-  for (const { start, end } of codeRanges) {
-    output += normalizeLatexDelimiters(linked.slice(cursor, start)) + linked.slice(start, end);
-    cursor = end;
-  }
-  return output + normalizeLatexDelimiters(linked.slice(cursor));
+  return preserveWindowsMarkdownFileLinks(value, codeRanges);
 };
 
 /**
@@ -2061,7 +3302,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
     if (openFence !== 0) {
       const tree = fromMarkdown(part.content);
       const node = tree.children[0];
-      if (tree.children.length !== 1 || node?.type !== "code" || node.lang?.toLowerCase() === "mermaid") return undefined;
+      if (tree.children.length !== 1 || node?.type !== "code") return undefined;
       return { text: node.value, language: node.lang?.match(/^\S+/)?.[0] };
     }
     const newline = part.content.indexOf("\n");
@@ -2082,10 +3323,8 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
   [plugins, visualization.references]);
   headingId.reset();
   if (fence) {
-    return <CodeBlockFrame text={fence.text} language={fence.language}>
-      <CodeThemeHighlighter language={fence.language ?? "text"}
-        resolvedTheme={resolved} isStreaming={streamingTail || openFence === 0}>{fence.text}</CodeThemeHighlighter>
-    </CodeBlockFrame>;
+    return <MarkdownCodeFence text={fence.text} language={fence.language} resolvedTheme={resolved}
+      isCodeFenceOpen={Boolean(streamingTail && openFence === 0)} allowWideBlocks={allowWideBlocks} />;
   }
   return <MarkdownRenderContext.Provider value={renderContext}>
     <OrdinaryVisualizationScope references={visualization.references} renderer={renderInlineVisualizations}

@@ -323,3 +323,109 @@ it("keeps escaped and entity bold markers literal through streamed settlement", 
   expect([...streamed.container.querySelectorAll("p")].map((node) => node.textContent)).toEqual(["开始", "**literal** **entity**", "前加粗。后", "结束"]);
   expect([...streamed.container.querySelectorAll("strong")].map((node) => node.textContent)).toEqual(["加粗。"]);
 });
+
+// The ordinary and standalone streaming paths share the native LaTeX CodeSnippet.
+describe.each([false, true])("LaTeX fenced previews, streaming=%s", (isStreaming) => {
+  it.each(["math", "latex", "tex"])("previews a closed %s fence before settlement and retains source controls", (language) => {
+    const source = String.raw`\begin{aligned}a&=\frac{1}{2}\\b&=\sum_{i=1}^3 i\end{aligned}`;
+    const view = render(<MarkdownRenderer content={`\`\`\`${language}\n${source}\n\`\`\``} isStreaming={isStreaming} />);
+    const root = view.container.querySelector<HTMLElement>("[data-code-block]")!;
+    const original = root.querySelector<HTMLElement>(":scope > [data-code-block-source]")!;
+    const preview = root.querySelector<HTMLElement>("[data-code-block-preview]")!;
+    expect(root.getAttribute("data-source-visible")).toBe("false");
+    expect(original.hidden).toBe(true);
+    expect(original.hasAttribute("inert")).toBe(true);
+    expect(preview.hidden).toBe(false);
+    expect(preview.querySelector(".katex-display")).not.toBeNull();
+    expect(preview.querySelector(".katex-error")).toBeNull();
+    expect(preview.querySelector("[data-math-source]")?.getAttribute("data-math-source")).toBe(source);
+    expect(view.getByRole("button", { name: "显示源码" }).querySelector('[data-source-icon="code-light-16"]')).not.toBeNull();
+    expect(view.getByRole("button", { name: /自动换行/ })).not.toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "显示源码" }));
+    expect(original.hidden).toBe(false);
+    expect(original.hasAttribute("inert")).toBe(false);
+    expect(original.textContent).toBe(source);
+    expect(preview.hidden).toBe(true);
+    expect(preview.hasAttribute("inert")).toBe(true);
+    expect(view.getByRole("button", { name: "显示预览" }).querySelector('[data-source-icon="eye-light-16"]')).not.toBeNull();
+    fireEvent.click(view.getByRole("button", { name: "显示预览" }));
+    expect(preview.hidden).toBe(false);
+  });
+
+  it.each([String.raw`\frac{1`, String.raw`\begin{noSuchEnvironment}x\end{noSuchEnvironment}`])("falls back to readable source for invalid LaTeX without losing controls: %s", (source) => {
+    const view = render(<MarkdownRenderer content={`\`\`\`latex\n${source}\n\`\`\`\n\n\`\`\`math\nE=mc^2\n\`\`\``} isStreaming={isStreaming} />);
+    const roots = view.container.querySelectorAll<HTMLElement>("[data-code-block]");
+    const fallback = roots[0].querySelector<HTMLElement>("[data-code-block-preview] [data-code-block-source]")!;
+    expect(fallback.textContent).toBe(source);
+    expect(fallback.getAttribute("dir")).toBe("ltr");
+    expect(fallback.getAttribute("data-markdown-copy")).toBe("code-block");
+    expect(roots[0].querySelector(".katex-error")).toBeNull();
+    expect(roots[1].querySelector(".katex-display")).not.toBeNull();
+    expect(roots[0].querySelector(":scope > [data-code-block-source]")?.hasAttribute("hidden")).toBe(true);
+    fireEvent.click(view.getAllByRole("button", { name: "显示源码" })[0]);
+    expect(roots[0].getAttribute("data-source-visible")).toBe("true");
+  });
+
+  it.each(["", String.raw`\documentclass{article}\begin{document}Hello\end{document}`, String.raw`\begin {document}x\end{document}`])("keeps empty or document LaTeX as ordinary source: %s", (source) => {
+    const view = render(<MarkdownRenderer content={`\`\`\`latex\n${source}\n\`\`\``} isStreaming={isStreaming} />);
+    expect(view.container.querySelector("[data-code-block-preview]")).toBeNull();
+    expect(view.queryByRole("button", { name: "显示源码" })).toBeNull();
+    expect(view.container.querySelector("pre code")?.textContent).toBe(source);
+  });
+
+  it("keeps macros local and blocks untrusted HTML in previews", () => {
+    const sources = [String.raw`\gdef\LocalMacro{A}\LocalMacro`, String.raw`\LocalMacro`, String.raw`\htmlClass{injectedFromLatex}{x}+\href{javascript:alert(1)}{y}`];
+    const view = render(<MarkdownRenderer content={sources.map(source => `\`\`\`latex\n${source}\n\`\`\``).join("\n\n")} isStreaming={isStreaming} />);
+    const roots = view.container.querySelectorAll<HTMLElement>("[data-code-block]");
+    expect(roots[0].querySelector("[data-code-block-preview] .katex")).not.toBeNull();
+    expect(roots[1].querySelector("[data-code-block-preview] [data-code-block-source]")?.textContent).toBe(sources[1]);
+    expect(roots[2].querySelector(".injectedFromLatex")).toBeNull();
+    expect(roots[2].querySelector('a[href^="javascript:"]')).toBeNull();
+  });
+
+  it("copies the complete authored source while a delimited formula is previewed", async () => {
+    const source = "\\[\n  E=mc^2\n\\]";
+    const view = render(<MarkdownRenderer content={`\`\`\`latex\n${source}\n\`\`\``} isStreaming={isStreaming} />);
+    expect(view.container.querySelector("[data-code-block-preview] [data-math-source]")?.getAttribute("data-math-source")).toBe("E=mc^2");
+    fireEvent.click(view.getByRole("button", { name: "复制代码" }));
+    await waitFor(() => expect(writeClipboard).toHaveBeenCalledWith(source));
+    expect(view.getByRole("button", { name: "已复制" })).not.toBeNull();
+  });
+});
+
+it.each([
+  { name: "quote", opening: "> ```latex\n> E=mc^2", closing: "\n> ```", selector: "blockquote" },
+  { name: "list", opening: "- task\n\n  ```latex\n  E=mc^2", closing: "\n  ```", selector: "li" },
+  { name: "nested quote/list", opening: "> - task\n>\n>   ~~~math\n>   E=mc^2", closing: "\n>   ~~~", selector: "blockquote li" },
+])("previews a closed $name fence in its original container while the turn continues", ({ opening, closing, selector }) => {
+  const view = render(<MarkdownRenderer content={opening} isStreaming />);
+  expect(view.container.querySelector(`${selector} .katex`)).toBeNull();
+  expect(view.container.querySelector(`${selector} pre code`)?.textContent).toBe("E=mc^2");
+  expect(view.queryByRole("button", { name: "复制代码" })).toBeNull();
+  view.rerender(<MarkdownRenderer content={opening + closing} isStreaming />);
+  expect(view.container.querySelector(`${selector} [data-code-block-preview] .katex-display`)).not.toBeNull();
+  expect(view.getByRole("button", { name: "复制代码" })).not.toBeNull();
+  expect(view.container.querySelectorAll(selector)).toHaveLength(1);
+  view.rerender(<MarkdownRenderer content={opening + closing} isStreaming={false} />);
+  expect(view.container.querySelector(`${selector} [data-code-block-preview] .katex-display`)).not.toBeNull();
+});
+
+it("treats an unterminated settled or historical LaTeX fence as complete content", () => {
+  const content = "```latex\nE=mc^2";
+  const view = render(<MarkdownRenderer content={content} isStreaming />);
+  expect(view.container.querySelector(".katex")).toBeNull();
+  expect(view.queryByRole("button", { name: "复制代码" })).toBeNull();
+  view.rerender(<MarkdownRenderer content={content} isStreaming={false} />);
+  expect(view.container.querySelector("[data-code-block-preview] .katex-display")).not.toBeNull();
+  expect(view.getByRole("button", { name: "复制代码" })).not.toBeNull();
+  view.unmount();
+  const cold = render(<MarkdownRenderer content={content} />);
+  expect(cold.container.querySelector("[data-code-block-preview] .katex-display")).not.toBeNull();
+});
+
+it("does not keep an earlier unterminated quote fence open after outside prose arrives", () => {
+  const content = "> ```latex\n> E=mc^2\n\nOutside the quote.";
+  const view = render(<MarkdownRenderer content={content} isStreaming />);
+  expect(view.container.querySelector("blockquote [data-code-block-preview] .katex-display")).not.toBeNull();
+  expect(view.getByText("Outside the quote.")).not.toBeNull();
+});

@@ -100,8 +100,9 @@ vi.mock("../../lib/open-preferred-target", () => ({
 vi.mock("mermaid", () => ({
   default: {
     initialize: vi.fn(),
+    registerLayoutLoaders: vi.fn(),
     render: vi.fn(async (id: string) => ({
-      svg: `<svg id="${id}" role="img"><text>Rendered Mermaid</text></svg>`,
+      svg: `<svg id="${id}" viewBox="0 0 100 60" role="img"><text>Rendered Mermaid</text></svg>`,
     })),
   },
 }));
@@ -248,7 +249,7 @@ describe("MarkdownRenderer", () => {
     } finally { fetch.mockRestore(); }
   });
 
-  it("passes supported colors to Mermaid in both themes and retains a scrollable full-size diagram", async () => {
+  it("uses the native natural viewBox sizing and supported colors without discarding alpha", async () => {
     const style = document.documentElement.style;
     style.setProperty("--text-primary", "oklch(93% .002 250)");
     style.setProperty("--text-secondary", "oklch(80% .003 250)");
@@ -259,10 +260,13 @@ describe("MarkdownRenderer", () => {
     const view = render(<MarkdownRenderer content={chart} />);
     await waitFor(() => expect(view.container.querySelector('.md-mermaid svg')?.getAttribute('width')).toBe('900'));
     expect(view.container.querySelector('.md-mermaid svg')?.getAttribute('height')).toBe('1200');
-    expect(screen.getByRole('region', { name: 'Mermaid 图表，可上下和左右滚动' }).tabIndex).toBe(0);
+    expect(screen.getByRole('img', { name: 'Mermaid 图表' }).style.width).toBe('900px');
+    expect(screen.getByRole('img', { name: 'Mermaid 图表' }).style.maxWidth).toBe('100%');
+    expect(screen.queryByRole('region', { name: 'Mermaid 图表，可上下和左右滚动' })).toBeNull();
     for (const key of ['textColor', 'primaryTextColor', 'lineColor']) {
       expect(vi.mocked(mermaid.initialize).mock.calls.at(-1)![0]!.themeVariables![key]).toMatch(/^#[0-9a-f]{6}$/i);
     }
+    expect(vi.mocked(mermaid.initialize).mock.calls.at(-1)![0]!.themeVariables!.flowchartNodeBorderColor).toBe('rgba(255, 255, 255, 0.1)');
     style.setProperty("--text-primary", "oklch(26% .004 250)");
     style.setProperty("--text-secondary", "oklch(43% .006 250)");
     vi.mocked(mermaid.render).mockResolvedValueOnce({ svg });
@@ -272,6 +276,7 @@ describe("MarkdownRenderer", () => {
     for (const key of ['textColor', 'primaryTextColor', 'lineColor']) {
       expect(vi.mocked(mermaid.initialize).mock.calls.at(-1)![0]!.themeVariables![key]).toMatch(/^#[0-9a-f]{6}$/i);
     }
+    expect(vi.mocked(mermaid.initialize).mock.calls.at(-1)![0]!.themeVariables!.flowchartNodeBorderColor).toBe('rgba(0, 0, 0, 0.1)');
     style.removeProperty("--text-primary");
     style.removeProperty("--text-secondary");
   });
@@ -450,10 +455,13 @@ describe("MarkdownRenderer", () => {
       <MarkdownRenderer content={"```mermaid\ngraph TD\n  A-->B\n```"} />,
     );
 
-    expect(screen.getByText("mermaid")).toBeTruthy();
-    await waitFor(() => expect(screen.getByTestId("md-mermaid")).toBeTruthy());
+    expect(screen.queryByText("mermaid")).toBeNull();
+    await screen.findByRole("img", { name: "Mermaid 图表" });
     expect(container.querySelector(".md-mermaid svg")).toBeTruthy();
     expect(document.body.textContent).toContain("Rendered Mermaid");
+    expect(screen.getByRole("button", { name: "图表选项" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "展开图表" })).toBeTruthy();
+    expect(container.querySelector('.md-mermaid-block')?.getAttribute('data-markdown-copy-text')).toBe('```mermaid\ngraph TD\n  A-->B\n```');
   });
 
   it("sanitizes Mermaid SVG before injecting it into the DOM", async () => {
@@ -464,6 +472,9 @@ describe("MarkdownRenderer", () => {
         `<style>@import url("https://evil.example/x.css")</style>`,
         `<foreignObject><div>bad</div></foreignObject>`,
         `<a href="javascript:alert(1)"><text onclick="evil()">Safe Mermaid</text></a>`,
+        `<rect style="fill:#eef2ff;stroke-width:1;position:fixed;background-image:url(https://evil.example/x.png)"/>`,
+        `<marker id="safe-pointEnd"><path style="fill:none;stroke-width:1;stroke-linecap:round"/></marker>`,
+        `<set attributeName="href" to="javascript:alert(1)"/>`,
         `</svg>`,
       ].join(""),
     });
@@ -472,13 +483,19 @@ describe("MarkdownRenderer", () => {
       <MarkdownRenderer content={"```mermaid\ngraph TD\n  A-->B\n```"} />,
     );
 
-    await waitFor(() => expect(screen.getByTestId("md-mermaid")).toBeTruthy());
+    await screen.findByRole("img", { name: "Mermaid 图表" });
     expect(container.querySelector(".md-mermaid svg")).toBeTruthy();
     expect(container.querySelector(".md-mermaid script")).toBeNull();
     expect(container.querySelector(".md-mermaid style")).toBeNull();
     expect(container.querySelector(".md-mermaid foreignObject")).toBeNull();
     expect(container.querySelector(".md-mermaid text")?.getAttribute("onclick")).toBeNull();
     expect(container.querySelector(".md-mermaid a")?.getAttribute("href")).toBeNull();
+    expect(container.querySelector(".md-mermaid set")).toBeNull();
+    expect(container.querySelector<SVGRectElement>(".md-mermaid rect")?.style.fill).toBe("rgb(238, 242, 255)");
+    expect(container.querySelector<SVGRectElement>(".md-mermaid rect")?.style.position).toBe("");
+    expect(container.querySelector<SVGRectElement>(".md-mermaid rect")?.style.backgroundImage).toBe("");
+    expect(container.querySelector<SVGPathElement>(".md-mermaid marker path")?.style.fill).toBe("none");
+    expect(container.querySelector<SVGPathElement>(".md-mermaid marker path")?.style.strokeLinecap).toBe("round");
     expect(document.body.textContent).toContain("Safe Mermaid");
     expect(document.body.textContent).not.toContain("bad");
   });
@@ -497,12 +514,440 @@ describe("MarkdownRenderer", () => {
       <MarkdownRenderer content={"```mermaid\ngraph TD\n  A-->B\n```"} />,
     );
 
-    await waitFor(() => expect(screen.getByTestId("md-mermaid")).toBeTruthy());
+    await screen.findByRole("img", { name: "Mermaid 图表" });
     expect(mermaid.initialize).toHaveBeenCalledWith(expect.objectContaining({
+      theme: "base",
+      suppressErrorRendering: true,
       htmlLabels: false,
-      flowchart: { htmlLabels: false },
+      layout: "chatgpt-flowchart",
+      flowchart: { htmlLabels: false, useMaxWidth: false },
     }));
     expect(container.querySelector(".md-mermaid style")?.textContent).toContain("fill: #eef2ff");
+  });
+
+  it("separates explicit chat palettes from computed accents and keeps muted arrows", async () => {
+    const { mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const style = document.documentElement.style;
+    const tokens = { "--accent-primary": "#a020b0", "--text-on-accent": "#fafafa", "--surface-base": "#f6f5f4", "--accent-border": "rgba(120, 40, 140, .3)", "--text-secondary": "rgba(20, 22, 24, .65)" };
+    const previous = Object.fromEntries(Object.keys(tokens).map(token => [token, style.getPropertyValue(token)]));
+    try {
+      for (const [token, value] of Object.entries(tokens)) style.setProperty(token, value);
+      const custom = mermaidThemeVariables("light");
+      expect(custom).toMatchObject({ flowchartNodeColor: "#a020b0", flowchartDecisionColor: "#f6f5f4", flowchartTextColor: "#fafafa" });
+      expect(custom.flowchartLineColor).toBe("rgba(120, 40, 140, 0.3)");
+      expect(custom.lineColor).toBe("rgba(20, 22, 24, 0.65)");
+      expect(mermaidThemeVariables("light", "default")).toMatchObject({ flowchartNodeColor: "#e5f3ff", flowchartDecisionColor: "#f5faff", flowchartTextColor: "#004f99", flowchartLineColor: "#cedbe5" });
+      expect(mermaidThemeVariables("dark", "default")).toMatchObject({ flowchartNodeColor: "#00284d", flowchartDecisionColor: "#000e1a", flowchartTextColor: "#99ceff", flowchartLineColor: "#1a3e5f" });
+    } finally {
+      for (const [token, value] of Object.entries(previous)) value ? style.setProperty(token, value) : style.removeProperty(token);
+    }
+  });
+
+  it("projects the resolved native accent and chart series into all Mermaid theme fields", async () => {
+    const { mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const variables = {
+      "--background": "#f9fafb", "--secondary": "rgba(10, 20, 30, .03)", "--foreground": "#102030",
+      "--muted-foreground": "rgba(10, 20, 30, .5)", "--border": "rgba(10, 20, 30, .08)",
+      "--accent": "#e5f3ff", "--accent-foreground": "#339cff", "--font-sans": "Native Sans",
+      "--font-size-base": "14.5px", "--viz-series-1": "#339cff", "--viz-series-2": "#ee8844",
+      "--viz-series-3": "#44aa66", "--viz-series-4": "#ee88aa", "--viz-series-5": "#8877ee", "--viz-series-6": "#44aaaa",
+    };
+    const theme = mermaidThemeVariables("light", undefined, variables);
+    expect(theme).toMatchObject({ fontFamily: "Native Sans", fontSize: "14.5px", surfaceColor: "#f9fafb",
+      primaryColor: "#e5f3ff", primaryBorderColor: "#339cff", flowchartNodeColor: "#e5f3ff",
+      flowchartDecisionColor: "#f9fafb", flowchartTextColor: "#339cff", flowchartLineColor: "#339cff",
+      secondaryBorderColor: "#ee8844", noteBorderColor: "#ee8844", critBorderColor: "#ee8844",
+      cScale0: "#339cff", cScale6: "#339cff", pie12: "#44aaaa", fillType7: "#ee8844", git7: "#ee8844",
+      taskBorderColor: "#339cff", doneTaskBorderColor: "rgba(10, 20, 30, 0.08)", quadrantTitleFill: "#102030" });
+    expect(theme.lineColor).toBe("rgba(10, 20, 30, 0.5)");
+    const property = "--mermaid-chart-color-2", previous = document.documentElement.style.getPropertyValue(property);
+    try {
+      document.documentElement.style.setProperty(property, "#aa44ee");
+      expect(mermaidThemeVariables("light", undefined, variables)).toMatchObject({ cScale1: "#aa44ee", pie2: "#aa44ee",
+        fillType1: "#aa44ee", git1: "#aa44ee", noteBorderColor: "#aa44ee", secondaryBorderColor: "#aa44ee" });
+    } finally { previous ? document.documentElement.style.setProperty(property, previous) : document.documentElement.style.removeProperty(property); }
+  });
+
+  it("filters init theme CSS through top-level CSSStyleRule objects and rejects malformed directive schemas", async () => {
+    const { renderMermaidDiagram, mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const descriptor = Object.getOwnPropertyDescriptor(CSSStyleSheet.prototype, "replaceSync");
+    // jsdom has a real CSSOM parser but no constructable stylesheet replaceSync.
+    if (!descriptor) Object.defineProperty(CSSStyleSheet.prototype, "replaceSync", { configurable: true, value: function (this: CSSStyleSheet, css: string) {
+      const style = document.createElement("style");
+      style.textContent = css;
+      document.head.append(style);
+      try { Object.defineProperty(this, "cssRules", { configurable: true, value: [...style.sheet!.cssRules] }); }
+      finally { style.remove(); }
+    } });
+    const engine = { initialize: vi.fn(), registerLayoutLoaders: vi.fn(), render: vi.fn(async (_id: string, _source: string) => ({
+      svg: '<svg viewBox="0 0 100 60"><text>CSS rules</text></svg>',
+    })) } as unknown as typeof mermaid;
+    const options = { theme: mermaidThemeVariables("light", "default"), resolvedTheme: "light" as const };
+    const css = "/* authored comment */ .node.custom rect { fill: #aabbcc; stroke: rgb(10, 20, 30); opacity: .5 }\n"
+      + "@media print { .node.nested rect { fill: #112233 } } @supports (display: grid) { .node.supported path { stroke: #334455 } }\n"
+      + ".node.valid text { fill: rgba(1, 2, 3, .5) } .node.unsafe rect { fill: url(https://unsafe.example/x) }";
+    try {
+      const source = `%%{init: ${JSON.stringify({ theme: "base", themeCSS: css, themeVariables: { sequenceNumberColor: "#abc" } })}}%%\nflowchart TD\nA-->B`;
+      expect(await renderMermaidDiagram(engine, { ...options, diagramId: "cssom-valid", source })).toContain("CSS rules");
+      const sanitized = vi.mocked(engine.render).mock.calls.at(-1)![1];
+      const init = JSON.parse(/^%%\{init: (.*)\}%%/.exec(sanitized)![1]);
+      expect(init.themeVariables).toEqual({ sequenceNumberColor: "#abc" });
+      expect(init.themeCSS).toContain(".node.custom rect{fill:rgb(170, 187, 204);stroke:rgb(10, 20, 30)}");
+      expect(init.themeCSS).toContain(".node.valid text{fill:rgba(1, 2, 3, 0.5)}");
+      expect(init.themeCSS).not.toMatch(/nested|supported|unsafe|opacity|comment/);
+      const invalid = [
+        { theme: "default", themeCSS: css }, { themeCSS: css, themeVariables: null }, { themeCSS: css, themeVariables: [] },
+        { themeCSS: css, themeVariables: {} }, { themeCSS: css, themeVariables: { sequenceNumberColor: "red" } },
+        { themeCSS: css, themeVariables: { sequenceNumberColor: "#abc", extra: true } },
+        { themeCSS: false, themeVariables: { sequenceNumberColor: "#abc" } },
+      ];
+      for (const [index, directive] of invalid.entries()) {
+        await renderMermaidDiagram(engine, { ...options, diagramId: `cssom-invalid-${index}`, source: `%%{init: ${JSON.stringify(directive)}}%%\nflowchart TD\nA-->B` });
+        expect(vi.mocked(engine.render).mock.calls.at(-1)![1]).toBe("flowchart TD\nA-->B");
+      }
+      const calls = vi.mocked(engine.render).mock.calls.length;
+      expect(await renderMermaidDiagram(engine, { ...options, diagramId: "cssom-security", source: "%%{init: {'securityLevel':'strict'}}%%\nflowchart TD\nA-->B" })).toBeNull();
+      expect(vi.mocked(engine.render).mock.calls).toHaveLength(calls);
+    } finally {
+      if (descriptor) Object.defineProperty(CSSStyleSheet.prototype, "replaceSync", descriptor);
+      else delete (CSSStyleSheet.prototype as unknown as { replaceSync?: unknown }).replaceSync;
+    }
+  });
+
+  it.each(["light", "dark"] as const)("uses the native authored node class palette in %s while preserving transparent shapes", async resolvedTheme => {
+    const { renderMermaidDiagram, mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const escape = vi.fn((value: string) => value);
+    vi.stubGlobal("CSS", { escape, supports: () => true });
+    const engine = { initialize: vi.fn(), registerLayoutLoaders: vi.fn(), render: vi.fn(async () => ({
+      svg: '<svg viewBox="0 0 100 60"><style>.node rect{stroke-width:1px}</style><g class="node alpha-12 unrecognized"><rect fill="none" stroke="none"/><text>Palette</text></g></svg>',
+    })) } as unknown as typeof mermaid;
+    try {
+      const diagramId = `node-palette-${resolvedTheme}`;
+      const rendered = await renderMermaidDiagram(engine, { source: "flowchart TD\nA[Palette]:::alpha-12", diagramId,
+        theme: mermaidThemeVariables(resolvedTheme, "default"), resolvedTheme });
+      const svg = new DOMParser().parseFromString(rendered!, "image/svg+xml").documentElement;
+      const styles = svg.querySelectorAll("style");
+      expect(styles).toHaveLength(2);
+      expect(styles[0].textContent).toContain(resolvedTheme === "light" ? "fill:#e2e2e2;stroke:#cccccc" : "fill:#3c3c3c;stroke:#545454");
+      expect(styles[0].textContent).toContain(resolvedTheme === "light" ? "fill:#0d0d0d;color:#0d0d0d" : "fill:#ffffff;color:#ffffff");
+      expect(styles[0].textContent).toContain('[fill="none"]:where(:not(.label *)) {fill:none}');
+      expect(styles[0].textContent).toContain('[stroke="none"]:where(:not(.label *)) {stroke:none}');
+      expect(styles[0].textContent).not.toContain("unrecognized");
+      expect(escape).toHaveBeenCalledWith(diagramId);
+      expect(svg.querySelector("rect")?.getAttribute("fill")).toBe("none");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("adapts authored dark node fills at 22 percent and leaves transparent fills intact", async () => {
+    const { renderMermaidDiagram } = await import("./MarkdownRenderer");
+    vi.stubGlobal("CSS", { supports: () => true, escape: (value: string) => value });
+    const engine = { initialize: vi.fn(), registerLayoutLoaders: vi.fn(), render: vi.fn(async () => ({
+      svg: '<svg viewBox="0 0 100 60"><g class="node"><rect class="label-container" style="fill:#fac864"/><text>Styled node</text></g>'
+        + '<g class="node"><rect class="label-container" style="fill:transparent"/><text>Transparent node</text></g>'
+        + '<rect class="unrelated" style="fill:#102030"/></svg>',
+    })) } as unknown as typeof mermaid;
+    try {
+      const rendered = await renderMermaidDiagram(engine, { source: "flowchart TD\nA[Styled]", diagramId: "dark-authored-fill",
+        theme: { surfaceColor: "#181818", textColor: "#dddddd" }, resolvedTheme: "dark" });
+      const svg = new DOMParser().parseFromString(rendered!, "image/svg+xml").documentElement;
+      const shapes = svg.querySelectorAll<SVGRectElement>(".label-container");
+      expect(shapes[0].style.fill).toContain("22%");
+      expect(shapes[0].style.fill).toBe("color-mix(in oklab, rgb(250, 200, 100) 22%, rgb(24, 24, 24))");
+      expect(shapes[0].style.getPropertyPriority("fill")).toBe("important");
+      expect(shapes[1].style.fill).toBe("transparent");
+      expect([...svg.querySelectorAll<SVGTextElement>("text")].every(text => text.style.getPropertyPriority("fill") === "important")).toBe(true);
+      expect(svg.querySelector<SVGRectElement>(".unrelated")?.style.fill).toBe("rgb(16, 32, 48)");
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each([
+    '<svg><style>.node rect{fill:red}</style><style>.node text{fill:black}</style></svg>',
+    '<svg><g><style>.node rect{fill:red}</style></g></svg>',
+    '<svg><style><g/></style></svg>',
+  ])("rejects Mermaid output with a non-native style structure", async svg => {
+    const { renderMermaidDiagram, mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const engine = { initialize: vi.fn(), registerLayoutLoaders: vi.fn(), render: vi.fn(async () => ({ svg })) } as unknown as typeof mermaid;
+    expect(await renderMermaidDiagram(engine, { source: "flowchart TD\nA-->B", diagramId: `invalid-style-${svg.length}`,
+      theme: mermaidThemeVariables("light", "default"), resolvedTheme: "light" })).toBeNull();
+  });
+
+  it("serializes initialize and render together and confines errors to their staging", async () => {
+    const { renderMermaidDiagram, mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const calls: string[] = [], removed: Element[] = [];
+    let finishFirst!: (value: { svg: string }) => void;
+    const engine = { registerLayoutLoaders: vi.fn(), initialize: vi.fn(config => { calls.push(`init:${config.darkMode}`); }),
+      render: vi.fn((id: string, _code: string, staging: HTMLElement) => {
+        calls.push(`render:${id}`);
+        expect(staging.parentElement).toBe(document.body);
+        expect(staging.inert).toBe(true);
+        expect(staging.getAttribute("aria-hidden")).toBe("true");
+        expect(staging.style.visibility).toBe("hidden");
+        const displaced = document.createElement("div");
+        displaced.innerHTML = '<svg><text>Detached error</text></svg>';
+        staging.append(displaced);
+        displaced.remove();
+        removed.push(displaced);
+        if (id === "fifo-light") return new Promise<{ svg: string }>(resolve => { finishFirst = resolve; });
+        return Promise.resolve({ svg: `<svg id="${id}" viewBox="0 0 40 60"><text>Owner B</text></svg>` });
+      }),
+    } as unknown as typeof mermaid;
+    const first = renderMermaidDiagram(engine, { source: "flowchart TD\nA-->B", diagramId: "fifo-light", theme: mermaidThemeVariables("light", "default"), resolvedTheme: "light" });
+    const second = renderMermaidDiagram(engine, { source: "sequenceDiagram\nA->>B:OK", diagramId: "fifo-dark", theme: mermaidThemeVariables("dark", "default"), resolvedTheme: "dark" });
+    await waitFor(() => expect(calls).toEqual(["init:false", "render:fifo-light"]));
+    finishFirst({ svg: '<svg viewBox="0 0 40 60"><text>Owner A</text></svg>' });
+    expect(await first).toContain("Owner A");
+    expect(await second).toContain("Owner B");
+    expect(calls).toEqual(["init:false", "render:fifo-light", "init:true", "render:fifo-dark"]);
+    expect(document.querySelector("[data-mermaid-render-staging]")).toBeNull();
+    expect(removed.every(element => element.childNodes.length === 0)).toBe(true);
+    const configurations = vi.mocked(engine.initialize).mock.calls;
+    expect(configurations[0][0]).toMatchObject({ layout: "chatgpt-flowchart", securityLevel: "strict", suppressErrorRendering: true });
+    expect(configurations[0][0]?.themeCSS).toContain("stroke-dasharray:2 2");
+    expect(configurations[0][0]?.themeCSS).toContain("letter-spacing:-0.08px");
+    expect(configurations[1][0]).toMatchObject({ layout: "elk", sequence: { useMaxWidth: false }, requirement: { useMaxWidth: false },
+      mindmap: { useMaxWidth: false }, kanban: { useMaxWidth: false }, timeline: { useMaxWidth: false }, gitGraph: { useMaxWidth: false },
+      c4: { useMaxWidth: false }, sankey: { useMaxWidth: false }, radar: { useMaxWidth: false } });
+  });
+
+  it("cleans real Mermaid parser failures and still renders another diagram without clearing an unrelated SVG", async () => {
+    const actual = (await vi.importActual<typeof import("mermaid")>("mermaid")).default;
+    const { renderMermaidDiagram, mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const survivor = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    survivor.id = "unrelated-owner-diagram";
+    survivor.innerHTML = "<text>Unrelated owner</text>";
+    document.body.append(survivor);
+    const descriptor = Object.getOwnPropertyDescriptor(SVGElement.prototype, "getBBox");
+    const lengthDescriptor = Object.getOwnPropertyDescriptor(SVGElement.prototype, "getComputedTextLength");
+    Object.defineProperty(SVGElement.prototype, "getBBox", { configurable: true, value: function (this: SVGElement) {
+      return { x: 0, y: 0, width: Number(this.getAttribute("width")) || (this.textContent?.length ?? 1) * 8, height: Number(this.getAttribute("height")) || 16 };
+    } });
+    Object.defineProperty(SVGElement.prototype, "getComputedTextLength", { configurable: true, value: function (this: SVGElement) { return (this.textContent?.length ?? 1) * 8; } });
+    try {
+      const options = { theme: mermaidThemeVariables("light", "default"), resolvedTheme: "light" as const };
+      expect(await renderMermaidDiagram(actual, { ...options, diagramId: "actual-bad-1", source: "flowchart TD\nA[" })).toBeNull();
+      const [bad, good] = await Promise.all([
+        renderMermaidDiagram(actual, { ...options, diagramId: "actual-bad-2", source: "flowchart TD\nB{" }),
+        renderMermaidDiagram(actual, { ...options, diagramId: "actual-good", source: "sequenceDiagram\nAlice->>Bob:OK" }),
+      ]);
+      expect(bad).toBeNull();
+      expect(good).toContain("Alice");
+      expect(document.querySelector("[data-mermaid-render-staging]")).toBeNull();
+      expect(document.querySelector('[id^="actual-bad"], [id^="dactual-bad"], #actual-good, #dactual-good')).toBeNull();
+      expect(survivor.isConnected).toBe(true);
+      expect(survivor.textContent).toBe("Unrelated owner");
+      expect(document.body.textContent).not.toContain("Syntax error");
+    } finally {
+      survivor.remove();
+      descriptor ? Object.defineProperty(SVGElement.prototype, "getBBox", descriptor) : delete (SVGElement.prototype as unknown as { getBBox?: unknown }).getBBox;
+      lengthDescriptor ? Object.defineProperty(SVGElement.prototype, "getComputedTextLength", lengthDescriptor) : delete (SVGElement.prototype as unknown as { getComputedTextLength?: unknown }).getComputedTextLength;
+    }
+  });
+
+  it("retains code actions after failure and never expands or exports a fallback icon as the diagram", async () => {
+    vi.mocked(mermaid.render).mockRejectedValueOnce(new Error("Invalid graph"));
+    const copy = vi.spyOn(await import("../../lib/clipboard"), "copyText").mockResolvedValue(true);
+    const toast = vi.spyOn(await import("../../overlays/ToastContainer"), "pushToast");
+    const source = "flowchart TD\nA[";
+    try {
+      const view = render(<MarkdownRenderer content={`\`\`\`mermaid\n${source}\n\`\`\``} />);
+      await screen.findByRole("button", { name: "图表选项" });
+      expect(view.container.querySelector("pre")?.getAttribute("data-markdown-copy-text")).toBe(source);
+      fireEvent.click(screen.getByRole("button", { name: "展开图表" }));
+      await Promise.resolve();
+      expect(screen.queryByRole("dialog", { name: "图表预览" })).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "图表选项" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "复制为代码" }));
+      expect(copy).toHaveBeenCalledWith(source, "代码");
+      fireEvent.click(screen.getByRole("button", { name: "图表选项" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "下载图像" }));
+      await waitFor(() => expect(toast).toHaveBeenCalledWith("无法下载预览", "error"));
+    } finally { copy.mockRestore(); toast.mockRestore(); }
+  });
+
+  it("applies TRyd's node, branch-label and open-arrow transforms inside an isolated ELK measurement root", async () => {
+    const { renderMermaidDiagram, mermaidThemeVariables } = await import("./MarkdownRenderer");
+    const layouts = (await import("@mermaid-js/layout-elk")).default;
+    const { select } = await import("d3");
+    const holder = document.createElement("div");
+    holder.innerHTML = '<svg xmlns="http://www.w3.org/2000/svg"><defs><marker id="contract-pointEnd"><path/></marker><marker id="contract-pointStart"><path/></marker></defs></svg>';
+    document.body.append(holder);
+    const svg = holder.querySelector("svg")!;
+    const labelParent = document.createElementNS(svg.namespaceURI, "g"), label = document.createElementNS(svg.namespaceURI, "g");
+    label.innerHTML = '<rect class="background" style="stroke:red"/><text>Yes</text>';
+    labelParent.append(label);
+    svg.append(labelParent);
+    Object.defineProperty(label.querySelector("text"), "getBBox", { value: () => ({ x: 0, y: 0, width: 40, height: 18 }) });
+    Object.defineProperty(label, "getBBox", { value: () => ({ x: -12, y: -4, width: 64, height: 26 }) });
+    const nodes = [{ id: "A", shape: "rect", height: 20 }, { id: "Q", shape: "diamond", height: 10 }, { id: "group", shape: "rect", height: 20, isGroup: true }];
+    const edge = { label: "Yes", points: [{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 100, y: 0 }], arrowTypeStart: "arrow_point", arrowTypeEnd: "arrow_point" };
+    const insertEdge = vi.fn((_element: unknown, _edge: { points: { x: number; y: number }[] }, ..._rest: unknown[]) => ({ updatedPath: null, originalPath: null }));
+    const helpers = { insertMarkers: vi.fn(), insertEdge, insertEdgeLabel: vi.fn(async () => label) } as unknown as import("mermaid").InternalHelpers;
+    const loader = vi.spyOn(layouts.find(layout => layout.name === "elk")!, "loader").mockResolvedValue({ render: async (_data, selection, wrapped) => {
+      expect(selection.node()?.getRootNode()).toBeInstanceOf(ShadowRoot);
+      wrapped.insertMarkers(selection, ["point"], "flowchart", "contract");
+      wrapped.insertEdge(selection, edge, {}, "flowchart", {}, {}, "contract");
+      await wrapped.insertEdgeLabel(selection, edge);
+    } });
+    const engine = { registerLayoutLoaders: vi.fn(), initialize: vi.fn(), render: vi.fn(async () => ({ svg: '<svg viewBox="0 0 40 60"><text>registered</text></svg>' })) } as unknown as typeof mermaid;
+    try {
+      await renderMermaidDiagram(engine, { source: "flowchart TD\nA-->Q", diagramId: "layout-contract", theme: mermaidThemeVariables("light", "default"), resolvedTheme: "light" });
+      const definitions = vi.mocked(engine.registerLayoutLoaders).mock.calls[0][0];
+      const custom = await definitions.find(layout => layout.name === "chatgpt-flowchart")!.loader();
+      await custom.render({ nodes } as unknown as import("mermaid").LayoutData, select(svg) as unknown as import("mermaid").SVG, helpers, { algorithm: "elk.layered" });
+      expect(nodes[0]).toMatchObject({ shape: "rect", padding: 16, labelPaddingX: 36, height: 60 });
+      expect(nodes[1]).toMatchObject({ shape: "rect", cssClasses: " mermaid-decision", padding: 16, labelPaddingX: 36, height: 60 });
+      expect(nodes[2]).toEqual({ id: "group", shape: "rect", height: 20, isGroup: true });
+      expect(insertEdge.mock.calls[0][1].points).toEqual([{ x: 8, y: 0 }, { x: 50, y: 0 }, { x: 92, y: 0 }]);
+      expect(edge.points).toEqual([{ x: 0, y: 0 }, { x: 50, y: 0 }, { x: 100, y: 0 }]);
+      expect(label.querySelector("rect")?.getAttribute("width")).toBe("64");
+      expect(label.querySelector("rect")?.getAttribute("height")).toBe("26");
+      expect(label.querySelector("rect")?.getAttribute("x")).toBe("-12");
+      expect(labelParent.getAttribute("transform")).toBe("translate(-20,-9)");
+      expect(svg.querySelector("marker")?.getAttribute("viewBox")).toBe("-5 -5 10 10");
+      expect(svg.querySelector("marker")?.getAttribute("markerWidth")).toBe("10");
+      expect(svg.querySelector<SVGPathElement>("marker path")?.style.fill).toBe("none");
+      expect(svg.querySelector<SVGPathElement>("marker path")?.style.strokeWidth).toBe("1");
+      expect(svg.querySelector("marker path")?.getAttribute("d")).toMatch(/^M 0 0 L 4 0 M /);
+      expect(svg.parentElement).toBe(holder);
+      expect(holder.children).toHaveLength(1);
+    } finally { loader.mockRestore(); holder.remove(); }
+  });
+
+  it("copies original Mermaid code, opens a zoomable preview, exports 2x PNG bytes and returns focus", async () => {
+    const copy = vi.spyOn(await import("../../lib/clipboard"), "copyText").mockResolvedValue(true);
+    const save = vi.spyOn(await import("../../lib/save-blob"), "saveBlobFile").mockResolvedValue(false);
+    const toast = vi.spyOn(await import("../../overlays/ToastContainer"), "pushToast");
+    const images: { src: string; naturalWidth: number; naturalHeight: number }[] = [], canvases: HTMLCanvasElement[] = [];
+    vi.stubGlobal("Image", class {
+      src = ""; naturalWidth = 100; naturalHeight = 80;
+      constructor() { images.push(this); }
+      async decode() {
+        const markup = decodeURIComponent(this.src.slice(this.src.indexOf(",") + 1));
+        const box = new DOMParser().parseFromString(markup, "image/svg+xml").documentElement.getAttribute("viewBox")!.split(" ").map(Number);
+        this.naturalWidth = box[2]; this.naturalHeight = box[3];
+      }
+    });
+    const context = { fillStyle: "", fillRect: vi.fn(), drawImage: vi.fn() };
+    const canvasContext = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+      canvases.push(this);
+      return context as unknown as CanvasRenderingContext2D;
+    });
+    const dataUrl = vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,AAECAw==");
+    const originalBounds = HTMLElement.prototype.getBoundingClientRect;
+    const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === "mermaid-preview-viewport") return { x: 0, y: 0, left: 0, top: 0, right: 400, bottom: 200, width: 400, height: 200, toJSON() {} };
+      if (this.classList.contains("md-mermaid-preview-svg")) {
+        const width = Number.parseFloat(this.style.width) || 100, height = Number.parseFloat(this.style.height) || 80;
+        return { x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height, toJSON() {} };
+      }
+      return originalBounds.call(this);
+    });
+    const code = "flowchart TD\nA[保存订单] --> B[完成]";
+    vi.mocked(mermaid.render).mockResolvedValueOnce({ svg: '<svg viewBox="0 0 100 80"><text>保存订单</text></svg>' });
+    try {
+      render(<MarkdownRenderer content={`\`\`\`mermaid\n${code}\n\`\`\``} />);
+      await screen.findByRole("img", { name: "Mermaid 图表" });
+      fireEvent.click(screen.getByRole("button", { name: "图表选项" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "复制为代码" }));
+      expect(copy).toHaveBeenCalledWith(code, "代码");
+      const expand = screen.getByRole("button", { name: "展开图表" });
+      expand.focus();
+      fireEvent.click(expand);
+      const dialog = await screen.findByRole("dialog", { name: "图表预览" });
+      const content = dialog.querySelector<HTMLElement>(".md-mermaid-preview-svg")!;
+      expect(dialog.querySelector(".md-mermaid-preview-card")).toBeTruthy();
+      await waitFor(() => expect(content.getAttribute("data-zoom-percent")).toBe("100"));
+      fireEvent.click(screen.getByRole("button", { name: "放大图像" }));
+      expect(content.getAttribute("data-zoom-percent")).toBe("110");
+      expect(content.style.width).toBe("110px");
+      const download = dialog.querySelector<HTMLButtonElement>('button[aria-label="下载图像"]')!;
+      fireEvent.click(download);
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+      expect(save.mock.calls[0][1]).toBe("mermaid-diagram.png");
+      expect(save.mock.calls[0][0].type).toBe("image/png");
+      const bytes = await new Promise<ArrayBuffer>(resolve => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.readAsArrayBuffer(save.mock.calls[0][0]);
+      });
+      expect([...new Uint8Array(bytes)]).toEqual([0, 1, 2, 3]);
+      expect(canvases[0].width).toBe(200);
+      expect(canvases[0].height).toBe(160);
+      expect(context.fillRect).toHaveBeenCalledWith(0, 0, 200, 160);
+      expect(context.drawImage).toHaveBeenCalledWith(images[0], 0, 0, 200, 160);
+      expect(toast).not.toHaveBeenCalled();
+      save.mockRejectedValueOnce(new Error("disk unavailable"));
+      fireEvent.click(download);
+      await waitFor(() => expect(toast).toHaveBeenCalledWith("无法下载预览", "error"));
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图表预览" })).toBeNull());
+      expect(document.activeElement).toBe(expand);
+    } finally {
+      copy.mockRestore(); save.mockRestore(); toast.mockRestore(); canvasContext.mockRestore(); dataUrl.mockRestore(); bounds.mockRestore(); vi.unstubAllGlobals();
+    }
+  });
+
+  it("uses Ctrl wheel and native window zoom, resets to adaptive fit, and continues single-touch pan after a pinch", async () => {
+    const { dispatchImagePreviewZoomCommand } = await import("../../lib/image-preview-zoom");
+    const observers: ResizeObserverCallback[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) { observers.push(callback); }
+      observe() {} unobserve() {} disconnect() {}
+    });
+    let width = 400, height = 200;
+    const originalBounds = HTMLElement.prototype.getBoundingClientRect;
+    const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset.testid === "mermaid-preview-viewport") return new DOMRect(0, 0, width, height);
+      if (this.classList.contains("md-mermaid-preview-svg")) return new DOMRect(0, 0,
+        (Number.parseFloat(this.style.width) || 100) * 2, (Number.parseFloat(this.style.height) || 80) * 2);
+      return originalBounds.call(this);
+    });
+    const pointer = (target: Element, type: string, pointerId: number, clientX: number, clientY: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.assign(event, { pointerType: "touch", pointerId, clientX, clientY });
+      fireEvent(target, event);
+    };
+    vi.mocked(mermaid.render).mockResolvedValueOnce({ svg: '<svg viewBox="0 0 100 80"><text>Gesture diagram</text></svg>' });
+    const view = render(<MarkdownRenderer content={"```mermaid\nflowchart TD\nGESTURE_A-->GESTURE_B\n```"} />);
+    try {
+      await screen.findByRole("img", { name: "Mermaid 图表" });
+      fireEvent.click(screen.getByRole("button", { name: "展开图表" }));
+      const dialog = await screen.findByRole("dialog", { name: "图表预览" });
+      const content = dialog.querySelector<HTMLElement>(".md-mermaid-preview-svg")!;
+      const area = screen.getByTestId("mermaid-preview-viewport");
+      Object.defineProperty(area, "currentCSSZoom", { configurable: true, value: 2 });
+      await waitFor(() => expect(content.getAttribute("data-zoom-percent")).toBe("100"));
+      expect(within(dialog).getAllByRole("button").map(button => button.getAttribute("aria-label")))
+        .toEqual(["下载图像", "关闭图表预览", "缩小图像", "放大图像"]);
+      expect(dialog.querySelector(".mc-image-view-dialog-zoom-value")?.tagName).toBe("DIV");
+      fireEvent.wheel(area, { metaKey: true, deltaY: -100 });
+      expect(content.getAttribute("data-zoom-percent")).toBe("100");
+      fireEvent.wheel(area, { ctrlKey: true, deltaY: -200 * Math.log(2), clientX: 50, clientY: 40 });
+      expect(Number(content.getAttribute("data-zoom-percent"))).toBeCloseTo(200);
+      expect(area.scrollLeft).toBeCloseTo(25);
+      expect(area.scrollTop).toBeCloseTo(20);
+      area.scrollLeft = 44; area.scrollTop = 55;
+      act(() => dispatchImagePreviewZoomCommand({ type: "reset-zoom" }));
+      expect(content.getAttribute("data-zoom-percent")).toBe("100");
+      expect(area.scrollLeft).toBe(0); expect(area.scrollTop).toBe(0);
+      width = 80; height = 40;
+      act(() => { observers.forEach(callback => callback([], {} as ResizeObserver)); });
+      expect(content.getAttribute("data-zoom-percent")).toBe("25");
+      expect(content.style.width).toBe("25px");
+      width = 400; height = 200;
+      act(() => { observers.forEach(callback => callback([], {} as ResizeObserver)); });
+      expect(content.getAttribute("data-zoom-percent")).toBe("100");
+      pointer(content, "pointerdown", 1, 100, 100);
+      pointer(content, "pointerdown", 2, 200, 100);
+      pointer(area, "pointermove", 2, 300, 100);
+      expect(content.getAttribute("data-zoom-percent")).toBe("200");
+      const scrollLeft = area.scrollLeft, scrollTop = area.scrollTop;
+      pointer(area, "pointerup", 2, 300, 100);
+      pointer(area, "pointermove", 1, 120, 80);
+      expect(area.scrollLeft).toBe(scrollLeft - 20);
+      expect(area.scrollTop).toBe(scrollTop + 20);
+      pointer(area, "pointercancel", 1, 120, 80);
+    } finally { view.unmount(); bounds.mockRestore(); vi.unstubAllGlobals(); }
   });
 
   it("preserves authored slash-separated text as inline code", () => {
@@ -1469,13 +1914,19 @@ describe("MarkdownRenderer", () => {
     expect(screen.getByRole("heading", { name: "Tail Heading", level: 2 })).toBeTruthy();
   });
 
-  it("renders bracket-delimited LaTeX as display math", () => {
+  const ordinaryMath = (container: ParentNode) => Array.from(container.querySelectorAll<HTMLElement>("span[data-math-source]")).map(node => ({
+    source: node.dataset.mathSource,
+    display: node.dataset.mathDisplay === "true",
+  }));
+
+  it("renders single-line bracket-delimited LaTeX as native inline math", () => {
     const { container } = render(
       <MarkdownRenderer content={String.raw`已知 \[ a_1=3,\qquad a_{n+1}=\frac{a_n}{n}+\frac1{n(n+1)}. \]`} />,
     );
 
-    expect(container.querySelector(".katex-display")).toBeTruthy();
+    expect(container.querySelector(".katex-display")).toBeNull();
     expect(container.querySelector(".katex")).toBeTruthy();
+    expect(ordinaryMath(container)).toEqual([{ source: String.raw`a_1=3,\qquad a_{n+1}=\frac{a_n}{n}+\frac1{n(n+1)}.`, display: false }]);
     expect(document.body.textContent).not.toContain(String.raw`\[`);
     expect(document.body.textContent).not.toContain("[ a_1=3");
   });
@@ -1487,31 +1938,211 @@ describe("MarkdownRenderer", () => {
 
     expect(container.querySelector(".katex")).toBeTruthy();
     expect(container.querySelector(".katex-display")).toBeNull();
+    expect(ordinaryMath(container)).toEqual([{ source: String.raw`a_n=1+\frac2n`, display: false }]);
     expect(document.body.textContent).not.toContain(String.raw`\(`);
     expect(document.body.textContent).not.toContain("(a_n=1");
   });
 
-  it("normalizes model display-math blocks that close after prose", () => {
+  it("renders native display-math blocks without turning them into code snippets", () => {
     const content = [
       "搞定，精确值是",
       "",
-      "$$\\boxed{I=\\frac{7}{2}\\,\\zeta(3)\\ln 2-\\frac{19}{8}\\zeta(4)}$$",
+      "$$",
+      "\\boxed{I=\\frac{7}{2}\\,\\zeta(3)\\ln 2-\\frac{19}{8}\\zeta(4)}",
+      "$$",
       "",
       "**2. 先对 $k$ 求和。**",
-      "$$\\frac{I}{2}=\\zeta(3)\\ln2-C",
-      "=\\zeta(3)\\ln2-C .$$",
+      "$$",
+      "\\frac{I}{2}=\\zeta(3)\\ln2-C",
+      "=\\zeta(3)\\ln2-C .",
+      "$$",
       "",
       "**3. 线性交错 Euler 和 $C$ 的标准值。**",
-      "$$\\sum_{n\\ge1}\\frac{(-1)^{n-1}H_n^{(3)}}{n}=C=\\frac{19}{16}\\zeta(4)-\\frac{3}{4}\\zeta(3)\\ln2 .$$",
+      "\\[",
+      "\\sum_{n\\ge1}\\frac{(-1)^{n-1}H_n^{(3)}}{n}=C=\\frac{19}{16}\\zeta(4)-\\frac{3}{4}\\zeta(3)\\ln2 .",
+      "\\]",
     ].join("\n");
 
     const { container } = render(<MarkdownRenderer content={content} />);
 
     expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
-    expect(container.querySelectorAll(".katex-display").length).toBeGreaterThanOrEqual(3);
+    expect(container.querySelectorAll(".katex-display")).toHaveLength(3);
+    expect(container.querySelectorAll("span.md-math-display[data-math-display=true]")).toHaveLength(3);
+    expect(container.querySelector(".code-snippet, .code-toolbar, pre")).toBeNull();
     expect(screen.getByText(/2\. 先对/)).toBeTruthy();
     expect(document.body.textContent).toContain("线性交错 Euler 和");
     expect(document.body.textContent).not.toContain("**3. 线性交错 Euler");
+  });
+
+  it.each(["$$ x+y $$", "$$$x+y$$$", String.raw`\[ x+y \]`])("keeps same-line multiple delimiters inline: %s", content => {
+    const { container } = render(<MarkdownRenderer content={content} />);
+    expect(ordinaryMath(container)).toEqual([{ source: "x+y", display: false }]);
+    expect(container.querySelector(".katex-display, .md-math-display, pre")).toBeNull();
+  });
+
+  it.each(["$$", String.raw`\[`])("retains native unclosed block math through streaming and closing: %s", opening => {
+    const closing = opening === "$$" ? "$$" : String.raw`\]`;
+    const partial = `> BEFORE\n> ${opening}\n> x+y`;
+    const final = `${partial}\n> ${closing}\n> AFTER`;
+    const view = render(<MarkdownRenderer content={partial} isStreaming />);
+    expect(ordinaryMath(view.container)).toEqual([{ source: "x+y", display: true }]);
+    for (const streaming of [true, false]) {
+      view.rerender(<MarkdownRenderer content={final} isStreaming={streaming} />);
+      expect(ordinaryMath(view.container)).toEqual([{ source: "x+y", display: true }]);
+      const quote = view.container.querySelector("blockquote")!;
+      expect(quote.contains(view.container.querySelector("[data-math-source]"))).toBe(true);
+      expect(within(quote).getByText("BEFORE")).toBeTruthy();
+      expect(within(quote).getByText("AFTER")).toBeTruthy();
+    }
+    view.rerender(<MarkdownRenderer key="cold-math" content={final} />);
+    expect(ordinaryMath(view.container)).toEqual([{ source: "x+y", display: true }]);
+    expect(within(view.container.querySelector("blockquote")!).getByText("AFTER")).toBeTruthy();
+  });
+
+  const mathContainers = [
+    { kind: "blockquote", source: "> BEFORE\n> OPEN\n> q_1+q_2=q_3\n> CLOSE\n> AFTER", owner: "blockquote", formula: "q_1+q_2=q_3", quoted: true, list: false },
+    { kind: "ordered list", source: "1. BEFORE\n\n   OPEN\n   l_1+l_2=l_3\n   CLOSE\n\n   AFTER\n\n2. NEXT", owner: "li", formula: "l_1+l_2=l_3", quoted: false, list: true },
+    { kind: "quoted ordered list", source: "> 1. BEFORE\n>\n>    OPEN\n>    b_1+b_2=b_3\n>    CLOSE\n>\n>    AFTER\n>\n> 2. NEXT", owner: "li", formula: "b_1+b_2=b_3", quoted: true, list: true },
+  ];
+  it.each(mathContainers.flatMap(fixture => ["$$", String.raw`\[`].map(opening => ({ ...fixture, opening }))))(
+    "keeps $opening display math and following prose in their $kind container", fixture => {
+      const closing = fixture.opening === "$$" ? "$$" : String.raw`\]`;
+      const content = fixture.source.replace("OPEN", () => fixture.opening).replace("CLOSE", () => closing);
+      const { container } = render(<MarkdownRenderer content={content} />);
+      expect(ordinaryMath(container)).toEqual([{ source: fixture.formula, display: true }]);
+      expect(container.querySelectorAll(".katex-display")).toHaveLength(1);
+      expect(container.querySelector(".katex-error")).toBeNull();
+      const math = container.querySelector("[data-math-source]")!;
+      const owner = math.closest(fixture.owner)!;
+      expect(owner).toBeTruthy();
+      expect(within(owner).getByText("BEFORE")).toBeTruthy();
+      expect(within(owner).getByText("AFTER")).toBeTruthy();
+      expect(Boolean(math.closest("blockquote"))).toBe(fixture.quoted);
+      if (fixture.list) {
+        expect(container.querySelectorAll("ol > li")).toHaveLength(2);
+        expect(within(container.querySelectorAll("ol > li")[1] as HTMLElement).getByText("NEXT")).toBeTruthy();
+      }
+    },
+  );
+
+  // Expected math values come from the current XpUB + Wwdm caller, including
+  // its first-closer, currency/link and escaped-delimiter boundaries.
+  it.each([
+    { content: "$5 和 $10", sources: [] },
+    { content: "$5 and $10", sources: [] },
+    { content: "$E=mc^2$", sources: ["E=mc^2"] },
+    { content: "$R41_SINGLE_DOLLAR$", sources: ["R41_SINGLE_DOLLAR"] },
+    { content: "$5, ($E=mc^2$)", sources: ["E=mc^2"] },
+    { content: "$5 \"$E=mc^2$\"", sources: ["E=mc^2"] },
+    { content: "$5 *$E=mc^2$*", sources: ["E=mc^2"] },
+    { content: "$5 and ($.5$)", sources: [".5"] },
+    { content: "$ x$", sources: [] },
+    { content: "$x $", sources: [] },
+    { content: "$x\t$", sources: [] },
+    { content: "$x$2", sources: [] },
+    { content: "$a$$b$", sources: [] },
+    { content: "$x/$y", sources: [] },
+    { content: "$x/$_y$", sources: ["_y"] },
+    { content: "$x\n\n+y$", sources: [] },
+    { content: String.raw`$x\$+y$`, sources: [String.raw`x\$+y`] },
+    { content: "$x\n+y$", sources: ["x\n+y"] },
+    { content: "$x\r\n+y$", sources: ["x\n+y"] },
+    { content: "$x\t+y$", sources: ["x\t+y"] },
+    { content: String.raw`\$x$`, sources: [] },
+    { content: String.raw`\\$x$`, sources: ["x"] },
+    { content: String.raw`\$$x$`, sources: ["x"] },
+    { content: "[a $x$](https://example.test)", sources: [] },
+    { content: "[a $$x$$](https://example.test)", sources: ["x"] },
+    { content: "[unmatched $x$", sources: ["x"] },
+    { content: "[a $x$][r]\n\n[r]: https://example.test", sources: [] },
+    { content: '<a href="https://example.test">$x$</a> $y$', sources: ["y"] },
+    { content: "<https://example.test/$x$>", sources: [] },
+    { content: "$5 [x](https://example.test/$)", sources: [] },
+    { content: "$5 ![x](https://example.test/$)", sources: [] },
+    { content: "$5 <https://example.test/$x>", sources: [] },
+    { content: "$5 [x][r$]\n\n[r$]: https://example.test", sources: [] },
+    { content: "$5 [[x](u)v$](w)", sources: ["5 [[x](u)v"] },
+    { content: "$5 [a ![b](u)z$](v)", sources: [] },
+    { content: "[a [b](u) $x$](v)", sources: ["x"] },
+  ])("uses native inline math boundaries for $content", ({ content, sources }) => {
+    const { container } = render(<MarkdownRenderer content={content} />);
+    expect(ordinaryMath(container)).toEqual(sources.map(source => ({ source, display: false })));
+    expect(container.querySelector(".katex-display")).toBeNull();
+    if (content === "$5 和 $10" || content === "$5 and $10") {
+      expect(container.textContent).toBe(content);
+      expect(container.querySelector(".katex")).toBeNull();
+    }
+  });
+
+  it.each(["$x$", "$$x$$", String.raw`\(x\)`, String.raw`\[x\]`])("preserves authored math delimiters in image alt text: %s", formula => {
+    const { container } = render(<MarkdownRenderer content={`![alt ${formula}](data:image/png;base64,aGVsbG8=)`} />);
+    expect(ordinaryMath(container)).toEqual([]);
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.querySelector("img")?.getAttribute("alt")).toBe(`alt ${formula === String.raw`\[x\]` ? "[x]" : formula}`);
+  });
+
+  it("keeps reference-image math as native label text using this reply's definitions", () => {
+    const { container } = render(<MarkdownRenderer content={String.raw`![alt \(x\)][r]` + "\n\n[r]: data:image/png;base64,aGVsbG8="} />);
+    expect(ordinaryMath(container)).toEqual([]);
+    expect(container.querySelector("img")?.getAttribute("alt")).toBe(String.raw`alt \(x\)`);
+  });
+
+  it("keeps math link definitions isolated across replies and task-heading reparses", () => {
+    const linked = render(<MarkdownRenderer content={"- [ ] ## [a $x$][r]\n\n[r]: https://example.test"} />);
+    const unlinked = render(<MarkdownRenderer content={"[a $x$][r]"} />);
+    expect(ordinaryMath(linked.container)).toEqual([]);
+    expect(linked.container.querySelector("h2")).toBeTruthy();
+    expect(ordinaryMath(unlinked.container)).toEqual([{ source: "x", display: false }]);
+    linked.rerender(<MarkdownRenderer content={"- [ ] ## [a $y$][r]\n\n[r]: https://example.test"} />);
+    expect(ordinaryMath(linked.container)).toEqual([]);
+    expect(ordinaryMath(unlinked.container)).toEqual([{ source: "x", display: false }]);
+  });
+
+  it("normalizes only formula newlines while keeping code and escaped math literal", () => {
+    const content = [
+      "Code: `$literal$` and `\\(literal\\)` and \\$escaped$",
+      "",
+      "```text",
+      String.raw`$fenced$ \[fenced\]`,
+      "```",
+      "",
+      "> $$\r\n> x+y\r\n> $$",
+    ].join("\n");
+    const { container } = render(<MarkdownRenderer content={content} />);
+    expect(ordinaryMath(container)).toEqual([{ source: "x+y", display: true }]);
+    expect(Array.from(container.querySelectorAll("p > code")).map(node => node.textContent)).toEqual(["$literal$", String.raw`\(literal\)`]);
+    expect(container.querySelector("pre code")?.textContent).toBe(String.raw`$fenced$ \[fenced\]`);
+    expect(container.textContent).toContain("$escaped$");
+  });
+
+  it("settles streamed valid single-dollar math without consuming an earlier currency pair", () => {
+    const prefix = `${"A".repeat(240)}\n\n`;
+    const partial = `${prefix}$5 和 $10。公式 $E=mc^`;
+    const final = `${partial}2$。`;
+    const view = render(<MarkdownRenderer content={partial} isStreaming />);
+    expect(ordinaryMath(view.container)).toEqual([]);
+    for (const streaming of [true, false]) {
+      view.rerender(<MarkdownRenderer content={final} isStreaming={streaming} />);
+      expect(ordinaryMath(view.container)).toEqual([{ source: "E=mc^2", display: false }]);
+      expect(view.container.textContent).toContain("$5 和 $10");
+    }
+    view.rerender(<MarkdownRenderer key="cold-single-dollar" content={final} />);
+    expect(ordinaryMath(view.container)).toEqual([{ source: "E=mc^2", display: false }]);
+    expect(view.container.textContent).toContain("$5 和 $10");
+  });
+
+  it("keeps many invalid currency and backslash triggers literal across one multiline paragraph", () => {
+    const prices = Array.from({ length: 800 }, () => String.raw`$5 和 $10 \notMath`).join("\n");
+    const content = `${prices}\n$E=mc^2$ and \\(x+y\\)\n\n> \\[\n> q+r\n> \\]`;
+    const { container } = render(<MarkdownRenderer content={content} />);
+    expect(ordinaryMath(container)).toEqual([
+      { source: "E=mc^2", display: false },
+      { source: "x+y", display: false },
+      { source: "q+r", display: true },
+    ]);
+    expect(container.textContent?.match(/\$5 和 \$10/g)).toHaveLength(800);
+    expect(container.textContent).toContain(String.raw`\notMath`);
+    expect(container.querySelector("blockquote [data-math-source]")?.getAttribute("data-math-source")).toBe("q+r");
   });
 
   it("renders GFM task lists with checkboxes and preserves marker-suppression classes", () => {

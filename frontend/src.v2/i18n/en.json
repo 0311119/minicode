@@ -2465,5 +2465,20 @@
   "环境变量凭据已保存，正在验证…": "Saved credentials, verifying…",
   "在此填写并保存环境变量凭据后会自动注入该智能体。": "Enter and save your key below; MiniCode injects it securely for this agent.",
   "搜索文件或输入网址": "Search files or enter a URL",
-  "附加文件或连接应用": "Attach files or connect apps"
+  "附加文件或连接应用": "Attach files or connect apps",
+  "显示源码": "Show source",
+  "显示预览": "Show preview",
+  "Mermaid 图表": "Mermaid diagram",
+  "正在加载图表": "Loading diagram",
+  "图表选项": "Diagram options",
+  "展开图表": "Expand diagram",
+  "复制为代码": "Copy as code",
+  "下载图像": "Download image",
+  "图表预览": "Diagram preview",
+  "关闭图表预览": "Close diagram preview",
+  "放大图像": "Zoom in",
+  "缩小图像": "Zoom out",
+  "重置缩放": "Reset zoom",
+  "无法下载预览": "Could not download preview",
+  "无法打开图表预览": "Could not open diagram preview"
 }

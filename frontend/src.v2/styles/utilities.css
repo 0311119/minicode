@@ -127,26 +127,59 @@
   text-rendering: optimizeLegibility;
 }
 
-.md-mermaid {
-  max-width: 100%;
-  max-height: min(65vh, 620px);
-  overflow: auto;
-  overscroll-behavior: contain;
-  padding: 12px;
-  background: var(--surface-soft);
-  border: 0;
-  border-radius: 0;
-  scrollbar-width: thin;
-  scrollbar-color: var(--text-muted) var(--surface-soft);
+/* 70bc91d: panel limits apply only while the thread summary occupies the wide-block gutter. */
+:root { --wide-block-panel-max-width-override: calc(infinity * 1px); }
+[data-app-shell-main-content-layout]:has([data-pip-obstacle="thread-summary-panel"]) {
+  --wide-block-panel-max-width-override: initial;
 }
 
-.md-mermaid > svg { display: block; max-width: none; flex-shrink: 0; }
-.md-mermaid svg text { fill: var(--text-primary); opacity: 1; }
-.md-mermaid::-webkit-scrollbar { width: 10px; height: 10px; }
-.md-mermaid::-webkit-scrollbar-thumb { background: var(--text-muted); border: 2px solid var(--surface-soft); border-radius: 6px; }
-.md-mermaid::-webkit-scrollbar-track,
-.md-mermaid::-webkit-scrollbar-corner { background: var(--surface-soft); }
-.md-mermaid:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.md-mermaid-block { position: relative; min-width: 0; margin-block: calc(var(--markdown-space) * 2); }
+.md-mermaid-block:has([data-mermaid-streaming]) { margin-block: 0; }
+.md-mermaid-wide-block {
+  --wide-block-extra-gutter: calc(var(--thread-content-margin, 24px) + var(--spacing, 4px) * 9);
+  --wide-block-container-max-width: max(100%, calc(100cqi - 2 * (var(--padding-toolbar, 8px) + var(--wide-block-extra-gutter) + var(--thread-wide-block-inline-shift, 0px))));
+  --wide-block-max-width: calc(var(--markdown-wide-block-max-width, 56rem) + 8rem);
+  --wide-block-panel-max-width: var(--wide-block-panel-max-width-override, calc(100cqi - var(--thread-content-max-width) + var(--thread-content-margin, 24px) * 3 + var(--thread-wide-block-inline-shift, 0px) * 2));
+  --wide-block-width: min(var(--wide-block-max-width), var(--wide-block-container-max-width), var(--wide-block-panel-max-width));
+}
+.md-mermaid-wide-block:not(:has([data-mermaid-streaming])) { width: var(--wide-block-width); max-width: none; justify-self: unsafe center; }
+.md-mermaid {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-width: 0;
+  outline: none;
+}
+.md-mermaid:not(:has([data-mermaid-streaming])) { min-height: 240px; }
+.md-mermaid-svg { display: flex; align-items: center; justify-content: center; width: 100%; min-height: 240px; overflow: hidden; border-radius: 8px; }
+.md-mermaid-svg > svg { display: block; width: auto; height: auto; max-width: 100%; }
+.md-mermaid .code-block-wrapper { width: 100%; }
+.md-mermaid-skeleton { width: 100%; min-height: 240px; aspect-ratio: 16 / 9; border-radius: 8px; background: var(--surface-soft); }
+.md-mermaid-streaming { color: var(--text-muted); font-size: var(--text-sm); }
+.md-mermaid-controls {
+  position: absolute; inset-block-start: 0; inset-inline-end: 0; z-index: 50;
+  display: flex; width: fit-content; align-items: center; gap: 4px; padding: 2px;
+  border-radius: 9999px; background: var(--surface-base); color: var(--text-tertiary);
+  user-select: none; pointer-events: none; opacity: 0;
+}
+.md-mermaid-block:hover .md-mermaid-controls,
+.md-mermaid-block:focus-within .md-mermaid-controls,
+.md-mermaid-controls[data-visible="true"],
+.md-mermaid-controls:has([data-state="open"]) { pointer-events: auto; opacity: 1; }
+.md-mermaid-action {
+  display: flex; align-items: center; justify-content: center; width: 36px; height: 36px;
+  padding: 0; border: 0; border-radius: 9999px; background: transparent; color: var(--text-tertiary);
+  cursor: pointer; outline: none;
+}
+.md-mermaid-action:hover, .md-mermaid-action[data-state="open"] { background: var(--codex-background-secondary-ghost-hover); color: var(--text-primary); }
+.md-mermaid-action:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+@media (pointer: coarse), (hover: none) { .md-mermaid-controls { pointer-events: auto; opacity: 1; } }
+.md-mermaid-preview-card { display: flex; min-height: 0; width: 100%; flex: 1; overflow: hidden; border-radius: 16px; background: var(--codex-surface-elevated-secondary); padding: 16px; }
+.md-mermaid-preview-svg { flex-shrink: 0; margin: auto; }
+.md-mermaid-preview-svg > svg { display: block; width: 100% !important; height: 100% !important; max-width: none !important; max-height: none !important; }
 
 .cjk-title {
   font-family: var(--font-ui);
@@ -164,14 +197,52 @@
 
 .md-prose .katex {
   color: inherit;
-  font-size: 1.02em;
+  font-size: 1.21em;
 }
 
-.md-prose .katex-display {
-  margin: 0.75em 0;
-  overflow-x: auto;
-  overflow-y: hidden;
-  padding: 2px 0;
+.md-prose .md-math-display {
+  display: flow-root;
+  padding-block: 16px;
+  font-size: var(--mc-font-reading, 14px);
+  line-height: 1.625;
+}
+
+.md-prose [data-math-display="true"] .katex-display {
+  max-width: 100%;
+  margin-block: 0;
+  overflow: auto hidden;
+  padding: 0;
+}
+
+.code-block-with-preview {
+  min-block-size: calc(20px + 26px + max(1.5em, 20px));
+}
+.code-block-with-preview .code-block-preview-header { gap: 4px; flex-wrap: wrap; }
+.code-block-with-preview .code-action-btn { width: 20px; height: 20px; min-height: 20px; border-radius: 4px; }
+.code-block-with-preview .code-block-title { flex: 0 1 auto; }
+.code-block-showing-preview {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+.code-block-showing-preview .code-block-preview-header {
+  position: relative;
+  top: auto;
+  min-height: 0;
+  padding: 5px 6px;
+  background: transparent;
+  color: var(--text-muted);
+}
+.code-block-showing-preview .code-block-title { display: flex; align-items: center; height: 20px; }
+@media (hover: hover) {
+  .code-block-showing-preview:not(:hover, :focus-within) .code-block-preview-header {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+@media (hover: none), (pointer: coarse) {
+  .code-block-with-preview .code-action-btn { min-height: 20px; }
 }
 
 /* GFM task controls mirror the native read-only default checkbox. */
