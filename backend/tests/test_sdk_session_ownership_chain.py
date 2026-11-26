@@ -2567,3 +2567,399 @@ def test_plugin_list_respects_cwds_aggregation_order_empty_and_same_name_paths(
         assert blank_entry.value.code == INVALID_PARAMS
 
     asyncio.run(scenario())
+
+
+async def _open_app_server_rpc(service):
+    import json
+    from backend.app_server.protocol import JsonRpcSession
+
+    class _InMemoryTransport:
+        def __init__(self) -> None:
+            self.inbound: asyncio.Queue[str | None] = asyncio.Queue()
+            self.outbound: asyncio.Queue[dict] = asyncio.Queue()
+            self.notifications: list[dict] = []
+
+        async def read_message(self) -> str | None:
+            return await self.inbound.get()
+
+        async def write_message(self, text: str) -> None:
+            msg = json.loads(text)
+            if "method" in msg and "id" not in msg:
+                self.notifications.append(msg)
+            else:
+                await self.outbound.put(msg)
+
+        async def close(self) -> None:
+            await self.inbound.put(None)
+
+    transport = _InMemoryTransport()
+    session = JsonRpcSession(transport)
+    service.bind(session)
+    serve_task = asyncio.create_task(session.serve_forever())
+    rid = 0
+
+    async def call(method: str, params: dict | None = None) -> dict:
+        nonlocal rid
+        rid += 1
+        req_id = rid
+        await transport.inbound.put(
+            json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}})
+        )
+        while True:
+            msg = await asyncio.wait_for(transport.outbound.get(), 10)
+            if msg.get("id") == req_id:
+                return msg
+
+    init_resp = await call("initialize", {"clientInfo": {"name": "pytest-rpc", "version": "1"}})
+    assert "result" in init_resp
+    inited_resp = await call("initialized", {})
+    assert inited_resp.get("result") == {}
+    return transport, session, serve_task, call
+
+
+def test_app_server_model_list_catalog_provider_hidden_and_pagination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import backend.config as config
+    import backend.config_helpers as config_helpers
+    import backend.llm.model_runtime as model_runtime_mod
+    from backend.app_server.protocol import INVALID_PARAMS
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+
+    state_dir = tmp_path / "state"
+    home_dir = tmp_path / "home"
+    workspace = tmp_path / "ws"
+    state_dir.mkdir()
+    home_dir.mkdir()
+    workspace.mkdir()
+    (workspace / ".git").mkdir()
+
+    settings_file = state_dir / "settings.json"
+    models_file = state_dir / "models.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "features": {"plugins": False, "hooks": False, "memories": False},
+                "llm": {
+                    "provider": "custom",
+                    "custom": {
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "model": "audit-c1",
+                        "available_models": ["audit-c1", "audit-c2", "audit-c3"],
+                        "wire_api": "chat",
+                        "proxy_mode": "direct",
+                    },
+                    "openai": {
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "model": "audit-o1",
+                        "available_models": ["audit-o1", "audit-o2"],
+                        "wire_api": "responses",
+                        "proxy_mode": "direct",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    models_file.write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "custom": {
+                        "model_overrides": {
+                            "audit-c2": {"description": "Second custom model"},
+                            "audit-c3": {"hidden": True, "description": "Hidden custom model"},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(state_dir))
+    monkeypatch.setenv("MINICODE_CONFIG_DIR", str(state_dir))
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(tmp_path / "managed"))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setattr(config, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(model_runtime_mod, "_DEFAULT_MODELS_CONFIG_FILE", models_file)
+
+    async def scenario() -> None:
+        repo = ConversationRepository(base_dir=tmp_path / "repos")
+        service = AppServerService(repository=repo, default_workspace=workspace)
+        transport, _session, serve_task, call = await _open_app_server_rpc(service)
+        try:
+            default_res = (await call("model/list", {}))["result"]
+            assert [item["id"] for item in default_res["data"]] == ["audit-c1", "audit-c2", "audit-c3"]
+            assert default_res["nextCursor"] is None
+            assert sum(1 for item in default_res["data"] if item["isDefault"]) == 1
+            for item in default_res["data"]:
+                assert {
+                    "id",
+                    "model",
+                    "provider",
+                    "displayName",
+                    "description",
+                    "hidden",
+                    "isDefault",
+                    "supportedReasoningEfforts",
+                    "defaultReasoningEffort",
+                    "inputModalities",
+                } <= set(item)
+            assert default_res["data"][0]["isDefault"] is True
+
+            page1 = (await call("model/list", {"limit": 1}))["result"]
+            assert [item["id"] for item in page1["data"]] == ["audit-c1"]
+            assert page1["data"][0]["isDefault"] is True
+            assert page1["nextCursor"] == "1"
+
+            page2 = (await call("model/list", {"limit": 1, "cursor": page1["nextCursor"]}))["result"]
+            assert [item["id"] for item in page2["data"]] == ["audit-c2"]
+            assert page2["data"][0]["isDefault"] is False
+            assert page2["nextCursor"] == "2"
+
+            page3 = (await call("model/list", {"limit": 1, "cursor": page2["nextCursor"]}))["result"]
+            assert [item["id"] for item in page3["data"]] == ["audit-c3"]
+            assert page3["data"][0]["isDefault"] is False
+            assert page3["nextCursor"] is None
+
+            after_end = (await call("model/list", {"limit": 1, "cursor": "3"}))["result"]
+            assert after_end == {"data": [], "nextCursor": None}
+
+            custom_filtered = (await call("model/list", {"modelProvider": "custom"}))["result"]
+            assert [item["id"] for item in custom_filtered["data"]] == ["audit-c1", "audit-c2"]
+            assert custom_filtered["data"][1]["description"] == "Second custom model"
+            assert custom_filtered["data"][1]["hidden"] is False
+
+            custom_with_hidden = (await call("model/list", {"modelProvider": "custom", "includeHidden": True}))["result"]
+            assert [item["id"] for item in custom_with_hidden["data"]] == ["audit-c1", "audit-c2", "audit-c3"]
+            assert custom_with_hidden["data"][2]["hidden"] is True
+            assert custom_with_hidden["data"][2]["description"] == "Hidden custom model"
+
+            openai_res = (await call("model/list", {"modelProvider": "openai"}))["result"]
+            assert [item["id"] for item in openai_res["data"]] == ["audit-o1", "audit-o2"]
+            assert all(item["provider"] == "openai" for item in openai_res["data"])
+            assert sum(1 for item in openai_res["data"] if item["isDefault"]) == 1
+            assert openai_res["data"][0]["isDefault"] is True
+
+            bad_provider = await call("model/list", {"modelProvider": "does-not-exist"})
+            assert bad_provider["error"]["code"] == INVALID_PARAMS
+
+            bad_cursor = await call("model/list", {"cursor": "invalid", "limit": 1})
+            assert bad_cursor["error"]["code"] == INVALID_PARAMS
+
+            oob_cursor = await call("model/list", {"cursor": "99", "limit": 1})
+            assert oob_cursor["error"]["code"] == INVALID_PARAMS
+
+            bad_limit = await call("model/list", {"limit": 0})
+            assert bad_limit["error"]["code"] == INVALID_PARAMS
+        finally:
+            await transport.inbound.put(None)
+            await asyncio.wait_for(serve_task, 10)
+            await service.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_app_server_skills_list_multi_cwd_order_and_error_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import backend.config as config
+    import backend.config_helpers as config_helpers
+    from backend.app_server.protocol import INVALID_PARAMS
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+
+    state_dir = tmp_path / "state"
+    home_dir = tmp_path / "home"
+    state_dir.mkdir()
+    home_dir.mkdir()
+    settings_file = state_dir / "settings.json"
+    settings_file.write_text(
+        json.dumps({"features": {"plugins": False, "hooks": False, "memories": False}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(state_dir))
+    monkeypatch.setenv("MINICODE_CONFIG_DIR", str(state_dir))
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(tmp_path / "managed"))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setattr(config, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_file)
+
+    def _make_project(folder: str, skill_name: str) -> Path:
+        root = tmp_path / folder
+        (root / ".git").mkdir(parents=True)
+        skill = root / ".agents" / "skills" / skill_name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(
+            f"---\nname: {skill_name}\ndescription: Owned {skill_name}.\n---\nBody\n",
+            encoding="utf-8",
+        )
+        return root
+
+    ws_a = _make_project("project-a", "audit-skill-a")
+    ws_b = _make_project("project-b", "audit-skill-b")
+    missing_ws = tmp_path / "missing-ws"
+    broken_ws = tmp_path / "broken-ws"
+    (broken_ws / ".git").mkdir(parents=True)
+    (broken_ws / ".minicode").mkdir()
+    (broken_ws / ".minicode" / "config.toml").write_text("broken = [unterminated\n", encoding="utf-8")
+    monkeypatch.setattr(
+        "backend.workspace.trust.is_workspace_trusted",
+        lambda path: Path(path).resolve() == broken_ws.resolve(),
+    )
+
+    def _owned_names(entry: dict) -> list[str]:
+        return [s["name"] for s in entry["skills"] if s["name"].startswith("audit-skill-")]
+
+    async def scenario() -> None:
+        repo = ConversationRepository(base_dir=tmp_path / "repos")
+        service = AppServerService(repository=repo, default_workspace=ws_a)
+        transport, _session, serve_task, call = await _open_app_server_rpc(service)
+        try:
+            only_a = (await call("skills/list", {"cwds": [str(ws_a)]}))["result"]["data"]
+            assert len(only_a) == 1
+            assert only_a[0]["cwd"] == str(ws_a)
+            assert _owned_names(only_a[0]) == ["audit-skill-a"]
+
+            only_b = (await call("skills/list", {"cwds": [str(ws_b)]}))["result"]["data"]
+            assert len(only_b) == 1
+            assert only_b[0]["cwd"] == str(ws_b)
+            assert _owned_names(only_b[0]) == ["audit-skill-b"]
+
+            both_ab = (await call("skills/list", {"cwds": [str(ws_a), str(ws_b)]}))["result"]["data"]
+            assert [entry["cwd"] for entry in both_ab] == [str(ws_a), str(ws_b)]
+            assert _owned_names(both_ab[0]) == ["audit-skill-a"]
+            assert _owned_names(both_ab[1]) == ["audit-skill-b"]
+
+            both_ba = (await call("skills/list", {"cwds": [str(ws_b), str(ws_a)], "forceReload": True}))["result"]["data"]
+            assert [entry["cwd"] for entry in both_ba] == [str(ws_b), str(ws_a)]
+            assert _owned_names(both_ba[0]) == ["audit-skill-b"]
+            assert _owned_names(both_ba[1]) == ["audit-skill-a"]
+
+            omitted = (await call("skills/list", {}))["result"]["data"]
+            assert [entry["cwd"] for entry in omitted] == [str(ws_a.resolve())]
+            assert _owned_names(omitted[0]) == ["audit-skill-a"]
+
+            empty = (await call("skills/list", {"cwds": []}))["result"]["data"]
+            assert [entry["cwd"] for entry in empty] == [str(ws_a.resolve())]
+            assert _owned_names(empty[0]) == ["audit-skill-a"]
+
+            mixed = (
+                await call("skills/list", {"cwds": [str(missing_ws), str(ws_a), str(broken_ws), str(ws_b)]})
+            )["result"]["data"]
+            assert [entry["cwd"] for entry in mixed] == [str(missing_ws), str(ws_a), str(broken_ws), str(ws_b)]
+            assert mixed[0]["skills"] == [] and len(mixed[0]["errors"]) == 1
+            assert _owned_names(mixed[1]) == ["audit-skill-a"] and mixed[1]["errors"] == []
+            assert mixed[2]["skills"] == [] and len(mixed[2]["errors"]) == 1
+            assert _owned_names(mixed[3]) == ["audit-skill-b"] and mixed[3]["errors"] == []
+
+            bad_type = await call("skills/list", {"cwds": str(ws_a)})
+            assert bad_type["error"]["code"] == INVALID_PARAMS
+
+            blank_entry = await call("skills/list", {"cwds": ["   "]})
+            assert blank_entry["error"]["code"] == INVALID_PARAMS
+        finally:
+            await transport.inbound.put(None)
+            await asyncio.wait_for(serve_task, 10)
+            await service.shutdown()
+
+    asyncio.run(scenario())
+
+
+def test_app_server_skills_extra_roots_contract_and_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import backend.config as config
+    import backend.config_helpers as config_helpers
+    from backend.app_server.protocol import INVALID_PARAMS
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+
+    state_dir = tmp_path / "state"
+    home_dir = tmp_path / "home"
+    ws_a = tmp_path / "ws-a"
+    extra_dir = tmp_path / "extra-roots"
+    state_dir.mkdir()
+    home_dir.mkdir()
+    (ws_a / ".git").mkdir(parents=True)
+    extra_skill = extra_dir / "audit-extra-skill" / "SKILL.md"
+    extra_skill.parent.mkdir(parents=True)
+    extra_skill.write_text("---\nname: audit-extra-skill\ndescription: Extra root skill.\n---\nBody\n", encoding="utf-8")
+
+    settings_file = state_dir / "settings.json"
+    settings_file.write_text(
+        json.dumps({"features": {"plugins": False, "hooks": False, "memories": False}}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(state_dir))
+    monkeypatch.setenv("MINICODE_CONFIG_DIR", str(state_dir))
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("MINICODE_MANAGED_SETTINGS_DIR", str(tmp_path / "managed"))
+    monkeypatch.setenv("MINICODE_REQUIREMENTS_FILE", str(tmp_path / "absent-requirements.toml"))
+    monkeypatch.setenv("MINICODE_SYSTEM_CONFIG_FILE", str(tmp_path / "absent-system.toml"))
+    monkeypatch.setattr(config, "SETTINGS_FILE", settings_file)
+    monkeypatch.setattr(config_helpers, "SETTINGS_FILE", settings_file)
+
+    async def scenario() -> None:
+        repo = ConversationRepository(base_dir=tmp_path / "repos")
+        service = AppServerService(repository=repo, default_workspace=ws_a)
+        transport, _session, serve_task, call = await _open_app_server_rpc(service)
+        try:
+            initial = (await call("skills/list", {"cwds": [str(ws_a)]}))["result"]["data"]
+            assert all(s["name"] != "audit-extra-skill" for s in initial[0]["skills"])
+
+            set_std = await call("skills/extraRoots/set", {"extraRoots": [str(extra_dir)]})
+            assert set_std["result"] == {}
+            assert len(transport.notifications) == 1
+            assert transport.notifications[0]["method"] == "skills/changed"
+
+            after_std = (await call("skills/list", {"cwds": [str(ws_a)], "forceReload": True}))["result"]["data"]
+            assert any(s["name"] == "audit-extra-skill" for s in after_std[0]["skills"])
+
+            for invalid_params in (
+                {"extraRoots": ["relative/extra"]},
+                {"extraRoots": str(extra_dir)},
+                {},
+                {"extraRoots": [str(extra_dir)], "roots": []},
+            ):
+                err = await call("skills/extraRoots/set", invalid_params)
+                assert err["error"]["code"] == INVALID_PARAMS
+
+            still_present = (await call("skills/list", {"cwds": [str(ws_a)], "forceReload": True}))["result"]["data"]
+            assert any(s["name"] == "audit-extra-skill" for s in still_present[0]["skills"])
+
+            set_alias = await call("skills/extraRoots/set", {"roots": [str(extra_dir)]})
+            assert set_alias["result"] == {}
+            assert len(transport.notifications) == 2
+
+            after_alias = (await call("skills/list", {"cwds": [str(ws_a)], "forceReload": True}))["result"]["data"]
+            assert any(s["name"] == "audit-extra-skill" for s in after_alias[0]["skills"])
+
+            cleared = await call("skills/extraRoots/set", {"extraRoots": []})
+            assert cleared["result"] == {}
+            assert len(transport.notifications) == 3
+
+            after_clear = (await call("skills/list", {"cwds": [str(ws_a)], "forceReload": True}))["result"]["data"]
+            assert all(s["name"] != "audit-extra-skill" for s in after_clear[0]["skills"])
+        finally:
+            await transport.inbound.put(None)
+            await asyncio.wait_for(serve_task, 10)
+            await service.shutdown()
+        assert service.runtime_skill_roots is not None and service.runtime_skill_roots._closed is True
+
+    asyncio.run(scenario())

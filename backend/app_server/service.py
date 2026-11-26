@@ -29,18 +29,25 @@ from backend.async_cleanup import (
     cancel_and_drain,
     to_thread_cancel_safe,
 )
-from backend.config import load_config, load_config_layer_stack
+from backend.config import (
+    get_active_provider_id,
+    get_provider_profile_settings,
+    load_config,
+    load_config_layer_stack,
+)
 from backend.conversations.repository import ConversationRepository
 from backend.feature_flags import feature_flags_payload
 from backend.hooks.discovery import discover_hook_snapshot
 from backend.llm.model_registry import create_session_llm
+from backend.llm.model_runtime import ModelRuntime
+from backend.llm.model_selection import default_model_thinking_level, model_thinking_levels
 from backend.plugins.manager import MarketplaceRegistry, PluginManager
 from backend.services.plugin_settings_service import (
     get_plugin_settings,
     list_apps_runtime_snapshot,
     remove_plugin,
 )
-from backend.skills.loader import SkillLoader
+from backend.skills.loader import SkillDiscoveryCache, SkillLoader
 from backend.skills.manager import SkillManager
 from backend.skills.runtime_roots import RuntimeSkillRoots
 from backend.workspace.executor_fs_native import remove_file
@@ -1036,6 +1043,190 @@ def _marketplace_identity(item: Mapping[str, Any]) -> tuple[Any, ...]:
     return ("other", name, json.dumps(dict(source), sort_keys=True, ensure_ascii=False))
 
 
+def _resolve_model_list_params(params: Any) -> tuple[str | None, str | None, bool, int, int | None]:
+    """Validate and normalize standalone model/list request parameters."""
+    if not isinstance(params, Mapping):
+        raise JsonRpcError(INVALID_PARAMS, "params must be an object")
+
+    raw_cwd = params.get("cwd")
+    if raw_cwd is None:
+        cwd_override: str | None = None
+    elif isinstance(raw_cwd, str) and raw_cwd.strip() and "\x00" not in raw_cwd:
+        cwd_override = raw_cwd.strip()
+    else:
+        raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+
+    raw_provider_camel = params.get("modelProvider")
+    raw_provider_snake = params.get("model_provider")
+    if raw_provider_camel is not None:
+        if not isinstance(raw_provider_camel, str) or not raw_provider_camel.strip():
+            raise JsonRpcError(INVALID_PARAMS, f"Invalid modelProvider: {raw_provider_camel!r}")
+    if raw_provider_snake is not None:
+        if not isinstance(raw_provider_snake, str) or not raw_provider_snake.strip():
+            raise JsonRpcError(INVALID_PARAMS, f"Invalid model_provider: {raw_provider_snake!r}")
+    if (
+        raw_provider_camel is not None
+        and raw_provider_snake is not None
+        and raw_provider_camel.strip() != raw_provider_snake.strip()
+    ):
+        raise JsonRpcError(INVALID_PARAMS, "Conflicting modelProvider and model_provider parameters")
+    provider_raw = raw_provider_camel if raw_provider_camel is not None else raw_provider_snake
+    requested_provider = provider_raw.strip() if isinstance(provider_raw, str) else None
+
+    raw_hidden_camel = params.get("includeHidden")
+    raw_hidden_snake = params.get("include_hidden")
+    if raw_hidden_camel is not None and not isinstance(raw_hidden_camel, bool):
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid includeHidden: {raw_hidden_camel!r}")
+    if raw_hidden_snake is not None and not isinstance(raw_hidden_snake, bool):
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid include_hidden: {raw_hidden_snake!r}")
+    if raw_hidden_camel is not None and raw_hidden_snake is not None and raw_hidden_camel is not raw_hidden_snake:
+        raise JsonRpcError(INVALID_PARAMS, "Conflicting includeHidden and include_hidden parameters")
+    include_hidden = (
+        raw_hidden_camel
+        if raw_hidden_camel is not None
+        else (raw_hidden_snake if raw_hidden_snake is not None else False)
+    )
+
+    raw_cursor = params.get("cursor")
+    if raw_cursor is None:
+        start = 0
+    else:
+        if not isinstance(raw_cursor, str):
+            raise JsonRpcError(INVALID_PARAMS, f"Invalid cursor: {raw_cursor!r}")
+        token = raw_cursor.strip()
+        if not token or not token.isascii() or not token.isdigit():
+            raise JsonRpcError(INVALID_PARAMS, f"Invalid cursor: {raw_cursor!r}")
+        start = int(token)
+
+    raw_limit = params.get("limit")
+    if raw_limit is None:
+        limit: int | None = None
+    elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid limit: {raw_limit!r}")
+    else:
+        limit = raw_limit
+
+    return cwd_override, requested_provider, include_hidden, start, limit
+
+
+def _model_is_hidden(item: Any) -> bool:
+    extra = getattr(item, "extra", None)
+    if not isinstance(extra, Mapping):
+        return False
+    raw_hidden = extra.get("hidden")
+    if isinstance(raw_hidden, bool):
+        return raw_hidden
+    visibility = str(extra.get("visibility") or "").strip().lower()
+    return visibility in {"hide", "hidden", "none"}
+
+
+def _provider_default_selection(
+    provider_id: str,
+    cfg: Any,
+    settings: Mapping[str, Any],
+    *,
+    active_provider: str,
+) -> tuple[str, str]:
+    if provider_id in {"openai", "anthropic", "custom", "gcp"}:
+        llm_section = settings.get("llm") if isinstance(settings, Mapping) else None
+        provider_section = llm_section.get(provider_id) if isinstance(llm_section, Mapping) else None
+        model = str(provider_section.get("model") or "").strip() if isinstance(provider_section, Mapping) else ""
+        effort = (
+            str(provider_section.get("reasoning_effort") or "").strip()
+            if isinstance(provider_section, Mapping)
+            else ""
+        )
+        if provider_id == active_provider:
+            if not model:
+                model = str(getattr(cfg.llm, "model", "") or "").strip()
+            if not effort:
+                effort = str(getattr(cfg.llm, "reasoning_effort", "") or "").strip()
+        return model, effort
+    profile_section = get_provider_profile_settings(provider_id, settings, resolve_credentials=False)
+    if isinstance(profile_section, Mapping):
+        return (
+            str(profile_section.get("model") or "").strip(),
+            str(profile_section.get("reasoning_effort") or "").strip(),
+        )
+    return "", ""
+
+
+def _parse_skills_list_params(params: Any, default_workspace: Path) -> tuple[list[str], bool]:
+    """Validate and normalize standalone skills/list request parameters."""
+    if not isinstance(params, Mapping):
+        raise JsonRpcError(INVALID_PARAMS, "params must be an object")
+
+    raw_reload_camel = params.get("forceReload")
+    raw_reload_snake = params.get("force_reload")
+    if raw_reload_camel is not None and not isinstance(raw_reload_camel, bool):
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid forceReload: {raw_reload_camel!r}")
+    if raw_reload_snake is not None and not isinstance(raw_reload_snake, bool):
+        raise JsonRpcError(INVALID_PARAMS, f"Invalid force_reload: {raw_reload_snake!r}")
+    if raw_reload_camel is not None and raw_reload_snake is not None and raw_reload_camel is not raw_reload_snake:
+        raise JsonRpcError(INVALID_PARAMS, "Conflicting forceReload and force_reload parameters")
+    force_reload = (
+        raw_reload_camel
+        if raw_reload_camel is not None
+        else (raw_reload_snake if raw_reload_snake is not None else False)
+    )
+
+    raw_cwds = params.get("cwds")
+    if raw_cwds is None:
+        return [str(default_workspace)], force_reload
+    if not isinstance(raw_cwds, list):
+        raise JsonRpcError(INVALID_PARAMS, "cwds must be an array of paths")
+    if not raw_cwds:
+        return [str(default_workspace)], force_reload
+
+    target_cwds: list[str] = []
+    for raw_entry in raw_cwds:
+        if not isinstance(raw_entry, str) or "\x00" in raw_entry or not raw_entry.strip():
+            raise JsonRpcError(INVALID_PARAMS, "cwds entries must be non-empty strings")
+        target_cwds.append(raw_entry.strip())
+    return target_cwds, force_reload
+
+
+def _parse_extra_skill_roots_params(params: Any) -> list[str]:
+    """Validate standard extraRoots (and compat alias roots) before mutating state."""
+    if not isinstance(params, Mapping):
+        raise JsonRpcError(INVALID_PARAMS, "params must be an object")
+
+    has_extra = "extraRoots" in params
+    has_roots = "roots" in params
+    if not has_extra and not has_roots:
+        raise JsonRpcError(INVALID_PARAMS, "extraRoots is required")
+
+    def _validate_list(value: Any, field_name: str) -> list[str]:
+        if not isinstance(value, list):
+            raise JsonRpcError(INVALID_PARAMS, f"{field_name} must be an array of absolute paths")
+        cleaned: list[str] = []
+        for item in value:
+            if not isinstance(item, str) or "\x00" in item:
+                raise JsonRpcError(INVALID_PARAMS, f"{field_name} entries must be strings")
+            stripped = item.strip()
+            if not stripped or not Path(stripped).is_absolute():
+                raise JsonRpcError(INVALID_PARAMS, f"{field_name} entries must be absolute paths")
+            cleaned.append(stripped)
+        return cleaned
+
+    raw_extra = params.get("extraRoots")
+    raw_roots = params.get("roots")
+    if has_extra and has_roots and raw_extra is not None and raw_roots is not None:
+        extra_list = _validate_list(raw_extra, "extraRoots")
+        roots_list = _validate_list(raw_roots, "roots")
+        extra_norm = tuple(dict.fromkeys(RuntimeSkillRoots._normalize_path(item) for item in extra_list))
+        roots_norm = tuple(dict.fromkeys(RuntimeSkillRoots._normalize_path(item) for item in roots_list))
+        if extra_norm != roots_norm:
+            raise JsonRpcError(INVALID_PARAMS, "Conflicting extraRoots and roots parameters")
+        return extra_list
+    if has_extra and raw_extra is not None:
+        return _validate_list(raw_extra, "extraRoots")
+    if has_roots and raw_roots is not None:
+        return _validate_list(raw_roots, "roots")
+    field_name = "extraRoots" if has_extra else "roots"
+    return _validate_list(params.get(field_name), field_name)
+
+
 class AppServerService:
     """Implements Codex app-server v2 JSON-RPC methods over MiniCode's native backend."""
 
@@ -1138,14 +1329,69 @@ class AppServerService:
         }
 
     async def handle_model_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        cwd = Path(params.get("cwd") or self.default_workspace)
-        cfg = await to_thread_cancel_safe(load_config, cwd=cwd)
-        current_model = str(getattr(cfg.llm, "model", "") or "")
-        provider = str(getattr(cfg.llm, "provider", "") or "openai")
-        items: list[dict[str, Any]] = []
-        if current_model:
-            items.append({"id": current_model, "model": current_model, "provider": provider, "isDefault": True})
-        return {"data": items, "nextCursor": None}
+        cwd_override, requested_provider, include_hidden, start, limit = _resolve_model_list_params(params)
+        cwd = Path(cwd_override).expanduser() if cwd_override is not None else self.default_workspace
+        cfg = await to_thread_cancel_safe(load_config, cwd=cwd, resolve_credentials=False)
+        settings = cfg.config_layer_stack.effective_config()
+        runtime = await to_thread_cancel_safe(lambda: ModelRuntime(settings_snapshot=settings, cwd=cwd))
+        active_provider = get_active_provider_id(settings) or str(getattr(cfg.llm, "provider", "") or "openai")
+        provider_id = requested_provider or active_provider
+        provider_def = runtime.get_provider(provider_id)
+        if requested_provider is not None and provider_def is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Unknown model provider: {provider_id}")
+        definitions = provider_def.models if provider_def is not None else ()
+        configured_default_model, configured_effort = _provider_default_selection(
+            provider_id,
+            cfg,
+            settings,
+            active_provider=active_provider,
+        )
+
+        visible_items: list[tuple[Any, bool]] = []
+        for item in definitions:
+            is_hidden = _model_is_hidden(item)
+            if not include_hidden and is_hidden:
+                continue
+            visible_items.append((item, is_hidden))
+
+        filtered_ids = {item.id for item, _ in visible_items}
+        default_id = configured_default_model if configured_default_model in filtered_ids else ""
+        if not default_id and visible_items:
+            default_id = next((item.id for item, is_hidden in visible_items if not is_hidden), visible_items[0][0].id)
+
+        projected: list[dict[str, Any]] = []
+        for item, is_hidden in visible_items:
+            extra = item.extra if isinstance(getattr(item, "extra", None), Mapping) else {}
+            levels = list(model_thinking_levels(item, configured_reasoning_effort=configured_effort))
+            default_effort = default_model_thinking_level(item, levels) or (levels[0] if levels else "off")
+            projected.append(
+                {
+                    "id": item.id,
+                    "model": item.id,
+                    "provider": item.provider or provider_id,
+                    "displayName": str(item.name or item.id).strip() or item.id,
+                    "description": str(extra.get("description") or "").strip(),
+                    "hidden": is_hidden,
+                    "isDefault": item.id == default_id,
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": level, "description": ""}
+                        for level in levels
+                    ],
+                    "defaultReasoningEffort": default_effort,
+                    "inputModalities": list(item.input) if item.input else ["text"],
+                }
+            )
+
+        total = len(projected)
+        if start > total:
+            raise JsonRpcError(INVALID_PARAMS, f"cursor {start} exceeds total models {total}")
+        if start == total:
+            return {"data": [], "nextCursor": None}
+        if limit is None:
+            return {"data": projected[start:], "nextCursor": None}
+        end = min(start + limit, total)
+        next_cursor = str(end) if end < total else None
+        return {"data": projected[start:end], "nextCursor": next_cursor}
 
     async def handle_experimental_feature_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         cwd = Path(params.get("cwd") or self.default_workspace)
@@ -2210,33 +2456,78 @@ class AppServerService:
         return {"app": match}
 
     async def handle_skills_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        cwds = params.get("cwds")
-        cwd = Path(cwds[0]) if isinstance(cwds, list) and cwds else self.default_workspace
-        loader = SkillLoader(cwd)
-        mgr = SkillManager(loader)
-        await to_thread_cancel_safe(mgr.discover)
-        skills = [
-            {
-                "name": meta.name,
-                "description": meta.short_description or meta.description,
-                "path": str(meta.source_path),
-                "scope": meta.source_level,
-            }
-            for meta in mgr.list_metas()
-        ]
-        return {"data": [{"cwd": str(cwd), "skills": skills, "errors": []}]}
+        target_cwds, _force_reload = _parse_skills_list_params(params, self.default_workspace)
+        discovery_cache = SkillDiscoveryCache()
+        entries: list[dict[str, Any]] = []
+
+        for cwd_text in target_cwds:
+            cwd_path = Path(cwd_text).expanduser()
+            if not cwd_path.exists() or not cwd_path.is_dir():
+                entries.append(
+                    {
+                        "cwd": cwd_text,
+                        "skills": [],
+                        "errors": [{"path": cwd_text, "message": f"Workspace directory does not exist: {cwd_text}"}],
+                    }
+                )
+                continue
+            try:
+                stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd_path)
+                loader = SkillLoader(cwd_path)
+                loader._config_stack = stack
+                if self.runtime_skill_roots is not None:
+                    mgr = SkillManager(loader, runtime_roots=self.runtime_skill_roots)
+                else:
+                    if self._extra_skill_roots:
+                        loader.set_extra_roots(tuple(Path(p) for p in self._extra_skill_roots))
+                    mgr = SkillManager(loader)
+                await to_thread_cancel_safe(mgr.discover, discovery_cache=discovery_cache)
+                skills = [
+                    {
+                        "name": meta.name,
+                        "description": meta.short_description or meta.description,
+                        "path": str(meta.source_path),
+                        "scope": meta.source_level,
+                    }
+                    for meta in mgr.list_metas()
+                ]
+                entries.append({"cwd": cwd_text, "skills": skills, "errors": []})
+            except Exception as exc:
+                entries.append(
+                    {
+                        "cwd": cwd_text,
+                        "skills": [],
+                        "errors": [{"path": cwd_text, "message": str(exc) or type(exc).__name__}],
+                    }
+                )
+
+        return {"data": entries}
 
     async def handle_skills_extra_roots_set(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
-        roots = [str(item) for item in (params.get("roots") or []) if str(item).strip()]
-        self._extra_skill_roots = roots
+        validated_roots = _parse_extra_skill_roots_params(params)
+        normalized_roots = [
+            str(RuntimeSkillRoots._normalize_path(item))
+            for item in dict.fromkeys(validated_roots)
+        ]
         if self.runtime_skill_roots is None:
             self.runtime_skill_roots = RuntimeSkillRoots(
-                lambda: session.notify("skills/changed", {"roots": self._extra_skill_roots})
+                lambda: session.notify("skills/changed", {"roots": list(self._extra_skill_roots)})
             )
             self._owns_skill_roots = True
-        await self.runtime_skill_roots.set_extra_roots(roots)
-        await session.notify("skills/changed", {"roots": roots})
-        return {"roots": roots}
+
+        previous_roots = list(self._extra_skill_roots)
+        self._extra_skill_roots = normalized_roots
+        try:
+            await self.runtime_skill_roots.set_extra_roots(validated_roots)
+        except ValueError as exc:
+            self._extra_skill_roots = previous_roots
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        except Exception:
+            self._extra_skill_roots = previous_roots
+            raise
+        if not self._owns_skill_roots:
+            await session.notify("skills/changed", {"roots": list(self._extra_skill_roots)})
+        return {}
 
     async def handle_mcp_status_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         detail, server_filter, start, limit = _parse_mcp_status_list_params(params)
