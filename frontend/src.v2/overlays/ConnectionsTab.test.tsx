@@ -3,6 +3,7 @@ import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConnectionsTab } from "./ConnectionsTab";
+import { hasActiveFocusTrap } from "../hooks/useFocusTrap";
 import { useAppStore } from "../stores";
 
 const api = vi.hoisted(() => ({ list: vi.fn(), discover: vi.fn(), save: vi.fn(), saveMany: vi.fn(), connect: vi.fn(), open: vi.fn(), remove: vi.fn(), disconnect: vi.fn(), onChanged: vi.fn() }));
@@ -494,5 +495,51 @@ describe("desktop remote connection controls", () => {
     render(<ConnectionsTab active={false} />);
     expect(api.list).not.toHaveBeenCalled();
     expect(api.onChanged).not.toHaveBeenCalled();
+  });
+
+  it("suppresses late SSH discovery dialogs while hidden, blocks stale discovery errors, and preserves editor drafts across tab hides", async () => {
+    let resolveStale!: (value: { sshAliases: string[]; wslDistributions: string[] }) => void;
+    let rejectStale!: (reason: Error) => void;
+    api.discover
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStale = resolve; }))
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectStale = reject; }))
+      .mockResolvedValueOnce({ sshAliases: ["fresh-box"], wslDistributions: [] });
+
+    const view = render(<ConnectionsTab active />);
+    await screen.findByText("Build server");
+
+    // Start slow SSH discovery, leave tab before response arrives
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    view.rerender(<ConnectionsTab active={false} />);
+    await act(async () => { resolveStale({ sshAliases: ["late-host"], wslDistributions: [] }); });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(hasActiveFocusTrap()).toBe(false);
+
+    // Return to tab: must stay closed, Add button usable, and next discovery rejection after leaving is ignored
+    view.rerender(<ConnectionsTab active />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const addBtn = screen.getByRole("button", { name: "添加" }) as HTMLButtonElement;
+    expect(addBtn.disabled).toBe(false);
+    fireEvent.click(addBtn);
+    view.rerender(<ConnectionsTab active={false} />);
+    view.rerender(<ConnectionsTab active />);
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    expect(await screen.findByRole("dialog", { name: "添加 SSH 连接" })).toBeTruthy();
+    expect(screen.getByText("fresh-box")).toBeTruthy();
+    await act(async () => { rejectStale(new Error("stale SSH error")); });
+    expect(screen.queryByText("stale SSH error")).toBeNull();
+
+    // Switch to manual editor, type draft, hide tab, and return: portal/trap release while hidden and draft persists on return
+    fireEvent.click(screen.getByRole("button", { name: "手动添加" }));
+    fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "Unsaved Host" } });
+    expect(hasActiveFocusTrap()).toBe(true);
+    view.rerender(<ConnectionsTab active={false} />);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(hasActiveFocusTrap()).toBe(false);
+
+    view.rerender(<ConnectionsTab active />);
+    const reopened = await screen.findByRole("dialog", { name: "添加 SSH 连接" });
+    expect((within(reopened).getByLabelText("显示名称") as HTMLInputElement).value).toBe("Unsaved Host");
+    expect(hasActiveFocusTrap()).toBe(true);
   });
 });

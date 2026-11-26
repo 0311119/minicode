@@ -208,12 +208,13 @@ def _tree_activity(repo, store: FileSwarmStore) -> dict[str, dict[str, Any]]:
     return results
 
 
-def _tree_storage_bytes(repo, tree: dict[str, Any], store: FileSwarmStore) -> int:
+def _conversation_files_bytes(repo, conversation_id: str) -> int:
+    safe_id = validate_storage_id(conversation_id, field_name="conversation_id")
     # Use the same conversation filename ownership as disk_usage. Count both
     # physical history representations under their publication lock, never the
     # decompressed content or a share of the global SQLite file.
     paths = {plain_history_path(path) if is_history_path(path) else path
-             for path in repo.storage_root.glob(f"{tree['id']}.*")
+             for path in repo.storage_root.glob(f"{safe_id}.*")
              if path.is_file() and not is_history_temporary(path) and not _is_link(path)}
     size = 0
     for path in paths:
@@ -223,12 +224,42 @@ def _tree_storage_bytes(repo, tree: dict[str, Any], store: FileSwarmStore) -> in
                             if actual.exists() and not _is_link(actual))
         else:
             size += file_disk_bytes(path)
+    return size
+
+
+def _agent_journals_bytes(store: FileSwarmStore, agent_ids: set[str]) -> int:
     journal_root = store.root.parent / "sidechains"
-    for agent_id in set(tree["agent_ids"]):
+    size = 0
+    for agent_id in agent_ids:
         journal = journal_root / validate_storage_id(agent_id, field_name="agent_id")
         if journal.exists() and not _is_link(journal):
             size += _disk_bytes(journal)
     return size
+
+
+def _tree_storage_bytes(repo, tree: dict[str, Any], store: FileSwarmStore) -> int:
+    return _conversation_files_bytes(repo, tree["id"]) + _agent_journals_bytes(store, set(tree["agent_ids"]))
+
+
+def measure_cleanup_bytes(
+    repo,
+    conversation_ids: list[str],
+    *,
+    agent_ids: list[str] | None = None,
+    store: FileSwarmStore | None = None,
+) -> dict[str, Any]:
+    unique_cids = list(dict.fromkeys(validate_storage_id(cid, field_name="conversation_id") for cid in conversation_ids))
+    resolved_agents = {validate_storage_id(aid, field_name="agent_id") for aid in (agent_ids or ())}
+    with nullcontext(store) if store is not None else storage_records() as records:
+        for cid in unique_cids:
+            scope = records.conversation_agent_ids(cid)
+            resolved_agents.update(validate_storage_id(aid, field_name="agent_id") for aid in (*scope["run_ids"], *scope["subagent_ids"]))
+        total_bytes = sum(_conversation_files_bytes(repo, cid) for cid in unique_cids) + _agent_journals_bytes(records, resolved_agents)
+    return {
+        "bytes": total_bytes,
+        "conversation_ids": unique_cids,
+        "agent_ids": sorted(resolved_agents),
+    }
 
 
 def review_storage(repo, *, days: int, archived_only: bool, store: FileSwarmStore | None = None, now: datetime | None = None) -> dict[str, Any]:

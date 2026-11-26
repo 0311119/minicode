@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Info, Laptop, Monitor, MoreHorizontal, Pencil, Plus, RefreshCw, Server, X } from "../lib/icons";
 import { desktop, type RemoteDesktopConnection, type RemoteConnectionColor } from "../desktop/runtime";
@@ -6,7 +6,7 @@ import { PROJECT_COLORS } from "../lib/project-appearance";
 import { useAppStore } from "../stores";
 import { useI18n } from "../i18n";
 import { ContextMenu } from "../components/ContextMenu";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { copyText } from "../lib/clipboard";
 import { showConfirm } from "./DialogService";
 import { pushToast } from "./ToastContainer";
@@ -28,6 +28,18 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
   const [savingAliases, setSavingAliases] = useState(false);
   const [detailsId, setDetailsId] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ connection: RemoteDesktopConnection; anchor: HTMLButtonElement } | null>(null);
+  const activeRef = useRef(active);
+  const activeEpochRef = useRef(0);
+  const sshDiscoverySeqRef = useRef(0);
+  activeRef.current = active;
+  useEffect(() => {
+    activeRef.current = active;
+    if (!active) {
+      activeEpochRef.current += 1;
+      setDiscovering(false);
+      setMenu(null);
+    }
+  }, [active]);
   useEffect(() => {
     if (!active || !api) return;
     let cancelled = false;
@@ -50,14 +62,29 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
     catch (reason) { setError((reason as Error).message); }
     finally { setBusy(null); }
   };
-  const discoverSsh = async () => {
+  const discoverSsh = async (options?: { openOnSuccess?: boolean }) => {
+    const seq = ++sshDiscoverySeqRef.current;
+    const epoch = activeEpochRef.current;
     setDiscovering(true); setError("");
     try {
       const items = await api!.discover("ssh");
-      setDiscovery({ ...items, sshAliases: [...items.sshAliases].sort((left, right) => left.localeCompare(right)) });
-    } finally { setDiscovering(false); }
+      const sorted = { ...items, sshAliases: [...items.sshAliases].sort((left, right) => left.localeCompare(right)) };
+      if (sshDiscoverySeqRef.current === seq) {
+        setDiscovery(sorted);
+        if (options?.openOnSuccess && activeRef.current && activeEpochRef.current === epoch) {
+          setSelectedAliases([]);
+          setDiscoveryOpen(true);
+        }
+      }
+    } catch (reason) {
+      if (activeRef.current && activeEpochRef.current === epoch && sshDiscoverySeqRef.current === seq) {
+        setError((reason as Error).message);
+      }
+    } finally {
+      if (sshDiscoverySeqRef.current === seq) setDiscovering(false);
+    }
   };
-  const add = () => void discoverSsh().then(() => { setSelectedAliases([]); setDiscoveryOpen(true); }, reason => setError((reason as Error).message));
+  const add = () => void discoverSsh({ openOnSuccess: true });
   const addManually = () => {
     setDiscoveryOpen(false); setError("");
     setEditor({ mode: "add", draft: { id: crypto.randomUUID(), displayName: "", kind: "ssh", source: "manual", sshHost: "", sshPort: null, identity: "" } });
@@ -75,6 +102,7 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
     ? discovery?.wslDistributions.filter(name => !connections.some(connection => connection.kind === "wsl" && connection.distribution === name)) || [] : [];
   const details = connections.find(connection => connection.id === detailsId);
   const saveDiscovered = async () => {
+    if (!activeRef.current || savingAliases) return;
     setSavingAliases(true); setError("");
     try {
       const saved = await api.saveMany(availableSsh.filter(alias => selectedAliases.includes(alias)).map(alias => ({
@@ -110,28 +138,29 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
       ].sort((left, right) => left.displayName.localeCompare(right.displayName)).map(item => item.row)}</div>}
       {error && !editor && !discoveryOpen && <p className="settings-note remote-connection-error" role="alert">{error}</p>}
     </section>
-    {menu && <ContextMenu anchor={menu.anchor} position={{ x: menu.anchor.getBoundingClientRect().left, y: menu.anchor.getBoundingClientRect().bottom }} onClose={() => setMenu(null)} items={[
+    {active && menu && <ContextMenu anchor={menu.anchor} position={{ x: menu.anchor.getBoundingClientRect().left, y: menu.anchor.getBoundingClientRect().bottom }} onClose={() => setMenu(null)} items={[
       { label: tr("详情"), icon: <Info size={16} />, onClick: () => setDetailsId(menu.connection.id) },
       ...(menu.connection.status === "connected" ? [{ label: tr("断开连接"), onClick: () => void operate(menu.connection.id, () => api.disconnect(menu.connection.id)) }] : []),
       { label: tr("移除连接"), disabled: menu.connection.status !== "disconnected", onClick: () => void remove(menu.connection) },
     ]} />}
-    {details && <ConnectionDetails connection={details} editDisabled={busy !== null || discovering || savingAliases} onClose={() => setDetailsId(null)} onEdit={() => {
+    {details && <ConnectionDetails active={active} connection={details} editDisabled={busy !== null || discovering || savingAliases} onClose={() => setDetailsId(null)} onEdit={() => {
       setDetailsId(null); setError(""); setEditor({ mode: "edit", draft: { ...details } });
     }} />}
-    {discoveryOpen && <SshDiscovery aliases={availableSsh} selectedAliases={selectedAliases} refreshing={discovering} saving={savingAliases} error={error}
-      onClose={() => setDiscoveryOpen(false)} onRefresh={() => void discoverSsh().catch(reason => setError((reason as Error).message))} onAddManually={addManually}
+    {discoveryOpen && <SshDiscovery active={active} aliases={availableSsh} selectedAliases={selectedAliases} refreshing={discovering} saving={savingAliases} error={error}
+      onClose={() => setDiscoveryOpen(false)} onRefresh={() => void discoverSsh()} onAddManually={addManually}
       onToggle={alias => setSelectedAliases(selected => selected.includes(alias) ? selected.filter(item => item !== alias) : [...selected, alias])}
       onSave={() => void saveDiscovered()} />}
-    {editor && <ConnectionEditor mode={editor.mode} draft={editor.draft} saving={busy === editor.draft.id} error={error} onClose={() => setEditor(null)} onSave={connection => void operate(connection.id, async () => {
+    {editor && <ConnectionEditor active={active} mode={editor.mode} draft={editor.draft} saving={busy === editor.draft.id} error={error} onClose={() => setEditor(null)} onSave={connection => void operate(connection.id, async () => {
       const saved = await api.save(connection); setEditor(null);
       if (editor.mode === "add" && saved) await api.connect(saved.id);
     })} />}
   </>;
 };
 
-function ConnectionDetails({ connection, editDisabled, onClose, onEdit }: { connection: RemoteDesktopConnection; editDisabled: boolean; onClose(): void; onEdit(): void }) {
+function ConnectionDetails({ active = true, connection, editDisabled, onClose, onEdit }: { active?: boolean; connection: RemoteDesktopConnection; editDisabled: boolean; onClose(): void; onEdit(): void }) {
   const { t: tr } = useI18n();
-  const focus = useFocusTrap(true);
+  const focus = useFocusTrap(active);
+  useEscapeKey(onClose, active, focus);
   const fields: Array<{ label: string; value: string | null | undefined }> = connection.kind === "wsl" ? [{ label: tr("发行版"), value: connection.distribution }] : [
     ...(connection.source === "discovered" && connection.alias?.trim() ? [{ label: tr("别名"), value: connection.alias.trim() }] : []),
     { label: tr("主机"), value: connection.sshHost },
@@ -141,6 +170,7 @@ function ConnectionDetails({ connection, editDisabled, onClose, onEdit }: { conn
   const version = connection.appServerVersion?.trim();
   if (connection.status === "connected" && version) fields.push({ label: tr("版本"), value: version });
   const status = connection.status === "connected" ? tr("已连接") : connection.status === "connecting" ? tr("正在连接") : tr("未连接");
+  if (!active) return null;
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <section className="mc-dialog-panel remote-connection-dialog remote-connection-details" role="dialog" aria-modal="true" aria-label={connection.displayName}
       onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }}>
@@ -159,15 +189,17 @@ function ConnectionDetails({ connection, editDisabled, onClose, onEdit }: { conn
   </div>, document.body);
 }
 
-function SshDiscovery({ aliases, selectedAliases, refreshing, saving, error, onClose, onRefresh, onAddManually, onToggle, onSave }: {
-  aliases: string[]; selectedAliases: string[]; refreshing: boolean; saving: boolean; error: string;
+function SshDiscovery({ active = true, aliases, selectedAliases, refreshing, saving, error, onClose, onRefresh, onAddManually, onToggle, onSave }: {
+  active?: boolean; aliases: string[]; selectedAliases: string[]; refreshing: boolean; saving: boolean; error: string;
   onClose(): void; onRefresh(): void; onAddManually(): void; onToggle(alias: string): void; onSave(): void;
 }) {
   const { t: tr } = useI18n();
-  const focus = useFocusTrap(true);
+  const focus = useFocusTrap(active);
+  useEscapeKey(() => { if (!saving) onClose(); }, active, focus);
+  if (!active) return null;
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
     <form className="mc-dialog-panel remote-connection-dialog remote-connection-discovery" role="dialog" aria-modal="true" aria-label={tr("添加 SSH 连接")}
-      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }} onSubmit={event => { event.preventDefault(); onSave(); }}>
+      onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } }} onSubmit={event => { event.preventDefault(); if (active && !saving) onSave(); }}>
       <header><h3>{tr("添加 SSH 连接")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} onClick={onClose}><X size={16} /></button></header>
       <div className="remote-connection-discovery-list">
         {aliases.length === 0 ? <p className="remote-connection-discovery-empty">{tr("未找到 SSH 连接")}</p> : aliases.map(alias => <label className="remote-connection-discovery-row" key={alias}>
@@ -204,16 +236,18 @@ function ConnectionColorPicker({ color, disabled, onChange }: { color?: RemoteCo
   </>;
 }
 
-function ConnectionEditor({ mode, draft, saving, error, onClose, onSave }: { mode: "add" | "edit"; draft: RemoteDesktopConnection; saving: boolean; error: string; onClose(): void; onSave(value: RemoteDesktopConnection): void }) {
+function ConnectionEditor({ active = true, mode, draft, saving, error, onClose, onSave }: { active?: boolean; mode: "add" | "edit"; draft: RemoteDesktopConnection; saving: boolean; error: string; onClose(): void; onSave(value: RemoteDesktopConnection): void }) {
   const { t: tr } = useI18n();
   const discovered = draft.source === "discovered";
   const [name, setName] = useState(draft.displayName), [host, setHost] = useState((discovered ? draft.alias : draft.sshHost) || ""), [port, setPort] = useState(draft.sshPort?.toString() || "");
   const [identity, setIdentity] = useState(draft.identity || ""), [auth, setAuth] = useState(draft.identity ? "identity" : "default");
   const [color, setColor] = useState(draft.color);
-  const focus = useFocusTrap(true);
+  const focus = useFocusTrap(active);
+  useEscapeKey(() => { if (!saving) onClose(); }, active, focus);
+  if (!active) return null;
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" data-dialog-variant="default" onMouseDown={event => { if (event.target === event.currentTarget && !saving) onClose(); }}>
     <form className="mc-dialog-panel remote-connection-dialog remote-connection-editor" data-mode={mode} role="dialog" aria-modal="true" aria-label={tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")} onKeyDown={event => { if (event.key === "Escape" && !saving) { event.stopPropagation(); onClose(); } }} onSubmit={event => {
-      event.preventDefault(); onSave(discovered ? { ...draft, displayName: name.trim(), color } : { ...draft, source: "manual", alias: undefined, displayName: name.trim(), color, sshHost: host.trim(), sshPort: port ? Number(port) : null, identity: auth === "identity" ? identity.trim() : null });
+      event.preventDefault(); if (!active || saving) return; onSave(discovered ? { ...draft, displayName: name.trim(), color } : { ...draft, source: "manual", alias: undefined, displayName: name.trim(), color, sshHost: host.trim(), sshPort: port ? Number(port) : null, identity: auth === "identity" ? identity.trim() : null });
     }}>
       <header><h3>{tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} disabled={saving} onClick={onClose}><X size={16} /></button></header>
       <div className="remote-connection-editor-fields">

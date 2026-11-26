@@ -46,6 +46,7 @@ beforeEach(() => {
     const path = new URL(String(input)).pathname;
     if (path === "/api/settings/storage") return Response.json(usage);
     if (path === "/api/settings/storage/review") return Response.json(review());
+    if (path === "/api/settings/storage/measure") return Response.json({ bytes: 1234, agent_ids: ["run-1"] });
     throw new Error(`Unexpected storage fixture request: ${input}`);
   }));
 });
@@ -237,6 +238,9 @@ it("renders workspace_root folder usage when reported, includes light accent blu
         : { ...usage, total_bytes: 10_000, workspace_root: "C:/workspace-external", workspace_bytes: 3_000 });
     }
     if (path === "/api/settings/storage/review") return Response.json(review());
+    if (path === "/api/settings/storage/measure") {
+      return Response.json(afterDelete ? { bytes: 0, agent_ids: ["run-1"] } : { bytes: 1234, agent_ids: ["run-1"] });
+    }
     throw new Error(`Unexpected storage fixture request: ${input}`);
   }));
   render(<StorageTab />);
@@ -249,4 +253,80 @@ it("renders workspace_root folder usage when reported, includes light accent blu
   await waitFor(() => expect(toast.push).toHaveBeenCalledWith(expect.stringContaining("已释放聊天存储空间"), "success"));
   await waitFor(() => expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", false));
   expect(vi.mocked(fetch).mock.calls.filter(([input]) => new URL(String(input)).pathname === "/api/settings/storage")).toHaveLength(2);
+});
+
+it("measures cleanup freed bytes strictly from selected conversations and agents regardless of unrelated storage changes, falling back to counts on measure error", async () => {
+  const formatKb = (size: number) => new Intl.NumberFormat("zh-CN", {
+    style: "unit", unit: "kilobyte", unitDisplay: "short", maximumFractionDigits: 1,
+  }).format(size / 1024);
+  const measureBodies: Array<Record<string, unknown>> = [];
+  let deletedPhase = false;
+  let totalMode: "unrelated-shrink" | "unrelated-grow" | "measure-fail" = "unrelated-shrink";
+
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/settings/storage") {
+      const nextTotal = totalMode === "unrelated-shrink" ? 2_000 : 50_000;
+      return Response.json(deletedPhase ? { ...usage, total_bytes: nextTotal } : usage);
+    }
+    if (path === "/api/settings/storage/review") return Response.json(review());
+    if (path === "/api/settings/storage/measure") {
+      const parsed = JSON.parse(String(init?.body || "{}")) as Record<string, unknown>;
+      measureBodies.push(parsed);
+      if (totalMode === "measure-fail" && deletedPhase) return new Response("Measure unavailable", { status: 500 });
+      const beforeBytes = totalMode === "unrelated-grow" ? 2048 : 1234;
+      return Response.json({ bytes: deletedPhase ? 0 : beforeBytes, agent_ids: ["run-archived", "sub-archived"] });
+    }
+    throw new Error(`Unexpected storage fixture request: ${input}`);
+  }));
+
+  const view = render(<StorageTab />);
+  command.mockImplementation(async () => {
+    deletedPhase = true;
+    return { type: "command.result", level: "info", data: { deleted: true } };
+  });
+  let dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(1234)}`, "success"));
+  expect(measureBodies).toHaveLength(2);
+  expect(measureBodies[0]).toEqual({ session_id: session.id, conversation_ids: ["Archived parent"] });
+  expect(measureBodies[1]).toEqual({ session_id: session.id, conversation_ids: ["Archived parent"], agent_ids: ["run-archived", "sub-archived"] });
+
+  totalMode = "unrelated-grow";
+  deletedPhase = false;
+  vi.clearAllMocks();
+  command.mockImplementation(async () => {
+    deletedPhase = true;
+    return { type: "command.result", level: "info", data: { deleted: true } };
+  });
+  dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(2048)}`, "success"));
+
+  totalMode = "measure-fail";
+  deletedPhase = false;
+  vi.clearAllMocks();
+  command.mockImplementation(async () => {
+    deletedPhase = true;
+    return { type: "command.result", level: "info", data: { deleted: true } };
+  });
+  dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith("已删除：1。已变化并跳过：0。未完成：0。", "success"));
+  view.unmount();
+});
+
+it("keeps review filter sections non-shrinking above the scrollable results region", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const cssText = readFileSync(resolve(process.cwd(), "src.v2/overlays/StorageTab.css"), "utf8");
+  expect(cssText).toMatch(/\.settings-storage-review-section\s*\{[^}]*flex:\s*0\s+0\s+auto;/);
+  expect(cssText).toMatch(/\.settings-storage-review-results\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;[^}]*overflow-y:\s*auto;/);
+  render(<StorageTab />);
+  const dialog = await readyReview();
+  const filtersSection = dialog.querySelector(".settings-storage-review-filters-section");
+  expect(filtersSection?.classList.contains("settings-storage-review-section")).toBe(true);
 });

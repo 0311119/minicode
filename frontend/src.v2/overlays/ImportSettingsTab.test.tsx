@@ -588,3 +588,73 @@ it("persists future-category selection independently of the current category lis
   expect(body.item_types).not.toContain("instructions");
   expect(body.item_types).toHaveLength(categories.length - 1);
 });
+
+it("invalidates stale detection across workspace switches and failed same-workspace refreshes without dropping an active import progress", async () => {
+  const itemA = item("A-instructions", "instructions", true, "C:/workspace-a");
+  const itemB = item("B-instructions", "instructions", true, "C:/workspace-b");
+  let failWorkspaceB = true;
+  let failWorkspaceARefresh = false;
+  let finishInflightImport!: (value: Response) => void;
+  const submitted: Array<Record<string, unknown>> = [];
+
+  useAppStore.setState({ workingDirectory: "C:/workspace-a", recentWorkspaces: [] });
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const response = state();
+    if (url.pathname.endsWith("/detect")) {
+      const body = JSON.parse(init!.body as string) as { workspace_roots: string[] };
+      if (body.workspace_roots[0] === "C:/workspace-a") {
+        if (failWorkspaceARefresh) return new Response("Detection refresh 503", { status: 503 });
+        return Response.json({ detection_id: "PLAN-A", items: [itemA], issues: [] });
+      }
+      if (failWorkspaceB) return new Response("Detection 503 on B", { status: 503 });
+      return Response.json({ detection_id: "PLAN-B", items: [itemB], issues: [] });
+    }
+    if (init?.method === "POST") {
+      const body = JSON.parse(init.body as string) as Record<string, unknown>;
+      submitted.push(body);
+      return new Promise<Response>(resolve => { finishInflightImport = resolve; });
+    }
+    return Response.json(response);
+  }));
+
+  render(<ImportSettingsTab />);
+  await screen.findByRole("button", { name: "从 Claude Code 导入" });
+
+  // Switch to workspace B while B detection fails: must show Retry and hide A's import action
+  await act(async () => { useAppStore.setState({ workingDirectory: "C:/workspace-b" }); });
+  expect(await screen.findByRole("button", { name: "重试" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "从 Claude Code 导入" })).toBeNull();
+  expect(submitted).toEqual([]);
+
+  // Retry B cleanly and switch back to A, start an in-flight import on A, then switch to failing C before resolving
+  failWorkspaceB = false;
+  fireEvent.click(screen.getByRole("button", { name: "重试" }));
+  fireEvent.click(await screen.findByRole("button", { name: "从 Claude Code 导入" }));
+  fireEvent.click(screen.getByRole("button", { name: "继续" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "选择要导入的内容" })).getByRole("button", { name: "导入" }));
+  await waitFor(() => expect(submitted).toHaveLength(1));
+  expect(submitted[0]).toEqual({ detection_id: "PLAN-B", item_ids: ["B-instructions"], workspace_root: "C:/workspace-b" });
+  expect(screen.getByRole("dialog", { name: "正在导入外部智能体配置" })).toBeTruthy();
+
+  failWorkspaceARefresh = true;
+  await act(async () => { useAppStore.setState({ workingDirectory: "C:/workspace-a" }); });
+  // In-flight import progress dialog remains visible across workspace change, while workspace A failed detection falls back to Retry
+  expect(screen.getByRole("dialog", { name: "正在导入外部智能体配置" })).toBeTruthy();
+  await act(async () => finishInflightImport(Response.json(receipt([{ ...itemB, status: "success", message: "Imported B" }], "C:/workspace-b"))));
+  await screen.findByRole("dialog", { name: "已导入外部智能体配置" });
+  fireEvent.click(screen.getByRole("button", { name: "确定" }));
+  expect(await screen.findByRole("button", { name: "重试" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "从 Claude Code 导入" })).toBeNull();
+
+  // Recover A, then fail same-workspace refresh: must invalidate A's old plan and display Retry instead of stale provider button
+  failWorkspaceARefresh = false;
+  fireEvent.click(screen.getByRole("button", { name: "重试" }));
+  await screen.findByRole("button", { name: "从 Claude Code 导入" });
+  failWorkspaceARefresh = true;
+  fireEvent.click(screen.getByRole("button", { name: "从 Claude Code 导入" }));
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(await screen.findByRole("button", { name: "重试" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "从 Claude Code 导入" })).toBeNull();
+  expect(submitted).toHaveLength(1);
+});

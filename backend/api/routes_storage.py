@@ -4,13 +4,20 @@ from pathlib import Path
 import stat
 
 from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from backend.services.storage_settings_service import app_disk_usage, review_storage
+from backend.services.storage_settings_service import app_disk_usage, measure_cleanup_bytes, review_storage
 from backend.workspace import trust
 from . import _state
 
 router = APIRouter()
+
+
+class StorageMeasureRequest(BaseModel):
+    session_id: str = Field(..., min_length=1)
+    conversation_ids: list[str] = Field(default_factory=list)
+    agent_ids: list[str] | None = None
 
 
 def _is_symlink_or_reparse(path: Path) -> bool:
@@ -58,3 +65,20 @@ async def get_storage_review(response: Response, session_id: str = Query(..., mi
     if session is None:
         raise HTTPException(404, "Session is not connected.")
     return await run_in_threadpool(review_storage, session.conversation_repo, days=days, archived_only=archived_only)
+
+
+@router.post("/api/settings/storage/measure")
+async def post_storage_cleanup_measure(response: Response, body: StorageMeasureRequest):
+    response.headers["Cache-Control"] = "no-store"
+    session = _state.ws_manager.get_session(body.session_id)
+    if session is None:
+        raise HTTPException(404, "Session is not connected.")
+    try:
+        return await run_in_threadpool(
+            measure_cleanup_bytes,
+            session.conversation_repo,
+            body.conversation_ids,
+            agent_ids=body.agent_ids,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc

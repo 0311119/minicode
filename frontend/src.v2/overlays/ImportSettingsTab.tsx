@@ -108,6 +108,14 @@ async function request<T>(path: string, body?: unknown, method = "POST", signal?
   return response.json() as Promise<T>;
 }
 
+type OwnedDetection = {
+  detection: Detection;
+  rootsKey: string;
+  workspace: string;
+  backendOwner: ReturnType<typeof captureExtensionSettingsOwner>;
+  stale?: boolean;
+};
+
 export function ImportSettingsTab({ active = true, variant = "page" }: {
   active?: boolean;
   variant?: "page" | "general-row";
@@ -119,7 +127,7 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const roots = useMemo(() => project ? projectWorkspaceRoots(project) : workspace ? [workspace] : [], [project, workspace]);
   const rootsKey = JSON.stringify(roots);
   const [state, setState] = useState<ImportState>();
-  const [detection, setDetection] = useState<Detection>();
+  const [ownedDetection, setOwnedDetection] = useState<OwnedDetection | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [selection, setSelection] = useState<{ provider?: string } | null>(null);
@@ -130,6 +138,13 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const [customize, setCustomize] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
   const sequence = useRef(0);
+  const activeOwnedDetection = ownedDetection
+    && ownedDetection.rootsKey === rootsKey
+    && extensionSettingsOwnerMatches(ownedDetection.backendOwner)
+    && !ownedDetection.stale
+    ? ownedDetection
+    : null;
+  const detection = activeOwnedDetection?.detection;
   const receiveState = (next: ImportState) => {
     setState(next);
     setProgress(current => {
@@ -146,19 +161,34 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   };
   const load = async () => {
     const revision = ++sequence.current;
+    const requestRootsKey = rootsKey;
+    const requestWorkspace = workspace;
+    const requestOwner = captureExtensionSettingsOwner();
     setLoading(true); setError("");
     try {
       const [, nextDetection] = await Promise.all([
-        request<ImportState>("").then(next => { if (sequence.current === revision) receiveState(next); }),
-        request<Detection>("/detect", { workspace_roots: JSON.parse(rootsKey), provider_ids: ["claude", "cursor"], include_home: true, max_session_age_days: 30, max_sessions: 50 }),
+        request<ImportState>("").then(next => {
+          if (sequence.current === revision && extensionSettingsOwnerMatches(requestOwner)) receiveState(next);
+        }),
+        request<Detection>("/detect", { workspace_roots: JSON.parse(requestRootsKey), provider_ids: ["claude", "cursor"], include_home: true, max_session_age_days: 30, max_sessions: 50 }),
       ]);
-      if (sequence.current === revision) setDetection(nextDetection);
-    } catch (reason) { if (sequence.current === revision) setError(String(reason)); }
+      if (sequence.current === revision && extensionSettingsOwnerMatches(requestOwner)) {
+        setOwnedDetection({ detection: nextDetection, rootsKey: requestRootsKey, workspace: requestWorkspace, backendOwner: requestOwner });
+      }
+    } catch (reason) {
+      if (sequence.current === revision && extensionSettingsOwnerMatches(requestOwner)) {
+        setOwnedDetection(current => current && current.rootsKey === requestRootsKey && extensionSettingsOwnerMatches(current.backendOwner)
+          ? { ...current, stale: true }
+          : null);
+        setError(String(reason));
+      }
+    }
     finally { if (sequence.current === revision) setLoading(false); }
   };
   useEffect(() => {
     if (!active) return;
     setSelection(null);
+    setError("");
     void load();
     return () => { sequence.current++; };
   }, [active, rootsKey]);
@@ -174,9 +204,11 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   }, [active, state?.running_import?.id, progress?.status, importing, rootsKey]);
 
   const apply = async (itemIds: string[]) => {
-    const plan = detection!;
-    const owner = workspace;
-    const backendOwner = captureExtensionSettingsOwner();
+    const target = activeOwnedDetection;
+    if (!target) return;
+    const plan = target.detection;
+    const owner = target.workspace;
+    const backendOwner = target.backendOwner;
     setImporting(true); setError("");
     setSelection(null);
     setProgress({ id: null, detection_id: plan.detection_id, workspace_root: owner, status: "running", items: plan.items.filter(item => itemIds.includes(item.id)), results: [] });
@@ -318,7 +350,7 @@ function ImportSelectionDialog({ text, providers, preselectedProvider, detection
   loading: boolean; error: string; busy: boolean; onClose: () => void; onRetry: () => void; onImport: (ids: string[]) => Promise<void>;
 }) {
   const [step, setStep] = useState<"providers" | "items">("providers");
-  const [chosenProviders, setChosenProviders] = useState(() => new Set(preselectedProvider ? [preselectedProvider] : providers.filter(provider => detection!.items.some(item => item.provider_id === provider.id && item.supported)).map(provider => provider.id)));
+  const [chosenProviders, setChosenProviders] = useState(() => new Set(preselectedProvider ? [preselectedProvider] : providers.filter(provider => (detection?.items ?? []).some(item => item.provider_id === provider.id && item.supported)).map(provider => provider.id)));
   const [selected, setSelected] = useState(() => new Set(detection?.items.filter(item => item.supported).map(item => item.id)));
   const [toolsExpanded, setToolsExpanded] = useState(false);
   const dialog = useFocusTrap(true);
@@ -351,7 +383,7 @@ function ImportSelectionDialog({ text, providers, preselectedProvider, detection
       {loading ? <div className="settings-import-loading" role="status"><LoaderCircle className="animate-spin" size={18} /><span>{text.checking}</span></div> : step === "providers" ? <div>
         <p className="settings-import-list-label">{text.appsFound}</p>
         <div className="settings-import-providers" role="list" aria-label={text.appsFound}>{providers.map(provider => {
-          const supported = detection!.items.some(item => item.provider_id === provider.id && item.supported);
+          const supported = (detection?.items ?? []).some(item => item.provider_id === provider.id && item.supported);
           return <div key={provider.id} role="listitem" className="settings-import-provider"><span className="settings-import-provider-icon" data-provider={provider.id}><ImportProviderIcon provider={provider.id === "claude" ? "claude" : "cursor"} /></span><span>{provider.name}</span>
             <button type="button" role="switch" className="settings-toggle" aria-label={provider.name} aria-checked={chosenProviders.has(provider.id)} data-active={chosenProviders.has(provider.id)} disabled={!supported || busy} onClick={() => setChosenProviders(current => { const next = new Set(current); next.has(provider.id) ? next.delete(provider.id) : next.add(provider.id); return next; })}><span /></button>
           </div>;

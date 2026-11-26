@@ -296,3 +296,68 @@ def test_storage_usage_measures_active_or_explicit_workspace_bytes_over_http(tmp
         assert client.get("/api/settings/storage", params={"workspace_root": str(untrusted_ws)}).status_code == 403
         assert client.get("/api/settings/storage", params={"workspace_root": str(symlink_ws)}).status_code == 403
         assert client.get("/api/settings/storage", params={"workspace_root": str(tmp_path / "missing-ws")}).status_code == 404
+
+
+def test_measure_cleanup_bytes_attributes_only_selected_conversation_and_descendants(tmp_path, monkeypatch):
+    import shutil
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import routes_storage
+
+    repo = ConversationRepository(tmp_path / "conversations")
+    store = FileSwarmStore(tmp_path / "swarm")
+    target = old_chat(repo, "Target tree")
+    other = old_chat(repo, "Unrelated tree")
+    repo.append_transcript_message(target.id, {"id": "u1", "role": "user", "content": "target " * 4000})
+    repo.append_transcript_message(other.id, {"id": "u2", "role": "user", "content": "other " * 8000})
+    store.upsert_agent_run({"run_id": "run-target", "conversation_id": target.id, "role": "primary",
+        "status": "completed", "started_at": OLD_MS, "completed_at": OLD_MS})
+    store.upsert_subagent({"subagent_id": "child-target", "parent_run_id": "run-target",
+        "status": "completed", "started_at": OLD_MS, "completed_at": OLD_MS})
+    sidechains = tmp_path / "sidechains"
+    (sidechains / "run-target").mkdir(parents=True)
+    (sidechains / "child-target").mkdir(parents=True)
+    (sidechains / "unrelated-run").mkdir(parents=True)
+    run_bytes = b"run journal\n" * 20
+    child_bytes = b"child journal\n" * 30
+    (sidechains / "run-target" / "events.jsonl").write_bytes(run_bytes)
+    (sidechains / "child-target" / "events.jsonl").write_bytes(child_bytes)
+    (sidechains / "unrelated-run" / "events.jsonl").write_bytes(b"unrelated\n" * 500)
+    unrelated_blob = tmp_path / "other.bin"
+    unrelated_blob.write_bytes(b"z" * 10_000)
+
+    before = storage.measure_cleanup_bytes(repo, [target.id, target.id], store=store)
+    expected_before_target_files = sum(file_disk_bytes(path) for path in repo.storage_root.glob(f"{target.id}.*") if path.is_file())
+    assert before["bytes"] == expected_before_target_files + len(run_bytes) + len(child_bytes)
+    assert before["conversation_ids"] == [target.id]
+    assert before["agent_ids"] == ["child-target", "run-target"]
+
+    # Shrink unrelated data by deleting unrelated_blob & unrelated sidechain, AND grow other chat
+    unrelated_blob.unlink()
+    shutil.rmtree(sidechains / "unrelated-run")
+    repo.append_transcript_message(other.id, {"id": "u3", "role": "user", "content": "extra " * 12000})
+
+    # Partial delete: delete sidechain journals and conversation files; preserve passed agent_ids
+    shutil.rmtree(sidechains / "run-target")
+    shutil.rmtree(sidechains / "child-target")
+    assert repo.delete_conversation(target.id) is True
+    expected_remaining_target = sum(file_disk_bytes(path) for path in repo.storage_root.glob(f"{target.id}.*") if path.is_file())
+    after = storage.measure_cleanup_bytes(repo, [target.id], agent_ids=before["agent_ids"], store=store)
+    assert after["bytes"] == expected_remaining_target
+    assert before["bytes"] - after["bytes"] == (expected_before_target_files - expected_remaining_target) + len(run_bytes) + len(child_bytes)
+
+    # HTTP route contract: connected session vs missing session vs traversal/invalid ID
+    monkeypatch.setattr(storage, "storage_records", lambda: store)
+    monkeypatch.setattr(routes_storage._state, "ws_manager", SimpleNamespace(
+        get_session=lambda sid: SimpleNamespace(conversation_repo=repo) if sid == "storage-session" else None
+    ))
+    app = FastAPI()
+    app.include_router(routes_storage.router)
+    with TestClient(app) as client:
+        assert client.post("/api/settings/storage/measure", json={"session_id": "missing", "conversation_ids": [other.id]}).status_code == 404
+        assert client.post("/api/settings/storage/measure", json={"session_id": "storage-session", "conversation_ids": ["../escape"]}).status_code == 422
+        assert client.post("/api/settings/storage/measure", json={"session_id": "storage-session", "conversation_ids": [other.id], "agent_ids": ["bad/id"]}).status_code == 422
+        ok = client.post("/api/settings/storage/measure", json={"session_id": "storage-session", "conversation_ids": [other.id]})
+        assert ok.status_code == 200
+        other_files_bytes = sum(file_disk_bytes(path) for path in repo.storage_root.glob(f"{other.id}.*") if path.is_file())
+        assert ok.json()["bytes"] == other_files_bytes

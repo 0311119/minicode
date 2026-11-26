@@ -29,6 +29,34 @@ const filterReview = (review: Review, days: number, archivedOnly: boolean) => {
   const cutoff = Date.now() - days * 86_400_000;
   return review.inventory.filter(chat => (!archivedOnly || chat.archived) && new Date(chat.updated_at).getTime() < cutoff);
 };
+type CleanupMeasurement = { bytes: number; agent_ids?: string[] };
+async function measureCleanupBytes(
+  sessionId: string | undefined,
+  conversationIds: string[],
+  agentIds?: string[],
+): Promise<{ bytes: number; agentIds?: string[] } | null> {
+  if (!sessionId || conversationIds.length === 0) return null;
+  try {
+    const response = await fetchWithTimeout(new URL("/api/settings/storage/measure", apiBase()), {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        session_id: sessionId,
+        conversation_ids: conversationIds,
+        ...(agentIds !== undefined ? { agent_ids: agentIds } : {}),
+      }),
+    });
+    if (!response.ok) return null;
+    const payload = await response.json() as Partial<CleanupMeasurement>;
+    if (typeof payload.bytes !== "number" || !Number.isFinite(payload.bytes)) return null;
+    return {
+      bytes: payload.bytes,
+      agentIds: Array.isArray(payload.agent_ids) ? payload.agent_ids.filter((id): id is string => typeof id === "string") : agentIds,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function StorageTab({ active = true }: { active?: boolean }) {
   const { t, locale } = useI18n();
@@ -110,11 +138,12 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     setSelected(new Set(filterReview(review!, nextDays, nextArchivedOnly).map(chat => chat.id)));
   };
   const removeSelected = async () => {
-    const beforeTotal = usage?.total_bytes ?? null;
     const targets = chats.filter(chat => selected.has(chat.id));
+    const targetIds = targets.map(chat => chat.id);
     setBusy(true);
     setReviewOpen(false);
     const pendingToast = pushToast(t("正在删除聊天…"), "info", 0);
+    const beforeCleanup = await measureCleanupBytes(sessionId, targetIds);
     let deleted = 0, skipped = 0, failed = 0;
     for (const chat of targets) {
       try {
@@ -125,24 +154,17 @@ export function StorageTab({ active = true }: { active?: boolean }) {
       } catch { failed += 1; }
     }
     let freedMessage = "";
-    let measuredAfterDelete = false;
-    if (deleted > 0 && failed === 0 && skipped === 0 && beforeTotal !== null) {
-      try {
-        const measured = await fetchWithTimeout(new URL("/api/settings/storage", apiBase()), { headers: authHeaders() });
-        if (measured.ok) {
-          const updated = await measured.json() as Usage;
-          usageRequest.current?.abort();
-          setUsage(updated); setMeasuring(false); setError("");
-          measuredAfterDelete = true;
-          const freed = Math.max(0, beforeTotal - updated.total_bytes);
-          freedMessage = t("已释放聊天存储空间：{size}", { size: bytes(freed, locale) });
-        }
-      } catch { /* fallback to counts toast below */ }
+    if (deleted > 0 && failed === 0 && skipped === 0 && beforeCleanup !== null) {
+      const afterCleanup = await measureCleanupBytes(sessionId, targetIds, beforeCleanup.agentIds);
+      if (afterCleanup !== null) {
+        const freed = Math.max(0, beforeCleanup.bytes - afterCleanup.bytes);
+        freedMessage = t("已释放聊天存储空间：{size}", { size: bytes(freed, locale) });
+      }
     }
     dismissToast(pendingToast);
     pushToast(freedMessage || t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。", { deleted, skipped, failed }), failed ? "error" : "success");
     setBusy(false);
-    if (!measuredAfterDelete) setRevision(value => value + 1);
+    setRevision(value => value + 1);
   };
   const dismissReview = () => {
     if (busy) return;
@@ -185,7 +207,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
         <footer className="settings-storage-review-section settings-storage-review-actions"><button ref={cancelRef} type="button" className="settings-action-button" disabled={busy} onClick={() => setConfirming(false)}>{t("取消")}</button><button type="submit" className="settings-action-button" data-danger="true" disabled={busy}>{t("删除")}</button></footer>
       </form> : <form onSubmit={event => { event.preventDefault(); if (!busy && selected.size > 0) setConfirming(true); }}>
         <header><h2 id={reviewTitleId}>{t("查看旧聊天")}</h2><p id={reviewWarningId}>{t("大小包含子智能体。删除聊天及其子智能体将永久生效。")}</p></header>
-        <div className="settings-storage-review-section"><div className="settings-card settings-storage-review-filters">
+        <div className="settings-storage-review-section settings-storage-review-filters-section"><div className="settings-card settings-storage-review-filters">
           <div className="settings-row"><span>{t("最后更新")}</span><SelectMenu className="settings-select" ariaLabel={t("最后更新")} value={String(days)} onValueChange={value => changeReviewFilter(Number(value), archivedOnly)} disabled={busy}>{[30, 90, 180, 365].map(day => <option key={day} value={day}>{t("超过 {days} 天", { days: day })}</option>)}</SelectMenu></div>
           <div className="settings-row"><span>{t("包含")}</span><SelectMenu className="settings-select" ariaLabel={t("包含")} value={String(archivedOnly)} onValueChange={value => changeReviewFilter(days, value === "true")} disabled={busy}><option value="true">{t("已归档聊天")}</option><option value="false">{t("所有聊天")}</option></SelectMenu></div>
         </div></div>
