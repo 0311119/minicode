@@ -43,5 +43,20 @@
   "安装、移除和配置浏览器扩展程序": "Install, remove, and configure browser extensions",
   "管理扩展程序": "Manage extensions",
   "下载前询问保存位置": "Ask where to save each file before downloading",
-  "下载历史记录": "Download history"
+  "下载历史记录": "Download history",
+  "该网站和用户名已保存过密码。": "A password for this website and username is already saved.",
+  "网站地址仅支持 http:// 或 https:// 协议。": "Website URLs must use http:// or https://.",
+  "网站地址不能包含用户名或密码。": "Website URLs cannot contain a username or password.",
+  "请输入有效的 HTTP 或 HTTPS 网站地址。": "Enter a valid HTTP or HTTPS website URL.",
+  "网站地址仅支持 http:// 或 https://，且不能包含用户名或密码。": "Website URLs must use http:// or https:// without embedded credentials.",
+  "请输入网站地址和密码。": "Enter a website URL and password.",
+  "操作系统安全存储不可用，无法保存更改。": "The operating system's secure storage is unavailable, so changes could not be saved.",
+  "该已保存密码已不存在，请刷新列表后重试。": "This saved password no longer exists. Refresh the list and try again.",
+  "该联系信息已不存在，请刷新列表后重试。": "This contact record no longer exists. Refresh the list and try again.",
+  "请至少填写一项联系信息。": "Enter at least one contact field.",
+  "联系信息字段格式无效。": "Contact fields must contain text.",
+  "未能保存更改：{detail}": "Changes could not be saved: {detail}",
+  "未能保存更改，请稍后重试。": "Changes could not be saved. Please try again later.",
+  "操作未完成：{detail}": "Action could not be completed: {detail}",
+  "操作未完成，请稍后重试。": "Action could not be completed. Please try again later."
 }

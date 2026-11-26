@@ -147,4 +147,40 @@ describe("useFocusTrap", () => {
     parent.unmount();
     expect(document.body.style.overflow).toBe("");
   });
+
+  it("keeps focus inside the active trap when the focused button becomes disabled without stealing explicit external focus", async () => {
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+    const BusyTrap = ({ busy }: { busy: boolean }) => {
+      const ref = useFocusTrap(true);
+      return (
+        <div ref={ref} tabIndex={-1} data-testid="trap-dialog">
+          <button type="button" disabled={busy}>Save</button>
+        </div>
+      );
+    };
+    const outside = document.createElement("button");
+    outside.textContent = "Outside control";
+    document.body.appendChild(outside);
+    try {
+      const view = render(<BusyTrap busy={false} />);
+      const saveButton = within(view.container).getByRole("button", { name: "Save" });
+      saveButton.focus();
+      expect(document.activeElement).toBe(saveButton);
+
+      // Emulate browser dropping focus to body when the focused control becomes disabled.
+      saveButton.blur();
+      view.rerender(<BusyTrap busy />);
+      fireEvent.focusOut(view.getByTestId("trap-dialog"), { relatedTarget: null });
+      await Promise.resolve();
+      expect(document.activeElement).toBe(view.getByTestId("trap-dialog"));
+
+      // Explicit focus transitions to an external element must not be stolen back.
+      outside.focus();
+      fireEvent.focusOut(view.getByTestId("trap-dialog"), { relatedTarget: outside });
+      await Promise.resolve();
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
 });

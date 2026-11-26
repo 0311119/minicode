@@ -1,18 +1,112 @@
-import { useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { Globe2, MoreHorizontal, Search, X } from "../lib/icons";
 import { desktop, type BrowserContact, type BrowserPersonalDataState, type BrowserSavedPassword } from "../desktop/runtime";
-import { useI18n } from "../i18n";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useI18n, type Translate } from "../i18n";
+import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { ContextMenu } from "../components/ContextMenu";
 import { BrowserSiteSettings } from "./BrowserSiteSettings";
 
 type ManagementSection = "passwords" | "contacts" | "sites";
+type PersonalDataErrorField = "origin" | "password" | "fullName" | null;
+type PasswordOriginIssue = "invalid_url" | "unsupported_protocol" | "url_credentials";
+
 const EMPTY_CONTACT: BrowserContact = { id: "", fullName: "", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "", phone: "" };
 const CONTACT_FIELDS = [
   ["fullName", "姓名"], ["organization", "公司"], ["addressLine1", "地址行 1"], ["addressLine2", "地址行 2"],
   ["city", "城市"], ["region", "省/州"], ["postalCode", "邮政编码"], ["country", "国家或地区"], ["email", "电子邮箱"], ["phone", "电话号码"],
 ] as const;
+
+const IPC_ERROR_PREFIX_RE = /^(?:(?:[A-Za-z]*Error:\s*)?Error invoking remote method '[^']+':\s*)+(?:[A-Za-z]*Error:\s*)?/i;
+
+function stripElectronIpcPrefix(reason: unknown): string {
+  const raw = reason instanceof Error ? reason.message : String(reason ?? "");
+  const withoutStack = raw.split(/\r?\n\s+at\s+/)[0].trim();
+  const stripped = withoutStack
+    .replace(IPC_ERROR_PREFIX_RE, "")
+    .replace(/^(?:Error|TypeError|RangeError):\s*/i, "")
+    .trim();
+  if (/minicode:browserPersonalData|Error invoking remote method/i.test(stripped)) return "";
+  return stripped;
+}
+
+function classifyPasswordOriginIssue(origin: string): PasswordOriginIssue | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin.trim());
+  } catch {
+    return "invalid_url";
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) return "unsupported_protocol";
+  if (parsed.username || parsed.password) return "url_credentials";
+  return null;
+}
+
+function originIssueMessage(issue: PasswordOriginIssue, t: Translate): string {
+  switch (issue) {
+    case "unsupported_protocol":
+      return t("网站地址仅支持 http:// 或 https:// 协议。");
+    case "url_credentials":
+      return t("网站地址不能包含用户名或密码。");
+    case "invalid_url":
+      return t("请输入有效的 HTTP 或 HTTPS 网站地址。");
+  }
+}
+
+function formatPersonalDataError(
+  reason: unknown,
+  t: Translate,
+  context: { scope: "save" | "action"; origin?: string; hasOrigin?: boolean },
+): { field: PersonalDataErrorField; message: string } {
+  console.warn("[browser-personal-data]", reason);
+  const detail = stripElectronIpcPrefix(reason);
+
+  if (/already exists/i.test(detail)) {
+    return { field: "origin", message: t("该网站和用户名已保存过密码。") };
+  }
+  if (/without URL credentials/i.test(detail)) {
+    const inferred = context.origin ? classifyPasswordOriginIssue(context.origin) : null;
+    if (inferred === "unsupported_protocol" || inferred === "url_credentials") {
+      return { field: "origin", message: originIssueMessage(inferred, t) };
+    }
+    return { field: "origin", message: t("网站地址仅支持 http:// 或 https://，且不能包含用户名或密码。") };
+  }
+  if (/must use HTTP or HTTPS/i.test(detail)) {
+    return { field: "origin", message: t("网站地址仅支持 http:// 或 https:// 协议。") };
+  }
+  if (/valid HTTP or HTTPS website URL|Invalid URL/i.test(detail)) {
+    return { field: "origin", message: t("请输入有效的 HTTP 或 HTTPS 网站地址。") };
+  }
+  if (/Enter a website and password/i.test(detail)) {
+    return { field: context.hasOrigin === false ? "origin" : "password", message: t("请输入网站地址和密码。") };
+  }
+  if (/secure storage is unavailable/i.test(detail)) {
+    return { field: null, message: t("操作系统安全存储不可用，无法保存更改。") };
+  }
+  if (/saved password no longer exists/i.test(detail)) {
+    return { field: null, message: t("该已保存密码已不存在，请刷新列表后重试。") };
+  }
+  if (/saved contact no longer exists/i.test(detail)) {
+    return { field: null, message: t("该联系信息已不存在，请刷新列表后重试。") };
+  }
+  if (/Enter contact information/i.test(detail)) {
+    return { field: "fullName", message: t("请至少填写一项联系信息。") };
+  }
+  if (/Contact fields must contain text/i.test(detail)) {
+    return { field: "fullName", message: t("联系信息字段格式无效。") };
+  }
+
+  if (context.scope === "save") {
+    return {
+      field: null,
+      message: detail ? t("未能保存更改：{detail}", { detail }) : t("未能保存更改，请稍后重试。"),
+    };
+  }
+  return {
+    field: null,
+    message: detail ? t("操作未完成：{detail}", { detail }) : t("操作未完成，请稍后重试。"),
+  };
+}
 
 export function BrowserPersonalDataSettings(props: { section: ManagementSection; active: boolean; breadcrumb: (current: string, onCurrentClick?: () => void, trailing?: ReactNode) => ReactNode }) {
   return props.section === "sites" ? <BrowserSiteSettings active={props.active} breadcrumb={props.breadcrumb} /> : <BrowserPersonalDataManagement section={props.section} active={props.active} breadcrumb={current => props.breadcrumb(current)} />;
@@ -50,13 +144,13 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
         if (mounted) setContacts(records);
       }
     };
-    void load().catch(reason => { if (mounted) setError(String(reason)); }).finally(() => { if (mounted) setLoading(false); });
+    void load().catch(reason => { if (mounted) setError(formatPersonalDataError(reason, t, { scope: "action" }).message); }).finally(() => { if (mounted) setLoading(false); });
     return () => { mounted = false; };
-  }, [section, active, revision]);
+  }, [section, active, revision, t]);
   const perform = async (operation: () => Promise<unknown>) => {
     setBusy(true); setError("");
     try { await operation(); setRevision(current => current + 1); }
-    catch (reason) { setError(String(reason)); }
+    catch (reason) { setError(formatPersonalDataError(reason, t, { scope: "action" }).message); }
     finally { setBusy(false); }
   };
   const editPassword = async (id: string) => {
@@ -66,7 +160,7 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
     try {
       const value = await desktop()!.browserPersonalData.getPassword({ id });
       if (passwordRead.current === operation) setPasswordDraft(value);
-    } catch (reason) { if (passwordRead.current === operation) setError(String(reason)); }
+    } catch (reason) { if (passwordRead.current === operation) setError(formatPersonalDataError(reason, t, { scope: "action" }).message); }
     finally { if (passwordRead.current === operation) { passwordRead.current = null; setOpeningPassword(false); } }
   };
   const title = section === "passwords" ? t("密码管理器") : t("联系信息");
@@ -101,11 +195,100 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
   </section>;
 }
 
-function PersonalDataDialog({ active, title, children, busy, error, canSave, onClose, onSave }: { active: boolean; title: string; children: ReactNode; busy: boolean; error: string; canSave: boolean; onClose: () => void; onSave: () => void }) {
+function PersonalDataDialog({
+  active,
+  title,
+  children,
+  busy,
+  error,
+  errorId,
+  errorVersion = 0,
+  errorFieldRef,
+  canSave,
+  onClose,
+  onSave,
+}: {
+  active: boolean;
+  title: string;
+  children: ReactNode;
+  busy: boolean;
+  error: string;
+  errorId?: string;
+  errorVersion?: number;
+  errorFieldRef?: RefObject<HTMLElement | null>;
+  canSave: boolean;
+  onClose: () => void;
+  onSave: () => void;
+}) {
   const { t } = useI18n();
   const trap = useFocusTrap(active);
+  const submitButtonRef = useRef<HTMLButtonElement>(null);
+  const wasBusyRef = useRef(false);
+  const handledErrorVersionRef = useRef(0);
+
+  useEscapeKey(() => {
+    if (!busy) onClose();
+  }, active, trap);
+
+  useEffect(() => {
+    if (!active) {
+      wasBusyRef.current = false;
+      return;
+    }
+    const failedSave = !busy && error && (wasBusyRef.current || errorVersion > handledErrorVersionRef.current);
+    wasBusyRef.current = busy;
+    if (!failedSave) return;
+    handledErrorVersionRef.current = errorVersion;
+
+    const container = trap.current;
+    const fieldTarget = errorFieldRef?.current;
+    const submitTarget = submitButtonRef.current;
+    const firstEnabledControl = container?.querySelector<HTMLElement>(
+      "input:not([disabled]), button:not([disabled]), select:not([disabled]), textarea:not([disabled])",
+    );
+    const candidates = [fieldTarget, submitTarget, firstEnabledControl, container];
+    for (const target of candidates) {
+      if (!target || !document.body.contains(target) || ("disabled" in target && Boolean((target as HTMLButtonElement).disabled))) continue;
+      target.focus({ preventScroll: true });
+      break;
+    }
+  }, [active, busy, error, errorVersion, errorFieldRef, trap]);
+
   if (!active) return null;
-  return createPortal(<div className="settings-browser-import-backdrop" onClick={() => { if (!busy) onClose(); }}><div ref={trap} role="dialog" aria-modal="true" aria-labelledby="browser-personal-editor-title" tabIndex={-1} className="settings-browser-import-dialog settings-browser-personal-dialog" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!busy) onClose(); } }}><form className="settings-browser-personal-form" onSubmit={event => { event.preventDefault(); onSave(); }}><header><h2 id="browser-personal-editor-title">{title}</h2><button type="button" aria-label={t("关闭")} disabled={busy} onClick={onClose}><X size={18} /></button></header><fieldset disabled={busy}>{children}</fieldset>{error && <p role="alert">{error}</p>}<footer><button type="button" disabled={busy} onClick={onClose}>{t("取消")}</button><button type="submit" data-primary="true" disabled={busy || !canSave}>{t("保存")}</button></footer></form></div></div>, document.body);
+  return createPortal(
+    <div className="settings-browser-import-backdrop" onClick={() => { if (!busy) onClose(); }}>
+      <div
+        ref={trap}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="browser-personal-editor-title"
+        tabIndex={-1}
+        className="settings-browser-import-dialog settings-browser-personal-dialog"
+        onClick={event => event.stopPropagation()}
+      >
+        <form
+          className="settings-browser-personal-form"
+          noValidate
+          onSubmit={event => {
+            event.preventDefault();
+            if (!busy && canSave) onSave();
+          }}
+        >
+          <header>
+            <h2 id="browser-personal-editor-title">{title}</h2>
+            <button type="button" aria-label={t("关闭")} disabled={busy} onClick={onClose}><X size={18} /></button>
+          </header>
+          <fieldset disabled={busy}>{children}</fieldset>
+          {error && <p id={errorId} role="alert">{error}</p>}
+          <footer>
+            <button type="button" disabled={busy} onClick={onClose}>{t("取消")}</button>
+            <button ref={submitButtonRef} type="submit" data-primary="true" disabled={busy || !canSave}>{t("保存")}</button>
+          </footer>
+        </form>
+      </div>
+    </div>,
+    document.body,
+  );
 }
 
 function PasswordEditor({ active, initial, onClose, onSaved }: { active: boolean; initial: BrowserSavedPassword; onClose: () => void; onSaved: () => void }) {
@@ -113,17 +296,114 @@ function PasswordEditor({ active, initial, onClose, onSaved }: { active: boolean
   const [draft, setDraft] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const save = async () => {
-    setBusy(true); setError("");
-    try { await desktop()!.browserPersonalData.savePassword(draft); onSaved(); }
-    catch (reason) { setError(String(reason)); }
-    finally { setBusy(false); }
+  const [errorField, setErrorField] = useState<PersonalDataErrorField>(null);
+  const [errorVersion, setErrorVersion] = useState(0);
+  const errorId = useId();
+  const originRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
+
+  const clearError = () => {
+    if (error) setError("");
+    if (errorField) setErrorField(null);
   };
-  return <PersonalDataDialog active={active} title={initial.id ? t("编辑密码") : t("添加密码")} busy={busy} error={error} canSave={Boolean(draft.origin.trim() && draft.password) && (!initial.id || JSON.stringify(draft) !== JSON.stringify(initial))} onClose={onClose} onSave={() => void save()}>
-    <label>{t("网站")}<input required type="url" autoComplete="off" value={draft.origin} onChange={event => setDraft(current => ({ ...current, origin: event.target.value }))} /></label>
-    <label>{t("用户名")}<input autoComplete="off" value={draft.username} onChange={event => setDraft(current => ({ ...current, username: event.target.value }))} /></label>
-    <label>{t("密码")}<input required type="password" autoComplete="new-password" value={draft.password} onChange={event => setDraft(current => ({ ...current, password: event.target.value }))} /></label>
-  </PersonalDataDialog>;
+
+  const save = async () => {
+    if (busy) return;
+    const originIssue = classifyPasswordOriginIssue(draft.origin);
+    if (originIssue) {
+      setErrorField("origin");
+      setError(originIssueMessage(originIssue, t));
+      setErrorVersion(version => version + 1);
+      return;
+    }
+    if (!draft.password) {
+      setErrorField("password");
+      setError(t("请输入网站地址和密码。"));
+      setErrorVersion(version => version + 1);
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+    setErrorField(null);
+    try {
+      await desktop()!.browserPersonalData.savePassword(draft);
+      onSaved();
+    } catch (reason) {
+      const formatted = formatPersonalDataError(reason, t, {
+        scope: "save",
+        origin: draft.origin,
+        hasOrigin: Boolean(draft.origin.trim()),
+      });
+      setErrorField(formatted.field);
+      setError(formatted.message);
+      setErrorVersion(version => version + 1);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const errorFieldRef = errorField === "password" ? passwordRef : errorField === "origin" ? originRef : undefined;
+
+  return (
+    <PersonalDataDialog
+      active={active}
+      title={initial.id ? t("编辑密码") : t("添加密码")}
+      busy={busy}
+      error={error}
+      errorId={errorId}
+      errorVersion={errorVersion}
+      errorFieldRef={errorFieldRef}
+      canSave={Boolean(draft.origin.trim() && draft.password) && (!initial.id || JSON.stringify(draft) !== JSON.stringify(initial))}
+      onClose={onClose}
+      onSave={() => void save()}
+    >
+      <label>
+        {t("网站")}
+        <input
+          ref={originRef}
+          required
+          type="url"
+          autoComplete="off"
+          aria-invalid={errorField === "origin" ? true : undefined}
+          aria-describedby={error && errorField === "origin" ? errorId : undefined}
+          value={draft.origin}
+          onChange={event => {
+            clearError();
+            setDraft(current => ({ ...current, origin: event.target.value }));
+          }}
+        />
+      </label>
+      <label>
+        {t("用户名")}
+        <input
+          autoComplete="off"
+          aria-describedby={error && errorField === "origin" ? errorId : undefined}
+          value={draft.username}
+          onChange={event => {
+            clearError();
+            setDraft(current => ({ ...current, username: event.target.value }));
+          }}
+        />
+      </label>
+      <label>
+        {t("密码")}
+        <input
+          ref={passwordRef}
+          required
+          type="password"
+          autoComplete="new-password"
+          aria-invalid={errorField === "password" ? true : undefined}
+          aria-describedby={error && errorField === "password" ? errorId : undefined}
+          value={draft.password}
+          onChange={event => {
+            clearError();
+            setDraft(current => ({ ...current, password: event.target.value }));
+          }}
+        />
+      </label>
+    </PersonalDataDialog>
+  );
 }
 
 function ContactEditor({ active, initial, onClose, onSaved }: { active: boolean; initial: BrowserContact; onClose: () => void; onSaved: () => void }) {
@@ -131,13 +411,60 @@ function ContactEditor({ active, initial, onClose, onSaved }: { active: boolean;
   const [draft, setDraft] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [errorField, setErrorField] = useState<PersonalDataErrorField>(null);
+  const [errorVersion, setErrorVersion] = useState(0);
+  const errorId = useId();
+  const firstFieldRef = useRef<HTMLInputElement>(null);
+
   const save = async () => {
-    setBusy(true); setError("");
-    try { await desktop()!.browserPersonalData.saveContact(draft); onSaved(); }
-    catch (reason) { setError(String(reason)); }
-    finally { setBusy(false); }
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    setErrorField(null);
+    try {
+      await desktop()!.browserPersonalData.saveContact(draft);
+      onSaved();
+    } catch (reason) {
+      const formatted = formatPersonalDataError(reason, t, { scope: "save" });
+      setErrorField(formatted.field);
+      setError(formatted.message);
+      setErrorVersion(version => version + 1);
+    } finally {
+      setBusy(false);
+    }
   };
-  return <PersonalDataDialog active={active} title={initial.id ? t("编辑地址") : t("添加地址")} busy={busy} error={error} canSave={CONTACT_FIELDS.some(([field]) => draft[field].trim()) && (!initial.id || JSON.stringify(draft) !== JSON.stringify(initial))} onClose={onClose} onSave={() => void save()}>
-    {CONTACT_FIELDS.map(([field, label]) => <label key={field}>{t(label)}<input type={field === "email" ? "email" : field === "phone" ? "tel" : "text"} autoComplete="off" value={draft[field]} onChange={event => setDraft(current => ({ ...current, [field]: event.target.value }))} /></label>)}
-  </PersonalDataDialog>;
+
+  return (
+    <PersonalDataDialog
+      active={active}
+      title={initial.id ? t("编辑地址") : t("添加地址")}
+      busy={busy}
+      error={error}
+      errorId={errorId}
+      errorVersion={errorVersion}
+      errorFieldRef={errorField === "fullName" ? firstFieldRef : undefined}
+      canSave={CONTACT_FIELDS.some(([field]) => draft[field].trim()) && (!initial.id || JSON.stringify(draft) !== JSON.stringify(initial))}
+      onClose={onClose}
+      onSave={() => void save()}
+    >
+      {CONTACT_FIELDS.map(([field, label]) => (
+        <label key={field}>
+          {t(label)}
+          <input
+            ref={field === "fullName" ? firstFieldRef : undefined}
+            type={field === "email" ? "email" : field === "phone" ? "tel" : "text"}
+            autoComplete="off"
+            aria-invalid={field === "fullName" && errorField === "fullName" ? true : undefined}
+            aria-describedby={field === "fullName" && error && errorField === "fullName" ? errorId : undefined}
+            value={draft[field]}
+            onChange={event => {
+              if (error) setError("");
+              if (errorField) setErrorField(null);
+              setDraft(current => ({ ...current, [field]: event.target.value }));
+            }}
+          />
+        </label>
+      ))}
+    </PersonalDataDialog>
+  );
 }

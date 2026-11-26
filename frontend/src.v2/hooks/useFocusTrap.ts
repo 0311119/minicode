@@ -122,14 +122,31 @@ export function useFocusTrap(isActive: boolean, fallbackFocusRef?: RefObject<HTM
 
     document.addEventListener('keydown', handleKeyDown);
 
+    // Keep keyboard focus inside the active modal when a child control
+    // becomes disabled or unmounts (browser focusout fires with relatedTarget=null).
+    let trapCleanedUp = false;
+    const handleFocusOut = (e: FocusEvent) => {
+      if (e.relatedTarget !== null || activeFocusTraps.at(-1) !== container) return;
+      queueMicrotask(() => {
+        if (trapCleanedUp || activeFocusTraps.at(-1) !== container) return;
+        const current = document.activeElement;
+        if (!current || current === document.body || current === document.documentElement) {
+          container.focus({ preventScroll: true });
+        }
+      });
+    };
+    container.addEventListener('focusout', handleFocusOut);
+
     // Cleanup
     return () => {
+      trapCleanedUp = true;
       cancelAnimationFrame(focusFrame);
       const wasTop = activeFocusTraps.at(-1) === container;
       const ownedFocus = container.contains(document.activeElement) || document.activeElement === document.body;
       activeFocusTraps.splice(activeFocusTraps.indexOf(container), 1);
       if (activeFocusTraps.length === 0) document.body.style.overflow = bodyOverflowBeforeTraps;
       document.removeEventListener('keydown', handleKeyDown);
+      container.removeEventListener('focusout', handleFocusOut);
       if (!wasTop || !ownedFocus) return;
 
       // Restore focus to the original trigger when it still exists. A nested
@@ -186,6 +203,7 @@ export function useEscapeKey(callback: () => void, isActive = true, scopeRef?: R
         : Boolean(scopeRef.current?.contains(e.target as Node)) || e.target === document.body || e.target === document);
       if (e.key === 'Escape' && !e.defaultPrevented && ownsEscape) {
         e.preventDefault();
+        e.stopPropagation();
         callback();
       }
     };

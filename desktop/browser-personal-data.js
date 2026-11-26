@@ -7,8 +7,18 @@ const { atomicWriteTextSync } = require("./utils");
 const CONTACT_FIELDS = ["fullName", "organization", "addressLine1", "addressLine2", "city", "region", "postalCode", "country", "email", "phone"];
 
 function passwordOrigin(value) {
-  const parsed = new URL(value);
-  if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) throw new Error("Password websites must use HTTP or HTTPS without URL credentials.");
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error("Enter a valid HTTP or HTTPS website URL.");
+  }
+  if (!["http:", "https:"].includes(parsed.protocol)) {
+    throw new Error("Password websites must use HTTP or HTTPS.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Password websites must use HTTP or HTTPS without URL credentials.");
+  }
   return parsed.origin;
 }
 

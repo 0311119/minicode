@@ -1,7 +1,9 @@
 /* @vitest-environment jsdom */
+import { useRef } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BrowserPersonalDataSettings } from "./BrowserPersonalDataSettings";
+import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import type { BrowserContact, BrowserSavedPassword } from "../desktop/runtime";
 
 const { records, api } = vi.hoisted(() => {
@@ -110,4 +112,169 @@ it("retires a pending password read when the settings page is hidden", async () 
   expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.click(screen.getByRole("button", {name: "添加", exact: true}));
   expect(screen.getByLabelText("密码")).toHaveProperty("value", "");
+});
+
+it("recovers dialog focus and closes with Escape without dismissing outer settings when saving a duplicate password fails via Electron IPC", async () => {
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+  try {
+    records.passwords = [{ id: "existing", origin: "https://audit.invalid", username: "audit-fixture", password: "original-secret" }];
+    let rejectSave!: (reason: Error) => void;
+    api.savePassword.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSave = reject; }));
+    const onSettingsEscape = vi.fn();
+
+    const OuterSettings = () => {
+      const pageRef = useRef<HTMLDivElement>(null);
+      useFocusTrap(true);
+      useEscapeKey(onSettingsEscape, true, pageRef);
+      return (
+        <div ref={pageRef} tabIndex={-1}>
+          <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+        </div>
+      );
+    };
+
+    render(<OuterSettings />);
+    const addButton = await screen.findByRole("button", { name: "添加", exact: true });
+    addButton.focus();
+    fireEvent.click(addButton);
+
+    const dialog = await screen.findByRole("dialog", { name: "添加密码" });
+    const siteInput = screen.getByLabelText("网站") as HTMLInputElement;
+    const usernameInput = screen.getByLabelText("用户名") as HTMLInputElement;
+    const passwordInput = screen.getByLabelText("密码") as HTMLInputElement;
+    fireEvent.change(siteInput, { target: { value: "https://audit.invalid" } });
+    fireEvent.change(usernameInput, { target: { value: "audit-fixture" } });
+    fireEvent.change(passwordInput, { target: { value: "candidate-secret" } });
+
+    const saveButton = screen.getByRole("button", { name: "保存", exact: true });
+    saveButton.focus();
+    fireEvent.click(saveButton);
+
+    // Emulate Electron dropping focus onto body while the Save button is disabled during IPC.
+    saveButton.blur();
+    fireEvent.focusOut(dialog, { relatedTarget: null });
+    await Promise.resolve();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // While saving is in flight, Escape must not close the dialog or cancel submission.
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "添加密码" })).toBeTruthy();
+
+    await act(async () => {
+      rejectSave(new Error("Error invoking remote method 'minicode:browserPersonalData:savePassword': Error: A password for this website and username already exists."));
+    });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("该网站和用户名已保存过密码。");
+    expect(alert.textContent).not.toContain("Error invoking remote method");
+    expect(alert.textContent).not.toContain("minicode:browserPersonalData");
+    expect(siteInput.value).toBe("https://audit.invalid");
+    expect(passwordInput.value).toBe("candidate-secret");
+    expect(siteInput.getAttribute("aria-invalid")).toBe("true");
+    expect(siteInput.getAttribute("aria-describedby")).toBe(alert.id);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(siteInput);
+
+    // Escape closes only the personal-data editor directly and does not trigger outer settings close.
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加密码" })).toBeNull());
+    expect(onSettingsEscape).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(addButton);
+    expect(records.passwords).toEqual([{ id: "existing", origin: "https://audit.invalid", username: "audit-fixture", password: "original-secret" }]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("recovers focus and supports Escape closure after a shared ContactEditor save failure while blocking duplicate submits", async () => {
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+  try {
+    let rejectContact!: (reason: Error) => void;
+    api.saveContact.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectContact = reject; }));
+    const onSettingsEscape = vi.fn();
+
+    const OuterSettings = () => {
+      const pageRef = useRef<HTMLDivElement>(null);
+      useFocusTrap(true);
+      useEscapeKey(onSettingsEscape, true, pageRef);
+      return (
+        <div ref={pageRef} tabIndex={-1}>
+          <BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} />
+        </div>
+      );
+    };
+
+    render(<OuterSettings />);
+    const addButton = await screen.findByRole("button", { name: "添加", exact: true });
+    addButton.focus();
+    fireEvent.click(addButton);
+
+    const dialog = await screen.findByRole("dialog", { name: "添加地址" });
+    const nameInput = screen.getByLabelText("姓名") as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: "Unsaved Contact" } });
+
+    const saveButton = screen.getByRole("button", { name: "保存", exact: true });
+    saveButton.focus();
+    fireEvent.click(saveButton);
+    // Double submit while busy must be ignored.
+    fireEvent.submit(dialog.querySelector("form")!);
+    expect(api.saveContact).toHaveBeenCalledTimes(1);
+
+    saveButton.blur();
+    fireEvent.focusOut(dialog, { relatedTarget: null });
+    await Promise.resolve();
+    expect(document.activeElement).not.toBe(document.body);
+
+    await act(async () => {
+      rejectContact(new Error("Error invoking remote method 'minicode:browserPersonalData:saveContact': Error: The operating system's secure storage is unavailable."));
+    });
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("操作系统安全存储不可用，无法保存更改。");
+    expect(alert.textContent).not.toContain("Error invoking remote method");
+    expect(nameInput.value).toBe("Unsaved Contact");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加地址" })).toBeNull());
+    expect(onSettingsEscape).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(addButton);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("localizes unsupported scheme and credentialed URL validation errors without leaking Electron IPC wrappers", async () => {
+  render(<BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />);
+  fireEvent.click(await screen.findByRole("button", { name: "添加", exact: true }));
+
+  const siteInput = screen.getByLabelText("网站") as HTMLInputElement;
+  const passwordInput = screen.getByLabelText("密码") as HTMLInputElement;
+  fireEvent.change(siteInput, { target: { value: "ftp://audit.invalid" } });
+  fireEvent.change(passwordInput, { target: { value: "audit-secret" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+
+  const ftpAlert = await screen.findByRole("alert");
+  expect(ftpAlert.textContent).toBe("网站地址仅支持 http:// 或 https:// 协议。");
+  expect(ftpAlert.textContent).not.toContain("Error invoking remote method");
+  expect(ftpAlert.textContent).not.toContain("minicode:browserPersonalData");
+  expect(siteInput.getAttribute("aria-invalid")).toBe("true");
+  expect(siteInput.getAttribute("aria-describedby")).toBe(ftpAlert.id);
+  expect(siteInput.value).toBe("ftp://audit.invalid");
+  expect(document.activeElement).toBe(siteInput);
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  fireEvent.change(siteInput, { target: { value: "https://user:pass@audit.invalid" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  const credAlert = await screen.findByRole("alert");
+  expect(credAlert.textContent).toBe("网站地址不能包含用户名或密码。");
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // Also verify IPC fallback translation if a valid-looking submission reaches backend validation.
+  api.savePassword.mockRejectedValueOnce(new Error("Error invoking remote method 'minicode:browserPersonalData:savePassword': Error: Password websites must use HTTP or HTTPS."));
+  fireEvent.change(siteInput, { target: { value: "https://audit.invalid" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  const backendAlert = await screen.findByRole("alert");
+  expect(backendAlert.textContent).toBe("网站地址仅支持 http:// 或 https:// 协议。");
+  expect(backendAlert.textContent).not.toContain("Error invoking remote method");
 });

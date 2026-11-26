@@ -57,6 +57,8 @@ test("password editing, duplicate identities, exact origin fill and deletion rem
   assert.throws(() => store.passwordForFill(id, "https://example.test.evil.test"), /current website/);
   assert.throws(() => store.savePassword({ origin: "https://example.test/page", username: "user", password: "duplicate" }), /already exists/);
   assert.throws(() => store.savePassword({ origin: "https://user:password@example.test", username: "user", password: "x" }), /without URL credentials/);
+  assert.throws(() => store.savePassword({ origin: "ftp://audit.invalid", username: "user", password: "x" }), /HTTP or HTTPS/);
+  assert.throws(() => store.savePassword({ origin: "not-a-valid-url", username: "user", password: "x" }), /valid HTTP or HTTPS/);
   store.removePassword({ id });
   assert.deepEqual(reopen().listPasswords().items, []);
   assert.throws(() => store.getPassword({ id }), /no longer exists/);
