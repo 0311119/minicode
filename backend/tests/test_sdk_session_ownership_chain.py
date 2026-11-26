@@ -1480,3 +1480,501 @@ def test_app_server_archive_and_delete_stop_cross_connection_turns_and_block_lat
             rt.close(release_lease=True)
 
     asyncio.run(scenario())
+
+
+def test_standalone_stdio_rpc_filesystem_contracts_end_to_end(tmp_path) -> None:
+    import base64
+    from contextlib import asynccontextmanager
+    import hashlib
+    import json
+    import os
+    from pathlib import Path
+    import sys
+
+    workspace = tmp_path / "stdio-fs-workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    home_dir = tmp_path / "stdio-home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    repo_root = Path(__file__).resolve().parents[2]
+
+    @asynccontextmanager
+    async def spawn_stdio():
+        env = dict(os.environ)
+        env["HOME"] = str(home_dir)
+        env["PYTHONPATH"] = str(repo_root)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-B",
+            "-m",
+            "backend.app_server",
+            "--workspace",
+            str(workspace),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(repo_root),
+            env=env,
+        )
+        req_ids = iter(range(1, 10_000))
+
+        async def call(method: str, params: dict) -> tuple[dict | None, dict | None]:
+            rid = next(req_ids)
+            assert proc.stdin is not None and proc.stdout is not None
+            frame = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n"
+            proc.stdin.write(frame.encode("utf-8"))
+            await proc.stdin.drain()
+            while True:
+                line = await asyncio.wait_for(proc.stdout.readline(), timeout=10.0)
+                if not line:
+                    stderr_tail = ""
+                    if proc.stderr is not None:
+                        stderr_tail = (await proc.stderr.read()).decode("utf-8", errors="replace")
+                    raise AssertionError(f"stdio app-server closed before replying to {method}: {stderr_tail}")
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("id") == rid:
+                    return msg.get("result"), msg.get("error")
+
+        try:
+            init_res, init_err = await call("initialize", {"clientInfo": {"name": "batch37-test", "version": "1.0"}})
+            assert init_err is None and isinstance(init_res, dict)
+            ack_res, ack_err = await call("initialized", {})
+            assert ack_err is None and ack_res == {}
+            yield call
+        finally:
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                proc.stdin.close()
+            try:
+                rc = await asyncio.wait_for(proc.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                rc = await proc.wait()
+                raise AssertionError(f"stdio app-server did not exit on stdin EOF (killed, rc={rc})")
+            stderr_bytes = await proc.stderr.read() if proc.stderr is not None else b""
+            assert rc == 0, stderr_bytes.decode("utf-8", errors="replace")
+
+    async def scenario() -> None:
+        # 1. Symlink removal (file symlink, directory symlink, dangling symlink, intermediate dir symlink).
+        target_file = workspace / "target.txt"
+        target_file.write_bytes(b"KEEP_TARGET_BYTES")
+        target_hash = hashlib.sha256(target_file.read_bytes()).hexdigest()
+
+        target_tree = workspace / "target-tree"
+        target_tree.mkdir()
+        keep_tree_file = target_tree / "keep.txt"
+        keep_tree_file.write_bytes(b"KEEP_TREE_BYTES")
+        keep_tree_hash = hashlib.sha256(keep_tree_file.read_bytes()).hexdigest()
+
+        file_link = workspace / "file-link"
+        file_link.symlink_to(target_file)
+        tree_link = workspace / "tree-link"
+        tree_link.symlink_to(target_tree)
+        dangling_force = workspace / "dangling-force"
+        dangling_force.symlink_to(workspace / "missing-target-a")
+        dangling_strict = workspace / "dangling-strict"
+        dangling_strict.symlink_to(workspace / "missing-target-b")
+
+        real_dir = workspace / "real-dir"
+        real_dir.mkdir()
+        leaf_in_real_dir = real_dir / "leaf.txt"
+        leaf_in_real_dir.write_bytes(b"LEAF_BYTES")
+        dir_link = workspace / "dir-link"
+        dir_link.symlink_to(real_dir)
+        normal_file = workspace / "normal.txt"
+        normal_file.write_bytes(b"NORMAL_FILE")
+
+        # 2. Safe file for strict Base64 and writeFile error invariants.
+        safe_file = workspace / "safe.bin"
+        safe_bytes = b"ORIGINAL_SAFE_CONTENT"
+        safe_file.write_bytes(safe_bytes)
+        safe_hash = hashlib.sha256(safe_bytes).hexdigest()
+
+        # 3. Files for valid whitespace / Unicode trailing byte checks (with sibling files).
+        spaced = workspace / "name-with-space "
+        spaced_sibling = workspace / "name-with-space"
+        spaced.write_bytes(b"SPACED_KEEP")
+        spaced_sibling.write_bytes(b"SIBLING_KEEP")
+
+        tabbed = workspace / "name-with-tab\t"
+        tabbed_sibling = workspace / "name-with-tab"
+        tabbed.write_bytes(b"TABBED_KEEP")
+        tabbed_sibling.write_bytes(b"TABBED_SIBLING")
+
+        uni_spaced = workspace / "中文 尾部 "
+        uni_sibling = workspace / "中文 尾部"
+        uni_spaced.write_bytes(b"UNI_SPACED_KEEP")
+        uni_sibling.write_bytes(b"UNI_SIBLING_KEEP")
+
+        # 4. Metadata fixtures & non-empty directory copies for remove default/recursive matrix.
+        meta_dir = workspace / "meta-dir"
+        meta_dir.mkdir()
+        meta_target = workspace / "meta-target.txt"
+        meta_target.write_bytes(b"META_TARGET")
+        file_meta_link = workspace / "file-meta-link"
+        file_meta_link.symlink_to(meta_target)
+        dir_meta_link = workspace / "dir-meta-link"
+        dir_meta_link.symlink_to(target_tree)
+        dangling_meta_link = workspace / "dangling-meta-link"
+        dangling_meta_link.symlink_to(workspace / "no-such-meta-target")
+
+        chmod_target = workspace / "chmod-target.txt"
+        chmod_target.write_bytes(b"CHMOD_INITIAL")
+
+        tree_copies: dict[str, Path] = {}
+        for label in ("default", "null", "true", "false"):
+            root_d = workspace / f"nonempty-{label}"
+            (root_d / "nested").mkdir(parents=True)
+            (root_d / "nested" / "keep.txt").write_text(label, encoding="utf-8")
+            tree_copies[label] = root_d
+
+        existing_dir = workspace / "existing-dir"
+        existing_dir.mkdir()
+        mid_write_target = workspace / "mid-write-target.txt"
+        mid_write_target.write_bytes(b"OLD")
+        write_link = workspace / "write-link"
+        write_link.symlink_to(mid_write_target)
+
+        async with spawn_stdio() as call:
+            # --- Symlink remove ---
+            res, err = await call("fs/remove", {"path": str(file_link)})
+            assert err is None and res == {}
+            assert not os.path.lexists(file_link)
+            assert target_file.exists() and hashlib.sha256(target_file.read_bytes()).hexdigest() == target_hash
+
+            res, err = await call("fs/remove", {"path": str(tree_link), "recursive": True})
+            assert err is None and res == {}
+            assert not os.path.lexists(tree_link)
+            assert keep_tree_file.exists() and hashlib.sha256(keep_tree_file.read_bytes()).hexdigest() == keep_tree_hash
+
+            res, err = await call("fs/remove", {"path": str(dangling_force), "force": True})
+            assert err is None and res == {}
+            assert not os.path.lexists(dangling_force)
+
+            res, err = await call("fs/remove", {"path": str(dangling_strict), "force": False})
+            assert err is None and res == {}
+            assert not os.path.lexists(dangling_strict)
+
+            res, err = await call("fs/remove", {"path": str(dir_link / "leaf.txt")})
+            assert err is None and res == {}
+            assert not leaf_in_real_dir.exists() and os.path.lexists(dir_link)
+
+            res, err = await call("fs/remove", {"path": str(normal_file)})
+            assert err is None and res == {}
+            assert not normal_file.exists()
+
+            # --- Strict Base64 writeFile ---
+            for bad_b64 in ("!!!!", "YQ==!!!!", "abc", "YQ==\n", "AB==", "AA==AA==", 1234, None, True, ["YQ=="]):
+                res, err = await call("fs/writeFile", {"path": str(safe_file), "dataBase64": bad_b64})
+                assert res is None and isinstance(err, dict), (bad_b64, res, err)
+                assert hashlib.sha256(safe_file.read_bytes()).hexdigest() == safe_hash
+
+            uncreated_b64_parent = workspace / "never-created-invalid-b64"
+            res, err = await call("fs/writeFile", {"path": str(uncreated_b64_parent / "f.bin"), "dataBase64": "!!!!"})
+            assert res is None and isinstance(err, dict)
+            assert not os.path.lexists(uncreated_b64_parent)
+
+            empty_bin = workspace / "empty.bin"
+            res, err = await call("fs/writeFile", {"path": str(empty_bin), "dataBase64": ""})
+            assert err is None and res == {}
+            assert empty_bin.read_bytes() == b""
+
+            all_bytes = bytes(range(256)) + "你好Codex-RPC🚀".encode("utf-8")
+            all_bytes_file = workspace / "all-bytes.bin"
+            res, err = await call(
+                "fs/writeFile",
+                {"path": str(all_bytes_file), "dataBase64": base64.b64encode(all_bytes).decode("ascii")},
+            )
+            assert err is None and res == {}
+            read_res, read_err = await call("fs/readFile", {"path": str(all_bytes_file)})
+            assert read_err is None and read_res is not None
+            assert base64.b64decode(read_res["dataBase64"], validate=True) == all_bytes
+
+            # --- writeFile does NOT auto-create missing parents ---
+            missing_parent = workspace / "unrequested-parent"
+            res, err = await call(
+                "fs/writeFile",
+                {"path": str(missing_parent / "file.txt"), "dataBase64": base64.b64encode(b"hi").decode("ascii")},
+            )
+            assert res is None and isinstance(err, dict)
+            assert not os.path.lexists(missing_parent)
+
+            # Parent is a regular file -> fails without mutating safe_file.
+            res, err = await call(
+                "fs/writeFile",
+                {"path": str(safe_file / "child.txt"), "dataBase64": base64.b64encode(b"hi").decode("ascii")},
+            )
+            assert res is None and isinstance(err, dict)
+            assert hashlib.sha256(safe_file.read_bytes()).hexdigest() == safe_hash
+
+            # Explicit createDirectory + writeFile + intermediate dir symlink + file symlink write succeed.
+            explicit_parent = workspace / "created-parent"
+            res, err = await call("fs/createDirectory", {"path": str(explicit_parent), "recursive": False})
+            assert err is None and res == {}
+            res, err = await call(
+                "fs/writeFile",
+                {"path": str(explicit_parent / "nested.txt"), "dataBase64": base64.b64encode(b"CREATED_OK").decode("ascii")},
+            )
+            assert err is None and res == {}
+            assert (explicit_parent / "nested.txt").read_bytes() == b"CREATED_OK"
+
+            res, err = await call(
+                "fs/writeFile",
+                {"path": str(dir_link / "written-via-dirlink.txt"), "dataBase64": base64.b64encode(b"VIA_DIR_LINK").decode("ascii")},
+            )
+            assert err is None and (real_dir / "written-via-dirlink.txt").read_bytes() == b"VIA_DIR_LINK"
+
+            res, err = await call(
+                "fs/writeFile",
+                {"path": str(write_link), "dataBase64": base64.b64encode(b"VIA_FILE_LINK").decode("ascii")},
+            )
+            assert err is None and mid_write_target.read_bytes() == b"VIA_FILE_LINK"
+
+            # --- createDirectory option semantics ---
+            res, err = await call("fs/createDirectory", {"path": str(workspace / "deep-default/a/b")})
+            assert err is None and (workspace / "deep-default/a/b").is_dir()
+
+            res, err = await call("fs/createDirectory", {"path": str(workspace / "deep-null/a/b"), "recursive": None})
+            assert err is None and (workspace / "deep-null/a/b").is_dir()
+
+            res, err = await call("fs/createDirectory", {"path": str(workspace / "deep-true/a/b"), "recursive": True})
+            assert err is None and (workspace / "deep-true/a/b").is_dir()
+
+            res, err = await call("fs/createDirectory", {"path": str(workspace / "deep-false/a/b"), "recursive": False})
+            assert res is None and isinstance(err, dict)
+            assert not os.path.lexists(workspace / "deep-false")
+
+            for ok_params in ({}, {"recursive": None}, {"recursive": True}):
+                res, err = await call("fs/createDirectory", {"path": str(existing_dir), **ok_params})
+                assert err is None and res == {}
+
+            res, err = await call("fs/createDirectory", {"path": str(existing_dir), "recursive": False})
+            assert res is None and isinstance(err, dict)
+
+            res, err = await call("fs/createDirectory", {"path": str(existing_dir / "new-child"), "recursive": False})
+            assert err is None and (existing_dir / "new-child").is_dir()
+
+            for rec in (True, False):
+                res, err = await call("fs/createDirectory", {"path": str(safe_file), "recursive": rec})
+                assert res is None and isinstance(err, dict)
+                assert hashlib.sha256(safe_file.read_bytes()).hexdigest() == safe_hash
+
+            res, err = await call("fs/createDirectory", {"path": str(existing_dir / "bad-bool"), "recursive": "true"})
+            assert res is None and isinstance(err, dict)
+
+            # --- remove defaults (force=True, recursive=True, null == default) ---
+            missing_p = str(workspace / "does-not-exist-anyway")
+            for force_params in ({}, {"force": None}, {"force": True}):
+                res, err = await call("fs/remove", {"path": missing_p, **force_params})
+                assert err is None and res == {}
+
+            res, err = await call("fs/remove", {"path": missing_p, "force": False})
+            assert res is None and isinstance(err, dict)
+
+            for label, rm_params in (
+                ("default", {}),
+                ("null", {"recursive": None}),
+                ("true", {"recursive": True}),
+            ):
+                res, err = await call("fs/remove", {"path": str(tree_copies[label]), **rm_params})
+                assert err is None and res == {}
+                assert not os.path.lexists(tree_copies[label])
+
+            res, err = await call("fs/remove", {"path": str(tree_copies["false"]), "recursive": False})
+            assert res is None and isinstance(err, dict)
+            assert (tree_copies["false"] / "nested" / "keep.txt").read_text(encoding="utf-8") == "false"
+
+            res, err = await call("fs/remove", {"path": str(tree_copies["false"]), "recursive": "false"})
+            assert res is None and isinstance(err, dict)
+
+            # --- getMetadata contract (isSymlink + birthtime createdAtMs invariant across chmod) ---
+            m_file, err = await call("fs/getMetadata", {"path": str(meta_target)})
+            assert err is None and m_file is not None
+            assert m_file["isFile"] is True and m_file["isDirectory"] is False and m_file["isSymlink"] is False
+
+            m_dir, err = await call("fs/getMetadata", {"path": str(meta_dir)})
+            assert err is None and m_dir is not None
+            assert m_dir["isDirectory"] is True and m_dir["isFile"] is False and m_dir["isSymlink"] is False
+
+            m_flink, err = await call("fs/getMetadata", {"path": str(file_meta_link)})
+            assert err is None and m_flink is not None
+            assert m_flink["isSymlink"] is True and m_flink["isFile"] is True and m_flink["isDirectory"] is False
+
+            m_dlink, err = await call("fs/getMetadata", {"path": str(dir_meta_link)})
+            assert err is None and m_dlink is not None
+            assert m_dlink["isSymlink"] is True and m_dlink["isDirectory"] is True and m_dlink["isFile"] is False
+
+            m_bad, err = await call("fs/getMetadata", {"path": str(dangling_meta_link)})
+            assert m_bad is None and isinstance(err, dict)
+
+            initial_meta, err = await call("fs/getMetadata", {"path": str(chmod_target)})
+            assert err is None and initial_meta is not None
+            await asyncio.sleep(0.05)
+            os.chmod(chmod_target, 0o640)
+            after_chmod_meta, err = await call("fs/getMetadata", {"path": str(chmod_target)})
+            assert err is None and after_chmod_meta is not None
+            assert after_chmod_meta["createdAtMs"] == initial_meta["createdAtMs"]
+            assert after_chmod_meta["modifiedAtMs"] == initial_meta["modifiedAtMs"]
+            assert after_chmod_meta["isSymlink"] is False
+
+            await asyncio.sleep(0.05)
+            _, w_err = await call(
+                "fs/writeFile",
+                {"path": str(chmod_target), "dataBase64": base64.b64encode(b"CHMOD_WRITTEN").decode("ascii")},
+            )
+            assert w_err is None
+            after_write_meta, err = await call("fs/getMetadata", {"path": str(chmod_target)})
+            assert err is None and after_write_meta is not None
+            assert after_write_meta["createdAtMs"] == initial_meta["createdAtMs"]
+            assert after_write_meta["modifiedAtMs"] > initial_meta["modifiedAtMs"]
+
+            # --- Path whitespace & Unicode trailing-byte preservation ---
+            for path_obj, sibling_obj, expected_bytes, updated_bytes in (
+                (spaced, spaced_sibling, b"SPACED_KEEP", b"SPACED_UPDATED"),
+                (tabbed, tabbed_sibling, b"TABBED_KEEP", b"TABBED_UPDATED"),
+                (uni_spaced, uni_sibling, b"UNI_SPACED_KEEP", b"UNI_UPDATED"),
+            ):
+                sibling_before = sibling_obj.read_bytes()
+                r_res, r_err = await call("fs/readFile", {"path": str(path_obj)})
+                assert r_err is None and r_res is not None
+                assert base64.b64decode(r_res["dataBase64"], validate=True) == expected_bytes
+
+                rel_name = path_obj.name
+                m_res, m_err = await call("fs/getMetadata", {"path": rel_name})
+                assert m_err is None and m_res is not None and m_res["isFile"] is True
+
+                w_res, w_err = await call(
+                    "fs/writeFile",
+                    {"path": str(path_obj), "dataBase64": base64.b64encode(updated_bytes).decode("ascii")},
+                )
+                assert w_err is None and w_res == {}
+                assert path_obj.read_bytes() == updated_bytes
+                assert sibling_obj.read_bytes() == sibling_before
+
+                rm_res, rm_err = await call("fs/remove", {"path": str(path_obj)})
+                assert rm_err is None and rm_res == {}
+                assert not os.path.lexists(path_obj)
+                assert sibling_obj.read_bytes() == sibling_before
+
+            for bad_path in ("", None, 123, str(workspace / "bad\x00path")):
+                res, err = await call("fs/getMetadata", {"path": bad_path})
+                assert res is None and isinstance(err, dict)
+
+        # Cold second stdio PID reads persisted filesystem & metadata state consistently.
+        async with spawn_stdio() as cold_call:
+            cold_meta, err = await call_pair(cold_call, "fs/getMetadata", {"path": str(chmod_target)})
+            assert err is None and cold_meta is not None
+            assert cold_meta["createdAtMs"] == initial_meta["createdAtMs"]
+            assert cold_meta["modifiedAtMs"] == after_write_meta["modifiedAtMs"]
+
+            for removed_path in (file_link, tree_link, spaced, tabbed, uni_spaced):
+                _, err = await cold_call("fs/remove", {"path": str(removed_path), "force": False})
+                assert isinstance(err, dict)
+
+            for kept_obj, kept_bytes in (
+                (target_file, b"KEEP_TARGET_BYTES"),
+                (keep_tree_file, b"KEEP_TREE_BYTES"),
+                (spaced_sibling, b"SIBLING_KEEP"),
+                (tabbed_sibling, b"TABBED_SIBLING"),
+                (uni_sibling, b"UNI_SIBLING_KEEP"),
+            ):
+                r_res, r_err = await cold_call("fs/readFile", {"path": str(kept_obj)})
+                assert r_err is None and r_res is not None
+                assert base64.b64decode(r_res["dataBase64"], validate=True) == kept_bytes
+
+    async def call_pair(cold_call, method: str, params: dict) -> tuple[dict | None, dict | None]:
+        return await cold_call(method, params)
+
+    asyncio.run(scenario())
+
+
+def test_app_server_fs_platform_metadata_and_windows_reparse_boundaries(tmp_path, monkeypatch) -> None:
+    import os
+    import shutil
+    import stat
+    from types import SimpleNamespace
+    from backend.app_server import service as app_server_service
+    from backend.app_server.service import AppServerService
+
+    async def scenario() -> None:
+        workspace = tmp_path / "platform-ws"
+        workspace.mkdir()
+        target = workspace / "posix-no-birthtime.txt"
+        target.write_text("linux-like", encoding="utf-8")
+
+        service = AppServerService(default_workspace=workspace)
+        session = _RpcSessionRecorder()
+
+        # Simulate Linux stat output where st_birthtime / st_birthtime_ns are absent:
+        # createdAtMs MUST be 0 rather than leaking st_ctime_ns.
+        linux_like_stat = SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644,
+            st_mtime_ns=1_700_000_000_123_000_000,
+            st_ctime_ns=1_800_000_000_999_000_000,
+        )
+        posix_fake_os = SimpleNamespace(
+            name="posix",
+            path=os.path,
+            fspath=os.fspath,
+            lstat=lambda _p: linux_like_stat,
+            stat=os.stat,
+            rmdir=os.rmdir,
+        )
+        monkeypatch.setattr(app_server_service, "os", posix_fake_os)
+        meta = await service.handle_fs_get_metadata({"path": str(target)}, session)
+        assert meta == {
+            "isDirectory": False,
+            "isFile": True,
+            "isSymlink": False,
+            "createdAtMs": 0,
+            "modifiedAtMs": 1_700_000_000_123,
+        }
+
+        # Simulate Windows directory symlink (0xA0000003) and junction (0xA000000C):
+        # fs/remove with recursive=True must unlink the reparse point via remove_file
+        # and NEVER recurse into shutil.rmtree / os.rmdir.
+        for reparse_tag in (0xA0000003, 0xA000000C):
+            nt_dir_link = SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o777,
+                st_reparse_tag=reparse_tag,
+                st_ctime_ns=1_700_000_000_456_000_000,
+                st_mtime_ns=1_700_000_000_456_000_000,
+            )
+            nt_target_dir = SimpleNamespace(
+                st_mode=stat.S_IFDIR | 0o777,
+                st_reparse_tag=0,
+                st_ctime_ns=1_700_000_000_456_000_000,
+                st_mtime_ns=1_700_000_000_789_000_000,
+            )
+            removed_paths: list[str] = []
+            nt_fake_os = SimpleNamespace(
+                name="nt",
+                path=os.path,
+                fspath=os.fspath,
+                lstat=lambda _p, _st=nt_dir_link: _st,
+                stat=lambda _p, _st=nt_target_dir: _st,
+                rmdir=lambda p: (_ for _ in ()).throw(AssertionError(f"rmdir must not run on reparse point {p}")),
+            )
+            monkeypatch.setattr(app_server_service, "os", nt_fake_os)
+            monkeypatch.setattr(
+                app_server_service.shutil,
+                "rmtree",
+                lambda p: (_ for _ in ()).throw(AssertionError(f"rmtree must not run on reparse point {p}")),
+            )
+            monkeypatch.setattr(app_server_service, "remove_file", lambda p: removed_paths.append(os.fspath(p)))
+
+            nt_meta = await service.handle_fs_get_metadata({"path": str(workspace / "win-link")}, session)
+            assert nt_meta == {
+                "isDirectory": True,
+                "isFile": False,
+                "isSymlink": True,
+                "createdAtMs": 1_700_000_000_456,
+                "modifiedAtMs": 1_700_000_000_789,
+            }
+
+            rm_res = await service.handle_fs_remove(
+                {"path": str(workspace / "win-link"), "recursive": True},
+                session,
+            )
+            assert rm_res == {}
+            assert len(removed_paths) == 1
+
+    asyncio.run(scenario())

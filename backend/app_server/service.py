@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import copy
 from dataclasses import replace
 from datetime import datetime
+import errno
 import json
+import os
 from pathlib import Path
 import shutil
+import stat
 import threading
 import time
 from typing import Any, Callable
@@ -36,7 +40,8 @@ from backend.services.plugin_settings_service import (
 from backend.skills.loader import SkillLoader
 from backend.skills.manager import SkillManager
 from backend.skills.runtime_roots import RuntimeSkillRoots
-from .protocol import INTERNAL_ERROR, INVALID_PARAMS, JsonRpcError, JsonRpcSession, METHOD_NOT_FOUND
+from backend.workspace.executor_fs_native import remove_file
+from .protocol import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcSession, METHOD_NOT_FOUND
 from .turn_bridge import (
     ActiveTurn,
     _format_turn_input,
@@ -686,14 +691,80 @@ def _truncate_context_snapshot_for_fork(
     return forked_builder.export_snapshot(), False
 
 
-def _resolve_fs_path(raw: str, default_root: Path) -> Path:
-    text = str(raw or "").strip()
-    if not text:
-        raise JsonRpcError(INVALID_PARAMS, "Missing path parameter")
-    path = Path(text).expanduser()
-    if not path.is_absolute():
-        path = default_root / path
-    return path.resolve()
+def _resolve_fs_path(raw: Any, default_root: Path) -> Path:
+    if not isinstance(raw, str) or not raw:
+        raise JsonRpcError(INVALID_PARAMS, "Missing or invalid path parameter")
+    if "\x00" in raw:
+        raise JsonRpcError(INVALID_PARAMS, "path must not contain null bytes")
+    expanded = os.path.expanduser(raw)
+    if not os.path.isabs(expanded):
+        joined = os.path.join(os.path.abspath(os.fspath(default_root)), expanded)
+    else:
+        joined = expanded
+    return Path(os.path.normpath(joined))
+
+
+def _parse_optional_bool(params: dict[str, Any], key: str, *, default: bool) -> bool:
+    raw = params.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    raise JsonRpcError(INVALID_PARAMS, f"{key} must be a boolean or null")
+
+
+def _decode_strict_base64(raw_b64: Any) -> bytes:
+    if raw_b64 is None:
+        raise JsonRpcError(INVALID_PARAMS, "dataBase64 is required")
+    if not isinstance(raw_b64, str):
+        raise JsonRpcError(INVALID_PARAMS, "fs/writeFile requires string dataBase64")
+    try:
+        ascii_bytes = raw_b64.encode("ascii")
+        decoded = base64.b64decode(ascii_bytes, validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise JsonRpcError(INVALID_PARAMS, f"fs/writeFile requires valid base64 dataBase64: {exc}") from exc
+    if base64.b64encode(decoded).decode("ascii") != raw_b64:
+        raise JsonRpcError(INVALID_PARAMS, "fs/writeFile requires valid standard base64 dataBase64")
+    return decoded
+
+
+def _is_symlink_stat(st: Any) -> bool:
+    return stat.S_ISLNK(st.st_mode) or (
+        os.name == "nt" and getattr(st, "st_reparse_tag", 0) in {0xA0000003, 0xA000000C}
+    )
+
+
+def _stat_created_at_ms(st: Any) -> int:
+    birthtime_ns = getattr(st, "st_birthtime_ns", None)
+    if birthtime_ns is not None:
+        return max(0, int(birthtime_ns) // 1_000_000)
+    birthtime = getattr(st, "st_birthtime", None)
+    if birthtime is not None:
+        return max(0, int(float(birthtime) * 1000))
+    if os.name == "nt":
+        ctime_ns = getattr(st, "st_ctime_ns", None)
+        if ctime_ns is not None:
+            return max(0, int(ctime_ns) // 1_000_000)
+        ctime = getattr(st, "st_ctime", None)
+        if ctime is not None:
+            return max(0, int(float(ctime) * 1000))
+    return 0
+
+
+def _stat_modified_at_ms(st: Any) -> int:
+    mtime_ns = getattr(st, "st_mtime_ns", None)
+    if mtime_ns is not None:
+        return max(0, int(mtime_ns) // 1_000_000)
+    mtime = getattr(st, "st_mtime", None)
+    if mtime is not None:
+        return max(0, int(float(mtime) * 1000))
+    return 0
+
+
+def _map_fs_os_error(exc: OSError) -> JsonRpcError:
+    if exc.errno == errno.EINVAL:
+        return JsonRpcError(INVALID_REQUEST, str(exc))
+    return JsonRpcError(INTERNAL_ERROR, str(exc))
 
 
 class _AppServerThreadCoordinator:
@@ -1834,7 +1905,7 @@ class AppServerService:
         return await remove_plugin(pid)
 
     async def handle_plugin_skill_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        skill_path = _resolve_fs_path(str(params.get("path") or ""), self.default_workspace)
+        skill_path = _resolve_fs_path(params.get("path"), self.default_workspace)
         if not skill_path.is_file():
             raise JsonRpcError(INVALID_PARAMS, f"Skill file not found: {skill_path}")
         content = await to_thread_cancel_safe(skill_path.read_text, encoding="utf-8")
@@ -1924,57 +1995,84 @@ class AppServerService:
         return await client.call_tool(tool, dict(params.get("arguments") or {}))
 
     async def handle_fs_read_file(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        path = _resolve_fs_path(str(params.get("path") or ""), self.default_workspace)
-        raw = await to_thread_cancel_safe(path.read_bytes)
+        path = _resolve_fs_path(params.get("path"), self.default_workspace)
+        try:
+            raw = await to_thread_cancel_safe(path.read_bytes)
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
         return {"dataBase64": base64.b64encode(raw).decode("ascii")}
 
     async def handle_fs_write_file(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        path = _resolve_fs_path(str(params.get("path") or ""), self.default_workspace)
-        raw_b64 = params.get("dataBase64")
-        if raw_b64 is None:
-            raise JsonRpcError(INVALID_PARAMS, "dataBase64 is required")
-        data = base64.b64decode(str(raw_b64))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        await to_thread_cancel_safe(path.write_bytes, data)
+        path = _resolve_fs_path(params.get("path"), self.default_workspace)
+        data = _decode_strict_base64(params.get("dataBase64"))
+        try:
+            await to_thread_cancel_safe(path.write_bytes, data)
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
         return {}
 
     async def handle_fs_get_metadata(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        path = _resolve_fs_path(str(params.get("path") or ""), self.default_workspace)
-        st = await to_thread_cancel_safe(path.stat)
-        return {
-            "isDirectory": path.is_dir(),
-            "isFile": path.is_file(),
-            "createdAtMs": int(st.st_ctime * 1000),
-            "modifiedAtMs": int(st.st_mtime * 1000),
-        }
+        path = _resolve_fs_path(params.get("path"), self.default_workspace)
+
+        def _read_metadata() -> dict[str, Any]:
+            link_st = os.lstat(path)
+            is_symlink = _is_symlink_stat(link_st)
+            target_st = os.stat(path) if is_symlink else link_st
+            return {
+                "isDirectory": stat.S_ISDIR(target_st.st_mode),
+                "isFile": stat.S_ISREG(target_st.st_mode),
+                "isSymlink": is_symlink,
+                "createdAtMs": _stat_created_at_ms(target_st),
+                "modifiedAtMs": _stat_modified_at_ms(target_st),
+            }
+
+        try:
+            return await to_thread_cancel_safe(_read_metadata)
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
 
     async def handle_fs_read_directory(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        path = _resolve_fs_path(str(params.get("path") or ""), self.default_workspace)
-        entries = await to_thread_cancel_safe(lambda: [
-            {"fileName": item.name, "isDirectory": item.is_dir(), "isFile": item.is_file()}
-            for item in sorted(path.iterdir(), key=lambda p: p.name)
-        ])
+        path = _resolve_fs_path(params.get("path"), self.default_workspace)
+        try:
+            entries = await to_thread_cancel_safe(lambda: [
+                {"fileName": item.name, "isDirectory": item.is_dir(), "isFile": item.is_file()}
+                for item in sorted(path.iterdir(), key=lambda p: p.name)
+            ])
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
         return {"entries": entries}
 
     async def handle_fs_create_directory(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        path = _resolve_fs_path(str(params.get("path") or ""), self.default_workspace)
-        recursive = bool(params.get("recursive", True))
-        await to_thread_cancel_safe(path.mkdir, parents=recursive, exist_ok=True)
+        path = _resolve_fs_path(params.get("path"), self.default_workspace)
+        recursive = _parse_optional_bool(params, "recursive", default=True)
+        try:
+            await to_thread_cancel_safe(path.mkdir, parents=recursive, exist_ok=recursive)
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
         return {}
 
     async def handle_fs_remove(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        path = _resolve_fs_path(str(params.get("path") or ""), self.default_workspace)
-        recursive = bool(params.get("recursive", False))
-        force = bool(params.get("force", False))
-        if not path.exists():
-            if force:
-                return {}
-            raise JsonRpcError(INVALID_PARAMS, f"Path does not exist: {path}")
-        if path.is_dir():
-            if recursive:
-                await to_thread_cancel_safe(shutil.rmtree, path)
+        path = _resolve_fs_path(params.get("path"), self.default_workspace)
+        recursive = _parse_optional_bool(params, "recursive", default=True)
+        force = _parse_optional_bool(params, "force", default=True)
+
+        def _remove() -> None:
+            try:
+                link_st = os.lstat(path)
+            except FileNotFoundError:
+                if force:
+                    return
+                raise
+            if stat.S_ISDIR(link_st.st_mode) and not _is_symlink_stat(link_st):
+                if recursive:
+                    shutil.rmtree(path)
+                else:
+                    os.rmdir(path)
             else:
-                await to_thread_cancel_safe(path.rmdir)
-        else:
-            await to_thread_cancel_safe(path.unlink)
+                remove_file(path)
+
+        try:
+            await to_thread_cancel_safe(_remove)
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
         return {}
