@@ -460,3 +460,91 @@ test("cold restart restores historical child task under persisted parent without
     assert.equal(security.isWithinTrustedWorkspace(escapeLink), false);
   }
 });
+
+test("preserves valid leading and trailing spaces in filenames and spaced directories across file security and IPC", async (t) => {
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-path-whitespace-"));
+  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  const workspace = path.join(tempRoot, "ws");
+  const spacedDir = path.join(workspace, "sub dir ");
+  fs.mkdirSync(spacedDir, { recursive: true });
+
+  const normalFile = path.join(workspace, "invoice.txt");
+  const trailingSpaceFile = `${normalFile} `;
+  const leadingSpaceFile = path.join(workspace, " lead.txt");
+  const standaloneSpacedFile = path.join(spacedDir, "solo.txt ");
+  fs.writeFileSync(normalFile, "NORMAL FILE MUST REMAIN\n", "utf8");
+  fs.writeFileSync(trailingSpaceFile, "SPACED FILE REQUESTED\n", "utf8");
+  fs.writeFileSync(leadingSpaceFile, "LEADING SPACE CONTENT\n", "utf8");
+  fs.writeFileSync(standaloneSpacedFile, "SOLO IN SPACED DIR\n", "utf8");
+
+  security.init({ initialRoots: [workspace], readOnlyRoots: [], userOutputRoots: [] });
+  const canonicalTrailing = fs.realpathSync.native(trailingSpaceFile);
+  const canonicalNormal = fs.realpathSync.native(normalFile);
+  const canonicalLeading = fs.realpathSync.native(leadingSpaceFile);
+  const canonicalSolo = fs.realpathSync.native(standaloneSpacedFile);
+
+  assert.equal(security.assertReadablePath(trailingSpaceFile), canonicalTrailing);
+  assert.equal(security.assertMutableTrustedPath(trailingSpaceFile), canonicalTrailing);
+  assert.equal(security.assertTrustedPath("invoice.txt "), canonicalTrailing);
+  assert.equal(security.assertReadablePath("invoice.txt "), canonicalTrailing);
+  assert.equal(security.assertReadablePath(leadingSpaceFile), canonicalLeading);
+  assert.equal(security.assertTrustedPath(path.join("sub dir ", "solo.txt ")), canonicalSolo);
+  assert.notEqual(canonicalTrailing, canonicalNormal);
+
+  assert.throws(() => security.assertReadablePath(""), /required/);
+  assert.throws(() => security.assertReadablePath("   "), /required/);
+  assert.throws(() => security.assertMutableTrustedPath("   "), /required/);
+
+  const handlers = new Map();
+  const trashed = [];
+  const revealed = [];
+  const opened = [];
+  const webContents = { mainFrame: { url: "file:///minicode/index.html" }, getURL: () => "file:///minicode/index.html" };
+  const win = { webContents, isDestroyed: () => false };
+  const moduleBox = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "ipc-handlers.js"), "utf8"), {
+    module: moduleBox, process, console,
+    require(name) {
+      if (name === "electron") {
+        return {
+          ipcMain: { handle(ch, fn) { handlers.set(ch, fn); }, on() {} },
+          shell: {
+            trashItem: async (target) => {
+              trashed.push(target);
+              await fs.promises.rm(target);
+            },
+            showItemInFolder: (target) => { revealed.push(target); },
+            openPath: async (target) => { opened.push(target); return ""; },
+          },
+        };
+      }
+      return require(name);
+    },
+  });
+  moduleBox.exports.init({
+    getWindowForSender: (sender) => sender === webContents ? win : null,
+    getWindowRecord: () => ({ windowInstanceId: "whitespace-win" }),
+  });
+  moduleBox.exports.registerIpcHandlers();
+  const event = { sender: webContents, senderFrame: webContents.mainFrame };
+
+  const readRes = await handlers.get("minicode:fs:readFile")(event, trailingSpaceFile);
+  assert.equal(readRes.path, canonicalTrailing);
+  assert.equal(readRes.content, "SPACED FILE REQUESTED\n");
+
+  const openedOk = await handlers.get("minicode:openPath")(event, path.join(fs.realpathSync.native(workspace), "invoice.txt "));
+  assert.equal(openedOk, true);
+  assert.equal(opened[0], canonicalTrailing);
+
+  const revealedOk = await handlers.get("minicode:revealPath")(event, path.join(fs.realpathSync.native(workspace), "invoice.txt "));
+  assert.equal(revealedOk, true);
+  assert.equal(revealed[0], canonicalTrailing);
+
+  const delRes = await handlers.get("minicode:fs:deletePath")(event, trailingSpaceFile, false, false);
+  assert.equal(delRes.deleted, true);
+  assert.equal(delRes.path, canonicalTrailing);
+  assert.deepEqual(trashed, [canonicalTrailing]);
+  assert.equal(fs.existsSync(trailingSpaceFile), false);
+  assert.equal(fs.existsSync(normalFile), true);
+  assert.equal(fs.readFileSync(normalFile, "utf8"), "NORMAL FILE MUST REMAIN\n");
+});

@@ -1838,8 +1838,43 @@ class AppServerService:
         self._loaded_threads.discard(tid)
         return {"status": "unsubscribed"}
 
-    async def handle_thread_loaded_list(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        return {"data": sorted(self._loaded_threads), "nextCursor": None}
+    async def handle_thread_loaded_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        raw_limit = params.get("limit") if isinstance(params, Mapping) else None
+        limit: int | None
+        if raw_limit is None:
+            limit = None
+        elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise JsonRpcError(INVALID_PARAMS, "limit must be a positive integer")
+        else:
+            limit = raw_limit
+
+        raw_cursor = params.get("cursor") if isinstance(params, Mapping) else None
+        cursor: str | None
+        if raw_cursor is None:
+            cursor = None
+        elif not isinstance(raw_cursor, str) or not raw_cursor.strip():
+            raise JsonRpcError(INVALID_PARAMS, "Invalid cursor")
+        else:
+            cursor = raw_cursor
+
+        ids = sorted(self._loaded_threads)
+        if cursor is not None:
+            try:
+                start = ids.index(cursor) + 1
+            except ValueError as exc:
+                raise JsonRpcError(INVALID_PARAMS, f"Invalid cursor: {cursor}") from exc
+        else:
+            start = 0
+
+        if limit is None:
+            page = ids[start:]
+            next_cursor = None
+        else:
+            end = start + limit
+            page = ids[start:end]
+            next_cursor = page[-1] if (page and end < len(ids)) else None
+
+        return {"data": page, "nextCursor": next_cursor}
 
     async def handle_thread_compact_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         from backend.agent.context import CompactionNoopError

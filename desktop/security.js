@@ -285,14 +285,16 @@ function restoreTrustedWorkspaceRoot(targetPath) {
 }
 
 function trustedPathCandidates(targetPath) {
-  const rawPath = targetPath.trim();
-  if (path.isAbsolute(rawPath)) {
-    const canonical = tryCanonicalizePath(rawPath);
+  if (typeof targetPath !== "string" || !targetPath.trim()) {
+    return [];
+  }
+  if (path.isAbsolute(targetPath)) {
+    const canonical = tryCanonicalizePath(targetPath);
     return canonical ? [canonical] : [];
   }
   return Array.from(
     getTrustedWorkspaceRoots(),
-    (root) => tryCanonicalizePath(path.resolve(root, rawPath)),
+    (root) => tryCanonicalizePath(path.resolve(root, targetPath)),
   ).filter(Boolean);
 }
 
@@ -406,8 +408,7 @@ function assertReadablePath(targetPath, label = "Path") {
   if (typeof targetPath !== "string" || !targetPath.trim()) {
     throw new Error(`${label} is required.`);
   }
-  const rawPath = targetPath.trim();
-  const absoluteCandidate = path.isAbsolute(rawPath) ? tryCanonicalizePath(rawPath) : null;
+  const absoluteCandidate = path.isAbsolute(targetPath) ? tryCanonicalizePath(targetPath) : null;
   // Restored editor tabs can read before the file tree activates their root.
   // Recover only that file's already-approved root, using the same ledger as
   // listTree; canonical paths keep junction escapes outside the approval.
@@ -417,11 +418,11 @@ function assertReadablePath(targetPath, label = "Path") {
     );
     if (approvedRoot) restoreTrustedWorkspaceRoot(approvedRoot);
   }
-  const candidates = trustedPathCandidates(rawPath);
+  const candidates = trustedPathCandidates(targetPath);
   const resolved = candidates.find((candidate) => isReadablePath(candidate) && fs.existsSync(candidate))
     || (absoluteCandidate && isReadablePath(absoluteCandidate) ? absoluteCandidate : null)
     || candidates.find((candidate) => isReadablePath(candidate))
-    || path.resolve(rawPath);
+    || path.resolve(targetPath);
   if (!isReadablePath(resolved)) {
     throw new Error(`${label} is outside the trusted workspace, MiniCode read-only data, and safe user output folders. Target: ${resolved}`);
   }

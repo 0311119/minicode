@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import aclosing
+from pathlib import Path
 
 import pytest
 
@@ -2425,5 +2426,63 @@ for line in sys.stdin:
             assert "R53 resource inventory broken" in str(with_err["srv-err"]["resourcesError"])
         finally:
             await manager.stop_all()
+
+    asyncio.run(scenario())
+
+
+def test_thread_loaded_list_pagination_limit_cursor_and_unsubscribe(tmp_path: Path) -> None:
+    from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    repo = ConversationRepository(base_dir=tmp_path / "repos")
+    service = AppServerService(repository=repo, default_workspace=workspace)
+    rpc = _RpcSessionRecorder()
+
+    async def scenario() -> None:
+        assert await service.handle_thread_loaded_list({}, rpc) == {"data": [], "nextCursor": None}
+        assert await service.handle_thread_loaded_list({"limit": 1}, rpc) == {"data": [], "nextCursor": None}
+
+        started: list[str] = []
+        for idx in range(3):
+            res = await service.handle_thread_start({"cwd": str(workspace), "title": f"loaded-{idx}"}, rpc)
+            started.append(res["thread"]["id"])
+        expected = sorted(started)
+
+        full = await service.handle_thread_loaded_list({}, rpc)
+        assert full == {"data": expected, "nextCursor": None}
+
+        p1 = await service.handle_thread_loaded_list({"limit": 1}, rpc)
+        assert p1 == {"data": [expected[0]], "nextCursor": expected[0]}
+        p2 = await service.handle_thread_loaded_list({"limit": 1, "cursor": p1["nextCursor"]}, rpc)
+        assert p2 == {"data": [expected[1]], "nextCursor": expected[1]}
+        p3 = await service.handle_thread_loaded_list({"limit": 1, "cursor": p2["nextCursor"]}, rpc)
+        assert p3 == {"data": [expected[2]], "nextCursor": None}
+
+        two = await service.handle_thread_loaded_list({"limit": 2}, rpc)
+        assert two == {"data": expected[:2], "nextCursor": expected[1]}
+        rem = await service.handle_thread_loaded_list({"limit": 2, "cursor": two["nextCursor"]}, rpc)
+        assert rem == {"data": [expected[2]], "nextCursor": None}
+
+        after_last = await service.handle_thread_loaded_list({"limit": 1, "cursor": expected[2]}, rpc)
+        assert after_last == {"data": [], "nextCursor": None}
+
+        with pytest.raises(JsonRpcError) as bad_cursor:
+            await service.handle_thread_loaded_list({"cursor": "missing-thread", "limit": 1}, rpc)
+        assert bad_cursor.value.code == INVALID_PARAMS
+
+        with pytest.raises(JsonRpcError) as bad_limit:
+            await service.handle_thread_loaded_list({"limit": 0}, rpc)
+        assert bad_limit.value.code == INVALID_PARAMS
+
+        await service.handle_thread_unsubscribe({"threadId": expected[1]}, rpc)
+        after_unsub = await service.handle_thread_loaded_list({"limit": 1, "cursor": expected[0]}, rpc)
+        assert after_unsub == {"data": [expected[2]], "nextCursor": None}
+
+        with pytest.raises(JsonRpcError) as unsub_cursor:
+            await service.handle_thread_loaded_list({"cursor": expected[1], "limit": 1}, rpc)
+        assert unsub_cursor.value.code == INVALID_PARAMS
 
     asyncio.run(scenario())

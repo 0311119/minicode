@@ -906,7 +906,7 @@ function registerIpcHandlers() {
       return false;
     }
     try {
-      const resolved = path.resolve(target.trim());
+      const resolved = path.resolve(target);
       if (!isReadablePath(resolved)) {
         throw new Error("Path is outside trusted or approved user-output locations.");
       }
@@ -926,7 +926,7 @@ function registerIpcHandlers() {
       return false;
     }
     try {
-      const resolved = path.resolve(target.trim());
+      const resolved = path.resolve(target);
       shell.showItemInFolder(resolved);
       return true;
     } catch (error) {
