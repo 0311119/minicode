@@ -481,6 +481,10 @@ export function ImagePreviewHeader({
             aria-label={tr("下载图片")}
             title={tr("下载图片")}
             onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.preventDefault();
+              void downloadImageItem(item);
+            }}
           >
             <DownloadIcon size={16} aria-hidden="true" />
           </a>

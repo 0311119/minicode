@@ -11,7 +11,7 @@ import { useImagePreviewI18n } from "./image-preview-i18n";
 import { saveBlobFile } from "../../lib/save-blob";
 import { pushToast } from "../../overlays/ToastContainer";
 import { CloseIcon, DownloadIcon, RedoIcon, UndoIcon } from "./image-preview-icons";
-import { suggestedImageFilename } from "./image-preview-composer-bridge";
+import { dataUrlToBlob, suggestedImageFilename } from "./image-preview-composer-bridge";
 import type { ImageEditingCapabilities, ImagePreviewItem } from "./image-preview-state";
 import type { ImageDimensions } from "./image-preview-zoom-core";
 
@@ -82,6 +82,31 @@ export function buildEraseMaskPngDataUrl(
   if (!ctx) return null;
   drawStrokesOnContext(ctx, naturalSize.width, naturalSize.height, strokes, "mask");
   return offscreen.toDataURL("image/png");
+}
+
+export async function buildEraseMaskPngBlob(
+  naturalSize: ImageDimensions,
+  strokes: readonly MaskStroke[],
+): Promise<Blob | null> {
+  if (naturalSize.width <= 0 || naturalSize.height <= 0 || strokes.length === 0) return null;
+  const offscreen = document.createElement("canvas");
+  offscreen.width = naturalSize.width;
+  offscreen.height = naturalSize.height;
+  const ctx = offscreen.getContext("2d");
+  if (!ctx) return null;
+  drawStrokesOnContext(ctx, naturalSize.width, naturalSize.height, strokes, "mask");
+  if (typeof offscreen.toBlob === "function") {
+    const nativeBlob = await new Promise<Blob | null>((resolve) => {
+      try {
+        offscreen.toBlob((blob) => resolve(blob), "image/png");
+      } catch {
+        resolve(null);
+      }
+    });
+    if (nativeBlob) return nativeBlob;
+  }
+  const maskUrl = offscreen.toDataURL("image/png");
+  return maskUrl ? dataUrlToBlob(maskUrl) : null;
 }
 
 export function ImageEraseLayer({
@@ -229,14 +254,20 @@ export function ImageEraseLayer({
 
   const handleExportMask = async () => {
     if (!naturalSize || strokes.length === 0) return;
-    const maskUrl = buildEraseMaskPngDataUrl(naturalSize, strokes);
-    if (!maskUrl) return;
-    const response = await fetch(maskUrl);
-    const blob = await response.blob();
-    const base = suggestedImageFilename(item).replace(/\.[^.]+$/, "") || "image";
-    const ok = await saveBlobFile(blob, `${base}-mask.png`);
-    if (ok) {
-      pushToast(tr("已导出黑白擦除遮罩 PNG。"), "success", 2400);
+    try {
+      const blob = await buildEraseMaskPngBlob(naturalSize, strokes);
+      if (!blob) {
+        pushToast(tr("导出擦除遮罩失败，请重试。"), "error", 3200);
+        return;
+      }
+      const base = suggestedImageFilename(item).replace(/\.[^.]+$/, "") || "image";
+      const saved = await saveBlobFile(blob, `${base}-mask.png`);
+      if (saved) {
+        pushToast(tr("已导出黑白擦除遮罩 PNG。"), "success", 2400);
+      }
+    } catch (error) {
+      console.warn("Failed to export erase mask", error);
+      pushToast(tr("导出擦除遮罩失败，请重试。"), "error", 3200);
     }
   };
 

@@ -133,15 +133,24 @@ export function ImagePreviewToolbar({
     const stage = stageRef.current;
     const pill = pillRef.current;
     if (!stage || !pill) return null;
-    const boundary = dragBoundaryRef.current?.getBoundingClientRect() ?? stage.getBoundingClientRect();
     const stageRect = stage.getBoundingClientRect();
-    if (stageRect.width <= 0 || stageRect.height <= 0 || pill.offsetWidth <= 0) return null;
-    const baseHalfX = Math.max(0, (stage.clientWidth - pill.offsetWidth) / 2);
-    const baseMaxUp = Math.max(0, stage.clientHeight - pill.offsetHeight);
-    const minX = -baseHalfX + Math.max(0, boundary.left - stageRect.left);
-    const maxX = baseHalfX - Math.max(0, stageRect.right - boundary.right);
-    const minY = -baseMaxUp + Math.max(0, boundary.top - stageRect.top);
-    const maxY = -Math.max(0, stageRect.bottom - boundary.bottom);
+    const boundaryNode = dragBoundaryRef.current;
+    const boundary = boundaryNode?.getBoundingClientRect() ?? stageRect;
+    const pillWidth = pill.offsetWidth || pill.getBoundingClientRect().width;
+    const pillHeight = pill.offsetHeight || pill.getBoundingClientRect().height;
+    if (stageRect.width <= 0 || stageRect.height <= 0 || pillWidth <= 0 || pillHeight <= 0) return null;
+    const baseLeft = stageRect.left + (stageRect.width - pillWidth) / 2;
+    const baseTop = stageRect.bottom - pillHeight;
+    const insetX = boundaryNode ? Math.min(12, Math.max(0, (boundary.width - pillWidth) / 2)) : 0;
+    const insetY = boundaryNode ? Math.min(14, Math.max(0, (boundary.height - pillHeight) / 2)) : 0;
+    const allowedLeft = boundary.left + insetX;
+    const allowedRight = boundary.right - insetX;
+    const allowedTop = boundary.top + insetY;
+    const allowedBottom = boundary.bottom - insetY;
+    const minX = allowedLeft - baseLeft;
+    const maxX = allowedRight - pillWidth - baseLeft;
+    const minY = allowedTop - baseTop;
+    const maxY = allowedBottom - pillHeight - baseTop;
     return {
       minX: Math.min(minX, maxX),
       maxX: Math.max(minX, maxX),
@@ -166,11 +175,17 @@ export function ImagePreviewToolbar({
       });
     };
     syncOffset();
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(syncOffset);
-    if (stageRef.current) observer.observe(stageRef.current);
-    if (pillRef.current) observer.observe(pillRef.current);
-    return () => observer.disconnect();
+    window.addEventListener("resize", syncOffset);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncOffset) : null;
+    if (observer) {
+      if (stageRef.current) observer.observe(stageRef.current);
+      if (pillRef.current) observer.observe(pillRef.current);
+      if (dragBoundaryRef.current) observer.observe(dragBoundaryRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", syncOffset);
+      observer?.disconnect();
+    };
   }, [position, mode]);
 
   useEffect(() => {

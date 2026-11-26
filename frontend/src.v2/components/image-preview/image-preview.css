@@ -301,10 +301,9 @@
 
 .mc-image-preview-toolbar-stage {
   position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 14px;
+  inset: 14px 12px;
   display: flex;
+  align-items: flex-end;
   justify-content: center;
   pointer-events: none;
   z-index: 25;

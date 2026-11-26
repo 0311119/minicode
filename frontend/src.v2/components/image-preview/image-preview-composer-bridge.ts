@@ -1,7 +1,7 @@
 import { getWebSocket } from "../../hooks/useWebSocket";
 import { saveBlobFile } from "../../lib/save-blob";
 import { pushToast } from "../../overlays/ToastContainer";
-import { uploadAttachment } from "../../protocol/api";
+import { fetchArtifactOriginal, fetchAttachmentOriginal, uploadAttachment } from "../../protocol/api";
 import { useAppStore } from "../../stores";
 import type { MessageAttachmentRef } from "../../stores/types";
 import { conversationWorkspacePath } from "../../stores/shared-helpers";
@@ -39,25 +39,113 @@ export function suggestedImageFilename(item: Pick<ImagePreviewItem, "downloadFil
   return `${raw || "image"}.${extMatch || "png"}`;
 }
 
-export async function fetchPreviewImageBlob(src: string): Promise<Blob | null> {
-  if (!src) return null;
-  const response = await fetch(src);
-  if (!response.ok) return null;
-  return await response.blob();
+export type ImageDownloadOutcome = "saved" | "cancelled" | "failed";
+
+export function dataUrlToBlob(dataUrl: string): Blob | null {
+  const trimmed = dataUrl.trim();
+  const match = /^data:([^;,]+)?((?:;[^;,=]+=[^;,]*)*)(;base64)?,(.*)$/is.exec(trimmed);
+  if (!match) return null;
+  const mimeType = (match[1] || "application/octet-stream").trim();
+  const isBase64 = Boolean(match[3]);
+  const rawPayload = match[4] ?? "";
+  try {
+    if (isBase64) {
+      const normalized = rawPayload.replace(/\s+/g, "");
+      const binary = atob(normalized);
+      const bytes = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index += 1) {
+        bytes[index] = binary.charCodeAt(index);
+      }
+      return new Blob([bytes], { type: mimeType });
+    }
+    const decoded = decodeURIComponent(rawPayload);
+    return new Blob([new TextEncoder().encode(decoded)], { type: mimeType });
+  } catch {
+    return null;
+  }
 }
 
-export async function downloadImageItem(item: ImagePreviewItem): Promise<boolean> {
+export async function fetchPreviewImageBlob(src: string): Promise<Blob | null> {
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  try {
+    const response = await fetch(trimmed);
+    if (response.ok) return await response.blob();
+    return null;
+  } catch (error) {
+    if (/^data:/i.test(trimmed)) {
+      const parsed = dataUrlToBlob(trimmed);
+      if (parsed) return parsed;
+    }
+    throw error;
+  }
+}
+
+function extractArtifactIdFromItem(item: Pick<ImagePreviewItem, "artifactId" | "src">): string {
+  const explicit = item.artifactId?.trim();
+  if (explicit) return explicit;
+  if (!item.src) return "";
+  try {
+    const parsed = new URL(item.src, "http://localhost");
+    return parsed.searchParams.get("artifact_id")?.trim() || "";
+  } catch {
+    return "";
+  }
+}
+
+export async function fetchPreviewImageBlobForItem(
+  item: ImagePreviewItem,
+  context?: { sessionId?: string; conversationId?: string },
+): Promise<Blob | null> {
+  if (item.src) {
+    try {
+      const direct = await fetchPreviewImageBlob(item.src);
+      if (direct) return direct;
+    } catch {
+      // Fall through to authenticated owner/session/artifact refresh when available.
+    }
+  }
+  const artifactId = extractArtifactIdFromItem(item);
+  const sessionId = (context?.sessionId ?? getWebSocket()?.sessionId ?? "").trim();
+  const conversationId = (
+    context?.conversationId
+    ?? item.conversationId
+    ?? useAppStore.getState().conversationId
+    ?? ""
+  ).trim();
+  if (!sessionId || !conversationId || !artifactId) return null;
+  try {
+    return item.source === "artifact"
+      ? await fetchArtifactOriginal(sessionId, conversationId, artifactId)
+      : await fetchAttachmentOriginal(sessionId, conversationId, artifactId);
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadImageItem(item: ImagePreviewItem): Promise<ImageDownloadOutcome> {
   if (item.onDownload) {
-    await item.onDownload();
-    return true;
+    try {
+      const customResult = await item.onDownload();
+      return (customResult as unknown) === false ? "cancelled" : "saved";
+    } catch (error) {
+      console.warn("Failed to download image", error);
+      pushToast("无法下载图片", "error", 3200);
+      return "failed";
+    }
   }
   try {
-    const blob = await fetchPreviewImageBlob(item.src);
-    if (!blob) return false;
-    return await saveBlobFile(blob, suggestedImageFilename(item));
+    const blob = await fetchPreviewImageBlobForItem(item);
+    if (!blob) {
+      pushToast("无法下载图片", "error", 3200);
+      return "failed";
+    }
+    const saved = await saveBlobFile(blob, suggestedImageFilename(item));
+    return saved ? "saved" : "cancelled";
   } catch (error) {
     console.warn("Failed to download image", error);
-    return false;
+    pushToast("无法下载图片", "error", 3200);
+    return "failed";
   }
 }
 
@@ -144,15 +232,21 @@ export async function submitImageCommentsToConversation(
     state.conversations.find((itemConv) => itemConv.id === conversationId),
   ) || item.workspaceRoot || state.workingDirectory;
 
-  const fallbackToComposer = async () => {
-    try {
-      const blob = await fetchPreviewImageBlob(item.src);
-      if (blob && blob.type.startsWith("image/")) {
-        const file = new File([blob], suggestedImageFilename(item), { type: blob.type });
-        uploadComposerFiles([file]);
-      }
-    } catch {
-      // Keep prompt even if source image cannot be fetched.
+  const requiresSourceImage = Boolean(item.src?.trim() || item.artifactId?.trim() || item.attachmentId?.trim());
+  const sourceBlob = requiresSourceImage
+    ? await fetchPreviewImageBlobForItem(item, { sessionId, conversationId })
+    : null;
+  const resolvedMime = sourceBlob?.type || (item.mediaType?.startsWith("image/") ? item.mediaType : "");
+  const validImageBlob = sourceBlob && resolvedMime.startsWith("image/") ? sourceBlob : null;
+  if (requiresSourceImage && !validImageBlob) {
+    pushToast("无法获取原图，评论未发送，请重试。", "error", 3600);
+    return { ok: false, sentImmediately: false };
+  }
+
+  const fallbackToComposer = () => {
+    if (validImageBlob) {
+      const file = new File([validImageBlob], suggestedImageFilename(item), { type: resolvedMime || validImageBlob.type });
+      uploadComposerFiles([file]);
     }
     const latest = useAppStore.getState();
     const existing = latest.draft.trim();
@@ -162,16 +256,15 @@ export async function submitImageCommentsToConversation(
   };
 
   if (!ws || !sessionId || !state.isConnected || !conversationId) {
-    return await fallbackToComposer();
+    return fallbackToComposer();
   }
 
   try {
     const transportAttachments: Record<string, unknown>[] = [];
     const attachmentRefs: MessageAttachmentRef[] = [];
-    const blob = await fetchPreviewImageBlob(item.src);
-    if (blob && blob.type.startsWith("image/")) {
+    if (validImageBlob) {
       const filename = suggestedImageFilename(item);
-      const file = new File([blob], filename, { type: blob.type });
+      const file = new File([validImageBlob], filename, { type: resolvedMime || validImageBlob.type });
       const uploaded = await uploadAttachment(sessionId, conversationId, file, { workspaceRoot });
       const record = uploaded.attachment ?? {};
       const artifactId = String(record.artifact_id || "").trim();
@@ -180,7 +273,7 @@ export async function submitImageCommentsToConversation(
         id: item.attachmentId || item.id,
         name: filename,
         kind: "image",
-        mediaType: blob.type,
+        mediaType: resolvedMime || validImageBlob.type,
         sizeBytes: file.size,
         artifactId: artifactId || undefined,
       });
@@ -197,11 +290,12 @@ export async function submitImageCommentsToConversation(
       awaitAdmission: true,
     });
     if (!ok) {
-      return await fallbackToComposer();
+      pushToast("发送图片评论失败。", "error", 3200);
+      return { ok: false, sentImmediately: false };
     }
     return { ok: true, sentImmediately: true };
   } catch (error) {
     pushToast(error instanceof Error ? error.message : "发送图片评论失败。", "error", 3200);
-    return await fallbackToComposer();
+    return { ok: false, sentImmediately: false };
   }
 }

@@ -83,6 +83,9 @@ const IMAGE_PREVIEW_MESSAGES = {
   "上一张": "Previous",
   "下一张图片": "Next image",
   "下一张": "Next",
+  "无法下载图片": "Could not download image",
+  "无法获取原图，评论未发送，请重试。": "Could not load original image; comments were not sent. Please retry.",
+  "导出擦除遮罩失败，请重试。": "Failed to export erase mask. Please try again.",
 } as const;
 
 export type ImagePreviewTranslationKey = keyof typeof IMAGE_PREVIEW_MESSAGES;

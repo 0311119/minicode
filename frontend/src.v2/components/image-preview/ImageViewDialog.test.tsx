@@ -7,9 +7,46 @@ import { ImageViewDialog, type ImageViewDialogProps } from "./ImageViewDialog";
 import { downloadImageView } from "./image-view-dialog-download";
 import { dispatchImagePreviewZoomCommand, imagePreviewIsOpen } from "../../lib/image-preview-zoom";
 import type { DesktopWindowState } from "../../desktop/runtime";
+import { useAppStore } from "../../stores";
+import { ImagePreviewHeader } from "./ImagePreviewHeader";
+import { ImagePreviewToolbar, TOOLBAR_POSITION_STORAGE_KEY } from "./ImagePreviewToolbar";
+import { ImageEraseLayer, buildEraseMaskPngBlob } from "./ImageEraseLayer";
+import { ImagePreviewWorkspace } from "./ImagePreviewWorkspace";
+import { downloadImageItem, submitImageCommentsToConversation } from "./image-preview-composer-bridge";
 
-const { saveMock } = vi.hoisted(() => ({ saveMock: vi.fn() }));
+const {
+  saveMock,
+  pushToastMock,
+  getWebSocketMock,
+  fetchAttachmentOriginalMock,
+  uploadAttachmentMock,
+  sendChatMessageMock,
+} = vi.hoisted(() => ({
+  saveMock: vi.fn(),
+  pushToastMock: vi.fn(),
+  getWebSocketMock: vi.fn(),
+  fetchAttachmentOriginalMock: vi.fn(),
+  uploadAttachmentMock: vi.fn(),
+  sendChatMessageMock: vi.fn(),
+}));
 vi.mock("../../lib/save-blob", () => ({ saveBlobFile: saveMock }));
+vi.mock("../../overlays/ToastContainer", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../overlays/ToastContainer")>()),
+  pushToast: pushToastMock,
+}));
+vi.mock("../../hooks/useWebSocket", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../hooks/useWebSocket")>()),
+  getWebSocket: getWebSocketMock,
+}));
+vi.mock("../../protocol/api", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../protocol/api")>()),
+  fetchAttachmentOriginal: fetchAttachmentOriginalMock,
+  uploadAttachment: uploadAttachmentMock,
+}));
+vi.mock("../../chat/sendChatMessage", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../chat/sendChatMessage")>()),
+  sendChatMessage: sendChatMessageMock,
+}));
 vi.mock("../../i18n", () => ({
   useI18n: () => ({ locale: "en-US", t: (key: string) => ({
     "图片预览": "Image preview", "关闭图片预览": "Close image preview", "下载图片": "Download image",
@@ -221,5 +258,331 @@ describe("image-view download result", () => {
     expect(await downloadImageView("https://local.test/image", "original.png")).toBe(false);
     expect(warning).toHaveBeenCalledWith("Failed to download image", error);
     expect(saveMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("image preview batch 55 reliability fixes", () => {
+  const originalResizeObserver = globalThis.ResizeObserver;
+
+  beforeEach(() => {
+    pushToastMock.mockReset();
+    getWebSocketMock.mockReset().mockReturnValue({ sessionId: "sess-1" });
+    fetchAttachmentOriginalMock.mockReset();
+    uploadAttachmentMock.mockReset();
+    sendChatMessageMock.mockReset();
+    window.localStorage.removeItem(TOOLBAR_POSITION_STORAGE_KEY);
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "conv-img",
+      workingDirectory: "/repo/img",
+      conversations: [{ id: "conv-img", title: "Image owner", updatedAt: "", workspaceRoot: "/repo/img" }],
+      draft: "",
+    });
+  });
+
+  afterEach(() => {
+    globalThis.ResizeObserver = originalResizeObserver;
+  });
+
+  it("refreshes expired comment source images and prevents empty-attachment send + preserves comments on failure", async () => {
+    const expiredItem = {
+      id: "att-1",
+      attachmentId: "att-1",
+      artifactId: "art-1",
+      source: "attachment" as const,
+      conversationId: "conv-img",
+      alt: "shot.png",
+      downloadFilename: "shot.png",
+      mediaType: "image/png",
+      src: "http://api.test/api/attachments/raw?artifact_id=art-1&session_id=sess-1&conversation_id=conv-img&sig=expired",
+    };
+    const comments = [{ id: "c1", x: 0.25, y: 0.5, text: "Check alignment" }];
+    const refreshedBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
+
+    // 1. Expired signed src returns 401 -> refreshes via fetchAttachmentOriginal and sends with image attachment.
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("expired", { status: 401 })));
+    fetchAttachmentOriginalMock.mockResolvedValueOnce(refreshedBlob);
+    uploadAttachmentMock.mockResolvedValueOnce({ attachment: { artifact_id: "art-refreshed", mime_type: "image/png" } });
+    sendChatMessageMock.mockResolvedValueOnce(true);
+
+    const refreshedResult = await submitImageCommentsToConversation(expiredItem, comments);
+    expect(refreshedResult).toEqual({ ok: true, sentImmediately: true });
+    expect(fetchAttachmentOriginalMock).toHaveBeenCalledWith("sess-1", "conv-img", "art-1");
+    expect(uploadAttachmentMock).toHaveBeenCalledTimes(1);
+    expect(sendChatMessageMock).toHaveBeenCalledWith(expect.objectContaining({
+      conversationId: "conv-img",
+      attachments: [{ artifact_id: "art-refreshed", mime_type: "image/png" }],
+      attachmentRefs: [expect.objectContaining({ artifactId: "art-refreshed", kind: "image" })],
+    }));
+
+    globalThis.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-comment-layer")) return new DOMRect(0, 0, 1000, 600);
+      if (this instanceof HTMLImageElement) return new DOMRect(0, 0, 1000, 600);
+      return new DOMRect(0, 0, 1000, 600);
+    });
+
+    // 2. When refresh also fails, must NOT send text-only message and workspace must retain comment state.
+    sendChatMessageMock.mockClear();
+    uploadAttachmentMock.mockClear();
+    fetchAttachmentOriginalMock.mockRejectedValueOnce(new Error("401 expired"));
+    const onClose = vi.fn();
+
+    render(<ImagePreviewWorkspace item={expiredItem} presentation="overlay" onClose={onClose} />);
+    const img = screen.getByAltText("shot.png") as HTMLImageElement;
+    Object.defineProperties(img, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 600 } });
+    fireEvent.load(img);
+    fireEvent.click(await screen.findByRole("button", { name: /Add comment|添加评论/ }));
+    const overlaySurface = await waitFor(() => {
+      const node = document.querySelector(".mc-image-comment-layer");
+      expect(node).toBeTruthy();
+      return node as HTMLDivElement;
+    });
+    fireEvent.click(overlaySurface, { clientX: 200, clientY: 120 });
+    const textarea = await screen.findByPlaceholderText(/Add a comment|添加评论/);
+    fireEvent.change(textarea, { target: { value: "AUDIT_COMMENT_EXPIRED" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Add$|^添加$/ }));
+    const sendBtn = await screen.findByRole("button", { name: /^Send$|^发送$/ });
+    await act(async () => {
+      fireEvent.click(sendBtn);
+    });
+
+    expect(sendChatMessageMock).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /Comment 1: AUDIT_COMMENT_EXPIRED|评论 1: AUDIT_COMMENT_EXPIRED/ })).toBeTruthy();
+    expect(pushToastMock).toHaveBeenCalledWith("无法获取原图，评论未发送，请重试。", "error", 3600);
+
+    // 3. Retry in the same open workspace once the original image refresh succeeds.
+    fetchAttachmentOriginalMock.mockResolvedValueOnce(refreshedBlob);
+    uploadAttachmentMock.mockResolvedValueOnce({ attachment: { artifact_id: "art-retry", mime_type: "image/png" } });
+    sendChatMessageMock.mockResolvedValueOnce(true);
+    await act(async () => {
+      fireEvent.click(sendBtn);
+    });
+    expect(sendChatMessageMock).toHaveBeenCalledWith(expect.objectContaining({
+      conversationId: "conv-img",
+      displayContent: expect.stringContaining("AUDIT_COMMENT_EXPIRED"),
+      attachments: [{ artifact_id: "art-retry", mime_type: "image/png" }],
+    }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports 2D vertical and horizontal drag/keyboard movement, clamps on resize, and persists position", () => {
+    const primaryPointer = (target: Element, type: string, pointerId: number, clientX: number, clientY: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.assign(event, { isPrimary: true, button: 0, pointerType: "mouse", pointerId, clientX, clientY });
+      fireEvent(target, event);
+    };
+    globalThis.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    let boundaryRect = new DOMRect(0, 0, 1000, 700);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.boundary === "1") return boundaryRect;
+      if (this.classList.contains("mc-image-preview-toolbar-stage")) return new DOMRect(12, 14, 976, 672);
+      if (this.classList.contains("mc-image-preview-toolbar-pill")) return new DOMRect(300, 644, 400, 42);
+      return new DOMRect(0, 0, 100, 40);
+    });
+
+    function ToolbarHarness() {
+      const boundaryRef = React.useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={boundaryRef} data-boundary="1">
+          <ImagePreviewToolbar
+            mode="view"
+            capabilities={{
+              localMarkup: true,
+              localComment: true,
+              localEraseMask: true,
+              serverRemoveBackground: false,
+              serverResize: false,
+              serverEraseInpaint: false,
+            }}
+            dragBoundaryRef={boundaryRef}
+            onStartMarkup={() => {}}
+            onStartComment={() => {}}
+            onSubmitComments={() => {}}
+            onCancelComment={() => {}}
+            onStartErase={() => {}}
+            onSelectRemoveBackground={() => {}}
+            onSelectResizeRatio={() => {}}
+          />
+        </div>
+      );
+    }
+
+    const firstMount = render(<ToolbarHarness />);
+    const grip = screen.getByRole("button", { name: "Move toolbar" });
+    const pill = screen.getByRole("toolbar") as HTMLDivElement;
+
+    primaryPointer(grip, "pointerdown", 1, 500, 660);
+    primaryPointer(grip, "pointermove", 1, 440, 540);
+    primaryPointer(grip, "pointerup", 1, 440, 540);
+
+    expect(pill.style.transform).toBe("translate(-60px, -120px)");
+    const saved = JSON.parse(window.localStorage.getItem(TOOLBAR_POSITION_STORAGE_KEY)!);
+    expect(saved.y).toBeLessThan(1);
+
+    fireEvent.keyDown(grip, { key: "ArrowUp", shiftKey: true });
+    expect(pill.style.transform).toBe("translate(-60px, -152px)");
+    fireEvent.keyDown(grip, { key: "ArrowDown" });
+    expect(pill.style.transform).toBe("translate(-60px, -144px)");
+
+    firstMount.unmount();
+
+    // Cold restore picks up saved vertical offset and clamps when boundary shrinks.
+    boundaryRect = new DOMRect(0, 0, 1000, 200);
+    render(<ToolbarHarness />);
+    const restoredPill = screen.getByRole("toolbar") as HTMLDivElement;
+    expect(restoredPill.style.transform).not.toBe("translate(0px, 0px)");
+
+    fireEvent.keyDown(screen.getByRole("button", { name: "Move toolbar" }), { key: "Home" });
+    expect(restoredPill.style.transform).toBe("translate(0px, 0px)");
+    expect(window.localStorage.getItem(TOOLBAR_POSITION_STORAGE_KEY)).toBeNull();
+  });
+
+  it("distinguishes saved, cancelled, and failed downloads across header anchor and actions", async () => {
+    const item = {
+      id: "dl-1",
+      artifactId: "art-dl",
+      conversationId: "conv-img",
+      alt: "photo.png",
+      title: "photo.png",
+      src: "http://api.test/api/attachments/raw?artifact_id=art-dl",
+      mediaType: "image/png",
+    };
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const blob = new Blob(["bytes"], { type: "image/png" });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(blob, { status: 200, headers: { "content-type": "image/png" } })));
+
+    // 1. User cancellation returns cancelled without error toast.
+    saveMock.mockResolvedValueOnce(false);
+    expect(await downloadImageItem(item)).toBe("cancelled");
+    expect(pushToastMock).not.toHaveBeenCalled();
+
+    // 2. Write failure via header anchor prevents default navigation, surfaces error toast, and retains retry ability.
+    saveMock.mockRejectedValueOnce(new Error("EISDIR: illegal operation on a directory"));
+    render(
+      <ImagePreviewHeader
+        item={item}
+        presentation="overlay"
+        zoomPercent={100}
+        isFitZoom
+        naturalSize={{ width: 100, height: 100 }}
+        onSelectZoomPercent={() => {}}
+        onSelectZoomToFit={() => {}}
+      />,
+    );
+    const link = screen.getByRole("link", { name: "Download image" });
+    fireEvent.click(link);
+    await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("无法下载图片", "error", 3200));
+    expect(warnSpy).toHaveBeenCalled();
+
+    // 3. Subsequent valid save target succeeds without new error toasts.
+    pushToastMock.mockClear();
+    saveMock.mockResolvedValueOnce(true);
+    expect(await downloadImageItem(item)).toBe("saved");
+    expect(pushToastMock).not.toHaveBeenCalled();
+  });
+
+  it("exports B&W erase masks directly to Blob without fetch(data:) CSP violations and handles cancel vs error", async () => {
+    const fetchSpy = vi.fn(async () => {
+      throw new Error("CSP connect-src blocks fetch(data:)");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 1000, 600));
+    const toBlobSpy = vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) => {
+      callback(new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }));
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "toDataURL").mockReturnValue("data:image/png;base64,iVBORw0KGgo=");
+
+    const helperBlob = await buildEraseMaskPngBlob(
+      { width: 1000, height: 600 },
+      [{ size: 95, points: [{ x: 10, y: 10 }, { x: 40, y: 40 }] }],
+    );
+    expect(helperBlob).toBeInstanceOf(Blob);
+    expect(helperBlob?.type).toBe("image/png");
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // Verify pure-memory dataURL fallback when toBlob yields null.
+    toBlobSpy.mockImplementationOnce((callback) => callback(null));
+    const fallbackBlob = await buildEraseMaskPngBlob(
+      { width: 1000, height: 600 },
+      [{ size: 95, points: [{ x: 10, y: 10 }] }],
+    );
+    expect(fallbackBlob).toBeInstanceOf(Blob);
+    expect(fallbackBlob?.type).toBe("image/png");
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    const portalHost = document.createElement("div");
+    document.body.appendChild(portalHost);
+    try {
+      render(
+        <ImageEraseLayer
+          item={{ id: "erase-1", alt: "erase.png", src: "https://example.test/erase.png", downloadFilename: "erase.png" }}
+          naturalSize={{ width: 1000, height: 600 }}
+          capabilities={{
+            localMarkup: true,
+            localComment: true,
+            localEraseMask: true,
+            serverRemoveBackground: false,
+            serverResize: false,
+            serverEraseInpaint: false,
+          }}
+          toolbarPortalTarget={portalHost}
+          onCancel={() => {}}
+        />,
+      );
+      const canvas = screen.getByLabelText("Erase mask canvas");
+      const canvasPointer = (type: string, clientX: number, clientY: number) => {
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.assign(event, { isPrimary: true, button: 0, pointerType: "mouse", pointerId: 1, clientX, clientY });
+        fireEvent(canvas, event);
+      };
+      canvasPointer("pointerdown", 20, 20);
+      canvasPointer("pointermove", 50, 50);
+      canvasPointer("pointerup", 50, 50);
+
+      const exportBtn = screen.getByRole("button", { name: "Export mask" });
+      saveMock.mockResolvedValueOnce(false);
+      fireEvent.click(exportBtn);
+      await waitFor(() => expect(saveMock).toHaveBeenCalledTimes(1));
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(pushToastMock).not.toHaveBeenCalled();
+
+      saveMock.mockRejectedValueOnce(new Error("EACCES"));
+      fireEvent.click(exportBtn);
+      await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("Failed to export erase mask. Please try again.", "error", 3200));
+      expect(warnSpy).toHaveBeenCalled();
+
+      saveMock.mockResolvedValueOnce(true);
+      fireEvent.click(exportBtn);
+      await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("Exported black-and-white erase mask PNG.", "success", 2400));
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      portalHost.remove();
+    }
   });
 });
