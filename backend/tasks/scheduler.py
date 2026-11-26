@@ -721,10 +721,15 @@ class TaskScheduler:
         task = self._tasks.get(task_id)
         if task is None or task.deleted_at is not None or not self._workspace_matches(task.workspace_root, workspace_root):
             return False
+        clean_timezone = str(timezone or "").strip()
+        if clean_timezone and not is_valid_timezone(clean_timezone):
+            raise ValueError(
+                f"Unknown timezone '{clean_timezone}'. Use an IANA zone name (e.g. Asia/Shanghai) or leave it empty."
+            )
         task.name = name
         task.prompt = prompt
         task.schedule = schedule
-        task.timezone = timezone
+        task.timezone = clean_timezone
         task.isolation = isolation
         task.conversation_id = conversation_id
         task.kind = kind or ("heartbeat" if conversation_id else "cron")

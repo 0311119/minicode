@@ -10,7 +10,7 @@ import {
   closeAutomations, removeThreadAutomationEditor, saveThreadAutomationEditor, useAutomationsPageState, useAutomationSettingsIntent, useThreadAutomationEditors,
   type ThreadAutomationEditor, type ThreadAutomationOwner,
 } from "../lib/automations-navigation";
-import { readAutomationSchedule, readCustomSchedule } from "../lib/automation-schedule";
+import { formatScheduledTimestamp, readAutomationSchedule, readCustomSchedule } from "../lib/automation-schedule";
 import { workspaceDisplayName } from "../lib/workspace-display";
 import { ContextMenu } from "../components/ContextMenu";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -114,6 +114,7 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
       const next = { task, owner };
       return previous.some(row => row.task.id === task.id) ? previous.map(row => row.task.id === task.id ? next : row) : [...previous, next];
     });
+    setEditors(previous => previous.map(entry => entry.editor.task?.id === task.id ? { ...entry, editor: { ...entry.editor, task, owner } } : entry));
   };
   const forgetTask = (task: ScheduledTaskEntry) => {
     const mountedEditor = threadEditors.find(editor => editor.task?.id === task.id);
@@ -187,11 +188,16 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
     </nav>
     <main className="scheduled-tasks-main" aria-label={tr("定时任务")}>
       {!selectedId && <div className="scheduled-tasks-welcome"><span className="scheduled-tasks-clock" aria-hidden="true">🕗</span><h2>{tr("安排任务")}</h2><p>{tr("MiniCode 可以帮你处理持续性任务，让你不必亲自动手。")}</p><button type="button" className="scheduled-create-button" disabled={!canCreate} title={canCreate ? undefined : tr("请先打开项目任务。")} onClick={createTask}>{tr("新建任务")}</button></div>}
-      {editors.filter(entry => !entry.creating).map(({ editor }) => <div className="scheduled-task-detail" key={editor.id} hidden={selectedId !== editor.task?.id}>
-        <ThreadAutomationPanel editor={{ ...editor, task: threadEditors.find(item => item.task?.id === editor.task?.id)?.task ?? rows.find(row => row.task.id === editor.task?.id)?.task ?? editor.task }} inSettings active={active && selectedId === editor.task?.id}
-          onTaskSaved={task => acknowledgeTask(task, editor.owner)} onTaskRemoved={forgetTask} />
-        <ScheduledTaskHistory task={editor.task!} owner={editor.owner} recentRuns={runs} active={active && selectedId === editor.task?.id} />
-      </div>)}
+      {editors.filter(entry => !entry.creating).map(({ editor }) => {
+        const currentTask = threadEditors.find(item => item.task?.id === editor.task?.id)?.task
+          ?? rows.find(row => row.task.id === editor.task?.id)?.task
+          ?? editor.task!;
+        return <div className="scheduled-task-detail" key={editor.id} hidden={selectedId !== editor.task?.id}>
+          <ThreadAutomationPanel editor={{ ...editor, task: currentTask }} inSettings active={active && selectedId === editor.task?.id}
+            onTaskSaved={task => acknowledgeTask(task, editor.owner)} onTaskRemoved={forgetTask} />
+          <ScheduledTaskHistory task={currentTask} owner={editor.owner} recentRuns={runs} active={active && selectedId === editor.task?.id} />
+        </div>;
+      })}
     </main>
     {editors.filter(entry => entry.creating).map(({ editor }) => <ScheduledTaskCreateDialog key={editor.id} editor={editor} open={active && createId === editor.id} onClose={() => setCreateId(null)}
       onSaved={(task, draftUnchanged) => {
@@ -244,9 +250,19 @@ function ScheduledTaskHistory({ task, owner, recentRuns, active }: {
     } catch (failure) { setError(errorMessage(failure)); }
     finally { setLoading(false); }
   };
+  const formattedRuns = runs.map(run => {
+    const timestamp = run.started_at || run.scheduled_at;
+    return {
+      run,
+      timestamp,
+      formatted: formatScheduledTimestamp(timestamp, locale, task.timezone),
+    };
+  });
+  const invalidTimezone = formattedRuns.find(item => item.formatted.invalidTimezone)?.formatted.invalidTimezone ?? null;
   return <section className="scheduled-task-history" aria-label={tr("运行历史")}>
-    {runs.map(run => <button type="button" key={run.id} disabled={!run.conversation_id} onClick={() => { closeAutomations(); useAppStore.getState().requestConversationSwitch(run.conversation_id!); }}>
-      <span>{run.result_summary || run.status}</span><time dateTime={run.started_at || run.scheduled_at}>{new Date(run.started_at || run.scheduled_at).toLocaleString(locale, { timeZone: task.timezone, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}</time>
+    {invalidTimezone && <p className="scheduled-task-note" role="status">{tr("任务时区“{timezone}”无效，已按本地时间显示运行历史。", { timezone: invalidTimezone })}</p>}
+    {formattedRuns.map(({ run, timestamp, formatted }) => <button type="button" key={run.id} disabled={!run.conversation_id} onClick={() => { closeAutomations(); useAppStore.getState().requestConversationSwitch(run.conversation_id!); }}>
+      <span>{run.result_summary || run.status}</span><time dateTime={timestamp}>{formatted.text}</time>
     </button>)}
     {active && (!page || page.has_more) && <button type="button" className="scheduled-history-more" disabled={loading} onClick={() => { void loadMore(); }}>{loading ? tr("正在读取…") : tr("显示更多运行记录")}</button>}
     {error && <p role="alert">{error}</p>}

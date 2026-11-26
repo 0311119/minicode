@@ -142,3 +142,153 @@ def test_scheduler_service_wraps_limit_timezone_and_heartbeat_errors(tmp_path, m
     with pytest.raises(SchedulerServiceError, match="Heartbeat thread not found"):
         asyncio.run(run_scheduled_task_now(scheduler, {"task_id": heartbeat.id}, workspace_root=str(root)))
 
+
+def test_schedule_cron_local_timezone_survives_non_timezone_edits_and_rejects_unknown_timezone(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+    import time
+    from zoneinfo import ZoneInfo
+    from backend.permissions.context import PermissionContext, ToolExecutionContext
+    from backend.tools import schedule_cron_tool as schedule_cron_module
+    from backend.tools.schedule_cron_tool import ScheduleCronTool
+
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", tmp_path / "global.json")
+    root = tmp_path / "project"
+    root.mkdir()
+    scheduler = TaskScheduler()
+    monkeypatch.setattr(scheduler_module, "get_running_scheduler", lambda: scheduler)
+    tool = ScheduleCronTool()
+    tool_ctx = ToolExecutionContext(
+        permission=PermissionContext(mode="auto"),
+        workspace_root=root,
+        conversation_id="conv-local",
+    )
+
+    try:
+        for zone_name, rrule, expected_next_run in (
+            (
+                "Asia/Shanghai",
+                "DTSTART:20990101T090000\nRRULE:FREQ=DAILY;COUNT=2",
+                "2099-01-01T01:00:00+00:00",
+            ),
+            (
+                "America/New_York",
+                "DTSTART:20990701T090000\nRRULE:FREQ=DAILY;COUNT=2",
+                "2099-07-01T13:00:00+00:00",
+            ),
+        ):
+            monkeypatch.setenv("TZ", zone_name)
+            if hasattr(time, "tzset"):
+                time.tzset()
+            monkeypatch.setattr(scheduler_module, "get_localzone", lambda z=zone_name: ZoneInfo(z))
+            monkeypatch.setattr(schedule_cron_module, "datetime", __import__("datetime").datetime)
+
+            result = asyncio.run(
+                tool.execute(
+                    {"name": f"Local {zone_name}", "prompt": "Check local time", "cron": rrule},
+                    context=tool_ctx,
+                )
+            )
+            assert not result.is_error, result.content
+            created = next(
+                item
+                for item in scheduler.list_tasks(workspace_root=str(root))
+                if item["name"] == f"Local {zone_name}"
+            )
+            task_id = created["id"]
+            assert created["timezone"] == ""
+            assert created["next_run_at"] == expected_next_run
+
+            # Editing notification policy with explicit timezone="" keeps local timezone and next_run_at.
+            edited_explicit = update_scheduled_task(
+                scheduler,
+                {
+                    "task_id": task_id,
+                    "name": created["name"],
+                    "prompt": created["prompt"],
+                    "schedule": created["schedule"],
+                    "timezone": "",
+                    "isolation": created["isolation"],
+                    "permission_mode": created["permission_mode"],
+                    "conversation_id": created["conversation_id"],
+                    "notification_policy": "failed_runs_only",
+                },
+                workspace_root=str(root),
+            )
+            assert edited_explicit.task["timezone"] == ""
+            assert edited_explicit.task["notification_policy"] == "failed_runs_only"
+            assert edited_explicit.task["next_run_at"] == expected_next_run
+
+            # Editing non-timezone fields while omitting timezone also preserves local timezone="".
+            edited_omitted = update_scheduled_task(
+                scheduler,
+                {
+                    "task_id": task_id,
+                    "name": f"{created['name']} updated",
+                    "prompt": created["prompt"],
+                    "schedule": created["schedule"],
+                    "isolation": created["isolation"],
+                    "permission_mode": created["permission_mode"],
+                    "conversation_id": created["conversation_id"],
+                    "notification_policy": None,
+                },
+                workspace_root=str(root),
+            )
+            assert edited_omitted.task["timezone"] == ""
+            assert edited_omitted.task["next_run_at"] == expected_next_run
+
+            # Unknown timezone still fails cleanly without mutating the stored task.
+            with pytest.raises(SchedulerServiceError, match="Unknown timezone 'Mars/Phobos'"):
+                update_scheduled_task(
+                    scheduler,
+                    {
+                        "task_id": task_id,
+                        "name": edited_omitted.task["name"],
+                        "prompt": edited_omitted.task["prompt"],
+                        "schedule": edited_omitted.task["schedule"],
+                        "timezone": "Mars/Phobos",
+                        "isolation": edited_omitted.task["isolation"],
+                        "permission_mode": edited_omitted.task["permission_mode"],
+                        "conversation_id": edited_omitted.task["conversation_id"],
+                    },
+                    workspace_root=str(root),
+                )
+
+            reloaded = TaskScheduler().list_tasks(workspace_root=str(root))
+            persisted = next(item for item in reloaded if item["id"] == task_id)
+            assert persisted["timezone"] == ""
+            assert persisted["next_run_at"] == expected_next_run
+
+        # Explicit UTC and Asia/Shanghai controls retain their explicit timezone semantics.
+        shanghai = add_scheduled_task(
+            scheduler,
+            {
+                "name": "Explicit Shanghai",
+                "prompt": "Run 09:00 CST",
+                "schedule": "DTSTART:20990101T090000\nRRULE:FREQ=DAILY;COUNT=2",
+                "timezone": "Asia/Shanghai",
+                "permission_mode": "auto",
+            },
+            workspace_root=str(root),
+        )
+        assert shanghai.task["timezone"] == "Asia/Shanghai"
+        assert shanghai.task["next_run_at"] == "2099-01-01T01:00:00+00:00"
+
+        utc_default = add_scheduled_task(
+            scheduler,
+            {
+                "name": "Explicit UTC default",
+                "prompt": "Run 09:00 UTC",
+                "schedule": "DTSTART:20990101T090000\nRRULE:FREQ=DAILY;COUNT=2",
+                "permission_mode": "auto",
+            },
+            workspace_root=str(root),
+        )
+        assert utc_default.task["timezone"] == "UTC"
+        assert utc_default.task["next_run_at"] == "2099-01-01T09:00:00+00:00"
+    finally:
+        monkeypatch.undo()
+        if hasattr(time, "tzset"):
+            time.tzset()
+

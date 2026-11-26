@@ -109,9 +109,9 @@ describe("ThreadAutomationPanel", () => {
 
   it.each([
     { provider: "custom", effort: "obsolete", expected: null },
-    { provider: "other-provider", effort: "high", expected: null },
+    { provider: "other-provider", effort: "high", expected: "high" },
     { provider: "custom", effort: "high", expected: "high" },
-  ])("saves only efforts declared by the task model and provider: $provider/$effort", async ({ provider, effort, expected }) => {
+  ])("preserves unknown-catalog efforts and normalizes known-catalog obsolete efforts only on explicit edit: $provider/$effort", async ({ provider, effort, expected }) => {
     vi.useFakeTimers();
     render(<ThreadAutomationPanel editor={editor(makeTask({ kind: "cron", conversation_id: "", provider,
       model: "model-one", reasoning_effort: effort }))} />);
@@ -120,6 +120,33 @@ describe("ThreadAutomationPanel", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(600); });
     expect(mocks.send).toHaveBeenLastCalledWith(expect.objectContaining({ type: "scheduler.update", provider,
       model: "model-one", reasoning_effort: expected }), "scheduler.update");
+  });
+
+  it("does not emit an unsolicited save when a late catalog reveals an incompatible legacy effort", async () => {
+    vi.useFakeTimers();
+    useAppStore.setState({ currentProvider: "custom", currentModel: "", availableModels: [], availableModelOptions: [] });
+    render(<ThreadAutomationPanel editor={editor(makeTask({ kind: "cron", conversation_id: "", provider: "custom",
+      model: "model-one", reasoning_effort: "obsolete" }))} />);
+    expect(screen.getByLabelText("定时任务思考强度")).toHaveProperty("value", "obsolete");
+    act(() => useAppStore.setState({
+      currentProvider: "custom",
+      currentModel: "model-one",
+      availableModels: ["model-one"],
+      availableModelOptions: [{ model: "model-one", reasoningEffortLevels: ["low", "high"], defaultReasoningEffort: "low" }],
+    }));
+    expect(screen.getByLabelText("定时任务思考强度")).toHaveProperty("value", "");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(mutations()).toHaveLength(0);
+    change("提示词", "Explicit user prompt change");
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    expect(mutations()).toHaveLength(1);
+    expect(mocks.send).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "scheduler.update",
+      provider: "custom",
+      model: "model-one",
+      reasoning_effort: null,
+      prompt: "Explicit user prompt change",
+    }), "scheduler.update");
   });
 
   it("resolves None through the real desktop output base and keeps an empty execution root on the wire", async () => {

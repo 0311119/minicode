@@ -64,7 +64,7 @@ def list_scheduled_tasks(scheduler: Any, *, workspace_root: str | None = None, t
     )
 
 
-def _task_configuration(data: dict[str, Any]) -> dict[str, Any]:
+def _task_configuration(data: dict[str, Any], *, default_timezone: str = "UTC") -> dict[str, Any]:
     from backend.tasks.scheduler import is_rrule_schedule, is_valid_timezone, next_run_after, validate_schedule
 
     name = _required_field(data.get("name"), "Task name is required")
@@ -73,9 +73,10 @@ def _task_configuration(data: dict[str, Any]) -> dict[str, Any]:
         raise SchedulerServiceError("Task prompt is required")
     schedule = _required_field(data.get("schedule"), "Task schedule is required")
     permission_mode = scheduled_permission_mode(data.get("permission_mode"), reject_unsafe=True)
-    timezone = str(data.get("timezone") or "UTC").strip() or "UTC"
+    raw_timezone = data.get("timezone") if "timezone" in data else None
+    timezone = str(default_timezone or "").strip() if raw_timezone is None else str(raw_timezone).strip()
     isolation = str(data.get("isolation") or "worktree").strip().lower()
-    if not is_valid_timezone(timezone):
+    if timezone and not is_valid_timezone(timezone):
         raise SchedulerServiceError(f"Unknown timezone '{timezone}'")
     try:
         validate_schedule(schedule, timezone=timezone, dtstart=datetime.now(UTC))
@@ -122,9 +123,22 @@ def add_scheduled_task(scheduler: Any, data: dict[str, Any], *, workspace_root: 
 
 
 def update_scheduled_task(scheduler: Any, data: dict[str, Any], *, workspace_root: str | None) -> SchedulerTaskMutationResult:
-    configuration = _task_configuration(data)
     task_id = _task_id_from_payload(data)
-    if not scheduler.update_task(task_id, workspace_root=workspace_root, **configuration):
+    existing_task = next(
+        (task for task in scheduler.list_tasks(workspace_root=workspace_root) if task.get("id") == task_id),
+        None,
+    )
+    default_timezone = (
+        str(existing_task.get("timezone") or "").strip()
+        if existing_task is not None
+        else "UTC"
+    )
+    configuration = _task_configuration(data, default_timezone=default_timezone)
+    try:
+        updated = scheduler.update_task(task_id, workspace_root=workspace_root, **configuration)
+    except ValueError as exc:
+        raise SchedulerServiceError(str(exc)) from exc
+    if not updated:
         raise SchedulerServiceError(f"Task '{task_id}' not found")
     snapshot = list_scheduled_tasks(scheduler, workspace_root=workspace_root)
     task = next(task for task in snapshot.tasks if task["id"] == task_id)

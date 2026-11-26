@@ -13,7 +13,7 @@ import { workspaceRootsEqual } from "../lib/workspace-path";
 import { openAutomations, useAutomationSettingsIntent, useThreadAutomationEditors, type ThreadAutomationEditor } from "../lib/automations-navigation";
 import type { ScheduledTaskEntry, ScheduledTaskRunEntry } from "../stores/types";
 import { ThreadAutomationPanel } from "./ThreadAutomationPanel";
-import { parseAutomationRRule } from "../lib/automation-schedule";
+import { formatScheduledTimestamp, parseAutomationRRule } from "../lib/automation-schedule";
 import "./SettingsCenter.css";
 
 type SchedulePreset = "hourly" | "daily" | "weekdays" | "custom";
@@ -28,7 +28,7 @@ const scheduleLabel = (tr: Translate, schedule: string) => {
   return preset === "hourly" ? tr("每小时整点") : preset === "custom" ? tr("自定义计划") : `${preset === "daily" ? tr("每天") : tr("工作日")} ${time}`;
 };
 
-const runDate = (date: string, timezone: string) => new Date(date).toLocaleString(undefined, { timeZone: timezone, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const runDate = (date: string, timezone?: string | null) => formatScheduledTimestamp(date, undefined, timezone).text;
 
 const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 const timezoneOptions = Array.from(new Set([localTimezone, "UTC", "Asia/Shanghai", "Asia/Tokyo", "Europe/London", "America/New_York"]));

@@ -19,7 +19,7 @@ import {
   saveThreadAutomationEditor, type ThreadAutomationEditor,
 } from "../lib/automations-navigation";
 import {
-  buildAutomationSchedule, buildCustomSchedule, parseAutomationRRule, readAutomationSchedule, readCustomSchedule,
+  buildAutomationSchedule, buildCustomSchedule, formatTimezoneDisplayLabel, parseAutomationRRule, readAutomationSchedule, readCustomSchedule,
   type AutomationScheduleDraft, type CustomScheduleDraft,
 } from "../lib/automation-schedule";
 import { AutomationFrequencySection } from "./AutomationFrequencySection";
@@ -118,20 +118,28 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
   const modelOptions = model && (!provider || provider === catalog.provider)
     ? catalog.options.find(option => option.model === model) : undefined;
   const effortOptions = modelOptions?.reasoningEffortLevels ?? [];
-  const effectiveEffort = effort && effortOptions.includes(effort) ? effort : null;
-  const fields = useMemo(() => ({
+  const effectiveEffort = !model
+    ? null
+    : modelOptions
+      ? (effort && effortOptions.includes(effort) ? effort : null)
+      : effort;
+  const rawFields = useMemo(() => ({
     name: createDialog && !savedTask ? prompt.trim().split("\n")[0] : name.trim(), prompt: prompt.trim(), schedule: effectiveSchedule ?? "", kind,
     timezone: savedTask?.timezone ?? localTimezone, isolation: savedTask?.isolation ?? "workspace" as const,
     permission_mode: savedTask?.permission_mode ?? "auto", notification_policy: notificationPolicy,
     conversation_id: kind === "heartbeat" ? targetId : "",
     execution_workspace_root: kind === "cron" ? executionRoot : null,
     provider: kind === "cron" ? provider : null, model: kind === "cron" ? model : null,
+    reasoning_effort: kind === "cron" ? effort : null,
+  }), [name, prompt, effectiveSchedule, kind, createDialog, savedTask, notificationPolicy, targetId, executionRoot, provider, model, effort]);
+  const fields = useMemo(() => ({
+    ...rawFields,
     reasoning_effort: kind === "cron" ? effectiveEffort : null,
-  }), [name, prompt, effectiveSchedule, kind, createDialog, savedTask, notificationPolicy, targetId, executionRoot, provider, model, effectiveEffort]);
-  const patch = JSON.stringify(fields);
-  const patchRef = useRef(patch);
-  patchRef.current = patch;
-  const [savedPatch, setSavedPatch] = useState(patch);
+  }), [rawFields, kind, effectiveEffort]);
+  const rawPatch = JSON.stringify(rawFields);
+  const patchRef = useRef(rawPatch);
+  patchRef.current = rawPatch;
+  const [savedRawPatch, setSavedRawPatch] = useState(rawPatch);
   const canSave = Boolean(fields.name && fields.prompt && effectiveSchedule && (kind === "cron" || targetId || createDialog && !savedTask));
   const ownerScope = editor.owner.schedulerScope === "global" ? { scheduler_scope: "global" as const }
     : { owner_conversation_id: editor.owner.id, workspace_root: editor.owner.workspaceRoot };
@@ -151,7 +159,7 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
     const task = editor.task;
     if (task === externalTaskRef.current) return;
     externalTaskRef.current = task;
-    if (!task || task === savedTask || pending || patch !== savedPatch) return;
+    if (!task || task === savedTask || pending || rawPatch !== savedRawPatch) return;
     const nextKind = taskKind(task);
     if (task.name !== savedTask?.name) setName(task.name);
     if (task.prompt !== savedTask?.prompt) setPrompt(task.prompt);
@@ -162,19 +170,19 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
     setSchedule(nextSchedule); setCustom(readCustomSchedule(nextSchedule.customRrule));
     setOriginalSchedule(task.schedule); setScheduleDirty(false); setCustomDirty(false);
     setSavedTask(task);
-    setSavedPatch(JSON.stringify({ name: task.name.trim(), prompt: task.prompt.trim(), schedule: task.schedule, kind: nextKind,
+    setSavedRawPatch(JSON.stringify({ name: task.name.trim(), prompt: task.prompt.trim(), schedule: task.schedule, kind: nextKind,
       timezone: task.timezone ?? localTimezone, isolation: task.isolation ?? "workspace", permission_mode: task.permission_mode,
       notification_policy: task.notification_policy ?? null, conversation_id: nextKind === "heartbeat" ? task.conversation_id || editor.owner.id : "",
       execution_workspace_root: nextKind === "cron" ? task.execution_workspace_root ?? null : null,
       provider: nextKind === "cron" ? task.provider ?? null : null, model: nextKind === "cron" ? task.model ?? null : null,
       reasoning_effort: nextKind === "cron" ? task.reasoning_effort ?? null : null }));
-  }, [editor.task, editor.owner.id, savedTask, pending, patch, savedPatch]);
+  }, [editor.task, editor.owner.id, savedTask, pending, rawPatch, savedRawPatch]);
 
   const save = useCallback(async () => {
     if (!canSave || pendingRef.current || deleted.current) return;
     pendingRef.current = true;
     setPending("save"); setSaveError(""); setFailedPatch(null);
-    const requestedPatch = patch;
+    const requestedPatch = rawPatch;
     try {
       const task = savedTaskRef.current;
       let targetConversationId = fields.conversation_id;
@@ -197,7 +205,17 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
       const saved = (result.data as unknown as { task: ScheduledTaskEntry }).task;
       if (!task && createDialog) setName(saved.name);
       if (!task && createDialog && fields.kind === "heartbeat") setTargetId(targetConversationId);
-      setSavedTask(saved); setSavedPatch(JSON.stringify({ ...fields, conversation_id: targetConversationId }));
+      const savedKind = saved.kind ?? kind;
+      const persistedEffort = savedKind === "cron" ? (saved.reasoning_effort ?? null) : null;
+      if (patchRef.current === requestedPatch) {
+        setEffort(persistedEffort);
+      }
+      setSavedTask(saved);
+      setSavedRawPatch(JSON.stringify({
+        ...JSON.parse(requestedPatch),
+        conversation_id: targetConversationId,
+        reasoning_effort: persistedEffort,
+      }));
       saveThreadAutomationEditor(editor.id, saved);
       onTaskSaved?.(saved, patchRef.current === requestedPatch);
     } catch (error) {
@@ -205,13 +223,13 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
       setFailedPatch(requestedPatch); setSaveError(message);
       pushToast(`${tr("无法保存定时任务")}：${message}`, "error");
     } finally { pendingRef.current = false; setPending(null); }
-  }, [canSave, patch, fields, editor.id, editor.owner.id, editor.owner.workspaceRoot, editor.owner.schedulerScope, createDialog, onTaskSaved, tr]);
+  }, [canSave, rawPatch, fields, kind, editor.id, editor.owner.id, editor.owner.workspaceRoot, editor.owner.schedulerScope, createDialog, onTaskSaved, tr]);
 
   useEffect(() => {
-    if (!active || !savedTask || !canSave || pending || deleteOpen || deleted.current || patch === savedPatch || patch === failedPatch) return;
+    if (!active || !savedTask || !canSave || pending || deleteOpen || deleted.current || rawPatch === savedRawPatch || rawPatch === failedPatch) return;
     const timeout = window.setTimeout(() => { void save(); }, 600);
     return () => window.clearTimeout(timeout);
-  }, [active, savedTask, canSave, pending, deleteOpen, patch, savedPatch, failedPatch, save]);
+  }, [active, savedTask, canSave, pending, deleteOpen, rawPatch, savedRawPatch, failedPatch, save]);
 
   const changeSchedule = (next: AutomationScheduleDraft) => {
     if (next.mode === "weekly" && schedule.mode !== "weekly") next = { ...next, weekdays: [next.weekdays[0]] };
@@ -233,7 +251,7 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
       if (!commandResultSucceeded(result)) throw new Error(result.message || tr("无法更新定时任务状态"));
       const task = (result.data as unknown as { task: ScheduledTaskEntry }).task;
       setSavedTask(task); saveThreadAutomationEditor(editor.id, task);
-      onTaskSaved?.(task, patch === savedPatch);
+      onTaskSaved?.(task, rawPatch === savedRawPatch);
     } catch (error) { pushToast(errorMessage(error), "error"); }
     finally { pendingRef.current = false; setPending(null); }
   };
@@ -266,6 +284,7 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
     </SelectMenu></DetailRow>
     <DetailRow label={tr("思考强度")}><SelectMenu className="automation-select" value={effectiveEffort ?? ""} disabled={!model || !effortOptions.length} ariaLabel={tr("定时任务思考强度")} align="end" onValueChange={value => setEffort(value || null)}>
       <option value="">{tr("默认")}</option>
+      {effectiveEffort && !effortOptions.includes(effectiveEffort) && <option value={effectiveEffort} disabled>{effectiveEffort}</option>}
       {effortOptions.map(value => <option key={value} value={value}>{value}</option>)}
     </SelectMenu></DetailRow>
   </>;
@@ -274,7 +293,7 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
   </SelectMenu></DetailRow>;
 
   if (createDialog) {
-    const timezoneLabel = new Intl.DateTimeFormat(locale, { timeZone: fields.timezone, timeZoneName: "longGeneric" }).formatToParts().find(part => part.type === "timeZoneName")!.value;
+    const timezoneLabel = formatTimezoneDisplayLabel(locale, fields.timezone);
     return <form className="automation-create-form" onSubmit={event => { event.preventDefault(); void save(); }}>
       <textarea className="automation-create-description" aria-label={tr("说明…")} placeholder={tr("说明…")} value={prompt} rows={3} onChange={event => setPrompt(event.target.value)} />
       <AutomationFrequencySection variant="dialog" timezoneLabel={timezoneLabel} draft={schedule} custom={custom} onChange={changeSchedule} onCustomChange={changeCustom} onRuleSave={saveRule} />
@@ -312,9 +331,9 @@ export function ThreadAutomationPanel({ editor, onClose, inSettings = false, var
       <AutomationFrequencySection draft={schedule} custom={custom} onChange={changeSchedule} onCustomChange={changeCustom} onRuleSave={saveRule} afterScheduleRows={
       notificationRow} />
     </div></div>
-    {(!inSettings || canSave && failedPatch === patch) && <div className="thread-automation-footer">
+    {(!inSettings || canSave && failedPatch === rawPatch) && <div className="thread-automation-footer">
       {savedTask ? <>
-        {canSave && failedPatch === patch && <button type="button" title={saveError} disabled={Boolean(pending)} onClick={() => void save()}>{tr("重试保存")}</button>}
+        {canSave && failedPatch === rawPatch && <button type="button" title={saveError} disabled={Boolean(pending)} onClick={() => void save()}>{tr("重试保存")}</button>}
         {!inSettings && <button type="button" onClick={() => openThreadAutomationSettings(editor.owner, savedTask)}>{tr("打开设置")}<span className="automation-source-icon" aria-hidden="true" style={{ maskImage: `url(${import.meta.env.BASE_URL}apps/open-in.svg)` }} /></button>}
       </> : <><button type="button" className="automation-ghost-button" disabled={Boolean(pending)} onClick={onClose}>{tr("取消")}</button><button type="button" disabled={!canSave || Boolean(pending)} onClick={() => void save()}>{pending === "save" ? tr("正在保存…") : tr("创建定时任务")}</button></>}
     </div>}

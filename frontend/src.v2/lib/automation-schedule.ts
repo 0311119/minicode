@@ -126,3 +126,57 @@ export function buildCustomSchedule(draft: CustomScheduleDraft): string | null {
     ...(["monthly", "yearly"].includes(draft.frequency) ? { bymonthday: draft.monthDays } : {}),
     ...(draft.frequency === "yearly" ? { bymonth: draft.month } : {}) }).toString();
 }
+
+export function formatScheduledTimestamp(
+  timestamp: string,
+  locale: string | undefined,
+  timezone?: string | null,
+): { text: string; invalidTimezone: string | null } {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) {
+    return { text: timestamp, invalidTimezone: null };
+  }
+  const cleanZone = (timezone ?? "").trim();
+  const baseOptions: Intl.DateTimeFormatOptions = {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  };
+  if (!cleanZone) {
+    return {
+      text: date.toLocaleString(locale, baseOptions),
+      invalidTimezone: null,
+    };
+  }
+  try {
+    return {
+      text: date.toLocaleString(locale, { ...baseOptions, timeZone: cleanZone }),
+      invalidTimezone: null,
+    };
+  } catch {
+    return {
+      text: date.toLocaleString(locale, baseOptions),
+      invalidTimezone: cleanZone,
+    };
+  }
+}
+
+export function formatTimezoneDisplayLabel(
+  locale: string | undefined,
+  timezone?: string | null,
+): string {
+  const cleanZone = (timezone ?? "").trim();
+  const formatWithZone = (zone?: string) =>
+    new Intl.DateTimeFormat(locale, zone ? { timeZone: zone, timeZoneName: "longGeneric" } : { timeZoneName: "longGeneric" })
+      .formatToParts()
+      .find((part) => part.type === "timeZoneName")?.value ?? "";
+  if (!cleanZone) {
+    return formatWithZone() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  }
+  try {
+    return formatWithZone(cleanZone) || cleanZone;
+  } catch {
+    return cleanZone;
+  }
+}

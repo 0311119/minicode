@@ -201,4 +201,181 @@ describe("ScheduledTasksPage local navigation and editor chain", () => {
     expect(mocks.send).toHaveBeenCalledWith({ type: "scheduler.toggle", task_id: orphan.id, task_workspace_root: "C:/orphan-storage", scheduler_scope: "global", enabled: false }, "scheduler.toggle");
     expect(useAppStore.getState()).toMatchObject({ conversationId: "chat-A", workingDirectory: "C:/A", draft: "A main draft" });
   });
+
+  it("renders empty local-timezone and invalid-timezone run history without crashing and updates history when task timezone changes", async () => {
+    vi.useFakeTimers();
+    const requestConversationSwitch = vi.fn();
+    useAppStore.setState({ requestConversationSwitch });
+    let localTask: ScheduledTaskEntry = {
+      ...task("local-cron", "C:/A", ""),
+      kind: "cron",
+      name: "Local Cron Task",
+      timezone: "",
+    };
+    const legacyBadTask: ScheduledTaskEntry = {
+      ...task("legacy-bad", "C:/A", ""),
+      kind: "cron",
+      name: "Legacy Bad Zone Task",
+      timezone: "Mars/Phobos",
+    };
+    const localRun: ScheduledTaskRunEntry = {
+      id: "local-run-1",
+      task_id: localTask.id,
+      status: "completed",
+      scheduled_at: "2099-01-01T01:00:00Z",
+      started_at: "2099-01-01T01:00:00Z",
+      conversation_id: "run-chat-local",
+      workspace_root: "C:/A",
+      result_summary: "Local zone completed",
+    };
+    const badZoneRun: ScheduledTaskRunEntry = {
+      id: "bad-zone-run-1",
+      task_id: legacyBadTask.id,
+      status: "completed",
+      scheduled_at: "2099-01-01T01:00:00Z",
+      started_at: "2099-01-01T01:00:00Z",
+      conversation_id: "run-chat-bad",
+      workspace_root: "C:/A",
+      result_summary: "Legacy bad zone completed",
+    };
+
+    mocks.send.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "scheduler.list") {
+        return ack("scheduler.list", { tasks: [localTask, legacyBadTask], runs: [localRun, badZoneRun] });
+      }
+      if (command.type === "scheduler.history") {
+        return ack("scheduler.history", {
+          runs: [{
+            id: "local-run-older",
+            task_id: localTask.id,
+            status: "completed",
+            scheduled_at: "2098-12-31T01:00:00Z",
+            started_at: "2098-12-31T01:00:00Z",
+            conversation_id: "run-chat-local-older",
+            workspace_root: "C:/A",
+            result_summary: "Older local run",
+          }],
+          next_offset: 2,
+          has_more: false,
+        });
+      }
+      if (command.type === "scheduler.update") {
+        localTask = { ...localTask, ...(command as Partial<ScheduledTaskEntry>), timezone: "Pacific/Honolulu" };
+        return ack("scheduler.update", { task: localTask });
+      }
+      return ack(String(command.type), {});
+    });
+
+    const view = await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /Local Cron Task/ }));
+
+    const expectedLocalFormatted = new Date(localRun.started_at!).toLocaleString("zh-CN", {
+      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+    });
+    const historyRegion = screen.getByRole("region", { name: "运行历史" });
+    expect(within(historyRegion).getByText("Local zone completed")).toBeTruthy();
+    expect(historyRegion.querySelector("time")?.textContent).toBe(expectedLocalFormatted);
+
+    // Paging older history and hiding/reopening active page both keep working.
+    await act(async () => { fireEvent.click(within(historyRegion).getByRole("button", { name: "显示更多运行记录" })); });
+    expect(within(historyRegion).getByText("Older local run")).toBeTruthy();
+    view.rerender(<ScheduledTasksPage active={false} />);
+    view.rerender(<ScheduledTasksPage active />);
+    await act(async () => {});
+    expect(within(screen.getByRole("region", { name: "运行历史" })).getByText("Local zone completed")).toBeTruthy();
+
+    // Updating the task while details remain mounted immediately refreshes history formatting with the new timezone.
+    change(screen.getByRole("textbox", { name: "提示词" }), "Updated instructions");
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    const expectedHonoluluFormatted = new Date(localRun.started_at!).toLocaleString("zh-CN", {
+      timeZone: "Pacific/Honolulu", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+    });
+    expect(screen.getByRole("region", { name: "运行历史" }).querySelector("time")?.textContent).toBe(expectedHonoluluFormatted);
+
+    // Legacy invalid timezone falls back safely to local time with a non-fatal inline note and clickable runs.
+    fireEvent.click(screen.getByRole("button", { name: /Legacy Bad Zone Task/ }));
+    const visibleBadHistory = screen.getAllByRole("region", { name: "运行历史" }).at(-1)!;
+    expect(within(visibleBadHistory).getByRole("status").textContent).toContain("Mars/Phobos");
+    expect(within(visibleBadHistory).getByText("Legacy bad zone completed")).toBeTruthy();
+    expect(visibleBadHistory.querySelector("time")?.textContent).toBe(expectedLocalFormatted);
+    fireEvent.click(within(visibleBadHistory).getByRole("button", { name: /Legacy bad zone completed/ }));
+    expect(requestConversationSwitch).toHaveBeenCalledWith("run-chat-bad");
+  });
+
+  it("never autosaves reasoning_effort=null when switching to a chat with a narrower same-provider catalog", async () => {
+    vi.useFakeTimers();
+    let savedTask: ScheduledTaskEntry = {
+      ...task("CATALOG", "C:/A", ""),
+      kind: "cron",
+      name: "Catalog Guard Task",
+      provider: "custom",
+      model: "model-one",
+      reasoning_effort: "high",
+      prompt: "Never edited task instructions",
+    };
+    useAppStore.setState({
+      conversationId: "chat-A",
+      workingDirectory: "C:/A",
+      currentProvider: "custom",
+      currentModel: "model-one",
+      availableModels: ["model-one"],
+      availableModelOptions: [{ model: "model-one", reasoningEffortLevels: ["low", "high"], defaultReasoningEffort: "low" }],
+    });
+    mocks.send.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "scheduler.list") return ack("scheduler.list", { tasks: [savedTask], runs: [] });
+      if (command.type === "scheduler.update") {
+        savedTask = { ...savedTask, ...(command as Partial<ScheduledTaskEntry>) };
+        return ack("scheduler.update", { task: savedTask });
+      }
+      return ack(String(command.type), { task: savedTask });
+    });
+
+    const view = await renderPage();
+    fireEvent.click(screen.getByRole("button", { name: /Catalog Guard Task/ }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    expect(mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.update")).toHaveLength(0);
+
+    // Hide page, switch to Chat B where catalog only has model-two, reopen, and verify zero writes & preserved "high".
+    view.rerender(<ScheduledTasksPage active={false} />);
+    act(() => useAppStore.setState({
+      conversationId: "chat-B",
+      workingDirectory: "C:/B",
+      currentProvider: "custom",
+      currentModel: "model-two",
+      availableModels: ["model-two"],
+      availableModelOptions: [{ model: "model-two", reasoningEffortLevels: ["medium"], defaultReasoningEffort: "medium" }],
+    }));
+    act(() => openAutomations());
+    view.rerender(<ScheduledTasksPage active />);
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: /Catalog Guard Task/ }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(750); });
+    expect(mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.update")).toHaveLength(0);
+    expect((screen.getByLabelText("定时任务思考强度") as HTMLSelectElement).value).toBe("high");
+
+    // Editing only the prompt preserves the stored reasoning_effort.
+    change(screen.getByRole("textbox", { name: "提示词" }), "Only instructions edited");
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    const afterPromptUpdates = mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.update").map(([command]) => command);
+    expect(afterPromptUpdates).toHaveLength(1);
+    expect(afterPromptUpdates[0]).toMatchObject({
+      task_id: "CATALOG",
+      provider: "custom",
+      model: "model-one",
+      reasoning_effort: "high",
+      prompt: "Only instructions edited",
+    });
+
+    // Explicitly switching the model reconciles reasoning_effort to the new model's declared default/capabilities.
+    change(screen.getByLabelText("定时任务模型"), "model-two");
+    await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+    const afterModelUpdates = mocks.send.mock.calls.filter(([command]) => command.type === "scheduler.update").map(([command]) => command);
+    expect(afterModelUpdates).toHaveLength(2);
+    expect(afterModelUpdates[1]).toMatchObject({
+      task_id: "CATALOG",
+      provider: "custom",
+      model: "model-two",
+      reasoning_effort: "medium",
+    });
+  });
 });
