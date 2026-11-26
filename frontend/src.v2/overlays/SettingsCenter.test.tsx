@@ -762,7 +762,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
 
     render(<SettingsCenter />);
     fireEvent.click(screen.getByRole("button", { name: "个性化" }));
-    fireEvent.click(await screen.findByRole("button", { name: "编辑所选主机指令" }));
+    fireEvent.click(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" }));
 
     const editor = await screen.findByRole("textbox", { name: "自定义指令" }) as HTMLTextAreaElement;
     expect(editor.value).toBe("复用现有结构");
@@ -775,7 +775,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
       expect(put).toBeTruthy();
       expect(JSON.parse(String(put?.[1]?.body)).instructions).toBe("复用现有结构\n统一运行测试");
     });
-    expect(await screen.findByRole("button", { name: "编辑所选主机指令" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" })).toBeTruthy();
     expect(screen.queryByRole("textbox", { name: "自定义指令" })).toBeNull();
   });
 
@@ -1631,7 +1631,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fetchLLMSettingsMock.mockClear();
     useAppStore.setState({ settingsTab: "config", availableModelOptions: [], draft: "Retained current conversation input" });
     render(<SettingsCenter />);
-    await screen.findByRole("button", { name: "配置作用域，当前：用户配置" });
+    await screen.findByRole("button", { name: "配置范围，当前：用户配置" });
     expect(fetchLLMSettingsMock).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/settings/feature-flags"))).toBe(false);
     expect(screen.queryByRole("button", { name: "编辑 DeepSeek" })).toBeNull();
@@ -3387,6 +3387,76 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       expect(screen.getByText("未安装任何语言服务器")).toBeTruthy();
     } finally {
       window.removeEventListener("code-navigation:settings-changed", onChanged);
+    }
+  });
+
+  it("renders native overview copy on Git and Worktrees pages and applies BSnr section header dividers consistently", async () => {
+    const existingFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/settings/git") {
+        return Response.json({ default_branch_prefix: "codex/", pull_request_merge_method: "merge", always_force_push: false, create_draft_pull_requests: false, commit_instructions: "", pull_request_instructions: "" });
+      }
+      if (path === "/api/settings/worktrees") {
+        return Response.json({ default_creation_preference: "ask", confirm_before_delete: true, worktree_root: "", default_worktree_root: "C:/worktrees", auto_cleanup_enabled: true, keep_count: 15, upstream_refresh_mode: "never" });
+      }
+      if (path === "/api/settings/worktrees/managed") return Response.json({ worktrees: [] });
+      if (path === "/api/settings/worktrees/repositories") return Response.json({ repositories: [] });
+      if (path === "/api/settings/voice") return Response.json({ enabled: true, hold_to_talk: false, microphone_device_id: "", hotkey: "", transcription_language: "", custom_vocabulary: [] });
+      if (path === "/api/voice/status") return Response.json({ available: false, reason: "unsupported" });
+      return existingFetch(input, init);
+    }));
+
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const style = document.createElement("style");
+    style.textContent = ["SettingsCenter.css", "PersonalizationTab.css", "ShortcutsTab.css", "WorktreesTab.css"].map(file => readFileSync(resolve(process.cwd(), "src.v2/overlays", file), "utf8")).join("\n");
+    document.head.appendChild(style);
+    try {
+      act(() => { useAppStore.setState({ settingsTab: "workspaceGit" }); });
+      const view = render(<SettingsCenter />);
+      const headingCopy = () => document.querySelector<HTMLElement>(".settings-page-heading-copy")!;
+      await waitFor(() => expect(headingCopy().querySelector("h1")?.textContent).toBe("Git"));
+      expect(headingCopy().querySelector("p")?.textContent).toBe("选择应用与你的 Git 代码仓库的交互方式");
+
+      act(() => openSettings("worktrees"));
+      await waitFor(() => expect(headingCopy().querySelector("h1")?.textContent).toBe("Worktrees"));
+      expect(headingCopy().querySelector("p")?.textContent).toBe("管理项目的独立工作副本");
+
+      view.rerender(<LanguageProvider locale="en-US"><SettingsCenter /></LanguageProvider>);
+      expect(headingCopy().querySelector("p")?.textContent).toBe("Manage separate working copies of your projects");
+      act(() => openSettings("workspaceGit"));
+      await waitFor(() => expect(headingCopy().querySelector("p")?.textContent).toBe("Choose how the app interacts with your Git repositories"));
+
+      view.rerender(<SettingsCenter />);
+      const borderFor = (el: HTMLElement) => Array.from(style.sheet!.cssRules)
+        .filter((rule): rule is CSSStyleRule => "selectorText" in rule && !rule.selectorText.includes("::") && Boolean(rule.style.getPropertyValue("border-bottom")))
+        .filter(rule => { try { return el.matches(rule.selectorText); } catch { return false; } })
+        .map(rule => rule.style.getPropertyValue("border-bottom"))
+        .at(-1);
+
+      act(() => openSettings("voice"));
+      await waitFor(() => expect(screen.getByRole("heading", { name: "常规" })).toBeTruthy());
+      const voiceHeader = document.querySelector<HTMLElement>('.settings-tab-pane[data-settings-tab="voice"] .settings-group > .settings-group-title')!;
+      expect(getComputedStyle(voiceHeader).minHeight).toBe("46px");
+      expect(getComputedStyle(voiceHeader).paddingBottom).toBe("6px");
+      expect(borderFor(voiceHeader)).toBe("1px solid var(--codex-border-default)");
+
+      act(() => openSettings("personalization"));
+      await waitFor(() => expect(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" })).toBeTruthy());
+      const personalizationPane = document.querySelector<HTMLElement>('.settings-tab-pane[data-settings-tab="personalization"]')!;
+      const memoryHeader = personalizationPane.querySelector<HTMLElement>(".personalization-memory-heading")!;
+      const customInstructionsHeader = personalizationPane.querySelector<HTMLElement>(".settings-section > .settings-section-heading")!;
+      expect(borderFor(memoryHeader)).toBe("1px solid var(--codex-border-default)");
+      expect(borderFor(customInstructionsHeader)).toBe("1px solid var(--codex-border-default)");
+      expect(borderFor(customInstructionsHeader.querySelector<HTMLElement>(".settings-section-title")!)).toBe("0px");
+
+      act(() => openSettings("shortcuts"));
+      await waitFor(() => expect(document.querySelector('.settings-tab-pane[data-settings-tab="shortcuts"] .settings-shortcut-search')).toBeTruthy());
+      const shortcutsSearchHeading = document.querySelector<HTMLElement>('.settings-tab-pane[data-settings-tab="shortcuts"] .settings-section-heading')!;
+      expect(borderFor(shortcutsSearchHeading)).toBeUndefined();
+    } finally {
+      style.remove();
     }
   });
 });

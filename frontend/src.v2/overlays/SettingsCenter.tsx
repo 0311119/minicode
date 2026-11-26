@@ -255,10 +255,10 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "hooks" as const, group: tr("编码"), label: tr("钩子"), description: tr("管理来自配置和已启用插件的生命周期钩子。"), keywords: "hooks lifecycle command", icon: <SettingsSourceIcon icon="hooks" /> },
     { id: "connections" as const, group: tr("编码"), label: tr("连接"), description: tr("连接到远程设备。"), keywords: tr("SSH WSL 远程 设备"), icon: <SettingsSourceIcon icon="connections" /> },
     { id: "codeReview" as const, group: tr("编码"), label: tr("代码审查"), description: tr("管理代码导航的全局、项目与语言范围。"), keywords: "code review navigation lsp pyright clangd yaml definition references 代码审查 代码导航", icon: <FileDiff size={16} /> },
-    { id: "workspaceGit" as const, group: tr("编码"), label: "Git", description: tr("查看当前工作区的变更、分支与工作树。"), keywords: tr("diff 状态 文件 提交"), icon: <SettingsSourceIcon icon="workspaceGit" /> },
+    { id: "workspaceGit" as const, group: tr("编码"), label: "Git", description: tr("选择应用与你的 Git 代码仓库的交互方式"), keywords: tr("diff 状态 文件 提交"), icon: <SettingsSourceIcon icon="workspaceGit" /> },
     { id: "features" as const, group: tr("编码"), label: tr("实验功能"), description: tr("启用或停用当前运行时支持的实验能力。"), keywords: tr("开关 运行时 SDK 预览"), icon: <FlaskConical /> },
     { id: "advanced" as const, group: tr("编码"), label: tr("环境"), description: tr("本地环境用于配置项目工作树的设置脚本和操作。"), keywords: "environment setup cleanup actions worktree", icon: <SettingsSourceIcon icon="advanced" /> },
-    { id: "worktrees" as const, group: tr("编码"), label: "Worktrees", description: tr("查看工作副本，并选择保留多少个旧工作树。"), keywords: "worktree root upstream cleanup", icon: <SettingsSourceIcon icon="worktrees" /> },
+    { id: "worktrees" as const, group: tr("编码"), label: "Worktrees", description: tr("管理项目的独立工作副本"), keywords: "worktree root upstream cleanup", icon: <SettingsSourceIcon icon="worktrees" /> },
   ], [tr, activeTab === "pets"]);
   useLayoutEffect(() => {
     if (!settingsOpen || !integrationOpen) return;
@@ -454,6 +454,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               {activeTab === "appearance" && <p>{activeTabMeta.description}</p>}
               {activeTab === "notifications" && <p>{activeTabMeta.description}</p>}
               {activeTab === "codeReview" && <p>{activeTabMeta.description}</p>}
+              {activeTab === "workspaceGit" && <p>{activeTabMeta.description}</p>}
+              {activeTab === "worktrees" && <p>{activeTabMeta.description}</p>}
               {documentationHref && <p>{activeTabMeta.description}{" "}<a
                 className="settings-learn-more" href={documentationHref} target="_blank" rel="noreferrer"
                 onClick={event => { event.preventDefault(); void import("../lib/open-preferred-target").then(({ openPreferredWebLink }) => openPreferredWebLink(documentationHref)); }}

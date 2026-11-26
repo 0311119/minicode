@@ -84,7 +84,7 @@ it("saves local UTF-8 instructions beyond the cloud limit and retains the captur
   const saved = deferred<ReturnType<typeof instructions>>();
   mocks.request.mockImplementation(async (_host, action) => action === "read-memory" ? memory() : action === "update-instructions" ? saved.promise : instructions("original instruction"));
   const view = render(<PersonalizationTab />);
-  fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
+  fireEvent.click(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" }));
   const editor = await screen.findByRole("textbox", { name: "自定义指令" });
   fireEvent.change(editor, { target: { value: authored } });
   expect(screen.getByRole("button", { name: "保存", exact: true })).toHaveProperty("disabled", false);
@@ -96,7 +96,7 @@ it("saves local UTF-8 instructions beyond the cloud limit and retains the captur
   expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", authored);
   expect(screen.getByRole("button", { name: "保存中" })).toHaveProperty("disabled", true);
   await act(async () => saved.resolve(instructions(authored)));
-  expect(await screen.findByRole("button", { name: "编辑所选主机指令" })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" })).toBeTruthy();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(useAppStore.getState()).toMatchObject({ conversationId: "other-task", draft: "another chat draft" });
 });
@@ -111,7 +111,7 @@ it("closes the selected-host menu with its page without resetting the host or au
   view.rerender(<PersonalizationTab active />);
   expect(screen.queryByRole("listbox")).toBeNull();
   expect(screen.getByRole("button", { name: /^选择记忆主机/ }).textContent).toContain("Lab host");
-  fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
+  fireEvent.click(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" }));
   const editor = await screen.findByRole("textbox", { name: "自定义指令" });
   fireEvent.change(editor, { target: { value: "keep this host's unsaved instructions" } });
   view.rerender(<PersonalizationTab active={false} />);
@@ -185,20 +185,20 @@ it("opens selected-host instructions as a detail page and returns only after sav
   const saved = deferred<ReturnType<typeof instructions>>();
   mocks.request.mockImplementation(async (_host, action) => action === "read-memory" ? memory() : action === "update-instructions" ? saved.promise : instructions("original instruction"));
   render(<PersonalizationTab />);
-  fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
+  fireEvent.click(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" }));
   const editor = await screen.findByRole("textbox", { name: "自定义指令" });
   fireEvent.change(editor, { target: { value: "edited instruction" } }); fireEvent.keyDown(editor, { key: "s", ctrlKey: true });
   expect(screen.getByRole("button", { name: "保存中" })).toHaveProperty("disabled", true);
   expect(screen.getByRole("button", { name: "返回" })).toHaveProperty("disabled", true);
   expect(mocks.request).toHaveBeenCalledWith("local", "update-instructions", { instructions: "edited instruction" });
   await act(async () => saved.resolve(instructions("edited instruction")));
-  expect(await screen.findByRole("button", { name: "编辑所选主机指令" })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" })).toBeTruthy();
 });
 
 it("keeps a failed instruction draft across hidden settings and task changes until explicit cancel", async () => {
   mocks.request.mockImplementation(async (_host, action) => { if (action === "update-instructions") throw new Error("read-only config"); return action === "read-memory" ? memory() : instructions("original instruction"); });
   const view = render(<PersonalizationTab />);
-  fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
+  fireEvent.click(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" }));
   fireEvent.change(await screen.findByRole("textbox", { name: "自定义指令" }), { target: { value: "keep unsaved instruction" } });
   fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
   expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("read-only"));
@@ -210,7 +210,7 @@ it("keeps a failed instruction draft across hidden settings and task changes unt
   expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "keep unsaved instruction");
   mocks.confirm.mockResolvedValueOnce(true);
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
-  expect(await screen.findByRole("button", { name: "编辑所选主机指令" })).toBeTruthy();
+  expect(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" })).toBeTruthy();
   expect(mocks.confirm).toHaveBeenCalledTimes(2);
 });
 
@@ -238,7 +238,7 @@ it("replaces stale controls with the actual host read error and retries the same
 it("loads a new shared host while the instruction page was hidden and keeps each host's authored draft", async () => {
   mocks.request.mockImplementation(async (host, action) => action === "read-memory" ? memory() : instructions(`${host} original instructions`));
   const view = render(<PersonalizationTab />);
-  fireEvent.click(screen.getByRole("button", { name: "编辑所选主机指令" }));
+  fireEvent.click(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" }));
   const localEditor = await screen.findByRole("textbox", { name: "自定义指令" });
   await waitFor(() => expect(localEditor).toHaveProperty("value", "local original instructions"));
   fireEvent.change(localEditor, { target: { value: "local authored draft" } });
@@ -258,4 +258,28 @@ it("loads a new shared host while the instruction page was hidden and keeps each
   await waitFor(() => expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "remote authored draft"));
   expect(mocks.request.mock.calls.filter(([, action]) => action === "update-instructions")).toEqual([]);
   expect(useAppStore.getState().draft).toBe("unsent chat draft");
+});
+
+it("uses an explicit Edit button that keeps row copy non-interactive and restores focus on return", async () => {
+  render(<PersonalizationTab />);
+  const editButton = await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" });
+  expect(editButton.textContent).toBe("编辑");
+  expect(editButton.classList.contains("settings-action-button")).toBe(true);
+  expect(document.querySelector(".personalization-instructions-open")).toBeNull();
+
+  fireEvent.click(screen.getByText("MiniCode 指令"));
+  expect(screen.queryByRole("textbox", { name: "自定义指令" })).toBeNull();
+
+  const entry = screen.getByText("MiniCode 指令").closest<HTMLElement>(".personalization-instructions-entry")!;
+  const learnMore = entry.querySelector<HTMLAnchorElement>("a.personalization-learn-more")!;
+  expect(learnMore.textContent).toBe("了解更多");
+  expect(learnMore.getAttribute("href")).toBe("https://developers.openai.com/codex/guides/agents-md");
+  fireEvent.click(learnMore);
+  expect(screen.queryByRole("textbox", { name: "自定义指令" })).toBeNull();
+
+  fireEvent.click(editButton);
+  expect(await screen.findByRole("textbox", { name: "自定义指令" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "返回" }));
+  const restored = await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" });
+  expect(document.activeElement).toBe(restored);
 });

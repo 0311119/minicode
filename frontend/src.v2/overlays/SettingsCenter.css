@@ -2382,9 +2382,10 @@
 .settings-center-main[data-settings-panel] .settings-card > .settings-row:not(:last-child)::after {
   inset-inline: 0;
 }
-.settings-center-main[data-settings-panel] .settings-group > .settings-group-title {
-  min-height: 0;
-  padding-bottom: 16px;
+.settings-center-main[data-settings-panel] .settings-group > .settings-group-title:not([data-divider="false"]) {
+  min-height: 46px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--codex-border-default);
 }
 .settings-center-main[data-settings-panel] .settings-skill-list > .settings-skill-row {
   padding: 12px 0;
@@ -2406,16 +2407,31 @@
   font-weight: var(--fw-regular);
 }
 
-.settings-center-main[data-settings-panel] .settings-section-heading:has(> .settings-group-title) {
-  padding-bottom: 16px;
+.settings-center-main[data-settings-panel] .settings-section-heading:not([data-divider="false"]):has(> .settings-group-title, > .settings-section-title, > * > .settings-group-title, > * > .settings-section-title) {
+  min-height: 46px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--codex-border-default);
 }
-.settings-center-main[data-settings-panel] .settings-section-heading:has(> .settings-section-description) {
+.settings-center-main[data-settings-panel] .settings-section-heading-row:not([data-divider="false"]):has(> .settings-group-title, > .settings-section-title, > * > .settings-group-title, > * > .settings-section-title):not(:has(.settings-section-description)) {
+  align-items: center;
+}
+.settings-center-main[data-settings-panel] .settings-section-heading:not([data-divider="false"]):has(.settings-section-description) {
+  min-height: 0;
   gap: 6px;
-  padding-bottom: 16px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--codex-border-default);
 }
-.settings-center-main[data-settings-panel] .settings-section-heading > .settings-group-title:has(+ .settings-section-description) {
+.settings-center-main[data-settings-panel] .settings-section-heading[data-divider="false"] {
+  min-height: 0;
+  padding-bottom: 12px;
+  border-bottom: 0;
+}
+.settings-center-main[data-settings-panel] .settings-section-heading :is(.settings-group-title, .settings-section-title) {
   min-height: 0;
   padding: 0;
+  border-bottom: 0;
+}
+.settings-center-main[data-settings-panel] .settings-section-heading > .settings-group-title:has(+ .settings-section-description) {
   font-size: var(--text-lg);
   line-height: 1.5;
 }

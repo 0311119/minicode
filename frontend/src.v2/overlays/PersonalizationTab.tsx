@@ -1,7 +1,6 @@
 import { useI18n } from "../i18n";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { ArrowLeft, LoaderCircle } from "../lib/icons";
-import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
 import { SelectMenu } from "../components/SelectMenu";
 import { SettingsHostIcon } from "./SettingsHostIcon";
 import { pushToast } from "./ToastContainer";
@@ -26,6 +25,13 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
   const [instructions, setInstructions] = useState<Record<string, InstructionsState>>({});
   const instructionEpoch = useRef<Record<string, number>>({});
   const [editingInstructions, setEditingInstructions] = useState(false);
+  const editButtonRef = useRef<HTMLButtonElement | null>(null);
+  const restoreEditFocusRef = useRef(false);
+  useLayoutEffect(() => {
+    if (!active || editingInstructions || !restoreEditFocusRef.current) return;
+    restoreEditFocusRef.current = false;
+    editButtonRef.current?.focus();
+  }, [active, editingInstructions]);
   const memory = memories[hostId] ?? {};
   const editor = instructions[hostId] ?? {};
   const contents = editor.draft ?? editor.payload?.instructions ?? "";
@@ -64,6 +70,7 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
   useEffect(() => { if (active && editingInstructions && !editor.saving) void loadInstructions(hostId); }, [active, editingInstructions, hostId, editor.saving, loadInstructions]);
   const closeInstructions = () => {
     patchInstructions(hostId, { draft: undefined, saveError: "" });
+    restoreEditFocusRef.current = true;
     setEditingInstructions(false);
   };
   const backToPersonalization = async () => {
@@ -79,7 +86,7 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     try {
       const payload = await settingsRequest<PersonalizationPayload>(owner, "update-instructions", { instructions: submitted });
       patchInstructions(owner, { payload, draft: undefined });
-      if (currentHost.current === owner) { setEditingInstructions(false); pushToast(tr("自定义指令已保存"), "success"); }
+      if (currentHost.current === owner) { restoreEditFocusRef.current = true; setEditingInstructions(false); pushToast(tr("自定义指令已保存"), "success"); }
     } catch (error) {
       const message = errorMessage(error);
       patchInstructions(owner, { saveError: message });
@@ -166,8 +173,9 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
       <span className="settings-row-copy"><span className="settings-row-title">{tr("MiniCode 指令")}</span><span className="settings-row-description">
         {(locale === "en-US" ? "Edit AGENTS.md on the selected computer. Project instructions may also apply." : "编辑所选电脑上的 AGENTS.md 文件。项目指令也可能适用。")}{" "}<a className="personalization-learn-more" href="https://developers.openai.com/codex/guides/agents-md" target="_blank" rel="noreferrer">{tr("了解更多")}</a>
       </span></span>
-      <button type="button" className="personalization-instructions-open" aria-label={tr("编辑所选主机指令")} onClick={() => { setEditingInstructions(true); patchInstructions(hostId, { saveError: "" }); }} />
-      <MenuControlSourceIcon icon="chevronRight" />
+      <div className="settings-row-control">
+        <button ref={editButtonRef} type="button" className="settings-action-button" aria-label={tr("编辑 MiniCode 自定义指令")} onClick={() => { setEditingInstructions(true); patchInstructions(hostId, { saveError: "" }); }}>{tr("编辑")}</button>
+      </div>
     </div></Section>
   </div>;
 };

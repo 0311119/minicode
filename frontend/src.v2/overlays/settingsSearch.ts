@@ -170,7 +170,8 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
   ...options("storage", [["清理旧聊天", "永久删除前，先查看聊天及其子智能体。", "storage cleanup subagent 清理 删除 存储"]]),
   ...options("worktrees", [
     ["工作树根目录", "MiniCode 创建托管工作树的目录。留空则使用默认位置。", "worktree root 文件夹"],
-    ["自动删除旧工作树", "建议保持开启，以免旧工作树占用不必要的磁盘空间。", "worktree cleanup prune"],
+    ["自动删除旧工作树", "先保存一份恢复快照", "worktree cleanup prune snapshot"],
+    ["保留的工作树数量", "较旧的工作树会自动删除。已置顶或进行中的聊天所用的工作树会保留。", "worktree keep count retention cleanup"],
   ]),
   ...options("appshots", [
     ["快捷键", "同时按下两个 ⌘ 键", "appshot hotkey screenshot 快照 截图 Command Option Shift"],

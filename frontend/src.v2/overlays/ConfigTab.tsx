@@ -3,7 +3,6 @@ import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { SelectMenu } from "../components/SelectMenu";
 import { openManagedSettingsTarget } from "../desktop/runtime";
-import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./ConfigTab.css";
 import { readSettingsAgentConfig as readConfig, updateSettingsAgentConfig as updateConfig, type AgentConfigFields, type AgentConfigSnapshot, type ConfigScope, type WriteField } from "../protocol/agent-config-settings";
 import { currentSettingsHost } from "../protocol/settings-host";
@@ -159,22 +158,40 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
     || config.requirements.allowed_web_search_modes.includes(option));
   return <>
     <section className="settings-group">
-      <h3 className="settings-group-title">{t("智能体默认设置")}</h3>
+      <h3 className="settings-group-title">{t("智能体配置")}</h3>
       {config?.warnings.map((warning, index) => <div className="config-scope-warning" role="alert" key={`${index}:${warning}`}><span>{warning}</span></div>)}
-      <div className="settings-section-heading-row config-scope-toolbar">
-        <SelectMenu ariaLabel={t("配置作用域")} value={scopeId} selectedLabel={!config ? t("正在加载…") : undefined}
-          className="settings-select config-scope-select" menuWidth={240} sideOffset={6} disabled={!config || config.scopes.length === 0}
-          title={scope?.path ?? scope?.source.display} onValueChange={next => updatePage(pageId, current => ({ ...current, scopeId: next }))}>
-          {projectScopes.length > 0 && <optgroup label={t("项目配置")}>{projectScopes.map(item => <option key={item.id} value={item.id} title={item.path ?? item.source.display}>{scopeLabel(item)}</option>)}</optgroup>}
-          {projectScopes.length > 0 && <hr />}
-          <optgroup label={t("全局配置")}>{globalScopes.map(item => <option key={item.id} value={item.id} title={item.path ?? item.source.display}>{scopeLabel(item)}</option>)}</optgroup>
-        </SelectMenu>
-        <button type="button" className="config-open-button" title={scope?.path ?? undefined} disabled={!scope?.path} onClick={openConfig}>
-          {t("打开 config.toml")}<SettingsSourceIcon icon="openConfig" size={14} />
-        </button>
-      </div>
       {page?.loadError && <p role="alert">{page.loadError}</p>}
       {page?.openError?.scopeId === scopeId && <p role="alert">{page.openError.message}</p>}
+      <div className="settings-card">
+        <div className="settings-row">
+          <div className="settings-row-copy">
+            <div className="settings-row-title">{t("配置范围")}</div>
+          </div>
+          <SelectMenu ariaLabel={t("配置范围")} align="end" value={scopeId} selectedLabel={!config ? t("正在加载…") : undefined}
+            className="settings-select config-scope-select" menuWidth={240} sideOffset={6} disabled={!config || config.scopes.length === 0}
+            title={scope?.path ?? scope?.source.display} onValueChange={next => updatePage(pageId, current => ({ ...current, scopeId: next }))}>
+            {projectScopes.length > 0 && <optgroup label={t("项目配置")}>{projectScopes.map(item => <option key={item.id} value={item.id} title={item.path ?? item.source.display}>{scopeLabel(item)}</option>)}</optgroup>}
+            {projectScopes.length > 0 && <hr />}
+            <optgroup label={t("全局配置")}>{globalScopes.map(item => <option key={item.id} value={item.id} title={item.path ?? item.source.display}>{scopeLabel(item)}</option>)}</optgroup>
+          </SelectMenu>
+        </div>
+        <div className="settings-row">
+          <div className="settings-row-copy">
+            <div className="settings-row-title">{t("配置文件")}</div>
+            <div className="settings-row-description">
+              {scope?.kind === "managed" && !scope.path
+                ? t("此管理员配置不使用本地 config.toml 文件。")
+                : t("查看当前所选配置对应的 config.toml 文件")}
+            </div>
+          </div>
+          <button type="button" className="settings-action-button config-open-button" title={scope?.path ?? undefined} disabled={!scope?.path} onClick={openConfig}>
+            {t("打开")}
+          </button>
+        </div>
+      </div>
+    </section>
+    <section className="settings-group">
+      <h3 className="settings-group-title">{t("智能体默认设置")}</h3>
       {projectDisabledReason !== null && <div className="config-scope-warning" role="alert">
         <svg width="20" height="20" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
           <path d="M9.995 12.315c.489 0 .875.37.875.842 0 .473-.386.843-.875.843-.488 0-.875-.37-.875-.843 0-.472.387-.842.875-.842ZM10.001 6c.478 0 .778.295.778.79 0 .042 0 .107-.006.16l-.08 3.716c-.016.456-.252.725-.698.725-.445 0-.681-.269-.692-.725L9.217 6.95c0-.053-.006-.118-.006-.16 0-.495.307-.79.79-.79Z" />

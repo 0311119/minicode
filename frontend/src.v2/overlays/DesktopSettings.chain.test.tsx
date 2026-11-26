@@ -87,7 +87,7 @@ it("uses Source worktree confirmation before persisting automatic deletion chang
   await act(async () => {});
   expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
   fireEvent.click(screen.getByRole("switch", { name: "自动删除旧工作树" }));
-  await waitFor(() => expect(screen.getByRole("spinbutton", { name: "自动删除数量上限" })).toHaveProperty("disabled", true));
+  await waitFor(() => expect(screen.getByRole("spinbutton", { name: "保留的工作树数量" })).toHaveProperty("disabled", true));
   expect(JSON.parse(mocks.fetch.mock.calls.find(([, init]) => init?.method === "PUT")![1].body)).toEqual({ auto_cleanup_enabled: false });
 });
 

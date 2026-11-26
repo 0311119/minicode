@@ -330,9 +330,9 @@ export const formatProviderError = (error: unknown): string => {
 
 // ── Shared small components ────────────────────────────────────────────
 
-export const Section = ({ title, description, children }: { title: string; description?: string; children?: React.ReactNode }) => (
+export const Section = ({ title, description, showDivider = true, children }: { title: string; description?: string; showDivider?: boolean; children?: React.ReactNode }) => (
   <section className="settings-section">
-    <div className="settings-section-heading">
+    <div className="settings-section-heading" data-divider={showDivider ? "true" : "false"}>
       <div className="settings-section-title">{title}</div>
       {description && <p className="settings-section-description">{description}</p>}
     </div>

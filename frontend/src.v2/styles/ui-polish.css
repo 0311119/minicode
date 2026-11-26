@@ -1414,7 +1414,7 @@ html[data-reduced-motion="true"]::view-transition-new(*) {
   .settings-search-result, .settings-pet-card, .mc-diff-file-item,
   .mc-problem-row, .mc-bottom-drawer-tab, .mc-file-viewer-pinned-row,
   .mc-workspace-group-header,
-  .personalization-instructions-entry, .mc-new-tab-recents li, .mc-file-tree-root,
+  .mc-new-tab-recents li, .mc-file-tree-root,
   .mc-file-tree-all-changes, .remote-file-entry, .inline-prompt-choice,
   .inline-approval-target, .md-file-code-reference, .user-cell-attachment-image,
   .mc-project-icon, .inline-diff-file-title, .mc-editor-status-diff
