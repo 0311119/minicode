@@ -16,7 +16,6 @@ import { formatShortcutForDisplay, shortcutFromEvent, toElectronAccelerator } fr
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchDraftModelSelection, fetchWithTimeout } from "../protocol/api";
 import reasoningEffortOptions from "../../../desktop/reasoning-effort-options.json";
 import { reasoningEffortLabel } from "../lib/reasoning-effort-label";
-import { notificationSoundWav } from "./notificationSoundImport";
 import "./GeneralTab.css";
 import { setPluginsFeatureEnabled, usePluginsFeature } from "../hooks/usePluginsFeature";
 
@@ -106,7 +105,6 @@ export const GeneralTab = ({
       </SettingsGroup>
 
       {isDesktop() && <PopoutWindowPreferences active={active} />}
-      {isDesktop() && <DesktopNotificationPreferences active={active} />}
       {isDesktop() && <ToysPreferences />}
     </div>
   );
@@ -462,55 +460,6 @@ const StartupAppsPreference = ({ active }: { active: boolean }) => {
       finally { setOpening(false); }
     }}>{t("打开启动应用")}</button>
   </SettingsRow>;
-};
-
-const DesktopNotificationPreferences = ({ active }: { active: boolean }) => {
-  const { t } = useI18n();
-  const { preferences, error, update } = useDesktopPreferences();
-  const [soundImporting, setSoundImporting] = useState(false);
-  const setNotificationSound = async (value: string) => {
-    try {
-      let sound = preferences!.notificationSound;
-      if (value === "choose-custom") {
-        setSoundImporting(true);
-        const selected = await desktop()!.preferences.pickNotificationSound();
-        if (selected === null) return;
-        const saved = await desktop()!.preferences.importNotificationSound({ name: selected.name, wav: await notificationSoundWav(selected.bytes) });
-        sound = saved.notificationSound;
-      } else {
-        sound = value === "custom" ? sound : value as "default" | "classic" | "none";
-        await update({ notificationSound: sound });
-      }
-      await desktop()!.preferences.previewNotificationSound(sound);
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
-    } finally {
-      setSoundImporting(false);
-    }
-  };
-  if (error) return <p role="alert">{error}</p>;
-  if (!preferences) return null;
-  return (
-    <SettingsGroup title={t("通知")}>
-      <SettingsRow title={t("轮次完成通知")} description={t("设置 MiniCode 完成后何时提醒你")}>
-        <SelectMenu ariaLabel={t("轮次完成通知")} className="settings-select settings-select-regular" align="end" disabled={!active} value={preferences.turnCompletionNotifications} onValueChange={(value) => void update({ turnCompletionNotifications: value as typeof preferences.turnCompletionNotifications })}>
-          <option value="never">{t("从不")}</option><option value="onlyWhenUnfocused">{t("仅在应用未聚焦时")}</option><option value="always">{t("始终")}</option>
-        </SelectMenu>
-      </SettingsRow>
-      {([['permissionNotifications', t("启用权限通知")], ['questionNotifications', t("启用问题通知")]] as const).map(([key, label]) => <SettingsRow key={key} title={label} description={key === 'permissionNotifications' ? t("当对话中需要你批准时显示提醒") : t("当对话中有人提问时显示提醒")}>
-        <button type="button" className="settings-toggle" role="switch" aria-label={label} aria-checked={preferences[key]} data-active={preferences[key]} onClick={() => void update({ [key]: !preferences[key] })}><span /></button>
-      </SettingsRow>)}
-      <SettingsRow title={t("通知提示音")} description={t("任务完成、请求权限和提问时的提示音") }>
-        <SelectMenu ariaLabel={t("通知提示音")} className="settings-select settings-select-regular" align="end" disabled={!active || soundImporting}
-          value={typeof preferences.notificationSound === "object" ? "custom" : preferences.notificationSound}
-          onValueChange={value => void setNotificationSound(value)}>
-          <option value="default">{t("默认")}</option><option value="classic">{t("经典")}</option><option value="none">{t("无")}</option>
-          {typeof preferences.notificationSound === "object" && <option value="custom">{preferences.notificationSound.name}</option>}
-          <option value="choose-custom">{t("选择自定义声音…")}</option>
-        </SelectMenu>
-      </SettingsRow>
-    </SettingsGroup>
-  );
 };
 
 const PERMISSIONS_LEARN_MORE_URL = "https://developers.openai.com/codex/concepts/sandboxing#how-you-control-it";

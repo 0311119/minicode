@@ -422,6 +422,20 @@ _COMPOSER_COMMAND_CATALOG: tuple[dict[str, Any], ...] = (
         "availability": _availability(scope="session"),
     },
     {
+        "id": "cmd-agent-editor-local",
+        "name": "agent-editor",
+        "command": "agent-editor",
+        "label": "/agent-editor",
+        "description": "打开智能体编辑器，管理自定义子智能体角色",
+        "template": "/agent-editor",
+        "search_text": "local agent editor custom agents subagent roles 智能体 编辑器 自定义 角色",
+        "type": "local",
+        "kind": "local",
+        "source": "builtin",
+        "enabled": True,
+        "availability": _availability(scope="session"),
+    },
+    {
         "id": "cmd-new-local",
         "name": "new",
         "command": "new",
@@ -838,6 +852,16 @@ def get_composer_command_catalog(
     return merged
 
 
+def _command_entry_enabled(entry: dict[str, Any]) -> bool:
+    if not bool(entry.get("enabled", True)):
+        return False
+    if entry.get("command") == "agent-editor" and entry.get("source") == "builtin":
+        from backend.feature_flags import feature_enabled
+
+        return feature_enabled("agent_editor")
+    return True
+
+
 def get_enabled_composer_command_catalog(
     workspace_root: str | Path | None = None,
     *,
@@ -849,5 +873,5 @@ def get_enabled_composer_command_catalog(
             workspace_root,
             resolve_active_workspace=resolve_active_workspace,
         )
-        if bool(entry.get("enabled", True))
+        if _command_entry_enabled(entry)
     ]

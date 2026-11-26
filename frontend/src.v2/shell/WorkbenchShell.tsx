@@ -22,6 +22,7 @@ import { isMacDesktop } from "../desktop/platform";
 import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { getConnectionPresentation } from "./connectionPresentation";
 import { toggleAutomationsSidebar, useAutomationsPageState } from "../lib/automations-navigation";
+import { PanelVisibilityContext } from "./panelVisibility";
 
 const SkillsMarketplace = lazy(() => import("../overlays/SkillsMarketplace").then((m) => ({ default: m.SkillsMarketplace })));
 const ProjectsPage = lazy(() => import("./ProjectsPage").then((m) => ({ default: m.ProjectsPage })));
@@ -371,10 +372,12 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
           </div>
           <div className="workbench-stage" data-app-shell-main-divider={!compact && leftPanelAvailable && !projectsOpen && leftSidebarWidth > 0 || undefined} style={{ position: "relative", flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
             <div className="workbench-primary" data-floating={expandedRight ? "true" : "false"} hidden={skillsMarketplaceOpen || projectsOpen} style={{ flex: 1, minWidth: 0, minHeight: 0, display: skillsMarketplaceOpen || projectsOpen ? "none" : "flex", flexDirection: "column", overflow: "hidden" }} onFocusCapture={() => { if (compact) setCompactPanel(null); }}>
-              <div className="workbench-content" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
-                {appMode === "chat" ? <ChatModeShell /> : <WorkbenchModeShell mode={appMode === "code" ? "code" : "cowork"}
-                  titlebarActions={nativeTitlebar ? showConversationTitle ? titlebarActions : null : undefined} />}
-              </div>
+              <PanelVisibilityContext.Provider value={!settingsOpen && !automationsOpen && !skillsMarketplaceOpen && !projectsOpen}>
+                <div className="workbench-content" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
+                  {appMode === "chat" ? <ChatModeShell /> : <WorkbenchModeShell mode={appMode === "code" ? "code" : "cowork"}
+                    titlebarActions={nativeTitlebar ? showConversationTitle ? titlebarActions : null : undefined} />}
+                </div>
+              </PanelVisibilityContext.Provider>
               <div hidden={!bottomVisible} style={{ display: bottomVisible ? "contents" : "none" }}>
                 <BottomDock visible={bottomVisible} />
               </div>

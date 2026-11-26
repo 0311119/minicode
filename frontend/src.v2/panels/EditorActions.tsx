@@ -19,17 +19,17 @@ export function EditorActions({ onAction, supportedActions, wordWrap, onToggleWo
   dirtyCount: number;
 }) {
   const { t: tr } = useI18n();
-  const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<HTMLButtonElement | null>(null);
   const supports = (action: EditorAction) => supportedActions.includes(action);
   return <div className="mc-editor-actions" role="toolbar" aria-label={tr("编辑器操作")}>
     {supports("find") && <button type="button" aria-label={tr("查找")} title={tr("查找 · Ctrl+F")} onClick={() => onAction("find")}><Search size={15} /></button>}
     {supports("gotoLine") && <button type="button" aria-label={tr("跳转到行")} title={tr("跳转到行 · Ctrl+G")} onClick={() => onAction("gotoLine")}><ListOrdered size={15} /></button>}
     <button type="button" aria-label={tr("自动换行")} title={tr("自动换行 · Alt+Z")} aria-pressed={wordWrap} onClick={onToggleWordWrap}><WrapText size={15} /></button>
-    <button type="button" aria-label={tr("更多编辑器操作")} title={tr("更多编辑器操作")} aria-haspopup="menu" aria-expanded={Boolean(menuPosition)} onClick={(event) => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      setMenuPosition(menuPosition ? null : { x: rect.right - 210, y: rect.bottom + 4 });
+    <button type="button" aria-label={tr("更多编辑器操作")} title={tr("更多编辑器操作")} aria-haspopup="menu" aria-expanded={Boolean(menuAnchor)} onClick={(event) => {
+      const target = event.currentTarget;
+      setMenuAnchor((current) => (current ? null : target));
     }}><MoreHorizontal size={15} /></button>
-    {menuPosition && <ContextMenu position={menuPosition} onClose={() => setMenuPosition(null)} items={[
+    {menuAnchor && <ContextMenu position={{ x: 0, y: 0 }} anchor={menuAnchor} returnFocusTo={menuAnchor} side="bottom" align="end" onClose={() => setMenuAnchor(null)} items={[
       { label: tr("保存全部（{v0}）", { v0: dirtyCount }), icon: <SaveAll size={15} />, shortcut: "Ctrl+Shift+S", disabled: dirtyCount === 0, onClick: onSaveAll },
       ...(supports("definition") ? [{ label: tr("转到定义"), shortcut: "F12", onClick: () => onAction("definition") }] : []),
       ...(supports("references") ? [{ label: tr("查找所有引用"), shortcut: "Shift+F12", onClick: () => onAction("references") }] : []),

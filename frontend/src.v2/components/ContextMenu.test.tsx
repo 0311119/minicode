@@ -399,4 +399,128 @@ describe("ContextMenu keyboard navigation", () => {
     expect(document.activeElement).toBe(focused);
     view.unmount(); pane.remove();
   });
+
+  it("shields shifted items after dynamic insertion until the pointer moves >= 2px while preserving keyboard activation", () => {
+    const onRename = vi.fn();
+    const onArchive = vi.fn();
+    const onDelete = vi.fn();
+    const onScheduled = vi.fn();
+    const baseItems = [
+      { id: "rename", label: "重命名", onClick: onRename },
+      { id: "archive", label: "归档", onClick: onArchive },
+      { id: "delete", label: "删除", danger: true, onClick: onDelete },
+    ];
+    const expandedItems = [
+      { id: "rename", label: "重命名", onClick: onRename },
+      { id: "scheduled-task", label: "添加定时任务…", onClick: onScheduled },
+      { id: "archive", label: "归档", onClick: onArchive },
+      { id: "delete", label: "删除", danger: true, onClick: onDelete },
+    ];
+
+    // 1. Hover "删除", insert item above so "归档" moves into its slot -> same-position click blocked
+    const view1 = render(<ContextMenu position={{ x: 20, y: 20 }} onClose={vi.fn()} items={baseItems} />);
+    fireEvent.mouseEnter(screen.getByRole("menuitem", { name: "删除" }), { clientX: 50, clientY: 120 });
+    view1.rerender(<ContextMenu position={{ x: 20, y: 20 }} onClose={vi.fn()} items={expandedItems} />);
+    const shiftedArchive1 = screen.getByRole("menuitem", { name: "归档" });
+    fireEvent.pointerDown(shiftedArchive1, { clientX: 50, clientY: 120 });
+    fireEvent.mouseDown(shiftedArchive1, { clientX: 50, clientY: 120 });
+    fireEvent.click(shiftedArchive1, { clientX: 50, clientY: 120 });
+    expect(onArchive).not.toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
+
+    // 2. Deliberate pointer move >= 2px clears the displacement shield and allows click
+    fireEvent.mouseMove(screen.getByRole("menu"), { clientX: 60, clientY: 128 });
+    fireEvent.pointerDown(shiftedArchive1, { clientX: 60, clientY: 128 });
+    fireEvent.mouseDown(shiftedArchive1, { clientX: 60, clientY: 128 });
+    fireEvent.click(shiftedArchive1, { clientX: 60, clientY: 128 });
+    expect(onArchive).toHaveBeenCalledTimes(1);
+    view1.unmount();
+
+    // 3. Pressing "删除" mid-press before dynamic insertion cancels stale click
+    const view2 = render(<ContextMenu position={{ x: 20, y: 20 }} onClose={vi.fn()} items={baseItems} />);
+    const delete2 = screen.getByRole("menuitem", { name: "删除" });
+    fireEvent.mouseEnter(delete2, { clientX: 50, clientY: 120 });
+    fireEvent.pointerDown(delete2, { clientX: 50, clientY: 120 });
+    fireEvent.mouseDown(delete2, { clientX: 50, clientY: 120 });
+    view2.rerender(<ContextMenu position={{ x: 20, y: 20 }} onClose={vi.fn()} items={expandedItems} />);
+    fireEvent.click(screen.getByRole("menuitem", { name: "归档" }), { clientX: 50, clientY: 120 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "删除" }), { clientX: 50, clientY: 120 });
+    expect(onArchive).toHaveBeenCalledTimes(1);
+    expect(onDelete).not.toHaveBeenCalled();
+    view2.unmount();
+
+    // 4. Keyboard focus on "删除" survives insertion above and Enter activates "删除"
+    const view3 = render(<ContextMenu position={{ x: 20, y: 20 }} onClose={vi.fn()} items={baseItems} />);
+    const delete3 = screen.getByRole("menuitem", { name: "删除" });
+    delete3.focus();
+    view3.rerender(<ContextMenu position={{ x: 20, y: 20 }} onClose={vi.fn()} items={expandedItems} />);
+    expect(document.activeElement).toBe(delete3);
+    fireEvent.keyDown(delete3, { key: "Enter" });
+    fireEvent.click(delete3);
+    expect(onDelete).toHaveBeenCalledTimes(1);
+    view3.unmount();
+  });
+
+  it("repositions when trigger layout ancestors resize and dismisses without stealing focus when hidden", async () => {
+    menuLayout(180, 90);
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    const observedTargets: Element[] = [];
+    const OriginalResizeObserver = globalThis.ResizeObserver;
+    class TrackingResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) { this.cb = cb; resizeCallbacks.push(cb); }
+      observe(target: Element) { observedTargets.push(target); }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
+    try {
+      const onClose = vi.fn();
+      let anchorLeft = 400;
+      const Host = ({ hiddenAncestor = false }: { hiddenAncestor?: boolean }) => {
+        const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+        return (
+          <div data-testid="anc" hidden={hiddenAncestor || undefined}>
+            <button onClick={(e) => setAnchor(e.currentTarget)}>More</button>
+            {anchor && <ContextMenu anchor={anchor} position={{ x: 0, y: 0 }} side="bottom" align="end" onClose={() => { onClose(); setAnchor(null); }} items={[{ label: "Action" }]} />}
+          </div>
+        );
+      };
+      const view = render(<Host />);
+      const trigger = screen.getByRole("button", { name: "More" });
+      vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({
+        x: anchorLeft,
+        y: 30,
+        left: anchorLeft,
+        right: anchorLeft + 28,
+        top: 30,
+        bottom: 58,
+        width: 28,
+        height: 28,
+        toJSON: () => ({}),
+      }));
+
+      fireEvent.click(trigger);
+      const menu = screen.getByRole("menu");
+      expect(menu.style.left).toBe("248px");
+      expect(observedTargets).toContain(screen.getByTestId("anc"));
+
+      anchorLeft = 720;
+      act(() => {
+        for (const cb of resizeCallbacks) cb([], {} as ResizeObserver);
+      });
+      expect(menu.style.left).toBe("568px");
+
+      const focusSpy = vi.spyOn(trigger, "focus");
+      await act(async () => {
+        view.rerender(<Host hiddenAncestor />);
+        await Promise.resolve();
+      });
+      expect(onClose).toHaveBeenCalledOnce();
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(focusSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
+    }
+  });
 });

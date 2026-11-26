@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
 import { WorktreesTab } from "./WorktreesTab";
 const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
@@ -151,4 +152,43 @@ it.each([false, true])("retires reopened reads and preserves the write outcome (
   expect(toggle().getAttribute("aria-checked")).toBe(String(!failed));
   if (failed) expect(screen.getByRole("alert").textContent).toContain("Preference write denied");
   else expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("labels retain count cleanly, saves keep_count updates, and shows snapshot scope tooltip without toggling auto cleanup", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  let current = { ...preferences };
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") { current = { ...current, ...JSON.parse(init.body) }; return response(current); }
+    return url.pathname === "/api/settings/worktrees" ? response(current) : snapshot(url);
+  });
+  try {
+    const view = render(<WorktreesTab />); await ready();
+    expect(screen.getByText("先保存一份恢复快照")).toBeTruthy();
+    expect(screen.getByText("较旧的工作树会自动删除。已置顶或进行中的聊天所用的工作树会保留。")).toBeTruthy();
+
+    const keepInput = screen.getByRole("spinbutton", { name: "保留的工作树数量" }) as HTMLInputElement;
+    fireEvent.change(keepInput, { target: { value: "18" } });
+    fireEvent.blur(keepInput);
+    await waitFor(() => expect(current.keep_count).toBe(18));
+
+    const autoCleanupSwitch = screen.getByRole("switch", { name: "自动删除旧工作树" });
+    expect(autoCleanupSwitch.getAttribute("aria-checked")).toBe("true");
+    const infoButton = screen.getByRole("button", { name: "关于恢复快照" });
+    fireEvent.click(infoButton);
+    const tip = await screen.findByRole("tooltip");
+    expect(tip.textContent).toContain("在原仓库中保存本地提交和当前文件更改");
+    expect(autoCleanupSwitch.getAttribute("aria-checked")).toBe("true");
+    expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT" && "auto_cleanup_enabled" in JSON.parse(String(init.body)))).toHaveLength(0);
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+
+    view.rerender(<LanguageProvider locale="en-US"><WorktreesTab /></LanguageProvider>);
+    expect(screen.getByText("Saves a recovery snapshot first")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "About recovery snapshots" })).toBeTruthy();
+    expect(screen.getByRole("spinbutton", { name: "Number of worktrees to keep" })).toBeTruthy();
+    expect(screen.getByText("Older worktrees are deleted automatically. Pinned or active chats keep theirs.")).toBeTruthy();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

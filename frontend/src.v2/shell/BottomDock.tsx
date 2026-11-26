@@ -2,7 +2,6 @@ import { useI18n } from "../i18n";
 import { Bug, CircleAlert, Gauge, GitBranch, Plus, TerminalSquare, X } from "../lib/icons";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
-import { GitPanel } from "../panels/GitPanel";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
 import {
   promptCacheEffectivePromptTokens,
@@ -24,6 +23,9 @@ const TABS = [
 
 const LazyTerminalPanel = lazy(() =>
   import("../panels/TerminalPanel").then((module) => ({ default: module.TerminalPanel })),
+);
+const LazyGitPanel = lazy(() =>
+  import("../panels/GitPanel").then((module) => ({ default: module.GitPanel })),
 );
 const LazyProblemsWorkspace = lazy(() => import("../panels/ProblemsWorkspace").then((module) => ({ default: module.ProblemsWorkspace })));
 
@@ -237,7 +239,13 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
               <BudgetBars />
             </div>
           )}
-          {isOpen && visibleTab === "git" && <GitPanel active={mainVisible} />}
+          {isOpen && visibleTab === "git" && (
+            <ChunkErrorBoundary>
+              <Suspense fallback={<PanelSkeleton kind="inspector" />}>
+                <LazyGitPanel active={mainVisible} />
+              </Suspense>
+            </ChunkErrorBoundary>
+          )}
           {(problemsVisited || problemsVisible) && <div className="h-full" hidden={!problemsVisible} aria-hidden={!problemsVisible}><Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyProblemsWorkspace visible={problemsVisible} onErrorCount={updateProblemsCount} /></Suspense></div>}
           {isOpen && visibleTab === "debug" && <div className="p-3"><DebugLog /></div>}
       </div>

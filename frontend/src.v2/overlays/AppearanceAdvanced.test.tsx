@@ -122,13 +122,23 @@ it("waits for advanced platform reset and preserves committed values and the rea
   fireEvent.click(reset);
   expect(reset).toHaveProperty("disabled", true);
   expect(bridge.set).toHaveBeenCalledWith({ dockIconPreference: "app-default", useFontSmoothing: true });
-  await act(async () => { fail(new Error("Actual advanced reset disk error")); });
-  await waitFor(() => expect(reset).toHaveProperty("disabled", false));
-  expect(within(screen.getByRole("radiogroup", { name: "Dock 图标" })).getByRole("radio", { name: "使用 MiniCode 系统 Dock 图标" })).toHaveProperty("checked", true);
-  expect(screen.getByRole("switch", { name: "字体平滑" }).getAttribute("aria-checked")).toBe("false");
-  expect(pushToast).toHaveBeenCalledWith("Actual advanced reset disk error", "error");
+  const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await act(async () => { fail(new Error("Actual advanced reset disk error")); });
+    await waitFor(() => expect(reset).toHaveProperty("disabled", false));
+    expect(within(screen.getByRole("radiogroup", { name: "Dock 图标" })).getByRole("radio", { name: "使用 MiniCode 系统 Dock 图标" })).toHaveProperty("checked", true);
+    expect(screen.getByRole("switch", { name: "字体平滑" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("alert").textContent).toBe("部分外观设置未能恢复（平台外观选项未保存），请重试。");
+    expect(pushToast).toHaveBeenCalledTimes(1);
+    expect(pushToast).toHaveBeenCalledWith("部分外观设置未能恢复（平台外观选项未保存），请重试。", "error");
+    expect(pushToast).not.toHaveBeenCalledWith("Actual advanced reset disk error", "error");
+    expect(consoleErrorSpy).toHaveBeenCalled();
+  } finally {
+    consoleErrorSpy.mockRestore();
+  }
   await act(async () => { fireEvent.click(reset); });
   expect(bridge.getPreferences()).toMatchObject({ dockIconPreference: "app-default", useFontSmoothing: true });
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByRole("button", { name: "重置为默认设置" })).toBeNull();
 });
 

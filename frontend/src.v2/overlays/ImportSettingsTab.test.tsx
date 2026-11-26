@@ -658,3 +658,109 @@ it("invalidates stale detection across workspace switches and failed same-worksp
   expect(screen.queryByRole("button", { name: "从 Claude Code 导入" })).toBeNull();
   expect(submitted).toHaveLength(1);
 });
+
+it("consumes completed import results when opening a file unmounts SettingsCenter first and keeps failure/newer dialogs intact", async () => {
+  imported = true;
+  selection = ["CLAUDE.md"];
+  useAppStore.setState({ settingsOpen: true });
+  const view = render(<ImportSettingsTab variant="general-row" />);
+
+  // Error leaves dialog open with alert and allows retry.
+  fireEvent.click(await screen.findByRole("button", { name: "查看导入的文件" }));
+  openTarget.mockRejectedValueOnce(new Error("Managed target missing"));
+  fireEvent.click(screen.getByRole("link", { name: "C:/target/CLAUDE.md" }));
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Managed target missing");
+  expect(screen.getByRole("dialog", { name: "已导入外部智能体配置" })).toBeTruthy();
+
+  // Simulates built-in editor flow: openManagedSettingsTarget closes Settings (unmounting dialog) BEFORE resolving `true`.
+  let resolveOpen!: (value: true) => void;
+  openTarget.mockImplementationOnce(() => {
+    useAppStore.setState({ settingsOpen: false });
+    view.rerender(<ImportSettingsTab variant="general-row" active={false} />);
+    return new Promise<true>(resolve => { resolveOpen = resolve; });
+  });
+  fireEvent.click(screen.getByRole("link", { name: "C:/target/CLAUDE.md" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await act(async () => { resolveOpen(true); });
+
+  useAppStore.setState({ settingsOpen: true });
+  view.rerender(<ImportSettingsTab variant="general-row" active={true} />);
+  await screen.findByRole("button", { name: "查看导入的文件" });
+  expect(screen.queryByRole("dialog", { name: "已导入外部智能体配置" })).toBeNull();
+
+  // Async resolve from an older dialog must not close a newer dialog opened afterward.
+  let resolveStale!: (value: true) => void;
+  openTarget.mockImplementationOnce(() => new Promise<true>(resolve => { resolveStale = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: "查看导入的文件" }));
+  fireEvent.click(screen.getByRole("link", { name: "C:/target/CLAUDE.md" }));
+  fireEvent.click(screen.getByRole("button", { name: "确定" }));
+  fireEvent.click(await screen.findByRole("button", { name: "查看导入的文件" }));
+  await act(async () => { resolveStale(true); });
+  expect(screen.getByRole("dialog", { name: "已导入外部智能体配置" })).toBeTruthy();
+  expect(useAppStore.getState().settingsOpen).toBe(true);
+});
+
+it("navigates to real targets from successful import history items and renders no actions for failed/skipped items", async () => {
+  const { consumePendingIntegrationSearch } = await import("../lib/settings-navigation");
+  const requestConversationSwitch = vi.fn();
+  useAppStore.setState({ settingsOpen: true, settingsTab: "import", requestConversationSwitch, draft: "Keep draft" });
+  const historyItems = [
+    { ...item("chat-ok", "sessions", true, "C:/project"), title: "Imported Cursor Chat", status: "success", message: "Imported 3 messages", conversation_id: "conv-imported-1" },
+    { ...item("chat-missing-id", "sessions", true, "C:/project"), title: "Session without ID", status: "success", message: "Missing id" },
+    { ...item("chat-skip", "sessions", true, "C:/project"), title: "Edited Chat", status: "skipped", message: "Local changes preserved" },
+    { ...item("skill-ok", "skills"), title: "r30-cursor", target_path: "C:/cfg/skills/r30-cursor", status: "success", message: "" },
+    { ...item("mcp-ok", "mcp"), title: "docs-server", target_path: "C:/cfg/.mcp.json", status: "success", message: "Imported MCP" },
+    { ...item("plugin-ok", "plugins"), title: "demo-plugin", target_path: "C:/ext/demo-plugin", status: "success", message: "Imported plugin", plugin_id: "demo-plugin@external-claude" },
+    { ...item("cmd-ok", "commands"), title: "r30.md", target_path: "C:/cfg/commands/r30.md", status: "success", message: "" },
+    { ...item("cmd-err", "commands"), title: "broken.md", target_path: "C:/cfg/commands/broken.md", status: "error", message: "Write failed" },
+    { ...item("hook-ok", "hooks"), title: "PreToolUse", target_path: "C:/cfg/settings.json", status: "success", message: "Imported disabled" },
+  ];
+  const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation(async (input, init) => {
+    const response = await baseFetch(input, init);
+    if (new URL(String(input)).pathname === "/api/settings/import" && (!init?.method || init.method === "GET")) {
+      const payload = await response.json();
+      payload.history = [{ id: "hist-1", completed_at: "2026-11-26T00:00:00Z", automatic: false, workspace_root: "C:/project", results: historyItems }];
+      return Response.json(payload);
+    }
+    return response;
+  });
+
+  render(<ImportSettingsTab />);
+  await screen.findByText("导入历史");
+  const historyRegion = screen.getByText("导入历史").closest("section")!;
+  const items = historyRegion.querySelectorAll(".settings-import-history-item");
+  expect(items).toHaveLength(9);
+
+  // Skipped, missing-id, and failed items must have zero action buttons.
+  const noActionTitles = ["Session without ID", "Edited Chat", "broken.md"];
+  for (const label of noActionTitles) {
+    const entry = Array.from(items).find(el => el.textContent?.includes(label)) as HTMLElement;
+    expect(within(entry).queryByRole("button")).toBeNull();
+  }
+
+  fireEvent.click(within(historyRegion).getByRole("button", { name: "打开 Imported Cursor Chat" }));
+  expect(requestConversationSwitch).toHaveBeenCalledExactlyOnceWith("conv-imported-1");
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, draft: "Keep draft" });
+
+  useAppStore.setState({ settingsOpen: true, settingsTab: "import" });
+  fireEvent.click(within(historyRegion).getByRole("button", { name: "打开 r30-cursor" }));
+  expect(useAppStore.getState().settingsTab).toBe("skills");
+  expect(consumePendingIntegrationSearch()).toBe("r30-cursor");
+
+  fireEvent.click(within(historyRegion).getByRole("button", { name: "打开 docs-server" }));
+  expect(useAppStore.getState().settingsTab).toBe("connectors");
+  expect(consumePendingIntegrationSearch()).toBe("docs-server");
+
+  fireEvent.click(within(historyRegion).getByRole("button", { name: "打开 demo-plugin" }));
+  expect(useAppStore.getState().settingsTab).toBe("plugins");
+  expect(consumePendingIntegrationSearch()).toBe("demo-plugin@external-claude");
+
+  fireEvent.click(within(historyRegion).getByRole("button", { name: "打开 Hook 设置" }));
+  expect(useAppStore.getState().settingsTab).toBe("hooks");
+
+  fireEvent.click(within(historyRegion).getByRole("button", { name: "打开 r30.md" }));
+  await waitFor(() => expect(openTarget).toHaveBeenCalledWith({
+    kind: "import-item", importId: "hist-1", itemId: "cmd-ok", workspaceRoot: "C:/project",
+  }));
+});

@@ -52,12 +52,20 @@
 .mc-diff-file-loading { padding: 16px 12px; color: var(--text-muted); font-size: var(--text-sm); }
 .mc-diff-git-layout { position: relative; height: 100%; min-height: 0; }
 .mc-diff-git-sections { padding-bottom: 64px; }
-.mc-diff-git-actions { position: absolute; z-index: 2; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; align-items: center;
+.mc-diff-git-actions { position: absolute; z-index: 30; bottom: 20px; left: 50%; transform: translateX(-50%); display: flex; gap: 8px; align-items: center;
   max-width: calc(100% - 16px); padding: 4px; border: 1px solid var(--border-subtle); border-radius: 999px; background: var(--surface-raised); box-shadow: var(--shadow-soft); }
+.mc-diff-git-layout[data-expanded="true"] .mc-diff-git-actions { z-index: 40; bottom: min(calc(var(--right-panel-composer-overlay-height, 0px) + 8px), calc(100% - 48px)); }
+.mc-diff-git-layout[data-expanded="true"] .mc-diff-git-sections { padding-bottom: calc(var(--right-panel-composer-overlay-height, 0px) + 68px); }
 .mc-diff-git-actions > button { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 5px 8px; border: 0; border-radius: 999px;
   background: transparent; color: var(--text-secondary); font: inherit; cursor: pointer; white-space: nowrap; }
 .mc-diff-git-actions > button:hover { background: var(--surface-hover); }
 .mc-diff-git-actions > button:disabled { opacity: .45; cursor: default; }
+.mc-diff-conflict-badge { display: inline-flex; align-items: center; padding: 2px 6px; border-radius: 999px;
+  background: color-mix(in oklch, var(--state-danger, #d9534f) 14%, transparent); color: var(--state-danger, #d9534f);
+  font-size: var(--text-xxs); font-weight: var(--fw-medium, 500); white-space: nowrap; }
+.mc-diff-conflict-banner { margin: 8px 8px 4px; padding: 8px 10px; border: 1px solid color-mix(in oklch, var(--state-danger, #d9534f) 32%, transparent);
+  border-radius: 6px; background: color-mix(in oklch, var(--state-danger, #d9534f) 8%, transparent);
+  color: var(--state-danger, #d9534f); font-size: var(--text-xs); line-height: 1.4; }
 .mc-diff-show-more { margin: 8px; padding: 5px 8px; border: 0; border-radius: 5px; background: var(--surface-soft); color: var(--text-secondary); font: inherit; font-size: var(--text-xs); cursor: pointer; }
 @media (prefers-reduced-motion: reduce) {
   html:not([data-reduced-motion="false"]) .mc-diff-file-section-body, html:not([data-reduced-motion="false"]) .mc-diff-file-disclosure { transition: none; }
@@ -164,6 +172,14 @@ html[data-diff-marker-style="symbols"] .mc-diff-code-row .mc-diff-code-content {
 .mc-diff-context-actions > button { display: inline-flex; align-items: center; justify-content: center; }
 .mc-diff-context-divider:hover .mc-diff-context-actions,
 .mc-diff-context-divider:focus-within .mc-diff-context-actions { opacity: 1; }
+.mc-diff-hunk-action-bar { align-items: center; justify-content: space-between; flex-wrap: nowrap; }
+.mc-diff-hunk-range { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--editor-font-family); }
+.mc-diff-hunk-actions { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; margin-inline-start: auto; }
+.mc-diff-hunk-action-btn { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px; border: 1px solid var(--border-subtle);
+  border-radius: 5px; background: var(--surface-base); color: var(--text-secondary); font-family: var(--font-ui); font-size: var(--text-xxs); cursor: pointer; white-space: nowrap; }
+.mc-diff-hunk-action-btn:hover { background: var(--surface-hover); color: var(--text-primary); }
+.mc-diff-hunk-action-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.mc-diff-hunk-action-btn:disabled { opacity: .45; cursor: default; }
 .mc-diff-content-error { display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 8px 12px; color: var(--text-muted); font-size: var(--text-sm); }
 .mc-diff-content-error > button { border: 0; background: transparent; color: inherit; font: inherit; cursor: pointer; }

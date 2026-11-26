@@ -18,6 +18,8 @@ import { SkillsMarketplace } from "./SkillsMarketplace";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { openSettings } from "../lib/settings-navigation";
+import { navigatePageHistory, usePageHistory } from "../lib/page-navigation";
+import { useSettingsHostStore } from "../hooks/useSettingsHost";
 import { LanguageProvider } from "../i18n";
 import type { ComputerUseSettingsSnapshot } from "../protocol/computer-use-settings";
 import { handleCommandCatalogEvent } from "../chat/commandCatalogEvents";
@@ -33,7 +35,7 @@ const settingsSidebarPointer = (target: Element | Window, type: string, clientX:
 let removeThemeTokens: () => void;
 beforeEach(() => { removeThemeTokens = installAppThemeTokens(); });
 afterEach(() => removeThemeTokens());
-const desktopPreferences = vi.hoisted(() => ({ value: null as Record<string, unknown> | null }));
+const desktopPreferences = vi.hoisted(() => ({ value: null as Record<string, unknown> | null, update: vi.fn() }));
 const pluginsFeature = vi.hoisted(() => ({ enabled: true as boolean | undefined }));
 const appshotsNative = vi.hoisted(() => ({ api: null as Pick<AppshotsComposerApi, "get" | "onStateChanged"> | null }));
 const memoryFixture = vi.hoisted(() => ({ value: { feature_enabled: true, memories: { generate_memories: true, use_memories: true, disable_on_external_context: false }, path: "/config/settings.json", feature_locked: false, locked_fields: [] as string[] }, calls: [] as Array<{ url: string; body: Record<string, boolean> }> }));
@@ -46,7 +48,7 @@ vi.mock("../hooks/useWebSocket", () => ({
     return () => { websocketSubscribers.delete(handler); };
   },
 }));
-vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: desktopPreferences.value, error: "", update: vi.fn() }) }));
+vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: desktopPreferences.value, error: "", update: desktopPreferences.update }) }));
 vi.mock("../hooks/useDesktopPreferenceTargets", () => ({ useDesktopPreferenceTargets: () => ({ targets: { fileOpenTargets: [], terminalShellTargets: [] }, error: "" }) }));
 vi.mock("../hooks/usePluginsFeature", () => ({ usePluginsFeature: () => ({ enabled: pluginsFeature.enabled, locked: false, error: "" }), setPluginsFeatureEnabled: vi.fn() }));
 
@@ -68,6 +70,27 @@ const embeddedBrowserSetSettingsMock = vi.fn(async (payload: EmbeddedBrowserSett
 const awaitCommandResultMock = vi.fn(async (command: { type: string }) => ({ type: "command.result", command: command.type, level: "info", message: "", data: {} }));
 const skillsSettingsRequest = vi.fn();
 const licensesRequest = vi.fn(async () => "MIT license fixture");
+const defaultAgentConfigSnapshot = {
+  path: "C:/settings.json",
+  approval_policy: "on-request",
+  sandbox_mode: "read-only",
+  network_access: false,
+  web_search: "cached",
+  model_verbosity: "medium",
+  model_reasoning_summary: "auto",
+  effective: { approval_policy: "on-request", sandbox_mode: "read-only", network_access: false, web_search: "cached", model_verbosity: "medium", model_reasoning_summary: "auto" },
+  origins: {},
+  warnings: [],
+  requirements: { allow_appshots: true },
+  default_scope_id: "user",
+  scopes: [{ id: "user", kind: "user", path: "C:/settings.json", workspace_root: null, disabled_reason: null, version: "v1", readonly: false, values: {}, source: { type: "user", display: "User" } }],
+};
+const windowControlsMock = {
+  listFontFamilies: async () => null,
+  getAppearance: async () => ({ supportsTranslucency: false, opaque: true, theme: "dark" }),
+  onAppearanceChanged: () => () => {},
+  setAppearance: async () => ({ supportsTranslucency: false, opaque: true, theme: "dark" }),
+};
 
 vi.mock("../protocol/api", () => ({
   apiBase: () => "http://test.local",
@@ -100,8 +123,8 @@ vi.mock("../protocol/ws-outbox", () => ({
 vi.mock("../desktop/runtime", () => ({
   runtime: () => undefined,
   desktop: () => appshotsNative.api
-    ? { platformInfo: { platform: "darwin" }, preferences: { getOpenSourceLicenses: licensesRequest }, appshots: appshotsNative.api }
-    : desktopModeMock() ? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest } } : null,
+    ? { platformInfo: { platform: "darwin" }, preferences: { getOpenSourceLicenses: licensesRequest }, windowControls: windowControlsMock, appshots: appshotsNative.api }
+    : desktopModeMock() ? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest }, windowControls: windowControlsMock } : null,
   embeddedBrowserGetSettings: vi.fn(async () => embeddedBrowserSettings()),
   browserHistorySearch: vi.fn(async () => []),
   browserHistoryRemove: vi.fn(async () => true),
@@ -130,7 +153,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
       if (path === "/api/plugins") return new Response(JSON.stringify({ plugins: [] }), { status: 200 });
       if (path === "/api/plugins/marketplaces") return new Response(JSON.stringify({ marketplaces: [] }), { status: 200 });
       if (path === "/api/settings/computer-use") return new Response(JSON.stringify(computerUseFixture.data), { status: 200 });
-      if (path === "/api/settings/agent-config") return Response.json({ requirements: { allow_appshots: true } });
+      if (path === "/api/settings/agent-config") return Response.json(defaultAgentConfigSnapshot);
       if (path === "/api/settings/import/detect") return Response.json({ detection_id: "empty-general", items: [], issues: [] });
       if (path === "/api/settings/import") return Response.json({ providers: [], history: [], sync: { enabled: false, item_types: [] }, connected_provider_ids: [], item_types: [], running_import: null });
       throw new Error(`Unexpected settings fixture request: ${input}`);
@@ -739,7 +762,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
 
     render(<SettingsCenter />);
     fireEvent.click(screen.getByRole("button", { name: "个性化" }));
-    fireEvent.click(await screen.findByRole("button", { name: "编辑所选主机指令" }));
+    fireEvent.click(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" }));
 
     const editor = await screen.findByRole("textbox", { name: "自定义指令" }) as HTMLTextAreaElement;
     expect(editor.value).toBe("复用现有结构");
@@ -752,7 +775,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
       expect(put).toBeTruthy();
       expect(JSON.parse(String(put?.[1]?.body)).instructions).toBe("复用现有结构\n统一运行测试");
     });
-    expect(await screen.findByRole("button", { name: "编辑所选主机指令" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" })).toBeTruthy();
     expect(screen.queryByRole("textbox", { name: "自定义指令" })).toBeNull();
   });
 
@@ -794,7 +817,8 @@ describe("SettingsCenter reasoning effort visibility", () => {
     render(<SettingsCenter />);
     const navigation = screen.getByRole("navigation", { name: "设置分类" });
     const labels = within(navigation).getAllByRole("button").map(button => button.textContent);
-    expect(labels.slice(0, 3)).toEqual(["常规", "导入", "外观"]);
+    expect(labels.slice(0, 3)).toEqual(["常规", "外观", "通知"]);
+    expect(labels).toContain("导入");
     expect(labels).toEqual(expect.arrayContaining(["已归档的聊天", "迷你界面和智能伙伴", "键盘快捷键", "Worktrees"]));
     expect(labels).not.toContain("已归档聊天");
     expect(labels).not.toContain("Mini 与宠物");
@@ -1607,7 +1631,7 @@ describe("SettingsCenter reasoning effort visibility", () => {
     fetchLLMSettingsMock.mockClear();
     useAppStore.setState({ settingsTab: "config", availableModelOptions: [], draft: "Retained current conversation input" });
     render(<SettingsCenter />);
-    await screen.findByRole("button", { name: "配置作用域，当前：用户配置" });
+    await screen.findByRole("button", { name: "配置范围，当前：用户配置" });
     expect(fetchLLMSettingsMock).not.toHaveBeenCalled();
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/settings/feature-flags"))).toBe(false);
     expect(screen.queryByRole("button", { name: "编辑 DeepSeek" })).toBeNull();
@@ -3069,5 +3093,370 @@ describe("SettingsCenter search IME Escape and narrow layout", () => {
 
     fireEvent.change(searchbox, { target: { value: "" } });
     expect(nav.getAttribute("data-search-active")).toBeNull();
+  });
+
+  it("applies integrationSearch when openSettings navigates to plugins and clears pending search afterward", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.includes("/api/plugins/marketplaces")) return Response.json({ marketplaces: [] });
+      if (url.includes("/api/plugins")) {
+        return Response.json({
+          plugins_enabled: true,
+          plugins: [
+            { id: "target@external-claude", name: "Target", description: "Imported plugin", path: "/p/target", enabled: true },
+            { id: "other@external-claude", name: "Other", description: "Other plugin", path: "/p/other", enabled: true },
+          ],
+        });
+      }
+      return Response.json({});
+    });
+    try {
+      act(() => { useAppStore.setState({ settingsOpen: true, settingsTab: "import" }); });
+      render(<SettingsCenter />);
+      act(() => { openSettings("plugins", { integrationSearch: "target@external-claude" }); });
+
+      const searchInput = await screen.findByRole("textbox", { name: "搜索插件" }) as HTMLInputElement;
+      expect(searchInput.value).toBe("target@external-claude");
+      await waitFor(() => expect(screen.getByText("Target")).toBeTruthy());
+      expect(screen.queryByText("Other")).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "清除搜索" }));
+      expect(searchInput.value).toBe("");
+      await waitFor(() => expect(screen.getByText("Other")).toBeTruthy());
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+});
+
+function SettingsPageHistoryBridge() {
+  usePageHistory();
+  return null;
+}
+
+describe("Batch 61 settings nav groups, notifications, search catalog, code navigation, and agent editor entry", () => {
+  beforeEach(() => {
+    cleanup();
+    desktopModeMock.mockReturnValue(true);
+    desktopPreferences.update.mockReset().mockResolvedValue(undefined);
+    desktopPreferences.value = {
+      defaultTaskDirectory: "C:/tasks", fileOpenTarget: "system", terminalShell: "shell", localeOverride: "zh-CN",
+      confirmBeforeClose: "keyboardOnly", showFullAccess: false, showBottomPanel: true, autoArchiveAfterDays: 7,
+      localHistoryCompression: false, turnCompletionNotifications: "onlyWhenUnfocused", permissionNotifications: true,
+      questionNotifications: true, notificationSound: "default", preventSleepWhileRunning: false, composerPlainTextMode: false,
+      defaultWorkspaceFullView: false, popoutWindowShortcut: null, popoutWindowProjectlessDefault: false, confettiEnabled: false,
+      urlOpenTarget: "external-browser", localUrlOpenTarget: "in-app-browser", showFullUrl: false, annotationScreenshotsMode: "always",
+    };
+    pluginsFeature.enabled = true;
+    computerUseFixture.data = null;
+    appshotsNative.api = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://test.local");
+      if (url.pathname === "/api/plugins") return Response.json({ plugins: [] });
+      if (url.pathname === "/api/plugins/marketplaces") return Response.json({ marketplaces: [] });
+      if (url.pathname === "/api/settings/computer-use") return Response.json(null);
+      if (url.pathname === "/api/settings/agent-config") return Response.json(defaultAgentConfigSnapshot);
+      if (url.pathname === "/api/settings/import/detect") return Response.json({ detection_id: "empty", items: [], issues: [] });
+      if (url.pathname === "/api/settings/import") return Response.json({ providers: [], history: [], sync: { enabled: false, item_types: [] }, connected_provider_ids: [], item_types: [], running_import: null });
+      if (url.pathname === "/api/settings/code-navigation") return Response.json({ host_id: "local", enabled: true, projects: [], languages: [], servers: [] });
+      throw new Error(`Unexpected fetch: ${url.pathname}`);
+    }));
+    useSettingsHostStore.setState({ selectedHostId: "local", hosts: [{ id: "local", displayName: "Local", kind: "local" }], error: "" });
+    useAppStore.setState({
+      settingsOpen: true,
+      settingsTab: "general",
+      agentEditorOpen: false,
+      workingDirectory: "/workspace/alpha",
+      runtimeCapabilities: { feature_flags: { agent_editor: { enabled: true, source: "default" } } },
+      draft: "Keep settings parity draft",
+      pageNavigation: { activeRoot: "home", roots: { home: { entries: [{ kind: "settings", tab: "general", browserSection: "general" }], index: 0 } }, areas: {}, pending: null },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    useAppStore.setState({ settingsOpen: false, settingsTab: "general", agentEditorOpen: false });
+  });
+
+  it("matches Codex App and Data & Privacy sidebar groups and standalone Notifications page with history", async () => {
+    render(<><SettingsPageHistoryBridge /><SettingsCenter /></>);
+    const nav = screen.getByRole("navigation", { name: "设置分类" });
+    const groupNodes = Array.from(nav.querySelectorAll(".settings-nav-group"));
+    expect(groupNodes.map((node) => node.querySelector(".settings-nav-group-label")?.textContent)).toEqual([
+      "应用", "数据与隐私", "集成", "编码",
+    ]);
+    expect(Array.from(groupNodes[0].querySelectorAll("button[data-settings-panel]")).map((b) => b.dataset.settingsPanel)).toEqual([
+      "general", "appearance", "notifications", "voice", "config", "personalization", "pets", "shortcuts",
+    ]);
+    expect(Array.from(groupNodes[1].querySelectorAll("button[data-settings-panel]")).map((b) => b.dataset.settingsPanel)).toEqual([
+      "import", "archived", "storage",
+    ]);
+    expect(Array.from(groupNodes[3].querySelectorAll("button[data-settings-panel]")).map((b) => b.dataset.settingsPanel)).toEqual([
+      "hooks", "connections", "codeReview", "workspaceGit", "advanced", "worktrees",
+    ]);
+
+    // GeneralTab no longer embeds Notification switches/selects
+    expect(screen.queryByRole("switch", { name: "启用权限通知" })).toBeNull();
+
+    // Navigate to dedicated Notifications page
+    fireEvent.click(within(nav).getByRole("button", { name: "通知", exact: true }));
+    expect(useAppStore.getState().settingsTab).toBe("notifications");
+    expect(await screen.findByRole("button", { name: "轮次完成通知，当前：仅在应用未聚焦时" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "启用权限通知" })).toBeTruthy();
+    expect(screen.getByRole("switch", { name: "启用问题通知" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "通知提示音，当前：默认" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("switch", { name: "启用权限通知" }));
+    expect(desktopPreferences.update).toHaveBeenCalledExactlyOnceWith({ permissionNotifications: false });
+
+    // Forward/back navigation restores notifications tab
+    act(() => navigatePageHistory(-1));
+    await waitFor(() => expect(useAppStore.getState().settingsTab).toBe("general"));
+    act(() => navigatePageHistory(1));
+    await waitFor(() => expect(useAppStore.getState().settingsTab).toBe("notifications"));
+    expect(useAppStore.getState().draft).toBe("Keep settings parity draft");
+  });
+
+  it("finds all 8 parity search queries (plus web search and code navigation) and hides gated options", async () => {
+    const view = render(<SettingsCenter />);
+    const search = screen.getByRole("searchbox", { name: "搜索设置" });
+    const nav = screen.getByRole("navigation", { name: "设置分类" });
+
+    // Query -> expected [buttonName, expectedTab, expectedFocusSelectorOrLabel]
+    const queries = [
+      ["通知", "轮次完成通知, 通知", "notifications"],
+      ["通知提示音", "通知提示音, 通知", "notifications"],
+      ["轮次完成通知", "轮次完成通知, 通知", "notifications"],
+      ["关闭窗口前确认", "关闭窗口前确认, 常规", "general"],
+      ["自动归档不活跃的聊天", "自动归档不活跃的聊天, 常规", "general"],
+      ["网页搜索", "网页搜索, 配置", "config"],
+      ["语言", "语言, 常规", "general"],
+      ["界面字号", "界面字号, 外观", "appearance"],
+      ["启用代码导航", "启用代码导航, 代码审查", "codeReview"],
+    ] as const;
+
+    for (const [query, resultName, expectedTab] of queries) {
+      fireEvent.change(search, { target: { value: query } });
+      const resultButton = within(nav).getByRole("button", { name: resultName, exact: true });
+      fireEvent.click(resultButton);
+      expect(useAppStore.getState().settingsTab).toBe(expectedTab);
+    }
+
+    // Platform gate (linux mock) hides darwin/win32 only entries; bottomPanel gate hides defaultTerminalLocation when off
+    fireEvent.change(search, { target: { value: "在菜单栏中显示" } });
+    expect(within(nav).queryByRole("button", { name: /在菜单栏中显示/ })).toBeNull();
+    desktopPreferences.value = { ...desktopPreferences.value!, showBottomPanel: false };
+    act(() => { useAppStore.setState({ runtimeCapabilities: { feature_flags: { agent_editor: { enabled: false, source: "settings" } } } }); });
+    view.rerender(<SettingsCenter />);
+    fireEvent.change(search, { target: { value: "默认终端位置" } });
+    expect(within(nav).queryByRole("button", { name: /默认终端位置/ })).toBeNull();
+    fireEvent.change(search, { target: { value: "智能体编辑器" } });
+    expect(within(nav).queryByRole("button", { name: /智能体编辑器/ })).toBeNull();
+
+    // ConfigTab & search entry for AgentEditor when enabled
+    act(() => { useAppStore.setState({ runtimeCapabilities: { feature_flags: { agent_editor: { enabled: true, source: "default" } } } }); });
+    view.rerender(<SettingsCenter />);
+    fireEvent.change(search, { target: { value: "智能体编辑器" } });
+    fireEvent.click(within(nav).getByRole("button", { name: "智能体编辑器, 配置", exact: true }));
+    expect(useAppStore.getState().settingsTab).toBe("config");
+    const openBtn = await screen.findByRole("button", { name: "打开智能体编辑器" });
+    fireEvent.click(openBtn);
+    expect(useAppStore.getState().agentEditorOpen).toBe(true);
+  });
+
+  it("manages Code Navigation globals, per-project, per-language, installed servers, rollback, retry, and host isolation", async () => {
+    const dispatchedEvents: unknown[] = [];
+    const onChanged = (e: Event) => dispatchedEvents.push((e as CustomEvent).detail);
+    window.addEventListener("code-navigation:settings-changed", onChanged);
+
+    let failFirstLoad = true;
+    let failNextSave = false;
+    const snapshots: Record<string, {
+      host_id: string;
+      enabled: boolean;
+      projects: Array<{ key: string; label: string; path: string; enabled: boolean; is_current?: boolean }>;
+      languages: Array<{ id: "python" | "yaml" | "c" | "cpp"; label: string; server_id: "pyright" | "yaml-language-server" | "clangd"; server_name: string; enabled: boolean }>;
+      servers: Array<{ id: "pyright" | "yaml-language-server" | "clangd"; name: string; languages: string[]; version: string; installed: boolean; status: "running" | "installed" | "not_installed"; running_count: number; path: string | null; can_remove: boolean }>;
+    }> = {
+      local: {
+        host_id: "local",
+        enabled: true,
+        projects: [{ key: "/workspace/alpha", label: "Alpha", path: "/workspace/alpha", enabled: true, is_current: true }],
+        languages: [
+          { id: "python", label: "Python", server_id: "pyright", server_name: "Pyright", enabled: true },
+          { id: "yaml", label: "YAML", server_id: "yaml-language-server", server_name: "YAML Language Server", enabled: true },
+        ],
+        servers: [
+          { id: "pyright", name: "Pyright", languages: ["Python"], version: "1.1.407", installed: true, status: "running", running_count: 1, path: "/lsp/pyright", can_remove: false },
+        ],
+      },
+      remote: {
+        host_id: "remote",
+        enabled: false,
+        projects: [{ key: "ssh://remote/repo", label: "RemoteRepo", path: "ssh://remote/repo", enabled: false, is_current: true }],
+        languages: [{ id: "python", label: "Python", server_id: "pyright", server_name: "Pyright", enabled: true }],
+        servers: [],
+      },
+    };
+
+    const cloneSnap = (h: string) => structuredClone(snapshots[h] ?? snapshots.local);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), "http://test.local");
+      if (url.pathname === "/api/plugins") return Response.json({ plugins: [] });
+      if (url.pathname === "/api/plugins/marketplaces") return Response.json({ marketplaces: [] });
+      if (url.pathname === "/api/settings/computer-use") return Response.json(null);
+      if (url.pathname === "/api/settings/agent-config") return Response.json(defaultAgentConfigSnapshot);
+      if (url.pathname === "/api/settings/import/detect") return Response.json({ detection_id: "empty", items: [], issues: [] });
+      if (url.pathname === "/api/settings/import") return Response.json({ providers: [], history: [], sync: { enabled: false, item_types: [] }, connected_provider_ids: [], item_types: [], running_import: null });
+      if (url.pathname === "/api/settings/code-navigation" && (!init?.method || init.method === "GET")) {
+        const hostId = url.searchParams.get("host_id") || "local";
+        if (hostId === "local" && failFirstLoad) {
+          failFirstLoad = false;
+          return new Response(JSON.stringify({ detail: "Backend unavailable" }), { status: 503 });
+        }
+        return Response.json(cloneSnap(hostId));
+      }
+      if (url.pathname === "/api/settings/code-navigation" && init?.method === "PUT") {
+        if (failNextSave) {
+          failNextSave = false;
+          return new Response(JSON.stringify({ detail: "Disk read-only" }), { status: 500 });
+        }
+        const body = JSON.parse(String(init.body));
+        const h = body.host_id || "local";
+        const snap = snapshots[h];
+        if (body.enabled !== undefined) snap.enabled = body.enabled;
+        if (body.project) {
+          const p = snap.projects.find((item) => item.key === body.project.key);
+          if (p) p.enabled = body.project.enabled;
+        }
+        if (body.language) {
+          const l = snap.languages.find((item) => item.id === body.language.id);
+          if (l) l.enabled = body.language.enabled;
+        }
+        return Response.json(cloneSnap(h));
+      }
+      if (url.pathname === "/api/settings/code-navigation/servers/stop" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body));
+        const snap = snapshots[body.host_id || "local"];
+        const srv = snap.servers.find((s) => s.id === body.server_id);
+        if (srv) { srv.status = "installed"; srv.running_count = 0; }
+        return Response.json(cloneSnap(body.host_id || "local"));
+      }
+      throw new Error(`Unexpected fetch: ${url.pathname}`);
+    }));
+
+    try {
+      act(() => { useAppStore.setState({ settingsTab: "codeReview" }); });
+      render(<SettingsCenter />);
+
+      // Initial failure supports Retry
+      expect(await screen.findByText(/Backend unavailable/)).toBeTruthy();
+      fireEvent.click(screen.getAllByRole("button", { name: "重试" })[0]);
+
+      const globalSwitch = await screen.findByRole("switch", { name: "启用代码导航" });
+      await waitFor(() => expect(globalSwitch.getAttribute("aria-checked")).toBe("true"));
+      expect(await screen.findByText("Pyright@1.1.407")).toBeTruthy();
+
+      // Save failure rolls back state and surfaces alert
+      failNextSave = true;
+      fireEvent.click(screen.getByRole("switch", { name: "为 Python 启用代码导航" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("Disk read-only");
+      expect(screen.getByRole("switch", { name: "为 Python 启用代码导航" }).getAttribute("aria-checked")).toBe("true");
+      expect(dispatchedEvents).toHaveLength(0);
+
+      // Successful project toggle + server stop + global toggle notify editor client
+      fireEvent.click(screen.getByRole("switch", { name: "为 Alpha 启用代码导航" }));
+      await waitFor(() => expect(screen.getByRole("switch", { name: "为 Alpha 启用代码导航" }).getAttribute("aria-checked")).toBe("false"));
+      expect(dispatchedEvents).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "停止 Pyright" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "停止 Pyright" })).toBeNull());
+      expect(screen.getByText(/Python · 已安装/)).toBeTruthy();
+
+      // Host switching keeps local and remote snapshots completely separate
+      act(() => {
+        useSettingsHostStore.setState({
+          selectedHostId: "remote",
+          hosts: [{ id: "local", displayName: "Local", kind: "local" }, { id: "remote", displayName: "Remote", kind: "ssh" }],
+        });
+      });
+      await waitFor(() => expect(screen.getByRole("switch", { name: "启用代码导航" }).getAttribute("aria-checked")).toBe("false"));
+      expect(screen.getByText("RemoteRepo")).toBeTruthy();
+      expect(screen.getByText("未安装任何语言服务器")).toBeTruthy();
+    } finally {
+      window.removeEventListener("code-navigation:settings-changed", onChanged);
+    }
+  });
+
+  it("renders native overview copy on Git and Worktrees pages and applies BSnr section header dividers consistently", async () => {
+    const existingFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/settings/git") {
+        return Response.json({ default_branch_prefix: "codex/", pull_request_merge_method: "merge", always_force_push: false, create_draft_pull_requests: false, commit_instructions: "", pull_request_instructions: "" });
+      }
+      if (path === "/api/settings/worktrees") {
+        return Response.json({ default_creation_preference: "ask", confirm_before_delete: true, worktree_root: "", default_worktree_root: "C:/worktrees", auto_cleanup_enabled: true, keep_count: 15, upstream_refresh_mode: "never" });
+      }
+      if (path === "/api/settings/worktrees/managed") return Response.json({ worktrees: [] });
+      if (path === "/api/settings/worktrees/repositories") return Response.json({ repositories: [] });
+      if (path === "/api/settings/voice") return Response.json({ enabled: true, hold_to_talk: false, microphone_device_id: "", hotkey: "", transcription_language: "", custom_vocabulary: [] });
+      if (path === "/api/voice/status") return Response.json({ available: false, reason: "unsupported" });
+      return existingFetch(input, init);
+    }));
+
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const style = document.createElement("style");
+    style.textContent = ["SettingsCenter.css", "PersonalizationTab.css", "ShortcutsTab.css", "WorktreesTab.css"].map(file => readFileSync(resolve(process.cwd(), "src.v2/overlays", file), "utf8")).join("\n");
+    document.head.appendChild(style);
+    try {
+      act(() => { useAppStore.setState({ settingsTab: "workspaceGit" }); });
+      const view = render(<SettingsCenter />);
+      const headingCopy = () => document.querySelector<HTMLElement>(".settings-page-heading-copy")!;
+      await waitFor(() => expect(headingCopy().querySelector("h1")?.textContent).toBe("Git"));
+      expect(headingCopy().querySelector("p")?.textContent).toBe("选择应用与你的 Git 代码仓库的交互方式");
+
+      act(() => openSettings("worktrees"));
+      await waitFor(() => expect(headingCopy().querySelector("h1")?.textContent).toBe("Worktrees"));
+      expect(headingCopy().querySelector("p")?.textContent).toBe("管理项目的独立工作副本");
+
+      view.rerender(<LanguageProvider locale="en-US"><SettingsCenter /></LanguageProvider>);
+      expect(headingCopy().querySelector("p")?.textContent).toBe("Manage separate working copies of your projects");
+      act(() => openSettings("workspaceGit"));
+      await waitFor(() => expect(headingCopy().querySelector("p")?.textContent).toBe("Choose how the app interacts with your Git repositories"));
+
+      view.rerender(<SettingsCenter />);
+      const borderFor = (el: HTMLElement) => Array.from(style.sheet!.cssRules)
+        .filter((rule): rule is CSSStyleRule => "selectorText" in rule && !rule.selectorText.includes("::") && Boolean(rule.style.getPropertyValue("border-bottom")))
+        .filter(rule => { try { return el.matches(rule.selectorText); } catch { return false; } })
+        .map(rule => rule.style.getPropertyValue("border-bottom"))
+        .at(-1);
+
+      act(() => openSettings("voice"));
+      await waitFor(() => expect(screen.getByRole("heading", { name: "常规" })).toBeTruthy());
+      const voiceHeader = document.querySelector<HTMLElement>('.settings-tab-pane[data-settings-tab="voice"] .settings-group > .settings-group-title')!;
+      expect(getComputedStyle(voiceHeader).minHeight).toBe("46px");
+      expect(getComputedStyle(voiceHeader).paddingBottom).toBe("6px");
+      expect(borderFor(voiceHeader)).toBe("1px solid var(--codex-border-default)");
+
+      act(() => openSettings("personalization"));
+      await waitFor(() => expect(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" })).toBeTruthy());
+      const personalizationPane = document.querySelector<HTMLElement>('.settings-tab-pane[data-settings-tab="personalization"]')!;
+      const memoryHeader = personalizationPane.querySelector<HTMLElement>(".personalization-memory-heading")!;
+      const customInstructionsHeader = personalizationPane.querySelector<HTMLElement>(".settings-section > .settings-section-heading")!;
+      expect(borderFor(memoryHeader)).toBe("1px solid var(--codex-border-default)");
+      expect(borderFor(customInstructionsHeader)).toBe("1px solid var(--codex-border-default)");
+      expect(borderFor(customInstructionsHeader.querySelector<HTMLElement>(".settings-section-title")!)).toBe("0px");
+
+      act(() => openSettings("shortcuts"));
+      await waitFor(() => expect(document.querySelector('.settings-tab-pane[data-settings-tab="shortcuts"] .settings-shortcut-search')).toBeTruthy());
+      const shortcutsSearchHeading = document.querySelector<HTMLElement>('.settings-tab-pane[data-settings-tab="shortcuts"] .settings-section-heading')!;
+      expect(borderFor(shortcutsSearchHeading)).toBeUndefined();
+    } finally {
+      style.remove();
+    }
   });
 });

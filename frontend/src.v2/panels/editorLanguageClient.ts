@@ -5,6 +5,7 @@ import { useAppStore } from "../stores";
 import { apiBase, authHeaders, fetchWithTimeout, errorMessageFromResponseText } from "../protocol/api";
 import { workspacePathWithin } from "../lib/workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
+import { CODE_NAVIGATION_SETTINGS_CHANGED_EVENT } from "../protocol/code-navigation-settings";
 
 type Position = { line: number; character: number };
 type Range = { start: Position; end: Position };
@@ -250,8 +251,8 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       monaco.languages.registerReferenceProvider(language, { async provideReferences(model, position, _context, token) { return asLocations(await request<Location[] | null>(model, "references", token, position)); } }),
       monaco.languages.registerRenameProvider(language, {
         async provideRenameEdits(model, position, newName, token) {
-          const result = await request<{ changes?: Record<string, TextEdit[]>; documentChanges?: Array<{ textDocument: { uri: string }; edits: TextEdit[] }> }>(model, "rename", token, position, { new_name: newName });
-          const changes = [...Object.entries(result.changes ?? {}), ...(result.documentChanges ?? []).map((doc) => [doc.textDocument.uri, doc.edits] as const)];
+          const result = await request<{ changes?: Record<string, TextEdit[]>; documentChanges?: Array<{ textDocument: { uri: string }; edits: TextEdit[] }> } | null>(model, "rename", token, position, { new_name: newName });
+          const changes = [...Object.entries(result?.changes ?? {}), ...(result?.documentChanges ?? []).map((doc) => [doc.textDocument.uri, doc.edits] as const)];
           // A rename may touch documents that are not open; load them into
           // tracked buffers so the bulk edit can apply and the user sees the result.
           const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
@@ -270,6 +271,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     );
   }
   const modelSubscriptions = new Map<Monaco.editor.ITextModel, () => void>();
+  const modelScanners = new Set<() => void>();
   const observe = (model: Monaco.editor.ITextModel) => {
     if (!serverLanguages.includes(model.getLanguageId()) || model.uri.scheme !== "file" || modelSubscriptions.has(model)) return;
     let timer: ReturnType<typeof setTimeout>;
@@ -297,11 +299,18 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       }, 500);
     };
     const change = model.onDidChangeContent(scan);
-    const dispose = () => { clearTimeout(timer); controller?.abort(); change.dispose(); modelSubscriptions.delete(model); };
+    const dispose = () => { clearTimeout(timer); controller?.abort(); change.dispose(); modelSubscriptions.delete(model); modelScanners.delete(scan); };
     modelSubscriptions.set(model, dispose);
+    modelScanners.add(scan);
     model.onWillDispose(dispose);
     scan();
   };
+  const onCodeNavigationChanged = () => {
+    modelScanners.forEach((scan) => scan());
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, onCodeNavigationChanged);
+  }
   monaco.editor.getModels().forEach(observe);
   disposables.push(monaco.editor.onDidCreateModel(observe), monaco.editor.onDidChangeModelLanguage(({ model }) => {
     const owner = languageOwners.get(monaco);
@@ -311,5 +320,14 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     monaco.editor.setModelMarkers(model, "minicode-language", []);
     observe(model);
   }));
-  return { dispose() { disposables.forEach((item) => item.dispose()); modelSubscriptions.forEach((dispose) => dispose()); } };
+  return {
+    dispose() {
+      if (typeof window !== "undefined") {
+        window.removeEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, onCodeNavigationChanged);
+      }
+      disposables.forEach((item) => item.dispose());
+      modelSubscriptions.forEach((dispose) => dispose());
+      modelScanners.clear();
+    },
+  };
 }

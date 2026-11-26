@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
+import { LanguageProvider } from "../i18n";
 import { WorkspaceSearchPanel } from "./WorkspaceSearchPanel";
 import { searchWorkspaceText } from "../protocol/workspace-search";
 import { applyWorkspaceBufferEdits } from "./applyWorkspaceBufferEdits";
@@ -79,5 +80,73 @@ describe("project search and selected replacement UI", () => {
     first.unmount();
     render(<WorkspaceSearchPanel />);
     expect(screen.getByRole("button", { name: "全词匹配" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  it("displays literal named-capture regex replacement help without HTML entities in Chinese and English and applies named-group replacements", async () => {
+    const unicodeContent = "😀中文 needle-一\r\nsecond needle-二\r\n";
+    useAppStore.setState({
+      workingDirectory: "/search-regex-help",
+      editorTabs: [{ id: "u1", path: "src/unicode.txt", content: unicodeContent, original: unicodeContent, contentHash: "h1", loading: false }],
+      activeTabPath: "src/unicode.txt",
+      activeEditorPath: "src/unicode.txt",
+    });
+    const view = render(<LanguageProvider locale="zh-CN"><WorkspaceSearchPanel /></LanguageProvider>);
+    fireEvent.click(screen.getByRole("button", { name: "正则表达式" }));
+    fireEvent.click(screen.getByText("替换", { selector: "summary" }));
+    const zhHelp = view.container.querySelector(".workspace-search-replace small")?.textContent ?? "";
+    expect(zhHelp).toBe("支持 $1、$&、$<名称> 和 \\n");
+    expect(zhHelp).not.toContain("&lt;");
+    expect(zhHelp).not.toContain("&gt;");
+
+    view.rerender(<LanguageProvider locale="en-US"><WorkspaceSearchPanel /></LanguageProvider>);
+    const enHelp = view.container.querySelector(".workspace-search-replace small")?.textContent ?? "";
+    expect(enHelp).toBe("Supports $1, $&, $<name>, and \\n");
+    expect(enHelp).not.toContain("&lt;");
+    expect(enHelp).not.toContain("&gt;");
+
+    // Switch back to zh-CN and follow the help syntax ($<name>-$1-\n) against real match captures
+    view.rerender(<LanguageProvider locale="zh-CN"><WorkspaceSearchPanel /></LanguageProvider>);
+    const firstStart = unicodeContent.indexOf("needle-一");
+    const firstWordStart = firstStart + "needle-".length;
+    const secondStart = unicodeContent.indexOf("needle-二");
+    const secondWordStart = secondStart + "needle-".length;
+    vi.mocked(searchWorkspaceText).mockResolvedValueOnce({
+      workspace_root: "/search-regex-help",
+      match_count: 2,
+      truncated: false,
+      issues: [],
+      files: [{
+        path: "src/unicode.txt",
+        content: unicodeContent,
+        original: unicodeContent,
+        content_hash: "h1",
+        size_bytes: unicodeContent.length,
+        read_only: false,
+        from_buffer: true,
+        matches: [
+          {
+            id: "u-m1", offset: firstStart, length: "needle-一".length, line: 1, column: 4, end_line: 1, end_column: 12,
+            snippet: "😀中文 needle-一",
+            groups: [{ offset: firstWordStart, length: 1 }],
+            named_groups: { word: { offset: firstWordStart, length: 1 } },
+          },
+          {
+            id: "u-m2", offset: secondStart, length: "needle-二".length, line: 2, column: 8, end_line: 2, end_column: 16,
+            snippet: "second needle-二",
+            groups: [{ offset: secondWordStart, length: 1 }],
+            named_groups: { word: { offset: secondWordStart, length: 1 } },
+          },
+        ],
+      }],
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索项目内容" }), { target: { value: "needle-(?P<word>.)" } });
+    fireEvent.click(screen.getByRole("button", { name: "搜索", exact: true }));
+    await screen.findByText(/已显示 2 处匹配/);
+    fireEvent.change(screen.getByRole("textbox", { name: "替换为" }), { target: { value: "$<word>-$1-\\n" } });
+    fireEvent.click(screen.getByRole("button", { name: /预览选中替换/ }));
+    await screen.findByRole("dialog", { name: "项目替换预览" });
+    fireEvent.click(screen.getByRole("button", { name: "应用到编辑缓冲区" }));
+    await waitFor(() => expect(applyWorkspaceBufferEdits).toHaveBeenCalledOnce());
+    expect(vi.mocked(applyWorkspaceBufferEdits).mock.calls[0][1][0].after).toBe("😀中文 一-一-\r\n\r\nsecond 二-二-\r\n\r\n");
   });
 });

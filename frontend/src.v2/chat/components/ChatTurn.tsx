@@ -36,6 +36,7 @@ import { AsyncUserMessage } from "./AsyncUserMessage";
 export const ChatTurn = memo(function ChatTurn({
   turn,
   defaultProcessExpanded,
+  allowCollapseBeforeFinal,
   isTranscriptMode = false,
   readOnly = isTranscriptMode,
   allowFileRevert = !readOnly,
@@ -46,6 +47,7 @@ export const ChatTurn = memo(function ChatTurn({
 }: {
   turn: ChatTurnState;
   defaultProcessExpanded?: boolean;
+  allowCollapseBeforeFinal?: boolean;
   isTranscriptMode?: boolean;
   readOnly?: boolean;
   allowFileRevert?: boolean;
@@ -111,6 +113,8 @@ export const ChatTurn = memo(function ChatTurn({
       turn={agentTurn}
       renderCell={renderCell}
       defaultProcessExpanded={defaultProcessExpanded}
+      allowCollapseBeforeFinal={allowCollapseBeforeFinal ?? isTranscriptMode}
+      foldOnCompleteOnly={isTranscriptMode}
       hasMoreHistory={hasMoreHistory}
       onLoadHistory={hasMoreHistory ? loadHistory : undefined}
       persistentContent={conversationId && turn.asyncMessages?.length ? <div className="agent-loop-persistent-apps">

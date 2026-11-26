@@ -40,21 +40,34 @@ function surface(searchActive: boolean) {
     <main ref={containerRef}><MessageList searchActive={searchActive} /></main></>;
 }
 
+const searchMarks = (root: ParentNode = document) => Array.from(root.querySelectorAll<HTMLElement>("mark[data-search-match]"));
+const activeSearchMarks = (root: ParentNode = document) => Array.from(root.querySelectorAll<HTMLElement>("mark[data-search-match][data-active]"));
+
 describe("loaded transcript search", () => {
-  it("moves native-menu matches through the actual search ranges and releases listeners on close", () => {
+  it("highlights all matches with marks, toggles active match on navigation, and unwraps cleanly on close", () => {
     const containerRef = createRef<HTMLDivElement>();
     const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
       <main ref={containerRef}><p>needle first</p><p>needle second</p><p>needle third</p></main></>);
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "needle" } });
-    expect(view.getByText("1/3")).toBeTruthy();
+    expect(view.getByText("1 个结果，共 3 个结果")).toBeTruthy();
+    expect(searchMarks(containerRef.current!).length).toBe(3);
+    expect(activeSearchMarks(containerRef.current!).map((m) => m.dataset.contentSearchMatchId)).toEqual(["0"]);
+
     fireEvent(window, new Event("chat:find-next"));
-    expect(view.getByText("2/3")).toBeTruthy();
-    expect(window.getSelection()?.getRangeAt(0).startContainer.parentElement?.textContent).toBe("needle second");
+    expect(view.getByText("2 个结果，共 3 个结果")).toBeTruthy();
+    expect(activeSearchMarks(containerRef.current!).map((m) => m.dataset.contentSearchMatchId)).toEqual(["1"]);
+    expect(activeSearchMarks(containerRef.current!)[0].closest("p")?.textContent).toBe("needle second");
+
     fireEvent(window, new Event("chat:find-previous"));
-    expect(view.getByText("1/3")).toBeTruthy();
+    expect(view.getByText("1 个结果，共 3 个结果")).toBeTruthy();
+    expect(activeSearchMarks(containerRef.current!).map((m) => m.dataset.contentSearchMatchId)).toEqual(["0"]);
+
+    const containerEl = containerRef.current!;
     view.unmount();
+    expect(searchMarks(containerEl).length).toBe(0);
+    expect(containerEl.textContent).toBe("needle firstneedle secondneedle third");
     fireEvent(window, new Event("chat:find-next"));
-    expect(window.getSelection()?.rangeCount).toBe(0);
+    expect(searchMarks(containerEl).length).toBe(0);
   });
   it("finds a folded command output during search and restores its disclosure preference afterward", async () => {
     const containerRef = createRef<HTMLDivElement>();
@@ -64,16 +77,20 @@ describe("loaded transcript search", () => {
     expect(view.queryByText("hidden-error-needle")).toBeNull();
     view.rerender(content(true));
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "hidden-error-needle" } });
-    await waitFor(() => expect(view.getByText("1/1")).toBeTruthy());
-    expect(window.getSelection()?.toString()).toBe("hidden-error-needle");
+    await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+    expect(activeSearchMarks(containerRef.current!).map((m) => m.textContent).join("")).toBe("hidden-error-needle");
     view.rerender(content(false));
     expect(view.queryByText("hidden-error-needle")).toBeNull();
   });
 
-  it("states the loaded-history boundary and offers the owner-scoped earlier page", () => {
+  it("hides the scope footer when complete and shows the loaded-history boundary only when paginated", () => {
     const load = vi.spyOn(historyPagination, "loadEarlierConversationMessages").mockResolvedValue(undefined);
-    useAppStore.setState({ conversationHistoryPages: { A: { beforeMessageId: "old", hasMore: true, loading: false } } });
     const view = render(surface(true));
+    expect(view.container.ownerDocument.querySelector(".chat-search-scope")).toBeNull();
+    act(() => {
+      useAppStore.setState({ conversationHistoryPages: { A: { beforeMessageId: "old", hasMore: true, loading: false } } });
+    });
+    expect(view.container.ownerDocument.querySelector(".chat-search-scope")).not.toBeNull();
     expect(view.getByText(/还有更早历史未检索/)).toBeTruthy();
     fireEvent.click(view.getByRole("button", { name: "载入更早历史继续搜索" }));
     expect(load).toHaveBeenCalledWith("A");
@@ -83,8 +100,8 @@ describe("loaded transcript search", () => {
     expect(document.querySelector('[data-turn="assistant-0"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="virtual-turn-list"]')).toBeNull();
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "historic-exact-needle" } });
-    await waitFor(() => expect(view.getByText("1/1")).toBeTruthy());
-    expect(window.getSelection()?.toString()).toBe("historic-exact-needle");
+    await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+    expect(activeSearchMarks().map((m) => m.textContent).join("")).toBe("historic-exact-needle");
     view.rerender(surface(false));
     expect(document.querySelector('[data-turn="assistant-0"]')).toBeNull();
     expect(view.queryByRole("button", { name: /显示更早的消息/ })).toBeNull();
@@ -93,7 +110,7 @@ describe("loaded transcript search", () => {
   it("recomputes the same query after actual streamed DOM text changes", async () => {
     const view = render(surface(true));
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "stream-exact-needle" } });
-    expect(view.getByText("无匹配项")).toBeTruthy();
+    expect(view.getByText("0 个结果")).toBeTruthy();
     act(() => {
       const messages = useAppStore.getState().messages.slice();
       messages[messages.length - 1] = { ...messages.at(-1)!, content: "stream-exact-needle",
@@ -101,8 +118,8 @@ describe("loaded transcript search", () => {
         blocks: [{ type: "text", itemId: "stream-tail", isStreaming: true, content: "stream-exact-needle" }] };
       useAppStore.setState({ messages, isStreaming: true });
     });
-    await waitFor(() => expect(view.getByText("1/1")).toBeTruthy());
-    expect(window.getSelection()?.toString()).toBe("stream-exact-needle");
+    await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+    expect(activeSearchMarks().map((m) => m.textContent).join("")).toBe("stream-exact-needle");
   });
 
   it("searches only its transcript ref, not composer or context text", () => {
@@ -110,19 +127,26 @@ describe("loaded transcript search", () => {
     const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
       <aside>not-a-transcript-needle</aside><main ref={containerRef}><p>actual transcript</p></main></>);
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "not-a-transcript-needle" } });
-    expect(view.getByText("无匹配项")).toBeTruthy();
+    expect(view.getByText("0 个结果")).toBeTruthy();
+    expect(searchMarks(document).length).toBe(0);
   });
 
-  it("uses original Unicode offsets and clears selection when the query is emptied", () => {
+  it("uses original Unicode offsets, restores adjacent full-node marks, and clears marks when emptied", () => {
     const containerRef = createRef<HTMLDivElement>();
     const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
-      <main ref={containerRef}><p>İx [literal]</p></main></>);
+      <main ref={containerRef}><p>İx [literal]</p><p data-testid="adjacent">qq</p></main></>);
     const input = view.getByLabelText("搜索对话内容");
     fireEvent.change(input, { target: { value: "x [literal]" } });
-    expect(view.getByText("1/1")).toBeTruthy();
-    expect(window.getSelection()?.toString()).toBe("x [literal]");
+    expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy();
+    expect(activeSearchMarks(containerRef.current!).map((m) => m.textContent).join("")).toBe("x [literal]");
+
+    fireEvent.change(input, { target: { value: "q" } });
+    expect(view.getByText("1 个结果，共 2 个结果")).toBeTruthy();
+    expect(searchMarks(view.getByTestId("adjacent")).length).toBe(2);
+
     fireEvent.change(input, { target: { value: "" } });
-    expect(window.getSelection()?.rangeCount).toBe(0);
+    expect(searchMarks(containerRef.current!).length).toBe(0);
+    expect(view.getByTestId("adjacent").textContent).toBe("qq");
     expect((view.getByRole("button", { name: "下一个匹配项" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
@@ -132,31 +156,44 @@ describe("loaded transcript search", () => {
       <main ref={containerRef}><p>join<strong>ed</strong></p><p>cat</p><p>alog</p></main></>);
     const input = view.getByLabelText("搜索对话内容");
     fireEvent.change(input, { target: { value: "joined" } });
-    expect(window.getSelection()?.toString()).toBe("joined");
+    expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy();
+    expect(activeSearchMarks(containerRef.current!).map((m) => m.textContent).join("")).toBe("joined");
     fireEvent.change(input, { target: { value: "catalog" } });
-    expect(view.getByText("无匹配项")).toBeTruthy();
+    expect(view.getByText("0 个结果")).toBeTruthy();
+    expect(searchMarks(containerRef.current!).length).toBe(0);
   });
 
-  it("retains the selected match without scrolling again during a streamed DOM update", async () => {
+  it("retains the selected match without scrolling again during a streamed DOM update and preserves manual text selection", async () => {
     const containerRef = createRef<HTMLDivElement>();
     const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
-      <main ref={containerRef}><p>needle first</p><p>needle second</p><p data-tail>stream tail</p></main></>);
+      <main ref={containerRef}><p>needle first</p><p>needle second</p><p data-tail>stream tail</p><p data-manual>manual anchor text</p></main></>);
+    const manualNode = view.container.querySelector("[data-manual]")!.firstChild!;
+    const manualRange = document.createRange();
+    manualRange.setStart(manualNode, 0);
+    manualRange.setEnd(manualNode, 6);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(manualRange);
+
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "needle" } });
     fireEvent.click(view.getByRole("button", { name: "下一个匹配项" }));
-    expect(view.getByText("2/2")).toBeTruthy();
-    const selectedNode = window.getSelection()?.getRangeAt(0).startContainer;
+    expect(view.getByText("2 个结果，共 2 个结果")).toBeTruthy();
+    expect(window.getSelection()?.toString()).toBe("manual");
+    expect(activeSearchMarks(containerRef.current!)[0].closest("p")?.textContent).toBe("needle second");
+
     const scroll = vi.mocked(HTMLElement.prototype.scrollIntoView);
     scroll.mockClear();
     await act(async () => { view.container.querySelector("[data-tail]")!.textContent = "stream tail grew"; });
-    await waitFor(() => expect(view.getByText("2/2")).toBeTruthy());
-    expect(window.getSelection()?.getRangeAt(0).startContainer).toBe(selectedNode);
+    await waitFor(() => expect(view.getByText("2 个结果，共 2 个结果")).toBeTruthy());
+    expect(activeSearchMarks(containerRef.current!)[0].closest("p")?.textContent).toBe("needle second");
+    expect(window.getSelection()?.toString()).toBe("manual");
     expect(scroll).not.toHaveBeenCalled();
+    sel.removeAllRanges();
   });
 
-  it("keeps document and shadow matches in displayed order without crossing Range roots", async () => {
+  it("keeps document and shadow matches in displayed order and injects shadow mark stylesheet", async () => {
     const containerRef = createRef<HTMLDivElement>();
     let shadow: ShadowRoot;
-    const addRange = vi.spyOn(window.getSelection()!, "addRange");
     const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
       <main ref={containerRef}><p>before ordinal</p><div ref={host => {
         if (!host) return;
@@ -165,28 +202,33 @@ describe("loaded transcript search", () => {
       }} /><p>after ordinal</p></main></>);
     const input = view.getByLabelText("搜索对话内容");
     fireEvent.change(input, { target: { value: "ordinal" } });
-    expect(view.getByText("1/3")).toBeTruthy();
-    expect(addRange.mock.lastCall![0].startContainer.getRootNode()).toBe(document);
+    expect(view.getByText("1 个结果，共 3 个结果")).toBeTruthy();
+    expect(shadow!.getElementById("codex-thread-find-shadow-style")?.textContent).toContain("mark[data-search-match][data-active]");
+    expect(activeSearchMarks(containerRef.current!)[0].getRootNode()).toBe(document);
+    expect(searchMarks(shadow!).length).toBe(1);
+
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(view.getByText("2/3")).toBeTruthy();
-    expect(addRange.mock.lastCall![0].startContainer.getRootNode()).toBe(shadow!);
+    expect(view.getByText("2 个结果，共 3 个结果")).toBeTruthy();
+    expect(activeSearchMarks(shadow!)[0]?.getRootNode()).toBe(shadow!);
+
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(view.getByText("3/3")).toBeTruthy();
-    expect(addRange.mock.lastCall![0].startContainer.parentElement?.textContent).toBe("after ordinal");
+    expect(view.getByText("3 个结果，共 3 个结果")).toBeTruthy();
+    expect(activeSearchMarks(containerRef.current!)[0].closest("p")?.textContent).toBe("after ordinal");
+
     fireEvent.change(input, { target: { value: "Value 1599" } });
-    expect(view.getByText("1/1")).toBeTruthy();
-    const range = addRange.mock.lastCall![0];
-    expect(range.startContainer.getRootNode()).toBe(shadow!);
-    expect(range.endContainer.getRootNode()).toBe(shadow!);
-    expect(range.toString().replaceAll("\u00a0", " ")).toBe("Value 1599");
+    expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy();
+    const shadowActive = activeSearchMarks(shadow!);
+    expect(shadowActive.length).toBe(3);
+    expect(shadowActive.map((m) => m.textContent).join("").replaceAll("\u00a0", " ")).toBe("Value 1599");
+
     fireEvent.change(input, { target: { value: "ordinalafter" } });
-    expect(view.getByText("无匹配项")).toBeTruthy();
+    expect(view.getByText("0 个结果")).toBeTruthy();
+    expect(searchMarks(containerRef.current!).length + searchMarks(shadow!).length).toBe(0);
   });
 
   it("recomputes an unchanged query after text changes only inside a mounted shadow root", async () => {
     const containerRef = createRef<HTMLDivElement>();
     let shadow: ShadowRoot;
-    const addRange = vi.spyOn(window.getSelection()!, "addRange");
     const view = render(<><ChatSearch containerRef={containerRef} onClose={() => {}} />
       <main ref={containerRef}><div ref={host => {
         if (!host) return;
@@ -195,13 +237,11 @@ describe("loaded transcript search", () => {
       }} /></main></>);
     const lightDOM = containerRef.current!.innerHTML;
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "new-shadow-needle" } });
-    expect(view.getByText("无匹配项")).toBeTruthy();
+    expect(view.getByText("0 个结果")).toBeTruthy();
     await act(async () => { shadow!.querySelector("p")!.textContent = "new-shadow-needle"; });
-    await waitFor(() => expect(view.getByText("1/1")).toBeTruthy());
+    await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
     expect(containerRef.current!.innerHTML).toBe(lightDOM);
-    const range = addRange.mock.lastCall![0];
-    expect(range.startContainer.getRootNode()).toBe(shadow!);
-    expect(range.toString()).toBe("new-shadow-needle");
+    expect(activeSearchMarks(shadow!).map((m) => m.textContent).join("")).toBe("new-shadow-needle");
   });
 
   it("follows app-resolved reducedMotion across on/OS-false, off/OS-true, and system preferences while keeping match state", () => {
@@ -218,8 +258,8 @@ describe("loaded transcript search", () => {
     act(() => useAppStore.getState().setReducedMotionPreference("on"));
     scrolling.mockClear();
     fireEvent.change(input, { target: { value: "needle" } });
-    expect(view.getByText("1/2")).toBeTruthy();
-    expect(window.getSelection()?.toString()).toBe("needle");
+    expect(view.getByText("1 个结果，共 2 个结果")).toBeTruthy();
+    expect(activeSearchMarks(containerRef.current!).map((m) => m.textContent).join("")).toBe("needle");
     expect(scrolling).toHaveBeenLastCalledWith({ block: "center", inline: "nearest", behavior: "instant" });
 
     // App "off" overrides OS true -> smooth
@@ -227,14 +267,14 @@ describe("loaded transcript search", () => {
     act(() => useAppStore.getState().setReducedMotionPreference("off"));
     scrolling.mockClear();
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(view.getByText("2/2")).toBeTruthy();
+    expect(view.getByText("2 个结果，共 2 个结果")).toBeTruthy();
     expect(scrolling).toHaveBeenLastCalledWith({ block: "center", inline: "nearest", behavior: "smooth" });
 
     // App "system" follows OS reduced=true -> instant
     act(() => useAppStore.getState().setReducedMotionPreference("system"));
     scrolling.mockClear();
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
-    expect(view.getByText("1/2")).toBeTruthy();
+    expect(view.getByText("1 个结果，共 2 个结果")).toBeTruthy();
     expect(scrolling).toHaveBeenLastCalledWith({ block: "center", inline: "nearest", behavior: "instant" });
     expect(document.activeElement).toBe(input);
   });
@@ -273,20 +313,21 @@ describe("loaded transcript search", () => {
 
     const input = view.getByLabelText("搜索对话内容");
     fireEvent.change(input, { target: { value: "hidden-collab-needle" } });
-    expect(view.getByText("1/2")).toBeTruthy();
+    expect(view.getByText("1 个结果，共 2 个结果")).toBeTruthy();
     fireEvent.keyDown(input, { key: "Enter" });
-    expect(view.getByText("2/2")).toBeTruthy();
-    expect(window.getSelection()?.toString()).toBe("hidden-collab-needle");
-    expect(collabDetails.contains(window.getSelection()!.getRangeAt(0).startContainer)).toBe(true);
+    expect(view.getByText("2 个结果，共 2 个结果")).toBeTruthy();
+    const activeCollab = activeSearchMarks(collabDetails);
+    expect(activeCollab.map((m) => m.textContent).join("")).toBe("hidden-collab-needle");
 
     // Selecting a hit inside an ordinary closed <details> opens it cleanly, and clearing restores it.
     fireEvent.change(input, { target: { value: "native-detail-needle" } });
-    expect(view.getByText("1/1")).toBeTruthy();
+    expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy();
     expect(nativeDetails.open).toBe(true);
-    expect(window.getSelection()?.toString()).toBe("native-detail-needle");
+    expect(activeSearchMarks(nativeDetails).map((m) => m.textContent).join("")).toBe("native-detail-needle");
 
     fireEvent.change(input, { target: { value: "" } });
     expect(nativeDetails.open).toBe(false);
+    expect(searchMarks(containerRef.current!).length).toBe(0);
 
     // Exiting TranscriptSearchContext restores the pre-search closed preference on CollaborationCell.
     view.rerender(

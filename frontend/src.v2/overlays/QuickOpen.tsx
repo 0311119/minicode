@@ -10,6 +10,7 @@ import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import "./QuickOpen.css";
+import "./UnifiedSearchDialog.css";
 
 const fileNameOf = (path: string) => path.split(/[\\/]/).pop() || path;
 const isAbsolutePathQuery = (value: string): boolean => {
@@ -149,23 +150,12 @@ export const QuickOpen = () => {
 
   return (
     <div
-      className="overlay-backdrop"
+      className="overlay-backdrop unified-search-backdrop"
       onClick={close}
-      style={{
-        position: "fixed",
-        inset: 0,
-        background: "var(--backdrop-overlay)",
-        display: "flex",
-        alignItems: "flex-start",
-        justifyContent: "center",
-        padding: "10vh 16px 16px",
-        zIndex: "var(--z-modal)",
-        pointerEvents: "auto",
-      }}
     >
       <div
         ref={dialogRef}
-        className="quick-open-surface"
+        className="quick-open-surface unified-search-dialog"
         role="dialog"
         aria-modal="true"
         aria-label={tr("快速打开文件")}

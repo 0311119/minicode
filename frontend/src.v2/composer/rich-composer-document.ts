@@ -7,6 +7,7 @@ import type { ComposerSelection } from "./inputSelection";
 export interface RichComposerDocument {
   markdown: string;
   document: ReturnType<Node["toJSON"]>;
+  sourceRichDocument?: ReturnType<Node["toJSON"]>;
   plainTextMode?: boolean;
   selection?: ComposerSelection;
 }
@@ -380,16 +381,43 @@ export function serializeComposerDocument(document: Node, plainTextMode = false)
 
 export function restoreComposerDocument(value: string, saved?: RichComposerDocument, plainTextMode = false, referenceMentions = true): Node {
   if (saved?.markdown === value && Boolean(saved.plainTextMode) === plainTextMode) return richComposerSchema.nodeFromJSON(saved.document);
+  if (!plainTextMode && saved?.markdown === value && saved.plainTextMode && saved.sourceRichDocument) {
+    return richComposerSchema.nodeFromJSON(saved.sourceRichDocument);
+  }
   return plainTextMode ? literalComposerDocument(value, referenceMentions) : parseComposerMarkdown(value, referenceMentions);
+}
+
+function hasInlineFormatting(node: Node): boolean {
+  let formatted = false;
+  node.descendants(child => {
+    if (child.isText ? child.marks.length > 0 : child.isInline && !child.isText) formatted = true;
+    return !formatted;
+  });
+  return formatted;
+}
+
+function parseParagraphLines(value: string, referenceMentions: boolean): Node {
+  const paragraphs = value.replace(/\r\n?/g, "\n").split("\n").map(line => {
+    if (!line) return richComposerSchema.node("paragraph");
+    if (line.trim().length === 0) return richComposerSchema.node("paragraph", null, richComposerSchema.text(line));
+    const parsedLine = convertComposerReferenceLinks(richComposerParser.parse(line), referenceMentions);
+    if (parsedLine.childCount === 1 && parsedLine.firstChild?.type.name === "paragraph" && hasInlineFormatting(parsedLine.firstChild)) {
+      return parsedLine.firstChild;
+    }
+    return richComposerSchema.node("paragraph", null, referenceMentions ? literalInlineReferences(line) : richComposerSchema.text(line));
+  });
+  return richComposerSchema.node("doc", null, paragraphs);
 }
 
 export function parseComposerMarkdown(value: string, referenceMentions = true): Node {
   const parsed = convertComposerReferenceLinks(richComposerParser.parse(value), referenceMentions);
-  let formatted = false;
-  parsed.descendants(node => {
-    if (node.type.name !== "paragraph" && !node.isText || node.marks.length > 0) formatted = true;
-  });
-  return formatted ? parsed : literalComposerDocument(value, referenceMentions);
+  const hasBlockFormatting = parsed.content.content.some(node => node.type.name !== "paragraph");
+  if (!hasBlockFormatting) {
+    const inlineFormatted = hasInlineFormatting(parsed);
+    const lined = parseParagraphLines(value, referenceMentions);
+    return !inlineFormatted || hasInlineFormatting(lined) ? lined : parsed;
+  }
+  return parsed;
 }
 
 export function markdownOffset(document: Node, position: number, plainTextMode = false): number {
@@ -423,6 +451,13 @@ export function hasRichComposerContent(document?: RichComposerDocument, value = 
   return content;
 }
 
-export const richDocumentState = (document: Node, plainTextMode = false): RichComposerDocument => ({
-  markdown: serializeComposerDocument(document, plainTextMode), document: document.toJSON(), ...(plainTextMode ? { plainTextMode: true } : {}),
+export const richDocumentState = (
+  document: Node,
+  plainTextMode = false,
+  sourceRichDocument?: ReturnType<Node["toJSON"]>,
+): RichComposerDocument => ({
+  markdown: serializeComposerDocument(document, plainTextMode),
+  document: document.toJSON(),
+  ...(plainTextMode && sourceRichDocument ? { sourceRichDocument } : {}),
+  ...(plainTextMode ? { plainTextMode: true } : {}),
 });

@@ -143,11 +143,36 @@ export interface SystemFontFace {
   isMonospaced: boolean;
 }
 export interface SystemFontFamily { family: string; faces: SystemFontFace[]; }
-export type BrowserSiteCategory = "camera" | "microphone" | "geolocation" | "notifications" | "clipboard-read" | "mediaKeySystem" | "sound" | "images" | "usb" | "javascript";
-export type BrowserSiteDecision = "ask" | "allow" | "block";
+export type BrowserSiteCategory =
+  | "camera"
+  | "microphone"
+  | "geolocation"
+  | "notifications"
+  | "clipboard-read"
+  | "automaticDownloads"
+  | "usb"
+  | "javascript"
+  | "images"
+  | "popups"
+  | "sound"
+  | "pdfDocuments"
+  | "insecureContent"
+  | "mediaKeySystem";
+export type BrowserSiteDecision = "ask" | "allow" | "block" | "open-in-browser" | "download";
+export type BrowserSiteCategoryGroup = "permissions" | "additionalPermissions" | "content" | "additionalContent";
 export interface BrowserSitePolicy {
-  categories: Array<{ id: BrowserSiteCategory; allowedSettings: BrowserSiteDecision[]; defaultSettings: BrowserSiteDecision[] }>;
-  defaults: Record<BrowserSiteCategory, BrowserSiteDecision>;
+  categories: Array<{
+    id: BrowserSiteCategory;
+    group?: BrowserSiteCategoryGroup;
+    allowedSettings: BrowserSiteDecision[];
+    defaultSettings: BrowserSiteDecision[];
+    supportsDefaultChoice?: boolean;
+    supportsSiteExceptions?: boolean;
+    prefKey?: string;
+  }>;
+  defaults: Partial<Record<BrowserSiteCategory, BrowserSiteDecision>>;
+  alwaysOpenPdfExternally?: boolean;
+  guestMode?: boolean;
   sites: Array<{ origin: string; settings: Partial<Record<BrowserSiteCategory, BrowserSiteDecision>> }>;
   devices: Array<{ id: string; origin: string; name: string }>;
 }
@@ -1237,8 +1262,18 @@ export const openManagedSettingsTarget = (request: ManagedSettingsTarget) => {
       const { translateApp } = await import("../i18n");
       throw new Error(translateApp("工作区已切换，请返回原工作区后打开配置文件。"));
     }
-    registeredSettingsEditorRoutes.set(registeredSettingsEditorKey(result.path, owner), { session_id: sessionId!, conversation_id: "" });
-    state.openEditorFile(result.path, undefined, { exact: true, preview: false });
+    const registeredOwner: WorkspaceRequestOwner | undefined = sessionId
+      ? { session_id: sessionId, conversation_id: "" }
+      : undefined;
+    if (registeredOwner) {
+      registeredSettingsEditorRoutes.set(registeredSettingsEditorKey(result.path, owner), registeredOwner);
+    }
+    state.openEditorFile(result.path, undefined, {
+      exact: true,
+      preview: false,
+      retryOnError: true,
+      ...(registeredOwner ? { workspaceOwner: registeredOwner } : {}),
+    });
     if (useAppStore.getState().settingsOpen) useAppStore.setState({ settingsOpen: false });
     return true as const;
   })();

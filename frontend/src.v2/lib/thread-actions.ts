@@ -13,6 +13,7 @@ import { showConfirm, showPrompt } from "../overlays/DialogService";
 import { pushToast } from "../overlays/ToastContainer";
 import { translateApp as tr } from "../i18n";
 import { copyText } from "./clipboard";
+import { executeArchiveWithUndo, executePinWithUndo } from "./thread-undo";
 import { workspaceRootsEqual } from "./workspace-path";
 
 export const THREAD_ACTION_EVENTS = {
@@ -95,13 +96,25 @@ export async function executeThreadAction(action: ThreadActionId, owner: ThreadA
         return;
       }
       case "toggleThreadPin":
-        await runCommand({ type: "conversation.pin.set", conversation_id: owner.id, pinned: !owner.pinned });
+        await executePinWithUndo({
+          conversationId: owner.id,
+          pinned: !owner.pinned,
+          sendPinCommand: (command) => sendClientCommandAwaitResult(command, command.type),
+          isSucceeded: commandResultSucceeded,
+          onError: (message) => pushToast(message, "error"),
+        });
         return;
       case "archiveThread":
         if (owner.isRunning && !await showConfirm({ title: tr("停止并归档此聊天？"),
           message: tr("归档会停止所有正在进行的工作。你可以稍后在设置中恢复该聊天。"),
           confirmLabel: tr("停止并归档"), danger: true })) return;
-        await runCommand({ type: "conversation.archive", conversation_id: owner.id, archived: true, archive_navigation: "home" });
+        await executeArchiveWithUndo({
+          conversationId: owner.id,
+          archiveNavigation: "home",
+          archiveCommand: setConversationArchived,
+          isSucceeded: commandResultSucceeded,
+          onError: (message) => pushToast(message, "error"),
+        });
         return;
       case "copyDeeplink":
         await copyText(`minicode://conversation?conversation_id=${encodeURIComponent(owner.id)}`, tr("复制深度链接"));

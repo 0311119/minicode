@@ -88,7 +88,7 @@ const Backdrop = ({ children, label, wide, onDismiss }: { children: ReactNode; l
         data-wide={wide ? "true" : undefined}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key !== "Escape") return;
+          if (e.key !== "Escape" || e.nativeEvent.isComposing || e.keyCode === 229) return;
           e.preventDefault();
           e.stopPropagation();
           onDismiss();
@@ -193,12 +193,13 @@ const PromptDialog = ({
       <input
         ref={inputRef}
         type="text"
+        aria-label={message || title || tr("需要输入")}
         className="mc-service-dialog-input"
         value={value}
         placeholder={placeholder}
         onChange={(e) => setValue(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
             e.preventDefault();
             e.stopPropagation();
             submit();

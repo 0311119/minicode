@@ -62,7 +62,7 @@ it("keeps async questions visible and retains the chosen answer across process f
     asyncMessages: [{ type: "text", itemId: "async:live", delivery: "async", content: "Which module?", status: "completed",
       questions: [{ title: "Which module?", options: ["A", "B"] }] }],
   };
-  const { rerender } = render(<ChatTurn turn={turn} conversationId="async-question-owner" />);
+  const { rerender } = render(<ChatTurn turn={turn} conversationId="async-question-owner" allowCollapseBeforeFinal />);
   expect(screen.getByText("Which module?")).toBeTruthy();
   fireEvent.click(screen.getByRole("radio", { name: "B", exact: true }));
   fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
@@ -376,14 +376,15 @@ describe("ChatTurn", () => {
     const exploration = screen.getByRole("button", { name: "正在搜索文件" });
     expect(exploration.parentElement?.getAttribute("data-processing")).toBe("true");
     expect(cells.map(cell => "status" in cell ? cell.status : undefined)).toEqual(["done", "done"]);
-    expect(screen.getByRole("button", { name: "收起处理步骤" }).textContent).toMatch(/^已处理 /);
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    expect(screen.queryByRole("status", { name: "处理中" })).toBeNull();
     rerender(<ChatTurn turn={{ ...turn, committedCells: [cells[0], { ...cells[1], kind: "activity", status: "running" }] }} />);
     const searching = screen.getByRole("button", { name: "正在搜索文件" });
     expect(searching.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(searching);
     expect(searching.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelectorAll(".activity-cell-running")).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "收起处理步骤" }).textContent).toMatch(/^已处理 /);
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
   });
 
   it("opens a shortened file reference using the successful read in the owning turn", () => {
@@ -723,15 +724,15 @@ describe("ChatTurn", () => {
     };
     const { rerender } = render(<ChatTurn turn={runningTurn} />);
 
-    expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "展开处理步骤" })).toBeNull();
     expect(screen.queryByRole("status", { name: "处理中" })).toBeNull();
     expect(screen.getByText("Inspecting projection", { selector: ".process-line-summary > .activity-cell-name" })).toBeTruthy();
     const workArea = screen.getByLabelText("Agent 处理进度");
     const summary = workArea.querySelector('[data-position="top"]');
     const timeline = workArea.querySelector(".agent-loop-timeline");
-    expect(summary).toBeTruthy();
+    expect(summary).toBeNull();
     expect(timeline).toBeTruthy();
-    expect(summary?.nextElementSibling).toBe(timeline);
 
     rerender(<ChatTurn turn={{
       ...runningTurn,
@@ -760,7 +761,7 @@ describe("ChatTurn", () => {
     expect(screen.queryByText("Inspecting projection", { selector: ".activity-cell-name" })).toBeNull();
   });
 
-  it("keeps elapsed processing above settled tools while awaiting the next output", () => {
+  it("keeps settled tools inline without premature elapsed headers before final output starts", () => {
     const turn: ChatTurnState = {
       id: "turn-between-tool-and-output",
       userCell: null,
@@ -780,17 +781,28 @@ describe("ChatTurn", () => {
       startedAt: 1,
     };
 
-    render(<ChatTurn turn={turn} />);
+    const { rerender } = render(<ChatTurn turn={turn} />);
 
     const workArea = screen.getByLabelText("Agent 处理进度");
-    const timeline = workArea.querySelector(".agent-loop-timeline");
-    const summary = workArea.querySelector('[data-position="top"]');
+    expect(workArea.querySelector(".agent-loop-timeline")).toBeTruthy();
     expect(screen.getByText("已搜索网页", { selector: ".activity-cell-name" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "收起处理步骤" }).textContent).toMatch(/^已处理 /);
-    expect(timeline).toBeTruthy();
-    expect(summary).toBeTruthy();
-    expect(Array.from(workArea.children).indexOf(summary as Element))
-      .toBeLessThan(Array.from(workArea.children).indexOf(timeline as Element));
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    expect(workArea.querySelector('[data-position="top"]')).toBeNull();
+
+    rerender(<ChatTurn turn={{
+      ...turn,
+      activeCell: {
+        kind: "streaming_assistant_tail",
+        id: "final-start",
+        partialMarkdown: "已找到结论。",
+        source: "model_final",
+        updatedAt: 2_000,
+      },
+    }} />);
+    const disclosure = screen.getByRole("button", { name: "展开处理步骤" });
+    expect(disclosure.textContent).toMatch(/^已处理 /);
+    expect(disclosure.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("已找到结论。")).toBeTruthy();
   });
 
   it("uses transcript defaults only on mount and keeps the later disclosure choice", () => {
@@ -872,7 +884,7 @@ describe("ChatTurn", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
     expect(screen.getByRole("button", { name: "展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
-    expect(screen.getByText("用时 3秒")).toBeTruthy();
+    expect(screen.getByText("处理失败（用时 3秒）")).toBeTruthy();
     expect(screen.getByText("HTTP 407 Proxy Authentication Required")).toBeTruthy();
     expect(screen.queryByText("已运行", { selector: ".activity-cell-name" })).toBeNull();
   });

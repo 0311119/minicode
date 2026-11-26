@@ -94,7 +94,10 @@ html[data-pointer-cursors="true"] :where(button:not(:disabled), a[href], [role="
     .skills-search input,
     .mc-sidebar-catalog-search input,
     .mc-new-tab-search-field input,
-    .plugin-marketplace-fields input
+    .plugin-marketplace-fields input,
+    .chat-search-input,
+    .voice-dictionary-entry input,
+    .voice-shortcut-capture-input
   ),
   select,
   textarea:not(.composer-textarea, .plugin-marketplace-fields textarea)
@@ -1360,21 +1363,6 @@ html[data-native-window-opaque="true"]:has(.mc-desktop-shell[data-native-titleba
   display: none;
 }
 
-.command-palette-surface {
-  border-radius: calc(var(--mc-control-radius) + 2px) !important;
-}
-
-.command-palette-input {
-  font-family: var(--font-ui) !important;
-}
-
-.command-palette-option {
-  width: calc(100% - 10px) !important;
-  margin-inline: 5px;
-  border-radius: var(--radius-sm) !important;
-  font-family: var(--font-ui) !important;
-}
-
 .command-palette-group {
   font-family: var(--font-ui);
   letter-spacing: 0;
@@ -1421,7 +1409,7 @@ html[data-reduced-motion="true"]::view-transition-new(*) {
   }
 
   #root :where(.settings-center-main, .mc-sidebar-right, .panel-content-wrapper)
-    :where(button, input, select, textarea):not(:where(.plugins-settings *, .plugin-marketplace-settings *, .settings-skills-inventory *, .skills-workspace *, .skill-details-dialog *, .plugin-marketplace-dialog *)) {
+    :where(button, input, select, textarea):not(:where(.plugins-settings *, .plugin-marketplace-settings *, .settings-skills-inventory *, .skills-workspace *, .skill-details-dialog *, .plugin-marketplace-dialog *, .voice-dictionary-entry *, .voice-shortcut-capture-input)) {
     font-size: var(--mc-font-body);
   }
 }
@@ -1466,7 +1454,7 @@ html[data-reduced-motion="true"]::view-transition-new(*) {
   .settings-search-result, .settings-pet-card, .mc-diff-file-item,
   .mc-problem-row, .mc-bottom-drawer-tab, .mc-file-viewer-pinned-row,
   .mc-workspace-group-header,
-  .personalization-instructions-entry, .mc-new-tab-recents li, .mc-file-tree-root,
+  .mc-new-tab-recents li, .mc-file-tree-root,
   .mc-file-tree-all-changes, .remote-file-entry, .inline-prompt-choice,
   .inline-approval-target, .md-file-code-reference, .user-cell-attachment-image,
   .mc-project-icon, .inline-diff-file-title, .mc-editor-status-diff

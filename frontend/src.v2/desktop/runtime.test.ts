@@ -173,3 +173,42 @@ describe("workspace picker failure semantics", () => {
     await expect(pickWorkspaceDirectory()).resolves.toBeNull();
   });
 });
+
+describe("registered settings target cold-tab reopen routing", () => {
+  afterEach(() => {
+    delete window.__MINICODE_RUNTIME__;
+    vi.restoreAllMocks();
+  });
+
+  it("queues a retryOnError editor open request with registered session owner", async () => {
+    const { openManagedSettingsTarget, registeredSettingsEditorOwner } = await import("./runtime");
+    const { useAppStore } = await import("../stores");
+    const ws = await import("../hooks/useWebSocket");
+    vi.spyOn(ws, "getWebSocket").mockReturnValue({ sessionId: "sess-reauth" } as never);
+    const openTarget = vi.fn().mockResolvedValue({
+      openInEditor: true,
+      path: "C:/home/.minicode/hooks.json",
+      workspaceRoot: "C:/workspace",
+    });
+    window.__MINICODE_RUNTIME__ = {
+      desktop: {
+        platformInfo: { isDesktop: true },
+        settings: { openTarget },
+      } as never,
+    };
+    useAppStore.setState({ workingDirectory: "C:/workspace", conversationId: "conv-1", settingsOpen: true, editorOpenRequests: [] });
+
+    await expect(openManagedSettingsTarget({ kind: "hook", hookKey: "user:0" })).resolves.toBe(true);
+    expect(registeredSettingsEditorOwner("C:/home/.minicode/hooks.json", "C:/workspace")).toEqual({
+      session_id: "sess-reauth",
+      conversation_id: "",
+    });
+    expect(useAppStore.getState().settingsOpen).toBe(false);
+    expect(useAppStore.getState().editorOpenRequests.at(-1)).toMatchObject({
+      path: "C:/home/.minicode/hooks.json",
+      exact: true,
+      retryOnError: true,
+      workspaceOwner: { session_id: "sess-reauth", conversation_id: "" },
+    });
+  });
+});

@@ -1,6 +1,11 @@
 {
+  "智能体配置": "Agent configuration",
   "智能体默认设置": "Agent defaults",
   "配置作用域": "Configuration scope",
+  "配置范围": "Configuration scope",
+  "配置文件": "Config file",
+  "查看当前所选配置对应的 config.toml 文件": "View the config.toml file for the selected configuration",
+  "此管理员配置不使用本地 config.toml 文件。": "This managed configuration does not use a local config.toml file.",
   "项目配置": "Project config",
   "全局配置": "Global config",
   "用户配置": "User config",

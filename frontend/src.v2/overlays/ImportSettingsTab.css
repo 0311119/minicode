@@ -16,7 +16,12 @@
 .settings-import-history-categories { display: grid; gap: 8px; margin-top: 10px; }
 .settings-import-history-category { padding: 8px 12px; border: 1px solid var(--border-subtle); border-radius: 10px; }
 .settings-import-history-category > summary { display: flex; justify-content: space-between; gap: 12px; cursor: pointer; font-size: var(--text-xs); color: var(--text-secondary); }
-.settings-import-history-items { margin-top: 8px; }
+.settings-import-history-items { display: grid; gap: 8px; margin-top: 8px; }
+.settings-import-history-item { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.settings-import-history-item-copy { min-width: 0; flex: 1; font-size: var(--text-xs); color: var(--text-muted); overflow-wrap: anywhere; }
+.settings-import-history-item-copy strong { color: var(--text-primary); }
+.settings-import-history-item > button, .settings-import-history-footer > button { flex: 0 0 auto; }
+.settings-import-history-footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-top: 6px; border-top: 1px solid var(--border-subtle); font-size: var(--text-xs); color: var(--text-secondary); }
 .settings-external-import .settings-import-source-copy { display: flex; align-items: center; gap: 12px; }
 .settings-import-source-icon { display: grid; place-items: center; flex: 0 0 40px; width: 40px; height: 40px; border-radius: 12px; color: var(--text-primary); }
 .settings-import-source-icon[data-provider="claude"] { background: #fb6a22; color: white; }

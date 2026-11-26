@@ -1,0 +1,122 @@
+.unified-search-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--dialog-overlay);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 0;
+  z-index: var(--z-modal);
+  pointer-events: auto;
+}
+
+#root .unified-search-dialog.quick-open-surface,
+#root .unified-search-dialog.command-palette-surface,
+.unified-search-dialog.quick-open-surface,
+.unified-search-dialog.command-palette-surface {
+  --command-menu-list-max-height: min(440px, max(120px, calc(90vh / var(--codex-window-zoom, 1) - 64px)));
+  --command-menu-max-height: calc(var(--command-menu-list-max-height) + 64px);
+  margin-top: max(
+    calc(16px / var(--codex-window-zoom, 1)),
+    calc((100vh / var(--codex-window-zoom, 1) - var(--command-menu-max-height)) * 4 / 9)
+  );
+  width: min(48rem, calc(92vw / var(--codex-window-zoom, 1)));
+  max-width: calc(100vw - 16px);
+  height: var(--command-menu-max-height);
+  max-height: var(--command-menu-max-height);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid var(--codex-border-default);
+  background: color-mix(in oklab, var(--surface-base) 65%, transparent);
+  backdrop-filter: blur(24px);
+  -webkit-backdrop-filter: blur(24px);
+  box-shadow: 0px 16px 32px -8px rgba(0, 0, 0, 0.19);
+  padding-bottom: 0;
+}
+
+.unified-search-dialog .quick-open-input,
+.unified-search-dialog .command-palette-input,
+.unified-search-dialog .mc-file-content-search-input input {
+  font-family: var(--font-ui);
+}
+
+.unified-search-dialog .workspace-search-panel,
+.unified-search-dialog .mc-file-content-search {
+  flex: 1;
+  min-height: 0;
+}
+
+.unified-search-dialog .quick-open-results,
+.unified-search-dialog .command-palette-listbox,
+.unified-search-dialog .mc-file-content-search-results {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px;
+}
+
+.unified-search-dialog .command-palette-listbox {
+  scroll-padding-block-start: 32px;
+}
+
+.unified-search-dialog .quick-open-group,
+.unified-search-dialog .command-palette-group {
+  padding-inline-start: 6px;
+}
+
+.unified-search-dialog .quick-open-state:only-child,
+.unified-search-dialog .command-palette-state:only-child {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.unified-search-dialog .quick-open-option,
+.unified-search-dialog .command-palette-option,
+.unified-search-dialog .mc-file-content-search-match,
+.unified-search-dialog .mc-file-content-search-history {
+  width: 100%;
+  margin-inline: 0;
+  border-radius: 10px;
+  padding: 7px 10px;
+  font-family: var(--font-ui);
+  opacity: 0.75;
+}
+
+.unified-search-dialog .quick-open-option:hover:not(:disabled, [aria-disabled="true"], [aria-selected="true"], [data-selected="true"]),
+.unified-search-dialog .command-palette-option:hover:not(:disabled, [aria-disabled="true"], [aria-selected="true"], [data-selected="true"]),
+.unified-search-dialog .mc-file-content-search-match:hover:not(:disabled, [aria-disabled="true"], [aria-selected="true"]),
+.unified-search-dialog .mc-file-content-search-history:hover:not(:disabled, [aria-disabled="true"], [aria-selected="true"]) {
+  background: var(--surface-hover);
+  opacity: 1;
+}
+
+#root .unified-search-dialog .quick-open-option:focus-visible,
+#root .unified-search-dialog .command-palette-option:focus-visible,
+.unified-search-dialog .quick-open-option[aria-selected="true"],
+.unified-search-dialog .quick-open-option[data-selected="true"],
+.unified-search-dialog .quick-open-option:focus-visible,
+.unified-search-dialog .command-palette-option[aria-selected="true"],
+.unified-search-dialog .command-palette-option[data-selected="true"],
+.unified-search-dialog .command-palette-option:focus-visible,
+.unified-search-dialog .mc-file-content-search-match[aria-selected="true"],
+.unified-search-dialog .mc-file-content-search-history[aria-selected="true"] {
+  background: var(--surface-hover);
+  opacity: 1;
+}
+
+.unified-search-dialog .quick-open-footer,
+.unified-search-dialog .command-palette-footer {
+  flex-shrink: 0;
+}

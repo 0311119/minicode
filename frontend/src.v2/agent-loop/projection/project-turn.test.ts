@@ -319,4 +319,36 @@ describe("agent-loop process detail projection", () => {
     expect(activityKindFromToolRecord({ ...base, name: "LS" })).toBe("workspaceList");
     expect(activityKindFromToolRecord({ ...base, name: "mcpToolCall" })).toBe("mcpToolCall");
   });
+
+  it("tracks hasFinalAnswerStarted and hasPostFinalActivity without treating pending tails as final", () => {
+    const preFinal = projectChatTurnToAgentLoop({
+      ...baseTurn(),
+      status: "streaming",
+      completedAt: undefined,
+      activeCell: { kind: "streaming_assistant_tail", id: "pending", partialMarkdown: "Interim text", source: "pending", updatedAt: 3 },
+    });
+    expect(preFinal.hasFinalAnswerStarted).toBe(false);
+    expect(preFinal.initialProcessExpanded).toBe(true);
+
+    const streamingFinal = projectChatTurnToAgentLoop({
+      ...baseTurn(),
+      status: "streaming",
+      completedAt: undefined,
+      activeCell: { kind: "streaming_assistant_tail", id: "final", partialMarkdown: "First final paragraph", source: "model_final", updatedAt: 4 },
+    });
+    expect(streamingFinal.hasPostFinalActivity).toBe(false);
+    expect(streamingFinal.hasFinalAnswerStarted).toBe(true);
+    expect(streamingFinal.initialProcessExpanded).toBe(false);
+
+    const postFinal = projectChatTurnToAgentLoop({
+      ...baseTurn(),
+      status: "streaming",
+      completedAt: undefined,
+      hasPostFinalActivity: true,
+      finalAnswerCell: { kind: "assistant_markdown", id: "final", markdownSource: "First final paragraph", phase: "final", copyable: true, source: "model_final", createdAt: 4 },
+    });
+    expect(postFinal.hasPostFinalActivity).toBe(true);
+    expect(postFinal.hasFinalAnswerStarted).toBe(false);
+    expect(postFinal.initialProcessExpanded).toBe(true);
+  });
 });

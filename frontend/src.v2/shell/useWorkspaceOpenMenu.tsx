@@ -33,9 +33,9 @@ export function useWorkspaceOpenMenu(workspaceRoot: string | undefined, opened: 
   if (!opened || !workspaceRoot || !isDesktop() || discovery.workspaceRoot !== workspaceRoot || !discovery.gitBacked) return [];
   const targets = (discovery.workspaceRoot === workspaceRoot ? discovery.targets : null)?.filter(target => !target.hidden && (appMode !== "cowork" || target.kind !== "editor" && target.kind !== "terminal"));
   if (targets?.length === 0) return [];
-  return [{ label: tr("打开方式"), icon: <span aria-hidden="true" style={{ width: 16, height: 16, background: "currentColor", mask: `url(${import.meta.env.BASE_URL}apps/open-in.svg) center / contain no-repeat` }} />,
-    submenu: targets?.map(target => ({ label: target.label, icon: <FileOpenTargetIcon target={target} />,
+  return [{ id: "open-in", label: tr("打开方式"), icon: <span aria-hidden="true" style={{ width: 16, height: 16, background: "currentColor", mask: `url(${import.meta.env.BASE_URL}apps/open-in.svg) center / contain no-repeat` }} />,
+    submenu: targets?.map(target => ({ id: `open-in:${target.id}`, label: target.label, icon: <FileOpenTargetIcon target={target} />,
       onClick: () => void openPreferredWorkspace(workspaceRoot, target.id) }))
-      ?? [{ label: discovery.failed ? tr("无法加载应用。请重新打开菜单以重试") : tr("正在加载可用应用…"), disabled: true }],
+      ?? [{ id: "open-in:state", label: discovery.failed ? tr("无法加载应用。请重新打开菜单以重试") : tr("正在加载可用应用…"), disabled: true }],
   }];
 }

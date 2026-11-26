@@ -3,6 +3,7 @@ import { desktop, type DesktopPreferences, type DesktopPreferencesPatch, type Mi
 import { pushToast } from "../overlays/ToastContainer";
 
 type Snapshot = { preferences: DesktopPreferences | null; error: string };
+export type DesktopPreferenceUpdateOptions = { silent?: boolean; rethrow?: boolean };
 
 function createPreferencesOwner(api: MiniCodeDesktop) {
   let snapshot: Snapshot = { preferences: null, error: "" };
@@ -28,19 +29,24 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
       }
       return () => { listeners.delete(listener); if (!listeners.size) { revision++; stop!(); stop = undefined; } };
     },
-    async update(patch: DesktopPreferencesPatch) {
+    async update(patch: DesktopPreferencesPatch, options?: DesktopPreferenceUpdateOptions) {
       const requested = revision;
       try {
         const preferences = await api.preferences.set(patch);
         if (revision === requested) receive(preferences);
-      } catch (reason) { pushToast(reason instanceof Error ? reason.message : String(reason), "error"); }
+      } catch (reason) {
+        if (!options?.silent) {
+          pushToast(reason instanceof Error ? reason.message : String(reason), "error");
+        }
+        if (options?.rethrow) throw reason;
+      }
     },
   };
 }
 
 const owners = new WeakMap<MiniCodeDesktop, ReturnType<typeof createPreferencesOwner>>();
 const webSnapshot: Snapshot = { preferences: null, error: "" };
-const webOwner = { getSnapshot: () => webSnapshot, subscribe: () => () => {}, update: async (_patch: DesktopPreferencesPatch) => {} };
+const webOwner = { getSnapshot: () => webSnapshot, subscribe: () => () => {}, update: async (_patch: DesktopPreferencesPatch, _options?: DesktopPreferenceUpdateOptions) => {} };
 
 export function useDesktopPreferences() {
   const api = desktop();

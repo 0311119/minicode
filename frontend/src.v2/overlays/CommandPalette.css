@@ -9,7 +9,7 @@
   color: var(--text-primary);
   background: var(--surface-raised);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg) !important;
+  border-radius: 16px;
   box-shadow: inset 0 0 0 .5px light-dark(rgb(255 255 255 / 0.85), transparent), var(--shadow-strong-overlay);
   font-family: var(--font-ui);
   font-size: var(--text-base);
@@ -74,14 +74,14 @@
 }
 
 .command-palette-option {
-  width: calc(100% - 10px) !important;
+  width: 100%;
   margin-inline: 5px;
   padding: 8px 11px;
   display: flex;
   align-items: center;
   gap: 10px;
   border: 0;
-  border-radius: var(--radius-sm) !important;
+  border-radius: 10px;
   background: transparent;
   color: var(--text-primary);
   opacity: 0.78;

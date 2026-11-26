@@ -13,6 +13,7 @@ interface TipProps {
   sideOffset?: number;
   delayDuration?: number;
   interactive?: boolean;
+  preventDismissOnClick?: boolean;
   inline?: boolean;
   maxWidth?: number;
   contentClassName?: string;
@@ -34,7 +35,7 @@ export function Tip(props: TipProps) {
 }
 
 function Hint({ content, open: controlledOpen, onOpenChange, side = "top", align = "center", sideOffset = 2, delayDuration = 150,
-  interactive = false, inline = false, maxWidth = 320, contentClassName, contentLabel, children, group }: TipProps & { group: HintGroup }) {
+  interactive = false, preventDismissOnClick = false, inline = false, maxWidth = 320, contentClassName, contentLabel, children, group }: TipProps & { group: HintGroup }) {
   const anchor = useRef<HTMLSpanElement>(null);
   const bubble = useRef<HTMLSpanElement>(null);
   const timer = useRef<number>();
@@ -182,8 +183,14 @@ function Hint({ content, open: controlledOpen, onOpenChange, side = "top", align
     <span ref={anchor} className={`mc-tip${inline ? " mc-tip-inline" : ""}`}
       onPointerEnter={hover} onPointerMove={hover}
       onPointerLeave={(event) => leave(event, bubble.current)}
-      onPointerDown={(event) => { if (event.currentTarget.contains(event.target as Node)) close(); }}
-      onClick={(event) => { if (event.currentTarget.contains(event.target as Node)) close(); }}
+      onPointerDown={(event) => { if (!preventDismissOnClick && event.currentTarget.contains(event.target as Node)) close(); }}
+      onClick={(event) => {
+        if (preventDismissOnClick) {
+          if (anchor.current?.contains(event.target as Node) && !bubble.current?.contains(event.target as Node) && !open) show();
+          return;
+        }
+        if (event.currentTarget.contains(event.target as Node)) close();
+      }}
       onFocus={(event) => { if (event.currentTarget.contains(event.target) && event.target.matches(":focus-visible")) show(); }} onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget) && !(interactive && bubble.current?.contains(event.relatedTarget))) close();
       }} onKeyDown={(event) => {

@@ -7,6 +7,7 @@ import { Tip } from "./Tooltip";
 import { usePanelVisible } from "../shell/panelVisibility";
 
 export interface ContextMenuItem {
+  id?: string;
   label: string;
   content?: React.ReactNode;
   icon?: React.ReactNode;
@@ -62,6 +63,10 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
   // Dismiss on outside mousedown or Escape; arrow/Home/End roving focus
   useEffect(() => {
     if (!visible) return;
+    if (anchor && isElementHiddenOrDetached(anchor)) {
+      closeMenu();
+      return;
+    }
     const containsEvent = (event: Event) => (anchor != null && event.composedPath().includes(anchor))
       || [...surfaces.current].some(surface => event.composedPath().includes(surface));
     const handleMouseDown = (e: MouseEvent) => {
@@ -71,6 +76,20 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
       if (!containsEvent(event)) closeMenu();
     };
     focusListenerRef.current = handleFocus;
+    // Watch anchor connection and visibility ancestors so hiding/unmounting the owning panel dismisses without stealing focus.
+    const mutationObserver = anchor ? new MutationObserver(() => {
+      if (isElementHiddenOrDetached(anchor)) closeMenu();
+    }) : null;
+    if (anchor && mutationObserver) {
+      let current: HTMLElement | null = anchor;
+      while (current) {
+        mutationObserver.observe(current, { attributes: true, attributeFilter: ["hidden", "style", "class"] });
+        if (current.parentElement) {
+          mutationObserver.observe(current.parentElement, { childList: true });
+        }
+        current = current.parentElement;
+      }
+    }
     // Use setTimeout so the current click event doesn't immediately fire
     const timer = window.setTimeout(() => {
       window.addEventListener("mousedown", handleMouseDown);
@@ -78,11 +97,12 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
     }, 0);
     return () => {
       window.clearTimeout(timer);
+      mutationObserver?.disconnect();
       window.removeEventListener("mousedown", handleMouseDown);
       window.removeEventListener("focusin", handleFocus);
     };
   }, [onClose, anchor, visible]);
-  useEffect(() => { if (!visible) onClose(); }, [visible, onClose]);
+  useEffect(() => { if (!visible) closeMenu(); }, [visible]);
 
   const dismiss = () => { if (!closeMenu()) return false; triggerRef.current?.focus({ preventScroll: true }); return true; };
   const select = (item: ContextMenuItem) => { if (dismiss()) item.onClick?.(); };
@@ -97,6 +117,16 @@ const surfaceStyle: CSSProperties = {
 };
 
 type Point = { x: number; y: number };
+
+function isElementHiddenOrDetached(target: HTMLElement): boolean {
+  if (!target.isConnected) return true;
+  let current: HTMLElement | null = target;
+  while (current) {
+    if (current.hasAttribute("hidden") || getComputedStyle(current).display === "none") return true;
+    current = current.parentElement;
+  }
+  return false;
+}
 const containsPoint = (point: Point, polygon: Point[]) => {
   let inside = false;
   for (let i = 0, previous = polygon.length - 1; i < polygon.length; previous = i++) {
@@ -132,38 +162,84 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
   const ref = surfaceRef ?? ownRef;
   const submenuRef = useRef<HTMLDivElement>(null);
   const [adjusted, setAdjusted] = useState({ ...position, side: "right" as "right" | "left" });
-  const [submenu, setSubmenu] = useState<{ index: number; anchor: HTMLButtonElement; focusFirst: boolean } | null>(null);
+  const [submenu, setSubmenu] = useState<{ key: string; anchor: HTMLButtonElement; focusFirst: boolean } | null>(null);
   const typeahead = useRef({ value: "", time: 0 });
-  const hover = useRef<{ index: number; timer: number } | null>(null);
+  const hover = useRef<{ key: string; timer: number } | null>(null);
   const grace = useRef<{ side: "left" | "right"; area: Point[]; timer: number } | null>(null);
   const pointer = useRef({ x: 0, direction: "right" as "left" | "right" });
+  const buttonRefs = useRef(new Map<string, HTMLButtonElement>());
+  const prevLayoutRef = useRef(new Map<string, { index: number; top: number }>());
+  const shiftedKeysRef = useRef(new Set<string>());
+  const shiftPointerRef = useRef<Point | null>(null);
+  const pointerPosRef = useRef<{ x: number; y: number; seen: boolean }>({ x: 0, y: 0, seen: false });
+  const hoveredKeyRef = useRef<string | null>(null);
+  const pressedRef = useRef<{ key: string; element: HTMLButtonElement } | null>(null);
+  const rejectedClickRef = useRef<string | null>(null);
+  const keyboardActivatingRef = useRef<HTMLElement | null>(null);
+
+  const entries = (() => {
+    const counts = new Map<string, number>();
+    let separators = 0;
+    return items.map((item) => {
+      if (item.separator) {
+        separators += 1;
+        return { item, key: item.id ?? `sep:${separators}` };
+      }
+      const base = item.id ?? `${item.content ? "custom" : "item"}:${item.label}`;
+      const nextCount = (counts.get(base) ?? 0) + 1;
+      counts.set(base, nextCount);
+      return { item, key: item.id ?? `${base}:${nextCount}` };
+    });
+  })();
+  const submenuEntry = submenu ? entries.find(entry => entry.key === submenu.key) : undefined;
+
   const reserveIcon = items.some(item => item.icon !== undefined);
   const clearHover = () => { if (hover.current) window.clearTimeout(hover.current.timer); hover.current = null; };
   const clearGrace = () => { if (grace.current) window.clearTimeout(grace.current.timer); grace.current = null; };
+  const clearDisplacementShield = () => {
+    shiftedKeysRef.current.clear();
+    shiftPointerRef.current = null;
+    rejectedClickRef.current = null;
+  };
+  const pointerMovedSinceShift = (clientX: number, clientY: number) => {
+    if (shiftPointerRef.current === null) return false;
+    return Math.hypot(clientX - shiftPointerRef.current.x, clientY - shiftPointerRef.current.y) >= 2;
+  };
+  const recordPointerMove = (clientX: number, clientY: number) => {
+    pointerPosRef.current = { x: clientX, y: clientY, seen: true };
+    if (shiftedKeysRef.current.size > 0 && pointerMovedSinceShift(clientX, clientY)) {
+      clearDisplacementShield();
+    }
+  };
   const headingToSubmenu = (event: ReactMouseEvent) => grace.current?.side === pointer.current.direction
     && containsPoint({ x: event.clientX, y: event.clientY }, grace.current.area);
-  const openSubmenu = (index: number, button: HTMLButtonElement, focusFirst: boolean) => {
+  const openSubmenu = (key: string, button: HTMLButtonElement, focusFirst: boolean) => {
     if (ref.current!.inert) return;
     clearHover(); clearGrace();
-    setSubmenu({ index, anchor: button, focusFirst });
+    setSubmenu({ key, anchor: button, focusFirst });
   };
-  const enterItem = (event: ReactMouseEvent<HTMLButtonElement>, item: ContextMenuItem, index: number) => {
+  const enterItem = (event: ReactMouseEvent<HTMLButtonElement>, item: ContextMenuItem, itemKey: string) => {
+    recordPointerMove(event.clientX, event.clientY);
+    hoveredKeyRef.current = itemKey;
+    if (shiftedKeysRef.current.has(itemKey) && !pointerMovedSinceShift(event.clientX, event.clientY)) return;
+    shiftedKeysRef.current.delete(itemKey);
     if (headingToSubmenu(event)) return;
     clearGrace();
     if (item.disabled) { clearHover(); setSubmenu(null); ref.current!.focus({ preventScroll: true }); return; }
     const button = event.currentTarget;
     button.focus({ preventScroll: true });
-    if (!item.submenu || submenu?.index === index) { clearHover(); return; }
-    if (hover.current?.index === index) return;
+    if (!item.submenu || submenu?.key === itemKey) { clearHover(); return; }
+    if (hover.current?.key === itemKey) return;
     clearHover();
-    hover.current = { index, timer: window.setTimeout(() => {
-      openSubmenu(index, button, false);
+    hover.current = { key: itemKey, timer: window.setTimeout(() => {
+      openSubmenu(itemKey, button, false);
       button.focus({ preventScroll: true });
     }, 200) };
   };
-  const leaveItem = (event: ReactMouseEvent<HTMLButtonElement>, index: number) => {
+  const leaveItem = (event: ReactMouseEvent<HTMLButtonElement>, itemKey: string) => {
+    if (hoveredKeyRef.current === itemKey) hoveredKeyRef.current = null;
     clearHover();
-    if (submenu?.index !== index || !submenuRef.current) {
+    if (submenu?.key !== itemKey || !submenuRef.current) {
       if (!headingToSubmenu(event)) { setSubmenu(null); ref.current!.focus({ preventScroll: true }); }
       return;
     }
@@ -187,10 +263,59 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
     return () => { cancelHover(); document.removeEventListener("keydown", cancelHover, true); };
   }, []);
   useEffect(() => {
-    if (hover.current && (!items[hover.current.index]?.submenu || items[hover.current.index].disabled)) clearHover();
-    if (submenu && (!items[submenu.index]?.submenu || items[submenu.index].disabled)) setSubmenu(null);
-  }, [items, submenu]);
+    const hoverItem = hover.current ? entries.find(entry => entry.key === hover.current?.key)?.item : undefined;
+    if (hover.current && (!hoverItem?.submenu || hoverItem.disabled)) clearHover();
+    if (submenu && (!submenuEntry?.item.submenu || submenuEntry.item.disabled)) setSubmenu(null);
+  }, [items, submenu, entries, submenuEntry]);
+
+  useLayoutEffect(() => {
+    const nextLayout = new Map<string, { index: number; top: number }>();
+    const prevLayout = prevLayoutRef.current;
+    const hasPointerIntent = pointerPosRef.current.seen || hoveredKeyRef.current !== null || pressedRef.current !== null;
+    const changedSlots = new Set<number>();
+    const newlyShifted = new Set<string>();
+    entries.forEach((entry, idx) => {
+      if (entry.item.separator || entry.item.content) return;
+      const el = buttonRefs.current.get(entry.key);
+      if (!el) return;
+      const top = el.getBoundingClientRect().top;
+      nextLayout.set(entry.key, { index: idx, top });
+      if (prevLayout.size > 0 && hasPointerIntent) {
+        const prev = prevLayout.get(entry.key);
+        if (!prev) {
+          newlyShifted.add(entry.key);
+          changedSlots.add(idx);
+        } else if (prev.index !== idx || Math.abs(top - prev.top) > 1) {
+          newlyShifted.add(entry.key);
+          changedSlots.add(prev.index);
+          changedSlots.add(idx);
+        }
+      }
+    });
+    if (changedSlots.size > 0) {
+      entries.forEach((entry, idx) => {
+        if (!entry.item.separator && !entry.item.content && changedSlots.has(idx)) {
+          newlyShifted.add(entry.key);
+        }
+      });
+    }
+    if (newlyShifted.size > 0) {
+      for (const key of newlyShifted) shiftedKeysRef.current.add(key);
+      shiftPointerRef.current = pointerPosRef.current.seen
+        ? { x: pointerPosRef.current.x, y: pointerPosRef.current.y }
+        : null;
+      if (pressedRef.current && shiftedKeysRef.current.has(pressedRef.current.key)) {
+        rejectedClickRef.current = pressedRef.current.key;
+        pressedRef.current = null;
+      }
+    }
+    prevLayoutRef.current = nextLayout;
+  }, [entries]);
+
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === "Enter" || event.key === " ") {
+      if (event.target instanceof HTMLElement) keyboardActivatingRef.current = event.target;
+    }
     if (event.key === "Tab") {
       event.preventDefault(); event.stopPropagation();
       return;
@@ -205,7 +330,8 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
     if (event.key === "ArrowRight") {
       const button = document.activeElement as HTMLButtonElement;
       const index = Number(button.dataset.menuIndex);
-      if (items[index]?.submenu && !items[index].disabled) { event.preventDefault(); event.stopPropagation(); openSubmenu(index, button, true); }
+      const entry = entries[index];
+      if (entry?.item.submenu && !entry.item.disabled) { event.preventDefault(); event.stopPropagation(); openSubmenu(entry.key, button, true); }
       return;
     }
     if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey
@@ -222,10 +348,11 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
       const start = query.length === 1 ? current + 1 : Math.max(current, 0);
       const ordered = [...buttons.slice(start), ...buttons.slice(0, start)];
       const match = ordered.find(button => items[Number(button.dataset.menuIndex)].label.toLocaleLowerCase().startsWith(query));
-      if (match) { event.preventDefault(); event.stopPropagation(); match.focus(); }
+      if (match) { clearDisplacementShield(); event.preventDefault(); event.stopPropagation(); match.focus(); }
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+    clearDisplacementShield();
     event.preventDefault(); event.stopPropagation();
     const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)'));
     const current = buttons.findIndex(button => button === document.activeElement);
@@ -262,6 +389,13 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
     place();
     const observer = new ResizeObserver(place);
     observer.observe(el);
+    if (trigger) {
+      let current: HTMLElement | null = trigger;
+      while (current) {
+        observer.observe(current);
+        current = current.parentElement;
+      }
+    }
     const followScroll = (event: Event) => { if (!event.composedPath().includes(el)) place(); };
     window.addEventListener("resize", place);
     window.addEventListener("scroll", followScroll, true);
@@ -285,9 +419,11 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
       role="menu"
       data-side={anchor ? adjusted.side : side}
       onKeyDown={handleKeyDown}
+      onPointerMoveCapture={event => recordPointerMove(event.clientX, event.clientY)}
       onMouseMoveCapture={event => {
         if (event.clientX !== pointer.current.x) pointer.current.direction = event.clientX > pointer.current.x ? "right" : "left";
         pointer.current.x = event.clientX;
+        recordPointerMove(event.clientX, event.clientY);
       }}
       aria-label={ariaLabel ?? anchor?.textContent ?? undefined}
       style={{ ...surfaceStyle, "--mc-menu-origin": anchor ? adjusted.side === "left" ? "top right" : "top left"
@@ -295,10 +431,10 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
           : side === "left" ? `${align === "end" ? "bottom" : "top"} right` : "top center",
         ...style, ...(maxHeight === undefined ? {} : { maxHeight: `min(${maxHeight}px, calc(100dvh - 16px))` }), left: adjusted.x, top: adjusted.y } as CSSProperties}
     >
-      {items.map((item, i) =>
+      {entries.map(({ item, key: itemKey }, i) =>
         item.separator ? (
           <div
-            key={i}
+            key={itemKey}
             role="separator"
             style={{
               height: 1,
@@ -306,9 +442,13 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
               margin: "4px 8px",
             }}
           />
-        ) : item.content ? <div key={i} className="mc-menu-custom-row" role="group" aria-label={item.label}>{item.content}</div> : (
+        ) : item.content ? <div key={itemKey} className="mc-menu-custom-row" role="group" aria-label={item.label}>{item.content}</div> : (
           <button
-            key={i}
+            ref={el => {
+              if (el) buttonRefs.current.set(itemKey, el);
+              else buttonRefs.current.delete(itemKey);
+            }}
+            key={itemKey}
             type="button"
             tabIndex={-1}
             role={item.checked === undefined ? "menuitem" : item.checkType === "checkbox" ? "menuitemcheckbox" : "menuitemradio"}
@@ -316,15 +456,59 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
             data-menu-index={i}
             aria-disabled={item.disabled || undefined}
             aria-haspopup={item.submenu ? "menu" : undefined}
-            aria-expanded={item.submenu ? submenu?.index === i : undefined}
+            aria-expanded={item.submenu ? submenu?.key === itemKey : undefined}
             title={item.tooltip}
             className="mc-menu-item"
             disabled={item.disabled}
-            onMouseEnter={event => enterItem(event, item, i)}
-            onMouseMove={event => enterItem(event, item, i)}
-            onMouseLeave={event => leaveItem(event, i)}
-            onFocus={() => { if (submenu?.index !== i) setSubmenu(null); }}
-            onClick={event => item.submenu ? openSubmenu(i, event.currentTarget, true) : onSelect(item)}
+            onMouseEnter={event => enterItem(event, item, itemKey)}
+            onMouseMove={event => enterItem(event, item, itemKey)}
+            onMouseLeave={event => leaveItem(event, itemKey)}
+            onPointerDown={event => {
+              if (item.disabled) return;
+              if (shiftedKeysRef.current.has(itemKey) && !pointerMovedSinceShift(event.clientX, event.clientY)) {
+                event.preventDefault();
+                pressedRef.current = null;
+                rejectedClickRef.current = itemKey;
+                return;
+              }
+              shiftedKeysRef.current.delete(itemKey);
+              rejectedClickRef.current = null;
+              pressedRef.current = { key: itemKey, element: event.currentTarget };
+            }}
+            onMouseDown={event => {
+              if (item.disabled) return;
+              if (shiftedKeysRef.current.has(itemKey) && !pointerMovedSinceShift(event.clientX, event.clientY)) {
+                event.preventDefault();
+                pressedRef.current = null;
+                rejectedClickRef.current = itemKey;
+                return;
+              }
+              shiftedKeysRef.current.delete(itemKey);
+              rejectedClickRef.current = null;
+              pressedRef.current = { key: itemKey, element: event.currentTarget };
+            }}
+            onFocus={() => { if (submenu?.key !== itemKey) setSubmenu(null); }}
+            onClick={event => {
+              const fromKeyboard = keyboardActivatingRef.current === event.currentTarget;
+              keyboardActivatingRef.current = null;
+              if (fromKeyboard) {
+                clearDisplacementShield();
+                pressedRef.current = null;
+                if (item.submenu) openSubmenu(itemKey, event.currentTarget, true);
+                else onSelect(item);
+                return;
+              }
+              const movedAfterShift = pointerMovedSinceShift(event.clientX, event.clientY);
+              const blockedByShift = (shiftedKeysRef.current.has(itemKey) && !movedAfterShift)
+                || rejectedClickRef.current === itemKey;
+              const stalePress = pressedRef.current !== null
+                && (pressedRef.current.key !== itemKey || pressedRef.current.element !== event.currentTarget);
+              pressedRef.current = null;
+              rejectedClickRef.current = null;
+              if (blockedByShift || stalePress) return;
+              if (item.submenu) openSubmenu(itemKey, event.currentTarget, true);
+              else onSelect(item);
+            }}
             style={{
               display: "flex",
               alignItems: "center",
@@ -371,14 +555,14 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
         ),
       )}
     </div>
-    {submenu && !items[submenu.index]?.disabled && items[submenu.index]?.submenu && createPortal(<MenuSurface items={items[submenu.index].submenu!} position={{ x: 0, y: 0 }} anchor={submenu.anchor}
-      className={items[submenu.index].submenuClassName}
-      ariaLabel={typeof items[submenu.index].label === "string" ? items[submenu.index].label as string : undefined}
+    {submenu && submenuEntry && !submenuEntry.item.disabled && submenuEntry.item.submenu && createPortal(<MenuSurface items={submenuEntry.item.submenu} position={{ x: 0, y: 0 }} anchor={submenu.anchor}
+      className={submenuEntry.item.submenuClassName}
+      ariaLabel={typeof submenuEntry.item.label === "string" ? submenuEntry.item.label : undefined}
       focusFirst={submenu.focusFirst} surfaces={surfaces} onDismiss={onDismiss} onSelect={onSelect}
       itemFontSize={itemFontSize}
       surfaceRef={submenuRef}
-      alignToParentBottom={items[submenu.index].alignToParentBottom}
-      maxHeight={items[submenu.index].submenuMaxHeight}
+      alignToParentBottom={submenuEntry.item.alignToParentBottom}
+      maxHeight={submenuEntry.item.submenuMaxHeight}
       onBack={() => { const button = submenu.anchor; setSubmenu(null); button.focus({ preventScroll: true }); }} />, document.body)}
   </>;
 }

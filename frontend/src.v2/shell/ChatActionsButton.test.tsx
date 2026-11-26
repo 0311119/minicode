@@ -258,3 +258,70 @@ it("renames through the title menu while preserving the caller's draft", async (
   await waitFor(() => expect(mocks.send).toHaveBeenCalledWith({ type: "conversation.rename", conversation_id: "A", title: "Renamed A" }, "conversation.rename"));
   expect(useAppStore.getState().draft).toBe("Keep title-menu draft");
 });
+
+it("keeps scheduled-task slot reserved on resuming conversation so delete never shifts into archive", async () => {
+  mocks.confirm.mockResolvedValue(false);
+  useAppStore.setState({
+    isStreaming: false,
+    conversationHydration: { A: { isHydrating: true } },
+    messages: [{ id: "a-user", role: "user", content: "Resume A", timestamp: 1 }],
+  });
+  render(<ChatActionsButton />);
+  open();
+  const loadingItem = screen.getByRole("menuitem", { name: "正在加载定时任务…" });
+  expect(loadingItem).toHaveProperty("disabled", true);
+  const initialOrder = Array.from(screen.getAllByRole("menuitem"), item => item.textContent);
+
+  act(() => {
+    useAppStore.setState({
+      conversationHydration: { A: { isHydrating: false } },
+      messages: [
+        { id: "a-user", role: "user", content: "Resume A", timestamp: 1 },
+        { id: "a-asst", role: "assistant", content: "Resumed", turnId: "turn-A", terminalStatus: "completed", timestamp: 2 },
+      ],
+    });
+  });
+  const readyItem = await screen.findByRole("menuitem", { name: "添加定时任务…" });
+  expect(readyItem).toHaveProperty("disabled", false);
+  const updatedOrder = Array.from(screen.getAllByRole("menuitem"), item => item.textContent);
+  expect(updatedOrder).toHaveLength(initialOrder.length);
+  expect(updatedOrder.indexOf("归档")).toBe(initialOrder.indexOf("归档"));
+  expect(updatedOrder.indexOf("删除")).toBe(initialOrder.indexOf("删除"));
+
+  fireEvent.click(screen.getByRole("menuitem", { name: "删除" }));
+  await waitFor(() => expect(mocks.confirm).toHaveBeenCalledTimes(1));
+  expect(mocks.send).not.toHaveBeenCalled();
+});
+
+it("blocks stationary click on shifted archive item when dynamic item inserts above delete", async () => {
+  useAppStore.setState({
+    isStreaming: false,
+    conversationHydration: { A: { isHydrating: false } },
+    messages: [
+      { id: "a-user", role: "user", content: "Inspect A", timestamp: 1 },
+      { id: "a-asst", role: "assistant", content: "Partial", turnId: "turn-A", timestamp: 2 },
+    ],
+  });
+  render(<ChatActionsButton />);
+  open();
+  expect(screen.queryByRole("menuitem", { name: /定时任务/ })).toBeNull();
+  const deleteItem = screen.getByRole("menuitem", { name: "删除" });
+  fireEvent.mouseEnter(deleteItem, { clientX: 50, clientY: 160 });
+
+  act(() => {
+    useAppStore.setState({
+      messages: [
+        { id: "a-user", role: "user", content: "Inspect A", timestamp: 1 },
+        { id: "a-asst", role: "assistant", content: "Done", turnId: "turn-A", terminalStatus: "completed", timestamp: 2 },
+      ],
+    });
+  });
+  await screen.findByRole("menuitem", { name: "添加定时任务…" });
+  const archiveItem = screen.getByRole("menuitem", { name: "归档" });
+  fireEvent.pointerDown(archiveItem, { clientX: 50, clientY: 160 });
+  fireEvent.mouseDown(archiveItem, { clientX: 50, clientY: 160 });
+  fireEvent.click(archiveItem, { clientX: 50, clientY: 160 });
+
+  expect(mocks.send).not.toHaveBeenCalled();
+  expect(mocks.confirm).not.toHaveBeenCalled();
+});

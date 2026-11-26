@@ -44,9 +44,12 @@ export type WorkspaceServerEventType =
   | "diff.git_staged"
   | "diff.git_stage_file"
   | "diff.git_unstage_file"
+  | "diff.git_stage_hunk"
+  | "diff.git_unstage_hunk"
   | "diff.git_stage_all"
   | "diff.git_unstage_all"
   | "diff.git_revert_file"
+  | "diff.git_revert_hunk"
   | "diff.git_revert_all";
 
 // ──────────────────────────────────────────────────────────────────
@@ -76,9 +79,12 @@ export type WorkspaceClientCommandType =
   | "diff.git_staged"
   | "diff.git_stage_file"
   | "diff.git_unstage_file"
+  | "diff.git_stage_hunk"
+  | "diff.git_unstage_hunk"
   | "diff.git_stage_all"
   | "diff.git_unstage_all"
   | "diff.git_revert_file"
+  | "diff.git_revert_hunk"
   | "diff.git_revert_all";
 
 // ──────────────────────────────────────────────────────────────────
@@ -201,15 +207,19 @@ export interface GitDiffActionEvent extends WorkspaceOwnedEvent {
   type:
     | "diff.git_stage_file"
     | "diff.git_unstage_file"
+    | "diff.git_stage_hunk"
+    | "diff.git_unstage_hunk"
     | "diff.git_stage_all"
     | "diff.git_unstage_all"
     | "diff.git_revert_file"
+    | "diff.git_revert_hunk"
     | "diff.git_revert_all";
   ok?: boolean;
   status?: "success" | "partial-success";
   source?: "unstaged" | "staged";
   snapshot_generation?: string;
   path?: string;
+  hunk_index?: number;
   message?: string;
 }
 

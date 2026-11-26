@@ -2,20 +2,55 @@ import type { Tab } from "./settingsShared";
 import type { TranslationKey } from "../i18n";
 import { createNativeTextMatcher } from "../lib/native-text-matcher";
 
-type SettingsOption = { tab: Tab; title: TranslationKey; description: TranslationKey; keywords: string };
-const options = (tab: Tab, entries: [TranslationKey, TranslationKey, string][]): SettingsOption[] =>
-  entries.map(([title, description, keywords]) => ({ tab, title, description, keywords }));
+export type SettingsSearchPlatform = "darwin" | "win32" | "linux";
+export type SettingsOptionMeta = {
+  platforms?: readonly SettingsSearchPlatform[];
+  requiresBottomPanel?: boolean;
+  featureFlag?: "agent_editor";
+};
+type SettingsOption = {
+  tab: Tab;
+  title: TranslationKey;
+  description: TranslationKey;
+  keywords: string;
+} & SettingsOptionMeta;
+type OptionEntry = [TranslationKey, TranslationKey, string] | [TranslationKey, TranslationKey, string, SettingsOptionMeta];
+const options = (tab: Tab, entries: OptionEntry[]): SettingsOption[] =>
+  entries.map(([title, description, keywords, meta]) => ({ tab, title, description, keywords, ...meta }));
 
 export const SETTINGS_OPTIONS: SettingsOption[] = [
   ...options("general", [
-    ["语言", "应用界面的语言。", "language locale English 简体中文 自动检测 auto detect"],
-    ["发送快捷键", "选择 Enter 或 Ctrl+Enter 发送消息。", "发送 换行 输入"],
-    ["纯文本编辑器", "编写消息时，将代码、Markdown 和链接保留为纯文本", "plain text rich composer 纯文本输入 富文本 输入 代码 列表 链接"],
-    ["后续消息处理方式", "任务运行时发送新消息的方式。", "follow-up queue steer 跟进行为 队列 排队 引导 补充 消息"],
-    ["默认终端位置", "选择终端快捷键和环境动作打开终端标签页的位置。", "terminal location bottom right 终端 底部 右侧 快捷键"],
-    ["在菜单栏中显示", "主窗口关闭后，仍在 macOS 菜单栏中保留 MiniCode。", "macOS tray menu bar 菜单栏 常驻"],
-    ["运行时防止系统休眠", "MiniCode 执行任务时保持电脑唤醒。", "prevent sleep awake power 任务运行时防止睡眠 保持唤醒 电源 睡眠 休眠 运行"],
+    ["默认权限", "默认情况下，MiniCode 可以读取和编辑其工作空间中的文件。需要时，它可以请求额外访问权限。", "default permissions workspace read edit 权限 默认"],
+    ["完整访问权限", "当 MiniCode 以完整访问权限运行时，它无需你的批准即可编辑你电脑上的任何文件，并运行可访问网络的命令。这会显著增加数据丢失、泄露或意外行为的风险。", "full access danger bypass 完整 访问 权限"],
+    ["项目外聊天文件夹", "在项目外发起的聊天，其数据的默认存储位置。", "projectless task folder directory 文件夹 项目外 聊天"],
+    ["默认文件打开位置", "默认打开文件和文件夹的位置。", "default file open target editor finder 位置"],
+    ["集成终端 Shell", "选择要在集成终端中打开的 Shell。", "integrated terminal shell powershell cmd wsl 集成终端", { platforms: ["win32"] }],
+    ["语言", "应用界面语言。", "language locale English 简体中文 自动检测 auto detect"],
+    ["在菜单栏中显示", "主窗口关闭后，仍在 macOS 菜单栏中保留 MiniCode。", "macOS tray menu bar 菜单栏 常驻", { platforms: ["darwin"] }],
+    ["关闭窗口前确认", "选择何时在关闭窗口前提醒；Alt+F4 和关闭按钮仅在始终确认时提醒。", "confirm before close quit exit shortcut window 确认 关闭 窗口"],
     ["默认使用完整视图", "在新聊天中以完整视图打开内容标签页。", "full view content tabs 完整视图 内容 标签页"],
+    ["登录时启动", "登录系统时启动 MiniCode。", "startup launch login auto start 启动 登录", { platforms: ["win32"] }],
+    ["底部面板", "在应用顶部显示底部面板入口。", "bottom panel toggle header 底部 面板"],
+    ["默认终端位置", "选择终端快捷键和环境动作打开终端标签页的位置。", "terminal location bottom right 终端 底部 右侧 快捷键", { requiresBottomPanel: true }],
+    ["运行时防止系统休眠", "MiniCode 执行任务时保持电脑唤醒。", "prevent sleep awake power 任务运行时防止睡眠 保持唤醒 电源 睡眠 休眠 运行", { platforms: ["darwin", "linux"] }],
+    ["自动归档不活跃的聊天", "将一段时间未活动的本地聊天归档", "auto archive inactive chats days 自动 归档 聊天 不活跃"],
+    ["压缩本地保存的聊天历史记录", "压缩较早的本地聊天历史以节省磁盘空间。重启 MiniCode 后生效。", "compress local history storage 压缩 历史 记录"],
+    ["可用推理强度", "选择在模型控件中显示哪些推理强度级别。可用性因模型而异。", "reasoning effort levels low medium high xhigh 推理 强度"],
+    ["打开源许可证", "已打包依赖的第三方声明。", "open source licenses third party notices 开源 许可证 声明"],
+    ["插件", "允许 MiniCode 使用已安装的插件。", "plugins enable feature 启用 插件"],
+    ["显示上下文窗口使用情况", "在输入框上方或底部显示当前上下文用量。", "context window usage composer token 上下文 窗口 使用情况"],
+    ["纯文本编辑器", "编写消息时，将代码、Markdown 和链接保留为纯文本", "plain text rich composer 纯文本输入 富文本 输入 代码 列表 链接"],
+    ["发送快捷键", "选择按 Enter 时是发送提示词还是换行", "send enter shortcut 换行 输入"],
+    ["后续消息处理方式", "任务运行时发送新消息的方式。", "follow-up queue steer 跟进行为 队列 排队 引导 补充 消息"],
+    ["弹出窗口快捷键", "为弹出窗口设置全局快捷键。不设置则保持关闭。", "popout window hotkey global shortcut 弹出 窗口 快捷键"],
+    ["默认使用独立聊天", "在任何项目外开始新聊天", "popout standalone projectless chat 独立 聊天 弹出窗口"],
+    ["彩纸礼炮", "按你的要求，在应用内展示彩纸特效！", "confetti cannon toys 趣味 彩纸 特效"],
+  ]),
+  ...options("notifications", [
+    ["轮次完成通知", "设置 MiniCode 完成后何时提醒你", "notifications turn completion finish alert 轮次 完成 通知 提醒"],
+    ["启用权限通知", "当对话中需要你批准时显示提醒", "notifications permission approval alert 启用 权限 通知 提醒"],
+    ["启用问题通知", "当对话中有人提问时显示提醒", "notifications question prompt alert 启用 问题 通知 提醒"],
+    ["通知提示音", "任务完成、请求权限和提问时的提示音", "notifications sound audio custom wav chime 通知 提示音 声音"],
   ]),
   ...options("appearance", [
     ["编辑器", "配置缩进、保存时格式化、标签及代码模板。", "大纲 符号 缩略图 自动换行 模板 代码补全"],
@@ -37,9 +72,11 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
   ]),
   ...options("voice", [
     ["麦克风", "选择用于听写的输入设备。", "语音 设备"],
+    ["听写语言", "按录音语言识别，也可以指定常用语言。", "language speech recognition dictation 语言 听写 语音 中文 English"],
     ["最近录音", "下载、重试转录或删除最近 20 段本机录音。", "语音 转录 history recordings"],
     ["听写词典", "编辑听写时应识别的词语或短语。", "语音 dictionary 词汇"],
-    ["听写快捷键", "按住即可听写，双击可免提听写。", "dictation hold double tap global 单击 免提"],
+    ["听写快捷键", "按住即可听写，双击可免提听写。", "dictation hold double tap global 免提"],
+    ["单击听写快捷键", "按一下开始，再按一下结束。", "dictation single tap toggle shortcut 快捷键 高级"],
   ]),
   ...options("computerUse", [
     ["始终允许的应用", "管理 MiniCode 如何使用电脑上的其他应用。", "computer use apps approvals always allow 电脑 应用 授权 始终允许"],
@@ -69,8 +106,20 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
   ]),
   ...options("browser", [
     ["浏览器", "让 MiniCode 控制内置浏览器", "网页 预览 控制"],
+    ["网页 URL 和链接打开位置", "网页链接默认打开的位置。", "url link external browser open destination 网页 链接 打开位置"],
+    ["本地 URL 打开位置", "本地开发站点默认打开的位置。", "local url localhost dev server open 站点 打开位置"],
+    ["显示完整网址", "在地址栏中显示路径、查询参数和片段。", "full url address bar query fragment 完整 网址"],
     ["浏览数据", "清除内置浏览器的历史记录、网站数据、缓存和下载记录。", "下载 文件 网站 cookie 清理"],
     ["浏览历史", "查看和管理在内置浏览器中访问过的页面。", "history 历史 网站"],
+    ["批注截图", "截图帮助模型理解批注内容，并计入上下文用量。", "annotation screenshot browser 批注 截图"],
+    ["密码管理器", "添加、删除和编辑已保存的密码", "passwords autofill 密码 管理器"],
+    ["联系信息", "添加、删除和编辑已保存的地址、电话号码及电子邮箱", "contacts autofill address email 联系 信息"],
+    ["下载前询问保存位置", "下载内置浏览器中的文件时显示保存对话框。", "download prompt save dialog 下载 询问"],
+    ["下载历史记录", "查看和管理内置浏览器下载的文件。", "downloads history files 下载 历史"],
+    ["网站设置", "管理内置浏览器中的摄像头和麦克风权限", "site settings permissions camera microphone popups pdf 网站 设置"],
+    ["默认使用网站工具", "允许 MiniCode 发现并调用网站提供的工具（包括 WebMCP），除非你为某个站点设置了其他权限", "site tools browser extension 网站 工具"],
+    ["网站权限", "设置默认权限，并为特定网站单独配置例外", "site permissions defaults exceptions 网站 权限"],
+    ["启用完整 CDP 访问权限", "允许 MiniCode 在已连接的 Browser Use 会话中使用完整的 Chrome DevTools Protocol（CDP）访问权限。完整 CDP 访问权限可让 MiniCode 检查并控制敏感的浏览器内部功能，可能使你的数据面临风险。", "cdp devtools developer mode 开发者 调试"],
   ]),
   ...options("workspaceGit", [
     ["分支前缀", "MiniCode 创建新分支时使用的前缀", "git branch prefix"],
@@ -106,14 +155,23 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
     ["审批策略", "选择 MiniCode 何时请求批准。", "approval policy 权限"],
     ["沙箱模式", "选择代理可在何处读取或编辑文件。", "sandbox mode 沙箱设置 权限 只读"],
     ["允许网络访问", "允许工作区写入沙箱访问网络。", "network sandbox 网络"],
+    ["网页搜索", "选择 MiniCode 如何访问网页。", "web search internet live cached indexed 网页 搜索 联网"],
     ["回复详细程度", "选择 MiniCode 在回复中包含多少细节。", "verbosity low medium high"],
     ["推理摘要", "选择 MiniCode 如何概述推理过程。", "reasoning summary"],
+    ["智能体编辑器", "管理当前项目和用户目录中的自定义子智能体角色配置。", "agent editor custom agents subagent roles 智能体 编辑器 自定义 角色", { featureFlag: "agent_editor" }],
+  ]),
+  ...options("codeReview", [
+    ["启用代码导航", "在编辑器中启用跳转到定义、查找引用、悬停提示与语言服务器诊断。", "code navigation review lsp language server definition references 代码导航 代码审查 语言 定义 引用"],
+    ["项目", "管理已保存项目与支持语言的代码导航范围。", "code navigation projects workspace 项目 代码导航"],
+    ["settings.codeNavigation.languages", "管理已保存项目与支持语言的代码导航范围。", "code navigation languages python yaml c cpp 语言 代码导航"],
+    ["已安装的服务器", "查看并控制内置或系统安装的语言服务器状态。", "installed language servers pyright clangd yaml 已安装 服务器 语言服务器"],
   ]),
   ...options("hooks", [["钩子", "管理来自配置和已启用插件的生命周期钩子。", "hooks lifecycle trusted command"]]),
   ...options("storage", [["清理旧聊天", "永久删除前，先查看聊天及其子智能体。", "storage cleanup subagent 清理 删除 存储"]]),
   ...options("worktrees", [
     ["工作树根目录", "MiniCode 创建托管工作树的目录。留空则使用默认位置。", "worktree root 文件夹"],
-    ["自动删除旧工作树", "建议保持开启，以免旧工作树占用不必要的磁盘空间。", "worktree cleanup prune"],
+    ["自动删除旧工作树", "先保存一份恢复快照", "worktree cleanup prune snapshot"],
+    ["保留的工作树数量", "较旧的工作树会自动删除。已置顶或进行中的聊天所用的工作树会保留。", "worktree keep count retention cleanup"],
   ]),
   ...options("appshots", [
     ["快捷键", "同时按下两个 ⌘ 键", "appshot hotkey screenshot 快照 截图 Command Option Shift"],

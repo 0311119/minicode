@@ -10,7 +10,8 @@ import pytest
 from backend.conversations.repository import ConversationRepository
 from backend.ws.handler import WebSocketSession
 from backend.ws.session_lifecycle import SessionLifecycle
-from backend.ws.handlers.sidebar import handle_pin_reorder
+from backend.ws.handlers.conversation import handle_conversation_unarchive
+from backend.ws.handlers.sidebar import handle_pin, handle_pin_reorder
 from backend.ws.payload_contracts import validate_session_projection_payload
 
 
@@ -153,3 +154,50 @@ def test_real_inventory_producer_projects_pinned_order_and_revision_after_cold_r
     assert payload["pinned_conversation_ids"] == [bravo, alpha]
     assert payload["pinned_sort_mode"] == "manual"
     assert payload["inventory_revision"] == repository.list_conversations_with_revision()[1]
+
+
+@pytest.mark.asyncio
+async def test_pin_and_unarchive_handlers_restore_neighbor_order_custom_section_and_pin_membership(tmp_path):
+    repository = ConversationRepository(tmp_path / "conversations")
+    alpha, bravo, charlie = seed(repository, tmp_path, ("alpha", "bravo", "charlie"))
+    owner = Session(repository, "owner")
+
+    await handle_pin(owner, {"conversation_id": bravo, "pinned": False})
+    assert order(repository) == [alpha, charlie]
+    await handle_pin(owner, {"conversation_id": bravo, "pinned": True, "before_conversation_id": charlie})
+    assert order(repository) == [alpha, bravo, charlie]
+
+    custom_section = repository.thread_sections.create("Custom Work")
+    tail = repository.create_conversation(conversation_id="conv-pin-tail", title="tail", workspace_root=str(tmp_path),
+        execution_cwd=str(tmp_path), sidebar_section_id=custom_section["id"])
+    repository.set_conversation_pinned(tail.id, False)
+    repository.thread_sections.move_thread(alpha, custom_section["id"], before_item_key=f"thread:{tail.id}")
+    assert not repository.get_conversation(alpha).pinned
+
+    await handle_pin(owner, {"conversation_id": alpha, "pinned": True})
+    assert owner.results[-1]["data"]["previous_section_id"] == custom_section["id"]
+    prev_keys = owner.results[-1]["data"]["previous_section_item_keys"]
+    assert f"thread:{alpha}" in prev_keys
+
+    await handle_pin(owner, {
+        "conversation_id": alpha,
+        "pinned": False,
+        "restore_section_id": custom_section["id"],
+        "previous_section_item_keys": prev_keys,
+    })
+    assert not repository.get_conversation(alpha).pinned
+    sections = repository.thread_sections.list()
+    assert sections[0]["item_keys"] == [f"thread:{alpha}", f"thread:{tail.id}"]
+
+    repository.set_archived(bravo, True)
+    await handle_conversation_unarchive(owner, {"conversation_id": bravo, "restore_pin": True, "before_conversation_id": charlie})
+    assert not repository.get_conversation(bravo).archived
+    assert repository.get_conversation(bravo).pinned
+    assert order(repository) == [bravo, charlie]
+
+    unpinned_archived = repository.create_conversation(conversation_id="conv-unpinned-archived", title="plain", workspace_root=str(tmp_path))
+    repository.set_archived(unpinned_archived.id, True)
+    await handle_conversation_unarchive(owner, {"conversation_id": unpinned_archived.id, "restore_pin": True})
+    assert not repository.get_conversation(unpinned_archived.id).archived
+    assert not repository.get_conversation(unpinned_archived.id).pinned
+

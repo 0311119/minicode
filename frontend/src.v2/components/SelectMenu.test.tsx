@@ -720,4 +720,27 @@ describe("SelectMenu", () => {
     expect(document.activeElement).toBe(trigger);
     expect(onDialogEscape).not.toHaveBeenCalled();
   });
+
+  it("renders secondary selectedDescription alongside primary trigger label and optionDescriptions in options", () => {
+    render(
+      <SelectMenu
+        ariaLabel="麦克风设备"
+        className="settings-select"
+        value=""
+        selectedDescription="Built-in Mic"
+        optionDescriptions={{ "": "Built-in Mic" }}
+        onValueChange={() => {}}
+      >
+        <option value="">系统默认</option>
+        <option value="usb">USB Mic</option>
+      </SelectMenu>,
+    );
+    const trigger = screen.getByRole("button", { name: "麦克风设备，当前：系统默认（Built-in Mic）" });
+    expect(trigger.querySelector(".mc-select-trigger-label")?.textContent).toBe("系统默认");
+    expect(trigger.querySelector(".mc-select-trigger-description")?.textContent).toBe("Built-in Mic");
+    fireEvent.click(trigger);
+    const defaultOpt = screen.getByRole("option", { name: /系统默认/ });
+    expect(defaultOpt.querySelector(".mc-select-option-label")?.textContent).toBe("系统默认");
+    expect(defaultOpt.querySelector("small")?.textContent).toBe("Built-in Mic");
+  });
 });

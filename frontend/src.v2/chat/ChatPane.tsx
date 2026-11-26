@@ -4,7 +4,8 @@ import { LoaderCircle } from "../lib/icons";
 import { MessageList } from "./MessageList";
 import { OrdinaryVisualizationSurface } from "./visualizations/OrdinaryVisualizationSurface";
 import { Composer } from "../composer/Composer";
-import { ChatSearch } from "./ChatSearch";
+import { ChatSearch, type ChatSearchHandle } from "./ChatSearch";
+import { usePanelVisible } from "../shell/panelVisibility";
 import { SafeBoundary } from "../shell/ChunkErrorBoundary";
 import { ComposerErrorFallback } from "../components/ComposerErrorFallback";
 import { ChatErrorFallback } from "../components/ChatErrorFallback";
@@ -53,12 +54,17 @@ const ThreadSummary = ({ pane }: { pane: HTMLDivElement }) => {
 
 export const ChatPane = memo(function ChatPane({ active = true }: { active?: boolean }) {
   const { t: tr } = useI18n();
+  const panelVisible = usePanelVisible();
   const [showSearch, setShowSearch] = useState(false);
+  const [initialSearchQuery, setInitialSearchQuery] = useState("");
   const showSearchRef = useRef(showSearch);
   showSearchRef.current = showSearch;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const panelVisibleRef = useRef(panelVisible);
+  panelVisibleRef.current = panelVisible;
   const searchComposingRef = useRef(false);
+  const searchRef = useRef<ChatSearchHandle>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pane, setPane] = useState<HTMLDivElement | null>(null);
   const attachPane = useCallback((element: HTMLDivElement | null) => {
@@ -81,51 +87,110 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
   const hasCachedTarget = useAppStore(state => Boolean(state.pendingConversationSwitchId
     && state.conversationMessages[state.pendingConversationSwitchId]?.length));
   const previewConversationId = !pendingDraftMessage && hasCachedTarget ? pendingConversationSwitchId ?? undefined : undefined;
+  useLayoutEffect(() => {
+    const host = composerRegionEl?.closest<HTMLElement>(".workbench-stage")
+      ?? (typeof document !== "undefined" ? document.documentElement : null);
+    if (!host) return;
+    if (!floating || !composerRegionEl || previewConversationId) {
+      host.style.removeProperty("--right-panel-composer-overlay-height");
+      return;
+    }
+    const syncHeight = () => {
+      const height = Math.ceil(composerRegionEl.getBoundingClientRect().height);
+      host.style.setProperty("--right-panel-composer-overlay-height", `${height}px`);
+    };
+    syncHeight();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(syncHeight) : null;
+    observer?.observe(composerRegionEl);
+    window.addEventListener("resize", syncHeight);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", syncHeight);
+      host.style.removeProperty("--right-panel-composer-overlay-height");
+    };
+  }, [floating, composerRegionEl, previewConversationId]);
   const showLoading = !pendingDraftMessage && !previewConversationId && (Boolean(pendingConversationSwitchId) || (isHydrating && !hasMessages));
   const switching = showLoading || Boolean(previewConversationId);
 
   const handleCloseSearch = useCallback(() => {
+    searchRef.current?.clearHighlights();
+    setInitialSearchQuery("");
     setShowSearch(false);
-    window.getSelection()?.removeAllRanges();
   }, []);
+
+  const readInitialSearchQuery = useCallback(() => {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed) return "";
+    let node: Node | null = selection.anchorNode;
+    const container = containerRef.current;
+    if (container && node) {
+      let inside = false;
+      while (node) {
+        if (node === container) {
+          inside = true;
+          break;
+        }
+        if (node.parentNode) {
+          node = node.parentNode;
+        } else {
+          const root = node.getRootNode();
+          node = root instanceof ShadowRoot ? root.host : null;
+        }
+      }
+      if (!inside) return "";
+    }
+    const text = selection.toString();
+    if (!text || /[\r\n]/.test(text)) return "";
+    return text.trim();
+  }, []);
+
+  const openOrFocusSearch = useCallback(() => {
+    if (showSearchRef.current) {
+      searchRef.current?.focusAndSelect();
+      return;
+    }
+    setInitialSearchQuery(readInitialSearchQuery());
+    setShowSearch(true);
+  }, [readInitialSearchQuery]);
 
   useEffect(() => {
     searchComposingRef.current = false;
+    searchRef.current?.clearHighlights();
+    setInitialSearchQuery("");
     setShowSearch(false);
   }, [conversationId, pendingConversationSwitchId]);
 
   useEffect(() => {
+    const isInsidePaneOrSearchBar = (target: EventTarget | null) => {
+      if (!(target instanceof Node)) return true;
+      if (target === document || target === document.body || target === document.documentElement) return true;
+      if (containerRef.current?.contains(target)) return true;
+      if (target instanceof Element && target.closest("[data-content-search-bar]")) return true;
+      return false;
+    };
+
     const onCaptureKeyDown = (e: KeyboardEvent) => {
-      if (!activeRef.current) return;
-      if (e.key.toLowerCase() === "f" && (e.ctrlKey || e.metaKey)) {
-        if (e.target instanceof Node && e.target !== document && e.target !== document.body && !containerRef.current?.contains(e.target)) return;
+      if (!activeRef.current || !panelVisibleRef.current) return;
+      if (e.key.toLowerCase() === "f" && (e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+        if (!isInsidePaneOrSearchBar(e.target)) return;
         const state = useAppStore.getState();
         if (state.appMode === "code" && state.panelSlots.find((slot) => slot.focused)?.kind === "editor") return;
         e.preventDefault();
         e.stopPropagation();
-        setShowSearch((current) => !current);
+        openOrFocusSearch();
       }
     };
 
     const onEscapeKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || !activeRef.current || !showSearchRef.current) return;
+      if (e.key !== "Escape" || e.defaultPrevented || !activeRef.current || !panelVisibleRef.current || !showSearchRef.current) return;
       if (e.isComposing || e.keyCode === 229 || searchComposingRef.current) return;
       if (hasActiveFocusTrap()) return;
       if (e.target instanceof Element && e.target.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return;
-      if (
-        e.target instanceof Node
-        && e.target !== document
-        && e.target !== document.body
-        && e.target !== document.documentElement
-        && !containerRef.current?.contains(e.target)
-      ) {
-        return;
-      }
-      window.getSelection()?.removeAllRanges();
-      setShowSearch(false);
+      if (!isInsidePaneOrSearchBar(e.target)) return;
+      handleCloseSearch();
     };
 
-    const onRequestSearch = () => setShowSearch(true);
+    const onRequestSearch = () => openOrFocusSearch();
 
     window.addEventListener("keydown", onCaptureKeyDown, true);
     window.addEventListener("keydown", onEscapeKeyDown, false);
@@ -135,7 +200,7 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
       window.removeEventListener("keydown", onEscapeKeyDown, false);
       window.removeEventListener("chat:request-search", onRequestSearch);
     };
-  }, []);
+  }, [handleCloseSearch, openOrFocusSearch]);
 
   return (
     <div
@@ -166,6 +231,9 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
         <div ref={setChatMainEl} className="chat-pane-main">
           {showSearch && (
             <ChatSearch
+              ref={searchRef}
+              visible={active && panelVisible}
+              initialQuery={initialSearchQuery}
               onClose={handleCloseSearch}
               containerRef={messageContainerRef}
               onCompositionChange={(composing) => { searchComposingRef.current = composing; }}

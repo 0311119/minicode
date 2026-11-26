@@ -150,7 +150,7 @@ it("requests microphone access only on a real open, keeps loading through the de
     { deviceId: "usb", label: "USB microphone", kind: "audioinput" },
     { deviceId: "camera", label: "Camera", kind: "videoinput" },
   ]));
-  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["Default alias（默认）", "USB microphone"]);
+  expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["系统默认Default alias", "USB microphone"]);
   expect(screen.getByRole("separator")).toBeTruthy();
   expect(screen.queryByRole("status")).toBeNull();
   expect(stopMicrophone).toHaveBeenCalledTimes(1);
@@ -286,9 +286,11 @@ it("uses the real default microphone display name and persists the default alias
   useAppStore.setState({ workbenchPreferences: { ...useAppStore.getState().workbenchPreferences, microphoneId: "hardware-usb" } });
   render(<VoiceSettings />);
   fireEvent.click(await screen.findByRole("button", { name: "麦克风设备，当前：USB 麦克风" }));
-  fireEvent.click(await screen.findByRole("option", { name: "USB 麦克风（默认）" }));
+  fireEvent.click(await screen.findByRole("option", { name: /系统默认/ }));
   await waitFor(() => expect(useAppStore.getState().workbenchPreferences.microphoneId).toBe(""));
-  expect(screen.getByRole("button", { name: "麦克风设备，当前：USB 麦克风（默认）" })).toBeTruthy();
+  const defaultTrigger = screen.getByRole("button", { name: "麦克风设备，当前：系统默认（USB 麦克风）" });
+  expect(defaultTrigger.querySelector(".mc-select-trigger-label")?.textContent).toBe("系统默认");
+  expect(defaultTrigger.querySelector(".mc-select-trigger-description")?.textContent).toBe("USB 麦克风");
   expect(useAppStore.getState().draft).toBe("keep current draft");
 });
 
@@ -312,8 +314,8 @@ it("uses physical Mac Fn capture and releases its owner on save and while the vo
   act(() => nativeCapture!({ value: "Fn+Space" }));
   await waitFor(() => expect(bridge!.configure).toHaveBeenCalledWith({ holdHotkey: "Fn+Space" }));
   expect(bridge.captureShortcut).toHaveBeenLastCalledWith(false); expect(bridge.suspend).toHaveBeenLastCalledWith(false);
-  expect(trigger.closest(".voice-shortcut-control")!.querySelector(".voice-shortcut-value")!.textContent).toBe("Fn+Space");
-  fireEvent.click(trigger); await waitFor(() => expect(bridge!.captureShortcut).toHaveBeenLastCalledWith(true));
+  expect(screen.getByRole("button", { name: "听写快捷键" }).closest(".voice-shortcut-control")!.querySelector(".voice-shortcut-value")!.textContent).toBe("Fn+Space");
+  fireEvent.click(screen.getByRole("button", { name: "听写快捷键" })); await waitFor(() => expect(bridge!.captureShortcut).toHaveBeenLastCalledWith(true));
   view.rerender(<VoiceSettings active={false} />);
   await waitFor(() => expect(bridge!.captureShortcut).toHaveBeenLastCalledWith(false));
   expect(nativeCapture).toBeUndefined(); expect(bridge.suspend).toHaveBeenLastCalledWith(false); expect(bridge.configure).toHaveBeenCalledTimes(1);
@@ -402,4 +404,74 @@ it("shows all recordings only when clearing an actual selected-recording view", 
   expect(document.querySelectorAll(".voice-history-row")).toHaveLength(20);
   expect(screen.queryByRole("button", { name: "显示所有录音" })).toBeNull();
   expect(screen.queryByText("Transcript 21")).toBeNull();
+});
+
+it("renders the Advanced collapse row as a standalone compact row, expands on searchTarget or saved toggleHotkey", async () => {
+  bridge = nativeBridge("Ctrl+Shift+Space");
+  const view = render(<VoiceSettings />);
+  const advBtn = await screen.findByRole("button", { name: "高级" });
+  expect(advBtn.closest(".voice-advanced-row")?.classList.contains("settings-row-compact")).toBe(true);
+  expect(advBtn.closest(".settings-row-description")).toBeNull();
+  const panelId = advBtn.getAttribute("aria-controls")!;
+  const panel = document.getElementById(panelId)!;
+  expect(panel.hidden).toBe(true);
+  expect(advBtn.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByRole("button", { name: "单击听写快捷键" })).toBeNull();
+
+  fireEvent.click(advBtn);
+  expect(advBtn.getAttribute("aria-expanded")).toBe("true");
+  expect(panel.hidden).toBe(false);
+  expect(screen.getByRole("button", { name: "单击听写快捷键" })).toBeTruthy();
+
+  fireEvent.click(advBtn);
+  expect(advBtn.getAttribute("aria-expanded")).toBe("false");
+  expect(panel.hidden).toBe(true);
+
+  view.rerender(<VoiceSettings searchTarget="单击听写快捷键" />);
+  expect(screen.queryByRole("button", { name: "高级" })).toBeNull();
+  expect(panel.hidden).toBe(false);
+  expect(screen.getByRole("button", { name: "单击听写快捷键" })).toBeTruthy();
+});
+
+it("renders readonly shortcut capture input and independent Cancel control that releases bridge without saving", async () => {
+  bridge = nativeBridge("Ctrl+Shift+Space");
+  render(<VoiceSettings />);
+  const editBtn = await screen.findByRole("button", { name: "听写快捷键" });
+  fireEvent.click(editBtn);
+
+  const captureInput = screen.getByRole("textbox", { name: "听写快捷键录入" }) as HTMLInputElement;
+  expect(captureInput.readOnly).toBe(true);
+  expect(captureInput.value).toBe("按下快捷键");
+  expect(captureInput.getAttribute("data-shortcut-recording")).toBe("true");
+  expect(document.activeElement).toBe(captureInput);
+
+  const cancelBtn = screen.getByRole("button", { name: "取消" });
+  fireEvent.mouseDown(cancelBtn);
+  fireEvent.click(cancelBtn);
+  await waitFor(() => expect(bridge!.suspend).toHaveBeenLastCalledWith(false));
+  expect(bridge.configure).not.toHaveBeenCalled();
+  expect(screen.queryByRole("textbox", { name: "听写快捷键录入" })).toBeNull();
+  const restoredBtn = screen.getByRole("button", { name: "听写快捷键" });
+  expect(document.activeElement).toBe(restoredBtn);
+  expect(restoredBtn.closest(".voice-shortcut-control")!.querySelector(".voice-shortcut-value")!.textContent).toBe("Ctrl+Shift+Space");
+
+  fireEvent.click(restoredBtn);
+  const recaptureInput = screen.getByRole("textbox", { name: "听写快捷键录入" });
+  fireEvent.keyDown(recaptureInput, { key: "Escape" });
+  await waitFor(() => expect(bridge!.suspend).toHaveBeenLastCalledWith(false));
+  expect(screen.queryByRole("textbox", { name: "听写快捷键录入" })).toBeNull();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "听写快捷键" }));
+});
+
+it("aligns dictionary and capture input surfaces without global 2px glow or mobile font override", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const voiceCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/VoiceSettings.css"), "utf8");
+  const polishCss = readFileSync(resolve(process.cwd(), "src.v2/styles/ui-polish.css"), "utf8");
+  expect(voiceCss).toContain("var(--codex-background-control)");
+  expect(voiceCss).toContain("var(--border-strong)");
+  expect(voiceCss).toContain("var(--codex-ring-secondary)");
+  expect(voiceCss).toContain("box-shadow: none");
+  expect(polishCss).toContain(".voice-dictionary-entry input");
+  expect(polishCss).toContain(".voice-shortcut-capture-input");
 });

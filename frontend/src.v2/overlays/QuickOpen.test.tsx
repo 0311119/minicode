@@ -381,4 +381,23 @@ describe("QuickOpen", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(200); });
     expect(screen.getByText("路径超出当前工作区范围。")).toBeTruthy();
   });
+
+  it("mounts inside the unified search container alongside preserved quick-open hooks", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const css = readFileSync(resolve(process.cwd(), "src.v2/overlays/UnifiedSearchDialog.css"), "utf8");
+    render(<QuickOpen />);
+    const dialog = screen.getByRole("dialog", { name: "快速打开文件" });
+    const backdrop = dialog.parentElement as HTMLElement;
+    expect(backdrop.classList.contains("overlay-backdrop")).toBe(true);
+    expect(backdrop.classList.contains("unified-search-backdrop")).toBe(true);
+    expect(dialog.classList.contains("quick-open-surface")).toBe(true);
+    expect(dialog.classList.contains("unified-search-dialog")).toBe(true);
+    expect(css).toContain("--dialog-overlay");
+    expect(css).toContain("min(48rem, calc(92vw / var(--codex-window-zoom, 1)))");
+    expect(css).toContain("min(440px, max(120px, calc(90vh / var(--codex-window-zoom, 1) - 64px)))");
+    expect(css).toContain("height: var(--command-menu-max-height)");
+    expect(css).toContain("border-radius: 16px");
+    expect(css).toContain("backdrop-filter: blur(24px)");
+  });
 });

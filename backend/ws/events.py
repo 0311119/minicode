@@ -229,9 +229,12 @@ ServerEventType = Literal[
     "diff.git_staged",
     "diff.git_stage_file",
     "diff.git_unstage_file",
+    "diff.git_stage_hunk",
+    "diff.git_unstage_hunk",
     "diff.git_stage_all",
     "diff.git_unstage_all",
     "diff.git_revert_file",
+    "diff.git_revert_hunk",
     "diff.git_revert_all",
 ]
 
@@ -374,9 +377,12 @@ ClientCommandType = Literal[
     "diff.git_staged",
     "diff.git_stage_file",
     "diff.git_unstage_file",
+    "diff.git_stage_hunk",
+    "diff.git_unstage_hunk",
     "diff.git_stage_all",
     "diff.git_unstage_all",
     "diff.git_revert_file",
+    "diff.git_revert_hunk",
     "diff.git_revert_all",
     # MCP / Environment / Git status
     "diff.git_revert_patch",

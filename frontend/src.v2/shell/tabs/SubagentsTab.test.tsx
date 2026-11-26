@@ -1310,4 +1310,29 @@ describe("SubagentsTab", () => {
     expect(screen.getByText("没有已开启的子代理")).toBeTruthy();
   });
 
+  it("exposes a capability-gated Custom Agents entry without mixing roles into the task list", () => {
+    useAppStore.setState({
+      runtimeCapabilities: { feature_flags: { agent_editor: { enabled: true, source: "default" } } },
+      agentEditorOpen: false,
+      draft: "Keep subagents draft",
+      subagents: [{ id: "running-1", role: "reviewer", status: "running", displayName: "Audit task" }],
+    });
+    const view = render(<SubagentsTab />);
+    const editorBtn = screen.getByRole("button", { name: "打开智能体编辑器" });
+    expect(editorBtn.textContent).toBe("自定义智能体");
+    expect(screen.getByRole("button", { name: "打开子智能体任务：Audit task" })).toBeTruthy();
+
+    fireEvent.click(editorBtn);
+    expect(useAppStore.getState()).toMatchObject({
+      agentEditorOpen: true,
+      draft: "Keep subagents draft",
+    });
+
+    useAppStore.setState({
+      runtimeCapabilities: { feature_flags: { agent_editor: { enabled: false, source: "settings" } } },
+    });
+    view.rerender(<SubagentsTab />);
+    expect(screen.queryByRole("button", { name: "打开智能体编辑器" })).toBeNull();
+  });
+
 });

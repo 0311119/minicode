@@ -531,6 +531,7 @@ interface DiffBodyProps {
   rawPatch?: string;
   inline?: boolean;
   fullContext?: FullDiffContext | null;
+  hunkActions?: (hunkIndex: number, hunkHeader: string) => React.ReactNode;
 }
 
 interface DiffReadingProps extends DiffBodyProps {
@@ -541,7 +542,7 @@ interface DiffReadingProps extends DiffBodyProps {
   onExpandContext: (gap: DiffContextGap, direction: ContextDirection) => void;
 }
 
-const DiffBody = memo(({ lines, annotationSourceKey, language, viewMode = "unified", comments, filePath, workspaceRoot, conversationId, annotationMode, commentsEnabled = true, approvalComments, rawPatch, inline = false, fullContext }: DiffBodyProps) => {
+const DiffBody = memo(({ lines, annotationSourceKey, language, viewMode = "unified", comments, filePath, workspaceRoot, conversationId, annotationMode, commentsEnabled = true, approvalComments, rawPatch, inline = false, fullContext, hunkActions }: DiffBodyProps) => {
   const [contextExpansion, setContextExpansion] = useState<ContextExpansion>({});
   const [wideBody, setWideBody] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -650,7 +651,7 @@ const DiffBody = memo(({ lines, annotationSourceKey, language, viewMode = "unifi
     }
   }, [actualMode]);
   const props: DiffReadingProps = { lines: projectedLines, annotationSourceKey, language, comments, filePath, workspaceRoot, annotations, wordSpans: words.spansByLine,
-    colorized, inline,
+    colorized, inline, hunkActions,
     contextGaps: displayContext?.gaps ?? new Map(),
     onExpandContext: (gap, direction) => setContextExpansion(current => expandDiffContext(current, gap.key, direction)),
   };
@@ -664,7 +665,7 @@ const DiffBody = memo(({ lines, annotationSourceKey, language, viewMode = "unifi
   </div>;
 });
 
-const UnifiedDiffBody = ({ lines, comments, filePath, workspaceRoot, annotations, wordSpans, colorized, inline, contextGaps, onExpandContext }: DiffReadingProps) => {
+const UnifiedDiffBody = ({ lines, comments, filePath, workspaceRoot, annotations, wordSpans, colorized, inline, contextGaps, onExpandContext, hunkActions }: DiffReadingProps) => {
   const workingDirectory = useAppStore((s) => s.workingDirectory);
   const commentMap = useMemo(() => {
     if (!comments) return new Map<number, DiffLineCommentData>();
@@ -679,7 +680,7 @@ const UnifiedDiffBody = ({ lines, comments, filePath, workspaceRoot, annotations
     <div className="mc-diff-code-body">
       {lines.map((line, colorIndex) => {
         if (line.kind === "hunk") return <DiffHunkDivider key={`hunk-${colorIndex}`} line={line} inline={inline}
-          gap={contextGaps.get(line)} onExpand={onExpandContext} />;
+          gap={contextGaps.get(line)} onExpand={onExpandContext} hunkActions={hunkActions} />;
         const i = line.lineIndex ?? `full:${line.unifiedIndex}`;
         const commentIndex = line.lineIndex;
         return (
@@ -726,13 +727,21 @@ interface SplitRow {
   rightIndex?: number;
 }
 
-const DiffHunkDivider = ({ line, inline, gap, onExpand }: { line: DiffLine; inline?: boolean; gap?: DiffContextGap;
-  onExpand?: (gap: DiffContextGap, direction: ContextDirection) => void }) => {
+const DiffHunkDivider = ({ line, inline, gap, onExpand, hunkActions }: { line: DiffLine; inline?: boolean; gap?: DiffContextGap;
+  onExpand?: (gap: DiffContextGap, direction: ContextDirection) => void;
+  hunkActions?: (hunkIndex: number, hunkHeader: string) => React.ReactNode }) => {
   const { t: tr } = useI18n();
+  const renderedHunkActions = line.hunkIndex !== undefined && hunkActions ? hunkActions(line.hunkIndex, line.text) : null;
   if (gap) {
-    if (gap.remaining === 0) return null;
+    if (gap.remaining === 0) {
+      if (!renderedHunkActions) return null;
+      return <div className="mc-diff-hunk-divider mc-diff-hunk-action-bar" data-hunk-index={line.hunkIndex}>
+        <span className="mc-diff-hunk-range">{line.text}</span>
+        <span className="mc-diff-hunk-actions">{renderedHunkActions}</span>
+      </div>;
+    }
     const expand = (direction: ContextDirection, event: React.MouseEvent) => onExpand!(gap, event.shiftKey ? "all" : direction);
-    return <div className="mc-diff-hunk-divider mc-diff-context-divider">
+    return <div className="mc-diff-hunk-divider mc-diff-context-divider" data-hunk-index={line.hunkIndex}>
       <button type="button" className="mc-diff-context-label" onClick={event => expand("both", event)}>
         {gap.remaining.toLocaleString()} {tr("行未修改")}
       </button>
@@ -744,11 +753,15 @@ const DiffHunkDivider = ({ line, inline, gap, onExpand }: { line: DiffLine; inli
           onClick={event => expand(gap.allowUp && gap.allowDown ? "both" : gap.allowUp ? "up" : "down", event)}><Rows3 size={14} /></button>}
         {gap.remaining > 20 && <button type="button" onClick={event => expand("all", event)}>{tr("展开全部")}</button>}
       </span>
+      {renderedHunkActions && <span className="mc-diff-hunk-actions">{renderedHunkActions}</span>}
     </div>;
   }
   const omitted = Math.max(line.oldGap ?? 0, line.newGap ?? 0);
-  if (omitted <= 0) return null;
-  return <div className="mc-diff-hunk-divider"><span>{omitted.toLocaleString()} {tr("行未修改")}</span></div>;
+  if (omitted <= 0 && !renderedHunkActions) return null;
+  return <div className="mc-diff-hunk-divider mc-diff-hunk-action-bar" data-hunk-index={line.hunkIndex}>
+    <span>{omitted > 0 ? `${omitted.toLocaleString()} ${tr("行未修改")}` : line.text}</span>
+    {renderedHunkActions && <span className="mc-diff-hunk-actions">{renderedHunkActions}</span>}
+  </div>;
 };
 
 const lineLocations = (line: DiffLine): DiffLineLocation[] => [
@@ -788,7 +801,7 @@ const DiffLineGutter = ({ line, filePath, workspaceRoot, side, annotations }: { 
   );
 };
 
-const SplitDiffBody = ({ lines, comments, filePath, workspaceRoot, annotations, wordSpans, colorized, contextGaps, onExpandContext }: DiffReadingProps) => {
+const SplitDiffBody = ({ lines, comments, filePath, workspaceRoot, annotations, wordSpans, colorized, contextGaps, onExpandContext, hunkActions }: DiffReadingProps) => {
   const workingDirectory = useAppStore((s) => s.workingDirectory);
   const rows = useMemo(() => {
     const result: SplitRow[] = [];
@@ -847,7 +860,7 @@ const SplitDiffBody = ({ lines, comments, filePath, workspaceRoot, annotations, 
   return (
     <div className="mc-diff-code-body">
       {rows.map((row, i) => {
-        if (row.left?.kind === "hunk") return <DiffHunkDivider key={i} line={row.left} gap={contextGaps.get(row.left)} onExpand={onExpandContext} />;
+        if (row.left?.kind === "hunk") return <DiffHunkDivider key={i} line={row.left} gap={contextGaps.get(row.left)} onExpand={onExpandContext} hunkActions={hunkActions} />;
         const commentLineIndices = row.leftIndex === row.rightIndex
           ? [row.leftIndex]
           : [row.leftIndex, row.rightIndex];
@@ -1397,13 +1410,27 @@ const GitChangesTab = ({ viewMode, comparison, selection }: {
   const gitChanges = useAppStore(s => s.gitChanges);
   const workspaceRoot = useAppStore(s => s.workingDirectory);
   const conversationId = useAppStore(s => s.conversationId);
+  const expanded = useAppStore(s => s.rightPanelExpanded && s.rightPanelOpen);
   const navigation = useContext(ChangesNavigationContext)!;
   const [pendingAction, setPendingAction] = useState<string | null>(null);
   const pendingActionRef = useRef<string | null>(null);
   const files = comparison?.files ?? [];
   const source = selection.source;
   const snapshot = comparison?.snapshot;
-  const runAction = async (type: "diff.git_stage_file" | "diff.git_unstage_file" | "diff.git_stage_all" | "diff.git_unstage_all" | "diff.git_revert_file" | "diff.git_revert_all", path?: string) => {
+  const runAction = async (
+    type:
+      | "diff.git_stage_file"
+      | "diff.git_unstage_file"
+      | "diff.git_stage_hunk"
+      | "diff.git_unstage_hunk"
+      | "diff.git_stage_all"
+      | "diff.git_unstage_all"
+      | "diff.git_revert_file"
+      | "diff.git_revert_hunk"
+      | "diff.git_revert_all",
+    path?: string,
+    options?: { hunkIndex?: number; hunkHeader?: string },
+  ) => {
     if (!snapshot || pendingActionRef.current) return;
     const current = useAppStore.getState();
     if (current.conversationId !== conversationId || !workspaceRootsEqual(current.workingDirectory, workspaceRoot)) return;
@@ -1414,7 +1441,11 @@ const GitChangesTab = ({ viewMode, comparison, selection }: {
       const result = await sendClientCommandAwaitResult({ type, path,
         source: snapshot.source, snapshot_generation: snapshot.generation,
         environment_id: snapshot.environmentId, cwd_uri: snapshot.cwdUri,
-        confirmed: type === "diff.git_revert_file" || type === "diff.git_revert_all" ? true : undefined,
+        confirmed: type === "diff.git_revert_file" || type === "diff.git_revert_hunk" || type === "diff.git_revert_all" ? true : undefined,
+        ...(options?.hunkIndex !== undefined ? {
+          hunk_index: options.hunkIndex,
+          ...(options.hunkHeader ? { hunk_header: options.hunkHeader } : {}),
+        } : {}),
         conversation_id: snapshot.conversationId, workspace: snapshot.workspaceRoot,
       }, type, { silent: true });
       if (!commandResultSucceeded(result)) throw new Error(result.message || tr("Git 操作失败"));
@@ -1422,16 +1453,21 @@ const GitChangesTab = ({ viewMode, comparison, selection }: {
       pushToast(error instanceof Error ? error.message : tr("Git 操作失败"), "error", 5000);
     } finally { pendingActionRef.current = null; setPendingAction(null); }
   };
-  const revert = async (path?: string) => {
+  const revert = async (path?: string, hunk?: { hunkIndex: number; hunkHeader: string }) => {
     const { showConfirm } = await import("../overlays/DialogService");
     const confirmed = await showConfirm({ title: tr("放弃更改"),
-      message: path ? tr("确定放弃 {v0} 的本地更改吗？此操作无法撤销。", { v0: path }) : tr("确定放弃此范围内的全部更改吗？此操作无法撤销。"),
+      message: hunk ? tr("确定放弃 {v0} 的此修改块吗？此操作无法撤销。", { v0: path! })
+        : path ? tr("确定放弃 {v0} 的本地更改吗？此操作无法撤销。", { v0: path })
+        : tr("确定放弃此范围内的全部更改吗？此操作无法撤销。"),
       confirmLabel: tr("放弃"), cancelLabel: tr("取消"), danger: true });
-    if (confirmed) await runAction(path ? "diff.git_revert_file" : "diff.git_revert_all", path);
+    if (confirmed) await runAction(hunk ? "diff.git_revert_hunk" : path ? "diff.git_revert_file" : "diff.git_revert_all", path, hunk);
   };
+  const isConflict = (file: GitChangeFile) => file.status === "U";
+  const actionableFiles = files.filter(file => !isConflict(file));
+  const hasConflicts = actionableFiles.length < files.length;
   const busy = Boolean(pendingAction || comparison?.loading || !snapshot);
   const canModify = source === "unstaged" || source === "staged";
-  return <div className="mc-diff-git-layout">
+  return <div className="mc-diff-git-layout" data-expanded={expanded ? "true" : undefined}>
     <div className="mc-diff-file-sections mc-diff-git-sections">
     {comparison?.error ? <div className="mc-diff-file-loading" role="alert">{comparison.error}</div>
       : comparison?.status === "expected" ? <div className="mc-diff-file-loading">{tr(comparison.reason === "default_branch_unavailable" ? "没有可用的默认基准分支" : "无法找到所选分支的共同祖先")}</div>
@@ -1439,28 +1475,52 @@ const GitChangesTab = ({ viewMode, comparison, selection }: {
       : comparison?.loading && !files.length ? <div className="mc-diff-file-loading" role="status">{tr("正在加载 Git 更改...")}</div>
       : gitChanges.isGitRepo === false ? <div className="mc-diff-file-loading">{tr("当前文件夹未启用 Git")}</div>
       : comparison && !files.length ? <div className="mc-diff-file-loading">{tr("没有可显示的更改。")}</div> : null}
-    {files.filter(file => navigation.visiblePath === undefined || file.path === navigation.visiblePath).map(file => <GitFileDiff key={`${source}:${navigation.visiblePath === undefined ? `file:${file.path}` : "page"}`} file={file} source={source} snapshot={snapshot} viewMode={viewMode}
-      open={navigation.openPaths.has(file.path)} onToggle={() => navigation.setFileOpen(file.path, !navigation.openPaths.has(file.path))} actions={canModify && <>
-        <button type="button" disabled={busy} onClick={() => void revert(file.path)} title={tr("放弃更改")} aria-label={tr("放弃 {v0} 的更改", { v0: file.path })}><RotateCcw size={14} /></button>
-        <button type="button" disabled={busy} onClick={() => void runAction(source === "staged" ? "diff.git_unstage_file" : "diff.git_stage_file", file.path)}
-          title={tr(source === "staged" ? "取消暂存" : "暂存")} aria-label={tr(source === "staged" ? "取消暂存 {v0}" : "暂存 {v0}", { v0: file.path })}>
-          {source === "staged" ? <Minus size={14} /> : <Plus size={14} />}
-        </button>
-      </>} />)}
+    {files.filter(file => navigation.visiblePath === undefined || file.path === navigation.visiblePath).map(file => {
+      const conflict = isConflict(file);
+      const supportsHunkActions = canModify && !conflict && !file.isBinary && file.status !== "T"
+        && file.oldMode !== "160000" && file.newMode !== "160000";
+      return <GitFileDiff key={`${source}:${navigation.visiblePath === undefined ? `file:${file.path}` : "page"}`} file={file} source={source} snapshot={snapshot} viewMode={viewMode}
+        open={navigation.openPaths.has(file.path)} onToggle={() => navigation.setFileOpen(file.path, !navigation.openPaths.has(file.path))}
+        hunkActions={supportsHunkActions ? (hunkIndex, hunkHeader) => <>
+          <button type="button" className="mc-diff-hunk-action-btn" disabled={busy}
+            onClick={() => void revert(file.path, { hunkIndex, hunkHeader })}
+            title={tr("放弃此修改块")} aria-label={tr("放弃 {v0} 第 {v1} 处修改", { v0: file.path, v1: hunkIndex + 1 })}>
+            <RotateCcw size={13} />
+          </button>
+          <button type="button" className="mc-diff-hunk-action-btn" disabled={busy}
+            onClick={() => void runAction(source === "staged" ? "diff.git_unstage_hunk" : "diff.git_stage_hunk", file.path, { hunkIndex, hunkHeader })}
+            title={tr(source === "staged" ? "取消暂存此修改块" : "暂存此修改块")}
+            aria-label={tr(source === "staged" ? "取消暂存 {v0} 第 {v1} 处修改" : "暂存 {v0} 第 {v1} 处修改", { v0: file.path, v1: hunkIndex + 1 })}>
+            {source === "staged" ? <><Minus size={13} /><span>{tr("取消暂存")}</span></> : <><Plus size={13} /><span>{tr("暂存")}</span></>}
+          </button>
+        </> : undefined}
+        actions={canModify ? (conflict
+          ? <span className="mc-diff-conflict-badge" role="status">{tr("存在合并冲突")}</span>
+          : <>
+            <button type="button" disabled={busy} onClick={() => void revert(file.path)} title={tr("放弃更改")} aria-label={tr("放弃 {v0} 的更改", { v0: file.path })}><RotateCcw size={14} /></button>
+            <button type="button" disabled={busy} onClick={() => void runAction(source === "staged" ? "diff.git_unstage_file" : "diff.git_stage_file", file.path)}
+              title={tr(source === "staged" ? "取消暂存" : "暂存")} aria-label={tr(source === "staged" ? "取消暂存 {v0}" : "暂存 {v0}", { v0: file.path })}>
+              {source === "staged" ? <Minus size={14} /> : <Plus size={14} />}
+            </button>
+          </>) : undefined} />;
+    })}
 
     </div>
-    {canModify && files.length > 0 && <div className="mc-diff-git-actions">
-      {source === "unstaged" && <button type="button" disabled={busy} onClick={() => void revert()}><RotateCcw size={14} />{tr("全部放弃")}</button>}
-      <button type="button" disabled={busy} onClick={() => void runAction(source === "staged" ? "diff.git_unstage_all" : "diff.git_stage_all")}>
+    {canModify && actionableFiles.length > 0 && <div className="mc-diff-git-actions">
+      {source === "unstaged" && <button type="button" disabled={busy || hasConflicts} title={hasConflicts ? tr("请先解决合并冲突后再执行全部操作") : undefined}
+        onClick={() => void revert()}><RotateCcw size={14} />{tr("全部放弃")}</button>}
+      <button type="button" disabled={busy || hasConflicts} title={hasConflicts ? tr("请先解决合并冲突后再执行全部操作") : undefined}
+        onClick={() => void runAction(source === "staged" ? "diff.git_unstage_all" : "diff.git_stage_all")}>
         {source === "staged" ? <Minus size={14} /> : <Plus size={14} />}{tr(source === "staged" ? "全部取消暂存" : "全部暂存")}</button>
     </div>}
   </div>;
 };
 
-const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions }: {
+const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions, hunkActions }: {
   file: Partial<GitChangeFile> & { path: string };
   source: GitDiffSource; snapshot?: GitDiffSnapshot; viewMode: DiffViewMode; open: boolean; onToggle: () => void;
   actions: React.ReactNode;
+  hunkActions?: (hunkIndex: number, hunkHeader: string) => React.ReactNode;
 }) => {
   const { t: tr } = useI18n();
   const lines = useMemo(() => parseUnifiedDiff(file.patch ?? ""), [file.patch]);
@@ -1506,6 +1566,8 @@ const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions
   const fullError = contents.error?.message ?? contents.results?.find(result => result.type === "error" && result.error.type === "unknown");
   const errorMessage = typeof fullError === "string" ? fullError : fullError?.type === "error" ? fullError.error.message : undefined;
   const sectionLabel = tr(sourceLabels[source]);
+  const conflict = file.status === "U";
+  const hasDiffRows = lines.some(line => line.kind === "hunk" || line.kind === "add" || line.kind === "del" || line.kind === "context");
   return <DiffFileSection path={file.path} oldPath={file.oldPath} label={tr("审阅{v0} {v1}", { v0: sectionLabel, v1: file.path })} additions={file.additions}
     workspaceRoot={workspaceRoot} deleted={file.status === "D"} firstLine={firstChangedLine(lines, file.status === "D")}
     deletions={file.deletions} open={open} onToggle={onToggle} actions={<>
@@ -1513,14 +1575,15 @@ const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions
       {actions}
     </>}>
     <div ref={preview.element}><div ref={contents.element}>
+      {conflict && <div className="mc-diff-conflict-banner" role="status">{tr("此文件存在未解决的合并冲突，请先解决冲突后再暂存或取消暂存。")}</div>}
       {eligible && loadFullFiles && errorMessage && <div className="mc-diff-content-error" title={errorMessage}>
         <span>{tr("完整文件内容加载失败")}</span><button type="button" onClick={contents.retry}>{tr("重试")}</button>
       </div>}
-      {showPreview ? <GitDiffMediaPreview path={file.path} kind={kind} results={mediaContents.results} loading={loading}
+      {conflict && !hasDiffRows ? null : showPreview ? <GitDiffMediaPreview path={file.path} kind={kind} results={mediaContents.results} loading={loading}
         status={file.status === "A" ? "new" : file.status === "D" ? "deleted" : "changed"} workspaceRoot={workspaceRoot} conversationId={conversationId!} />
         : file.patch ? <DiffBody lines={lines} annotationSourceKey={`git:${source}:${file.path}`} viewMode={viewMode} rawPatch={file.patch} filePath={file.path}
           workspaceRoot={workspaceRoot} conversationId={conversationId} annotationMode={fileOwner ? undefined : "conversation"} commentsEnabled={!fileOwner}
-          fullContext={loadFullFiles ? full ?? cached : undefined} inline />
+          fullContext={loadFullFiles ? full ?? cached : undefined} hunkActions={hunkActions} inline />
         : <div className="mc-diff-file-loading">{tr("没有可显示的更改。")}</div>}
     </div></div>
   </DiffFileSection>;

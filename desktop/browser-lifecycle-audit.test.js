@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const { EventEmitter } = require("node:events");
@@ -183,6 +184,7 @@ test("authenticated manual navigation and its native redirects, children and his
   await new Promise(setImmediate);
   assert.equal(contents.stopCalls, 0);
   const nativeChild = h.createNativeContents();
+  contents.emit("before-mouse-event", {}, { type: "mouseDown" });
   const opened = contents.windowOpenHandler({ url: "http://localhost:3000/", disposition: "foreground-tab" });
   assert.equal(opened.action, "allow");
   assert.equal(opened.createWindow({ webContents: nativeChild, webPreferences: {} }), nativeChild);
@@ -452,6 +454,7 @@ test("native child windows adopt Chromium's original contents without replaying 
   await h.manager.create({ ...target, url: "https://example.com/" });
   const contents = h.views[0].webContents;
   const postBody = { contentType: "application/x-www-form-urlencoded", data: [{ type: "rawData", bytes: Buffer.from("form=original") }] };
+  contents.emit("before-mouse-event", {}, { type: "mouseDown" });
   const result = contents.windowOpenHandler({ url: "https://destination.example/submit", postBody });
   assert.equal(result.action, "allow"); assert.equal(typeof result.createWindow, "function");
   assert.equal(result.outlivesOpener, true);
@@ -491,6 +494,7 @@ test("OpenURLFromTab starts a missing guest exactly once with its original refer
     ] },
   ]) {
     const destination = "https://destination.example/original";
+    source.emit("before-mouse-event", {}, { type: "mouseDown" });
     const result = source.windowOpenHandler({ url: destination, disposition: "background-tab", referrer, postBody });
     assert.equal(result.outlivesOpener, true);
     const child = result.createWindow({ webContents: undefined, webPreferences: result.overrideBrowserWindowOptions.webPreferences });
@@ -517,6 +521,7 @@ test("a browser-created child keeps native navigation failure observable and clo
   h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
   const target = { id: "source", conversation_id: "owner", window_instance_id: "fixture-window" };
   await h.manager.create({ ...target, url: "https://source.example/" });
+  h.views[0].webContents.emit("before-mouse-event", {}, { type: "mouseDown" });
   const child = h.views[0].webContents.windowOpenHandler({ url: "https://destination.example/", disposition: "background-tab",
     referrer: { url: "https://source.example/", policy: "default" } }).createWindow({ webContents: undefined, webPreferences: {} });
   child.emit("did-fail-load", {}, -105, failure.message, "https://destination.example/", true);
@@ -538,6 +543,7 @@ test("an adopted native child continues its original POST with its exact inherit
   });
   const parent = h.views[0].webContents;
   const originalChild = h.createNativeContents();
+  parent.emit("before-mouse-event", {}, { type: "mouseDown" });
   const child = parent.windowOpenHandler({ url: new URL("/submit", url).href }).createWindow({ webContents: originalChild, webPreferences: {} });
   const results = [];
   h.beforeRequest({ id: 21, webContentsId: originalChild.id, resourceType: "mainFrame", method: "POST", url: new URL("/submit", url).href }, result => results.push(result));
@@ -987,6 +993,7 @@ test("known blob download grants stay exact and native child pages inherit contr
   await h.executeCaptured({ ...target, target_id: target.id, action: "allow_download", url }, control);
   const parent = h.views[0].webContents;
   const originalChild = h.createNativeContents();
+  parent.emit("before-mouse-event", {}, { type: "mouseDown" });
   const child = parent.windowOpenHandler({ url: "https://example.com/child" }).createWindow({ webContents: originalChild, webPreferences: {} });
   assert.equal(child, originalChild);
   assert.equal(attemptDownload(h, child, url).prevented, true);
@@ -1108,6 +1115,7 @@ test("download location persists and drives automatic saves, save prompts, folde
     let savedPath;
     const item = Object.assign(new EventEmitter(), { getFilename: () => "report.txt", getURL: () => "https://example.com/report.txt", getTotalBytes: () => 8,
       getReceivedBytes: () => 0, getSavePath: () => savedPath, setSavePath(value) { savedPath = value; }, isPaused: () => false, canResume: () => false });
+    views[0].webContents.emit("before-mouse-event", {}, { type: "mouseDown" });
     session.listeners.get("will-download")({ preventDefault() { assert.fail("download was unexpectedly blocked"); } }, item, views[0].webContents);
     items.push(item);
     return savedPath;
@@ -1189,6 +1197,7 @@ test("same-name downloads reserve live paths before disk creation and release th
     let savePath = "";
     const item = Object.assign(new EventEmitter(), { getFilename: () => "report.txt", getURL: () => "https://example.com/report.txt", getTotalBytes: () => 8,
       getReceivedBytes: () => 0, getSavePath: () => savePath, setSavePath(value) { savePath = value; }, isPaused: () => false, canResume: () => false });
+    views[0].webContents.emit("before-mouse-event", {}, { type: "mouseDown" });
     session.listeners.get("will-download")({ preventDefault() { assert.fail("download unexpectedly blocked"); } }, item, views[0].webContents);
     return item;
   };
@@ -1263,7 +1272,7 @@ test("committed browser settings cross the actual preload subscription in both w
   manager.setBrowserSettings({ origin: "https://a.example/one", permission: "notifications", allowed: true });
   manager.setBrowserSettings({ origin: "https://b.example/two", permission: "geolocation", allowed: true });
   assert.deepEqual(firstChanges, secondChanges);
-  const policyDefaults = { camera: "ask", microphone: "ask", geolocation: "ask", notifications: "ask", "clipboard-read": "ask", mediaKeySystem: "allow", sound: "allow", images: "allow", javascript: "allow", usb: "ask" };
+  const policyDefaults = { camera: "ask", microphone: "ask", geolocation: "ask", notifications: "ask", "clipboard-read": "ask", automaticDownloads: "ask", mediaKeySystem: "allow", sound: "allow", images: "allow", javascript: "allow", popups: "block", pdfDocuments: "open-in-browser", insecureContent: "block", usb: "ask" };
   assert.deepEqual(firstChanges.at(-1), { browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false, promptForDownloadLocation: false, downloadDirectory: null, browserUse: browserUseSettings(), extensions: { enabled: false },
     sitePermissions: { "https://a.example": ["notifications"], "https://b.example": ["geolocation"] },
     sitePolicy: { defaults: policyDefaults, devices: [], origins: { "https://a.example": { notifications: "allow" }, "https://b.example": { geolocation: "allow" } } } });
@@ -1893,6 +1902,179 @@ test("runNavigationAction('stop') cancels pending provisional navigation, stops 
     assert.equal(h.manager.runNavigationAction({ ...target, action: "stop" }, { manualNavigation: true }), true);
     releasePending?.();
     await assert.rejects(navSlow, /cancelled/);
+  } finally {
+    h.manager.disposeAll();
+  }
+});
+
+test("site policy exposes popups, automaticDownloads, pdfDocuments, insecureContent with non-uniform contracts and persists across reload", () => {
+  const dir = makeTestDirectory(path.join(os.tmpdir(), "minicode-site-policy-categories-"));
+  const settingsFile = path.join(dir, "settings.json");
+  const h1 = browserHarness();
+  h1.manager.init({ browserSettingsPath: settingsFile });
+  const initial = h1.manager.getSitePolicy();
+  assert.equal(initial.categories[0].id, "camera");
+  assert.deepEqual(
+    structuredClone(initial.categories.find(item => item.id === "popups")),
+    { id: "popups", group: "content", allowedSettings: ["allow", "block"], defaultSettings: ["allow", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  );
+  assert.deepEqual(
+    structuredClone(initial.categories.find(item => item.id === "automaticDownloads")),
+    { id: "automaticDownloads", group: "additionalPermissions", allowedSettings: ["ask", "allow", "block"], defaultSettings: ["ask", "block"], supportsDefaultChoice: true, supportsSiteExceptions: true },
+  );
+  assert.deepEqual(
+    structuredClone(initial.categories.find(item => item.id === "pdfDocuments")),
+    { id: "pdfDocuments", group: "additionalContent", allowedSettings: ["open-in-browser", "download"], defaultSettings: ["open-in-browser", "download"], supportsDefaultChoice: true, supportsSiteExceptions: false, prefKey: "plugins.always_open_pdf_externally" },
+  );
+  assert.deepEqual(
+    structuredClone(initial.categories.find(item => item.id === "insecureContent")),
+    { id: "insecureContent", group: "additionalContent", allowedSettings: ["allow", "block"], defaultSettings: ["block"], supportsDefaultChoice: false, supportsSiteExceptions: true },
+  );
+  assert.equal(initial.alwaysOpenPdfExternally, false);
+  assert.equal(initial.guestMode, false);
+
+  assert.throws(() => h1.manager.setSitePolicy({ category: "insecureContent", setting: "allow" }), /individual websites/);
+  assert.throws(() => h1.manager.setSitePolicy({ origin: "https://site.example", category: "pdfDocuments", setting: "download" }), /per-site exceptions/);
+  assert.throws(() => h1.manager.setSitePolicy({ category: "automaticDownloads", setting: "allow" }), /individual website/);
+
+  h1.manager.setSitePolicy({ category: "popups", setting: "allow" });
+  h1.manager.setSitePolicy({ category: "pdfDocuments", setting: "download" });
+  h1.manager.setSitePolicy({ origin: "https://site.example", category: "insecureContent", setting: "allow" });
+  h1.manager.setSitePolicy({ origin: "https://site.example", category: "automaticDownloads", setting: "block" });
+
+  const h2 = browserHarness();
+  h2.manager.init({ browserSettingsPath: settingsFile });
+  const reloaded = h2.manager.getSitePolicy();
+  assert.equal(reloaded.defaults.popups, "allow");
+  assert.equal(reloaded.defaults.pdfDocuments, "download");
+  assert.equal(reloaded.alwaysOpenPdfExternally, true);
+  assert.equal(reloaded.sites.find(s => s.origin === "https://site.example")?.settings.insecureContent, "allow");
+  assert.equal(reloaded.sites.find(s => s.origin === "https://site.example")?.settings.automaticDownloads, "block");
+
+  h2.manager.init({ browserSettingsPath: settingsFile, guestMode: true });
+  assert.equal(h2.manager.getSitePolicy().guestMode, true);
+  assert.throws(() => h2.manager.setSitePolicy({ category: "pdfDocuments", setting: "open-in-browser" }), /guest mode/);
+});
+
+test("enforces popups (with redirects), multi-file automaticDownloads bursts, pdfDocuments headers, and HTTPS insecureContent mixed subresources", async () => {
+  const dir = makeTestDirectory(path.join(os.tmpdir(), "minicode-site-policy-enforce-"));
+  const settingsFile = path.join(dir, "settings.json");
+  let promptCalls = 0;
+  let nextPromptResponse = 2; // Allow permanently
+  const h = browserHarness({
+    async showMessageBox() {
+      promptCalls += 1;
+      return { response: nextPromptResponse };
+    },
+  });
+  h.manager.init({ browserSettingsPath: settingsFile, lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+  h.manager.setBrowserSettings({ downloadDirectory: dir });
+  try {
+    await h.manager.create({ id: "policy-tab", conversation_id: "policy-owner", window_instance_id: "fixture-window", url: "https://site.example/app" });
+    const contents = h.views[0].webContents;
+    contents.emit("did-stop-loading");
+
+    // 1. Popups & redirects: blocked by default without activation; single click allows once then blocks second unactivated popup
+    assert.equal(contents.windowOpenHandler({ url: "https://other.example/popup-1" }).action, "deny");
+    contents.emit("before-mouse-event", {}, { type: "mouseDown" });
+    assert.equal(contents.windowOpenHandler({ url: "https://other.example/popup-once" }).action, "allow");
+    assert.equal(contents.windowOpenHandler({ url: "https://other.example/popup-burst" }).action, "deny");
+
+    // Unactivated cross-origin navigation on loaded page is blocked under popups=block; allowed once popups=allow
+    const nowAfterIdle = Date.now() + 3000;
+    const hIdle = browserHarness({}, { Date: { now: () => nowAfterIdle } });
+    hIdle.manager.init({ browserSettingsPath: settingsFile, lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+    await hIdle.manager.create({ id: "redirect-tab", conversation_id: "policy-owner", window_instance_id: "fixture-window", url: "https://site.example/app" });
+    const idleContents = hIdle.views[0].webContents;
+    idleContents.emit("did-finish-load");
+    let blockedRedirect = false;
+    idleContents.emit("will-navigate", { preventDefault() { blockedRedirect = true; } }, "https://other.example/redirected");
+    assert.equal(blockedRedirect, true);
+    hIdle.manager.setSitePolicy({ origin: "https://site.example", category: "popups", setting: "allow" });
+    assert.equal(idleContents.windowOpenHandler({ url: "https://other.example/popup-allowed" }).action, "allow");
+    let allowedRedirect = false;
+    idleContents.emit("will-navigate", { preventDefault() { allowedRedirect = true; } }, "https://other.example/redirected");
+    assert.equal(allowedRedirect, false);
+
+    // 2. Automatic downloads burst: 1st admitted, 2nd triggers ask prompt -> user cancels (no history leak); new click -> user approves permanently
+    const makeDownload = (name) => {
+      let savePath = "";
+      let paused = false;
+      let cancelled = false;
+      const item = Object.assign(new EventEmitter(), {
+        getFilename: () => name,
+        getURL: () => `https://site.example/${name}`,
+        getTotalBytes: () => 16,
+        getReceivedBytes: () => 0,
+        getSavePath: () => savePath,
+        setSavePath(value) { savePath = value; },
+        isPaused: () => paused,
+        canResume: () => paused,
+        pause() { paused = true; },
+        resume() { paused = false; },
+        cancel() { cancelled = true; },
+      });
+      let prevented = false;
+      h.session.listeners.get("will-download")({ preventDefault() { prevented = true; } }, item, contents);
+      return { item, get prevented() { return prevented; }, get cancelled() { return cancelled; }, get paused() { return paused; } };
+    };
+    contents.emit("before-mouse-event", {}, { type: "mouseDown" });
+    const first = makeDownload("one.txt");
+    assert.equal(first.prevented, false);
+    nextPromptResponse = 0; // Block on burst prompt
+    const blockedSecond = makeDownload("two.txt");
+    await new Promise(setImmediate);
+    assert.equal(promptCalls, 1);
+    assert.equal(blockedSecond.cancelled, true);
+    assert.equal(h.manager.listDownloads().length, 1);
+
+    // Explicitly set block -> subsequent burst cancels immediately with no dialog prompt
+    h.manager.setSitePolicy({ origin: "https://site.example", category: "automaticDownloads", setting: "ask" });
+    contents.emit("before-mouse-event", {}, { type: "mouseDown" });
+    assert.equal(makeDownload("three.txt").prevented, false);
+    nextPromptResponse = 2; // Always allow
+    const allowedFourth = makeDownload("four.txt");
+    await new Promise(setImmediate);
+    assert.equal(promptCalls, 2);
+    assert.equal(allowedFourth.cancelled, false);
+    assert.equal(allowedFourth.paused, false);
+    assert.equal(h.manager.getSitePolicy().sites.find(s => s.origin === "https://site.example")?.settings.automaticDownloads, "allow");
+    const fifth = makeDownload("five.txt");
+    assert.equal(fifth.prevented, false);
+    assert.equal(promptCalls, 2);
+
+    // 3. PDF documents: default leaves headers untouched; download rewrites inline PDF to attachment preserving filename
+    let headerResult;
+    h.headersReceived({
+      webContentsId: contents.id,
+      resourceType: "mainFrame",
+      url: "https://site.example/manual.pdf",
+      responseHeaders: { "Content-Type": ["application/pdf; charset=utf-8"], "Content-Disposition": ["inline; filename=\"manual.pdf\""] },
+    }, value => { headerResult = value; });
+    assert.deepEqual(structuredClone(headerResult), {});
+    h.manager.setSitePolicy({ category: "pdfDocuments", setting: "download" });
+    h.headersReceived({
+      webContentsId: contents.id,
+      resourceType: "mainFrame",
+      url: "https://site.example/manual.pdf",
+      responseHeaders: { "Content-Type": ["application/pdf; charset=utf-8"], "Content-Disposition": ["inline; filename=\"manual.pdf\""] },
+    }, value => { headerResult = value; });
+    assert.deepEqual(structuredClone(headerResult.responseHeaders["Content-Disposition"]), ["attachment; filename=\"manual.pdf\""]);
+
+    // 4. Insecure content: HTTPS page blocks HTTP subresource unless site origin is allowed
+    let blockedMixed;
+    h.beforeRequest({ id: 901, webContentsId: contents.id, resourceType: "script", url: "http://insecure.example/widget.js" }, v => { blockedMixed = v; });
+    assert.deepEqual(structuredClone(blockedMixed), { cancel: true });
+    h.manager.setSitePolicy({ origin: "https://site.example", category: "insecureContent", setting: "allow" });
+    let allowedMixed;
+    h.beforeRequest({ id: 902, webContentsId: contents.id, resourceType: "script", url: "http://insecure.example/widget.js" }, v => { allowedMixed = v; });
+    assert.deepEqual(structuredClone(allowedMixed), { cancel: false });
+
+    // Other HTTPS origin stays blocked
+    await h.manager.create({ id: "other-https", conversation_id: "policy-owner", window_instance_id: "fixture-window", url: "https://other.example/page" });
+    let stillBlocked;
+    h.beforeRequest({ id: 903, webContentsId: h.views[1].webContents.id, resourceType: "script", url: "http://insecure.example/widget.js" }, v => { stillBlocked = v; });
+    assert.deepEqual(structuredClone(stillBlocked), { cancel: true });
   } finally {
     h.manager.disposeAll();
   }

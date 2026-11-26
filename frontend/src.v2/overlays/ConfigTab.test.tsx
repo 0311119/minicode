@@ -36,7 +36,7 @@ const choose = (label: string, option: string) => {
   fireEvent.click(button(label));
   fireEvent.click(screen.getByRole("option", { name: new RegExp(`^${option}`) }));
 };
-const ready = async () => { await screen.findByRole("button", { name: "配置作用域，当前：用户配置" }); await waitFor(() => expect(button("推理摘要")).toHaveProperty("disabled", false)); };
+const ready = async () => { await screen.findByRole("button", { name: "配置范围，当前：用户配置" }); await waitFor(() => expect(button("推理摘要")).toHaveProperty("disabled", false)); };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -61,7 +61,7 @@ it("uses raw User/profile values, retains legacy labels and offers only Source a
   expect(screen.getAllByRole("option").map(option => option.querySelector(".mc-select-option-label")?.textContent)).toEqual(["按请求", "从不"]);
   expect(screen.getByRole("listbox").style.width).toBe("360px");
   fireEvent.keyDown(screen.getByRole("option", { name: /^按请求/ }), { key: "Escape" });
-  fireEvent.click(button("配置作用域"));
+  fireEvent.click(button("配置范围"));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["用户配置"]);
   expect(screen.getByRole("listbox").style.width).toBe("240px");
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
@@ -85,10 +85,10 @@ it("shows only actual Admin layers, makes them readonly and locks only managed U
   expect(screen.getByText("此值由管理员策略管理。")).toBeTruthy();
   choose("批准策略", "从不");
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
-  choose("配置作用域", "管理员配置");
+  choose("配置范围", "管理员配置");
   for (const name of ["批准策略", "沙箱设置", "网页搜索", "输出详细程度", "推理摘要"]) expect(button(name)).toHaveProperty("disabled", true);
   expect(button("网页搜索").textContent).toBe("已禁用");
-  expect(screen.getByRole("button", { name: "打开 config.toml" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "打开" })).toHaveProperty("disabled", true);
   expect(mocks.open).not.toHaveBeenCalled();
 });
 
@@ -203,7 +203,7 @@ it("retains a granular approval value as readonly and opens the selected registe
   expect(button("批准策略").textContent).toBe("自定义");
   expect(button("批准策略")).toHaveProperty("disabled", true);
   expect(screen.queryByText("keep-real-policy")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
+  fireEvent.click(screen.getByRole("button", { name: "打开" }));
   expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "local", workspaceRoot: "C:/A", scopeId: "user" });
 });
 
@@ -228,13 +228,13 @@ it("defaults to the actual current project, groups every discovered layer, and u
   config.scopes.unshift(projectScope("C:/Projects", { web_search: "cached" }));
   mocks.fetch.mockImplementation(async () => Response.json(config));
   render(<ConfigTab active />);
-  await screen.findByRole("button", { name: "配置作用域，当前：App" });
+  await screen.findByRole("button", { name: "配置范围，当前：App" });
   await waitFor(() => expect(button("推理摘要")).toHaveProperty("disabled", false));
-  expect(button("配置作用域").title).toBe(`${workspace}/.minicode/config.toml`);
+  expect(button("配置范围").title).toBe(`${workspace}/.minicode/config.toml`);
   expect(button("沙箱设置").textContent).toBe("只读");
   expect(button("网页搜索").textContent).toBe("实时");
   expect(screen.queryByRole("switch")).toBeNull();
-  fireEvent.click(button("配置作用域"));
+  fireEvent.click(button("配置范围"));
   const menu = screen.getByRole("listbox");
   expect(within(menu).getAllByRole("option").map(option => option.textContent)).toEqual(["Projects", "App", "用户配置"]);
   expect(within(menu).getByText("项目配置")).toBeTruthy();
@@ -252,19 +252,19 @@ it("retains each workspace's explicit selection across reloads and falls back wh
   config.scopes.unshift(projectScope("C:/", { web_search: "disabled" }));
   mocks.fetch.mockImplementation(async url => Response.json(new URL(url).searchParams.get("workspace_root") === "C:/B" ? projectSnapshot("C:/B") : config));
   const view = render(<ConfigTab active />);
-  await screen.findByRole("button", { name: "配置作用域，当前：A" });
-  choose("配置作用域", "用户配置");
+  await screen.findByRole("button", { name: "配置范围，当前：A" });
+  choose("配置范围", "用户配置");
   view.rerender(<ConfigTab active={false} />); view.rerender(<ConfigTab active />);
   await ready();
   act(() => useAppStore.setState({ workingDirectory: "C:/B" }));
-  await screen.findByRole("button", { name: "配置作用域，当前：B" });
+  await screen.findByRole("button", { name: "配置范围，当前：B" });
   act(() => useAppStore.setState({ workingDirectory: "C:/A" }));
   await ready();
-  choose("配置作用域", "C:");
+  choose("配置范围", "C:");
   config = projectSnapshot("C:/A");
   view.rerender(<ConfigTab active={false} />); view.rerender(<ConfigTab active />);
-  await screen.findByRole("button", { name: "配置作用域，当前：A" });
-  fireEvent.click(button("配置作用域"));
+  await screen.findByRole("button", { name: "配置范围，当前：A" });
+  fireEvent.click(button("配置范围"));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["A", "用户配置"]);
 });
 
@@ -279,11 +279,11 @@ it("shows a disabled project's original warning once, disables editing, and stil
   for (const label of ["批准策略", "沙箱设置", "网页搜索", "输出详细程度", "推理摘要"]) expect(button(label)).toHaveProperty("disabled", true);
   expect(screen.getByRole("switch", { name: "允许网络访问" })).toHaveProperty("disabled", true);
   expect(button("输出详细程度").textContent).toBe("低");
-  const open = screen.getByRole("button", { name: "打开 config.toml" });
+  const open = screen.getByRole("button", { name: "打开" });
   expect(open).toHaveProperty("disabled", false); fireEvent.click(open);
   expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "local", workspaceRoot: "C:/A", scopeId: "project:C:/A" });
   expect(mocks.fetch.mock.calls.every(([, init]) => init?.method !== "PUT")).toBe(true);
-  choose("配置作用域", "用户配置");
+  choose("配置范围", "用户配置");
   expect(screen.queryByRole("alert")).toBeNull();
   await waitFor(() => expect(button("输出详细程度")).toHaveProperty("disabled", false));
 });
@@ -293,7 +293,7 @@ it("unsets the selected project's Model default and uses the inherited effective
   const initial = projectSnapshot("C:/A", { model_verbosity: "low" }, { model_verbosity: "high" });
   mocks.fetch.mockImplementation(async (_url, init) => init?.method === "PUT" ? new Promise<Response>(resolve => { finish = resolve; }) : Response.json(initial));
   render(<ConfigTab active />);
-  await screen.findByRole("button", { name: "配置作用域，当前：A" });
+  await screen.findByRole("button", { name: "配置范围，当前：A" });
   await waitFor(() => expect(button("输出详细程度")).toHaveProperty("disabled", false));
   choose("输出详细程度", "模型默认");
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
@@ -333,14 +333,14 @@ it("queues parent-project edits with their original lookup workspace, actual lay
     return Response.json(current);
   });
   render(<ConfigTab active />);
-  await screen.findByRole("button", { name: "配置作用域，当前：App" });
+  await screen.findByRole("button", { name: "配置范围，当前：App" });
   await waitFor(() => expect(button("推理摘要")).toHaveProperty("disabled", false));
-  choose("配置作用域", "Projects"); choose("输出详细程度", "高"); choose("推理摘要", "详细");
+  choose("配置范围", "Projects"); choose("输出详细程度", "高"); choose("推理摘要", "详细");
   await waitFor(() => expect(writes).toHaveLength(1));
-  choose("配置作用域", "App");
+  choose("配置范围", "App");
   expect(button("输出详细程度")).toHaveProperty("disabled", false);
   act(() => useAppStore.setState({ workingDirectory: "C:/B" }));
-  await screen.findByRole("button", { name: "配置作用域，当前：B" });
+  await screen.findByRole("button", { name: "配置范围，当前：B" });
   current = { ...original, model_verbosity: "high", effective: { ...original.effective, model_verbosity: "high" },
     scopes: original.scopes.map(item => item.id === `project:${parent}` ? { ...item, version: "parent-v2", values: { model_verbosity: "high" } } : item) };
   await act(async () => finish(Response.json(current)));
@@ -353,8 +353,8 @@ it("queues parent-project edits with their original lookup workspace, actual lay
   expect(button("推理摘要").textContent).toBe("自动");
   expect(screen.queryByRole("alert")).toBeNull();
   act(() => useAppStore.setState({ workingDirectory: owner }));
-  await screen.findByRole("button", { name: "配置作用域，当前：App" });
-  choose("配置作用域", "Projects");
+  await screen.findByRole("button", { name: "配置范围，当前：App" });
+  choose("配置范围", "Projects");
   await waitFor(() => expect(button("推理摘要").textContent).toBe("详细"));
   expect((await screen.findByRole("status")).textContent).toContain(`${owner}/.minicode/config.toml`);
 });
@@ -363,14 +363,14 @@ it("keeps a delayed project write failure on its actual scope after selecting Us
   let finish!: (response: Response) => void;
   mocks.fetch.mockImplementation(async (_url, init) => init?.method === "PUT" ? new Promise<Response>(resolve => { finish = resolve; }) : Response.json(projectSnapshot("C:/A")));
   render(<ConfigTab active />);
-  await screen.findByRole("button", { name: "配置作用域，当前：A" });
+  await screen.findByRole("button", { name: "配置范围，当前：A" });
   await waitFor(() => expect(button("网页搜索")).toHaveProperty("disabled", false));
   choose("网页搜索", "实时");
   await waitFor(() => expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
-  choose("配置作用域", "用户配置");
+  choose("配置范围", "用户配置");
   await act(async () => finish(new Response("Project TOML changed on disk", { status: 409 })));
   expect(screen.queryByRole("alert")).toBeNull();
-  choose("配置作用域", "A");
+  choose("配置范围", "A");
   expect((await screen.findByRole("alert")).textContent).toContain("Project TOML changed on disk");
   expect(button("网页搜索").textContent).toBe("缓存");
 });
@@ -428,7 +428,7 @@ it("uses the shared remote settings host with null cwd across local workspace ch
   expect(request.mock.calls.filter(([, action]) => action === "update-config")).toEqual([
     ["ssh-lab", "update-config", { workspace_root: null, scope_id: "user", expected_version: "user-v1", model_verbosity: "high" }],
   ]);
-  fireEvent.click(screen.getByRole("button", { name: "打开 config.toml" }));
+  fireEvent.click(screen.getByRole("button", { name: "打开" }));
   expect(mocks.open).toHaveBeenCalledExactlyOnceWith({ kind: "config", hostId: "ssh-lab", workspaceRoot: null, scopeId: "user" });
   expect(mocks.fetch).not.toHaveBeenCalled();
   expect(useAppStore.getState()).toMatchObject({ workingDirectory: "C:/B", draft: "Unsent chat" });
@@ -494,7 +494,7 @@ it("exposes the actual target file path on the open button tooltip", async () =>
   userSettings.scopes[0] = { ...userSettings.scopes[0], path: "C:/Profile/settings.json" };
   mocks.fetch.mockImplementation(async () => Response.json(userSettings));
   render(<ConfigTab active />); await ready();
-  expect(screen.getByRole("button", { name: "打开 config.toml" }).getAttribute("title")).toBe("C:/Profile/settings.json");
+  expect(screen.getByRole("button", { name: "打开" }).getAttribute("title")).toBe("C:/Profile/settings.json");
 });
 
 it("keeps the saved config when a read started during the write returns after revisiting settings", async () => {
@@ -517,4 +517,24 @@ it("keeps the saved config when a read started during the write returns after re
   expect(button("输出详细程度").textContent).toBe("高");
   expect(button("输出详细程度")).toHaveProperty("disabled", false);
   expect(useAppStore.getState().draft).toBe("Unsent chat");
+});
+
+it("renders separate Agent configuration scope/file rows above Agent defaults", async () => {
+  const config = snapshot();
+  config.scopes.push({ id: "managed", kind: "managed", path: null, version: "managed-v1", readonly: true,
+    workspace_root: null, disabled_reason: null,
+    source: { type: "mdm", display: "MDM" }, values: {} });
+  mocks.fetch.mockImplementation(async () => Response.json(config));
+  render(<ConfigTab active />); await ready();
+  const headings = Array.from(document.querySelectorAll<HTMLElement>(".settings-group > .settings-group-title")).map(node => node.textContent);
+  expect(headings.slice(0, 2)).toEqual(["智能体配置", "智能体默认设置"]);
+  expect(screen.getByText("配置范围")).toBeTruthy();
+  expect(screen.getByText("配置文件")).toBeTruthy();
+  expect(screen.getByText("查看当前所选配置对应的 config.toml 文件")).toBeTruthy();
+  const openBtn = screen.getByRole("button", { name: "打开" });
+  expect(openBtn.classList.contains("settings-action-button")).toBe(true);
+  expect(openBtn).toHaveProperty("disabled", false);
+  choose("配置范围", "管理员配置");
+  expect(screen.getByText("此管理员配置不使用本地 config.toml 文件。")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "打开" })).toHaveProperty("disabled", true);
 });

@@ -8,6 +8,7 @@ import { DEFAULT_SHORTCUT_BINDINGS, SETTINGS_SHORTCUT_DEFINITIONS, allowsShortcu
 import { useAppStore } from "../stores";
 import { shortcutKeymapActions, type ShortcutBindingUpdate } from "../lib/shortcut-keymap";
 import { showConfirm } from "./DialogService";
+import { pushToast } from "./ToastContainer";
 import { SelectMenu } from "../components/SelectMenu";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { isDesktop } from "../desktop/runtime";
@@ -60,6 +61,7 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   const [recording, setRecording] = useState<ShortcutCapture | null>(null);
   const [captureConflict, setCaptureConflict] = useState<string | null>(null);
   const [rowError, setRowError] = useState<{ action: ShortcutActionId; message: string } | null>(null);
+  const [resetError, setResetError] = useState<string | null>(null);
   const [pendingLabel, setPendingLabel] = useState("");
   const pendingChord = useRef<string | null>(null);
   const captureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -83,7 +85,7 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   };
   useEffect(() => { if (searchTarget) { setQuery(searchTarget); setByKeystrokes(false); } }, [searchTarget]);
   useEffect(() => {
-    if (!active) { cancelCapture(); setRowError(null); }
+    if (!active) { cancelCapture(); setRowError(null); setResetError(null); }
   }, [active]);
   useEffect(() => () => {
     if (captureTimer.current !== null) clearTimeout(captureTimer.current);
@@ -113,6 +115,19 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     ? bindings[shortcut.id].some(binding => matchesLabel(formatShortcutForDisplay(binding), query.trim()))
     : `${shortcut.id} ${"nativeId" in shortcut ? shortcut.nativeId : ""} ${shortcut.label} ${shortcut.description} ${shortcut.action} ${formatShortcutForDisplay(bindings[shortcut.id])}`.toLowerCase().includes(normalizedQuery)));
 
+  const persistFailedMessage = tr("无法保存快捷键更改，请检查存储空间后重试。");
+  const applyShortcutUpdate = (action: ShortcutActionId, updateSpec: ShortcutBindingUpdate): boolean => {
+    const result = updateShortcutBinding(action, updateSpec);
+    if (!result.ok) {
+      console.error("Failed to persist shortcut binding:", result.error);
+      setRowError({ action, message: persistFailedMessage });
+      return false;
+    }
+    setRowError(null);
+    setResetError(null);
+    return true;
+  };
+
   const commitCapture = (binding: string, capture: ShortcutCapture) => {
     clearPendingChord(); setCaptureConflict(null);
     if (capture.previousBinding && capture.mode !== "append" && shortcutsEqual(capture.previousBinding, binding)) {
@@ -136,15 +151,15 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
         titleContent: <span className="settings-shortcut-reassignment-title">{titleTemplate[0]}<kbd>{shortcutLabel}</kbd>{titleTemplate[1]}</span>,
         initialFocus: "cancel", message: <dl className="settings-shortcut-reassignment"><dt>{tr("快捷键来源")}</dt><dd>{tr(conflict.definition.label)}</dd><dt>{tr("快捷键目标")}</dt><dd>{destination}</dd></dl>,
         confirmLabel: tr("重新分配"), cancelLabel: tr("取消") }).then(confirmed => {
-        if (confirmed) updateShortcutBinding(capture.action, makeUpdate(conflict.binding));
+        const applied = confirmed ? applyShortcutUpdate(capture.action, makeUpdate(conflict.binding)) : false;
         setCaptureConflict(null);
-        focusRestore.current = { action: capture.action, binding: confirmed ? conflict.binding : capture.previousBinding };
+        focusRestore.current = { action: capture.action, binding: applied ? conflict.binding : capture.previousBinding };
         setFocusRequest(request => request + 1);
       });
       return;
     }
-    updateShortcutBinding(capture.action, makeUpdate(binding));
-    cancelCapture();
+    applyShortcutUpdate(capture.action, makeUpdate(binding));
+    cancelCapture(true);
   };
   const captureKey = (event: ReactKeyboardEvent<HTMLInputElement>, capture: ShortcutCapture) => {
     if (event.nativeEvent.isComposing || event.keyCode === 229 || event.repeat) return;
@@ -166,16 +181,47 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
       const conflict = findShortcutConflicts(custom, action, binding).find(conflict => conflict.definition.id !== action);
       if (conflict) { setRowError({ action, message: tr("已用于“{v0}”。", { v0: tr(conflict.definition.label) }) }); return; }
     }
-    setRowError(null); updateShortcutBinding(action, { type: "reset" });
+    applyShortcutUpdate(action, { type: "reset" });
   };
 
   const reset = async () => {
     if (!await showConfirm({ title: tr("重置所有键盘快捷键？"), message: tr("这将丢弃所有自定义快捷键并恢复默认设置。"), confirmLabel: tr("重置全部"), danger: true })) return;
     setSavingPreferences(true); cancelCapture();
+    setResetError(null); setRowError(null);
+    let resetNumber = false;
     try {
-      if (isDesktop() && preferences?.primaryNumberShortcutTarget !== "tabs") await update({ primaryNumberShortcutTarget: "tabs" });
-      resetShortcutBindings();
-      if (isDesktop() && preferences) await update({ externalBrowserLinkShortcut: "primary" });
+      if (isDesktop() && preferences?.primaryNumberShortcutTarget !== "tabs") {
+        try {
+          await update({ primaryNumberShortcutTarget: "tabs" }, { silent: true, rethrow: true });
+          resetNumber = true;
+        } catch (error) {
+          console.error("Failed to reset primary number shortcut target:", error);
+          const message = tr("未能重置数字快捷键偏好，所有快捷键未变更。请重试。");
+          setResetError(message);
+          pushToast(message, "error");
+          return;
+        }
+      }
+      const bindingResult = resetShortcutBindings();
+      if (!bindingResult.ok) {
+        console.error("Failed to reset shortcut bindings:", bindingResult.error);
+        const message = resetNumber
+          ? tr("部分快捷键设置未能恢复（自定义快捷键未能写入存储），请释放存储空间后重试。")
+          : persistFailedMessage;
+        setResetError(message);
+        pushToast(message, "error");
+        return;
+      }
+      if (isDesktop() && preferences) {
+        try {
+          await update({ externalBrowserLinkShortcut: "primary" }, { silent: true, rethrow: true });
+        } catch (error) {
+          console.error("Failed to reset external browser link shortcut:", error);
+          const message = tr("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。");
+          setResetError(message);
+          pushToast(message, "error");
+        }
+      }
     } finally { setSavingPreferences(false); }
   };
   const resetAction = <button type="button" className="settings-action-button settings-shortcut-reset" disabled={!active || savingPreferences}
@@ -217,6 +263,7 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
             onClick={() => { cancelCapture(); setQuery(""); setByKeystrokes(!byKeystrokes); searchRef.current!.focus(); }}><SettingsHotkeySourceIcon icon="record" size={16} /></button>
         </label>
       </div>
+      {resetError && <div className="settings-shortcut-row-error" role="alert" style={{ marginBottom: 12 }}>{resetError}</div>}
       {showNumberPreference && <div className="settings-card settings-shortcut-preference"><div className="settings-row">
         <div className="settings-row-copy"><div className="settings-row-title">{copy.number}</div><div className="settings-row-description">{copy.numberDescription}</div>
           {hasNumberShortcutConflicts(bindings, preferences!.primaryNumberShortcutTarget, appMode === "code", customized) && <div className="settings-row-description">{copy.conflicts}</div>}</div>
@@ -249,7 +296,7 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
                         buttonRef={button => { if (button) pencilRefs.current.set(pencilKey, button); else pencilRefs.current.delete(pencilKey); }}
                         onStart={mode => { clearPendingChord(); setRecording({ action: shortcut.id, mode, previousBinding: binding || null }); setCaptureConflict(null); setRowError(null); }} /></div>
                       <div className="settings-shortcut-slot-actions">{binding && <button type="button" className="settings-shortcut-delete" title={tr("删除绑定")} aria-label={tr("删除 {v0} 快捷键", { v0: shortcut.label })} disabled={!active || savingPreferences}
-                        onClick={() => updateShortcutBinding(shortcut.id, { type: "remove", accelerator: binding })}><SettingsHotkeySourceIcon icon="trash" /></button>}
+                        onClick={() => applyShortcutUpdate(shortcut.id, { type: "remove", accelerator: binding })}><SettingsHotkeySourceIcon icon="trash" /></button>}
                         {customized.includes(shortcut.id) && index === resetIndex && <button type="button" className="settings-shortcut-binding" title={tr("恢复默认快捷键")} aria-label={tr("恢复 {v0} 默认快捷键", { v0: shortcut.label })} disabled={!active || savingPreferences}
                           onClick={() => resetActionBinding(shortcut.id)}><SettingsHotkeySourceIcon icon="reset" /></button>}</div></>}
                 </div>;

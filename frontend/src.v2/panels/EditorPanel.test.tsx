@@ -2359,4 +2359,74 @@ describe("EditorPanel", () => {
       externalChanged: true,
     });
   });
+
+  it("reloads an existing failed cold-restored settings tab in place on retryOnError without creating duplicates or overwriting drafts", async () => {
+    const hooksPath = "C:/users/me/.minicode/hooks.json";
+    const owner = { session_id: "sess-reopened", conversation_id: "" };
+    useAppStore.setState({
+      editorTabs: [{
+        id: "cold-hook-tab",
+        path: hooksPath,
+        content: "",
+        original: "",
+        loading: false,
+        error: "Path is outside workspace root.",
+      }],
+      activeTabPath: hooksPath,
+    });
+
+    render(<EditorPanel />);
+    expect(screen.getByText("Path is outside workspace root.")).toBeTruthy();
+
+    vi.mocked(readWorkspaceFile).mockResolvedValueOnce({
+      path: hooksPath,
+      content: '{"hooks":{"SessionStart":[]}}',
+      content_hash: "hooks-v2",
+      ...owner,
+    });
+
+    act(() => {
+      useAppStore.getState().openEditorFile(hooksPath, undefined, {
+        exact: true,
+        preview: false,
+        retryOnError: true,
+        workspaceOwner: owner,
+      });
+    });
+
+    await waitFor(() => {
+      expect(useAppStore.getState().editorTabs).toHaveLength(1);
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+        id: "cold-hook-tab",
+        loading: false,
+        error: null,
+        content: '{"hooks":{"SessionStart":[]}}',
+        workspaceOwner: owner,
+      });
+    });
+    expect(readWorkspaceFile).toHaveBeenCalledWith(hooksPath, "C:\\projects\\demo", undefined, owner);
+    expect((await screen.findByTestId("monaco-editor") as HTMLTextAreaElement).value).toBe('{"hooks":{"SessionStart":[]}}');
+
+    // Unsaved edits must never be discarded by retryOnError.
+    act(() => {
+      useAppStore.setState({
+        editorTabs: [{
+          id: "cold-hook-tab",
+          path: hooksPath,
+          content: "unsaved user draft",
+          original: "orig",
+          loading: false,
+          error: "Transient error",
+        }],
+      });
+      useAppStore.getState().openEditorFile(hooksPath, undefined, {
+        exact: true,
+        preview: false,
+        retryOnError: true,
+        workspaceOwner: owner,
+      });
+    });
+    await settleEditorTimers();
+    expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved user draft");
+  });
 });

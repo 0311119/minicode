@@ -664,6 +664,8 @@ export interface ConversationArchiveCommand {
   archived?: boolean;
   client_resource_cleanup?: boolean;
   archive_navigation?: "home";
+  restore_pin?: boolean;
+  before_conversation_id?: string | null;
 }
 
 export interface ConversationRenameCommand {
@@ -676,6 +678,10 @@ export interface ConversationPinSetCommand {
   type: "conversation.pin.set";
   conversation_id: string;
   pinned: boolean;
+  before_conversation_id?: string | null;
+  restore_section_id?: string | null;
+  before_section_item_key?: string | null;
+  previous_section_item_keys?: string[];
 }
 
 export interface ConversationPinReorderCommand {

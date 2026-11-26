@@ -14,24 +14,99 @@ from backend.ws.lifecycle_scope import handoff_command_lifecycle_prefix
 from backend.conversations.read_state import ReadStateConflict
 
 
-async def _publish(session, command: str, record) -> bool:
+async def _publish(
+    session,
+    command: str,
+    record,
+    *,
+    extra_data: dict[str, Any] | None = None,
+) -> bool:
     if record is None:
         await emit_command_error(session, command, "Conversation not found")
         return True
     errors = await _broadcast_conversation_lists(session)
-    await session.emit_command_result(command, "Sidebar metadata updated.", level="warning" if errors else "success", data={
-        "conversation_id": record.id, "revision": record.revision, "pinned": record.pinned,
-        "pinned_at": record.pinned_at, "has_unread_turn": record.has_unread_turn, "project_id": record.project_id,
+    payload_data = {
+        "conversation_id": record.id,
+        "revision": record.revision,
+        "pinned": record.pinned,
+        "pinned_at": record.pinned_at,
+        "has_unread_turn": record.has_unread_turn,
+        "project_id": record.project_id,
         "projection_errors": errors,
-    })
+        **(extra_data or {}),
+    }
+    await session.emit_command_result(
+        command,
+        "Sidebar metadata updated.",
+        level="warning" if errors else "success",
+        data=payload_data,
+    )
     return True
 
 
 async def handle_pin(session, data: dict[str, Any]) -> bool:
     if not isinstance(data["pinned"], bool):
         raise ValueError("pinned must be a boolean")
-    record = await to_thread_cancel_safe(session.conversation_repo.set_conversation_pinned, data["conversation_id"], data["pinned"])
-    return await _publish(session, "conversation.pin.set", record)
+    before_conversation_id = data.get("before_conversation_id")
+    if before_conversation_id is not None and not isinstance(before_conversation_id, str):
+        raise ValueError("before_conversation_id must be a string")
+    restore_section_id = data.get("restore_section_id")
+    if restore_section_id is not None and not isinstance(restore_section_id, str):
+        raise ValueError("restore_section_id must be a string")
+    before_section_item_key = data.get("before_section_item_key")
+    if before_section_item_key is not None and not isinstance(before_section_item_key, str):
+        raise ValueError("before_section_item_key must be a string")
+    previous_section_item_keys = data.get("previous_section_item_keys")
+    if previous_section_item_keys is not None and (
+        not isinstance(previous_section_item_keys, list)
+        or not all(isinstance(item, str) for item in previous_section_item_keys)
+    ):
+        raise ValueError("previous_section_item_keys must be a list of strings")
+
+    conversation_id = data["conversation_id"]
+    thread_sections = getattr(session.conversation_repo, "thread_sections", None)
+    previous_placement = None
+    if data["pinned"] and thread_sections is not None and hasattr(thread_sections, "find_thread_placement"):
+        previous_placement = await to_thread_cancel_safe(thread_sections.find_thread_placement, conversation_id)
+
+    if before_conversation_id is not None:
+        record = await to_thread_cancel_safe(
+            session.conversation_repo.set_conversation_pinned,
+            conversation_id,
+            data["pinned"],
+            before_conversation_id=before_conversation_id,
+        )
+    else:
+        record = await to_thread_cancel_safe(
+            session.conversation_repo.set_conversation_pinned,
+            conversation_id,
+            data["pinned"],
+        )
+
+    if (
+        record is not None
+        and not data["pinned"]
+        and restore_section_id
+        and thread_sections is not None
+        and hasattr(thread_sections, "restore_thread_placement")
+    ):
+        await to_thread_cancel_safe(
+            thread_sections.restore_thread_placement,
+            conversation_id,
+            restore_section_id,
+            before_item_key=before_section_item_key,
+            previous_item_keys=previous_section_item_keys,
+        )
+
+    extra_data = (
+        {
+            "previous_section_id": previous_placement["section_id"],
+            "previous_section_item_keys": previous_placement["item_keys"],
+        }
+        if previous_placement is not None
+        else None
+    )
+    return await _publish(session, "conversation.pin.set", record, extra_data=extra_data)
 
 
 async def handle_read_state(session, data: dict[str, Any]) -> bool:

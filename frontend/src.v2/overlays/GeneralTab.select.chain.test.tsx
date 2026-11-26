@@ -3,6 +3,7 @@ import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GeneralTab } from "./GeneralTab";
+import { NotificationsTab } from "./NotificationsTab";
 import { useAppStore } from "../stores";
 import type { DesktopPreferences, DesktopPreferenceTargets } from "../desktop/runtime";
 
@@ -51,7 +52,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-it.each(["发送快捷键", "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档不活跃的聊天", "轮次完成通知", "通知提示音"])(
+it.each(["发送快捷键", "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档不活跃的聊天"])(
   "retires the %s dropdown with its page without changing the saved preference or draft", async label => {
     const view = render(<GeneralTab active />);
     await act(async () => {});
@@ -62,6 +63,25 @@ it.each(["发送快捷键", "默认文件打开位置", "集成终端 Shell", "�
     view.rerender(<GeneralTab active={false} />);
     expect(screen.queryByRole("listbox")).toBeNull();
     view.rerender(<GeneralTab active />);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(screen.getByRole("button", { name }).textContent).toBe(initialLabel);
+    expect(screen.getByRole("button", { name })).toHaveProperty("disabled", false);
+    expect(native.update).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ draft: "ORIGINAL UNSENT DRAFT", permissionMode: "confirm", sendShortcut: "enter" });
+  },
+);
+
+it.each(["轮次完成通知", "通知提示音"])(
+  "retires the %s notification dropdown with NotificationsTab without changing the saved preference or draft", async label => {
+    const view = render(<NotificationsTab active />);
+    await act(async () => {});
+    const name = new RegExp(`^${label}，当前：`);
+    const initialLabel = screen.getByRole("button", { name }).textContent;
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(screen.getByRole("listbox", { name: label })).toBeTruthy();
+    view.rerender(<NotificationsTab active={false} />);
+    expect(screen.queryByRole("listbox")).toBeNull();
+    view.rerender(<NotificationsTab active />);
     expect(screen.queryByRole("listbox")).toBeNull();
     expect(screen.getByRole("button", { name }).textContent).toBe(initialLabel);
     expect(screen.getByRole("button", { name })).toHaveProperty("disabled", false);
@@ -132,20 +152,31 @@ it("publishes the actual available shell id and retains complete preference labe
   fireEvent.click(screen.getByRole("button", { name: "集成终端 Shell，当前：PowerShell" }));
   fireEvent.click(screen.getByRole("option", { name: "Command Prompt" }));
   expect(native.update).toHaveBeenCalledExactlyOnceWith({ terminalShell: "cmd" });
+  expect(useAppStore.getState().draft).toBe("ORIGINAL UNSENT DRAFT");
+});
+
+it("persists turn completion, permission and question notifications inside NotificationsTab", () => {
+  render(<NotificationsTab active />);
   const completion = screen.getByRole("button", { name: "轮次完成通知，当前：仅在应用未聚焦时" });
   expect(completion.closest(".mc-select-menu")?.classList.contains("settings-select")).toBe(true);
   fireEvent.click(completion);
   fireEvent.click(screen.getByRole("option", { name: "始终" }));
   expect(native.update).toHaveBeenLastCalledWith({ turnCompletionNotifications: "always" });
+  fireEvent.click(screen.getByRole("switch", { name: "启用权限通知" }));
+  expect(native.update).toHaveBeenLastCalledWith({ permissionNotifications: false });
+  fireEvent.click(screen.getByRole("switch", { name: "启用问题通知" }));
+  expect(native.update).toHaveBeenLastCalledWith({ questionNotifications: false });
   expect(useAppStore.getState().draft).toBe("ORIGINAL UNSENT DRAFT");
 });
 
-it("keeps every General preference on the shared menu and shows the full untruncated task path", () => {
+it("keeps every General preference on the shared menu without embedding notification controls", () => {
   const view = render(<GeneralTab />);
   const menus = [...view.container.querySelectorAll(".settings-row-control > .mc-select-menu.settings-select")];
   expect(menus.map(menu => menu.querySelector("button")!.getAttribute("aria-label")!.split("，当前：")[0])).toEqual([
-    "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档不活跃的聊天", "发送快捷键", "轮次完成通知", "通知提示音",
+    "默认文件打开位置", "集成终端 Shell", "语言", "关闭窗口前确认", "自动归档不活跃的聊天", "发送快捷键",
   ]);
+  expect(screen.queryByRole("button", { name: /轮次完成通知/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /通知提示音/ })).toBeNull();
   expect(view.container.querySelectorAll(".settings-row-control > select:not(.mc-select-native-proxy)")).toHaveLength(0);
   const taskPath = view.container.querySelector(".settings-general-task-path")!;
   expect(taskPath.textContent).toBe(native.preferences!.defaultTaskDirectory);
@@ -185,15 +216,18 @@ it("keeps Queue and Steer as one keyboard-accessible segmented preference", () =
   expect(useAppStore.getState().draft).toBe("ORIGINAL UNSENT DRAFT");
 });
 
-it("persists real maintenance choices and a native sound selection while retaining the original draft", async () => {
+it("persists real maintenance choices in GeneralTab and a native sound selection in NotificationsTab while retaining the original draft", async () => {
   native.previewNotificationSound.mockResolvedValue(undefined);
-  render(<GeneralTab />);
+  const generalView = render(<GeneralTab />);
   fireEvent.click(screen.getByRole("button", { name: "自动归档不活跃的聊天，当前：从不" }));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["从不", "1 天", "7 天", "14 天", "30 天", "90 天"]);
   fireEvent.click(screen.getByRole("option", { name: "14 天" }));
   expect(native.update).toHaveBeenLastCalledWith({ autoArchiveAfterDays: 14 });
   fireEvent.click(screen.getByRole("switch", { name: "压缩本地保存的聊天历史记录" }));
   expect(native.update).toHaveBeenLastCalledWith({ localHistoryCompression: true });
+  generalView.unmount();
+
+  render(<NotificationsTab active />);
   fireEvent.click(screen.getByRole("button", { name: "通知提示音，当前：默认" }));
   expect(screen.getAllByRole("option").map(option => option.textContent)).toEqual(["默认", "经典", "无", "选择自定义声音…"]);
   fireEvent.click(screen.getByRole("option", { name: "经典" }));
@@ -204,7 +238,7 @@ it("persists real maintenance choices and a native sound selection while retaini
 
 it("canceling the native custom sound picker retains the saved sound", async () => {
   native.pickNotificationSound.mockResolvedValue(null);
-  render(<GeneralTab />);
+  render(<NotificationsTab active />);
   fireEvent.click(screen.getByRole("button", { name: "通知提示音，当前：默认" }));
   fireEvent.click(screen.getByRole("option", { name: "选择自定义声音…" }));
   await vi.waitFor(() => expect(native.pickNotificationSound).toHaveBeenCalledOnce());

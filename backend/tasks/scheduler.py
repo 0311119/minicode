@@ -353,6 +353,30 @@ def _next_task_run_after(task: ScheduledTask, after: datetime) -> datetime | Non
     return next_run_after(task.schedule, after, timezone=task.timezone, dtstart=_parse_last_run_at(task.created_at))
 
 
+def _task_schedule_exhausted(
+    task: ScheduledTask,
+    *,
+    now: datetime | None = None,
+    unusable_ids: set[str] | None = None,
+) -> bool:
+    if task.deleted_at is not None:
+        return True
+    if not task.recurring:
+        return bool(task.last_run_at)
+    try:
+        reference = now or datetime.now(UTC)
+        if not is_rrule_schedule(task.schedule):
+            validate_schedule(task.schedule, timezone=task.timezone, dtstart=reference)
+            return False
+        if task.enabled and _stored_next_run(task) is not None:
+            return False
+        return _next_task_run_after(task, reference) is None
+    except (ZoneInfoNotFoundError, ValueError):
+        if unusable_ids is not None:
+            unusable_ids.add(task.id)
+        return False
+
+
 def _missed_schedule_points(task: ScheduledTask, now: datetime) -> list[datetime]:
     """Return at most one durable, coalesced due point.
 
@@ -611,6 +635,7 @@ class TaskScheduler:
 
     def list_tasks(self, *, workspace_root: str | None = None) -> list[dict[str, Any]]:
         self._sweep_expired()
+        now = datetime.now(UTC)
         requested_workspace = _normalize_workspace_root(workspace_root) if workspace_root is not None else None
         rows: list[dict[str, Any]] = []
         for task in self._tasks.values():
@@ -619,6 +644,7 @@ class TaskScheduler:
             if requested_workspace is not None and task.workspace_root != requested_workspace:
                 continue
             row = task.to_dict()
+            unusable = False
             if task.enabled:
                 try:
                     next_run = _stored_next_run(task)
@@ -632,9 +658,13 @@ class TaskScheduler:
                     )
                     self._unusable_schedule_ids.add(task.id)
                     next_run = None
+                    unusable = True
             else:
                 next_run = None
             row["next_run_at"] = next_run.isoformat() if next_run else None
+            row["schedule_exhausted"] = False if unusable else _task_schedule_exhausted(
+                task, now=now, unusable_ids=self._unusable_schedule_ids,
+            )
             rows.append(row)
         return sorted(rows, key=lambda row: (str(row.get("created_at") or ""), str(row.get("id") or "")), reverse=True)
 
@@ -1224,7 +1254,7 @@ class TaskScheduler:
             # cc one-shot (recurring=false): fire once, then auto-delete.
             task.next_run_at = None
             task.deleted_at = claimed_at.isoformat()
-        elif consume_schedule or task.kind == "heartbeat":
+        elif consume_schedule or (task.kind == "heartbeat" and task.enabled):
             next_run = _next_task_run_after(task, claimed_at)
             task.next_run_at = next_run.isoformat() if next_run else None
         task.last_run_id = run.id

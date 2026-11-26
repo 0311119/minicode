@@ -628,6 +628,87 @@ describe("MainSlots", () => {
     expect(useAppStore.getState()).toMatchObject({ rightPanelOpen: false, rightStackTab: "preview", contextCardCollapsed: false });
     expect(screen.getByTestId("chat-owner-fixture")).toBe(chat);
   });
+
+  it.each([
+    { viewportWidth: 1000, initialSizes: [1, 1] as const, dragDelta: -60 },
+    { viewportWidth: 1440, initialSizes: [1, 1] as const, dragDelta: -60 },
+    { viewportWidth: 1800, initialSizes: [0.8, 1.6] as const, dragDelta: 110 },
+  ])("maps pointer clientX delta 1:1 to visible pixel boundary at $viewportWidth px", async ({ viewportWidth, initialSizes, dragDelta }) => {
+    surfaceWidth = viewportWidth;
+    useAppStore.setState({
+      appMode: "code",
+      workbenchLayout: "split",
+      rightPanelOpen: false,
+      rightPanelExpanded: false,
+      panelSlots: [
+        { id: "main-chat", kind: "chat", label: "Chat", focused: true, size: initialSizes[0] },
+        { id: "hidden-file", kind: "file", fileTabId: "nonexistent-file", size: 1 },
+        { id: "main-editor", kind: "editor", label: "README.md", focused: false, size: initialSizes[1] },
+      ],
+      editorTabs: [{ id: "editor-1", path: "README.md", content: "Unsaved code", original: "", loading: false, error: null }],
+      activeTabPath: "README.md",
+    });
+
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => {
+      callback(0);
+      return 1;
+    });
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const slotId = this.dataset?.panelSlotId;
+      if (slotId === "main-chat" || slotId === "main-editor") {
+        const slots = useAppStore.getState().panelSlots;
+        const chatSize = slots.find(s => s.id === "main-chat")!.size!;
+        const editorSize = slots.find(s => s.id === "main-editor")!.size!;
+        const total = chatSize + editorSize;
+        const width = ((slotId === "main-chat" ? chatSize : editorSize) / total) * viewportWidth;
+        return { x: 0, y: 0, top: 0, left: 0, right: width, bottom: 700, width, height: 700, toJSON: () => ({}) } as DOMRect;
+      }
+      return { x: 0, y: 0, top: 0, left: 0, right: viewportWidth, bottom: 800, width: viewportWidth, height: 800, toJSON: () => ({}) } as DOMRect;
+    });
+
+    render(<MainSlots />);
+    await screen.findByText("Editor pane");
+    const handle = screen.getByRole("separator", { name: "调整主面板宽度" }) as HTMLDivElement;
+    const beforeChat = useAppStore.getState().panelSlots.find(s => s.id === "main-chat")!.size!;
+    const beforeEditor = useAppStore.getState().panelSlots.find(s => s.id === "main-editor")!.size!;
+    const initialBoundary = (beforeChat / (beforeChat + beforeEditor)) * viewportWidth;
+
+    fireEvent.pointerDown(handle, { pointerId: 1, clientX: initialBoundary });
+    expect(document.body.style.cursor).toBe("col-resize");
+    expect(document.body.style.userSelect).toBe("none");
+    const moveEvent = new Event("pointermove");
+    Object.assign(moveEvent, { pointerId: 1, clientX: initialBoundary + dragDelta });
+    act(() => { window.dispatchEvent(moveEvent); });
+    const upEvent = new Event("pointerup");
+    Object.assign(upEvent, { pointerId: 1, clientX: initialBoundary + dragDelta });
+    act(() => { window.dispatchEvent(upEvent); });
+
+    expect(document.body.style.cursor).toBe("");
+    expect(document.body.style.userSelect).toBe("");
+
+    const afterChat = useAppStore.getState().panelSlots.find(s => s.id === "main-chat")!.size!;
+    const afterEditor = useAppStore.getState().panelSlots.find(s => s.id === "main-editor")!.size!;
+    const finalBoundary = (afterChat / (afterChat + afterEditor)) * viewportWidth;
+    expect(finalBoundary - initialBoundary).toBeCloseTo(dragDelta, 2);
+    expect(afterChat + afterEditor).toBeCloseTo(beforeChat + beforeEditor, 5);
+    expect(useAppStore.getState().editorTabs[0].content).toBe("Unsaved code");
+
+    fireEvent.pointerDown(handle, { pointerId: 2, clientX: finalBoundary });
+    const extremeMove = new Event("pointermove");
+    Object.assign(extremeMove, { pointerId: 2, clientX: finalBoundary - viewportWidth });
+    act(() => { window.dispatchEvent(extremeMove); });
+    const cancelEvent = new Event("pointercancel");
+    Object.assign(cancelEvent, { pointerId: 2, clientX: finalBoundary - viewportWidth });
+    act(() => { window.dispatchEvent(cancelEvent); });
+    expect(document.body.style.cursor).toBe("");
+    expect(document.body.style.userSelect).toBe("");
+    const clampedChat = useAppStore.getState().panelSlots.find(s => s.id === "main-chat")!.size!;
+    const clampedEditor = useAppStore.getState().panelSlots.find(s => s.id === "main-editor")!.size!;
+    expect(clampedChat).toBeCloseTo(0.45, 5);
+    expect(clampedChat + clampedEditor).toBeCloseTo(beforeChat + beforeEditor, 5);
+    rafSpy.mockRestore();
+    rectSpy.mockRestore();
+  });
 });
 
 it("retains the separate native overflow menu when the conversation title changes", async () => {

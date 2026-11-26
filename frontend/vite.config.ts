@@ -133,6 +133,7 @@ export default defineConfig(async ({ command, mode }) => {
           return dependencies.filter((dependency) => (
             !dependency.includes("/monaco-")
             && !dependency.includes("/editor.worker-")
+            && !dependency.includes("/elk-vendor-")
           ));
         },
       },
@@ -147,8 +148,15 @@ export default defineConfig(async ({ command, mode }) => {
               || normalized.endsWith("/src.v2/chat/sendChatMessage.ts")
               || /\/src\.v2\/chat\/[^/]+Events\.tsx?$/.test(normalized)
             ) return "websocket-runtime";
+            if (
+              normalized.endsWith("/src.v2/lib/agent-avatar-assets.ts")
+              || normalized.includes("/src.v2/assets/agent-avatars/")
+            ) return "agent-avatars";
             if (!normalized.includes("/node_modules/")) return undefined;
             if (/\/node_modules\/(?:react|react-dom|scheduler)\//.test(normalized)) return "react-vendor";
+            if (/\/node_modules\/(?:framer-motion|motion|motion-dom|motion-utils)\//.test(normalized)) return "motion-vendor";
+            if (/\/node_modules\/(?:zod|culori|@noble\/hashes|zustand)\//.test(normalized)) return "runtime-vendor";
+            if (normalized.includes("/elkjs/")) return "elk-vendor";
             if (/\/node_modules\/(?:prosemirror-[^/]+|orderedmap|rope-sequence|w3c-keyname)\//.test(normalized)) return "composer-richtext-vendor";
             if (/\/node_modules\/(?:@dnd-kit|@tanstack)\//.test(normalized)) return "interaction-vendor";
             if (normalized.includes("/@monaco-editor/react/")) return "monaco-react";
@@ -167,6 +175,7 @@ export default defineConfig(async ({ command, mode }) => {
             if (normalized.includes("/monaco-editor/esm/vs/base/")) return "monaco-base";
             if (
               normalized.includes("/react-markdown/")
+              || normalized.includes("/marked/")
               || normalized.includes("/remark-")
               || normalized.includes("/rehype-")
               || normalized.includes("/unified/")
@@ -181,7 +190,7 @@ export default defineConfig(async ({ command, mode }) => {
             if (
               normalized.includes("/@iconify/")
               || normalized.includes("/@iconify-icons/")
-              || normalized.includes("/@lobehub/icons/")
+              || normalized.includes("/@lobehub/icons")
               || normalized.includes("/lucide-react/")
               || normalized.includes("/material-icon-theme/")
             ) {

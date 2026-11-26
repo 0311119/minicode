@@ -208,4 +208,40 @@ describe("native C/C++ Monaco provider bridge", () => {
     expect(requests[1].documents[0].document_id).not.toBe(requests[0].documents[0].document_id);
     expect(model.getValue()).toBe("value = 1");
   });
+
+  it("clears diagnostics markers when code navigation settings disable a language or project and tolerates empty rename result", async () => {
+    await import("monaco-editor/languages/definitions/python/register.js");
+    vi.useFakeTimers();
+    try {
+      const model = Monaco.editor.createModel("x = 1", "python", Monaco.Uri.parse(editorModelUri("nav.py", "/cpp-editor-test")));
+      Monaco.editor.setModelMarkers(model, "minicode-language", [{
+        startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 2,
+        message: "Old diagnostic", severity: Monaco.MarkerSeverity.Error,
+      }]);
+      expect(Monaco.editor.getModelMarkers({ resource: model.uri })).toHaveLength(1);
+
+      vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+        const body = JSON.parse(String(init.body));
+        if (body.method === "diagnostics") {
+          return new Response(JSON.stringify({ result: [], disabled: true, disabled_reason: "project_disabled" }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ result: {}, disabled: true }), { status: 200 });
+      }));
+
+      window.dispatchEvent(new CustomEvent("code-navigation:settings-changed"));
+      await vi.advanceTimersByTimeAsync(550);
+      await vi.waitFor(() => expect(Monaco.editor.getModelMarkers({ resource: model.uri })).toHaveLength(0));
+
+      const renameResult = await requestEditorLanguage<{ changes?: Record<string, unknown[]>; documentChanges?: unknown[] }>(
+        Monaco,
+        model,
+        "rename",
+        { lineNumber: 1, column: 1 },
+        { new_name: "y" },
+      );
+      expect(renameResult).toEqual({});
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

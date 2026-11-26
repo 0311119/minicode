@@ -9,6 +9,7 @@ import { useAppStore } from "../stores";
 import { ConversationsTab } from "./ConversationsTab";
 import { handleSessionEvent } from "../chat/sessionEvents";
 import type { ServerEvent } from "../protocol/events";
+import { dispatchQueuedMessageHistory, resetQueuedMessageHistoryForTests, waitForQueuedMessageHistory } from "../composer/queued-message-undo";
 
 const { send } = vi.hoisted(() => ({ send: vi.fn(async (command: { type: string }) => ({
   type: "command.result", command: command.type, level: "success", message: "", data: {},
@@ -39,7 +40,7 @@ beforeEach(() => {
     recentWorkspaces: [{ path: "C:/A", name: "A", projectType: "unknown", lastOpened: 1 }, { path: "C:/B", name: "B", projectType: "unknown", lastOpened: 2 }] });
   publish();
 });
-afterEach(cleanup);
+afterEach(() => { cleanup(); resetQueuedMessageHistoryForTests(); });
 const show = () => render(<ConversationsTab conversationId="reader" onSetConfirmDialog={vi.fn()} />);
 const menuFor = (region: HTMLElement) => {
   const row = within(region).getByText("Actual task").closest('[data-session-row="true"]')!;
@@ -178,5 +179,23 @@ it.each([{ key: "ContextMenu" }, { key: "F10", shiftKey: true }])("opens the row
   await waitFor(() => expect(screen.queryByRole("menu", { name: "会话操作" })).toBeNull());
   expect(document.activeElement).toBe(row);
   expect(send).not.toHaveBeenCalled();
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "reader", draft: "Original reader draft" });
+});
+
+it("undoes and redoes sidebar archive and pin actions on inactive tasks while preserving the reader and its draft", async () => {
+  show();
+  menuFor(screen.getByRole("region", { name: "工作区 A" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "归档", exact: true }));
+  await waitFor(() => expect(send).toHaveBeenCalledWith({ type: "conversation.archive", conversation_id: "task", archived: true }, "conversation.archive"));
+  publish({ revision: 2, archived: true });
+
+  expect(dispatchQueuedMessageHistory("undo")).toBe(true);
+  await act(async () => { await waitForQueuedMessageHistory(); });
+  expect(send).toHaveBeenCalledWith({ type: "conversation.unarchive", conversation_id: "task", archived: false }, "conversation.unarchive");
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "reader", draft: "Original reader draft" });
+
+  expect(dispatchQueuedMessageHistory("redo")).toBe(true);
+  await act(async () => { await waitForQueuedMessageHistory(); });
+  expect(send).toHaveBeenLastCalledWith({ type: "conversation.archive", conversation_id: "task", archived: true }, "conversation.archive");
   expect(useAppStore.getState()).toMatchObject({ conversationId: "reader", draft: "Original reader draft" });
 });

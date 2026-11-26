@@ -114,6 +114,13 @@ def _require_trusted_workspace(workspace_root: str) -> None:
         raise HTTPException(status_code=403, detail="Project folder is not trusted.")
 
 
+def _require_agent_editor_enabled() -> None:
+    from backend.feature_flags import feature_enabled
+
+    if not feature_enabled("agent_editor"):
+        raise HTTPException(status_code=403, detail="智能体编辑器功能已禁用。")
+
+
 @router.get("/api/agents")
 async def list_agents_api(
     response: Response,
@@ -121,6 +128,7 @@ async def list_agents_api(
 ) -> dict[str, Any]:
     """List all discovered custom agents."""
     _no_store(response)
+    _require_agent_editor_enabled()
     _require_trusted_workspace(workspace_root)
     try:
         payload = await to_thread_cancel_safe(list_agents, workspace_root=workspace_root)
@@ -134,6 +142,7 @@ async def list_agents_api(
 async def upsert_agent_api(request: AgentUpsertRequest, response: Response) -> dict[str, Any]:
     """Create or overwrite a custom agent."""
     _no_store(response)
+    _require_agent_editor_enabled()
     _require_trusted_workspace(request.workspace_root)
     try:
         return await to_thread_cancel_safe(upsert_agent,
@@ -165,6 +174,7 @@ async def delete_agent_api(
 ) -> dict[str, Any]:
     """Delete a user-defined custom agent."""
     _no_store(response)
+    _require_agent_editor_enabled()
     _require_trusted_workspace(workspace_root)
     try:
         return await to_thread_cancel_safe(delete_agent,

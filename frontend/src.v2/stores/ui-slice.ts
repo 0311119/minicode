@@ -20,6 +20,7 @@ import { buildApprovalResponseCommand } from "../protocol/prompt-responses";
 import {
   LS,
   writeLS,
+  tryWriteLS,
   readLS,
   initialTheme,
   initialAppearanceState,
@@ -528,19 +529,27 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   },
   setShortcutBinding: (action, binding, index = 0) => {
     const current = get().shortcutBindings[action];
-    get().updateShortcutBinding(action, binding
+    return get().updateShortcutBinding(action, binding
       ? current[index] ? { type: "replace", previousAccelerator: current[index], accelerator: binding }
         : current.length ? { type: "append", accelerator: binding } : { type: "set", accelerator: binding }
       : current[index] ? { type: "remove", accelerator: current[index] } : { type: "clear" });
   },
-  updateShortcutBinding: (action, update) => set(state => {
-    const shortcutKeymap = updateShortcutKeymap(state.shortcutKeymap, action, update);
-    writeLS(LS.shortcutBindings, JSON.stringify(shortcutKeymap));
-    return { shortcutKeymap, shortcutBindings: resolveShortcutKeymap(shortcutKeymap) };
-  }),
+  updateShortcutBinding: (action, update) => {
+    const shortcutKeymap = updateShortcutKeymap(get().shortcutKeymap, action, update);
+    const persisted = tryWriteLS(LS.shortcutBindings, JSON.stringify(shortcutKeymap));
+    if (!persisted.ok) {
+      return { ok: false, error: persisted.error instanceof Error ? persisted.error.message : String(persisted.error) };
+    }
+    set({ shortcutKeymap, shortcutBindings: resolveShortcutKeymap(shortcutKeymap) });
+    return { ok: true };
+  },
   resetShortcutBindings: () => {
-    writeLS(LS.shortcutBindings, "[]");
+    const persisted = tryWriteLS(LS.shortcutBindings, "[]");
+    if (!persisted.ok) {
+      return { ok: false, error: persisted.error instanceof Error ? persisted.error.message : String(persisted.error) };
+    }
     set({ shortcutKeymap: [], shortcutBindings: resolveShortcutKeymap([]) });
+    return { ok: true };
   },
   setAppMode: (m) =>
     set((s) => {

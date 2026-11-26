@@ -24,6 +24,12 @@ interface PageEditor { editor: ThreadAutomationEditor; creating: boolean }
 type StatusFilter = "all" | "active" | "paused" | "completed";
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 const labels = (tr: Translate) => ({ all: tr("所有任务"), active: tr("进行中"), paused: tr("已暂停"), completed: tr("已完成") });
+function scheduledTaskStatus(task: ScheduledTaskEntry): Exclude<StatusFilter, "all"> {
+  if (task.schedule_exhausted === true) return "completed";
+  if (!task.enabled) return "paused";
+  if (task.schedule_exhausted === undefined && Boolean(task.last_run_at) && !task.next_run_at) return "completed";
+  return "active";
+}
 const taskOwner = (task: ScheduledTaskEntry): ThreadAutomationOwner => ({ id: task.conversation_id ?? "", title: task.name,
   workspaceRoot: task.workspace_root!, permissionMode: task.permission_mode as ThreadAutomationOwner["permissionMode"], schedulerScope: "global" });
 
@@ -155,9 +161,9 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
     } catch (error) { pushToast(errorMessage(error), "error"); }
     finally { setPendingTaskId(null); }
   };
-  const visibleRows = rows.filter(({ task, owner }) => (filter === "all" || filter === "active" && task.enabled || filter === "paused" && !task.enabled || filter === "completed" && Boolean(task.last_run_at) && !task.next_run_at)
+  const visibleRows = rows.filter(({ task, owner }) => (filter === "all" || scheduledTaskStatus(task) === filter)
     && [task.name, task.prompt, workspaceDisplayName(owner.workspaceRoot), scheduleLabel(tr, task.schedule)].join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()))
-    .sort((left, right) => Number(right.task.enabled) - Number(left.task.enabled)
+    .sort((left, right) => Number(scheduledTaskStatus(right.task) === "active") - Number(scheduledTaskStatus(left.task) === "active")
       || (left.task.next_run_at ?? "9999").localeCompare(right.task.next_run_at ?? "9999") || left.task.name.localeCompare(right.task.name));
   const canCreate = Boolean(currentOwner?.workspaceRoot);
 
@@ -172,12 +178,15 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
         <button type="button" className="mc-icon-button" aria-label={tr("筛选任务")} title={tr("筛选任务")} aria-haspopup="menu" aria-expanded={Boolean(filterAnchor)} data-active={filter !== "all"} onClick={event => setFilterAnchor(event.currentTarget)}><SidebarSortSourceIcon kind="sort" /></button>
       </div>
       <div className="scheduled-task-list" role="list">
-        {visibleRows.map(row => <div className="scheduled-task-row" role="listitem" key={row.task.id} data-selected={selectedId === row.task.id}>
-          <button type="button" className="scheduled-task-select" aria-current={selectedId === row.task.id ? "page" : undefined} onClick={() => openTask(row)}>
-            <span className="scheduled-task-name">{row.task.name}</span><span className="scheduled-task-summary">{!row.task.enabled && <span>{tr("已暂停")}</span>}{scheduleLabel(tr, row.task.schedule)}</span>
-          </button>
-          <button type="button" className="mc-icon-button scheduled-task-actions" aria-label={tr("已安排任务操作")} title={tr("已安排任务操作")} aria-haspopup="menu" aria-expanded={taskMenu?.row.task.id === row.task.id} disabled={Boolean(pendingTaskId)} onClick={event => setTaskMenu({ row, anchor: event.currentTarget })}><MoreHorizontal size={16} /></button>
-        </div>)}
+        {visibleRows.map(row => {
+          const status = scheduledTaskStatus(row.task);
+          return <div className="scheduled-task-row" role="listitem" key={row.task.id} data-selected={selectedId === row.task.id}>
+            <button type="button" className="scheduled-task-select" aria-current={selectedId === row.task.id ? "page" : undefined} onClick={() => openTask(row)}>
+              <span className="scheduled-task-name">{row.task.name}</span><span className="scheduled-task-summary">{status === "completed" ? <span>{tr("已完成")}</span> : status === "paused" ? <span>{tr("已暂停")}</span> : null}{scheduleLabel(tr, row.task.schedule)}</span>
+            </button>
+            <button type="button" className="mc-icon-button scheduled-task-actions" aria-label={tr("已安排任务操作")} title={tr("已安排任务操作")} aria-haspopup="menu" aria-expanded={taskMenu?.row.task.id === row.task.id} disabled={Boolean(pendingTaskId)} onClick={event => setTaskMenu({ row, anchor: event.currentTarget })}><MoreHorizontal size={16} /></button>
+          </div>;
+        })}
         {!loading && !listError && isConnected && loaded && visibleRows.length === 0 && (
           <p className="scheduled-task-note" role="status">{query.trim() || filter !== "all" ? tr("没有匹配的定时任务") : tr("暂无定时任务")}</p>
         )}
@@ -236,19 +245,39 @@ function ScheduledTaskHistory({ task, owner, recentRuns, active }: {
   const [page, setPage] = useState<{ runs: ScheduledTaskRunEntry[]; next_offset: number; has_more: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, []);
+  useEffect(() => {
+    requestSeqRef.current += 1;
+    setPage(null);
+    setLoading(false);
+    setError("");
+  }, [task.id]);
   const runs = [...new Map([...(page?.runs ?? []), ...recentRuns.filter(run => run.task_id === task.id)].map(run => [run.id, run])).values()]
     .sort((left, right) => (right.started_at || right.scheduled_at).localeCompare(left.started_at || left.scheduled_at));
   const loadMore = async () => {
+    const seq = ++requestSeqRef.current;
     setLoading(true); setError("");
     try {
       const result = await sendClientCommandAwaitResult({ type: "scheduler.history", task_id: task.id, task_workspace_root: task.workspace_root,
         ...(owner.schedulerScope === "global" ? { scheduler_scope: "global" as const } : { owner_conversation_id: owner.id, workspace_root: owner.workspaceRoot }),
         offset: page?.next_offset ?? runs.length, limit: 50 }, "scheduler.history");
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
       if (!commandResultSucceeded(result)) throw new Error(result.message || tr("无法读取定时任务。"));
       const next = result.data as unknown as NonNullable<typeof page>;
       setPage(previous => ({ ...next, runs: [...(previous?.runs ?? []), ...next.runs] }));
-    } catch (failure) { setError(errorMessage(failure)); }
-    finally { setLoading(false); }
+    } catch (failure) {
+      if (mountedRef.current && requestSeqRef.current === seq) setError(errorMessage(failure));
+    } finally {
+      if (mountedRef.current && requestSeqRef.current === seq) setLoading(false);
+    }
   };
   const formattedRuns = runs.map(run => {
     const timestamp = run.started_at || run.scheduled_at;
@@ -259,8 +288,10 @@ function ScheduledTaskHistory({ task, owner, recentRuns, active }: {
     };
   });
   const invalidTimezone = formattedRuns.find(item => item.formatted.invalidTimezone)?.formatted.invalidTimezone ?? null;
+  const emptyConfirmed = !loading && !error && page !== null && formattedRuns.length === 0;
   return <section className="scheduled-task-history" aria-label={tr("运行历史")}>
     {invalidTimezone && <p className="scheduled-task-note" role="status">{tr("任务时区“{timezone}”无效，已按本地时间显示运行历史。", { timezone: invalidTimezone })}</p>}
+    {emptyConfirmed && <p className="scheduled-task-note" role="status">{tr("尚无运行记录")}</p>}
     {formattedRuns.map(({ run, timestamp, formatted }) => <button type="button" key={run.id} data-run-status={run.status} disabled={!run.conversation_id} onClick={() => { closeAutomations(); useAppStore.getState().requestConversationSwitch(run.conversation_id!); }}>
       <span>{run.result_summary || (run.status === "failed" && run.error ? `${run.status}: ${run.error}` : run.status)}</span><time dateTime={timestamp}>{formatted.text}</time>
     </button>)}

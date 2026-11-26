@@ -3,10 +3,28 @@ import type { Tab } from "../overlays/settingsShared";
 import type { RightStackTab } from "../stores/types";
 import { isCompactWorkbenchViewport } from "../stores/shared-helpers";
 
+export interface OpenSettingsOptions {
+  integrationSearch?: string;
+}
+
+let pendingIntegrationSearch: string | null = null;
+
+export const consumePendingIntegrationSearch = (): string | null => {
+  const next = pendingIntegrationSearch;
+  pendingIntegrationSearch = null;
+  return next;
+};
+
 export const openModelsAccounts = (searchTarget?: string) => useAppStore.getState().openModelsAccounts(searchTarget);
 
-export const openSettings = (tab?: Tab) => {
+export const openSettings = (tab?: Tab, options?: OpenSettingsOptions) => {
   if (tab === "provider") { openModelsAccounts(); return; }
+  if (options?.integrationSearch !== undefined) {
+    pendingIntegrationSearch = options.integrationSearch;
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("settings:set-integration-search", { detail: { search: options.integrationSearch } }));
+    }
+  }
   const state = useAppStore.getState();
   if (tab) state.setSettingsTab(tab);
   if (!state.settingsOpen) state.toggleSettings();

@@ -22,6 +22,8 @@
   "常规字形": "Regular",
   "{variant}主题": "{variant} theme",
   "部分外观设置未能恢复。请重试：{error}": "Some appearance settings could not be reset. Try again: {error}",
+  "部分外观设置未能恢复，请重试。": "Some appearance settings could not be reset. Try again.",
+  "部分外观设置未能恢复（平台外观选项未保存），请重试。": "Some appearance settings could not be reset (platform settings were not saved). Try again.",
   "调整 MiniCode 的基础字号": "Adjust the base size used for MiniCode",
   "代码字体大小": "Code font size",
   "调整聊天和差异视图中代码使用的基础字号": "Adjust the base size used for code across chats and diffs",

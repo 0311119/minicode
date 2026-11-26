@@ -343,6 +343,47 @@ it("switches literal mode without losing Markdown, owned rich state, or focus fr
   expect(document.activeElement).toBe(mode);
 });
 
+it("preserves empty lines and line boundaries with automatic links across rich <-> plain mode switches", async () => {
+  const sourceDoc = schema.node("doc", null, [
+    schema.node("paragraph", null, schema.text("ALPHA 中文")),
+    schema.node("paragraph"),
+    schema.node("paragraph", null, schema.text("BETA")),
+    schema.node("paragraph", null, schema.text("https://example.test/path", [schema.marks.link.create({ href: "https://example.test/path", automatic: true })])),
+  ]);
+  const original = richDocumentState(sourceDoc);
+  useAppStore.setState({ draft: original.markdown, richDraft: original });
+  render(<Harness />);
+  const input = screen.getByRole("textbox");
+  expect(input.querySelectorAll("p")).toHaveLength(4);
+  expect(useAppStore.getState().draft).toBe("ALPHA 中文\n\nBETA\nhttps://example.test/path");
+
+  const mode = screen.getByRole("button", { name: "Mode" });
+  fireEvent.click(mode);
+  await waitFor(() => expect(input.getAttribute("data-plain")).toBe("true"));
+  expect(useAppStore.getState().draft).toBe("ALPHA 中文\n\nBETA\nhttps://example.test/path");
+  expect(input.querySelectorAll("p")).toHaveLength(4);
+  expect(input.querySelector("a")).toBeNull();
+
+  fireEvent.click(mode);
+  await waitFor(() => expect(input.getAttribute("data-plain")).toBe("false"));
+  expect(useAppStore.getState().draft).toBe("ALPHA 中文\n\nBETA\nhttps://example.test/path");
+  expect(Array.from(input.querySelectorAll("p")).map(p => p.textContent)).toEqual(["ALPHA 中文", "", "BETA", "https://example.test/path"]);
+  expect(input.querySelector('a[href="https://example.test/path"]')).toBeTruthy();
+  expect(useAppStore.getState().richDraft?.document).toEqual(original.document);
+
+  // Even when typed directly in plain text mode (no sourceRichDocument), switching to rich keeps all 4 paragraphs.
+  act(() => {
+    useAppStore.setState({ composerPlainTextMode: true, draft: "", richDraft: undefined });
+  });
+  await waitFor(() => expect(input.getAttribute("data-plain")).toBe("true"));
+  paste(input, "ALPHA 中文\n\nBETA\nhttps://example.test/path");
+  expect(input.querySelectorAll("p")).toHaveLength(4);
+  fireEvent.click(mode);
+  await waitFor(() => expect(input.getAttribute("data-plain")).toBe("false"));
+  expect(Array.from(input.querySelectorAll("p")).map(p => p.textContent)).toEqual(["ALPHA 中文", "", "BETA", "https://example.test/path"]);
+  expect(input.querySelector('a[href="https://example.test/path"]')).toBeTruthy();
+});
+
 it("keeps ordinary undo and redo across both mode switches on the same focused editor", async () => {
   render(<Harness />);
   const input = screen.getByRole("textbox");

@@ -326,6 +326,7 @@ export interface ChatTurnState {
   >[];
   activeCell: HistoryCellState | null;
   finalAnswerCell: AssistantMarkdownCellState | null;
+  hasPostFinalActivity?: boolean;
   status: "streaming" | "completed" | "partial" | "failed" | "interrupted";
   startedAt?: number;
   completedAt?: number;

@@ -47,6 +47,7 @@ export type EffortLevel =
   | (string & Record<never, never>);
 export type SendShortcut = "enter" | "cmdIfMultiline" | "mod-enter";
 export type FollowUpBehavior = "queue" | "steer";
+export type ShortcutPersistResult = { ok: true } | { ok: false; error: string };
 
 export interface SkillInfo {
   name: string;
@@ -429,9 +430,11 @@ export interface ContextUsage {
 export type SettingsTab =
   | "general"
   | "import"
+  | "notifications"
   | "storage"
   | "config"
   | "hooks"
+  | "codeReview"
   | "worktrees"
   | "voice"
   | "appearance"
@@ -560,9 +563,9 @@ export interface UISlice {
   setViewMode: (m: ViewMode) => void;
   setSendShortcut: (shortcut: SendShortcut) => void;
   setFollowUpBehavior: (behavior: FollowUpBehavior) => void;
-  setShortcutBinding: (action: ShortcutActionId, binding: string, index?: number) => void;
-  updateShortcutBinding: (action: ShortcutActionId, update: ShortcutBindingUpdate) => void;
-  resetShortcutBindings: () => void;
+  setShortcutBinding: (action: ShortcutActionId, binding: string, index?: number) => ShortcutPersistResult;
+  updateShortcutBinding: (action: ShortcutActionId, update: ShortcutBindingUpdate) => ShortcutPersistResult;
+  resetShortcutBindings: () => ShortcutPersistResult;
   setAppMode: (m: AppMode) => void;
   setWorkbenchLayout: (layout: "tabs" | "split") => void;
   ensureCodeLayout: () => void;
@@ -711,6 +714,8 @@ export interface EditorOpenRequest {
   id: string;
   path: string;
   exact?: boolean;
+  workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner;
+  retryOnError?: boolean;
   line?: number;
   column?: number;
   endLine?: number;
@@ -802,6 +807,7 @@ export interface ScheduledTaskEntry {
   enabled: boolean;
   last_run_at?: string | null;
   next_run_at?: string | null;
+  schedule_exhausted?: boolean;
   created_at?: string;
   workspace_root?: string;
   last_run_id?: string | null;
@@ -938,7 +944,7 @@ export interface WorkspaceSlice {
   focusPanel: (id: string, options?: { preserveRightPanelExpanded?: boolean }) => void;
   movePanel: (id: string, direction: -1 | 1) => void;
   reorderPanels: (fromIndex: number, toIndex: number) => void;
-  resizePanel: (id: string, delta: number, neighborId?: string) => void;
+  resizePanel: (id: string, delta: number, neighborId?: string, pairPixelWidth?: number) => void;
   togglePanelMaximized: (id: string) => void;
   resetPanelLayout: () => void;
   setTerminalSessions: (sessions: TerminalSessionInfo[]) => void;
@@ -951,7 +957,7 @@ export interface WorkspaceSlice {
   releaseTerminalSessionTerminating: (sessionId: string) => void;
   setTerminalRemovalFeedback: (conversationId: string, feedback: TerminalRemovalFeedback | null) => void;
   restoreFailedTerminalSession: (owner: string, session: TerminalSessionInfo, feedback: TerminalRemovalFeedback) => void;
-  openEditorFile: (path: string, label?: string, target?: { line?: number; column?: number; endLine?: number; endColumn?: number; exact?: boolean; preview?: boolean }) => void;
+  openEditorFile: (path: string, label?: string, target?: { line?: number; column?: number; endLine?: number; endColumn?: number; exact?: boolean; preview?: boolean; workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner; retryOnError?: boolean }) => void;
   consumeEditorOpenRequest: (id: string) => void;
   toggleSideChat: () => void;
   closeSideChat: () => void;
@@ -2454,7 +2460,7 @@ export interface EditorSlice {
   consumeEditorBufferTransactions: (path: string, workspaceRoot: string) => void;
   agentEditReviewKept: Record<string, string[]>;
   keepAgentEditBlocks: (scope: string, blockKeys: string[]) => void;
-  openEditorTab: (path: string, options?: { activate?: boolean; preview?: boolean }) => void;
+  openEditorTab: (path: string, options?: { activate?: boolean; preview?: boolean; workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner; retryOnError?: boolean }) => void;
   closeEditorTab: (path: string) => void;
   closeOtherEditorTabs: (path: string) => void;
   closeAllEditorTabs: () => void;

@@ -236,3 +236,22 @@ it("hydrates composer behavior from shared host preferences after opening anothe
   await waitFor(() => expect(useAppStore.getState()).toMatchObject({ sendShortcut: "enter", followUpBehavior: "steer" }));
   expect(native.set).not.toHaveBeenCalled();
 });
+
+it("suppresses toast notifications and rethrows when update is called with silent and rethrow", async () => {
+  const native = bindNative();
+  const view = renderHook(useDesktopPreferences);
+  await waitFor(() => expect(view.result.current.preferences).toBe(native.initial));
+  const diskError = new Error("Raw host IPC error");
+  native.set.mockRejectedValueOnce(diskError);
+  let caught: unknown;
+  await act(async () => {
+    try {
+      await view.result.current.update({ showBottomPanel: false }, { silent: true, rethrow: true });
+    } catch (error) {
+      caught = error;
+    }
+  });
+  expect(caught).toBe(diskError);
+  expect(pushToast).not.toHaveBeenCalled();
+  expect(view.result.current.preferences).toBe(native.initial);
+});

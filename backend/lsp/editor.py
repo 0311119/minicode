@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass
@@ -19,6 +21,110 @@ from backend.config import PROJECT_ROOT
 from backend.runtime_env import sanitized_subprocess_env
 from backend.lsp.client import LSPClient
 from backend.subprocesses import communicate, spawn_exec, terminate_process_tree
+
+
+_CLANGD_DIR_VERSION_RE = re.compile(r"clangd[_-]([0-9]+(?:\.[0-9]+)*)")
+
+
+def _language_services_directory() -> Path:
+    resources = os.environ.get("MINICODE_APP_RESOURCES_DIR")
+    editor_resources = os.environ.get("MINICODE_EDITOR_LANGUAGE_SERVICES_DIR")
+    return (
+        Path(editor_resources)
+        if editor_resources else Path(resources) / "language-services"
+        if resources
+        else PROJECT_ROOT / "desktop/language-services"
+    )
+
+
+def _server_id_for_language(language: str) -> str:
+    if language == "python":
+        return "pyright"
+    if language == "yaml":
+        return "yaml-language-server"
+    if language in {"c", "cpp"}:
+        return "clangd"
+    return language
+
+
+def _read_npm_package_version(package_json: Path) -> str:
+    try:
+        data = json.loads(package_json.read_text(encoding="utf-8"))
+        version = data.get("version") if isinstance(data, dict) else ""
+        return str(version).strip() if isinstance(version, str) else ""
+    except (OSError, ValueError, TypeError):
+        return ""
+
+
+def _parse_clangd_version(path: str | Path | None) -> str:
+    if not path:
+        return ""
+    match = _CLANGD_DIR_VERSION_RE.search(str(path))
+    return match.group(1) if match else ""
+
+
+def resolve_editor_language_server_binary(language: str) -> dict[str, Any]:
+    """Resolve binary metadata and installation status for a supported editor LSP language."""
+    directory = _language_services_directory()
+    server_id = _server_id_for_language(language)
+    if language in {"c", "cpp"}:
+        bundled = directory / "clangd/clangd_23.1.0/bin/clangd.exe"
+        which_clangd = shutil.which("clangd")
+        command = str(bundled) if bundled.is_file() else which_clangd
+        return {
+            "server_id": server_id,
+            "installed": bool(command),
+            "command": command,
+            "entry_path": command,
+            "version": _parse_clangd_version(command),
+            "managed": True,
+            "can_remove": False,
+        }
+    node_command = os.environ.get("MINICODE_EDITOR_NODE") or shutil.which("node")
+    relative_entry = (
+        "pyright/langserver.index.js"
+        if language == "python"
+        else "yaml-language-server/bin/yaml-language-server"
+    )
+    entry = directory / "node_modules" / relative_entry
+    package_json = directory / "node_modules" / server_id / "package.json"
+    installed = bool(node_command and entry.is_file())
+    version = _read_npm_package_version(package_json) if (installed or package_json.is_file()) else ""
+    return {
+        "server_id": server_id,
+        "installed": installed,
+        "command": node_command,
+        "entry_path": str(entry) if entry.is_file() else None,
+        "version": version,
+        "managed": True,
+        "can_remove": False,
+    }
+
+
+def _extract_root_candidate(root_key: str) -> str:
+    if root_key.startswith("executor:"):
+        parts = root_key.split(":", 3)
+        return parts[3] if len(parts) == 4 else root_key
+    return root_key
+
+
+def _workspace_root_matches(root_key: str, target_root: str) -> bool:
+    candidate = _extract_root_candidate(root_key)
+    target = str(target_root or "").strip()
+    if not candidate or not target:
+        return False
+    is_uri = "://" in candidate or candidate.startswith("file:")
+    target_is_uri = "://" in target or target.startswith("file:")
+    if is_uri or target_is_uri:
+        norm_candidate = candidate.rstrip("/")
+        norm_target = target.rstrip("/")
+        return norm_candidate == norm_target or norm_candidate.startswith(norm_target + "/")
+    try:
+        cand_path = Path(os.path.normcase(str(Path(candidate).expanduser().resolve())))
+        targ_path = Path(os.path.normcase(str(Path(target).expanduser().resolve())))
+        return cand_path == targ_path or cand_path.is_relative_to(targ_path)
+    except (OSError, ValueError):
+        return os.path.normcase(candidate) == os.path.normcase(target)
 
 
 async def cpp_compiler_configuration(language: str) -> tuple[list[str], list[str]]:
@@ -168,17 +274,9 @@ class EditorLanguageServers:
                     await client.stop()
                 self._check_snapshot(key, documents, snapshot_revision)
                 if executor is None:
-                    resources = os.environ.get("MINICODE_APP_RESOURCES_DIR")
-                    editor_resources = os.environ.get("MINICODE_EDITOR_LANGUAGE_SERVICES_DIR")
-                    directory = (
-                        Path(editor_resources)
-                        if editor_resources else Path(resources) / "language-services"
-                        if resources
-                        else PROJECT_ROOT / "desktop/language-services"
-                    )
+                    resolved = resolve_editor_language_server_binary(language)
                     if language in {"c", "cpp"}:
-                        entry = directory / "clangd/clangd_23.1.0/bin/clangd.exe"
-                        command = str(entry) if entry.is_file() else shutil.which("clangd")
+                        command = resolved["command"]
                         if not command:
                             raise RuntimeError("C/C++ 语言服务尚未准备，请运行 desktop 的 npm run clangd:prepare。")
                         flags, driver_args = await self._await_document_operation(key, documents, snapshot_revision, lambda: cpp_compiler_configuration(language))
@@ -188,21 +286,13 @@ class EditorLanguageServers:
                         args = ["--sync", "--use-dirty-headers", "--background-index", "--clang-tidy", "--completion-parse=always", "--completion-style=detailed", "--header-insertion=never", *driver_args]
                         initialization_options = {"fallbackFlags": flags}
                     else:
-                        command = os.environ.get("MINICODE_EDITOR_NODE") or shutil.which("node")
-                        entry = (
-                            directory
-                            / "node_modules"
-                            / (
-                                "pyright/langserver.index.js"
-                                if language == "python"
-                                else "yaml-language-server/bin/yaml-language-server"
-                            )
-                        )
-                        if not command or not entry.is_file():
+                        command = resolved["command"]
+                        entry_path = resolved["entry_path"]
+                        if not command or not entry_path:
                             raise RuntimeError(
                                 "内置语言服务尚未安装，请在 desktop/language-services 运行 npm ci 后重启。"
                             )
-                        args = [str(entry), "--stdio"]
+                        args = [str(entry_path), "--stdio"]
                         initialization_options = None
                     self._check_snapshot(key, documents, snapshot_revision)
                     client = LSPClient(
@@ -346,6 +436,66 @@ class EditorLanguageServers:
         failures = [str(result) for result in results if isinstance(result, BaseException)]
         if failures:
             raise RuntimeError("Editor language window cleanup failed: " + "; ".join(failures))
+
+    def running_counts_by_server(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for (_win, _client, _root, language), client in list(self.clients.items()):
+            if client is not None and client.is_running():
+                server_id = _server_id_for_language(language)
+                counts[server_id] = counts.get(server_id, 0) + 1
+        return counts
+
+    def installed_servers_inventory(self) -> list[dict[str, Any]]:
+        running_counts = self.running_counts_by_server()
+        specs = (
+            ("pyright", "Pyright", "python", ["Python"]),
+            ("yaml-language-server", "YAML Language Server", "yaml", ["YAML"]),
+            ("clangd", "clangd", "cpp", ["C", "C++"]),
+        )
+        inventory: list[dict[str, Any]] = []
+        for server_id, display_name, probe_lang, languages in specs:
+            resolved = resolve_editor_language_server_binary(probe_lang)
+            running_count = running_counts.get(server_id, 0)
+            installed = bool(resolved["installed"])
+            status = "running" if running_count > 0 else ("installed" if installed else "not_installed")
+            inventory.append({
+                "id": server_id,
+                "name": display_name,
+                "languages": languages,
+                "version": str(resolved.get("version") or ""),
+                "installed": installed,
+                "status": status,
+                "running_count": running_count,
+                "path": resolved.get("entry_path"),
+                "can_remove": False,
+            })
+        return inventory
+
+    async def stop_matching(
+        self,
+        *,
+        workspace_root: str | None = None,
+        languages: set[str] | None = None,
+    ) -> int:
+        """Stop active LSP servers matching workspace_root/languages without retiring open documents."""
+        stopped = 0
+        candidates = list(self.locks.items())
+        for key, lock in candidates:
+            _window_id, _client_id, root_key, language = key
+            if languages is not None and language not in languages:
+                continue
+            if workspace_root is not None and not _workspace_root_matches(root_key, workspace_root):
+                continue
+            pending = self.operations.get(key)
+            if pending is not None:
+                task, _deps = pending
+                task.cancel()
+            async with lock:
+                had_client = key in self.clients
+                await self._stop_context(key)
+                if had_client:
+                    stopped += 1
+        return stopped
 
     async def shutdown(self):
         owners = {key[:2] for key in self.locks}

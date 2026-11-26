@@ -94,10 +94,13 @@ export function ChatActionsButton({ title, projectName }: { title?: string; proj
   }, [menu, canLoadAutomations]);
   const inventory = automationInventory?.ownerId === owner?.id ? automationInventory : null;
   const existingAutomation = inventory?.tasks.find(task => task.conversation_id === owner?.id);
-  const showAutomation = canLoadAutomations && (existingAutomation || automationEligibility === "eligible" || automationEligibility === "turn_in_progress");
+  const showAutomation = canLoadAutomations && (existingAutomation
+    || automationEligibility === "eligible"
+    || automationEligibility === "turn_in_progress"
+    || automationEligibility === "resuming");
   const workspaceItems = useWorkspaceOpenMenu(owner && (!owner.environment || owner.environment === "local") ? owner.workspaceRoot : undefined, Boolean(menu));
   const windowItems = [
-    ...(owner && canOpenThreadWindow(owner) ? [{ label: tr("在新窗口中打开"), icon: sourceIcon("new-window"), onClick: () => void openThreadWindow(owner.id) }] : []),
+    ...(owner && canOpenThreadWindow(owner) ? [{ id: "new-window", label: tr("在新窗口中打开"), icon: sourceIcon("new-window"), onClick: () => void openThreadWindow(owner.id) }] : []),
     ...workspaceItems,
   ];
   const trigger = (
@@ -133,32 +136,32 @@ export function ChatActionsButton({ title, projectName }: { title?: string; proj
     {trigger}
     {menu && owner && owner.id === conversationId && !pendingOwner && <ContextMenu className="mc-chat-actions-menu" position={menu.position} anchor={menu.anchor} returnFocusTo={menu.anchor}
       align={title === undefined ? "end" : "start"} onClose={closeMenu} items={[
-      ...(!owner.archived ? [{ label: tr("重命名"), icon: sourceIcon("rename"), shortcut: formatShortcutForDisplay(shortcutBindings.renameThread), onClick: () => void runThreadAction("renameThread", owner) },
+      ...(!owner.archived ? [{ id: "rename", label: tr("重命名"), icon: sourceIcon("rename"), shortcut: formatShortcutForDisplay(shortcutBindings.renameThread), onClick: () => void runThreadAction("renameThread", owner) },
         ...(owner.conversationType !== "side_chat"
-          ? [{ label: tr(owner.pinned ? "取消固定" : "固定"), icon: sourceIcon(owner.pinned ? "unpin" : "pin"), shortcut: formatShortcutForDisplay(shortcutBindings.toggleThreadPin), onClick: () => void runThreadAction("toggleThreadPin", owner) }] : []),
-        { label: "", separator: true },
-        { label: tr("菜单侧边聊天"), icon: sourceIcon("new-chat"), shortcut: formatShortcutForDisplay(shortcutBindings.openSideChat), onClick: () => void runThreadAction("openSideChat", owner) },
-        ...(owner.messages.length ? [{ label: appMode === "cowork" ? tr("继续") : tr("分叉"), icon: sourceIcon("fork"), submenu: [
-          { label: appMode === "cowork" ? (owner.isWorktree ? tr("在同一工作树中继续") : tr("在新聊天中继续")) : (owner.isWorktree ? tr("在同一工作树中创建聊天分支") : tr("创建聊天分支")),
+          ? [{ id: "pin", label: tr(owner.pinned ? "取消固定" : "固定"), icon: sourceIcon(owner.pinned ? "unpin" : "pin"), shortcut: formatShortcutForDisplay(shortcutBindings.toggleThreadPin), onClick: () => void runThreadAction("toggleThreadPin", owner) }] : []),
+        { id: "sep-primary", label: "", separator: true },
+        { id: "side-chat", label: tr("菜单侧边聊天"), icon: sourceIcon("new-chat"), shortcut: formatShortcutForDisplay(shortcutBindings.openSideChat), onClick: () => void runThreadAction("openSideChat", owner) },
+        ...(owner.messages.length ? [{ id: "fork", label: appMode === "cowork" ? tr("继续") : tr("分叉"), icon: sourceIcon("fork"), submenu: [
+          { id: "fork-same", label: appMode === "cowork" ? (owner.isWorktree ? tr("在同一工作树中继续") : tr("在新聊天中继续")) : (owner.isWorktree ? tr("在同一工作树中创建聊天分支") : tr("创建聊天分支")),
             icon: sourceIcon(owner.isWorktree ? "worktree" : "local"), onClick: () => void fork(owner, false) },
-          ...(owner.isGitRepo ? [{ label: appMode === "cowork" ? tr("在新工作树中继续") : tr("在新工作树中创建聊天分支"), icon: sourceIcon("worktree"), onClick: () => void fork(owner, true) }] : []),
+          ...(owner.isGitRepo ? [{ id: "fork-worktree", label: appMode === "cowork" ? tr("在新工作树中继续") : tr("在新工作树中创建聊天分支"), icon: sourceIcon("worktree"), onClick: () => void fork(owner, true) }] : []),
         ] }] : []),
-        ...(showAutomation ? [{ label: inventory?.state === "error" ? tr("定时任务不可用") : inventory?.state !== "ready"
+        ...(showAutomation ? [{ id: "scheduled-task", label: inventory?.state === "error" ? tr("定时任务不可用") : (inventory?.state !== "ready" || automationEligibility === "resuming")
           ? tr("正在加载定时任务…") : existingAutomation ? tr("编辑定时任务…") : tr("添加定时任务…"),
-          icon: sourceIcon("scheduled-task"), disabled: inventory?.state !== "ready" || (!existingAutomation && automationEligibility !== "eligible"),
+          icon: sourceIcon("scheduled-task"), disabled: inventory?.state !== "ready" || automationEligibility === "resuming" || (!existingAutomation && automationEligibility !== "eligible"),
           tooltip: inventory?.error, onClick: () => openThreadAutomationEditor(owner, existingAutomation) }] : []),
       ] : []),
-      ...(!owner.archived ? [{ label: "", separator: true }] : []),
-      { label: tr("复制"), icon: sourceIcon("copy"), submenu: [
-        { label: tr("复制深度链接"), icon: sourceIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyDeeplink), onClick: () => void runThreadAction("copyDeeplink", owner) },
-        { label: tr("复制为 Markdown"), icon: sourceIcon("copy"), onClick: () => void copyMarkdown(owner) },
-        { label: tr("复制工作目录"), icon: sourceIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyWorkingDirectory), disabled: !owner.workspaceRoot, onClick: () => void runThreadAction("copyWorkingDirectory", owner) },
+      ...(!owner.archived ? [{ id: "sep-copy", label: "", separator: true }] : []),
+      { id: "copy", label: tr("复制"), icon: sourceIcon("copy"), submenu: [
+        { id: "copy-deeplink", label: tr("复制深度链接"), icon: sourceIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyDeeplink), onClick: () => void runThreadAction("copyDeeplink", owner) },
+        { id: "copy-markdown", label: tr("复制为 Markdown"), icon: sourceIcon("copy"), onClick: () => void copyMarkdown(owner) },
+        { id: "copy-workdir", label: tr("复制工作目录"), icon: sourceIcon("copy"), shortcut: formatShortcutForDisplay(shortcutBindings.copyWorkingDirectory), disabled: !owner.workspaceRoot, onClick: () => void runThreadAction("copyWorkingDirectory", owner) },
       ] },
-      ...(windowItems.length ? [{ label: "", separator: true }, ...windowItems] : []),
+      ...(windowItems.length ? [{ id: "sep-window", label: "", separator: true }, ...windowItems] : []),
       ...(!owner.archived ? [
-        { label: "", separator: true },
-        { label: tr("归档"), icon: sourceIcon("archive"), shortcut: formatShortcutForDisplay(shortcutBindings.archiveThread), onClick: () => void runThreadAction("archiveThread", owner) },
-        { label: tr("删除"), icon: <Trash2 size={15} />, danger: true, onClick: () => void runThreadAction("deleteChat", owner) },
+        { id: "sep-danger", label: "", separator: true },
+        { id: "archive", label: tr("归档"), icon: sourceIcon("archive"), shortcut: formatShortcutForDisplay(shortcutBindings.archiveThread), onClick: () => void runThreadAction("archiveThread", owner) },
+        { id: "delete", label: tr("删除"), icon: <Trash2 size={15} />, danger: true, onClick: () => void runThreadAction("deleteChat", owner) },
       ] : []),
     ]} />}
   </>;

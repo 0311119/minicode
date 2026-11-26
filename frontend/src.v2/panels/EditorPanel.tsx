@@ -625,7 +625,12 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         const state = useAppStore.getState();
         if (!state.editorOpenRequests.includes(request)) return;
         const activate = state.activeEditorOpenRequestId === request.id;
-        openEditorTab(resolvedPath, { activate: false, preview: request.preview });
+        openEditorTab(resolvedPath, {
+          activate: false,
+          preview: request.preview,
+          workspaceOwner: request.workspaceOwner,
+          retryOnError: request.retryOnError,
+        });
         if (activate) {
           handleSetActive(resolvedPath, { ...request, path: resolvedPath });
         }

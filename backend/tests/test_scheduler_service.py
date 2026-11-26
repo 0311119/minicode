@@ -292,3 +292,77 @@ def test_schedule_cron_local_timezone_survives_non_timezone_edits_and_rejects_un
         if hasattr(time, "tzset"):
             time.tzset()
 
+
+def test_paused_future_finite_schedule_reports_not_exhausted_until_truly_exhausted(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", tmp_path / "global.json")
+    root = tmp_path / "project"
+    root.mkdir()
+    future_rule = "DTSTART;TZID=America/New_York:20990101T090000\nRRULE:FREQ=MONTHLY;COUNT=2;BYMONTHDAY=1"
+    exhausted_rule = "DTSTART:20200101T090000Z\nRRULE:FREQ=MONTHLY;COUNT=2;BYMONTHDAY=1"
+
+    async def _noop_fire(_task, _run):
+        return {"status": "completed", "summary": "manual run"}
+
+    scheduler = TaskScheduler(on_fire=_noop_fire)
+    added = add_scheduled_task(
+        scheduler,
+        {
+            "name": "Future count 2",
+            "prompt": "Check future finite schedule",
+            "schedule": future_rule,
+            "kind": "cron",
+            "permission_mode": "auto",
+        },
+        workspace_root=str(root),
+    )
+    future_id = added.task["id"]
+    assert added.task["schedule_exhausted"] is False
+
+    import asyncio
+    from backend.services.scheduler_service import run_scheduled_task_now, toggle_scheduled_task
+
+    paused = toggle_scheduled_task(scheduler, {"task_id": future_id, "enabled": False}, workspace_root=str(root))
+    assert paused.task["enabled"] is False
+    assert paused.task["next_run_at"] is None
+    assert paused.task["schedule_exhausted"] is False
+
+    async def _run_and_flush():
+        res = await run_scheduled_task_now(scheduler, {"task_id": future_id}, workspace_root=str(root))
+        workers = [worker for worker in scheduler._run_tasks.values() if not worker.done()]
+        if workers:
+            await asyncio.gather(*workers)
+        return res
+
+    ran = asyncio.run(_run_and_flush())
+    listed = next(item for item in scheduler.list_tasks(workspace_root=str(root)) if item["id"] == future_id)
+    assert ran.tasks[0]["last_run_at"] is not None
+    assert listed["enabled"] is False
+    assert listed["next_run_at"] is None
+    assert listed["schedule_exhausted"] is False
+
+    resumed = toggle_scheduled_task(scheduler, {"task_id": future_id, "enabled": True}, workspace_root=str(root))
+    assert resumed.task["enabled"] is True
+    assert resumed.task["next_run_at"] == "2099-01-01T14:00:00+00:00"
+    assert resumed.task["schedule_exhausted"] is False
+
+    exhausted = scheduler.add_task(
+        "Exhausted rule",
+        "Already finished in 2020",
+        exhausted_rule,
+        workspace_root=str(root),
+        timezone="UTC",
+    )
+    exhausted_row = next(item for item in scheduler.list_tasks(workspace_root=str(root)) if item["id"] == exhausted.id)
+    assert exhausted_row["schedule_exhausted"] is True
+
+    bad_zone = scheduler.add_task(
+        "Bad timezone",
+        "Keep out of completed",
+        future_rule,
+        workspace_root=str(root),
+        timezone="UTC",
+    )
+    scheduler._tasks[bad_zone.id].timezone = "Mars/Phobos"
+    bad_row = next(item for item in scheduler.list_tasks(workspace_root=str(root)) if item["id"] == bad_zone.id)
+    assert bad_row["schedule_exhausted"] is False
+

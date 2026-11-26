@@ -4,9 +4,10 @@ import { loadConversationMenu } from "./ConversationMenu";
 // These action suites use a ready interaction module; cold ownership is covered separately.
 beforeAll(async () => { await loadConversationMenu(); });
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeAll, afterEach, describe, expect, it, vi } from "vitest";
 import { useState } from "react";
+import { showPrompt } from "../overlays/DialogService";
 import { SessionRow } from "./SessionRow";
 
 const callbacks = {
@@ -228,5 +229,109 @@ describe("SessionRow hydration status", () => {
     rerender(renderRows(true));
 
     expect(unchangedTitleReads).toBe(readsAfterInitialRender);
+  });
+
+  it("routes menu rename to onRenameFromMenu while keeping double-click inline rename on onStartRename", () => {
+    const onRenameFromMenu = vi.fn();
+    function MenuRow() {
+      const [menuFor, setMenuFor] = useState<string | null>(null);
+      return <SessionRow {...callbacks} rowId="recent:menu-owner"
+        conversation={{ id: "menu-owner", title: "Menu owner", updatedAt: "today" }}
+        sessionStatus="idle" active={false} menuOpen={menuFor === "recent:menu-owner"}
+        renaming={false} renameValue="" waitingLabel={null}
+        onSetMenuFor={setMenuFor} onRenameFromMenu={onRenameFromMenu} />;
+    }
+    render(<MenuRow />);
+    fireEvent.click(screen.getByRole("button", { name: "会话操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名", exact: true }));
+    expect(onRenameFromMenu).toHaveBeenCalledExactlyOnceWith("menu-owner", "Menu owner", "recent:menu-owner");
+    expect(callbacks.onStartRename).not.toHaveBeenCalled();
+
+    fireEvent.doubleClick(screen.getByText("Menu owner"));
+    expect(callbacks.onStartRename).toHaveBeenCalledExactlyOnceWith("menu-owner", "Menu owner", "recent:menu-owner");
+    expect(onRenameFromMenu).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses PromptDialog for menu rename without blur submit and preserves Escape/backdrop/IME guards", async () => {
+    const committed: Array<{ id: string; next: string }> = [];
+    function DialogRow() {
+      const [menuFor, setMenuFor] = useState<string | null>(null);
+      return <SessionRow {...callbacks} rowId="recent:menu-owner"
+        conversation={{ id: "menu-owner", title: "Menu owner", updatedAt: "today" }}
+        sessionStatus="idle" active={false} menuOpen={menuFor === "recent:menu-owner"}
+        renaming={false} renameValue="" waitingLabel={null}
+        onSetMenuFor={setMenuFor}
+        onRenameFromMenu={(id, currentTitle) => {
+          void showPrompt({
+            title: "重命名聊天",
+            message: "聊天名称",
+            defaultValue: currentTitle,
+            confirmLabel: "保存",
+            allowEmpty: true,
+          }).then(next => {
+            if (next !== null) committed.push({ id, next });
+          });
+        }} />;
+    }
+    render(<DialogRow />);
+    const opener = screen.getByRole("button", { name: "会话操作" });
+
+    // Blur and Escape do not submit; Escape restores focus to opener
+    fireEvent.click(opener);
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名", exact: true }));
+    const dialog1 = await screen.findByRole("dialog", { name: "重命名聊天" });
+    const input1 = screen.getByRole("textbox", { name: "聊天名称" }) as HTMLInputElement;
+    expect(input1.value).toBe("Menu owner");
+    fireEvent.change(input1, { target: { value: "Edited then blurred" } });
+    fireEvent.blur(input1);
+    expect(screen.getByRole("dialog", { name: "重命名聊天" })).toBe(dialog1);
+    expect(committed).toEqual([]);
+    fireEvent.keyDown(input1, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重命名聊天" })).toBeNull());
+    expect(committed).toEqual([]);
+    await waitFor(() => expect(document.activeElement).toBe(opener));
+
+    // Backdrop dismiss does not submit
+    fireEvent.click(opener);
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名", exact: true }));
+    await screen.findByRole("dialog", { name: "重命名聊天" });
+    fireEvent.click(document.querySelector(".mc-dialog-backdrop") as HTMLElement);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重命名聊天" })).toBeNull());
+    expect(committed).toEqual([]);
+
+    // Cancel button does not submit
+    fireEvent.click(opener);
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名", exact: true }));
+    await screen.findByRole("dialog", { name: "重命名聊天" });
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重命名聊天" })).toBeNull());
+    expect(committed).toEqual([]);
+
+    // IME Enter does not submit; real Enter submits and restores focus
+    fireEvent.click(opener);
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名", exact: true }));
+    await screen.findByRole("dialog", { name: "重命名聊天" });
+    const input2 = screen.getByRole("textbox", { name: "聊天名称" });
+    fireEvent.change(input2, { target: { value: "Dialog Enter Title" } });
+    fireEvent.keyDown(input2, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input2, { key: "Enter", keyCode: 229 });
+    expect(screen.getByRole("dialog", { name: "重命名聊天" })).toBeTruthy();
+    expect(committed).toEqual([]);
+    fireEvent.keyDown(input2, { key: "Enter" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重命名聊天" })).toBeNull());
+    expect(committed).toEqual([{ id: "menu-owner", next: "Dialog Enter Title" }]);
+    await waitFor(() => expect(document.activeElement).toBe(opener));
+
+    // Confirm button submits
+    fireEvent.click(opener);
+    fireEvent.click(screen.getByRole("menuitem", { name: "重命名", exact: true }));
+    await screen.findByRole("dialog", { name: "重命名聊天" });
+    fireEvent.change(screen.getByRole("textbox", { name: "聊天名称" }), { target: { value: "Dialog Button Title" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重命名聊天" })).toBeNull());
+    expect(committed).toEqual([
+      { id: "menu-owner", next: "Dialog Enter Title" },
+      { id: "menu-owner", next: "Dialog Button Title" },
+    ]);
   });
 });

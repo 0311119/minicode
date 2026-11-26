@@ -29,6 +29,7 @@ export type SessionRowProps = {
   onSwitch: (id: string, rowId: string) => void;
   onSetMenuFor: (id: string | null) => void;
   onStartRename: (id: string, title: string, rowId?: string) => void;
+  onRenameFromMenu?: (id: string, title: string, rowId?: string) => void;
   onCommitRename: () => void;
   onCancelRename: () => void;
   onSetRenameValue: (value: string) => void;
@@ -65,6 +66,7 @@ const SessionRowComponent = ({
   onSwitch,
   onSetMenuFor,
   onStartRename,
+  onRenameFromMenu,
   onCommitRename,
   onCancelRename,
   onSetRenameValue,
@@ -241,7 +243,7 @@ const SessionRowComponent = ({
           onProjectChange={projectId => onProjectChange(c.id, projectId)}
           sectionOptions={sectionOptions} currentSection={currentSection}
           onSectionChange={sectionId => onSectionChange?.(c.id, sectionId)} onNewSection={onNewSection ? () => onNewSection(c.id) : undefined}
-          onRename={() => onStartRename(c.id, c.title, presentationId)}
+          onRename={() => (onRenameFromMenu ?? onStartRename)(c.id, c.title, presentationId)}
           onCopyLink={() => onCopyLink(c.id)}
           onCopyMarkdown={() => onCopyMarkdown(c.id)}
           onCopy={() => onCopy(c.executionCwd || c.worktreePath || c.workspaceRoot)}

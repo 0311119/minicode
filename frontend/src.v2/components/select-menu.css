@@ -53,6 +53,21 @@
   overflow-wrap: anywhere;
 }
 
+.mc-select-trigger-description {
+  flex: 1 1 0;
+  min-width: 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.settings-select .mc-select-trigger-label:not(:last-child) {
+  flex: 0 0 auto;
+}
+
 .mc-select-option-icon {
   display: inline-flex;
   align-items: center;

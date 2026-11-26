@@ -322,9 +322,10 @@ describe("CommandPalette pending user action guard", () => {
   it.each(["cowork", "code"] as const)("removes internal launchers and scopes editor commands in %s", (appMode) => {
     useAppStore.setState({ appMode, runtimeSession: null, runtimeCapabilities: null });
     render(<CommandPalette />);
-    for (const label of ["打开检查器", "打开运行状态", "运行诊断", "智能体编辑器"]) {
+    for (const label of ["打开检查器", "打开运行状态", "运行诊断"]) {
       expect(screen.queryByRole("option", { name: new RegExp(label) })).toBeNull();
     }
+    expect(screen.getByRole("option", { name: /^智能体编辑器/ })).toBeTruthy();
     for (const label of ["打开编辑器", "搜索项目内容", "查看代码问题", "管理预览服务", "打开预览",
       "检测开发服务器", "打开当前应用预览", "聚焦编辑器", "最大化当前面板", "关闭当前面板", "重置工作区布局", "打开 Git",
       "新建隔离会话", "切换主题", "打开子智能体"]) {
@@ -737,6 +738,64 @@ describe("CommandPalette pending user action guard", () => {
       window.removeEventListener("select-numbered-tab", tabListener);
       useAppStore.setState({ requestConversationSwitch: originalSwitch });
       platformSpy.mockRestore();
+    }
+  });
+
+  it.each(["cowork", "code"] as const)("opens AgentEditor in %s mode when enabled without altering tasks or draft", (appMode) => {
+    useAppStore.setState({
+      appMode,
+      runtimeSession: null,
+      runtimeCapabilities: { feature_flags: { agent_editor: { enabled: true, source: "default" } } },
+      commandPaletteOpen: true,
+      agentEditorOpen: false,
+      rightStackTab: "tasks",
+      rightPanelOpen: false,
+      draft: "Keep agent editor draft",
+      slashCommands: [],
+    });
+    render(<CommandPalette />);
+    const item = screen.getByRole("option", { name: /^智能体编辑器/ });
+    expect(item.textContent).toContain("自定义角色配置");
+    if (appMode === "code") {
+      expect(screen.getByRole("option", { name: /^打开子智能体/ }).textContent).toContain("/agents");
+    }
+    fireEvent.click(item);
+    expect(useAppStore.getState()).toMatchObject({
+      agentEditorOpen: true,
+      commandPaletteOpen: false,
+      rightStackTab: "tasks",
+      rightPanelOpen: false,
+      draft: "Keep agent editor draft",
+    });
+  });
+
+  it("uses the shared unified search container classes without !important layout conflicts", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const commandCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/CommandPalette.css"), "utf8");
+    const unifiedCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/UnifiedSearchDialog.css"), "utf8");
+    const polishCss = readFileSync(resolve(process.cwd(), "src.v2/styles/ui-polish.css"), "utf8");
+    const style = document.createElement("style");
+    style.textContent = `${commandCss}\n${unifiedCss}`;
+    document.head.appendChild(style);
+    const root = document.createElement("div");
+    root.id = "root";
+    document.body.appendChild(root);
+    try {
+      useAppStore.setState({ commandPaletteOpen: true, slashCommands: [] });
+      render(<CommandPalette />, { container: root });
+      const dialog = screen.getByRole("dialog", { name: "命令面板" });
+      expect(dialog.parentElement?.classList.contains("unified-search-backdrop")).toBe(true);
+      expect(dialog.classList.contains("command-palette-surface")).toBe(true);
+      expect(dialog.classList.contains("unified-search-dialog")).toBe(true);
+      expect(getComputedStyle(dialog).borderRadius).toBe("16px");
+      expect(getComputedStyle(dialog).width).toContain("min(48rem");
+      expect(commandCss).not.toMatch(/border-radius:[^;]*!important/);
+      expect(commandCss).not.toMatch(/width:[^;]*!important/);
+      expect(polishCss).not.toContain(".command-palette-surface");
+    } finally {
+      style.remove();
+      root.remove();
     }
   });
 });

@@ -26,6 +26,7 @@ type SelectMenuProps = ({
   onValueChange: (value: string[]) => void;
 }) & {
   selectedLabel?: string;
+  selectedDescription?: string;
   optionActions?: Readonly<Record<string, () => void>>;
   onOpen?: () => void;
   /** Non-option messages rendered after the actual menu options. */
@@ -91,6 +92,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
     value,
     multiple = false,
     selectedLabel,
+    selectedDescription,
     optionActions,
     onOpen,
     status,
@@ -404,12 +406,15 @@ export const SelectMenu = (props: SelectMenuProps) => {
         ref={triggerRef}
         type="button"
         className="mc-select-trigger"
-        aria-label={t("{label}，当前：{value}", { label: ariaLabel, value: selectedText || t("未选择") })}
+        aria-label={t("{label}，当前：{value}", {
+          label: ariaLabel,
+          value: (selectedDescription ? `${selectedText || t("未选择")}（${selectedDescription}）` : selectedText) || t("未选择"),
+        })}
         aria-describedby={ariaDescribedBy}
         aria-expanded={open}
         aria-haspopup={search ? "dialog" : multiple ? "menu" : "listbox"}
         aria-controls={open ? menuId : undefined}
-        title={title || selectedText || ariaLabel}
+        title={title || (selectedDescription ? `${selectedText} (${selectedDescription})` : selectedText) || ariaLabel}
         disabled={disabled}
         onPointerDown={event => {
           if (!settingsSelect || event.button !== 0 || event.ctrlKey) return;
@@ -422,6 +427,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
         <span className="mc-select-trigger-value">
           {selected && renderOptionIcon && <span className="mc-select-option-icon" aria-hidden="true">{renderOptionIcon(selected.value)}</span>}
           <span className="mc-select-trigger-label">{selectedText || t("请选择")}</span>
+          {selectedDescription && <span className="mc-select-trigger-description">{selectedDescription}</span>}
         </span>
         {settingsSelect ? <MenuControlSourceIcon icon="chevronDown" size={14} /> : <ChevronDown size={15} aria-hidden="true" />}
       </button>

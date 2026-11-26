@@ -367,3 +367,96 @@ async def test_atomic_binary_stage_and_history_preview_preserve_actual_head_inde
     reverted = await review_action(server, "diff.git_revert_file", source="staged", snapshot=staged, path="image.png", confirmed=True)
     assert reverted["level"] == "success", reverted
     assert (root / "image.png").read_bytes() == before
+
+
+@pytest.mark.asyncio
+async def test_hunk_stage_unstage_revert_and_stale_conflict_guards(editor_server):
+    from backend.services.workspace_api_service import capture_workspace_execution
+    from backend.workspace.executor_service import ExecutorWorkspaceService
+
+    server = editor_server
+    await seed(server)
+    root = server.host.workspace
+    lines = [f"line {i:02d}\n" for i in range(1, 81)]
+    baseline = "".join(lines).encode("utf-8")
+    (root / "multi-hunk.txt").write_bytes(baseline)
+    await git(server, "add", "multi-hunk.txt")
+    await git(server, "-c", "user.name=MiniCode", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "multi hunk base")
+
+    edited = list(lines)
+    edited[4] = "FIRST_HUNK_EDIT\n"
+    edited[64] = "SECOND_HUNK_EDIT\n"
+    edited_bytes = "".join(edited).encode("utf-8")
+    (root / "multi-hunk.txt").write_bytes(edited_bytes)
+
+    # 1. Stage only hunk 0: index gets FIRST_HUNK_EDIT; worktree still keeps both edits
+    unstaged = await request(server, "diff.git_working_tree")
+    stage0 = await review_action(server, "diff.git_stage_hunk", snapshot=unstaged, path="multi-hunk.txt", hunk_index=0)
+    assert stage0["level"] == "success", stage0
+    assert stage0["data"]["hunk_index"] == 0
+    cached_diff = await git(server, "diff", "--cached", "--", "multi-hunk.txt")
+    working_diff = await git(server, "diff", "--", "multi-hunk.txt")
+    assert "FIRST_HUNK_EDIT" in cached_diff and "SECOND_HUNK_EDIT" not in cached_diff
+    assert "SECOND_HUNK_EDIT" in working_diff and "FIRST_HUNK_EDIT" not in working_diff
+    assert (root / "multi-hunk.txt").read_bytes() == edited_bytes
+
+    # 2. Retired snapshot is rejected for subsequent hunk action
+    stale = await review_action(server, "diff.git_stage_hunk", snapshot=unstaged, path="multi-hunk.txt", hunk_index=1)
+    assert stale["level"] == "error" and stale["data"]["status"] == "stale-snapshot", stale
+
+    # 3. Stage remaining hunk, then unstage only hunk 0: index keeps SECOND_HUNK_EDIT; worktree unchanged
+    unstaged2 = await request(server, "diff.git_working_tree")
+    stage1 = await review_action(server, "diff.git_stage_hunk", snapshot=unstaged2, path="multi-hunk.txt", hunk_index=0)
+    assert stage1["level"] == "success", stage1
+    assert await git(server, "diff", "--", "multi-hunk.txt") == ""
+
+    staged = await request(server, "diff.git_staged")
+    unstage0 = await review_action(server, "diff.git_unstage_hunk", snapshot=staged, path="multi-hunk.txt", hunk_index=0)
+    assert unstage0["level"] == "success", unstage0
+    cached_after_unstage = await git(server, "diff", "--cached", "--", "multi-hunk.txt")
+    working_after_unstage = await git(server, "diff", "--", "multi-hunk.txt")
+    assert "SECOND_HUNK_EDIT" in cached_after_unstage and "FIRST_HUNK_EDIT" not in cached_after_unstage
+    assert "FIRST_HUNK_EDIT" in working_after_unstage and "SECOND_HUNK_EDIT" not in working_after_unstage
+    assert (root / "multi-hunk.txt").read_bytes() == edited_bytes
+
+    # 4. Revert single hunk requires confirmed=True and discards only that hunk in worktree
+    unstaged3 = await request(server, "diff.git_working_tree")
+    rejected_revert = await review_action(server, "diff.git_revert_hunk", snapshot=unstaged3, path="multi-hunk.txt", hunk_index=0)
+    assert rejected_revert["level"] == "error"
+    reverted_hunk = await review_action(server, "diff.git_revert_hunk", snapshot=unstaged3, path="multi-hunk.txt", hunk_index=0, confirmed=True)
+    assert reverted_hunk["level"] == "success", reverted_hunk
+    assert "FIRST_HUNK_EDIT" not in (root / "multi-hunk.txt").read_text("utf-8")
+    assert "SECOND_HUNK_EDIT" in (root / "multi-hunk.txt").read_text("utf-8")
+    assert "SECOND_HUNK_EDIT" in await git(server, "diff", "--cached", "--", "multi-hunk.txt")
+
+    # 5. Unresolved merge conflicts reject hunk actions while leaving stage 1/2/3 & file intact
+    await git(server, "reset", "--hard", "-q", "HEAD")
+    base_branch = await git(server, "rev-parse", "--abbrev-ref", "HEAD")
+    (root / "conflict.txt").write_bytes(b"base\n")
+    await git(server, "add", "conflict.txt")
+    await git(server, "-c", "user.name=MiniCode", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "conflict base")
+    await git(server, "checkout", "-q", "-b", "side-conflict")
+    (root / "conflict.txt").write_bytes(b"ours-or-side\n")
+    await git(server, "add", "conflict.txt")
+    await git(server, "-c", "user.name=MiniCode", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "side conflict")
+    await git(server, "checkout", "-q", base_branch)
+    (root / "conflict.txt").write_bytes(b"main conflict\n")
+    await git(server, "add", "conflict.txt")
+    await git(server, "-c", "user.name=MiniCode", "-c", "user.email=test@example.invalid", "commit", "--no-gpg-sign", "-qm", "main conflict")
+    async with capture_workspace_execution(server.session, server.params["conversation_id"],
+            environment_id=server.params["environment_id"]) as context:
+        async with ExecutorWorkspaceService(context) as service:
+            merge_proc = await service.run(["git", "merge", "side-conflict"])
+            assert merge_proc.returncode == 1
+
+    stage_before = await git(server, "ls-files", "--stage", "--", "conflict.txt")
+    conflict_bytes = (root / "conflict.txt").read_bytes()
+    conflict_unstaged = await request(server, "diff.git_working_tree")
+    assert any(row["path"] == "conflict.txt" and row["status"] == "U" for row in conflict_unstaged["files"])
+    bad_stage = await review_action(server, "diff.git_stage_hunk", snapshot=conflict_unstaged, path="conflict.txt", hunk_index=0)
+    assert bad_stage["level"] == "error"
+    conflict_staged = await request(server, "diff.git_staged")
+    bad_unstage = await review_action(server, "diff.git_unstage_hunk", snapshot=conflict_staged, path="conflict.txt", hunk_index=0)
+    assert bad_unstage["level"] == "error"
+    assert await git(server, "ls-files", "--stage", "--", "conflict.txt") == stage_before
+    assert (root / "conflict.txt").read_bytes() == conflict_bytes

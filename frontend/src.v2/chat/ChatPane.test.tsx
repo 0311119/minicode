@@ -56,7 +56,8 @@ describe("ChatPane search shortcuts", () => {
     expect(messageRenders).not.toHaveBeenCalled();
   });
 
-  it("toggles Ctrl+F and closes the search with Escape", () => {
+  it("opens a body-portaled search overlay on Ctrl+F, keeps it open and selects query on repeat Ctrl+F, and closes with Escape", () => {
+    messageFixture.extra = () => <p>alpha needle phrase and multiline block</p>;
     const { container } = render(<ChatPane />);
 
     const pane = container.querySelector<HTMLElement>(".chat-pane");
@@ -65,30 +66,73 @@ describe("ChatPane search shortcuts", () => {
     expect(pane?.classList.contains("flex-col")).toBe(false);
 
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
-    const search = screen.getByPlaceholderText("在对话中搜索…");
+    const search = screen.getByPlaceholderText("在对话中搜索…") as HTMLInputElement;
     const layout = container.querySelector(".chat-pane-layout");
     const main = container.querySelector(".chat-pane-main");
     const messages = container.querySelector(".chat-pane-message-transition");
     const composerRegion = container.querySelector(".chat-pane-composer-region");
     expect(search).toBeTruthy();
+    expect(document.body.contains(search)).toBe(true);
+    expect(search.closest(".chat-search-portal")?.parentElement).toBe(document.body);
     expect(pane?.getAttribute("data-search-active")).toBe("true");
     expect(layout?.parentElement).toBe(pane);
     expect(main?.parentElement).toBe(layout);
-    expect(main?.contains(search)).toBe(true);
+    expect(main?.contains(search)).toBe(false);
     expect(messages?.parentElement).toBe(main);
     expect(composerRegion?.parentElement).toBe(main);
     expect(composerRegion?.querySelector('[aria-label="composer"]')).toBeTruthy();
     expect(main?.nextElementSibling?.tagName).toBe("ASIDE");
 
+    // Repeating Ctrl+F while open keeps the search bar mounted, retains the query, and selects it.
+    fireEvent.change(search, { target: { value: "alpha needle" } });
+    search.blur();
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
-    expect(screen.queryByPlaceholderText("在对话中搜索…")).toBeNull();
-    expect(pane?.hasAttribute("data-search-active")).toBe(false);
+    const sameInput = screen.getByPlaceholderText("在对话中搜索…") as HTMLInputElement;
+    expect(sameInput).toBe(search);
+    expect(sameInput.value).toBe("alpha needle");
+    expect(document.activeElement).toBe(sameInput);
+    expect([sameInput.selectionStart, sameInput.selectionEnd]).toEqual([0, "alpha needle".length]);
+    expect(pane?.getAttribute("data-search-active")).toBe("true");
 
-    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
-    expect(screen.getByPlaceholderText("在对话中搜索…")).toBeTruthy();
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByPlaceholderText("在对话中搜索…")).toBeNull();
     expect(pane?.hasAttribute("data-search-active")).toBe(false);
+    expect(container.querySelectorAll("mark[data-search-match]").length).toBe(0);
+  });
+
+  it("initializes search query from single-line transcript selection on open, but ignores multi-line selections", () => {
+    messageFixture.extra = () => (
+      <div data-testid="selection-target">
+        <p data-testid="line-one">  chosen-phrase  </p>
+        <p data-testid="line-two">second-line</p>
+      </div>
+    );
+    render(<ChatPane />);
+
+    const lineOne = screen.getByTestId("line-one").firstChild!;
+    const lineTwo = screen.getByTestId("line-two").firstChild!;
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    const singleRange = document.createRange();
+    singleRange.setStart(lineOne, 0);
+    singleRange.setEnd(lineOne, lineOne.textContent!.length);
+    selection.addRange(singleRange);
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const searchInput = screen.getByLabelText("搜索对话内容") as HTMLInputElement;
+    expect(searchInput.value).toBe("chosen-phrase");
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+
+    selection.removeAllRanges();
+    const multiRange = document.createRange();
+    multiRange.setStart(lineOne, 2);
+    multiRange.setEnd(lineTwo, 6);
+    vi.spyOn(selection, "toString").mockReturnValueOnce("chosen-phrase\nsecond");
+    selection.addRange(multiRange);
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    expect((screen.getByLabelText("搜索对话内容") as HTMLInputElement).value).toBe("");
+    selection.removeAllRanges();
   });
 
   it("lets a focused Monaco editor handle Ctrl+F instead of opening chat search", () => {
@@ -283,7 +327,7 @@ describe("ChatPane search shortcuts", () => {
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
     const searchInput = screen.getByLabelText("搜索对话内容") as HTMLInputElement;
     fireEvent.change(searchInput, { target: { value: "中文" } });
-    expect(screen.getByText("1/2")).toBeTruthy();
+    expect(screen.getByText("1 个结果，共 2 个结果")).toBeTruthy();
 
     fireEvent.compositionStart(searchInput);
     const imeEsc = new KeyboardEvent("keydown", { key: "Escape", isComposing: true, keyCode: 229, bubbles: true, cancelable: true });
@@ -295,12 +339,12 @@ describe("ChatPane search shortcuts", () => {
     expect(imeEnter.defaultPrevented).toBe(false);
     expect(screen.getByLabelText("搜索对话内容")).toBe(searchInput);
     expect(searchInput.value).toBe("中文");
-    expect(screen.getByText("1/2")).toBeTruthy();
+    expect(screen.getByText("1 个结果，共 2 个结果")).toBeTruthy();
     expect(container.querySelector(".chat-pane")?.getAttribute("data-search-active")).toBe("true");
 
     fireEvent.compositionEnd(searchInput);
     fireEvent.keyDown(searchInput, { key: "Enter" });
-    expect(screen.getByText("2/2")).toBeTruthy();
+    expect(screen.getByText("2 个结果，共 2 个结果")).toBeTruthy();
 
     fireEvent.keyDown(searchInput, { key: "Escape" });
     expect(screen.queryByLabelText("搜索对话内容")).toBeNull();
@@ -334,7 +378,7 @@ describe("ChatPane search shortcuts", () => {
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
     const searchInput = screen.getByLabelText("搜索对话内容") as HTMLInputElement;
     fireEvent.change(searchInput, { target: { value: "raw-output-needle" } });
-    expect(screen.getByText("1/1")).toBeTruthy();
+    expect(screen.getByText("1 个结果，共 1 个结果")).toBeTruthy();
 
     const rawTrigger = screen.getByRole("button", { name: "显示原始工具调用输出" });
     rawTrigger.focus();
@@ -348,7 +392,7 @@ describe("ChatPane search shortcuts", () => {
     expect(screen.queryByRole("dialog", { name: "原始工具输出" })).toBeNull();
     expect(document.activeElement).toBe(rawTrigger);
     expect((screen.getByLabelText("搜索对话内容") as HTMLInputElement).value).toBe("raw-output-needle");
-    expect(screen.getByText("1/1")).toBeTruthy();
+    expect(screen.getByText("1 个结果，共 1 个结果")).toBeTruthy();
 
     // Second Escape from the search layer closes the search bar.
     fireEvent.keyDown(window, { key: "Escape" });

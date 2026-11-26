@@ -36,6 +36,7 @@ import { projectExecutionRoot, projectOwnsWorkspace } from "../lib/project-regis
 import { ProjectMarkerIcon } from "../components/ProjectMarker";
 import { fromMarkdown, markdownNodeText } from "../lib/markdown";
 import { setConversationArchived } from "../chat/archiveConversation";
+import { executeArchiveWithUndo, executePinWithUndo } from "../lib/thread-undo";
 import { EraserBadge } from "../lib/codex-source-icons";
 import { ActivityViewOptions, readActivityViewOptions, writeActivityViewOptions, type ActivityViewOptionsState } from "./ActivityViewOptions";
 import { getWebSocket } from "../hooks/useWebSocket";
@@ -584,9 +585,18 @@ export const ConversationsTab = memo(function ConversationsTab({
     if (archived && running && !await showConfirm({ title: tr("停止并归档此聊天？"),
       message: tr("归档会停止所有正在进行的工作。你可以稍后在设置中恢复该聊天。"), confirmLabel: tr("停止并归档"), danger: true })) return;
     try {
-      const result = await setConversationArchived(id, archived);
-      if (!wsOutbox.commandResultSucceeded(result)) {
-        pushToast(result.message || "Unable to update the conversation archive state.", "error", 6000);
+      if (archived) {
+        await executeArchiveWithUndo({
+          conversationId: id,
+          archiveCommand: setConversationArchived,
+          isSucceeded: wsOutbox.commandResultSucceeded,
+          onError: (message) => pushToast(message, "error", 6000),
+        });
+      } else {
+        const result = await setConversationArchived(id, archived);
+        if (!wsOutbox.commandResultSucceeded(result)) {
+          pushToast(result.message || "Unable to update the conversation archive state.", "error", 6000);
+        }
       }
     } catch (error) {
       pushToast(
@@ -639,6 +649,32 @@ export const ConversationsTab = memo(function ConversationsTab({
     renameStateRef.current = { ...renameStateRef.current, renaming: null };
     setRenaming(null);
   }, []);
+  const renameConversationFromMenu = useCallback(async (id: string, currentTitle: string) => {
+    const title = await showPrompt({
+      title: tr("重命名聊天"),
+      message: tr("聊天名称"),
+      defaultValue: currentTitle,
+      confirmLabel: tr("保存"),
+      allowEmpty: true,
+    });
+    if (title === null || title === currentTitle) return;
+    try {
+      const result = await wsOutbox.sendClientCommandAwaitResult({
+        type: "conversation.rename",
+        conversation_id: id,
+        title,
+      }, "conversation.rename");
+      if (!wsOutbox.commandResultSucceeded(result)) {
+        pushToast(result.message || "Unable to rename the conversation.", "error", 6000);
+      }
+    } catch (error) {
+      pushToast(
+        error instanceof Error ? error.message : "Unable to rename the conversation.",
+        "error",
+        6000,
+      );
+    }
+  }, [tr]);
   const commitRename = useCallback(() => {
     const current = renameStateRef.current;
     const title = current.renameValue;
@@ -706,7 +742,15 @@ export const ConversationsTab = memo(function ConversationsTab({
     void copyText(`minicode://conversation?conversation_id=${encodeURIComponent(id)}`, tr("复制深度链接"));
   }, [tr]);
   const setPinned = useCallback((id: string, pinned: boolean) => {
-    void runMenuCommand({ type: "conversation.pin.set", conversation_id: id, pinned });
+    void executePinWithUndo({
+      conversationId: id,
+      pinned,
+      sendPinCommand: (command) => wsOutbox.sendClientCommandAwaitResult(command, command.type, { silent: true }),
+      isSucceeded: wsOutbox.commandResultSucceeded,
+      onError: (message) => pushToast(message, "error", 6000),
+    }).catch((error) => {
+      pushToast(error instanceof Error ? error.message : String(error), "error", 6000);
+    });
   }, []);
   const setReadState = useCallback((id: string, hasUnreadTurn: boolean, expectedRevision: string) => {
     void setThreadReadState(id, hasUnreadTurn, expectedRevision).then(result => {
@@ -760,6 +804,7 @@ export const ConversationsTab = memo(function ConversationsTab({
       onSwitch={handleSwitch}
       onSetMenuFor={setMenuFor}
       onStartRename={startRename}
+      onRenameFromMenu={renameConversationFromMenu}
       onCommitRename={commitRename}
       onCancelRename={cancelRename}
       onSetRenameValue={handleRenameValueChange}
@@ -791,6 +836,7 @@ export const ConversationsTab = memo(function ConversationsTab({
     renameValue,
     renaming,
     renamingRow,
+    renameConversationFromMenu,
     startRename,
     setPinned, setReadState, setProject, projectOptions, projectMemberships, sections, sectionByThread, pullRequestStatuses,
     moveToSection, createSectionForThread,

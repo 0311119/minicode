@@ -23,6 +23,7 @@ import { fileWorkspaceScope } from "../protocol/file-workspace";
 import type { WorkspaceFileSearchTarget } from "../stores/types";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 import "./CommandPalette.css";
+import "./UnifiedSearchDialog.css";
 
 const EMPTY_CONVERSATIONS: never[] = [];
 
@@ -61,9 +62,8 @@ function CommandMenuSurface({ label, close, onKeyDown, children }: {
   children: ReactNode;
 }) {
   const dialogRef = useFocusTrap(true);
-  return <div className="overlay-backdrop" onClick={close} style={{ position: "fixed", inset: 0, background: "var(--backdrop-overlay)",
-    display: "flex", alignItems: "flex-start", justifyContent: "center", padding: "12vh 16px 16px", zIndex: "var(--z-modal)", pointerEvents: "auto" }}>
-    <div ref={dialogRef} className="modal-content command-palette-surface" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
+  return <div className="overlay-backdrop unified-search-backdrop" onClick={close}>
+    <div ref={dialogRef} className="modal-content command-palette-surface unified-search-dialog" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
       onClick={event => event.stopPropagation()} onKeyDown={event => {
         if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.preventDefault(); event.stopPropagation(); close();
@@ -116,6 +116,7 @@ const CommandPaletteActions = () => {
   const conversationId = useAppStore((s) => s.conversationId);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
   const globalSearchEnabled = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true);
+  const agentEditorEnabled = capabilityFeatureEnabled(runtimeCapabilities, "agent_editor", true);
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -352,6 +353,18 @@ const CommandPaletteActions = () => {
       group: "工作区",
       run: () => setRightStackTab("subagents"),
     },
+    ...(agentEditorEnabled ? [{
+      id: "agent.editor",
+      label: tr("智能体编辑器"),
+      hint: tr("自定义角色配置"),
+      group: "导航" as const,
+      run: () => {
+        const state = useAppStore.getState();
+        if (capabilityFeatureEnabled(state.runtimeCapabilities, "agent_editor", true) && !state.agentEditorOpen) {
+          state.toggleAgentEditor();
+        }
+      },
+    }] : []),
     {
       id: "pane.focus.chat",
       label: tr("聚焦对话"),

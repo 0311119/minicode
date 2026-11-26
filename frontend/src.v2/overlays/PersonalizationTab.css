@@ -63,13 +63,8 @@
   color: var(--text-primary);
   text-align: left;
   font: inherit;
-  cursor: pointer;
 }
 
-.personalization-instructions-entry:is(:hover, :focus-within) { background: var(--surface-hover); }
-.personalization-instructions-entry > svg { flex: 0 0 auto; width: 16px; height: 16px; color: var(--text-primary); stroke-width: var(--mc-icon-stroke); }
-.personalization-instructions-open { position: absolute; inset: 0; padding: 0; border: 0; background: transparent; cursor: pointer; }
-.personalization-instructions-open:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 .personalization-learn-more { position: relative; z-index: 1; display: inline-flex; color: var(--text-info); font: inherit; text-decoration: none; }
 .personalization-learn-more:hover { color: var(--text-info); }
 
@@ -114,6 +109,10 @@
   border: 0;
   border-radius: 0;
   background: transparent;
+}
+
+.settings-center-main[data-settings-panel="personalization"] .personalization-memory-heading {
+  border-bottom: 1px solid var(--codex-border-default);
 }
 
 .settings-center-main[data-settings-panel="personalization"] .personalization-memory-row {

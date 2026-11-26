@@ -4,6 +4,7 @@ import type {
   StreamingAssistantTailCellState,
 } from "../../chat/cells/cellTypes";
 import type { ViewMode } from "../../stores/types";
+import { isExplicitFinalAnswerSource } from "../../lib/content-blocks";
 import { proposedPlanParts } from "../../lib/proposed-plan";
 
 export type AgentLoopProcessCell = ChatTurnState["committedCells"][number];
@@ -20,6 +21,8 @@ export interface AgentLoopTurnProjection {
   activeAnswerCell: StreamingAssistantTailCellState | null;
   answerIsStreaming: boolean;
   hasCompleteFinalAnswer: boolean;
+  hasFinalAnswerStarted: boolean;
+  hasPostFinalActivity: boolean;
   hasProcessContent: boolean;
   durationMs: number | null;
   startedAt?: number;
@@ -53,14 +56,43 @@ export function projectChatTurnToAgentLoop(
   // segment is folded.
   const durationMs = turnDurationMs(turn);
   const proposedPlan = turn.finalAnswerCell ? proposedPlanParts(turn.finalAnswerCell.markdownSource) : null;
+  const imageWorkSettled = (turn.finalAnswerCell?.imageProgress ?? []).every((progress) => progress.status === "completed");
   const hasCompleteFinalAnswer = Boolean(
     (turn.status === "completed" || turn.status === "streaming")
     && finalAnswerHasContent
     && turn.finalAnswerCell
     && !turn.finalAnswerCell.isStreaming
     && (!proposedPlan || proposedPlan.complete)
-    && (turn.finalAnswerCell.imageProgress ?? []).every((progress) => progress.status === "completed")
+    && imageWorkSettled
     && !activeAnswerCell,
+  );
+  const activeProposedPlan = activeAnswerCell && isExplicitFinalAnswerSource(activeAnswerCell.source)
+    ? proposedPlanParts(activeAnswerCell.partialMarkdown)
+    : null;
+  const activeFinalTailReady = Boolean(
+    activeAnswerCell
+    && isExplicitFinalAnswerSource(activeAnswerCell.source)
+    && Boolean(activeAnswerCell.partialMarkdown.trim())
+    && (!activeProposedPlan || activeProposedPlan.complete),
+  );
+  const activeTailBlocksFinal = Boolean(activeAnswerCell && !activeFinalTailReady);
+  const committedFinalReady = Boolean(
+    finalAnswerHasContent
+    && turn.finalAnswerCell
+    && (!proposedPlan || proposedPlan.complete)
+    && (turn.status !== "streaming" || isExplicitFinalAnswerSource(turn.finalAnswerCell.source)),
+  );
+  const hasPostFinalActivity = turn.hasPostFinalActivity ?? (
+    turn.status === "streaming"
+    && (committedFinalReady || activeFinalTailReady || Boolean(turn.finalAnswerCell))
+    && hasRunningSyntheticProcess(turn, committedCells)
+  );
+  const statusCanFold = turn.status === "completed" || turn.status === "streaming";
+  const hasFinalAnswerStarted = Boolean(
+    !hasPostFinalActivity
+    && statusCanFold
+    && imageWorkSettled
+    && (hasCompleteFinalAnswer || (committedFinalReady && !activeTailBlocksFinal) || activeFinalTailReady),
   );
 
   return {
@@ -73,6 +105,8 @@ export function projectChatTurnToAgentLoop(
     activeAnswerCell,
     answerIsStreaming: Boolean(activeAnswerCell) || Boolean(turn.finalAnswerCell?.isStreaming),
     hasCompleteFinalAnswer,
+    hasFinalAnswerStarted,
+    hasPostFinalActivity,
     hasProcessContent:
       committedCells.some((cell) => cell.kind !== "diff")
       || Boolean(turn.toolPage?.remaining)
@@ -85,9 +119,25 @@ export function projectChatTurnToAgentLoop(
         ? turn.committedCells.find((cell) => cell.kind === "error")?.message
         : undefined),
     processDetailMode,
-    // Detail mode controls the visible trace, not the completion boundary.
-    initialProcessExpanded: !hasCompleteFinalAnswer,
+    // Detail mode controls the visible trace, not the final-answer disclosure boundary.
+    initialProcessExpanded: !hasFinalAnswerStarted,
   };
+}
+
+function isRunningSyntheticCell(cell: AgentLoopProcessCell): boolean {
+  if (cell.kind === "activity" || cell.kind === "exec") {
+    return cell.status === "running" || cell.status === "pending" || cell.status === "pending_approval";
+  }
+  if (cell.kind === "thinking") return Boolean(cell.isStreaming);
+  if (cell.kind === "context_compaction") return cell.status === "running";
+  return false;
+}
+
+function hasRunningSyntheticProcess(turn: ChatTurnState, committedCells: ChatTurnState["committedCells"]): boolean {
+  if (turn.workItems?.some((item) => item.kind === "process" && item.cells.some(isRunningSyntheticCell))) {
+    return true;
+  }
+  return committedCells.some(isRunningSyntheticCell);
 }
 
 function turnDurationMs(turn: ChatTurnState): number | null {
