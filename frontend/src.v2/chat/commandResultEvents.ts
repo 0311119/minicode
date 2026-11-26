@@ -275,8 +275,15 @@ export const handleCommandResultEvent = (e: ServerEvent): boolean => {
       const workbenches = { ...state.conversationWorkbenchStates };
       const sideChats = { ...state.sideChats };
       const turnDiffs = { ...state.turnDiffs };
+      const terminalRemovalFeedbackByConversation = { ...state.terminalRemovalFeedbackByConversation };
+      const terminatingTerminalSessions = Object.fromEntries(
+        Object.entries(state.terminatingTerminalSessions).filter(([, entry]) => entry.conversationId !== id),
+      );
       delete workbenches[id]; delete sideChats[id]; delete turnDiffs[id];
+      delete terminalRemovalFeedbackByConversation[id];
       return { conversationWorkbenchStates: workbenches, sideChats, turnDiffs,
+        terminalRemovalFeedbackByConversation,
+        terminatingTerminalSessions,
         retainedComposerInputs: Object.fromEntries(Object.entries(state.retainedComposerInputs)
           .filter(([, input]) => input.owner.kind !== "conversation" || input.owner.id !== id)) };
     });

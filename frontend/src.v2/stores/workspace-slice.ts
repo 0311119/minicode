@@ -148,6 +148,8 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
     sideChatPendingContext: null,
     terminalSessions: [],
     terminalSnapshots: {},
+    terminatingTerminalSessions: {},
+    terminalRemovalFeedbackByConversation: {},
     backgroundTasks: [],
     browserAnnotations: [],
     activeTerminalSessionId: null,
@@ -487,6 +489,88 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         };
       }),
     setActiveTerminalSession: (id) => set({ activeTerminalSessionId: id }),
+    markTerminalSessionTerminating: (sessionId, conversationId) =>
+      set((s) => ({
+        terminatingTerminalSessions: {
+          ...s.terminatingTerminalSessions,
+          [sessionId]: { conversationId },
+        },
+      })),
+    releaseTerminalSessionTerminating: (sessionId) =>
+      set((s) => {
+        if (!(sessionId in s.terminatingTerminalSessions)) return s;
+        const next = { ...s.terminatingTerminalSessions };
+        delete next[sessionId];
+        return { terminatingTerminalSessions: next };
+      }),
+    setTerminalRemovalFeedback: (conversationId, feedback) =>
+      set((s) => {
+        const owner = conversationId.trim();
+        if (!owner) return s;
+        if (!feedback) {
+          if (!(owner in s.terminalRemovalFeedbackByConversation)) return s;
+          const next = { ...s.terminalRemovalFeedbackByConversation };
+          delete next[owner];
+          return { terminalRemovalFeedbackByConversation: next };
+        }
+        return {
+          terminalRemovalFeedbackByConversation: {
+            ...s.terminalRemovalFeedbackByConversation,
+            [owner]: feedback,
+          },
+        };
+      }),
+    restoreFailedTerminalSession: (owner, session, feedback) => {
+      const targetOwner = owner.trim();
+      if (!targetOwner) return;
+      set((s) => {
+        const terminalRemovalFeedbackByConversation = {
+          ...s.terminalRemovalFeedbackByConversation,
+          [targetOwner]: feedback,
+        };
+        if (s.conversationId === targetOwner) {
+          const exists = s.terminalSessions.some((item) => item.id === session.id);
+          const terminalSessions = exists
+            ? s.terminalSessions.map((item) => (item.id === session.id ? { ...item, ...session } : item))
+            : [...s.terminalSessions, session];
+          return {
+            terminalRemovalFeedbackByConversation,
+            terminalSessions,
+            activeTerminalSessionId: s.activeTerminalSessionId ?? session.id,
+          };
+        }
+        const existingWorkbench = s.conversationWorkbenchStates[targetOwner];
+        if (!existingWorkbench) {
+          return { terminalRemovalFeedbackByConversation };
+        }
+        const prevSessions = existingWorkbench.terminalSessions ?? [];
+        const existsInWorkbench = prevSessions.some((item) => item.id === session.id);
+        const nextWorkbenchSessions = existsInWorkbench
+          ? prevSessions.map((item) => (item.id === session.id ? { ...item, ...session } : item))
+          : [...prevSessions, session];
+        return {
+          terminalRemovalFeedbackByConversation,
+          conversationWorkbenchStates: {
+            ...s.conversationWorkbenchStates,
+            [targetOwner]: {
+              ...existingWorkbench,
+              terminalSessions: nextWorkbenchSessions,
+              activeTerminalSessionId: existingWorkbench.activeTerminalSessionId ?? session.id,
+              ...(feedback.hostLocation === "right"
+                ? { rightPanelOpen: true, rightStackTab: "terminal" as const }
+                : {}),
+            },
+          },
+        };
+      });
+      const current = get();
+      if (current.conversationId !== targetOwner) return;
+      if (feedback.hostLocation === "bottom" && (current.dockCollapsed || current.activeBottomTab !== "terminal")) {
+        current.openBottomTab("terminal");
+      } else if (feedback.hostLocation === "right" && (!current.rightPanelOpen || current.rightStackTab !== "terminal")) {
+        current.setRightStackTab("terminal");
+      }
+    },
     openEditorFile: (path, label, target) => {
       const current = get();
       if (isDesktop() && shouldOpenWithDefaultApp(path)) {

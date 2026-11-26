@@ -16,6 +16,7 @@
   "打开底部终端": "Open bottom terminal",
   "终端选项": "Terminal options",
   "未能确认终端已删除，请重试。": "Terminal removal could not be confirmed. Try again.",
+  "重试删除": "Retry delete",
   "{date}，{time}": "{date}, {time}",
   "由 {appName} 从另一个聊天发送": "Sent by {appName} from another chat",
   "显示更多": "Show more",

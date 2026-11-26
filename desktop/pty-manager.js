@@ -461,6 +461,7 @@ function _snapshotEntry(sessionId, session, maxChars) {
     output_end_cursor: outputEndCursor,
     truncated,
     is_alive: session.isAlive !== false,
+    closing: Boolean(session.killPromise),
     exit_code: session.exitCode,
     exit_signal: session.exitSignal ?? null,
     exited_at: session.exitedAt,

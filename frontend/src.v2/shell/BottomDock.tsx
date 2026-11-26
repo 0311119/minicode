@@ -220,7 +220,7 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
             <ChunkErrorBoundary>
               <Suspense fallback={<PanelSkeleton kind="terminal" />}>
                 <SafeBoundary fallback={<PanelErrorFallback panelName={tr("终端")} />}>
-                  <LazyTerminalPanel ref={terminalPanelRef} visible={terminalVisible} tabHosts={terminalTabHosts}
+                  <LazyTerminalPanel ref={terminalPanelRef} visible={terminalVisible} hostLocation="bottom" tabHosts={terminalTabHosts}
                     tabIdPrefix="bottom-terminal-tab" panelId="bottom-dock-panel-terminal" onTabsChanged={setTerminalTabs}
                     tabInteractions={() => ({ onKeyDown: navigateTabs })} onActivateTab={() => openBottomTab("terminal")}
                     onTabClosed={terminalTabClosed} onLastTabClosed={closeBottomDock} />

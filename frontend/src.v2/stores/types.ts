@@ -677,6 +677,12 @@ export interface TerminalSessionInfo {
   terminalMode?: "pty" | "pipe";
 }
 
+export interface TerminalRemovalFeedback {
+  sessionId: string;
+  message: string;
+  hostLocation?: "bottom" | "right";
+}
+
 export interface TerminalSnapshotInfo {
   id: string;
   conversationId: string;
@@ -906,6 +912,8 @@ export interface WorkspaceSlice {
   sideChatPendingContext: CodeSelectionContext | null;
   terminalSessions: TerminalSessionInfo[];
   terminalSnapshots: Record<string, TerminalSnapshotInfo>;
+  terminatingTerminalSessions: Record<string, { conversationId: string }>;
+  terminalRemovalFeedbackByConversation: Record<string, TerminalRemovalFeedback>;
   backgroundTasks: BackgroundTaskEntry[];
   browserAnnotations: BrowserAnnotation[];
   activeTerminalSessionId: string | null;
@@ -939,6 +947,10 @@ export interface WorkspaceSlice {
   upsertTerminalSnapshot: (snapshot: TerminalSnapshotInfo) => void;
   removeTerminalSession: (id: string) => void;
   setActiveTerminalSession: (id: string | null) => void;
+  markTerminalSessionTerminating: (sessionId: string, conversationId: string) => void;
+  releaseTerminalSessionTerminating: (sessionId: string) => void;
+  setTerminalRemovalFeedback: (conversationId: string, feedback: TerminalRemovalFeedback | null) => void;
+  restoreFailedTerminalSession: (owner: string, session: TerminalSessionInfo, feedback: TerminalRemovalFeedback) => void;
   openEditorFile: (path: string, label?: string, target?: { line?: number; column?: number; endLine?: number; endColumn?: number; exact?: boolean; preview?: boolean }) => void;
   consumeEditorOpenRequest: (id: string) => void;
   toggleSideChat: () => void;

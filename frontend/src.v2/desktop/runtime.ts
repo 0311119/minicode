@@ -56,6 +56,7 @@ export interface PtySession {
   outputEndCursor?: number;
   truncated?: boolean;
   isAlive?: boolean;
+  closing?: boolean;
   exitCode?: number | null;
   exitSignal?: number | string | null;
   exitedAt?: number;
@@ -1115,6 +1116,7 @@ const normalizePtySession = (session: unknown, fallbackCwd = ""): PtySession | n
     ...(outputEndCursor !== undefined ? { outputEndCursor } : {}),
     ...(typeof value.truncated === "boolean" ? { truncated: value.truncated } : {}),
     ...(isAlive !== undefined ? { isAlive } : {}),
+    ...(typeof value.closing === "boolean" ? { closing: value.closing } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     ...(typeof exitSignal === "number" || typeof exitSignal === "string" || exitSignal === null ? { exitSignal } : {}),
     ...(exitedAt !== undefined ? { exitedAt } : {}),

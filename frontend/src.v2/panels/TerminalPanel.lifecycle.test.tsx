@@ -5,6 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
+import { BottomDock } from "../shell/BottomDock";
+import { SidebarRight } from "../shell/SidebarRight";
 import { TerminalPanel, type TerminalPanelHandle } from "./TerminalPanel";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { emptyAppearanceColors, applyAppearanceColors } from "../lib/appearance-colors";
@@ -160,6 +162,7 @@ describe("terminal lifecycle", () => {
     useAppStore.setState({
       conversationId: "conv-a", workingDirectory: "C:/conv-a", terminalSessions: [],
       activeTerminalSessionId: null, terminalSnapshots: {}, conversationWorkbenchStates: {},
+      terminatingTerminalSessions: {}, terminalRemovalFeedbackByConversation: {},
       previewServers: [], resolvedTheme: "dark", conversations: [],
       appearanceColors: emptyAppearanceColors(), appearanceThemes: emptyAppearanceThemes(),
       codeTextScale: 1, codeFontBase: 12,
@@ -1064,5 +1067,167 @@ describe("terminal lifecycle", () => {
     expect(useAppStore.getState().draft).toBe("retained terminal draft");
     view.rerender(panel(false)); view.rerender(panel(true));
     await waitFor(() => expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith("C:/conv-a", "conv-a"));
+  });
+
+  it("reopens BottomDock and SidebarRight on last-tab kill failure/exception, retries deletion, and isolates cross-owner failures", async () => {
+    const bottomFalse = pending<boolean>();
+    const rightReject = pending<boolean>();
+    const ownerAFail = pending<boolean>();
+
+    // Part A: BottomDock last-tab failure returning false -> collapses dock -> reopens dock with retry action.
+    mocks.list.mockResolvedValue([pty("conv-a", "term-bot")]);
+    mocks.kill.mockReturnValueOnce(bottomFalse.promise).mockResolvedValueOnce(true);
+    useAppStore.setState({
+      appMode: "chat",
+      defaultTerminalLocation: "bottom",
+      dockCollapsed: false,
+      activeBottomTab: "terminal",
+      rightPanelOpen: false,
+      rightStackTab: "tasks",
+      draft: "keep bottom draft",
+      conversations: [
+        { id: "conv-a", title: "A", updatedAt: "" },
+        { id: "conv-b", title: "B", updatedAt: "" },
+      ],
+    });
+    const bottomView = render(<BottomDock />);
+    const closeBottomBtn = await screen.findByRole("button", { name: "删除终端 conv-a" });
+    await waitFor(() => expect(mocks.instances.some((item) => item.host?.dataset.terminalSession === "term-bot")).toBe(true));
+
+    fireEvent.click(closeBottomBtn);
+    await waitFor(() => expect(useAppStore.getState().dockCollapsed).toBe(true));
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    await act(async () => bottomFalse.resolve(false));
+    await waitFor(() => expect(useAppStore.getState().dockCollapsed).toBe(false));
+    expect(useAppStore.getState().terminalSessions.map((item) => item.id)).toEqual(["term-bot"]);
+    expect(await screen.findByText("未能确认终端已删除，请重试。")).toBeTruthy();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试删除" }));
+    await waitFor(() => expect(useAppStore.getState().dockCollapsed).toBe(true));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ type: "terminal.kill", session_id: "term-bot", conversation_id: "conv-a" }), expect.anything()));
+    expect(useAppStore.getState().draft).toBe("keep bottom draft");
+    bottomView.unmount();
+
+    // Part B: SidebarRight last-tab kill rejects AFTER TerminalPanel unmounts -> reopens right sidebar & shows Retry delete.
+    mocks.list.mockImplementation(async (owner: string) => [pty(owner, owner === "conv-a" ? "term-right" : "term-b")]);
+    mocks.kill
+      .mockReturnValueOnce(rightReject.promise)
+      .mockResolvedValueOnce(true)
+      .mockReturnValueOnce(ownerAFail.promise);
+    useAppStore.setState({
+      conversationId: "conv-a",
+      workingDirectory: "C:/conv-a",
+      appMode: "chat",
+      defaultTerminalLocation: "right",
+      dockCollapsed: true,
+      rightPanelOpen: true,
+      rightStackTab: "terminal",
+      rightStackTabLocked: true,
+      terminalSessions: [],
+      activeTerminalSessionId: null,
+      draft: "keep right draft",
+    });
+    const rightView = render(<SidebarRight />);
+    const closeRightBtn = await screen.findByRole("button", { name: "删除终端 conv-a" });
+    await waitFor(() => expect(mocks.instances.some((item) => item.host?.dataset.terminalSession === "term-right")).toBe(true));
+
+    fireEvent.click(closeRightBtn);
+    await waitFor(() => expect(useAppStore.getState().rightPanelOpen).toBe(false));
+    expect(useAppStore.getState().terminalSessions).toEqual([]);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    await act(async () => rightReject.reject(new Error("Kill channel rejected")));
+    await waitFor(() => {
+      expect(useAppStore.getState().rightPanelOpen).toBe(true);
+      expect(useAppStore.getState().rightStackTab).toBe("terminal");
+    });
+    expect(await screen.findByText("停止终端失败：Error: Kill channel rejected")).toBeTruthy();
+    expect(useAppStore.getState().terminalSessions.map((item) => item.id)).toEqual(["term-right"]);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "重试删除" }));
+    await waitFor(() => expect(useAppStore.getState().rightPanelOpen).toBe(false));
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ type: "terminal.kill", session_id: "term-right", conversation_id: "conv-a" }), expect.anything()));
+    expect(useAppStore.getState().draft).toBe("keep right draft");
+
+    // Part C: Non-last/last delayed failure in conv-a after switching to conv-b must not pollute conv-b,
+    // and retains failure/session state under conv-a.
+    mocks.list.mockImplementation(async (owner: string) => [pty(owner, owner === "conv-a" ? "term-a" : "term-b")]);
+    act(() => useAppStore.getState().openTerminal());
+    const closeABtn = await screen.findByRole("button", { name: "删除终端 conv-a" });
+    fireEvent.click(closeABtn);
+    await waitFor(() => expect(useAppStore.getState().rightPanelOpen).toBe(false));
+
+    await act(async () => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-b" }));
+    await act(async () => useAppStore.getState().openTerminal());
+    await screen.findByRole("button", { name: "删除终端 conv-b" });
+
+    await act(async () => ownerAFail.resolve(false));
+    expect(screen.queryByText("未能确认终端已删除，请重试。")).toBeNull();
+    expect(useAppStore.getState().terminalSessions.map((item) => item.id)).toEqual(["term-b"]);
+    expect(useAppStore.getState().terminalRemovalFeedbackByConversation["conv-a"]?.message).toBe("未能确认终端已删除，请重试。");
+
+    await act(async () => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-a" }));
+    expect(await screen.findByText("未能确认终端已删除，请重试。")).toBeTruthy();
+    expect(useAppStore.getState().terminalSessions.map((item) => item.id)).toContain("term-a");
+    rightView.unmount();
+  });
+
+  it("spawns a fresh right-sidebar terminal without resurrecting a slow-exiting session on rapid reopen", async () => {
+    const slowKill = pending<boolean>();
+    let termOldClosing = false;
+    mocks.list.mockImplementation(async (owner: string) => (
+      owner === "conv-a" ? [{ ...pty("conv-a", "term-old"), closing: termOldClosing }] : []
+    ));
+    mocks.snapshot.mockImplementation(async (id: string, owner: string) => (
+      id === "term-old" ? { ...pty(owner, "term-old"), closing: termOldClosing } : pty(owner, id)
+    ));
+    mocks.kill.mockImplementationOnce(() => {
+      termOldClosing = true;
+      return slowKill.promise;
+    });
+    mocks.spawn.mockResolvedValueOnce(pty("conv-a", "term-fresh"));
+
+    useAppStore.setState({
+      conversationId: "conv-a",
+      workingDirectory: "C:/conv-a",
+      appMode: "chat",
+      defaultTerminalLocation: "right",
+      dockCollapsed: true,
+      rightPanelOpen: true,
+      rightStackTab: "terminal",
+      rightStackTabLocked: true,
+      conversations: [{ id: "conv-a", title: "A", updatedAt: "" }],
+    });
+
+    const view = render(<SidebarRight />);
+    const closeOldBtn = await screen.findByRole("button", { name: "删除终端 conv-a" });
+    await waitFor(() => expect(mocks.instances.some((item) => item.host?.dataset.terminalSession === "term-old")).toBe(true));
+
+    // Close last right terminal -> panel closes & unmounts TerminalPanel while slow kill is still pending.
+    fireEvent.click(closeOldBtn);
+    await waitFor(() => expect(useAppStore.getState().rightPanelOpen).toBe(false));
+    expect(useAppStore.getState().terminatingTerminalSessions["term-old"]).toEqual({ conversationId: "conv-a" });
+
+    // Rapid reopen before slowKill settles -> must ignore dying term-old and spawn term-fresh.
+    act(() => useAppStore.getState().openTerminal());
+    await waitFor(() => expect(mocks.spawn).toHaveBeenCalledExactlyOnceWith("C:/conv-a", "conv-a"));
+    await waitFor(() => expect(useAppStore.getState().terminalSessions.map((item) => item.id)).toEqual(["term-fresh"]));
+    expect(useAppStore.getState().terminalSessions.some((item) => item.id === "term-old")).toBe(false);
+    expect(await screen.findByRole("button", { name: "删除终端 conv-a" })).toBeTruthy();
+
+    // Late data from dying term-old and delayed kill completion must leave term-fresh alive & active.
+    act(() => mocks.output?.({ sessionId: "term-old", conversationId: "conv-a", data: "stale-bye", startCursor: 20, endCursor: 29 }));
+    await act(async () => slowKill.resolve(true));
+    await waitFor(() => {
+      expect(useAppStore.getState().terminatingTerminalSessions["term-old"]).toBeUndefined();
+      expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ type: "terminal.kill", session_id: "term-old", conversation_id: "conv-a" }), expect.anything());
+    });
+    expect(useAppStore.getState().terminalSessions.map((item) => item.id)).toEqual(["term-fresh"]);
+    expect(useAppStore.getState().activeTerminalSessionId).toBe("term-fresh");
+    expect(mocks.instances.find((item) => item.host?.dataset.terminalSession === "term-fresh")?.disposed).toBe(false);
+    view.unmount();
   });
 });

@@ -326,3 +326,69 @@ test("linux force kill falls back to a leader SIGKILL when the group signal fail
   assert.deepEqual(signals, ["leader:SIGHUP", "leader:SIGKILL"]);
   assert.equal(manager.listActiveSessions().length, 0);
 });
+
+test("pty listSessions and snapshotSession expose closing while killSession is pending and clear it on failure or exit", async () => {
+  let exitHandler;
+  const fakePty = {
+    pid: 616161,
+    onData() {},
+    onExit(listener) { exitHandler = listener; },
+    kill() {},
+    forceKill() {},
+    write() { return true; },
+    resize() {},
+  };
+  const moduleBox = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "pty-manager.js"), "utf8"), {
+    module: moduleBox,
+    require(name) {
+      if (name === "node:path") return path.posix;
+      if (name === "./preferences") return { resolveTerminalShell: () => ({ executable: "/audit/fake-shell", args: [] }) };
+      return require(name);
+    },
+    process: {
+      platform: "darwin", env: {}, cwd: () => "/audit/workspace",
+      kill(_pid, signal) {
+        if (signal === 0) {
+          if (fakePty?.processExited) {
+            throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+          }
+          return;
+        }
+        if ((signal === "SIGTERM" || signal === "SIGKILL") && fakePty?.allowProcessExit && !fakePty.processExited) {
+          fakePty.processExited = true;
+          fakePty.kill();
+        }
+      },
+    },
+    setTimeout, clearTimeout, console,
+  });
+  const manager = moduleBox.exports;
+  manager.init({
+    pty: { spawn: () => fakePty },
+    getWindowByInstanceId: () => ({ isDestroyed: () => false, webContents: { send() {} } }),
+    sanitizedPtyEnv: () => ({}),
+    assertTrustedPath: value => value,
+    appendDesktopLog() {},
+    killExitTimeoutMs: 40,
+    forceKillExitTimeoutMs: 40,
+  });
+
+  const session = manager.spawnSession("/audit/workspace", "conv-closing", "win-closing");
+  assert.equal(manager.snapshotSession(session.session_id, 100, "conv-closing", "win-closing").closing, false);
+
+  const pendingKill = manager.killSession(session.session_id, "conv-closing", "win-closing");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const midSnap = manager.snapshotSession(session.session_id, 100, "conv-closing", "win-closing");
+  const midList = manager.listSessions("conv-closing", 100, "win-closing");
+  assert.equal(midSnap.closing, true);
+  assert.equal(midList[0].closing, true);
+
+  assert.equal(await pendingKill, false);
+  assert.equal(manager.snapshotSession(session.session_id, 100, "conv-closing", "win-closing").closing, false);
+
+  fakePty.allowProcessExit = true;
+  fakePty.kill = () => exitHandler({ exitCode: 0 });
+  assert.equal(await manager.killSession(session.session_id, "conv-closing", "win-closing"), true);
+  assert.equal(manager.listSessions("conv-closing", 100, "win-closing").length, 0);
+});

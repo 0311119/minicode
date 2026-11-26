@@ -660,7 +660,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const prevSideChatStateRef = useRef({ open: false, scope: tabScopeKey });
   useEffect(() => {
     if (rightPanelOpen && (activeTab !== "sidechat" || sideChatOpen)) addOpenTab(activeTab);
-  }, [activeTab, addOpenTab, rightPanelOpen, sideChatOpen]);
+  }, [activeTab, addOpenTab, rightPanelOpen, sideChatOpen, tabScopeKey]);
 
   useEffect(() => {
     const prev = prevSideChatStateRef.current;
@@ -1117,7 +1117,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
             </ChunkErrorBoundary>
           )}
           {panelTab === "terminal" && (embedded || rightPanelOpen) && <Suspense fallback={<PanelSkeleton kind="terminal" />}>
-            <LazyTerminalPanel ref={terminalPanelRef} visible={ownerVisible && activeTab === "terminal"} externalTabs
+            <LazyTerminalPanel ref={terminalPanelRef} visible={ownerVisible && activeTab === "terminal"} hostLocation="right" externalTabs
               tabIdPrefix="right-terminal-tab" panelId="right-panel-terminal"
               onTabsChanged={setTerminalTabs} onActivateTab={() => activateTab("terminal")}
               onTabClosed={(id, active) => nativeTabClosed("terminal", id, active)} onLastTabClosed={() => closeOpenTab("terminal")} />

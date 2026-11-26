@@ -157,6 +157,7 @@ export interface TerminalPanelHandle {
 
 export interface TerminalPanelProps {
   visible?: boolean;
+  hostLocation?: "bottom" | "right";
   externalTabs?: boolean;
   tabHosts?: Record<string, HTMLElement>;
   tabInteractions?: (id: string) => HTMLAttributes<HTMLDivElement>;
@@ -169,7 +170,7 @@ export interface TerminalPanelProps {
 }
 
 export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(function TerminalPanel({
-  visible = true, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
+  visible = true, hostLocation, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
   onActivateTab, tabIdPrefix = "terminal-tab", panelId = "terminal-panel",
 }, ref) {
   const { t: tr } = useI18n();
@@ -208,10 +209,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const creatingRef = useRef(false);
   const [terminalReady, setTerminalReady] = useState(false);
   const [statusMessage, setStatusMessage] = useState("");
-  const [removalFeedback, setRemovalFeedback] = useState<{ conversationId: string; message: string } | null>(null);
-  const removalMessage = removalFeedback?.conversationId === conversationId ? removalFeedback.message : "";
-  const [terminatingSessionIds, setTerminatingSessionIds] = useState<Set<string>>(() => new Set());
-  const terminatingSessionIdsRef = useRef(new Set<string>());
+  const removalFeedback = useAppStore((s) => (s.conversationId ? s.terminalRemovalFeedbackByConversation[s.conversationId] ?? null : null));
+  const removalMessage = removalFeedback?.message ?? "";
+  const terminatingTerminalSessions = useAppStore((s) => s.terminatingTerminalSessions);
   const autoCreateAttemptedRef = useRef(false);
   const pendingLoginCommandRef = useRef<string | null>(null);
   const pendingLoginTimerRef = useRef<number | null>(null);
@@ -247,10 +247,11 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     mountedRef.current = true;
     let disposed = false;
     Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")])
-      .then(([{ Terminal }, { FitAddon }]) => {
+      .then(async ([{ Terminal }, { FitAddon }]) => {
         if (disposed || !containerRef.current) return;
         terminalModulesRef.current = { Terminal, FitAddon };
-        redrawActiveSession();
+        await redrawActiveSession();
+        if (disposed || !containerRef.current) return;
         setTerminalReady(true);
         requestAnimationFrame(() => {
           safeFit();
@@ -341,10 +342,12 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         && (!eventOwner || !activeOwner || eventOwner !== activeOwner)
       ) return;
       if (e.type === "terminal.output" && e.session_id && e.data) {
+        if (useAppStore.getState().terminatingTerminalSessions[e.session_id]) return;
         appendOutput(e.session_id, e.data, e.start_cursor, e.end_cursor, eventOwner);
       } else if (e.type === "terminal.output" && e.output != null) {
         appendOutput("web-fallback", `${e.output}\r\n[exit ${terminalExitCodeLabel(e.exit_code)}]\r\n$ `);
       } else if (e.type === "terminal.exit" && e.session_id) {
+        if (useAppStore.getState().terminatingTerminalSessions[e.session_id]) return;
         appendOutput(e.session_id, `\r\n[Process exited with code ${terminalExitCodeLabel(e.exit_code)}]\r\n`);
       } else if (e.type === "terminal.killed" && e.session_id) {
         delete outputBufferRef.current[e.session_id];
@@ -359,7 +362,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     if (isDesktop()) {
       const d = desktop();
       desktopDataCleanup = d?.pty.onData(({ sessionId, conversationId: owner, data, startCursor, endCursor }) => {
-        if (!owner) return;
+        if (!owner || useAppStore.getState().terminatingTerminalSessions[sessionId]) return;
         const acceptedCursor = outputCursorRef.current[sessionId];
         if (endCursor != null && acceptedCursor != null && endCursor <= acceptedCursor) return;
         appendOutput(sessionId, data, startCursor, endCursor, owner);
@@ -374,7 +377,6 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
 
   useEffect(() => {
     autoCreateAttemptedRef.current = false;
-    setRemovalFeedback(null);
     webLineRef.current = "";
     delete outputBufferRef.current["web-fallback"];
     disposeTerminalView(`fallback:${conversationId || ""}`);
@@ -507,7 +509,13 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           ptySnapshot(session.sessionId, ownerConversationId, TERMINAL_OUTPUT_BUFFER_CHARS)
         )))).filter((session) => session !== null);
         if (!isCurrent()) return;
-        for (const session of sessions) {
+        const terminating = useAppStore.getState().terminatingTerminalSessions;
+        const visibleSessions = sessions.filter((session) => (
+          session.conversationId === ownerConversationId
+          && !session.closing
+          && !terminating[session.sessionId]
+        ));
+        for (const session of visibleSessions) {
           if (session.output === undefined) continue;
           const merged = mergeTerminalOutputByCursor(
             session.output,
@@ -520,24 +528,25 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           if (merged.endCursor != null) outputCursorRef.current[session.sessionId] = merged.endCursor;
           applySnapshotToView(session.sessionId, merged.output, merged.endCursor);
         }
-        const normalized: TerminalSessionInfo[] = sessions
-          .filter((session) => (
-            session.conversationId === ownerConversationId
-            && !terminatingSessionIdsRef.current.has(session.sessionId)
-          ))
-          .map((session) => ({
-            id: session.sessionId,
-            conversationId: session.conversationId,
-            pid: session.pid,
-            shell: session.shell,
-            cwd: session.cwd,
-            status: session.isAlive === false ? "exited" : "running",
-            exitCode: session.exitCode,
-            exitSignal: session.exitSignal,
-            exitedAt: session.exitedAt,
-            terminalMode: "pty",
-          }));
+        const normalized: TerminalSessionInfo[] = visibleSessions.map((session) => ({
+          id: session.sessionId,
+          conversationId: session.conversationId,
+          pid: session.pid,
+          shell: session.shell,
+          cwd: session.cwd,
+          status: session.isAlive === false ? "exited" : "running",
+          exitCode: session.exitCode,
+          exitSignal: session.exitSignal,
+          exitedAt: session.exitedAt,
+          terminalMode: "pty",
+        }));
         useAppStore.getState().setTerminalSessions(normalized);
+        const existingFeedback = useAppStore.getState().terminalRemovalFeedbackByConversation[ownerConversationId];
+        if (existingFeedback
+          && !terminating[existingFeedback.sessionId]
+          && !visibleSessions.some((session) => session.sessionId === existingFeedback.sessionId)) {
+          useAppStore.getState().setTerminalRemovalFeedback(ownerConversationId, null);
+        }
         redrawActiveSession();
       } else {
         const result = await sendClientCommandAwaitResult(
@@ -653,32 +662,19 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     }
   };
 
-  const releaseTerminating = (sessionId: string) => {
-    terminatingSessionIdsRef.current.delete(sessionId);
-    if (!mountedRef.current) return;
-    setTerminatingSessionIds((current) => {
-      const next = new Set(current);
-      next.delete(sessionId);
-      return next;
-    });
-  };
-
   const killSession = async (sessionId: string): Promise<boolean> => {
-    if (terminatingSessionIdsRef.current.has(sessionId)) return false;
-    terminatingSessionIdsRef.current.add(sessionId);
-    setTerminatingSessionIds((current) => new Set(current).add(sessionId));
-    const owner = useAppStore.getState().conversationId || "";
-    setRemovalFeedback(null);
+    const storeState = useAppStore.getState();
+    if (storeState.terminatingTerminalSessions[sessionId]) return false;
+    const owner = storeState.conversationId || "";
+    storeState.setTerminalRemovalFeedback(owner, null);
     if (isDesktop()) {
-      const session = useAppStore.getState().terminalSessions.find((item) => item.id === sessionId);
-      if (!session?.conversationId) {
-        releaseTerminating(sessionId);
-        return false;
-      }
+      const session = storeState.terminalSessions.find((item) => item.id === sessionId);
+      if (!session?.conversationId) return false;
+      storeState.markTerminalSessionTerminating(sessionId, session.conversationId);
       setStatusMessage("");
       // Remove the tab immediately on the UI thread; keep xterm disposal and
       // backend mirror cleanup pending until the background process-group kill settles.
-      if (isCurrentConversation(owner)) {
+      if (useAppStore.getState().conversationId === owner) {
         useAppStore.getState().removeTerminalSession(sessionId);
       }
       void (async () => {
@@ -686,11 +682,15 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           const removed = session.status === "exited"
             ? await ptyAckExit(sessionId, session.conversationId)
             : await ptyKill(sessionId, session.conversationId);
-          releaseTerminating(sessionId);
+          const currentStore = useAppStore.getState();
+          currentStore.releaseTerminalSessionTerminating(sessionId);
           if (!removed) {
-            if (isCurrentConversation(owner)) {
-              useAppStore.getState().upsertTerminalSession(session);
-              setRemovalFeedback({ conversationId: owner, message: tr("未能确认终端已删除，请重试。") });
+            currentStore.restoreFailedTerminalSession(session.conversationId, session, {
+              sessionId,
+              message: tr("未能确认终端已删除，请重试。"),
+              hostLocation,
+            });
+            if (mountedRef.current && useAppStore.getState().conversationId === session.conversationId) {
               await refreshSessionsRef.current();
             }
             return;
@@ -700,15 +700,19 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           disposeTerminalView(sessionId);
           removeMirroredTerminal(sessionId, session.conversationId);
         } catch (error) {
-          releaseTerminating(sessionId);
-          if (isCurrentConversation(owner)) {
-            useAppStore.getState().upsertTerminalSession(session);
-            setRemovalFeedback({ conversationId: owner, message: `停止终端失败：${String(error)}` });
-          }
+          const currentStore = useAppStore.getState();
+          currentStore.releaseTerminalSessionTerminating(sessionId);
+          currentStore.restoreFailedTerminalSession(session.conversationId, session, {
+            sessionId,
+            message: `停止终端失败：${String(error)}`,
+            hostLocation,
+          });
         }
       })();
       return true;
     }
+    const targetOwner = owner || storeState.terminalSessions.find((item) => item.id === sessionId)?.conversationId || "";
+    if (targetOwner) storeState.markTerminalSessionTerminating(sessionId, targetOwner);
     try {
       const state = useAppStore.getState();
       try {
@@ -722,16 +726,24 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           "terminal.kill",
         );
         if (!commandResultSucceeded(result)) {
-          if (isCurrentConversation(owner)) setRemovalFeedback({ conversationId: owner, message: result.message || "停止终端失败。" });
+          useAppStore.getState().setTerminalRemovalFeedback(owner, {
+            sessionId,
+            message: result.message || "停止终端失败。",
+            hostLocation,
+          });
           return false;
         }
         return true;
       } catch (error) {
-        if (isCurrentConversation(owner)) setRemovalFeedback({ conversationId: owner, message: `停止终端失败：${String(error)}` });
+        useAppStore.getState().setTerminalRemovalFeedback(owner, {
+          sessionId,
+          message: `停止终端失败：${String(error)}`,
+          hostLocation,
+        });
         return false;
       }
     } finally {
-      releaseTerminating(sessionId);
+      useAppStore.getState().releaseTerminalSessionTerminating(sessionId);
     }
   };
 
@@ -1062,11 +1074,11 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     if (booting || loadedConversationId !== conversationId) return;
     const retained = new Set(terminalSessions.map((session) => session.id));
     for (const [key, view] of terminalViewsRef.current) {
-      if (view.owner === conversationId && !key.startsWith("fallback:") && !retained.has(key) && !terminatingSessionIdsRef.current.has(key)) {
+      if (view.owner === conversationId && !key.startsWith("fallback:") && !retained.has(key) && !terminatingTerminalSessions[key]) {
         disposeTerminalView(key);
       }
     }
-  }, [terminalSessions, booting, loadedConversationId, conversationId]);
+  }, [terminalSessions, terminatingTerminalSessions, booting, loadedConversationId, conversationId]);
 
   useEffect(() => {
     const owners = new Set(conversationIdsKey ? conversationIdsKey.split("\0") : []);
@@ -1258,9 +1270,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   useEffect(() => {
     onTabsChanged?.(terminalSessions.map((session, index) => ({
       id: session.id, title: terminalSessionLabel(tr, session, index, terminalSessions.length),
-      active: session.id === activeTerminalSessionId, status: session.status, closing: terminatingSessionIds.has(session.id),
+      active: session.id === activeTerminalSessionId, status: session.status, closing: Boolean(terminatingTerminalSessions[session.id]),
     })));
-  }, [terminalSessions, activeTerminalSessionId, terminatingSessionIds, onTabsChanged, tr]);
+  }, [terminalSessions, activeTerminalSessionId, terminatingTerminalSessions, onTabsChanged, tr]);
 
   useEffect(() => {
     const clear = () => {
@@ -1285,7 +1297,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const selected = visible && session.id === activeTerminalSessionId;
     const label = terminalSessionLabel(tr, session, index, terminalSessions.length);
     return <TerminalTab key={session.id} tab={{ id: session.id, title: label, active: session.id === activeTerminalSessionId,
-      status: session.status, closing: terminatingSessionIds.has(session.id) }} selected={selected} tabIdPrefix={tabIdPrefix} panelId={panelId}
+      status: session.status, closing: Boolean(terminatingTerminalSessions[session.id]) }} selected={selected} tabIdPrefix={tabIdPrefix} panelId={panelId}
       interactions={tabInteractions?.(session.id)} onActivate={() => { onActivateTab?.(); useAppStore.getState().setActiveTerminalSession(session.id); }}
       onClose={() => void closeSession(session.id)} />;
   };
@@ -1303,8 +1315,20 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       </div>}
     {(statusMessage || removalMessage || activeSession?.status === "exited") && <div className="mc-terminal-status" role="status">
       {removalMessage && <span>{removalMessage}</span>}{removalMessage && statusMessage ? " " : null}{statusMessage}
+      {removalFeedback && terminalSessions.some((session) => session.id === removalFeedback.sessionId) && (
+        <button
+          type="button"
+          disabled={Boolean(terminatingTerminalSessions[removalFeedback.sessionId])}
+          onClick={() => void closeSession(removalFeedback.sessionId)}
+        >
+          {tr("重试删除")}
+        </button>
+      )}
       {(removalMessage || statusMessage && !booting && loadedConversationId !== conversationId) &&
-        <button type="button" aria-label={tr("刷新终端列表")} onClick={() => { setRemovalFeedback(null); void refreshSessions(); }}>{tr("重新加载")}</button>}
+        <button type="button" aria-label={tr("刷新终端列表")} onClick={() => {
+          if (conversationId) useAppStore.getState().setTerminalRemovalFeedback(conversationId, null);
+          void refreshSessions();
+        }}>{tr("重新加载")}</button>}
       {activeSession?.status === "exited" && <button type="button" aria-label={tr("重新启动终端")} onClick={() => void restartSession(activeSession.id)}><RotateCcw size={14} />{tr("重新启动终端")}</button>}
     </div>}
     <div className="mc-terminal-output"><div ref={containerRef} className="mc-terminal-canvas" /></div>
