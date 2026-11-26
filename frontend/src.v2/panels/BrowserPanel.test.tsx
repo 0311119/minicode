@@ -9,13 +9,14 @@ import { handlePreviewEvent } from "../chat/previewEvents";
 import type { ServerEvent } from "../protocol/events";
 import { embeddedBrowserSettings } from "../../test/browser-settings";
 import type { EmbeddedBrowserState, EmbeddedBrowserSettingsSnapshot, EmbeddedBrowserSettingsPatch } from "../desktop/runtime";
-import { BrowserPanel, normalizeBrowserInput, type BrowserPanelHandle } from "./BrowserPanel";
+import { BrowserPanel, formatUnfocusedBrowserAddress, normalizeBrowserInput, type BrowserPanelHandle } from "./BrowserPanel";
 import { useDesktopEvents } from "../hooks/useDesktopEvents";
 import { ContextMenu } from "../components/ContextMenu";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { hydrateMessages } from "../chat/transcriptHydration";
 import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, openLocalFileInBrowser, openWebInBrowser, refreshWebInBrowser, returnToBrowserPage } from "../chat/openWebInBrowser";
-vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null, error: "", update: vi.fn() }) }));
+const preferencesMock = vi.hoisted(() => ({ current: null as { showFullUrl: boolean; localUrlOpenTarget?: string; urlOpenTarget?: string; annotationScreenshotsMode?: string } | null }));
+vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: preferencesMock.current, error: "", update: vi.fn() }) }));
 vi.mock("./browser-annotation-capture", () => ({ captureBrowserAnnotationAttachments: vi.fn(async () => ({ attachments: [], attachmentRefs: [], composerAttachments: [] })) }));
 const recentOpen = vi.hoisted(() => ({ artifact: vi.fn(), attachment: vi.fn(), workspace: vi.fn(), resources: vi.fn() }));
 vi.mock("../chat/openAttachmentPreview", async load => {
@@ -312,6 +313,7 @@ describe("BrowserPanel", () => {
   });
   beforeEach(() => {
     for (const key of Object.keys(localStorage)) if (key.startsWith("minicode.browserWorkbench:")) localStorage.removeItem(key);
+    preferencesMock.current = null;
     vi.clearAllMocks();
     recentOpen.artifact.mockImplementation(() => { useAppStore.getState().setRightStackTab("preview"); return true; });
     feedbackMocks.send.mockReset().mockResolvedValue(true);
@@ -614,6 +616,7 @@ describe("BrowserPanel", () => {
 
   afterEach(() => {
     cleanup();
+    preferencesMock.current = null;
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1720,5 +1723,227 @@ describe("BrowserPanel", () => {
     expect(screen.queryByRole("menu")).toBeNull();
     expect(screen.queryByRole("dialog", { name: "站点信息" })).toBeNull();
     expect(document.activeElement).not.toBe(address);
+  });
+
+  it("restores page focus to the active visible native page after closing find bar, falls back to panel container, and cancels on switch/close", async () => {
+    runtimeMocks.list.mockResolvedValueOnce([
+      page("find-page", "Find page", "https://example.com/", true),
+      page("other-page", "Other page", "https://other.example/"),
+    ]);
+    const view = render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Find page" });
+    await act(async () => { await Promise.resolve(); });
+
+    const callOrder: string[] = [];
+    runtimeMocks.pageCommand.mockImplementation(async (payload: { action?: string; text?: string }) => {
+      callOrder.push(`page:${payload.action}:${payload.text ?? ""}`);
+      return { requestId: 1, zoomFactor: 1, origin: "https://example.com", hostname: "example.com", secure: true, cookieCount: 2 };
+    });
+    runtimeMocks.runAction.mockImplementation(async (owner, id, action) => {
+      callOrder.push(`action:${owner}:${id}:${action}`);
+      return true;
+    });
+
+    fireEvent(window, new CustomEvent("browser:find", { detail: "find-page" }));
+    const findInput = await screen.findByRole("textbox", { name: "在页面中查找" });
+    fireEvent.change(findInput, { target: { value: "needle" } });
+    fireEvent.keyDown(findInput, { key: "Escape" });
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(callOrder.slice(-2)).toEqual(["page:find:", "action:conv-browser:find-page:focus"]);
+
+    fireEvent(window, new CustomEvent("browser:find", { detail: "find-page" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(callOrder.slice(-2)).toEqual(["page:find:", "action:conv-browser:find-page:focus"]);
+
+    runtimeMocks.runAction.mockClear();
+    fireEvent(window, new CustomEvent("browser:find", { detail: "find-page" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "在页面中查找" }), { key: "Escape" });
+    fireEvent.click(screen.getByRole("tab", { name: "Other page" }));
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(runtimeMocks.runAction).not.toHaveBeenCalledWith("conv-browser", "find-page", "focus");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Find page" }));
+    fireEvent(window, new CustomEvent("browser:find", { detail: "find-page" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "在页面中查找" }), { key: "Escape" });
+    act(() => useAppStore.setState({ conversationId: "other-owner" }));
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(runtimeMocks.runAction).not.toHaveBeenCalledWith("conv-browser", "find-page", "focus");
+
+    act(() => useAppStore.setState({ conversationId: "conv-browser" }));
+    localStorage.clear();
+    runtimeMocks.list.mockResolvedValueOnce([page("fallback-page", "Fallback page", "https://example.com/", true)]);
+    view.rerender(<PanelVisibilityContext.Provider value={true}><BrowserPanel key="fallback" /></PanelVisibilityContext.Provider>);
+    await screen.findByRole("tab", { name: "Fallback page" });
+    fireEvent.click(screen.getByRole("tab", { name: "Fallback page" }));
+    runtimeMocks.runAction.mockResolvedValueOnce(false);
+    fireEvent(window, new CustomEvent("browser:find", { detail: "fallback-page" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "在页面中查找" }), { key: "Escape" });
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector(".mc-browser-panel")));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    runtimeMocks.runAction.mockRejectedValueOnce(new Error("Focus refused"));
+    fireEvent(window, new CustomEvent("browser:find", { detail: "fallback-page" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "在页面中查找" }), { key: "Escape" });
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    await waitFor(() => expect(document.activeElement).toBe(document.querySelector(".mc-browser-panel")));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent(window, new CustomEvent("browser:find", { detail: "fallback-page" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "在页面中查找" }), { key: "Escape" });
+    view.rerender(<PanelVisibilityContext.Provider value={false}><BrowserPanel key="fallback" /></PanelVisibilityContext.Provider>);
+    runtimeMocks.runAction.mockClear();
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(runtimeMocks.runAction).not.toHaveBeenCalled();
+
+    view.rerender(<PanelVisibilityContext.Provider value={true}><BrowserPanel key="fallback" /></PanelVisibilityContext.Provider>);
+    fireEvent(window, new CustomEvent("browser:find", { detail: "fallback-page" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "在页面中查找" }), { key: "Escape" });
+    act(() => emitNative({ ...page("fallback-page", "Fallback page", "https://example.com/", true), type: "closed" }));
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(runtimeMocks.runAction).not.toHaveBeenCalledWith("conv-browser", "fallback-page", "focus");
+  });
+
+  it("cancels unsubmitted address edits on non-IME Escape, restores current URL, and keeps uncancelled tab drafts", async () => {
+    preferencesMock.current = { showFullUrl: false, localUrlOpenTarget: "in-app-browser", urlOpenTarget: "in-app-browser", annotationScreenshotsMode: "always" };
+    runtimeMocks.list.mockResolvedValueOnce([
+      page("addr-a", "Original", "https://example.com/original", true),
+      page("addr-b", "Second", "https://other.example/second"),
+    ]);
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Original" });
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    expect(address.value).toBe("example.com");
+
+    act(() => address.focus());
+    expect(document.activeElement).toBe(address);
+    expect(address.value).toBe("https://example.com/original");
+    fireEvent.change(address, { target: { value: "https://unsubmitted.example/edited" } });
+
+    fireEvent.keyDown(address, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(address, { key: "Escape", keyCode: 229 });
+    expect(address.value).toBe("https://unsubmitted.example/edited");
+    expect(document.activeElement).toBe(address);
+
+    const escapeEvent = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => {
+      address.dispatchEvent(escapeEvent);
+    });
+    expect(escapeEvent.defaultPrevented).toBe(true);
+    expect(document.activeElement).not.toBe(address);
+    expect(address.value).toBe("example.com");
+    expect(runtimeMocks.navigate).not.toHaveBeenCalled();
+
+    act(() => address.focus());
+    expect(address.value).toBe("https://example.com/original");
+    fireEvent.change(address, { target: { value: "https://kept-on-switch.example/draft" } });
+    fireEvent.click(screen.getByRole("tab", { name: "Second" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Original" }));
+    expect(address.value).toBe("https://kept-on-switch.example/draft");
+  });
+
+  it("converges stopped provisional navigations back to the committed page while preserving committed stops and typed drafts", async () => {
+    preferencesMock.current = { showFullUrl: false, localUrlOpenTarget: "in-app-browser", urlOpenTarget: "in-app-browser", annotationScreenshotsMode: "always" };
+    const urlA = "http://127.0.0.1:4173/a?slow-base=two";
+    const urlB = "http://127.0.0.1:4173/slow-header?token=stop-header";
+    runtimeMocks.list.mockResolvedValueOnce([page("nav-stop", "Page A", urlA, true)]);
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Page A" });
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    expect(address.value).toBe("127.0.0.1:4173/a?slow-base=two");
+
+    const pendingNav = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReturnValueOnce(pendingNav.promise);
+    fireEvent.focus(address);
+    fireEvent.change(address, { target: { value: urlB } });
+    fireEvent.submit(address.closest("form")!);
+    expect(document.activeElement).not.toBe(address);
+    expect(address.value).toBe(urlB);
+
+    act(() => emitNative({ ...page("nav-stop", "Page A", urlA, true), loading: true }));
+    fireEvent.click(screen.getByRole("button", { name: "停止加载" }));
+    await waitFor(() => expect(runtimeMocks.runAction).toHaveBeenCalledWith("conv-browser", "nav-stop", "stop"));
+    act(() => emitNative({ ...page("nav-stop", "Page A", urlA, true), loading: false }));
+    await act(async () => {
+      pendingNav.reject(new Error("ERR_ABORTED (-3) loading"));
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(address.value).toBe("127.0.0.1:4173/a?slow-base=two");
+    fireEvent.focus(address);
+    expect(address.value).toBe(urlA);
+    fireEvent.blur(address);
+
+    runtimeMocks.runAction.mockClear();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(runtimeMocks.runAction).toHaveBeenCalledExactlyOnceWith("conv-browser", "nav-stop", "reload"));
+    expect(address.value).toBe("127.0.0.1:4173/a?slow-base=two");
+
+    // Partial HTML committed B before Stop must keep B.
+    const committedNav = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReturnValueOnce(committedNav.promise);
+    fireEvent.change(address, { target: { value: urlB } });
+    fireEvent.submit(address.closest("form")!);
+    act(() => emitNative({ ...page("nav-stop", "Slow B", urlB, true), loading: true }));
+    fireEvent.click(screen.getByRole("button", { name: "停止加载" }));
+    act(() => emitNative({ ...page("nav-stop", "Slow B", urlB, true), loading: false }));
+    await act(async () => {
+      committedNav.resolve({ ...page("nav-stop", "Slow B", urlB, true), loading: false });
+      await Promise.resolve();
+    });
+    expect(address.value).toBe("127.0.0.1:4173/slow-header?token=stop-header");
+
+    // Manual edit while loading converts pending navigation into a preserved unsubmitted draft.
+    const manualNav = pending<EmbeddedBrowserState>();
+    runtimeMocks.navigate.mockReturnValueOnce(manualNav.promise);
+    fireEvent.change(address, { target: { value: "http://127.0.0.1:4173/slow-2" } });
+    fireEvent.submit(address.closest("form")!);
+    act(() => emitNative({ ...page("nav-stop", "Slow B", urlB, true), loading: true }));
+    fireEvent.change(address, { target: { value: "https://manual-draft.example/typing" } });
+    fireEvent.click(screen.getByRole("button", { name: "停止加载" }));
+    act(() => emitNative({ ...page("nav-stop", "Slow B", urlB, true), loading: false }));
+    act(() => emitNative({ ...page("nav-stop", "Other owner", "https://evil.example/", true), conversationId: "other-owner" }));
+    await act(async () => {
+      manualNav.reject(new Error("ERR_ABORTED (-3)"));
+      await Promise.resolve();
+    });
+    expect(address.value).toBe("https://manual-draft.example/typing");
+  });
+
+  it("formats unfocused addresses like Codex CQzT.G8 across local hosts, HTTP/HTTPS, file URLs, and toggles showFullUrl", async () => {
+    expect(formatUnfocusedBrowserAddress("http://127.0.0.1:64890/visual/page?owner=address-audit#anchor")).toBe("127.0.0.1:64890/visual/page?owner=address-audit#anchor");
+    expect(formatUnfocusedBrowserAddress("http://localhost:5173/")).toBe("localhost:5173");
+    expect(formatUnfocusedBrowserAddress("http://localhost:5173/?a=1")).toBe("localhost:5173/?a=1");
+    expect(formatUnfocusedBrowserAddress("http://localhost:5173/#h")).toBe("localhost:5173/#h");
+    expect(formatUnfocusedBrowserAddress("https://app.localhost:3000/dashboard?x=1")).toBe("app.localhost:3000/dashboard?x=1");
+    expect(formatUnfocusedBrowserAddress("http://[::1]:8080/api?k=v#anchor")).toBe("[::1]:8080/api?k=v#anchor");
+    expect(formatUnfocusedBrowserAddress("http://0.0.0.0:4173/demo")).toBe("0.0.0.0:4173/demo");
+    expect(formatUnfocusedBrowserAddress("https://www.example.com/docs?q=1#s")).toBe("example.com");
+    expect(formatUnfocusedBrowserAddress("https://docs.example.com:8443/guide")).toBe("docs.example.com:8443");
+    expect(formatUnfocusedBrowserAddress("http://example.com/docs?q=1")).toBe("http://example.com");
+    expect(formatUnfocusedBrowserAddress("file:///Volumes/D/AI%E6%B5%8B%E8%AF%95/page.html")).toBe("/Volumes/D/AI测试/page.html");
+    expect(formatUnfocusedBrowserAddress("not a valid url")).toBe("not a valid url");
+
+    const localUrl = "http://127.0.0.1:64890/visual/page?owner=address-audit#anchor";
+    preferencesMock.current = { showFullUrl: false, localUrlOpenTarget: "in-app-browser", urlOpenTarget: "in-app-browser", annotationScreenshotsMode: "always" };
+    runtimeMocks.list.mockResolvedValueOnce([page("local-addr", "Local visual", localUrl, true)]);
+    const view = render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Local visual" });
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    expect(address.value).toBe("127.0.0.1:64890/visual/page?owner=address-audit#anchor");
+    fireEvent.focus(address);
+    expect(address.value).toBe(localUrl);
+    fireEvent.blur(address);
+    expect(address.value).toBe("127.0.0.1:64890/visual/page?owner=address-audit#anchor");
+
+    preferencesMock.current = { showFullUrl: true, localUrlOpenTarget: "in-app-browser", urlOpenTarget: "in-app-browser", annotationScreenshotsMode: "always" };
+    view.rerender(<BrowserPanel />);
+    expect(address.value).toBe(localUrl);
+
+    preferencesMock.current = { showFullUrl: false, localUrlOpenTarget: "in-app-browser", urlOpenTarget: "in-app-browser", annotationScreenshotsMode: "always" };
+    view.rerender(<BrowserPanel />);
+    expect(address.value).toBe("127.0.0.1:64890/visual/page?owner=address-audit#anchor");
   });
 });

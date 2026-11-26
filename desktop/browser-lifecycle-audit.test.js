@@ -1800,3 +1800,100 @@ test("the actual file chooser binds its original native node and upload consumes
     assert.throws(() => h.manager.captureControlRequest(payload, control), /original file chooser is no longer available/);
   } finally { h.manager.disposeAll(); }
 });
+
+test("runNavigationAction('focus') only focuses an active presented page in a focused window without marking manualNavigation", async () => {
+  const h = browserHarness();
+  h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+  let windowFocused = true;
+  h.ownerWindow.isFocused = () => windowFocused;
+  const pageA = { id: "focus-a", conversation_id: "owner", window_instance_id: "fixture-window" };
+  const pageB = { id: "focus-b", conversation_id: "owner", window_instance_id: "fixture-window" };
+  try {
+    await h.manager.create({ ...pageA, url: "https://a.example/" });
+    await h.manager.create({ ...pageB, url: "https://b.example/" });
+    const viewA = h.views[0];
+    const contentsA = viewA.webContents;
+
+    // Not presented yet (no bounds / not active)
+    assert.equal(h.manager.runNavigationAction({ ...pageA, action: "focus" }, { manualNavigation: true }), false);
+    assert.equal(contentsA.pickerCalls.length, 0);
+
+    h.manager.setBounds({ ...pageA, x: 0, y: 0, width: 400, height: 400 });
+    h.manager.setBounds({ ...pageB, x: 0, y: 0, width: 400, height: 400 });
+    h.manager.activate(pageA.id, "owner", "fixture-window");
+    assert.equal(h.manager.runNavigationAction({ ...pageA, action: "focus" }, { manualNavigation: true }), true);
+    assert.deepEqual(contentsA.pickerCalls, ["focus"]);
+    assert.equal(h.manager.assessNavigationTarget("http://192.168.1.20/", "owner", { manualNavigation: false }).allowed, false);
+
+    // Unfocused host window refuses focus
+    windowFocused = false;
+    assert.equal(h.manager.runNavigationAction({ ...pageA, action: "focus" }, { manualNavigation: true }), false);
+    assert.deepEqual(contentsA.pickerCalls, ["focus"]);
+
+    // Switching active tab to pageB refuses focusing hidden pageA
+    windowFocused = true;
+    h.manager.activate(pageB.id, "owner", "fixture-window");
+    assert.equal(h.manager.runNavigationAction({ ...pageA, action: "focus" }, { manualNavigation: true }), false);
+    assert.deepEqual(contentsA.pickerCalls, ["focus"]);
+
+    // Different owner and closed page reject cleanly
+    assert.throws(() => h.manager.runNavigationAction({ ...pageA, conversation_id: "other", action: "focus" }), /another conversation/);
+    h.manager.close(pageB);
+    assert.throws(() => h.manager.runNavigationAction({ ...pageB, action: "focus" }), /No embedded browser tab/);
+  } finally {
+    h.manager.disposeAll();
+  }
+});
+
+test("runNavigationAction('stop') cancels pending provisional navigation, stops webContents, and emits committed URL", async () => {
+  let releasePending;
+  const h = browserHarness({
+    async showMessageBox() { return { response: 1 }; },
+  }, {
+    async loadURL(contents, url) {
+      if (url.includes("/slow")) {
+        await new Promise((resolve) => { releasePending = resolve; });
+      } else {
+        contents.url = url;
+        contents.mainFrame.url = url;
+      }
+    },
+  });
+  const target = { id: "stop-tab", conversation_id: "owner", window_instance_id: "fixture-window" };
+  try {
+    // Pending initial creation waiting on DNS can be cancelled cleanly by stop
+    const firstPending = h.manager.create({ ...target, url: "https://first.example/" });
+    await h.dnsStarted;
+    assert.equal(h.manager.runNavigationAction({ ...target, action: "stop" }, { manualNavigation: true }), true);
+    h.resolveDns();
+    await assert.rejects(firstPending, /cancelled/);
+
+    // Existing page A navigates to provisional B; stop emits A with loading=false and blocks late DNS completion
+    h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+    await h.manager.create({ ...target, url: "https://a.example/page" });
+    const contents = h.views[0].webContents;
+    let dnsGateResolve;
+    h.manager.init({ lookupHostAddresses: () => new Promise((resolve) => { dnsGateResolve = resolve; }) });
+    const navB = h.manager.navigate({ ...target, url: "https://b.example/slow-dns" });
+    await new Promise(setImmediate);
+    h.events.length = 0;
+    assert.equal(h.manager.runNavigationAction({ ...target, action: "stop" }, { manualNavigation: true }), true);
+    assert.equal(contents.stopCalls, 1);
+    assert.equal(h.events.at(-1)?.type, "updated");
+    assert.equal(h.events.at(-1)?.url, "https://a.example/page");
+    assert.equal(h.events.at(-1)?.loading, false);
+    dnsGateResolve([{ address: "93.184.216.34", family: 4 }]);
+    await assert.rejects(navB, /cancelled/);
+    assert.equal(contents.getURL(), "https://a.example/page");
+
+    // In-flight loadURL can be stopped cleanly too
+    h.manager.init({ lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }] });
+    const navSlow = h.manager.navigate({ ...target, url: "https://b.example/slow" });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(h.manager.runNavigationAction({ ...target, action: "stop" }, { manualNavigation: true }), true);
+    releasePending?.();
+    await assert.rejects(navSlow, /cancelled/);
+  } finally {
+    h.manager.disposeAll();
+  }
+});

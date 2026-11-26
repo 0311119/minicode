@@ -80,6 +80,7 @@ interface BrowserTab {
   title: string;
   url: string;
   draftUrl: string;
+  pendingNavigationUrl?: string;
   loading: boolean;
   canGoBack: boolean;
   canGoForward: boolean;
@@ -214,19 +215,66 @@ function createTabId(): string {
 
 export { normalizeBrowserInput } from "../lib/network-target";
 
-const updateTabFromEvent = (tab: BrowserTab, event: EmbeddedBrowserState): BrowserTab => ({
-  ...tab,
-  title: event.title || tab.title,
-  url: event.url === "about:blank" ? "" : event.url || tab.url,
-  draftUrl: event.url && event.url !== (tab.url || "about:blank")
-    ? event.url === "about:blank" ? "" : event.url
-    : tab.draftUrl,
-  loading: event.loading,
-  canGoBack: event.canGoBack,
-  canGoForward: event.canGoForward,
-  faviconUrl: event.faviconUrl ?? tab.faviconUrl,
-  error: event.type === "error" ? event.error || "页面加载失败。" : undefined,
-});
+const LOCAL_BROWSER_HOSTS = new Set(["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "::1"]);
+
+const isLocalBrowserHostname = (hostname: string): boolean => {
+  const lower = hostname.toLowerCase();
+  return lower.endsWith(".localhost") || LOCAL_BROWSER_HOSTS.has(lower);
+};
+
+export function formatUnfocusedBrowserAddress(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "file:") {
+      let pathname = parsed.pathname;
+      try {
+        pathname = decodeURIComponent(pathname);
+      } catch {
+        // Keep original pathname when percent-encoding is malformed.
+      }
+      const normalizedPath = /^\/[A-Za-z]:\//.test(pathname) ? pathname.slice(1) : pathname;
+      return parsed.host.length === 0 ? normalizedPath : `//${parsed.host}${normalizedPath}`;
+    }
+    if ((parsed.protocol === "http:" || parsed.protocol === "https:") && isLocalBrowserHostname(parsed.hostname)) {
+      const withoutScheme = parsed.toString().replace(/^https?:\/\//i, "");
+      return parsed.pathname === "/" && parsed.search.length === 0 && parsed.hash.length === 0
+        ? withoutScheme.slice(0, -1)
+        : withoutScheme;
+    }
+    if (parsed.protocol === "https:") {
+      return parsed.host.replace(/^www\./i, "");
+    }
+    if (parsed.protocol === "http:") {
+      return `http://${parsed.host}`;
+    }
+  } catch {
+    // Fall through to raw trimmed URL.
+  }
+  return trimmed;
+}
+
+const updateTabFromEvent = (tab: BrowserTab, event: EmbeddedBrowserState): BrowserTab => {
+  const nextUrl = event.url === "about:blank" ? "" : event.url || tab.url;
+  const urlChanged = Boolean(event.url && event.url !== (tab.url || "about:blank"));
+  const settledPendingNavigation = event.type !== "error"
+    && !event.loading
+    && tab.pendingNavigationUrl !== undefined
+    && tab.draftUrl === tab.pendingNavigationUrl;
+  return {
+    ...tab,
+    title: event.title || tab.title,
+    url: nextUrl,
+    draftUrl: urlChanged || settledPendingNavigation ? nextUrl : tab.draftUrl,
+    pendingNavigationUrl: urlChanged || settledPendingNavigation ? undefined : tab.pendingNavigationUrl,
+    loading: event.loading,
+    canGoBack: event.canGoBack,
+    canGoForward: event.canGoForward,
+    faviconUrl: event.faviconUrl ?? tab.faviconUrl,
+    error: event.type === "error" ? event.error || "页面加载失败。" : undefined,
+  };
+};
 
 export interface BrowserPanelHandle {
   activate: (id: string) => void;
@@ -305,6 +353,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const [occludedSnapshot, setOccludedSnapshot] = useState<{ id: string; owner: string; url: string; src: string; height: number; token: { id: string; owner: string; url: string; ready: boolean } } | null>(null);
   const [nativeStageInset, setNativeStageInset] = useState(0);
   const overlaysRef = useRef(new Set<HTMLElement>());
+  const panelRef = useRef<HTMLDivElement>(null);
+  const restoreFocusFrameRef = useRef<number | null>(null);
   const addressRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     const focusAddress = () => {
@@ -409,6 +459,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   }, [activeId]);
 
   useEffect(() => {
+    if (restoreFocusFrameRef.current != null) {
+      window.cancelAnimationFrame(restoreFocusFrameRef.current);
+      restoreFocusFrameRef.current = null;
+    }
     const previousOwner = ownerRef.current;
     if (isDesktop() && previousOwner && previousOwner !== conversationId) {
       for (const id of createdIdsRef.current) {
@@ -748,7 +802,14 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       ? tabsRef.current.find((tab) => !tab.url && !visibleIdsRef.current.has(tab.id))
       : undefined;
     const tab = requestedUrl
-      ? { ...(reusableBlank ?? blankTab()), url: requestedUrl, draftUrl: requestedUrl, loading: true, error: undefined }
+      ? {
+          ...(reusableBlank ?? blankTab()),
+          url: requestedUrl,
+          draftUrl: requestedUrl,
+          pendingNavigationUrl: requestedUrl,
+          loading: true,
+          error: undefined,
+        }
       : blankTab();
     const nextTabs = reusableBlank
       ? tabsRef.current.map((current) => current.id === tab.id ? tab : current)
@@ -862,6 +923,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     ownerGenerationRef.current += 1;
     pageGenerationRef.current += 1;
     inspectorRequestRef.current += 1;
+    if (restoreFocusFrameRef.current != null) {
+      window.cancelAnimationFrame(restoreFocusFrameRef.current);
+      restoreFocusFrameRef.current = null;
+    }
     const owner = ownerRef.current;
     for (const id of createdIdsRef.current) {
       if (owner) {
@@ -886,11 +951,59 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     // crosses the same security boundary exactly once.
     setTabs((current) => current.map((tab) => (
       tab.id === tabId
-        ? { ...tab, draftUrl: target.toString(), loading: true, error: undefined }
+        ? { ...tab, draftUrl: target.toString(), pendingNavigationUrl: target.toString(), loading: true, error: undefined }
         : tab
     )));
     await performNativeNavigation(tabId, target.toString());
   };
+
+  const cancelAddressEditing = useCallback((tabId: string) => {
+    setTabs((current) => current.map((tab) => (
+      tab.id === tabId ? { ...tab, draftUrl: tab.url, pendingNavigationUrl: undefined } : tab
+    )));
+    setAddressFocused(false);
+    if (document.activeElement === addressRef.current) addressRef.current?.blur();
+  }, [setTabs]);
+
+  const restorePageFocus = useCallback((expectedOwner: string, expectedTabId: string) => {
+    if (restoreFocusFrameRef.current != null) {
+      window.cancelAnimationFrame(restoreFocusFrameRef.current);
+      restoreFocusFrameRef.current = null;
+    }
+    const generation = ownerGenerationRef.current;
+    const pageGen = pageGenerationRef.current;
+    restoreFocusFrameRef.current = window.requestAnimationFrame(() => {
+      restoreFocusFrameRef.current = null;
+      const stillActiveTarget = () => ownerRef.current === expectedOwner
+        && ownerGenerationRef.current === generation
+        && pageGenerationRef.current === pageGen
+        && activeIdRef.current === expectedTabId
+        && tabsRef.current.some((tab) => tab.id === expectedTabId)
+        && browserVisibleRef.current
+        && !useAppStore.getState().pendingConversationSwitchId
+        && document.visibilityState !== "hidden";
+      const canClaimFocus = () => !document.activeElement
+        || document.activeElement === document.body
+        || document.activeElement === panelRef.current;
+      if (!stillActiveTarget() || !canClaimFocus()) return;
+      const focusPanelFallback = () => {
+        if (stillActiveTarget() && canClaimFocus()) {
+          panelRef.current?.focus({ preventScroll: true });
+        }
+      };
+      if (createdIdsRef.current.has(expectedTabId) && visibleIdsRef.current.has(expectedTabId)) {
+        void Promise.resolve(embeddedBrowserRunAction(expectedOwner, expectedTabId, "focus"))
+          .then((accepted) => {
+            if (!accepted) focusPanelFallback();
+          })
+          .catch(() => {
+            focusPanelFallback();
+          });
+      } else {
+        focusPanelFallback();
+      }
+    });
+  }, []);
 
   const runNavigationAction = useCallback(async (
     tabId: string,
@@ -907,7 +1020,21 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     try {
       const accepted = await embeddedBrowserRunAction(owner, tabId, action);
       if (!isCurrent()) return;
-      if (accepted) return;
+      if (accepted) {
+        if (action === "stop") {
+          setTabs((current) => current.map((tab) => {
+            if (tab.id !== tabId) return tab;
+            const shouldResetPending = tab.pendingNavigationUrl !== undefined && tab.draftUrl === tab.pendingNavigationUrl;
+            return {
+              ...tab,
+              draftUrl: shouldResetPending ? tab.url : tab.draftUrl,
+              pendingNavigationUrl: shouldResetPending ? undefined : tab.pendingNavigationUrl,
+              loading: false,
+            };
+          }));
+        }
+        return;
+      }
       await reconcileNativeTab(tabId);
       if (!isCurrent()) return;
       setTabs((current) => current.map((tab) => tab.id === tabId
@@ -1274,7 +1401,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   }
 
   return (
-    <div className="mc-browser-panel" onKeyDown={event => {
+    <div ref={panelRef} tabIndex={-1} className="mc-browser-panel" onKeyDown={event => {
       if (!(event.ctrlKey || event.metaKey) || !activeTab.url) return;
         if (matchesShortcut(event.nativeEvent, useAppStore.getState().shortcutBindings.find)) { event.preventDefault(); event.stopPropagation(); window.dispatchEvent(new CustomEvent("browser:find", { detail: activeTab.id })); }
     }}>
@@ -1311,7 +1438,14 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           aria-label={activeTab.loading ? t("停止加载") : t("刷新")}
           title={activeTab.loading ? t("停止加载") : t("刷新")}
           disabled={!activeTab.url && !activeTab.loading}
-          onClick={() => void runNavigationAction(activeTab.id, activeTab.loading ? "stop" : "reload")}
+          onClick={() => {
+            const action = activeTab.loading ? "stop" : "reload";
+            if (action === "stop") {
+              setAddressFocused(false);
+              if (document.activeElement === addressRef.current) addressRef.current?.blur();
+            }
+            void runNavigationAction(activeTab.id, action);
+          }}
         >
           {activeTab.loading ? <X size={16} /> : <RefreshCw size={16} />}
         </button>
@@ -1320,6 +1454,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           className="mc-browser-address"
           onSubmit={(event) => {
             event.preventDefault();
+            setAddressFocused(false);
+            if (document.activeElement === addressRef.current) addressRef.current?.blur();
             void navigate(activeTab.id, activeTab.draftUrl);
           }}
         >
@@ -1328,17 +1464,27 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
             : <Search size={15} className="mc-browser-address-search" aria-hidden="true" />}
           <input
             ref={addressRef}
-            value={!addressFocused && preferences && !preferences.showFullUrl && activeTab.url && activeTab.draftUrl === activeTab.url ? new URL(activeTab.url).host : activeTab.draftUrl}
+            value={!addressFocused && preferences && !preferences.showFullUrl && activeTab.url && activeTab.draftUrl === activeTab.url ? formatUnfocusedBrowserAddress(activeTab.url) : activeTab.draftUrl}
             onChange={(event) => {
               const value = event.target.value;
-              setTabs((current) => current.map((tab) => tab.id === activeTab.id ? { ...tab, draftUrl: value } : tab));
+              setTabs((current) => current.map((tab) => tab.id === activeTab.id ? { ...tab, draftUrl: value, pendingNavigationUrl: undefined } : tab));
             }}
             onFocus={(event) => { setAddressFocused(true); event.currentTarget.value = activeTab.draftUrl; event.currentTarget.select(); }}
             onBlur={() => setAddressFocused(false)}
             placeholder={t("搜索或输入网址")}
             aria-label={t("搜索或输入网址")}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
+              const composing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.keyCode === 229;
+              if (composing) {
+                if (event.key === "Enter") event.preventDefault();
+                else if (event.key === "Escape") event.stopPropagation();
+                return;
+              }
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelAddressEditing(activeTab.id);
+              }
             }}
             spellCheck={false}
           />
@@ -1363,7 +1509,12 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
 
       {moreMenuPosition && <BrowserPageActions position={moreMenuPosition} onClose={() => setMoreMenuPosition(null)} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url}
         viewportEnabled={Boolean(viewport)} onViewportChange={enabled => setViewport(enabled ? { ...DEFAULT_DEVICE_VIEWPORT } : null)} />}
-      <BrowserFindBar key={`find:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} />
+      <BrowserFindBar
+        key={`find:${pageKey}`}
+        conversationId={conversationId}
+        tabId={activeTab.id}
+        onRestorePageFocus={() => restorePageFocus(conversationId, activeTab.id)}
+      />
 
       {settingsOpen && activeTab.url && <BrowserSiteInfo key={`site:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url} onClose={() => setSettingsPage(null)} />}
 

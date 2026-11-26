@@ -8,6 +8,7 @@ import { embeddedBrowserSettings } from "../../test/browser-settings";
 type MenuPageEvent = { id: string; conversationId: string; type: string; findDirection?: "next" | "previous"; zoomFactor?: number };
 
 const native = vi.hoisted(() => ({ pageCommand: vi.fn(async () => ({ requestId: 1, zoomFactor: 1, hostname: "example.com", origin: "https://example.com", secure: true, cookieCount: 2 })),
+  runAction: vi.fn(async () => true),
   getSitePolicy: vi.fn(async () => ({ categories: [], defaults: {}, sites: [], devices: [] })),
   setSettings: vi.fn(async () => ({})), getSettings: vi.fn(async () => embeddedBrowserSettings({ origin: "https://example.com" })), onSettingsChanged: vi.fn(() => () => {}), clearSiteData: vi.fn(async () => true), pageListeners: new Set<(event: MenuPageEvent) => void>() }));
 vi.mock("../desktop/runtime", () => ({ desktop: () => ({ preferences: sidebarWidthHost, embeddedBrowser: native }), onEmbeddedBrowserEvent: (listener: (event: MenuPageEvent) => void) => { native.pageListeners.add(listener); return () => native.pageListeners.delete(listener); }, isDesktop: () => true,
@@ -222,5 +223,100 @@ describe("observed Codex browser menu", () => {
     await screen.findByText("125%");
     await act(async () => finish({ zoomFactor: 3 }));
     expect(screen.getByText("125%")).toBeTruthy();
+  });
+
+  it("routes Enter and Shift+Enter in BrowserFindBar, shields IME Enter/Escape, and selects existing query on refocus", async () => {
+    const outerKeyDown = vi.fn();
+    render(
+      <div onKeyDown={outerKeyDown}>
+        <button type="button">Outside trigger</button>
+        <BrowserFindBar conversationId="owner" tabId="native-page" />
+      </div>,
+    );
+    fireEvent(window, new CustomEvent("browser:find", { detail: "native-page" }));
+    const input = screen.getByRole("textbox", { name: "在页面中查找" }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "needle" } });
+    await waitFor(() => expect(native.pageCommand).toHaveBeenLastCalledWith({
+      id: "native-page", conversationId: "owner", action: "find", text: "needle", findNext: true, forward: true,
+    }));
+
+    native.pageCommand.mockClear();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(native.pageCommand).toHaveBeenCalledTimes(1));
+    expect(native.pageCommand).toHaveBeenLastCalledWith({
+      id: "native-page", conversationId: "owner", action: "find", text: "needle", findNext: false, forward: true,
+    });
+
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    await waitFor(() => expect(native.pageCommand).toHaveBeenCalledTimes(2));
+    expect(native.pageCommand).toHaveBeenLastCalledWith({
+      id: "native-page", conversationId: "owner", action: "find", text: "needle", findNext: false, forward: false,
+    });
+
+    native.pageCommand.mockClear();
+    outerKeyDown.mockClear();
+    input.setSelectionRange(6, 6);
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+    fireEvent.keyDown(input, { key: "Escape", isComposing: true });
+    fireEvent.keyDown(input, { key: "Escape", keyCode: 229 });
+    expect(native.pageCommand).not.toHaveBeenCalled();
+    expect(outerKeyDown).not.toHaveBeenCalled();
+    expect(screen.getByRole("textbox", { name: "在页面中查找" })).toBeTruthy();
+
+    screen.getByRole("button", { name: "Outside trigger" }).focus();
+    fireEvent(window, new CustomEvent("browser:find", { detail: "native-page" }));
+    expect(document.activeElement).toBe(input);
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, 6]);
+
+    input.setSelectionRange(6, 6);
+    act(() => native.pageListeners.forEach(listener => listener({ id: "native-page", conversationId: "owner", type: "find-request" })));
+    expect([input.selectionStart, input.selectionEnd]).toEqual([0, 6]);
+
+    const escapeEvent = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    act(() => {
+      input.dispatchEvent(escapeEvent);
+    });
+    expect(escapeEvent.defaultPrevented).toBe(true);
+    expect(outerKeyDown).not.toHaveBeenCalled();
+    expect(screen.queryByRole("textbox", { name: "在页面中查找" })).toBeNull();
+    expect(native.pageCommand).toHaveBeenLastCalledWith({
+      id: "native-page", conversationId: "owner", action: "find", text: "", findNext: true, forward: true,
+    });
+  });
+
+  it("restores page focus on Escape and close button without refocusing when clearing query text", async () => {
+    const restore = vi.fn();
+    const calls: string[] = [];
+    native.pageCommand.mockImplementation(async (payload: { action?: string; text?: string }) => {
+      calls.push(`pageCommand:${payload.action}:${payload.text ?? ""}`);
+      return { requestId: 1, zoomFactor: 1, hostname: "example.com", origin: "https://example.com", secure: true, cookieCount: 2 };
+    });
+    restore.mockImplementation(() => { calls.push("restore"); });
+
+    const view = render(<BrowserFindBar conversationId="owner" tabId="native-page" onRestorePageFocus={restore} />);
+    fireEvent(window, new CustomEvent("browser:find", { detail: "native-page" }));
+    const input = screen.getByRole("textbox", { name: "在页面中查找" });
+    fireEvent.change(input, { target: { value: "needle" } });
+    fireEvent.change(input, { target: { value: "" } });
+    expect(restore).not.toHaveBeenCalled();
+
+    fireEvent.change(input, { target: { value: "needle" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(restore).toHaveBeenCalledTimes(1);
+    expect(calls.slice(-2)).toEqual(["pageCommand:find:", "restore"]);
+
+    fireEvent(window, new CustomEvent("browser:find", { detail: "native-page" }));
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    expect(restore).toHaveBeenCalledTimes(2);
+    expect(calls.slice(-2)).toEqual(["pageCommand:find:", "restore"]);
+
+    view.rerender(<BrowserFindBar conversationId="owner" tabId="standalone-page" />);
+    fireEvent(window, new CustomEvent("browser:find", { detail: "standalone-page" }));
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "在页面中查找" }), { key: "Escape" });
+    await act(async () => new Promise(resolve => requestAnimationFrame(() => resolve(undefined))));
+    expect(native.runAction).toHaveBeenCalledExactlyOnceWith({
+      id: "standalone-page", conversationId: "owner", action: "focus",
+    });
   });
 });

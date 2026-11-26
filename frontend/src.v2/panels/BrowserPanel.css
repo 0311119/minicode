@@ -11,6 +11,10 @@
   background: var(--surface-base);
 }
 
+.mc-browser-panel:focus {
+  outline: none;
+}
+
 .mc-browser-tabs {
   display: flex;
   min-height: 38px;

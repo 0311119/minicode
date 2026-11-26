@@ -2215,16 +2215,39 @@ async function dispatchControlCommand(payload = {}, control = {}) {
 
 function runNavigationAction(payload = {}, control = {}) {
   const { id, action } = payload;
+  if (action === "stop" && typeof id === "string" && id.trim()) {
+    const owner = conversationIdFrom(payload);
+    requireWindow(payload.window_instance_id);
+    const key = viewKey(payload.window_instance_id, assertViewId(id));
+    if (!views.has(key) && pendingNavigations.has(key)) {
+      const pending = pendingNavigations.get(key);
+      if (pending.conversationId !== owner) throw new Error("Embedded browser tab belongs to another conversation.");
+      pendingNavigations.delete(key);
+      return true;
+    }
+  }
   const entry = selectEntry(id, conversationIdFrom(payload), payload.window_instance_id);
-  if (control.manualNavigation === true) entry.manualNavigation = true;
   const webContents = entry.view.webContents;
+  if (action === "focus") {
+    if (!entry.presented || !entry.window || entry.window.isDestroyed()) return false;
+    if (typeof entry.window.isFocused === "function" && !entry.window.isFocused()) return false;
+    if (activeViewIds.get(entry.windowInstanceId) !== entry.id) return false;
+    webContents.focus();
+    return true;
+  }
+  if (control.manualNavigation === true) entry.manualNavigation = true;
   const history = webContents.navigationHistory;
   entry.visitSource = "other";
   if (action === "back" && history?.canGoBack?.()) history.goBack();
   else if (action === "forward" && history?.canGoForward?.()) history.goForward();
   else if (action === "reload") webContents.reload();
-  else if (action === "stop") webContents.stop();
-  else if (action === "focus") webContents.focus();
+  else if (action === "stop") {
+    if (pendingNavigations.get(entry.key)?.conversationId === entry.conversationId) {
+      pendingNavigations.delete(entry.key);
+    }
+    webContents.stop();
+    if (!webContents.isLoading?.()) emit(entry, "updated");
+  }
   else return false;
   return true;
 }

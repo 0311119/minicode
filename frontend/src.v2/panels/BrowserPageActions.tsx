@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, Cookie, LockKeyhole, Minus, Plus, RotateCcw, Settings2, X } from "../lib/icons";
 import { ContextMenu } from "../components/ContextMenu";
 import { desktop, embeddedBrowserClearSiteData, embeddedBrowserGetSettings, embeddedBrowserSetSettings, onEmbeddedBrowserEvent, onEmbeddedBrowserSettingsChanged, type BrowserSiteCategory, type BrowserSiteDecision, type BrowserSitePolicy } from "../desktop/runtime";
@@ -279,7 +279,19 @@ export function BrowserPageActions({ conversationId, tabId, url, position, onClo
   ]} />;
 }
 
-export function BrowserFindBar({ conversationId, tabId }: { conversationId: string; tabId: string }) {
+const isImeKeyboardEvent = (event: ReactKeyboardEvent<HTMLElement>) => (
+  event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.keyCode === 229
+);
+
+export function BrowserFindBar({
+  conversationId,
+  tabId,
+  onRestorePageFocus,
+}: {
+  conversationId: string;
+  tabId: string;
+  onRestorePageFocus?: () => void;
+}) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const [text, setText] = useState("");
@@ -288,14 +300,27 @@ export function BrowserFindBar({ conversationId, tabId }: { conversationId: stri
   const lastResult = useRef<{ requestId: number; matches: number; activeMatchOrdinal: number }>();
   const input = useRef<HTMLInputElement>(null);
   const findNext = useRef<(forward: boolean) => void>();
+  const fallbackFocusFrame = useRef<number | null>(null);
+  const focusAndSelect = () => {
+    input.current?.focus();
+    input.current?.select();
+  };
   useEffect(() => {
-    const openFind = (event: Event) => { if ((event as CustomEvent).detail === tabId) { setOpen(true); input.current?.focus(); } };
+    const openFind = (event: Event) => {
+      if ((event as CustomEvent).detail === tabId) {
+        setOpen(true);
+        focusAndSelect();
+      }
+    };
     window.addEventListener("browser:find", openFind);
     const unsubscribe = onEmbeddedBrowserEvent(event => {
       if (event.id !== tabId || event.conversationId !== conversationId) return;
       if (event.type === "find-request") {
         if (event.findDirection) findNext.current!(event.findDirection === "next");
-        else { setOpen(true); input.current?.focus(); }
+        else {
+          setOpen(true);
+          focusAndSelect();
+        }
       }
       if (event.type === "print-request") void desktop()!.embeddedBrowser.pageCommand({ id: tabId, conversationId, action: "print" }).catch(error => pushToast(String(error), "error"));
       if (event.type === "find-result" && event.findResult) {
@@ -303,7 +328,14 @@ export function BrowserFindBar({ conversationId, tabId }: { conversationId: stri
         if (event.findResult.requestId === request.current) setResult(event.findResult);
       }
     });
-    return () => { window.removeEventListener("browser:find", openFind); unsubscribe?.(); };
+    return () => {
+      window.removeEventListener("browser:find", openFind);
+      unsubscribe?.();
+      if (fallbackFocusFrame.current != null) {
+        window.cancelAnimationFrame(fallbackFocusFrame.current);
+        fallbackFocusFrame.current = null;
+      }
+    };
   }, [conversationId, tabId]);
   const find = (value: string, next = false, forward = true) => {
     if (!value) { request.current = undefined; setResult({ matches: 0, activeMatchOrdinal: 0 }); }
@@ -315,18 +347,81 @@ export function BrowserFindBar({ conversationId, tabId }: { conversationId: stri
         if (lastResult.current?.requestId === request.current) setResult(lastResult.current!);
       }).catch(error => pushToast(String(error), "error"));
   };
-  findNext.current = forward => { if (text) find(text, true, forward); else setOpen(true); };
-  const close = () => { setOpen(false); find(""); };
+  findNext.current = forward => {
+    if (text) find(text, true, forward);
+    else {
+      setOpen(true);
+      focusAndSelect();
+    }
+  };
+  const close = () => {
+    setOpen(false);
+    find("");
+    if (onRestorePageFocus) {
+      onRestorePageFocus();
+      return;
+    }
+    if (fallbackFocusFrame.current != null) window.cancelAnimationFrame(fallbackFocusFrame.current);
+    const expectedOwner = conversationId;
+    const expectedTabId = tabId;
+    fallbackFocusFrame.current = window.requestAnimationFrame(() => {
+      fallbackFocusFrame.current = null;
+      if (document.activeElement && document.activeElement !== document.body) return;
+      const runAction = desktop()?.embeddedBrowser?.runAction;
+      if (typeof runAction === "function") {
+        void Promise.resolve(runAction({ id: expectedTabId, conversationId: expectedOwner, action: "focus" })).catch(() => {});
+      }
+    });
+  };
   useEffect(() => {
     if (open) {
-      input.current!.focus();
+      focusAndSelect();
       if (text) find(text);
     }
   }, [open]);
   if (!open) return null;
-  return <form className="mc-browser-find" onSubmit={event => { event.preventDefault(); find(text, true); }} onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); close(); } }}>
-    <input ref={input} aria-label={t("在页面中查找")} value={text} onChange={event => { setText(event.target.value); find(event.target.value); }} />
-    <span>{result.activeMatchOrdinal}/{result.matches}</span><button type="button" aria-label={t("上一个匹配项")} onClick={() => find(text, true, false)}><ArrowUp size={14} /></button>
-    <button type="submit" aria-label={t("下一个匹配项")}><ArrowDown size={14} /></button><button type="button" aria-label={t("关闭")} onClick={close}><X size={14} /></button>
-  </form>;
+  return (
+    <form
+      className="mc-browser-find"
+      onSubmit={event => event.preventDefault()}
+      onKeyDown={event => {
+        if (event.key !== "Escape") return;
+        if (isImeKeyboardEvent(event)) {
+          event.stopPropagation();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      }}
+    >
+      <input
+        ref={input}
+        aria-label={t("在页面中查找")}
+        value={text}
+        onFocus={event => event.currentTarget.select()}
+        onChange={event => { setText(event.target.value); find(event.target.value); }}
+        onKeyDown={event => {
+          if ((event.key === "Enter" || event.key === "Escape") && isImeKeyboardEvent(event)) {
+            event.stopPropagation();
+            return;
+          }
+          if (event.key === "Enter") {
+            event.preventDefault();
+            if (text) find(text, true, !event.shiftKey);
+            return;
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            close();
+          }
+        }}
+      />
+      <span>{result.activeMatchOrdinal}/{result.matches}</span>
+      <button type="button" aria-label={t("上一个匹配项")} onClick={() => { if (text) find(text, true, false); }}><ArrowUp size={14} /></button>
+      <button type="button" aria-label={t("下一个匹配项")} onClick={() => { if (text) find(text, true, true); }}><ArrowDown size={14} /></button>
+      <button type="button" aria-label={t("关闭")} onClick={close}><X size={14} /></button>
+    </form>
+  );
 }
