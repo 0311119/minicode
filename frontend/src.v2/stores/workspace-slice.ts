@@ -578,6 +578,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       }
     },
     openEditorFile: (path, label, target) => {
+      if (typeof path !== "string" || !path.trim()) return;
       const current = get();
       if (isDesktop() && shouldOpenWithDefaultApp(path)) {
         void openPath(resolveLocalOpenPath(path, current.workingDirectory));
@@ -585,6 +586,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       }
       set((s) => {
         const normalizedPath = normalizeEditorOpenPath(path, s.workingDirectory);
+        if (!normalizedPath) return {};
         const requestId = uniqueMessageId("open");
         const editorLabel = label ?? normalizedPath.split(/[/\\]/).pop() ?? normalizedPath;
         const editorSlot = s.panelSlots.find((p) => p.kind === "editor");

@@ -92,8 +92,8 @@ const ws = (
   params: Record<string, string | number | boolean | undefined> = {},
   owner?: WorkspaceRequestOwner,
 ): string => {
-  const root = workspaceRoot.trim();
-  if (!root) throw new Error("Workspace folder is missing.");
+  if (!workspaceRoot.trim()) throw new Error("Workspace folder is missing.");
+  const root = workspaceRoot;
   const url = new URL(`${apiBase()}/api/workspace${path.startsWith("/") ? path : `/${path}`}`);
   url.searchParams.set("workspace_root", root);
   for (const [key, value] of Object.entries(params)) {

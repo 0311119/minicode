@@ -3,13 +3,13 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { fsListTree, fsReadFileInfo, fsSearchFiles, isDesktop, registeredSettingsEditorOwner } from "../desktop/runtime";
+import { fsListTree, fsReadFileInfo, fsSearchFiles, isDesktop, registeredSettingsEditorOwner, revealPath } from "../desktop/runtime";
 import { compareWriteWorkspaceFile, listWorkspaceTree, readWorkspaceFile, searchWorkspaceFiles } from "../protocol/workspace";
 import { pushToast } from "../overlays/ToastContainer";
 import { useAppStore } from "../stores";
 import { flushEditorDrafts } from "../stores/editor-drafts";
 import * as workspaceOwnerRuntime from "../protocol/workspace-owner";
-import { clearEditorWorkspaceBufferCacheForTests, editorStateForWorkspace, loadPersistedEditorTabs, persistEditorTabs } from "../stores/shared-helpers";
+import { clearEditorWorkspaceBufferCacheForTests, editorStateForWorkspace, loadEditorViewState, loadPersistedEditorTabs, persistEditorTabs, persistEditorViewState } from "../stores/shared-helpers";
 import { EditorPanel } from "./EditorPanel";
 import type { CodeSelectionRange } from "../stores/types";
 import { defineMiniCodeMonacoTheme } from "./monacoTheme";
@@ -2428,5 +2428,222 @@ describe("EditorPanel", () => {
     });
     await settleEditorTimers();
     expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved user draft");
+  });
+
+  describe("valid filename whitespace identity", () => {
+    const posixRoot = "/owned-ws";
+    const files: Record<string, { content: string; hash: string }> = {
+      "invoice.ts": { content: "SIBLING_KEEP", hash: "hash-sibling" },
+      "invoice.ts ": { content: "SPACED_KEEP", hash: "hash-trailing" },
+      " invoice.ts": { content: "LEADING_KEEP", hash: "hash-leading" },
+      "目录 /发票 .ts ": { content: "UNICODE_SPACED_KEEP", hash: "hash-unicode" },
+    };
+
+    beforeEach(() => {
+      useAppStore.setState({
+        workingDirectory: posixRoot,
+        draft: "editor-path-unsaved-main-draft",
+      });
+      vi.mocked(readWorkspaceFile).mockImplementation(async (path) => {
+        const entry = files[path];
+        if (!entry) throw new Error(`ENOENT: ${path}`);
+        return {
+          path,
+          content: entry.content,
+          content_hash: entry.hash,
+          size_bytes: entry.content.length,
+          read_only: false,
+          session_id: "sess-ws",
+          conversation_id: "conv-ws",
+          path_uri: `file://${posixRoot}/${path.split("/").map(encodeURIComponent).join("/")}`,
+        };
+      });
+      vi.mocked(compareWriteWorkspaceFile).mockImplementation(async (path, expectedHash, content) => {
+        const entry = files[path];
+        if (!entry || expectedHash !== entry.hash) {
+          return { ok: false, conflict: true, actualHash: entry?.hash, message: "conflict" };
+        }
+        return {
+          ok: true,
+          file: {
+            path,
+            content,
+            content_hash: `saved:${path}`,
+            size_bytes: content.length,
+          },
+        };
+      });
+    });
+
+    it("reads, isolates, edits and compare-writes trailing/leading-space and Unicode spaced siblings independently", async () => {
+      const { container } = render(<EditorPanel />);
+
+      act(() => {
+        useAppStore.getState().openEditorFile(`${posixRoot}/invoice.ts`, undefined, { exact: true });
+      });
+      await waitFor(() => expect(useAppStore.getState().editorTabs[0]?.loading).toBe(false));
+      const siblingId = useAppStore.getState().editorTabs[0].id;
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      expect(editor.value).toBe("SIBLING_KEEP");
+      fireEvent.change(editor, { target: { value: "Original unspaced user draft" } });
+
+      act(() => {
+        useAppStore.getState().openEditorFile(`${posixRoot}/invoice.ts `, undefined, { exact: true });
+      });
+      await waitFor(() => expect(useAppStore.getState().editorTabs).toHaveLength(2));
+      await waitFor(() => expect(useAppStore.getState().editorTabs[1]?.loading).toBe(false));
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+        id: siblingId,
+        path: "invoice.ts",
+        content: "Original unspaced user draft",
+        original: "SIBLING_KEEP",
+        contentHash: "hash-sibling",
+      });
+      expect(useAppStore.getState().editorTabs[1]).toMatchObject({
+        path: "invoice.ts ",
+        content: "SPACED_KEEP",
+        original: "SPACED_KEEP",
+        contentHash: "hash-trailing",
+      });
+      expect(useAppStore.getState().editorTabs[1].id).not.toBe(siblingId);
+
+      const spacedEditor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      expect(spacedEditor.getAttribute("data-model-path")).toBe(`file://${posixRoot}/invoice.ts%20`);
+      fireEvent.change(spacedEditor, { target: { value: "New draft intended for spaced" } });
+
+      await act(async () => {
+        window.dispatchEvent(new Event("editor:save"));
+      });
+      await waitFor(() => expect(compareWriteWorkspaceFile).toHaveBeenCalledTimes(1));
+      expect(compareWriteWorkspaceFile).toHaveBeenCalledWith(
+        "invoice.ts ",
+        "hash-trailing",
+        "New draft intended for spaced",
+        posixRoot,
+        expect.objectContaining({ path_uri: `file://${posixRoot}/invoice.ts%20` }),
+      );
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+        id: siblingId,
+        path: "invoice.ts",
+        content: "Original unspaced user draft",
+        original: "SIBLING_KEEP",
+      });
+      expect(useAppStore.getState().editorTabs[1]).toMatchObject({
+        path: "invoice.ts ",
+        original: "New draft intended for spaced",
+        contentHash: "saved:invoice.ts ",
+      });
+
+      act(() => {
+        useAppStore.getState().openEditorFile(" invoice.ts", undefined, { exact: true });
+        useAppStore.getState().openEditorFile(`${posixRoot}/目录 /发票 .ts `, undefined, { exact: true });
+      });
+      await waitFor(() => expect(useAppStore.getState().editorTabs).toHaveLength(4));
+      await waitFor(() => expect(useAppStore.getState().editorTabs.every((t) => !t.loading)).toBe(true));
+      expect(readWorkspaceFile).toHaveBeenCalledWith(" invoice.ts", posixRoot, undefined, undefined);
+      expect(readWorkspaceFile).toHaveBeenCalledWith("目录 /发票 .ts ", posixRoot, undefined, undefined);
+      expect(useAppStore.getState().editorTabs.map((t) => t.path)).toEqual([
+        "invoice.ts",
+        "invoice.ts ",
+        " invoice.ts",
+        "目录 /发票 .ts ",
+      ]);
+      expect(useAppStore.getState().editorTabs[2].content).toBe("LEADING_KEEP");
+      expect(useAppStore.getState().editorTabs[3].content).toBe("UNICODE_SPACED_KEEP");
+
+      // Context menu Copy path & Reveal in explorer preserve exact spaced paths.
+      const writeText = vi.fn(async () => {});
+      Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+      vi.mocked(isDesktop).mockReturnValue(true);
+      const spacedTabNode = container.querySelector('.editor-tab[title="invoice.ts "]')!;
+      fireEvent.contextMenu(spacedTabNode);
+      fireEvent.click(screen.getByRole("menuitem", { name: "复制文件路径" }));
+      expect(writeText).toHaveBeenCalledWith(`${posixRoot}/invoice.ts `);
+      fireEvent.contextMenu(spacedTabNode);
+      fireEvent.click(screen.getByRole("menuitem", { name: "在文件管理器中显示" }));
+      expect(revealPath).toHaveBeenCalledWith(`${posixRoot}/invoice.ts `);
+      expect(useAppStore.getState().draft).toBe("editor-path-unsaved-main-draft");
+    });
+
+    it("preserves cold recovery, reading state, watch events, rename re-basing, and rejects empty/whitespace-only paths", async () => {
+      const siblingView = { kind: "code" as const, state: { selection: { startLineNumber: 1, startColumn: 2, endLineNumber: 1, endColumn: 5 }, scrollTop: 12 } };
+      const spacedView = { kind: "code" as const, state: { selection: { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 4 }, scrollTop: 88 } };
+      persistEditorViewState(posixRoot, "invoice.ts", siblingView);
+      persistEditorViewState(posixRoot, "invoice.ts ", spacedView);
+      expect(loadEditorViewState(posixRoot, "invoice.ts")).toEqual(siblingView);
+      expect(loadEditorViewState(posixRoot, "invoice.ts ")).toEqual(spacedView);
+
+      const panel = render(<EditorPanel />);
+      act(() => {
+        useAppStore.getState().openEditorFile(`${posixRoot}/invoice.ts`, undefined, { exact: true });
+        useAppStore.getState().openEditorFile(`${posixRoot}/invoice.ts `, undefined, { exact: true });
+      });
+      await waitFor(() => expect(useAppStore.getState().editorTabs).toHaveLength(2));
+      await waitFor(() => expect(useAppStore.getState().editorTabs.every((t) => !t.loading)).toBe(true));
+
+      act(() => {
+        useAppStore.getState().updateTabContent("invoice.ts", "unspaced-draft");
+        useAppStore.getState().updateTabContent("invoice.ts ", "spaced-draft");
+      });
+      panel.unmount();
+      await flushEditorDrafts();
+      clearEditorWorkspaceBufferCacheForTests();
+
+      const restored = loadPersistedEditorTabs(posixRoot);
+      expect(restored.map((t) => [t.path, t.content])).toEqual([
+        ["invoice.ts", "unspaced-draft"],
+        ["invoice.ts ", "spaced-draft"],
+      ]);
+
+      // Empty and whitespace-only paths are explicitly rejected.
+      useAppStore.setState({ editorTabs: restored, activeTabPath: "invoice.ts ", editorOpenRequests: [] });
+      const readCountBefore = vi.mocked(readWorkspaceFile).mock.calls.length;
+      act(() => {
+        useAppStore.getState().openEditorFile("", undefined, { exact: true });
+        useAppStore.getState().openEditorFile("   ", undefined, { exact: true });
+        useAppStore.getState().openEditorTab("   ");
+      });
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorOpenRequests).toHaveLength(0);
+      expect(useAppStore.getState().editorTabs).toHaveLength(2);
+      expect(vi.mocked(readWorkspaceFile).mock.calls.length).toBe(readCountBefore);
+
+      // File-change events target only the matching spaced file.
+      vi.mocked(readWorkspaceFile).mockClear();
+      files["invoice.ts "] = { content: "SPACED_UPDATED_ON_DISK", hash: "hash-trailing-v2" };
+      render(<EditorPanel />);
+      act(() => {
+        useAppStore.setState((state) => ({
+          fileChanges: [{
+            sequence: 1,
+            path: `${posixRoot}/invoice.ts `,
+            workspaceRoot: posixRoot,
+            event: "modify",
+          }],
+          editorTabs: state.editorTabs,
+        }));
+      });
+      await waitFor(() => expect(useAppStore.getState().editorTabs[1].externalChanged).toBe(true));
+      expect(useAppStore.getState().editorTabs[0].externalChanged).toBe(false);
+
+      // Rename updates only the exact spaced tab and its path_uri.
+      act(() => {
+        useAppStore.getState().renameEditorPath(
+          "invoice.ts ",
+          "renamed .ts ",
+          posixRoot,
+          { session_id: "sess-ws", conversation_id: "conv-ws", path_uri: `file://${posixRoot}/renamed%20.ts%20` },
+        );
+      });
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+        path: "invoice.ts",
+        workspaceOwner: expect.objectContaining({ path_uri: `file://${posixRoot}/invoice.ts` }),
+      });
+      expect(useAppStore.getState().editorTabs[1]).toMatchObject({
+        path: "renamed .ts ",
+        workspaceOwner: expect.objectContaining({ path_uri: `file://${posixRoot}/renamed%20.ts%20` }),
+      });
+      await settleEditorTimers();
+    });
   });
 });

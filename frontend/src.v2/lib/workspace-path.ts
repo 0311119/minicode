@@ -4,11 +4,9 @@
  * by the comparison helpers below.
  */
 export const normalizeWorkspacePath = (value: unknown): string => {
-  if (typeof value !== "string") return "";
-  const raw = value.trim();
-  if (!raw) return "";
+  if (typeof value !== "string" || !value.trim()) return "";
 
-  const slashed = raw.replace(/\\/g, "/");
+  const slashed = value.replace(/\\/g, "/");
   // Keep a UNC prefix distinct from a POSIX root while collapsing repeated
   // separators and lexical aliases.  Besides avoiding duplicate UI identity,
   // resolving `.` and `..` here prevents prefix checks from treating

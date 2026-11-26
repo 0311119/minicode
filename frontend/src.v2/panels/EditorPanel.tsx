@@ -258,9 +258,9 @@ const resolveWorkspaceAsset = (src: string, ownerPath: string, workingDirectory:
 };
 
 const resolveDesktopFsPath = (path: string, workingDirectory: string): string => {
-  const trimmed = path.trim();
-  if (!trimmed || isAbsoluteLocalPath(trimmed) || !workingDirectory.trim()) return trimmed;
-  return normalizeWorkspacePath(`${workingDirectory}/${trimmed}`);
+  if (!path.trim()) return "";
+  if (isAbsoluteLocalPath(path) || !workingDirectory.trim()) return normalizeWorkspacePath(path);
+  return normalizeWorkspacePath(`${workingDirectory}/${path}`);
 };
 
 interface FileSnapshot {

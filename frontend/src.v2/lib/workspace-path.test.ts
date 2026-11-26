@@ -58,4 +58,24 @@ describe("workspace path comparisons", () => {
   it("keeps POSIX file identities case-sensitive even with a workspace root", () => {
     expect(workspaceFilePathsEqual("src/App.ts", "src/app.ts", "/tmp/project")).toBe(false);
   });
+
+  it("preserves valid leading and trailing spaces in POSIX/Unicode paths and Windows-like filenames while rejecting blank paths", () => {
+    expect(normalizeWorkspacePath("/tmp/ws/invoice.ts ")).toBe("/tmp/ws/invoice.ts ");
+    expect(normalizeWorkspacePath(" invoice.ts")).toBe(" invoice.ts");
+    expect(normalizeWorkspacePath("/tmp/ws/目录 /发票 .ts ")).toBe("/tmp/ws/目录 /发票 .ts ");
+    expect(normalizeWorkspacePath("C:\\Projects\\Demo\\invoice.ts ")).toBe("C:/Projects/Demo/invoice.ts ");
+    expect(normalizeWorkspacePath("")).toBe("");
+    expect(normalizeWorkspacePath("   ")).toBe("");
+    expect(normalizeWorkspacePath("\t\n")).toBe("");
+
+    expect(workspacePathComparisonKey("/tmp/ws/invoice.ts")).toBe("/tmp/ws/invoice.ts");
+    expect(workspacePathComparisonKey("/tmp/ws/invoice.ts ")).toBe("/tmp/ws/invoice.ts ");
+    expect(workspacePathComparisonKey("/tmp/ws/ invoice.ts")).toBe("/tmp/ws/ invoice.ts");
+    expect(workspacePathsEqual("/tmp/ws/invoice.ts", "/tmp/ws/invoice.ts ")).toBe(false);
+    expect(workspaceFilePathsEqual("invoice.ts", "invoice.ts ", "/tmp/ws")).toBe(false);
+    expect(workspaceFilePathsEqual(" invoice.ts", "/tmp/ws/ invoice.ts", "/tmp/ws")).toBe(true);
+    expect(workspaceFilePathsEqual("invoice.ts ", "/tmp/ws/invoice.ts ", "/tmp/ws")).toBe(true);
+    expect(workspaceFilePathsEqual("SRC/App.ts ", "C:\\Projects\\Demo\\src\\app.ts ", "C:/Projects/Demo")).toBe(true);
+    expect(workspacePathWithin("/tmp/ws/目录 /发票 .ts ", "/tmp/ws")).toBe(true);
+  });
 });

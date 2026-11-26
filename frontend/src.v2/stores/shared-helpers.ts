@@ -1057,8 +1057,8 @@ const sameToolCallRecord = (
 };
 
 export const requestWorkspaceTrust = (targetWorkspace: string): void => {
-  const target = targetWorkspace.trim();
-  if (!target) return;
+  if (!targetWorkspace.trim()) return;
+  const target = targetWorkspace;
   const rt = desktop();
   if (!rt?.trustWorkspace) return;
   void rt.trustWorkspace(target).then((trusted) => {

@@ -113,6 +113,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
     openEditorTab: (path, { activate = true, preview = false, workspaceOwner, retryOnError = false } = {}) =>
       set((s) => {
         const normalizedPath = normalizeEditorPath(path, s.workingDirectory);
+        if (!normalizedPath) return {};
         const existing = s.editorTabs.find((t) => editorPathsEqual(t.path, normalizedPath, s.workingDirectory));
         const selection = activate ? {
           activeTabPath: existing?.path ?? normalizedPath,
