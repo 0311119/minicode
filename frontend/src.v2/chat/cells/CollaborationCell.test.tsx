@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Profiler } from "react";
 import { CollaborationCell } from "./CollaborationCell";
+import { TranscriptSearchContext } from "../TranscriptSearchContext";
 import { useAppStore } from "../../stores";
 import type { CollaborationCellState } from "./cellTypes";
 
@@ -382,5 +383,58 @@ describe("CollaborationCell agent navigation", () => {
     expect(css).toContain("border-radius: calc(0.25rem * 1.25)");
     expect(css).toContain("outline: 2px solid var(--focus-ring)");
     expect(css).toContain("outline-offset: 0");
+  });
+
+  it("temporarily opens error details during transcript search without overwriting manual disclosure preference", () => {
+    const failedCell: CollaborationCellState = {
+      ...cell,
+      action: "delegated",
+      status: "failed",
+      error: "启动失败详细信息",
+    };
+
+    const view = render(
+      <TranscriptSearchContext.Provider value={false}>
+        <CollaborationCell cell={failedCell} conversationId="collaboration-owner" />
+      </TranscriptSearchContext.Provider>,
+    );
+    const details = () => view.container.querySelector("details") as HTMLDetailsElement;
+    expect(details().open).toBe(false);
+
+    // Entering search reveals the error details automatically.
+    view.rerender(
+      <TranscriptSearchContext.Provider value={true}>
+        <CollaborationCell cell={failedCell} conversationId="collaboration-owner" />
+      </TranscriptSearchContext.Provider>,
+    );
+    expect(details().open).toBe(true);
+
+    // Manual collapse during search works for that search session without losing pre-search preference.
+    fireEvent.click(screen.getByText("启动子智能体"));
+    expect(details().open).toBe(false);
+
+    // Exiting search restores pre-search collapsed state.
+    view.rerender(
+      <TranscriptSearchContext.Provider value={false}>
+        <CollaborationCell cell={failedCell} conversationId="collaboration-owner" />
+      </TranscriptSearchContext.Provider>,
+    );
+    expect(details().open).toBe(false);
+
+    // Re-entering search opens again, and non-search manual toggle stays durable after search ends.
+    fireEvent.click(screen.getByText("启动子智能体"));
+    expect(details().open).toBe(true);
+    view.rerender(
+      <TranscriptSearchContext.Provider value={true}>
+        <CollaborationCell cell={failedCell} conversationId="collaboration-owner" />
+      </TranscriptSearchContext.Provider>,
+    );
+    expect(details().open).toBe(true);
+    view.rerender(
+      <TranscriptSearchContext.Provider value={false}>
+        <CollaborationCell cell={failedCell} conversationId="collaboration-owner" />
+      </TranscriptSearchContext.Provider>,
+    );
+    expect(details().open).toBe(true);
   });
 });

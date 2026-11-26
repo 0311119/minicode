@@ -7,6 +7,7 @@ import { MessageList } from "./MessageList";
 import { useAppStore } from "../stores";
 import type { ChatMessage } from "../stores/types";
 import { ExecCell } from "./cells/ExecCell";
+import { CollaborationCell } from "./cells/CollaborationCell";
 import { TranscriptSearchContext } from "./TranscriptSearchContext";
 import * as historyPagination from "./historyPagination";
 
@@ -236,6 +237,66 @@ describe("loaded transcript search", () => {
     expect(view.getByText("1/2")).toBeTruthy();
     expect(scrolling).toHaveBeenLastCalledWith({ block: "center", inline: "nearest", behavior: "instant" });
     expect(document.activeElement).toBe(input);
+  });
+
+  it("reveals closed CollaborationCell error details and native <details> during search and restores them afterward", async () => {
+    const containerRef = createRef<HTMLDivElement>();
+    const errorCell = {
+      kind: "collaboration" as const,
+      id: "collab-err",
+      action: "delegated" as const,
+      status: "failed" as const,
+      error: "hidden-collab-needle",
+      entries: [{ agentId: "worker-1", agentLabel: "Worker One", agentStartedAt: 1 }],
+      collapsed: true,
+      createdAt: 1,
+    };
+
+    const view = render(
+      <TranscriptSearchContext.Provider value={true}>
+        <ChatSearch containerRef={containerRef} onClose={() => {}} />
+        <main ref={containerRef}>
+          <p>outside hidden-collab-needle</p>
+          <CollaborationCell cell={errorCell} conversationId="A" />
+          <details data-testid="native-detail">
+            <summary>原生折叠块</summary>
+            <div>native-detail-needle</div>
+          </details>
+        </main>
+      </TranscriptSearchContext.Provider>,
+    );
+
+    const collabDetails = view.container.querySelector(".collaboration-delegated-error") as HTMLDetailsElement;
+    const nativeDetails = view.getByTestId("native-detail") as HTMLDetailsElement;
+    expect(collabDetails.open).toBe(true);
+    expect(nativeDetails.open).toBe(false);
+
+    const input = view.getByLabelText("搜索对话内容");
+    fireEvent.change(input, { target: { value: "hidden-collab-needle" } });
+    expect(view.getByText("1/2")).toBeTruthy();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(view.getByText("2/2")).toBeTruthy();
+    expect(window.getSelection()?.toString()).toBe("hidden-collab-needle");
+    expect(collabDetails.contains(window.getSelection()!.getRangeAt(0).startContainer)).toBe(true);
+
+    // Selecting a hit inside an ordinary closed <details> opens it cleanly, and clearing restores it.
+    fireEvent.change(input, { target: { value: "native-detail-needle" } });
+    expect(view.getByText("1/1")).toBeTruthy();
+    expect(nativeDetails.open).toBe(true);
+    expect(window.getSelection()?.toString()).toBe("native-detail-needle");
+
+    fireEvent.change(input, { target: { value: "" } });
+    expect(nativeDetails.open).toBe(false);
+
+    // Exiting TranscriptSearchContext restores the pre-search closed preference on CollaborationCell.
+    view.rerender(
+      <TranscriptSearchContext.Provider value={false}>
+        <main ref={containerRef}>
+          <CollaborationCell cell={errorCell} conversationId="A" />
+        </main>
+      </TranscriptSearchContext.Provider>,
+    );
+    expect(view.container.querySelector<HTMLDetailsElement>(".collaboration-delegated-error")?.open).toBe(false);
   });
 
 });

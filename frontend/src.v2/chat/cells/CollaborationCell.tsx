@@ -1,10 +1,11 @@
-import { memo, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { MessageCircle } from "../../lib/icons";
 import { useShallow } from "zustand/react/shallow";
 import { AgentAvatar } from "../../components/AgentAvatar";
 import { agentsForReferences, projectAgentViews } from "../../lib/agent-view-model";
 import { collaborationAgentDisplayName } from "./collaborationAgentDisplayName";
 import type { CollaborationCellState } from "./cellTypes";
+import { useTranscriptSearch } from "../TranscriptSearchContext";
 import { useAppStore } from "../../stores";
 import "./cells.css";
 import "./CollaborationCell.css";
@@ -26,6 +27,13 @@ export const CollaborationCell = memo(function CollaborationCell({
     return source ? agentsForReferences(source, agentIds) : [];
   }));
   const activeConversationId = useAppStore((state) => state.conversationId);
+  const searchActive = useTranscriptSearch();
+  const [manualErrorOpen, setManualErrorOpen] = useState(false);
+  const [searchErrorOverride, setSearchErrorOverride] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (!searchActive) setSearchErrorOverride(null);
+  }, [searchActive]);
+  const errorOpen = searchActive ? (searchErrorOverride ?? true) : manualErrorOpen;
   const views = useMemo(() => projectAgentViews(agents), [agents]);
   const agentFor = (id: string) => {
     const exact = views.find((agent) => agent.id === id || agent.identityKey === id);
@@ -87,8 +95,16 @@ export const CollaborationCell = memo(function CollaborationCell({
           </span>
         </div>;
       })}
-      {cell.error && <details className="collaboration-delegated-error">
-        <summary>{cell.action === "delegated" ? "启动子智能体" : cell.action === "sent_message" ? "发送消息" : "停止子智能体"}</summary>
+      {cell.error && <details className="collaboration-delegated-error" open={errorOpen}>
+        <summary
+          onClick={(event) => {
+            event.preventDefault();
+            if (searchActive) setSearchErrorOverride(!errorOpen);
+            else setManualErrorOpen((open) => !open);
+          }}
+        >
+          {cell.action === "delegated" ? "启动子智能体" : cell.action === "sent_message" ? "发送消息" : "停止子智能体"}
+        </summary>
         <div role="alert">{cell.error}</div>
       </details>}
     </div>;

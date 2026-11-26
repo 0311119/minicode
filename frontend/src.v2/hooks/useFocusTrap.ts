@@ -13,6 +13,19 @@ const FOCUSABLE_SELECTOR = [
 const activeFocusTraps: HTMLElement[] = [];
 let bodyOverflowBeforeTraps = '';
 
+export function hasActiveFocusTrap(): boolean {
+  return activeFocusTraps.length > 0;
+}
+
+function isElementHiddenForFocus(element: HTMLElement): boolean {
+  if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return true;
+  for (let node: HTMLElement | null = element; node; node = node.parentElement) {
+    const style = getComputedStyle(node);
+    if (style.display === 'none' || style.visibility === 'hidden') return true;
+  }
+  return false;
+}
+
 function focusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((element) => {
     if (element.tabIndex < 0 || element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
@@ -26,7 +39,7 @@ function focusableElements(container: HTMLElement): HTMLElement[] {
 }
 
 function restoreFocus(target: HTMLElement | null | undefined): boolean {
-  if (!target || !document.body.contains(target)) return false;
+  if (!target || !document.body.contains(target) || isElementHiddenForFocus(target)) return false;
 
   const existingTabIndex = target.getAttribute('tabindex');
   if (target.tabIndex < 0) {

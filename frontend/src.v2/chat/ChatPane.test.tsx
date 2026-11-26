@@ -1,17 +1,30 @@
 /* @vitest-environment jsdom */
 
+import { useRef, useState } from "react";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatPane } from "./ChatPane";
 import { useAppStore } from "../stores";
+import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 
-const { messageRenders, summaryRenders } = vi.hoisted(() => ({ messageRenders: vi.fn(), summaryRenders: vi.fn() }));
-vi.mock("./MessageList", () => ({ MessageList: () => { messageRenders(); return <div>messages</div>; } }));
+const { messageRenders, summaryRenders, messageFixture } = vi.hoisted(() => ({
+  messageRenders: vi.fn(),
+  summaryRenders: vi.fn(),
+  messageFixture: { extra: null as (() => JSX.Element) | null },
+}));
+vi.mock("./MessageList", () => ({
+  MessageList: () => {
+    messageRenders();
+    const Extra = messageFixture.extra;
+    return <div>messages{Extra ? <Extra /> : null}</div>;
+  },
+}));
 vi.mock("../composer/Composer", () => ({ Composer: () => <textarea aria-label="composer" /> }));
 vi.mock("./ChatContextCard", () => ({ ChatContextCard: ({ displayMode }: { displayMode: string }) => { summaryRenders(displayMode); return <aside>context</aside>; } }));
 
 describe("ChatPane search shortcuts", () => {
   beforeEach(() => {
+    messageFixture.extra = null;
     useAppStore.setState({
       conversationId: "conv-chat-pane",
       pendingConversationSwitchId: null,
@@ -19,10 +32,12 @@ describe("ChatPane search shortcuts", () => {
       messages: [],
       appMode: "cowork",
       panelSlots: [{ id: "main-chat", kind: "chat", focused: true }],
+      contextCardPinned: false,
+      contextCardCollapsed: true,
     });
   });
 
-  afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+  afterEach(() => { messageFixture.extra = null; cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
   it("updates only the summary at layout breakpoints while a sidebar animates", () => {
     let resized: ResizeObserverCallback;
@@ -216,5 +231,130 @@ describe("ChatPane search shortcuts", () => {
     expect(container.querySelector('canvas[data-variant="field"]')).toBeNull();
     expect(addListenerSpy.mock.calls.filter(([type]) => type === "pointermove")).toHaveLength(0);
     expect(rafSpy).not.toHaveBeenCalled();
+  });
+
+  it("ignores hidden zero-width ResizeObserver reports so returning from Settings preserves pinned summary state", () => {
+    let resized: ResizeObserverCallback;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1448);
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) { resized = callback; }
+      observe() {}
+      disconnect() {}
+    });
+
+    useAppStore.setState({ contextCardPinned: true, contextCardCollapsed: false });
+    render(<ChatPane />);
+    expect(summaryRenders).toHaveBeenLastCalledWith("shift");
+    expect(useAppStore.getState().contextCardCollapsed).toBe(false);
+
+    // Opening Settings hides the workbench pane with display:none -> ResizeObserver reports width 0.
+    act(() => resized([{ contentRect: { width: 0 } } as ResizeObserverEntry], {} as ResizeObserver));
+    expect(useAppStore.getState().contextCardCollapsed).toBe(false);
+    expect(summaryRenders).toHaveBeenLastCalledWith("shift");
+
+    // Returning at the original wide viewport preserves the pinned expanded summary.
+    act(() => resized([{ contentRect: { width: 1448 } } as ResizeObserverEntry], {} as ResizeObserver));
+    expect(useAppStore.getState().contextCardCollapsed).toBe(false);
+    expect(summaryRenders).toHaveBeenLastCalledWith("shift");
+
+    // Returning at a narrow overlay viewport still collapses the floating popover.
+    act(() => resized([{ contentRect: { width: 0 } } as ResizeObserverEntry], {} as ResizeObserver));
+    act(() => resized([{ contentRect: { width: 900 } } as ResizeObserverEntry], {} as ResizeObserver));
+    expect(useAppStore.getState().contextCardCollapsed).toBe(true);
+    expect(summaryRenders).toHaveBeenLastCalledWith("overlay");
+
+    // Visible narrow resize also collapses; manually collapsed wide summary stays collapsed across hide/show.
+    act(() => {
+      useAppStore.setState({ contextCardCollapsed: false });
+      resized([{ contentRect: { width: 1448 } } as ResizeObserverEntry], {} as ResizeObserver);
+    });
+    expect(useAppStore.getState().contextCardCollapsed).toBe(false);
+    act(() => resized([{ contentRect: { width: 900 } } as ResizeObserverEntry], {} as ResizeObserver));
+    expect(useAppStore.getState().contextCardCollapsed).toBe(true);
+
+    act(() => resized([{ contentRect: { width: 1448 } } as ResizeObserverEntry], {} as ResizeObserver));
+    expect(useAppStore.getState().contextCardCollapsed).toBe(true);
+    act(() => resized([{ contentRect: { width: 0 } } as ResizeObserverEntry], {} as ResizeObserver));
+    act(() => resized([{ contentRect: { width: 1448 } } as ResizeObserverEntry], {} as ResizeObserver));
+    expect(useAppStore.getState().contextCardCollapsed).toBe(true);
+  });
+
+  it("ignores Escape and Enter during IME composition across both ChatPane and ChatSearch", () => {
+    messageFixture.extra = () => <><p>中文第一项</p><p>中文第二项</p></>;
+    const { container } = render(<ChatPane />);
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const searchInput = screen.getByLabelText("搜索对话内容") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "中文" } });
+    expect(screen.getByText("1/2")).toBeTruthy();
+
+    fireEvent.compositionStart(searchInput);
+    const imeEsc = new KeyboardEvent("keydown", { key: "Escape", isComposing: true, keyCode: 229, bubbles: true, cancelable: true });
+    const imeEnter = new KeyboardEvent("keydown", { key: "Enter", isComposing: true, keyCode: 229, bubbles: true, cancelable: true });
+    searchInput.dispatchEvent(imeEsc);
+    searchInput.dispatchEvent(imeEnter);
+
+    expect(imeEsc.defaultPrevented).toBe(false);
+    expect(imeEnter.defaultPrevented).toBe(false);
+    expect(screen.getByLabelText("搜索对话内容")).toBe(searchInput);
+    expect(searchInput.value).toBe("中文");
+    expect(screen.getByText("1/2")).toBeTruthy();
+    expect(container.querySelector(".chat-pane")?.getAttribute("data-search-active")).toBe("true");
+
+    fireEvent.compositionEnd(searchInput);
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    expect(screen.getByText("2/2")).toBeTruthy();
+
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(screen.queryByLabelText("搜索对话内容")).toBeNull();
+  });
+
+  it("closes only the topmost modal dialog on first Escape while preserving chat search state, then closes search on second Escape", () => {
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+    const RawDialogHarness = () => {
+      const [open, setOpen] = useState(false);
+      const triggerRef = useRef<HTMLButtonElement>(null);
+      const Modal = () => {
+        const dialogRef = useFocusTrap(true, triggerRef);
+        useEscapeKey(() => setOpen(false), true, dialogRef);
+        return (
+          <div ref={dialogRef} role="dialog" aria-modal="true" aria-label="原始工具输出" tabIndex={-1}>
+            <button type="button" onClick={() => setOpen(false)}>关闭对话框</button>
+          </div>
+        );
+      };
+      return (
+        <>
+          <p>raw-output-needle</p>
+          <button ref={triggerRef} type="button" onClick={() => setOpen(true)}>显示原始工具调用输出</button>
+          {open && <Modal />}
+        </>
+      );
+    };
+    messageFixture.extra = () => <RawDialogHarness />;
+
+    render(<ChatPane />);
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const searchInput = screen.getByLabelText("搜索对话内容") as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "raw-output-needle" } });
+    expect(screen.getByText("1/1")).toBeTruthy();
+
+    const rawTrigger = screen.getByRole("button", { name: "显示原始工具调用输出" });
+    rawTrigger.focus();
+    fireEvent.click(rawTrigger);
+    expect(screen.getByRole("dialog", { name: "原始工具输出" })).toBeTruthy();
+
+    // First Escape closes only the topmost dialog, keeps focus on trigger, and preserves search query & match.
+    const closeBtn = screen.getByRole("button", { name: "关闭对话框" });
+    closeBtn.focus();
+    fireEvent.keyDown(closeBtn, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "原始工具输出" })).toBeNull();
+    expect(document.activeElement).toBe(rawTrigger);
+    expect((screen.getByLabelText("搜索对话内容") as HTMLInputElement).value).toBe("raw-output-needle");
+    expect(screen.getByText("1/1")).toBeTruthy();
+
+    // Second Escape from the search layer closes the search bar.
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByLabelText("搜索对话内容")).toBeNull();
   });
 });

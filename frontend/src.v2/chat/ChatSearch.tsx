@@ -56,9 +56,10 @@ interface SearchMatch {
 interface ChatSearchProps {
   onClose: () => void;
   containerRef: React.RefObject<HTMLElement>;
+  onCompositionChange?: (composing: boolean) => void;
 }
 
-export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
+export function ChatSearch({ onClose, containerRef, onCompositionChange }: ChatSearchProps) {
   const { t: tr } = useI18n();
   const conversationId = useAppStore((state) => state.conversationId);
   const historyPage = useAppStore((state) => conversationId ? state.conversationHistoryPages[conversationId] : undefined);
@@ -70,21 +71,41 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
   const inputRef = useRef<HTMLInputElement>(null);
   const matchesRef = useRef<SearchMatch[]>([]);
   const currentIndexRef = useRef(0);
+  const composingRef = useRef(false);
+  const temporarilyOpenedDetailsRef = useRef<Set<HTMLDetailsElement>>(new Set());
+
+  const restoreOpenedDetails = useCallback(() => {
+    for (const detail of temporarilyOpenedDetailsRef.current) {
+      if (detail.isConnected) detail.open = false;
+    }
+    temporarilyOpenedDetailsRef.current.clear();
+  }, []);
 
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
 
-  // Clear browser selection on unmount
+  // Clear browser selection and restore any transiently opened <details> on unmount.
   useEffect(() => {
     return () => {
+      onCompositionChange?.(false);
+      restoreOpenedDetails();
       window.getSelection()?.removeAllRanges();
     };
-  }, []);
+  }, [onCompositionChange, restoreOpenedDetails]);
 
   const selectMatch = useCallback((index: number, scroll = true) => {
     const match = matchesRef.current[index];
     if (!match) return;
+    // Expand any closed ancestor <details> containing this hit so selection and scroll are visible.
+    let node: Node | null = match.range.startContainer;
+    while (node && node !== containerRef.current) {
+      if (node instanceof HTMLDetailsElement && !node.open) {
+        node.open = true;
+        temporarilyOpenedDetailsRef.current.add(node);
+      }
+      node = node.parentNode;
+    }
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(match.range);
@@ -92,11 +113,12 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
     if (scroll) target?.scrollIntoView({ block: "center", inline: "nearest", behavior: programmaticScrollBehavior(useAppStore.getState()) });
     currentIndexRef.current = index + 1;
     setCurrentIndex(index + 1);
-  }, []);
+  }, [containerRef]);
 
   const collectMatches = useCallback(
     (text: string, resetSelection = true) => {
       const selectedRange = matchesRef.current[currentIndexRef.current - 1]?.range;
+      if (resetSelection) restoreOpenedDetails();
       if (!text || !containerRef.current) {
         matchesRef.current = [];
         currentIndexRef.current = 0;
@@ -145,7 +167,7 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
       }
       return roots;
     },
-    [containerRef, selectMatch],
+    [containerRef, restoreOpenedDetails, selectMatch],
   );
 
   useEffect(() => {
@@ -186,6 +208,14 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
   }, [findNext]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (
+      composingRef.current
+      || e.nativeEvent.isComposing
+      || (e as unknown as { isComposing?: boolean }).isComposing
+      || e.keyCode === 229
+    ) {
+      return;
+    }
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -220,6 +250,14 @@ export function ChatSearch({ onClose, containerRef }: ChatSearchProps) {
         value={query}
         onChange={(e) => {
           setQuery(e.target.value);
+        }}
+        onCompositionStart={() => {
+          composingRef.current = true;
+          onCompositionChange?.(true);
+        }}
+        onCompositionEnd={() => {
+          composingRef.current = false;
+          onCompositionChange?.(false);
         }}
         onKeyDown={handleKeyDown}
         placeholder={tr("在对话中搜索…")}

@@ -11,23 +11,37 @@ import { ChatErrorFallback } from "../components/ChatErrorFallback";
 import { ChatContextCard } from "./ChatContextCard";
 import { TurnChangeSummary } from "./TurnChangeSummary";
 import { useAppStore } from "../stores";
+import { hasActiveFocusTrap } from "../hooks/useFocusTrap";
 import { TranscriptSearchContext } from "./TranscriptSearchContext";
-import { threadSummaryDisplayMode } from "./thread-summary-layout";
+import { threadSummaryDisplayMode, type ThreadSummaryDisplayMode } from "./thread-summary-layout";
 import { selectPendingDraftUserMessage } from "../stores/conversation-drafts";
 import { useComposerOverlayHeight } from "./ScrollToBottomButton";
 
 const ThreadSummary = ({ pane }: { pane: HTMLDivElement }) => {
-  const [displayMode, setDisplayMode] = useState(() => threadSummaryDisplayMode(pane.clientWidth));
+  const [displayMode, setDisplayMode] = useState<ThreadSummaryDisplayMode>(() => (
+    pane.clientWidth > 0 ? threadSummaryDisplayMode(pane.clientWidth) : "overlay"
+  ));
   useLayoutEffect(() => {
-    let previous = threadSummaryDisplayMode(pane.clientWidth);
-    setDisplayMode(previous);
-    const store = useAppStore.getState();
-    if (previous === "overlay" && store.contextCardPinned) store.setContextCardCollapsed(true);
+    let previous: ThreadSummaryDisplayMode | null = pane.clientWidth > 0
+      ? threadSummaryDisplayMode(pane.clientWidth)
+      : null;
+    if (previous !== null) {
+      setDisplayMode(previous);
+      const store = useAppStore.getState();
+      if (previous === "overlay" && store.contextCardPinned) store.setContextCardCollapsed(true);
+    }
     const observer = new ResizeObserver(([entry]) => {
-      const next = threadSummaryDisplayMode(entry.contentRect.width);
+      const width = entry.contentRect.width;
+      // Hidden mounted panes (display: none while Settings/Projects/Plugins are open)
+      // report 0 width. Ignore hidden measurements so returning to the visible width
+      // preserves the user's pinned summary state.
+      if (width <= 0) return;
+      const next = threadSummaryDisplayMode(width);
       // A pinned sidebar becoming a popover must not cover the conversation
       // without a click. Keep the pin preference and only close this surface.
-      if (next === "overlay" && previous !== "overlay") useAppStore.getState().setContextCardCollapsed(true);
+      if (next === "overlay" && previous !== "overlay" && (previous !== null || useAppStore.getState().contextCardPinned)) {
+        useAppStore.getState().setContextCardCollapsed(true);
+      }
       previous = next;
       setDisplayMode(next);
     });
@@ -40,6 +54,11 @@ const ThreadSummary = ({ pane }: { pane: HTMLDivElement }) => {
 export const ChatPane = memo(function ChatPane({ active = true }: { active?: boolean }) {
   const { t: tr } = useI18n();
   const [showSearch, setShowSearch] = useState(false);
+  const showSearchRef = useRef(showSearch);
+  showSearchRef.current = showSearch;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const searchComposingRef = useRef(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pane, setPane] = useState<HTMLDivElement | null>(null);
   const attachPane = useCallback((element: HTMLDivElement | null) => {
@@ -71,11 +90,13 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
   }, []);
 
   useEffect(() => {
+    searchComposingRef.current = false;
     setShowSearch(false);
   }, [conversationId, pendingConversationSwitchId]);
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
+    const onCaptureKeyDown = (e: KeyboardEvent) => {
+      if (!activeRef.current) return;
       if (e.key.toLowerCase() === "f" && (e.ctrlKey || e.metaKey)) {
         if (e.target instanceof Node && e.target !== document && e.target !== document.body && !containerRef.current?.contains(e.target)) return;
         const state = useAppStore.getState();
@@ -83,22 +104,35 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
         e.preventDefault();
         e.stopPropagation();
         setShowSearch((current) => !current);
+      }
+    };
+
+    const onEscapeKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || !activeRef.current || !showSearchRef.current) return;
+      if (e.isComposing || e.keyCode === 229 || searchComposingRef.current) return;
+      if (hasActiveFocusTrap()) return;
+      if (e.target instanceof Element && e.target.closest('[role="dialog"][aria-modal="true"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return;
+      if (
+        e.target instanceof Node
+        && e.target !== document
+        && e.target !== document.body
+        && e.target !== document.documentElement
+        && !containerRef.current?.contains(e.target)
+      ) {
         return;
       }
-      if (e.key === "Escape") {
-        setShowSearch((current) => {
-          if (current) window.getSelection()?.removeAllRanges();
-          return false;
-        });
-      }
+      window.getSelection()?.removeAllRanges();
+      setShowSearch(false);
     };
 
     const onRequestSearch = () => setShowSearch(true);
 
-    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keydown", onCaptureKeyDown, true);
+    window.addEventListener("keydown", onEscapeKeyDown, false);
     window.addEventListener("chat:request-search", onRequestSearch);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keydown", onCaptureKeyDown, true);
+      window.removeEventListener("keydown", onEscapeKeyDown, false);
       window.removeEventListener("chat:request-search", onRequestSearch);
     };
   }, []);
@@ -131,7 +165,11 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
         <div className="chat-pane-layout" aria-hidden={showLoading || undefined} style={showLoading ? { visibility: "hidden" } : undefined}>
         <div ref={setChatMainEl} className="chat-pane-main">
           {showSearch && (
-            <ChatSearch onClose={handleCloseSearch} containerRef={messageContainerRef} />
+            <ChatSearch
+              onClose={handleCloseSearch}
+              containerRef={messageContainerRef}
+              onCompositionChange={(composing) => { searchComposingRef.current = composing; }}
+            />
           )}
           {isHydrating && hasMessages && !pendingConversationSwitchId && (
             <div
