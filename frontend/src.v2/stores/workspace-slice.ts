@@ -366,7 +366,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         persistPanelSlots(normalized);
         return { panelSlots: normalized };
       }),
-    resizePanel: (id, delta, neighborId) =>
+    resizePanel: (id, delta, neighborId, pairPixelWidth) =>
       set((s) => {
         const index = s.panelSlots.findIndex((p) => p.id === id);
         // The visible neighbour may not be the next slot: hidden file slots sit
@@ -376,9 +376,15 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         const next = s.panelSlots.slice();
         const current = next[index];
         const neighbor = next[neighborIndex];
-        const step = delta / 360;
-        const currentSize = Math.max(0.45, (current.size ?? 1) + step);
-        const neighborSize = Math.max(0.45, (neighbor.size ?? 1) - step);
+        const currentWeight = Math.max(0.45, current.size ?? 1);
+        const neighborWeight = Math.max(0.45, neighbor.size ?? 1);
+        const pairWeight = currentWeight + neighborWeight;
+        const rawStep = pairPixelWidth && Number.isFinite(pairPixelWidth) && pairPixelWidth > 0
+          ? (delta / pairPixelWidth) * pairWeight
+          : delta / 360;
+        const step = clamp(0.45 - currentWeight, neighborWeight - 0.45, rawStep);
+        const currentSize = currentWeight + step;
+        const neighborSize = neighborWeight - step;
         next[index] = { ...current, size: currentSize };
         next[neighborIndex] = { ...neighbor, size: neighborSize };
         const normalized = normalizePanelSlots(next);

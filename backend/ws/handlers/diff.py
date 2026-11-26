@@ -195,24 +195,48 @@ async def handle_diff_git_unstage_all(session: "WebSocketSession", data: dict[st
     return await _handle_git_review_action(session, data, command="diff.git_unstage_all", action="unstage", all_files=True)
 
 
+async def handle_diff_git_stage_hunk(session: "WebSocketSession", data: dict[str, Any]) -> bool:
+    return await _handle_git_review_action(session, data, command="diff.git_stage_hunk", action="stage", hunk_mode=True)
+
+
+async def handle_diff_git_unstage_hunk(session: "WebSocketSession", data: dict[str, Any]) -> bool:
+    return await _handle_git_review_action(session, data, command="diff.git_unstage_hunk", action="unstage", hunk_mode=True)
+
+
 async def handle_diff_git_revert_file(session: "WebSocketSession", data: dict[str, Any]) -> bool:
     return await _handle_git_review_action(session, data, command="diff.git_revert_file", action="revert")
+
+
+async def handle_diff_git_revert_hunk(session: "WebSocketSession", data: dict[str, Any]) -> bool:
+    return await _handle_git_review_action(session, data, command="diff.git_revert_hunk", action="revert", hunk_mode=True)
 
 
 async def handle_diff_git_revert_all(session: "WebSocketSession", data: dict[str, Any]) -> bool:
     return await _handle_git_review_action(session, data, command="diff.git_revert_all", action="revert", all_files=True)
 
 
-async def _handle_git_review_action(session, data, *, command, action, all_files=False):
+async def _handle_git_review_action(session, data, *, command, action, all_files=False, hunk_mode=False):
     from backend.diff.review import StaleGitSnapshot, apply_action, current_snapshot
     from backend.services.diff_service import git_all_action_event, git_file_action_event
 
     scope = None
     identity: dict[str, Any] = {}
     source, generation = data.get("source"), data.get("snapshot_generation")
+    hunk_index: int | None = None
+    hunk_header: str | None = None
     try:
         scope = _resolve_git_scope(session, data, require_conversation=True)
         path = None if all_files else session.validate_git_relative_path(str(data.get("path", "")))
+        if hunk_mode:
+            raw_hunk_index = data.get("hunk_index")
+            if isinstance(raw_hunk_index, bool) or not isinstance(raw_hunk_index, int) or raw_hunk_index < 0:
+                raise ValueError("Git hunk action requires a valid non-negative hunk_index")
+            hunk_index = raw_hunk_index
+            raw_hunk_header = data.get("hunk_header")
+            if raw_hunk_header is not None:
+                if not isinstance(raw_hunk_header, str) or not raw_hunk_header:
+                    raise ValueError("Git hunk action requires a non-empty hunk_header string when provided")
+                hunk_header = raw_hunk_header
         if action == "revert" and data.get("confirmed") is not True:
             raise ValueError("Reverting discards the displayed changes. Re-send with confirmed=true to proceed.")
         if source not in {"staged", "unstaged"}:
@@ -223,8 +247,17 @@ async def _handle_git_review_action(session, data, *, command, action, all_files
         async with _git_execution(session, scope, data, identity) as service:
             if snapshot is None:
                 raise StaleGitSnapshot()
-            result = await apply_action(session, scope.conversation_id, snapshot, scope.workspace_root, service,
-                action=action, paths=None if all_files else [path])
+            result = await apply_action(
+                session,
+                scope.conversation_id,
+                snapshot,
+                scope.workspace_root,
+                service,
+                action=action,
+                paths=None if all_files else [path],
+                hunk_index=hunk_index,
+                hunk_header=hunk_header,
+            )
     except Exception as error:
         applied_targets = getattr(error, "applied_targets", [])
         status = "partial-success" if applied_targets else "stale-snapshot" if isinstance(error, StaleGitSnapshot) else "error"
@@ -233,6 +266,8 @@ async def _handle_git_review_action(session, data, *, command, action, all_files
                 "applied_targets": applied_targets})
         return True
     details = {**result, "source": source, "snapshot_generation": generation}
+    if hunk_index is not None:
+        details["hunk_index"] = hunk_index
     if result["status"] in {"success", "partial-success"}:
         event = git_all_action_event(command, ok=result["ok"]) if all_files else git_file_action_event(command, path=path, ok=result["ok"])
         event.data.update(details)
@@ -346,9 +381,12 @@ HANDLERS: dict[str, Any] = {
     "diff.git_staged": handle_diff_git_staged,
     "diff.git_stage_file": handle_diff_git_stage_file,
     "diff.git_unstage_file": handle_diff_git_unstage_file,
+    "diff.git_stage_hunk": handle_diff_git_stage_hunk,
+    "diff.git_unstage_hunk": handle_diff_git_unstage_hunk,
     "diff.git_stage_all": handle_diff_git_stage_all,
     "diff.git_unstage_all": handle_diff_git_unstage_all,
     "diff.git_revert_file": handle_diff_git_revert_file,
+    "diff.git_revert_hunk": handle_diff_git_revert_hunk,
     "diff.git_revert_all": handle_diff_git_revert_all,
     "diff.git_revert_patch": handle_diff_git_revert_patch,
     "diff.git_file_contents": handle_diff_git_file_contents,

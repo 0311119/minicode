@@ -81,6 +81,28 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
   const hasCachedTarget = useAppStore(state => Boolean(state.pendingConversationSwitchId
     && state.conversationMessages[state.pendingConversationSwitchId]?.length));
   const previewConversationId = !pendingDraftMessage && hasCachedTarget ? pendingConversationSwitchId ?? undefined : undefined;
+  useLayoutEffect(() => {
+    const host = composerRegionEl?.closest<HTMLElement>(".workbench-stage")
+      ?? (typeof document !== "undefined" ? document.documentElement : null);
+    if (!host) return;
+    if (!floating || !composerRegionEl || previewConversationId) {
+      host.style.removeProperty("--right-panel-composer-overlay-height");
+      return;
+    }
+    const syncHeight = () => {
+      const height = Math.ceil(composerRegionEl.getBoundingClientRect().height);
+      host.style.setProperty("--right-panel-composer-overlay-height", `${height}px`);
+    };
+    syncHeight();
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(syncHeight) : null;
+    observer?.observe(composerRegionEl);
+    window.addEventListener("resize", syncHeight);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", syncHeight);
+      host.style.removeProperty("--right-panel-composer-overlay-height");
+    };
+  }, [floating, composerRegionEl, previewConversationId]);
   const showLoading = !pendingDraftMessage && !previewConversationId && (Boolean(pendingConversationSwitchId) || (isHydrating && !hasMessages));
   const switching = showLoading || Boolean(previewConversationId);
 

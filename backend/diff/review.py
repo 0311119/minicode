@@ -288,7 +288,69 @@ async def file_contents(session, conversation_id, snapshot, root, service, reque
     return results
 
 
-async def apply_action(session, conversation_id, snapshot, root, service, *, action, paths=None):
+def _split_file_patch_hunks(file_patch: str) -> tuple[str, list[str]]:
+    if not file_patch or not file_patch.strip():
+        raise ValueError("The displayed Git review contains no applicable patch")
+    lines = file_patch.splitlines(keepends=True)
+    header_lines: list[str] = []
+    hunks: list[list[str]] = []
+    current_hunk: list[str] | None = None
+    saw_diff_header = False
+    for line in lines:
+        if line.startswith(("diff --git ", "diff --cc ", "diff --combined ")):
+            if current_hunk is not None or saw_diff_header:
+                raise ValueError("Hunk actions are unavailable for multi-part patches")
+            saw_diff_header = True
+            header_lines.append(line)
+        elif line.startswith("@@ "):
+            current_hunk = [line]
+            hunks.append(current_hunk)
+        elif current_hunk is None:
+            header_lines.append(line)
+        else:
+            current_hunk.append(line)
+    if not hunks:
+        raise ValueError("The displayed Git review file contains no editable hunks")
+    return "".join(header_lines), ["".join(hunk) for hunk in hunks]
+
+
+def _extract_single_hunk_patch(
+    file_patch: str,
+    *,
+    hunk_index: int,
+    hunk_header: str | None = None,
+    hide_whitespace: bool = False,
+) -> str:
+    if isinstance(hunk_index, bool) or not isinstance(hunk_index, int) or hunk_index < 0:
+        raise ValueError("Git hunk action requires a valid non-negative hunk_index")
+    header, hunks = _split_file_patch_hunks(file_patch)
+    selected: str | None = hunks[hunk_index] if hunk_index < len(hunks) else None
+    header_mismatch = selected is None or (hunk_header is not None and selected.splitlines()[0] != hunk_header)
+    if header_mismatch:
+        if hide_whitespace and hunk_header is not None:
+            matches = [candidate for candidate in hunks if candidate.splitlines()[0] == hunk_header]
+            if len(matches) == 1:
+                selected = matches[0]
+            else:
+                raise ValueError("Individual hunk actions require showing whitespace changes")
+        else:
+            raise StaleGitSnapshot()
+    patch = f"{header}{selected}"
+    return patch if patch.endswith("\n") else f"{patch}\n"
+
+
+async def apply_action(
+    session,
+    conversation_id,
+    snapshot,
+    root,
+    service,
+    *,
+    action,
+    paths=None,
+    hunk_index: int | None = None,
+    hunk_header: str | None = None,
+):
     """Re-read one displayed Source scope, verify its versions, then apply it."""
     from backend.diff.git_integration import (apply_review_patch, get_staged_diff, get_working_tree_diff,
         get_untracked_file_diffs)
@@ -300,6 +362,17 @@ async def apply_action(session, conversation_id, snapshot, root, service, *, act
     selected = list(snapshot.files) if paths is None else paths
     if not selected or any(path not in snapshot.files for path in selected):
         raise ValueError("The displayed Git review has no selected changes to apply")
+    if hunk_index is not None:
+        if len(selected) != 1:
+            raise ValueError("Hunk actions require a single target path")
+        target_file = snapshot.files[selected[0]]
+        if (
+            target_file.is_binary
+            or target_file.status == "T"
+            or target_file.old_mode == "160000"
+            or target_file.new_mode == "160000"
+        ):
+            raise ValueError("Hunk actions are unavailable for binary, submodule, or type-changed files")
     if any(snapshot.files[path].status == "U" for path in selected):
         raise ValueError("Git review actions are unavailable for unresolved merge conflicts")
     await _assert_current(session, conversation_id, snapshot, root, service, selected)
@@ -321,7 +394,15 @@ async def apply_action(session, conversation_id, snapshot, root, service, *, act
         if after is None or any(getattr(before, name) != getattr(after, name) for name in fields):
             raise StaleGitSnapshot()
     await _assert_current(session, conversation_id, snapshot, root, service, selected)
-    patch = "".join(rows[path].patch for path in selected)
+    if hunk_index is not None:
+        patch = _extract_single_hunk_patch(
+            rows[selected[0]].patch,
+            hunk_index=hunk_index,
+            hunk_header=hunk_header,
+            hide_whitespace=snapshot.hide_whitespace,
+        )
+    else:
+        patch = "".join(rows[path].patch for path in selected)
     if not patch.strip():
         raise ValueError("The displayed Git review contains no applicable patch")
 

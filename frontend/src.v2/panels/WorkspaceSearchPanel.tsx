@@ -113,7 +113,7 @@ function SearchWorkspace({ workspace, sessionKey: key, onNavigate }: { workspace
       ] as const).map(([name, label, title]) => <button key={name} type="button" aria-label={title} title={title} aria-pressed={session.options[name]} onClick={() => option({ [name]: !session.options[name] })}>{label}</button>)}<button type="submit" disabled={busy || !workspace || !session.options.query}>{busy ? tr("搜索中…") : tr("搜索")}</button></div>
       <input aria-label={tr("包含文件")} placeholder={tr("包含：src/**, **/*.ts")} value={session.options.include} onChange={(event) => option({ include: event.target.value })} />
       <input aria-label={tr("排除文件")} placeholder={tr("排除：**/*.test.*, generated/**")} value={session.options.exclude} onChange={(event) => option({ exclude: event.target.value })} />
-      <details className="workspace-search-replace"><summary>{tr("替换")}</summary><input aria-label={tr("替换为")} placeholder={tr("替换为…")} value={session.replacement} onChange={(event) => { update({ replacement: event.target.value }); setApplied(false); }} />{session.options.regex && <small>{tr("支持 $1、$&、$&lt;名称&gt; 和 \\n")}</small>}
+      <details className="workspace-search-replace"><summary>{tr("替换")}</summary><input aria-label={tr("替换为")} placeholder={tr("替换为…")} value={session.replacement} onChange={(event) => { update({ replacement: event.target.value }); setApplied(false); }} />{session.options.regex && <small>{tr("支持 $1、$&、$<名称> 和 \\n")}</small>}
         <button type="button" disabled={busy || !replacements.length || applied} onClick={() => { setPreviewPath(replacements[0].path); setPreview(true); }}>{tr("预览选中替换 ·") + " "}{replacements.length} {tr("个文件")}</button></details>
     </form>
     {error && <p role="alert" className="workspace-search-error">{error}</p>}

@@ -156,9 +156,12 @@ export const handleDiffEvent = (e: ServerEvent): boolean => {
     }
     case "diff.git_stage_file":
     case "diff.git_unstage_file":
+    case "diff.git_stage_hunk":
+    case "diff.git_unstage_hunk":
     case "diff.git_stage_all":
     case "diff.git_unstage_all":
     case "diff.git_revert_file":
+    case "diff.git_revert_hunk":
     case "diff.git_revert_all": {
       const ev = e as GitDiffActionEvent;
       if (!eventTargetsCurrentWorkspace(ev)) return true;

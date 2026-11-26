@@ -1600,4 +1600,141 @@ describe("Source ordinary Diff annotations", () => {
     expect(command.response.response.feedback).not.toContain("src/app.ts:1:");
     expect(readDiffCommentState("conv-diff").comments).toEqual([]);
   });
+
+  it("renders per-hunk stage, unstage, and revert controls across unified and split views (including line-1 hunks)", async () => {
+    const multiHunkPatch = [
+      "diff --git a/src/multi.ts b/src/multi.ts",
+      "@@ -1,3 +1,3 @@",
+      "-line 1 old",
+      "+line 1 new",
+      " line 2",
+      " line 3",
+      "@@ -64,3 +64,3 @@",
+      " line 64",
+      "-line 65 old",
+      "+line 65 new",
+    ].join("\n");
+    const working = comparisonFixture([{ path: "src/multi.ts", patch: multiHunkPatch, additions: 2, deletions: 2 }]);
+    const staged = comparisonFixture([{ path: "src/multi.ts", patch: multiHunkPatch, additions: 2, deletions: 2 }], { source: "staged" });
+    supplyComparisons(working, staged);
+    useAppStore.setState({ gitChanges: gitFixture(working.files) });
+    render(<DiffPanel />);
+    await waitFor(() => expect(readGitReviewOptions).toHaveBeenCalled());
+
+    openGitFile("src/multi.ts", "unstaged");
+    const stageHunk1 = screen.getByRole("button", { name: "暂存 src/multi.ts 第 1 处修改" });
+    const stageHunk2 = screen.getByRole("button", { name: "暂存 src/multi.ts 第 2 处修改" });
+    expect(stageHunk1).toBeTruthy();
+    expect(stageHunk2).toBeTruthy();
+    await act(async () => fireEvent.click(stageHunk1));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith({
+      type: "diff.git_stage_hunk",
+      path: "src/multi.ts",
+      source: "unstaged",
+      snapshot_generation: "snapshot-unstaged-1",
+      environment_id: undefined,
+      cwd_uri: undefined,
+      confirmed: undefined,
+      hunk_index: 0,
+      hunk_header: "@@ -1,3 +1,3 @@",
+      conversation_id: "conv-diff",
+      workspace: "C:\\workspace",
+    }, "diff.git_stage_hunk", { silent: true });
+
+    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "放弃 src/multi.ts 第 2 处修改" })));
+    expect(showConfirm).toHaveBeenLastCalledWith(expect.objectContaining({
+      title: "放弃更改",
+      message: "确定放弃 src/multi.ts 的此修改块吗？此操作无法撤销。",
+      danger: true,
+    }));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "diff.git_revert_hunk",
+      path: "src/multi.ts",
+      hunk_index: 1,
+      hunk_header: "@@ -64,3 +64,3 @@",
+      confirmed: true,
+    }), "diff.git_revert_hunk", { silent: true });
+
+    // Split mode keeps per-hunk controls too
+    changeDiffLayout("split");
+    expect(screen.getByRole("button", { name: "暂存 src/multi.ts 第 1 处修改" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "暂存 src/multi.ts 第 2 处修改" })).toBeTruthy();
+
+    chooseDiffSource("已暂存");
+    openGitFile("src/multi.ts", "staged");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "取消暂存 src/multi.ts 第 2 处修改" })));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "diff.git_unstage_hunk",
+      path: "src/multi.ts",
+      source: "staged",
+      snapshot_generation: "snapshot-staged-1",
+      hunk_index: 1,
+      hunk_header: "@@ -64,3 +64,3 @@",
+    }), "diff.git_unstage_hunk", { silent: true });
+  });
+
+  it("hides unavailable actions for unresolved merge conflicts and blocks inevitably-rejected bulk actions", async () => {
+    const conflictPatch = "* Unmerged path conflict.txt\n";
+    const normalPatch = "diff --git a/ok.ts b/ok.ts\n@@ -1 +1 @@\n-a\n+b";
+    const conflictOnlyUnstaged = comparisonFixture([
+      { path: "conflict.txt", status: "U", patch: conflictPatch, additions: 0, deletions: 0 },
+    ]);
+    const conflictOnlyStaged = comparisonFixture([
+      { path: "conflict.txt", status: "U", patch: conflictPatch, additions: 0, deletions: 0 },
+    ], { source: "staged" });
+    supplyComparisons(conflictOnlyUnstaged, conflictOnlyStaged);
+    useAppStore.setState({ gitChanges: gitFixture(conflictOnlyUnstaged.files) });
+    const view = render(<DiffPanel />);
+    await waitFor(() => expect(readGitReviewOptions).toHaveBeenCalled());
+
+    expect(screen.getByText("存在合并冲突")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "暂存 conflict.txt" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "放弃 conflict.txt 的更改" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /第 1 处修改/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部暂存" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部放弃" })).toBeNull();
+    expect(screen.getByText("此文件存在未解决的合并冲突，请先解决冲突后再暂存或取消暂存。")).toBeTruthy();
+
+    chooseDiffSource("已暂存");
+    expect(screen.getByText("存在合并冲突")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "取消暂存 conflict.txt" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "全部取消暂存" })).toBeNull();
+    view.unmount();
+
+    // Mixed list: ordinary file remains actionable, conflict file has no actions, and bulk buttons are disabled
+    clearGitReviewSelection("conv-diff");
+    localStorage.setItem("last-explicit-review-diff-filter", JSON.stringify("unstaged"));
+    const mixed = comparisonFixture([
+      { path: "conflict.txt", status: "U", patch: conflictPatch, additions: 0, deletions: 0 },
+      { path: "ok.ts", status: "M", patch: normalPatch, additions: 1, deletions: 1 },
+    ]);
+    supplyComparisons(mixed);
+    useAppStore.setState({ gitChanges: gitFixture(mixed.files) });
+    render(<DiffPanel />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "暂存 ok.ts" })).toBeTruthy());
+    expect((screen.getByRole("button", { name: "全部暂存" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "全部放弃" }) as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "暂存 ok.ts" })));
+    expect(sendClientCommandAwaitResult).toHaveBeenLastCalledWith(expect.objectContaining({
+      type: "diff.git_stage_file",
+      path: "ok.ts",
+    }), "diff.git_stage_file", { silent: true });
+  });
+
+  it("marks GitChangesTab layout with data-expanded when rightPanelExpanded and rightPanelOpen are active", async () => {
+    const patch = "diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-old\n+new";
+    useAppStore.setState({
+      rightPanelOpen: true,
+      rightPanelExpanded: true,
+      gitChanges: gitFixture([{ path: "src/app.ts", patch, additions: 1, deletions: 1 }]),
+    });
+    const view = render(<DiffPanel />);
+    await waitFor(() => expect(view.container.querySelector('.mc-diff-git-layout[data-expanded="true"]')).toBeTruthy());
+    expect(screen.getByRole("button", { name: "全部暂存" })).toBeTruthy();
+
+    act(() => useAppStore.setState({ rightPanelExpanded: false }));
+    expect(view.container.querySelector('.mc-diff-git-layout[data-expanded="true"]')).toBeNull();
+    expect(view.container.querySelector(".mc-diff-git-layout")).toBeTruthy();
+  });
 });

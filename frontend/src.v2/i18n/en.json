@@ -1985,7 +1985,7 @@
   "切换下一个任务": "Next task",
   "切换未归档任务；按住 Shift 反向切换。": "Switch between unarchived tasks; hold Shift to reverse.",
   "暂停输入自动预测。Alt + \\ 手动触发，Tab 接受，Esc 取消。": "Pause automatic predictions. Alt + \\ triggers, Tab accepts, and Esc cancels.",
-  "支持 $1、$&、$&lt;名称&gt; 和 \\n": "Supports $1, $&, $&lt;name&gt;, and \\n",
+  "支持 $1、$&、$<名称> 和 \\n": "Supports $1, $&, $<name>, and \\n",
   "· 结果已截断，仅可替换显示的匹配": "· Results truncated; only displayed matches can be replaced",
   "· 默认权限：确认": "· Default permissions: Ask",
   "无法加载文件列表": "File list could not load",

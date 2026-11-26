@@ -68,5 +68,15 @@
   "无法保存快捷键更改，请检查存储空间后重试。": "Could not save shortcut changes. Check storage space and try again.",
   "未能重置数字快捷键偏好，所有快捷键未变更。请重试。": "Could not reset number shortcut preference; all shortcuts remain unchanged. Try again.",
   "部分快捷键设置未能恢复（自定义快捷键未能写入存储），请释放存储空间后重试。": "Some shortcut settings could not be reset (custom shortcuts were not written to storage). Free up storage space and try again.",
-  "部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。": "Some shortcut settings could not be reset (web link shortcut was not saved). Try again."
+  "部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。": "Some shortcut settings could not be reset (web link shortcut was not saved). Try again.",
+  "放弃此修改块": "Revert hunk",
+  "暂存此修改块": "Stage hunk",
+  "取消暂存此修改块": "Unstage hunk",
+  "放弃 {v0} 第 {v1} 处修改": "Revert change {v1} in {v0}",
+  "暂存 {v0} 第 {v1} 处修改": "Stage change {v1} in {v0}",
+  "取消暂存 {v0} 第 {v1} 处修改": "Unstage change {v1} in {v0}",
+  "确定放弃 {v0} 的此修改块吗？此操作无法撤销。": "Discard this hunk in {v0}? This cannot be undone.",
+  "存在合并冲突": "Merge conflict",
+  "此文件存在未解决的合并冲突，请先解决冲突后再暂存或取消暂存。": "File has merge conflicts. Resolve conflicts before staging or unstaging.",
+  "请先解决合并冲突后再执行全部操作": "Resolve merge conflicts before running bulk actions"
 }

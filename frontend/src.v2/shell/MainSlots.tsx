@@ -40,6 +40,7 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
   const fileTabs = useAppStore((s) => s.workspaceFileTabs);
   const fileScope = useAppStore(fileWorkspaceScope);
   const lastAuxiliarySlot = useRef<string | null>(null);
+  const slotDeckRef = useRef<HTMLDivElement>(null);
   const panelSlots = useMemo(() => allPanelSlots.filter(slot => slot.kind !== "file"
     || fileTabs.some(tab => tab.id === slot.fileTabId && (tab.owner.scopeId === fileScope
       || tab.owner.conversationId === null && (slot.focused || slot.id === lastAuxiliarySlot.current)))), [allPanelSlots, fileTabs, fileScope]);
@@ -194,10 +195,11 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
             <LazyWorkspaceFileTabs pane="left" activeTabId={auxiliarySlot?.kind === "file" ? auxiliarySlot.fileTabId : undefined} />
           </Suspense>
         )}
-        <div style={slotDeckStyle}>
+        <div ref={slotDeckRef} style={slotDeckStyle}>
           {mountedSlots.map((slot) => {
             const visibleIndex = visibleSlots.findIndex((candidate) => candidate.id === slot.id);
             const visible = visibleIndex >= 0;
+            const neighborSlot = visible ? visibleSlots[visibleIndex + 1] : undefined;
             const focusSlot = () => floating && slot.kind === "chat"
               ? focusPanel(slot.id, { preserveRightPanelExpanded: true })
               : focusPanel(slot.id);
@@ -205,6 +207,7 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
               <div
                 key={slot.id}
                 className="mc-main-slot-frame"
+                data-panel-slot-id={slot.id}
                 data-panel-slot-kind={slot.kind}
                 style={{
                   ...slotFrameStyle,
@@ -224,8 +227,20 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
                   <ResizeHandle
                     slotId={slot.id}
                     currentSize={slot.size ?? 1}
-                    neighborSize={visibleSlots[visibleIndex + 1]?.size ?? 1}
-                    neighborId={visibleSlots[visibleIndex + 1]?.id}
+                    neighborSize={neighborSlot?.size ?? 1}
+                    neighborId={neighborSlot?.id}
+                    measurePairWidth={neighborSlot ? () => {
+                      const deck = slotDeckRef.current;
+                      if (!deck) return 0;
+                      let firstWidth = 0;
+                      let secondWidth = 0;
+                      for (const child of deck.children) {
+                        if (!(child instanceof HTMLElement)) continue;
+                        if (child.dataset.panelSlotId === slot.id) firstWidth = child.getBoundingClientRect().width;
+                        else if (child.dataset.panelSlotId === neighborSlot.id) secondWidth = child.getBoundingClientRect().width;
+                      }
+                      return firstWidth + secondWidth;
+                    } : undefined}
                     onResize={resizePanel}
                   />
                 )}
@@ -246,13 +261,15 @@ const ResizeHandle = ({
   currentSize,
   neighborSize,
   neighborId,
+  measurePairWidth,
   onResize,
 }: {
   slotId: string;
   currentSize: number;
   neighborSize: number;
   neighborId?: string;
-  onResize: (id: string, delta: number, neighborId?: string) => void;
+  measurePairWidth?: () => number;
+  onResize: (id: string, delta: number, neighborId?: string, pairPixelWidth?: number) => void;
 }) => {
   const { t: tr } = useI18n();
   const resizeCleanupRef = useRef<(() => void) | null>(null);
@@ -270,7 +287,7 @@ const ResizeHandle = ({
     const flushResize = () => {
       const delta = nextX - lastX;
       lastX = nextX;
-      if (delta) onResize(slotId, delta, neighborId);
+      if (delta) onResize(slotId, delta, neighborId, measurePairWidth?.());
     };
     const onMove = (moveEvent: PointerEvent) => {
       if (moveEvent.pointerId !== pointerId) return;
@@ -286,7 +303,7 @@ const ResizeHandle = ({
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
       handle.removeEventListener("lostpointercapture", finishResize);
-      if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
+      if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture?.(pointerId);
       document.body.style.cursor = previousCursor;
       document.body.style.userSelect = previousUserSelect;
       resizeCleanupRef.current = null;
@@ -299,7 +316,7 @@ const ResizeHandle = ({
     resizeCleanupRef.current = cleanup;
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
-    handle.setPointerCapture(pointerId);
+    handle.setPointerCapture?.(pointerId);
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
