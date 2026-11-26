@@ -1,0 +1,114 @@
+.mc-dialog-panel.mc-clear-data-dialog {
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 24px;
+  overflow: hidden;
+}
+
+.mc-clear-data-title {
+  margin: 0;
+}
+
+.mc-clear-data-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.mc-clear-data-ranges {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.mc-clear-data-range-btn {
+  flex: 0 0 auto;
+  min-height: 28px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--mc-font-secondary);
+  cursor: pointer;
+}
+
+.mc-clear-data-range-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.mc-clear-data-range-btn[aria-pressed="true"] {
+  border-color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 16%, transparent);
+  color: var(--text-primary);
+  font-weight: var(--fw-medium);
+}
+
+.mc-clear-data-range-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.mc-clear-data-categories {
+  padding: 0 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+}
+
+.mc-clear-data-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 52px;
+  padding: 8px 0;
+  cursor: pointer;
+}
+
+.mc-clear-data-row[data-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.mc-clear-data-row-main {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mc-clear-data-row-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.mc-clear-data-checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: var(--accent-primary);
+  cursor: inherit;
+}
+
+.mc-clear-data-error {
+  margin: 0;
+  color: var(--state-danger);
+  font-size: var(--mc-font-secondary);
+}
+
+.mc-clear-data-actions {
+  margin-top: 4px;
+}

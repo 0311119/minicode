@@ -87,6 +87,11 @@ function createBrowserPersonalData({ filePath, safeStorage }) {
     if (!current.contacts.some(item => item.id === id)) throw new Error("The saved contact no longer exists.");
     commit({ ...current, contacts: current.contacts.filter(item => item.id !== id) });
   }
+  function clearContacts() {
+    const current = load();
+    commit({ ...current, contacts: [] });
+    return true;
+  }
   function setAutofillSettings(patch) {
     const next = { ...load() };
     for (const field of ["passwordAutofillEnabled", "contactAutofillEnabled"]) {
@@ -118,7 +123,7 @@ function createBrowserPersonalData({ filePath, safeStorage }) {
     if (!contact) throw new Error("The saved contact no longer exists.");
     return { ...contact };
   }
-  return { listPasswords, getPassword, savePassword, removePassword, listContacts, saveContact, removeContact, setAutofillSettings,
+  return { listPasswords, getPassword, savePassword, removePassword, listContacts, saveContact, removeContact, clearContacts, setAutofillSettings,
     passwordsForOrigin, contactChoices, passwordForFill, contactForFill };
 }
 

@@ -371,7 +371,7 @@ const IPC_CAPABILITIES = new Set([
   "minicode:preferences:chooseTaskDirectory",
   "minicode:browser:history", "minicode:browser:removeHistory",
   "minicode:browserProfileImport:list", "minicode:browserProfileImport:import",
-  "minicode:embeddedBrowser:clearBrowsingData", "minicode:embeddedBrowser:capture",
+  "minicode:embeddedBrowser:getBrowsingDataSummary", "minicode:embeddedBrowser:clearBrowsingData", "minicode:embeddedBrowser:capture",
   "minicode:embeddedBrowser:pageCommand", "minicode:embeddedBrowser:downloads",
   "minicode:embeddedBrowser:downloadAction",
   "minicode:workspace:pickDirectory", "minicode:workspace:trust", "minicode:workspace:directoryEntries", "minicode:attachments:importRemoteFile", "minicode:attachments:pickFiles", "minicode:attachments:countFolderFiles",

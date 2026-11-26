@@ -388,7 +388,8 @@ const runtimeConfig = {
         return () => ipcRenderer.removeListener("minicode:embeddedBrowser:downloadsChanged", listener);
       },
       capture: (payload) => ipcRenderer.invoke("minicode:embeddedBrowser:capture", payload),
-      clearBrowsingData: dataTypes => ipcRenderer.invoke("minicode:embeddedBrowser:clearBrowsingData", dataTypes),
+      getBrowsingDataSummary: timeRange => ipcRenderer.invoke("minicode:embeddedBrowser:getBrowsingDataSummary", timeRange),
+      clearBrowsingData: request => ipcRenderer.invoke("minicode:embeddedBrowser:clearBrowsingData", request),
       create: (payload) => ipcRenderer.invoke("minicode:embeddedBrowser:create", payload),
       list: (payload) => ipcRenderer.invoke("minicode:embeddedBrowser:list", payload),
       transferOwner: (payload) => ipcRenderer.invoke("minicode:embeddedBrowser:transferOwner", payload),

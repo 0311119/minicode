@@ -188,8 +188,12 @@ function remove(ids) {
   return true;
 }
 
-function clear() {
-  commitSyncSnapshot([], writeRevision + 1);
+function clear(options = {}) {
+  const since = options && typeof options === "object" ? Number(options.since) : NaN;
+  const nextVisits = Number.isFinite(since) && since > 0
+    ? visits.filter((visit) => Number(visit.visitTime) < since)
+    : [];
+  commitSyncSnapshot(nextVisits, writeRevision + 1);
   return true;
 }
 

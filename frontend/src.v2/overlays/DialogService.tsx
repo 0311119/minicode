@@ -37,7 +37,7 @@ interface AlertOptions {
  * Each dialog owns a root on the body. Unmounting restores the opener's focus
  * before the caller receives the result.
  */
-function mountDialog<Result>(render: (finish: (result: Result) => void) => ReactNode): Promise<Result> {
+export function mountDialog<Result>(render: (finish: (result: Result) => void) => ReactNode): Promise<Result> {
   return new Promise((resolve) => {
     const container = document.createElement("div");
     document.body.appendChild(container);

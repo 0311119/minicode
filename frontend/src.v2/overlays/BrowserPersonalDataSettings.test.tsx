@@ -1,12 +1,15 @@
 /* @vitest-environment jsdom */
 import { useRef } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BrowserPersonalDataSettings } from "./BrowserPersonalDataSettings";
 import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
-import type { BrowserContact, BrowserSavedPassword } from "../desktop/runtime";
+import { LanguageProvider } from "../i18n";
+import { clearBrowserData } from "../lib/browser-data";
+import * as toast from "./ToastContainer";
+import type { BrowserContact, BrowserDataSummary, BrowserDataTimeRange, BrowserSavedPassword } from "../desktop/runtime";
 
-const { records, api } = vi.hoisted(() => {
+const { records, api, clearBrowsingDataMock, getBrowsingDataSummaryMock } = vi.hoisted(() => {
   const records = { passwords: [] as BrowserSavedPassword[], contacts: [] as BrowserContact[], available: true, passwordAutofillEnabled: true, contactAutofillEnabled: true };
   const listPasswords = vi.fn(async () => ({ available: records.available, passwordAutofillEnabled: records.passwordAutofillEnabled,
     contactAutofillEnabled: records.contactAutofillEnabled, items: records.passwords.map(({ id, origin, username }) => ({ id, origin, username })) }));
@@ -19,9 +22,22 @@ const { records, api } = vi.hoisted(() => {
     removeContact: vi.fn(async ({ id }: { id: string }) => { records.contacts = records.contacts.filter(item => item.id !== id); }),
     setAutofillSettings: vi.fn(async (patch: { passwordAutofillEnabled?: boolean; contactAutofillEnabled?: boolean }) => { Object.assign(records, patch); return listPasswords(); }),
   };
-  return { records, api };
+  const clearBrowsingDataMock = vi.fn(async () => true);
+  const getBrowsingDataSummaryMock = vi.fn(async (timeRange: BrowserDataTimeRange = "lastHour"): Promise<BrowserDataSummary> => ({
+    history: timeRange === "lastHour" ? { firstSite: "hour.example", siteCount: 1 } : { firstSite: "hour.example", siteCount: 3 },
+    siteData: { siteCount: 2 },
+    cache: { sizeBytes: 2048 },
+    downloads: { count: timeRange === "lastHour" ? 1 : 4 },
+    capabilities: { history: true, siteData: true, cache: true, downloads: true, formData: true, siteSettings: true },
+  }));
+  return { records, api, clearBrowsingDataMock, getBrowsingDataSummaryMock };
 });
-vi.mock("../desktop/runtime", () => ({ desktop: () => ({ browserPersonalData: api }) }));
+vi.mock("../desktop/runtime", async (load) => ({
+  ...await load<typeof import("../desktop/runtime")>(),
+  desktop: () => ({ browserPersonalData: api, embeddedBrowser: { clearBrowsingData: clearBrowsingDataMock, getBrowsingDataSummary: getBrowsingDataSummaryMock } }),
+  embeddedBrowserClearBrowsingData: (...args: Parameters<typeof clearBrowsingDataMock>) => clearBrowsingDataMock(...args),
+  embeddedBrowserGetBrowsingDataSummary: (...args: Parameters<typeof getBrowsingDataSummaryMock>) => getBrowsingDataSummaryMock(...args),
+}));
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
 
 beforeEach(() => {
@@ -277,4 +293,105 @@ it("localizes unsupported scheme and credentialed URL validation errors without 
   const backendAlert = await screen.findByRole("alert");
   expect(backendAlert.textContent).toBe("网站地址仅支持 http:// 或 https:// 协议。");
   expect(backendAlert.textContent).not.toContain("Error invoking remote method");
+});
+
+describe("clearBrowserData dialog and localization", () => {
+  it("supports time ranges, 6 categories with summaries, empty-selection blocking, cancel, and failure preservation", async () => {
+    const toastSpy = vi.spyOn(toast, "pushToast");
+    render(<LanguageProvider locale="zh-CN"><div /></LanguageProvider>);
+
+    // 1. Open dialog, verify defaults (lastHour + 4 categories), switch time range, cancel -> zero clears
+    const cancelPromise = clearBrowserData();
+    const dialog = await screen.findByRole("dialog", { name: "清除浏览数据" });
+    expect(within(dialog).getByRole("button", { name: "最近 1 小时" }).getAttribute("aria-pressed")).toBe("true");
+    expect((within(dialog).getByLabelText(/浏览历史/) as HTMLInputElement).checked).toBe(true);
+    expect((within(dialog).getByLabelText(/Cookie 和网站数据/) as HTMLInputElement).checked).toBe(true);
+    expect((within(dialog).getByLabelText(/缓存的图片和文件/) as HTMLInputElement).checked).toBe(true);
+    expect((within(dialog).getByLabelText(/下载历史记录/) as HTMLInputElement).checked).toBe(true);
+    expect((within(dialog).getByLabelText(/自动填充表单数据/) as HTMLInputElement).checked).toBe(false);
+    expect((within(dialog).getByLabelText(/网站设置/) as HTMLInputElement).checked).toBe(false);
+    await within(dialog).findByText("来自 hour.example");
+    await within(dialog).findByText("当前共有 2 个网站的 Cookie");
+    await within(dialog).findByText("当前缓存大小：2 kB");
+    await within(dialog).findByText("1 条下载记录");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "所有时间" }));
+    await waitFor(() => expect(getBrowsingDataSummaryMock).toHaveBeenCalledWith("allTime"));
+    await within(dialog).findByText("来自 hour.example + 另外 2 个网站");
+    await within(dialog).findByText("4 条下载记录");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(await cancelPromise).toBe(false);
+    expect(clearBrowsingDataMock).not.toHaveBeenCalled();
+
+    // 2. Empty selection disables submit button; unavailable formData capability disables row
+    getBrowsingDataSummaryMock.mockResolvedValueOnce({
+      history: { firstSite: null, siteCount: 0 },
+      siteData: { siteCount: 0 },
+      cache: { sizeBytes: 0 },
+      downloads: { count: 0 },
+      capabilities: { history: true, siteData: true, cache: true, downloads: true, formData: false, siteSettings: true },
+    });
+    const emptyPromise = clearBrowserData();
+    const dialog2 = await screen.findByRole("dialog", { name: "清除浏览数据" });
+    await within(dialog2).findByText("未访问任何网站");
+    await waitFor(() => expect((within(dialog2).getByLabelText(/自动填充表单数据/) as HTMLInputElement).disabled).toBe(true));
+    for (const label of [/浏览历史/, /Cookie 和网站数据/, /缓存的图片和文件/, /下载历史记录/]) {
+      fireEvent.click(within(dialog2).getByLabelText(label));
+    }
+    expect((within(dialog2).getByRole("button", { name: "删除数据" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 3. Submit failure keeps dialog open with alert and never emits success toast
+    clearBrowsingDataMock.mockRejectedValueOnce(new Error("EACCES: history locked"));
+    fireEvent.click(within(dialog2).getByLabelText(/浏览历史/));
+    fireEvent.click(within(dialog2).getByRole("button", { name: "删除数据" }));
+    const errAlert = await within(dialog2).findByRole("alert");
+    expect(errAlert.textContent).toContain("无法清除浏览数据");
+    expect(errAlert.textContent).toContain("EACCES: history locked");
+    expect(toastSpy).not.toHaveBeenCalledWith(expect.any(String), "success");
+    expect(screen.getByRole("dialog", { name: "清除浏览数据" })).toBeTruthy();
+
+    // 4. Retry with siteData also selected -> expands cookies + siteData for lastHour and closes on success
+    fireEvent.click(within(dialog2).getByLabelText(/Cookie 和网站数据/));
+    fireEvent.click(within(dialog2).getByRole("button", { name: "删除数据" }));
+    expect(await emptyPromise).toBe(true);
+    expect(clearBrowsingDataMock).toHaveBeenLastCalledWith({
+      dataTypes: ["history", "cookies", "siteData"],
+      timeRange: "lastHour",
+    });
+    expect(toastSpy).toHaveBeenCalledWith("已清除所选浏览数据", "success");
+    toastSpy.mockRestore();
+  });
+
+  it("localizes both multi-scope dialog and single-category clear confirmations completely in English", async () => {
+    const toastSpy = vi.spyOn(toast, "pushToast");
+    const langView = render(<LanguageProvider locale="en-US"><div /></LanguageProvider>);
+    const hasCjk = (text: string) => /[\u4e00-\u9fff]/.test(text);
+
+    // Full dialog in en-US
+    const multiPromise = clearBrowserData();
+    const dialog = await screen.findByRole("dialog", { name: "Clear browsing data" });
+    expect(hasCjk(dialog.textContent || "")).toBe(false);
+    expect(within(dialog).getByRole("button", { name: "Last hour" }).getAttribute("aria-pressed")).toBe("true");
+    await within(dialog).findByText("From hour.example");
+    await within(dialog).findByText("Cookies currently stored for 2 sites");
+    await within(dialog).findByText("1 download");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete data" }));
+    expect(await multiPromise).toBe(true);
+    expect(toastSpy).toHaveBeenCalledWith("Selected browsing data cleared", "success");
+
+    // Single category clear confirmation in en-US
+    const singlePromise = clearBrowserData("cookies");
+    const confirmDialog = await screen.findByRole("dialog", { name: "Clear Cookies" });
+    expect(hasCjk(confirmDialog.textContent || "")).toBe(false);
+    expect(confirmDialog.textContent).toContain("Clear Cookies in the in-app browser?");
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Clear" }));
+    expect(await singlePromise).toBe(true);
+    expect(clearBrowsingDataMock).toHaveBeenLastCalledWith({ dataTypes: ["cookies"], timeRange: "allTime" });
+    expect(toastSpy).toHaveBeenCalledWith("Cookies cleared", "success");
+
+    // Reset global locale back to default zh-CN cleanly
+    langView.rerender(<LanguageProvider locale="zh-CN"><div /></LanguageProvider>);
+    toastSpy.mockRestore();
+  });
 });

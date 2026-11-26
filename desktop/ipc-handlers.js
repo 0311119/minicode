@@ -644,7 +644,8 @@ function registerIpcHandlers() {
   ipcMain.handle("minicode:visualization:prepare", withMainSender("minicode:visualization:prepare", (event, request) => ctx.getVisualizationSandbox().prepare(event.sender.id, request)));
   ipcMain.handle("minicode:visualization:release", withMainSender("minicode:visualization:release", (event, id) => ctx.getVisualizationSandbox().release(event.sender.id, id)));
   ipcMain.handle("minicode:visualization:consume-user-gesture", withMainSender("minicode:visualization:consume-user-gesture", (event, request) => ctx.getVisualizationSandbox().consumeUserGesture(event.sender.id, request)));
-  ipcMain.handle("minicode:embeddedBrowser:clearBrowsingData", withMainSender("minicode:embeddedBrowser:clearBrowsingData", (_event, dataTypes) => ctx.embeddedBrowserManager.clearBrowsingData(dataTypes)));
+  ipcMain.handle("minicode:embeddedBrowser:getBrowsingDataSummary", withMainSender("minicode:embeddedBrowser:getBrowsingDataSummary", (_event, timeRange) => ctx.embeddedBrowserManager.getBrowsingDataSummary(timeRange)));
+  ipcMain.handle("minicode:embeddedBrowser:clearBrowsingData", withMainSender("minicode:embeddedBrowser:clearBrowsingData", (_event, request) => ctx.embeddedBrowserManager.clearBrowsingData(request)));
   ipcMain.handle("minicode:embeddedBrowser:capture", withMainSender("minicode:embeddedBrowser:capture", (event, payload) => ctx.embeddedBrowserManager.capture(browserPayload(event, payload))));
   ipcMain.handle("minicode:openPreferredPath", withMainSender("minicode:openPreferredPath", async (_event, target, line, options = {}) => {
     const resolved = assertReadablePath(target, "File open target");

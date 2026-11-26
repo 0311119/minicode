@@ -380,3 +380,124 @@ test("history synchronous quit flush cannot be overwritten by an older paused as
   assert.equal(afterOldRename[0].title, "Latest Before Quit");
   assert.equal(await history.flush(), false);
 });
+
+test("clearBrowsingData filters history and downloads by timeRange, summarizes counts, resets siteSettings/formData on demand, and rejects invalid scopes", async (t) => {
+  const vm = require("node:vm");
+  const root = makeTestDirectory(path.join(os.tmpdir(), "minicode-clear-scope-"));
+  t.after(() => { try { fs.chmodSync(root, 0o700); } catch {} });
+  const settingsFile = path.join(root, "browser-settings.json");
+  const downloadsFile = path.join(root, "browser-downloads.json");
+  const historyPath = path.join(root, "browser-history.json");
+  const personalFile = path.join(root, "personal.enc");
+  const recentFile = path.join(root, "recent-file.txt");
+  const oldFile = path.join(root, "old-file.txt");
+  fs.writeFileSync(recentFile, "keep-recent-binary", "utf8");
+  fs.writeFileSync(oldFile, "keep-old-binary", "utf8");
+
+  const now = Date.now();
+  const halfHourAgo = now - 30 * 60_000;
+  const twoDaysAgo = now - 2 * 86_400_000;
+
+  const historyBox = { exports: {} };
+  const histFilename = require.resolve("./browser-history");
+  vm.runInNewContext(fs.readFileSync(histFilename, "utf8"), {
+    module: historyBox, exports: historyBox.exports,
+    require: name => (name === "./utils" ? require("./utils") : require(name)),
+    __dirname: path.dirname(histFilename), __filename: histFilename, process, console, Buffer, URL, setTimeout, clearTimeout,
+  }, { filename: histFilename });
+  const history = historyBox.exports;
+  history.init(historyPath);
+  const oldVisitId = history.recordVisit("https://old.example/page", "Old Visit", "user");
+  const recentVisitId = history.recordVisit("https://recent.example/a", "Recent Visit A", "user");
+  const recentSecondId = history.recordVisit("https://recent.example/b", "Recent Visit B", "agent");
+  assert.equal(history.flushSync(), true);
+  const seededVisits = JSON.parse(fs.readFileSync(historyPath, "utf8")).map(entry =>
+    entry.id === oldVisitId ? { ...entry, visitTime: twoDaysAgo } : { ...entry, visitTime: halfHourAgo }
+  );
+  fs.writeFileSync(historyPath, JSON.stringify(seededVisits), "utf8");
+  history.init(historyPath);
+  assert.equal(recentVisitId !== oldVisitId && recentSecondId !== oldVisitId, true);
+
+  fs.writeFileSync(downloadsFile, JSON.stringify([
+    { id: "dl-recent", filename: "recent-file.txt", url: "https://dl.example/r", path: recentFile, state: "completed", receivedBytes: 10, totalBytes: 10, startedAt: halfHourAgo },
+    { id: "dl-old", filename: "old-file.txt", url: "https://dl.example/o", path: oldFile, state: "completed", receivedBytes: 10, totalBytes: 10, startedAt: twoDaysAgo },
+  ]), "utf8");
+
+  const { createBrowserPersonalData } = require("./browser-personal-data");
+  const personal = createBrowserPersonalData({
+    filePath: personalFile,
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      getSelectedStorageBackend: () => "keychain",
+      encryptString: text => Buffer.from(text, "utf8"),
+      decryptString: buf => buf.toString("utf8"),
+    },
+  });
+  personal.savePassword({ origin: "https://saved.example", username: "alice", password: "secret" });
+  personal.saveContact({ fullName: "Alice", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "alice@example.com", phone: "" });
+
+  const mockSession = {
+    clearStorageData: async () => {},
+    clearCache: async () => {},
+    cookies: { get: async () => [{ domain: ".recent.example" }, { domain: "recent.example" }, { domain: ".old.example" }] },
+    getCacheSize: async () => 2048,
+  };
+  const managerBox = { exports: {} };
+  const managerFilename = require.resolve("./embedded-browser-manager");
+  vm.runInNewContext(fs.readFileSync(managerFilename, "utf8"), {
+    module: managerBox, exports: managerBox.exports,
+    __dirname: path.dirname(managerFilename), __filename: managerFilename, process, console, URL, Buffer, AbortController, Date, setTimeout, clearTimeout,
+    require(name) {
+      if (name === "electron") {
+        return {
+          WebContentsView: class {},
+          app: { getPath: () => root, getLocale: () => "zh-CN" },
+          dialog: {},
+          Menu: {},
+          shell: {},
+          session: { fromPartition: () => mockSession },
+        };
+      }
+      return require(name);
+    },
+  }, { filename: managerFilename });
+  const manager = managerBox.exports;
+  manager.init({ browserSettingsPath: settingsFile, browserHistory: history, browserPersonalData: personal, getMainWindows: () => [] });
+  manager.setSitePolicy({ origin: "https://recent.example", category: "notifications", setting: "allow" });
+
+  const hourSummary = await manager.getBrowsingDataSummary("lastHour");
+  assert.deepEqual({ ...hourSummary.history }, { firstSite: "recent.example", siteCount: 1 });
+  assert.deepEqual({ ...hourSummary.siteData }, { siteCount: 2 });
+  assert.deepEqual({ ...hourSummary.cache }, { sizeBytes: 2048 });
+  assert.deepEqual({ ...hourSummary.downloads }, { count: 1 });
+  assert.equal(hourSummary.capabilities.formData, true);
+
+  const allSummary = await manager.getBrowsingDataSummary("allTime");
+  assert.equal(allSummary.history.siteCount, 2);
+  assert.equal(allSummary.downloads.count, 2);
+
+  await assert.rejects(() => manager.clearBrowsingData({ dataTypes: [], timeRange: "lastHour" }), /Unsupported browser data type/);
+  await assert.rejects(() => manager.clearBrowsingData({ dataTypes: ["history"], timeRange: "invalidRange" }), /Unsupported browser data time range/);
+
+  // Clear lastHour history + downloads only: older entries and files on disk remain intact; passwords and sitePolicy remain intact.
+  await manager.clearBrowsingData({ dataTypes: ["history", "downloads"], timeRange: "lastHour" });
+  assert.deepEqual(Array.from(history.search(), v => v.id), [oldVisitId]);
+  const reloadedHistory = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(histFilename, "utf8"), {
+    module: reloadedHistory, exports: reloadedHistory.exports,
+    require: name => (name === "./utils" ? require("./utils") : require(name)),
+    __dirname: path.dirname(histFilename), __filename: histFilename, process, console, Buffer, URL, setTimeout, clearTimeout,
+  }, { filename: histFilename });
+  reloadedHistory.exports.init(historyPath);
+  assert.deepEqual(Array.from(reloadedHistory.exports.search(), v => v.id), [oldVisitId]);
+  assert.deepEqual(Array.from(manager.listDownloads(), d => d.id), ["dl-old"]);
+  assert.equal(fs.readFileSync(recentFile, "utf8"), "keep-recent-binary");
+  assert.equal(fs.readFileSync(oldFile, "utf8"), "keep-old-binary");
+  assert.equal(manager.getSitePolicy().sites.length, 1);
+
+  // Explicit formData + siteSettings clear contacts and per-site policies while keeping saved passwords.
+  await manager.clearBrowsingData({ dataTypes: ["formData", "siteSettings"], timeRange: "allTime" });
+  assert.equal(personal.listContacts().length, 0);
+  assert.equal(personal.listPasswords().items.length, 1);
+  assert.equal(manager.getSitePolicy().sites.length, 0);
+});

@@ -1679,25 +1679,134 @@ async function clearSiteData(payload = {}) {
   return true;
 }
 
-async function clearBrowsingData(dataTypes = ["cookies", "siteData", "cache", "downloads", "history"]) {
-  if (!Array.isArray(dataTypes) || dataTypes.some(type => !["cookies", "siteData", "cache", "downloads", "history"].includes(type))) {
+const BROWSING_DATA_TIME_RANGES = {
+  lastHour: 3_600_000,
+  lastDay: 86_400_000,
+  lastWeek: 604_800_000,
+  lastMonth: 2_419_200_000,
+  allTime: 0,
+};
+const ALL_BROWSER_DATA_TYPES = ["history", "cookies", "siteData", "cache", "downloads", "formData", "siteSettings"];
+
+function browsingDataCutoff(timeRange = "allTime", now = Date.now()) {
+  if (!(timeRange in BROWSING_DATA_TIME_RANGES)) throw new Error("Unsupported browser data time range.");
+  const windowMs = BROWSING_DATA_TIME_RANGES[timeRange];
+  return windowMs > 0 ? Math.max(0, now - windowMs) : 0;
+}
+
+async function getBrowsingDataSummary(timeRange = "lastHour") {
+  const cutoff = browsingDataCutoff(timeRange);
+  let historyVisits = [];
+  if (browserHistory?.search) {
+    try { historyVisits = browserHistory.search({ text: "", source: "all" }) || []; } catch { historyVisits = []; }
+  }
+  const historySites = new Set();
+  let firstSite = null;
+  for (const visit of historyVisits) {
+    if (cutoff > 0 && Number(visit?.visitTime || 0) < cutoff) continue;
+    let host = "";
+    try { host = new URL(visit.url).hostname || visit.url; } catch { host = String(visit?.url || ""); }
+    if (!host) continue;
+    if (firstSite === null) firstSite = host;
+    historySites.add(host);
+  }
+  const browserSession = session.fromPartition(DEFAULT_PARTITION);
+  let siteData = null;
+  if (browserSession?.cookies?.get) {
+    try {
+      const cookies = await browserSession.cookies.get({});
+      const domains = new Set();
+      for (const cookie of cookies || []) {
+        const domain = typeof cookie?.domain === "string" ? cookie.domain.replace(/^\./, "") : "";
+        if (domain) domains.add(domain);
+      }
+      siteData = { siteCount: domains.size };
+    } catch { siteData = null; }
+  }
+  let cache = null;
+  if (browserSession?.getCacheSize) {
+    try {
+      const sizeBytes = await browserSession.getCacheSize();
+      if (Number.isFinite(sizeBytes)) cache = { sizeBytes };
+    } catch { cache = null; }
+  }
+  const downloadsCount = listDownloads().filter(record =>
+    ["completed", "cancelled", "interrupted"].includes(record.state)
+    && !downloadItems.has(record.id)
+    && (cutoff <= 0 || Number(record.startedAt || 0) >= cutoff)
+  ).length;
+  return {
+    history: { firstSite, siteCount: historySites.size },
+    siteData,
+    cache,
+    downloads: { count: downloadsCount },
+    capabilities: {
+      history: Boolean(browserHistory),
+      siteData: true,
+      cache: true,
+      downloads: true,
+      formData: Boolean(browserPersonalData && browserPersonalData.listPasswords().available),
+      siteSettings: true,
+    },
+  };
+}
+
+async function clearBrowsingData(request = ["cookies", "siteData", "cache", "downloads", "history"]) {
+  const normalized = Array.isArray(request)
+    ? { dataTypes: request, timeRange: "allTime" }
+    : request && typeof request === "object"
+      ? { dataTypes: request.dataTypes, timeRange: request.timeRange ?? "allTime" }
+      : null;
+  if (!normalized || !Array.isArray(normalized.dataTypes) || normalized.dataTypes.length === 0
+    || normalized.dataTypes.some(type => !ALL_BROWSER_DATA_TYPES.includes(type))) {
     throw new Error("Unsupported browser data type.");
   }
+  const cutoff = browsingDataCutoff(normalized.timeRange);
+  const types = Array.from(new Set(normalized.dataTypes));
   const storages = [];
-  if (dataTypes.includes("cookies")) storages.push("cookies");
-  if (dataTypes.includes("siteData")) storages.push("filesystem", "indexdb", "localstorage", "serviceworkers", "cachestorage");
-  if (storages.length || dataTypes.includes("cache")) {
+  if (types.includes("cookies")) storages.push("cookies");
+  if (types.includes("siteData")) storages.push("filesystem", "indexdb", "localstorage", "serviceworkers", "cachestorage");
+  if (storages.length || types.includes("cache")) {
     const browserSession = session.fromPartition(DEFAULT_PARTITION);
     if (storages.length) await browserSession.clearStorageData({ storages });
-    if (dataTypes.includes("cache")) await browserSession.clearCache();
+    if (types.includes("cache")) await browserSession.clearCache();
   }
-  if (dataTypes.includes("history")) await browserHistory.clear();
-  if (dataTypes.includes("downloads")) {
+  if (types.includes("history") && browserHistory) {
+    await browserHistory.clear(cutoff > 0 ? { since: cutoff } : undefined);
+  }
+  if (types.includes("downloads")) {
     listDownloads();
-    const nextRecords = downloadRecords.filter(record => downloadItems.has(record.id));
+    const nextRecords = downloadRecords.filter(record =>
+      downloadItems.has(record.id) || (cutoff > 0 && Number(record.startedAt || 0) < cutoff)
+    );
     saveDownloads(nextRecords);
     downloadRecords = nextRecords;
     publishDownloads();
+  }
+  if (types.includes("formData")) {
+    if (!browserPersonalData || typeof browserPersonalData.clearContacts !== "function") {
+      throw new Error("Autofill form data storage is unavailable.");
+    }
+    browserPersonalData.clearContacts();
+  }
+  if (types.includes("siteSettings")) {
+    loadBrowserSettings();
+    const next = {
+      ...browserSettings,
+      sitePermissions: {},
+      sitePolicy: {
+        defaults: Object.fromEntries(SITE_CATEGORIES.map(category => [category.id, category.defaultSetting])),
+        origins: {},
+        devices: [],
+      },
+    };
+    saveBrowserSettings(next);
+    sessionDeviceGrants.clear();
+    for (const entry of views.values()) {
+      entry.documentGrants.clear();
+      applyAudioPolicy(entry);
+      void presentGuestPermission(entry);
+    }
   }
   return true;
 }
@@ -2453,6 +2562,7 @@ module.exports = {
   closeConversation,
   transferOwner,
   clearSiteData,
+  getBrowsingDataSummary,
   clearBrowsingData,
   capture,
   disposeAll,

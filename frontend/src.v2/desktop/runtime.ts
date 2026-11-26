@@ -227,7 +227,16 @@ export type BrowserPageCommand = { id: string; conversationId: string } & (
   | { action: "zoom"; zoomFactor?: number }
   | { action: "print" | "screenshot" | "site-info" }
 );
-export type BrowserDataType = "cookies" | "siteData" | "cache" | "downloads" | "history";
+export type BrowserDataType = "cookies" | "siteData" | "cache" | "downloads" | "history" | "formData" | "siteSettings";
+export type BrowserDataTimeRange = "lastHour" | "lastDay" | "lastWeek" | "lastMonth" | "allTime";
+export type BrowserClearDataRequest = BrowserDataType[] | { dataTypes: BrowserDataType[]; timeRange?: BrowserDataTimeRange };
+export interface BrowserDataSummary {
+  history: { firstSite: string | null; siteCount: number };
+  siteData: { siteCount: number } | null;
+  cache: { sizeBytes: number } | null;
+  downloads: { count: number } | null;
+  capabilities?: Partial<Record<Exclude<BrowserDataType, "cookies">, boolean>>;
+}
 export interface ImportableBrowserProfile {
   source: "chrome";
   appName: string;
@@ -785,7 +794,8 @@ export interface MiniCodeDesktop {
     downloadAction(payload: { action: "open-folder" | "open" | "reveal" | "remove" | "pause" | "resume" | "cancel"; id?: string }): Promise<string>;
     onDownloadsChanged(callback: (records: BrowserDownload[]) => void): () => void;
     capture(payload: BrowserCaptureRequest): Promise<BrowserCaptureImage>;
-    clearBrowsingData(dataTypes?: BrowserDataType[]): Promise<boolean>;
+    getBrowsingDataSummary?(timeRange?: BrowserDataTimeRange): Promise<BrowserDataSummary>;
+    clearBrowsingData(request?: BrowserClearDataRequest): Promise<boolean>;
     create(payload: { id: string; url: string; conversationId: string }): Promise<EmbeddedBrowserState>;
     list(payload: { conversationId: string }): Promise<EmbeddedBrowserState[]>;
     transferOwner(payload: { fromOwner: string; toOwner: string }): Promise<number>;
@@ -869,7 +879,8 @@ export function desktopNotificationConversationVisible(conversationId: string, a
 export const onDesktopPreferencesChanged = (callback: (preferences: DesktopPreferences) => void) => desktop()!.preferences.onChanged(callback);
 export const browserHistorySearch = async (query: { text?: string; source?: "all" | "agent" | "other" }) => desktop()!.browser.history(query);
 export const browserHistoryRemove = async (ids: string[]) => desktop()!.browser.removeHistory(ids);
-export const embeddedBrowserClearBrowsingData = (dataTypes?: BrowserDataType[]) => desktop()!.embeddedBrowser.clearBrowsingData(dataTypes);
+export const embeddedBrowserGetBrowsingDataSummary = (timeRange?: BrowserDataTimeRange) => desktop()?.embeddedBrowser?.getBrowsingDataSummary?.(timeRange);
+export const embeddedBrowserClearBrowsingData = (request?: BrowserClearDataRequest) => desktop()!.embeddedBrowser.clearBrowsingData(request);
 export const embeddedBrowserCapture = (payload: BrowserCaptureRequest) => desktop()!.embeddedBrowser.capture(payload);
 
 export const isDesktop = (): boolean =>
