@@ -976,10 +976,10 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       ]} />}
       </div>
       </>}
-      {removingMarketplace && <MarketplaceRemoveDialog marketplace={removingMarketplace.source} onLoadInstalled={loadMarketplacePlugins}
+      {removingMarketplace && <MarketplaceRemoveDialog active={active} marketplace={removingMarketplace.source} onLoadInstalled={loadMarketplacePlugins}
         onUninstall={uninstallMarketplacePlugin} onRefreshRuntime={refreshMarketplaceRuntime}
         onRemove={() => removeMarketplace(removingMarketplace.source)} onClose={() => setRemovingMarketplace(undefined)} />}
-      {marketplaceDialogOpen && <PluginMarketplaceDialog onAdd={addMarketplace} onClose={() => setMarketplaceDialogOpen(false)} />}
+      {marketplaceDialogOpen && <PluginMarketplaceDialog active={active} onAdd={addMarketplace} onClose={() => setMarketplaceDialogOpen(false)} />}
     </div>
   );
 };

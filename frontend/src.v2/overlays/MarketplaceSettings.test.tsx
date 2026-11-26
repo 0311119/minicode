@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { hasActiveFocusTrap } from "../hooks/useFocusTrap";
 import { MarketplaceRemoveDialog, MarketplaceSettings } from "./MarketplaceSettings";
 import type { PluginEntry, PluginMarketplace } from "./PluginsTab";
 vi.hoisted(() => {
@@ -85,4 +86,34 @@ it("stops the remaining uninstall sequence after the owning dialog unmounts", as
   await act(async () => complete([]));
   expect(uninstall).toHaveBeenCalledTimes(1);
   expect(remove).not.toHaveBeenCalled();
+});
+
+it("suppresses portal rendering, loading, and focus trapping while inactive", async () => {
+  const loadInstalled = vi.fn(async () => installed);
+  const onClose = vi.fn();
+  const view = render(<MarketplaceRemoveDialog active={false} marketplace={market} onLoadInstalled={loadInstalled}
+    onUninstall={vi.fn(async () => [])} onRefreshRuntime={vi.fn()} onRemove={vi.fn()} onClose={onClose} />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(loadInstalled).not.toHaveBeenCalled();
+  expect(hasActiveFocusTrap()).toBe(false);
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(onClose).not.toHaveBeenCalled();
+
+  view.rerender(<MarketplaceRemoveDialog active marketplace={market} onLoadInstalled={loadInstalled}
+    onUninstall={vi.fn(async () => [])} onRefreshRuntime={vi.fn()} onRemove={vi.fn()} onClose={onClose} />);
+  expect(await screen.findByRole("dialog")).toBeTruthy();
+  expect(loadInstalled).toHaveBeenCalledTimes(1);
+  expect(hasActiveFocusTrap()).toBe(true);
+
+  view.rerender(<MarketplaceRemoveDialog active={false} marketplace={market} onLoadInstalled={loadInstalled}
+    onUninstall={vi.fn(async () => [])} onRefreshRuntime={vi.fn()} onRemove={vi.fn()} onClose={onClose} />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(hasActiveFocusTrap()).toBe(false);
+
+  view.rerender(<MarketplaceRemoveDialog active marketplace={market} onLoadInstalled={loadInstalled}
+    onUninstall={vi.fn(async () => [])} onRefreshRuntime={vi.fn()} onRemove={vi.fn()} onClose={onClose} />);
+  expect(await screen.findByRole("dialog")).toBeTruthy();
+  expect(loadInstalled).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(document, { key: "Escape" });
+  expect(onClose).toHaveBeenCalledTimes(1);
 });

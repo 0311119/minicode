@@ -539,4 +539,33 @@ describe("ScheduledTasksPage local navigation and editor chain", () => {
     await act(async () => { useAppStore.setState({ isConnected: true }); });
     expect(within(history()).getByText("Reconnect recovered A result")).toBeTruthy();
   });
+
+  it("shows empty and search-mismatch status states only after initial scheduled task list load completes", async () => {
+    let resolvePending!: (value: ReturnType<typeof ack>) => void;
+    let mode: "pending" | "empty" | "populated" = "pending";
+    useAppStore.setState({ isConnected: true });
+    mocks.send.mockImplementation(async (command: Record<string, unknown>) => {
+      if (command.type === "scheduler.list") {
+        if (mode === "pending") return new Promise(resolve => { resolvePending = resolve; });
+        if (mode === "empty") return ack("scheduler.list", { tasks: [], runs: [] });
+        return ack("scheduler.list", { tasks: [task("Alpha", "C:/A", "chat-A")], runs: [] });
+      }
+      return ack(String(command.type), {});
+    });
+    const view = await renderPage();
+    expect(screen.getByText("正在读取定时任务…")).toBeTruthy();
+    expect(screen.queryByText("暂无定时任务")).toBeNull();
+    await act(async () => { resolvePending(ack("scheduler.list", { tasks: [], runs: [] })); });
+    expect(screen.queryByText("正在读取定时任务…")).toBeNull();
+    expect(screen.getByText("暂无定时任务").getAttribute("role")).toBe("status");
+
+    mode = "populated";
+    view.unmount();
+    await renderPage();
+    expect(screen.getByText("Alpha task")).toBeTruthy();
+    expect(screen.queryByText("没有匹配的定时任务")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "搜索定时任务" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索定时任务" }), { target: { value: "does-not-match" } });
+    expect(screen.getByText("没有匹配的定时任务").getAttribute("role")).toBe("status");
+  });
 });

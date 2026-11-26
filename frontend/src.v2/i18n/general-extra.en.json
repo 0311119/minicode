@@ -89,5 +89,7 @@
   "根据聊天创建记忆，并使用这些记忆为今后的聊天提供个性化体验。": "Create memories from chats and use them to personalize future chats.",
   "删除所选主机上的全部 MiniCode 记忆": "Delete all MiniCode memories on the selected host",
   "编辑所选电脑上的 AGENTS.md 文件。项目指令也可能适用。": "Edit AGENTS.md on the selected computer. Project instructions may also apply.",
-  "选择代理可在何处读取或编辑文件。": "Choose where the agent can read or edit files."
+  "选择代理可在何处读取或编辑文件。": "Choose where the agent can read or edit files.",
+  "{label}，当前：{value}": "{label}, current: {value}",
+  "未选择": "None selected"
 }

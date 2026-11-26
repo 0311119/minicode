@@ -65,6 +65,7 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
   const [taskMenu, setTaskMenu] = useState<{ row: ScheduledTaskRow; anchor: HTMLButtonElement } | null>(null);
   const [pendingTaskId, setPendingTaskId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [listError, setListError] = useState("");
   const [reload, setReload] = useState(0);
   const [editors, setEditors] = useState<PageEditor[]>([]);
@@ -77,12 +78,12 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
   useEffect(() => {
     if (!active || !isConnected) { setLoading(false); return; }
     let cancelled = false;
-    setLoading(true); setListError("");
+    setLoading(true); setLoaded(false); setListError("");
     void sendClientCommandAwaitResult({ type: "scheduler.list", scheduler_scope: "global" }, "scheduler.list").then(result => {
       if (cancelled) return;
       if (!commandResultSucceeded(result)) throw new Error(result.message || tr("无法读取定时任务。"));
       const data = result.data as unknown as { tasks: ScheduledTaskEntry[]; runs: ScheduledTaskRunEntry[] };
-      setRows(data.tasks.map(task => ({ task, owner: taskOwner(task) }))); setRuns(data.runs);
+      setRows(data.tasks.map(task => ({ task, owner: taskOwner(task) }))); setRuns(data.runs); setLoaded(true);
     }).catch(error => { if (!cancelled) setListError(errorMessage(error)); })
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
@@ -177,6 +178,9 @@ export function ScheduledTasksPage({ active = true }: { active?: boolean }) {
           </button>
           <button type="button" className="mc-icon-button scheduled-task-actions" aria-label={tr("已安排任务操作")} title={tr("已安排任务操作")} aria-haspopup="menu" aria-expanded={taskMenu?.row.task.id === row.task.id} disabled={Boolean(pendingTaskId)} onClick={event => setTaskMenu({ row, anchor: event.currentTarget })}><MoreHorizontal size={16} /></button>
         </div>)}
+        {!loading && !listError && isConnected && loaded && visibleRows.length === 0 && (
+          <p className="scheduled-task-note" role="status">{query.trim() || filter !== "all" ? tr("没有匹配的定时任务") : tr("暂无定时任务")}</p>
+        )}
         {loading && <p className="scheduled-task-note" role="status">{tr("正在读取定时任务…")}</p>}
         {listError && <div className="scheduled-task-note" role="alert">{listError}<button type="button" onClick={() => setReload(version => version + 1)}>{tr("重试")}</button></div>}
         {!isConnected && <p className="scheduled-task-note" role="status">{tr("后端连接尚未就绪，恢复连接后将重新加载。")}</p>}

@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SelectMenu } from "./SelectMenu";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { LanguageProvider } from "../i18n";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
 
 const ControlledSelect = ({ disabled = false }: { disabled?: boolean }) => {
@@ -662,5 +663,61 @@ describe("SelectMenu", () => {
     fireEvent.click(screen.getByRole("button", { name: "推理强度，当前：自动" }));
     view.rerender(<><ControlledSelect disabled /><button>Next</button></>);
     expect(screen.queryByRole("listbox")).toBeNull();
+  });
+
+  it("localizes trigger accessible name and fallback labels between zh-CN and en-US", () => {
+    const view = render(
+      <LanguageProvider locale="en-US">
+        <SelectMenu ariaLabel="Reasoning effort" value="" onValueChange={() => {}}>
+          <option value="high">High</option>
+        </SelectMenu>
+      </LanguageProvider>
+    );
+    const trigger = screen.getByRole("button", { name: "Reasoning effort, current: None selected" });
+    expect(trigger.textContent).toContain("Choose");
+
+    view.rerender(
+      <LanguageProvider locale="zh-CN">
+        <SelectMenu ariaLabel="推理强度" value="" onValueChange={() => {}}>
+          <option value="high">高</option>
+        </SelectMenu>
+      </LanguageProvider>
+    );
+    const zhTrigger = screen.getByRole("button", { name: "推理强度，当前：未选择" });
+    expect(zhTrigger.textContent).toContain("请选择");
+  });
+
+  it("recovers focus and closes via Escape after an open menu refreshes and unmounts the focused option inside a modal", async () => {
+    const onDialogEscape = vi.fn();
+    function RefreshingModal({ options }: { options: string[] }) {
+      const [value, setValue] = useState("old");
+      const dialogRef = useFocusTrap(true);
+      return (
+        <div ref={dialogRef} role="dialog" aria-modal="true" tabIndex={-1}
+          onKeyDown={(e) => { if (e.key === "Escape") onDialogEscape(); }}>
+          <SelectMenu className="settings-select" ariaLabel="模型" value={value} onValueChange={setValue}>
+            {options.map(opt => <option key={opt} value={opt}>{opt}</option>)}
+          </SelectMenu>
+        </div>
+      );
+    }
+    const view = render(<RefreshingModal options={["old", "stay"]} />);
+    const trigger = screen.getByRole("button", { name: "模型，当前：old" });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const oldOption = await screen.findByRole("option", { name: "old" });
+    await waitFor(() => expect(document.activeElement).toBe(oldOption));
+
+    view.rerender(<RefreshingModal options={["fresh", "stay"]} />);
+    await waitFor(() => expect(screen.queryByRole("option", { name: "old" })).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("option", { name: "fresh" })));
+
+    (document.activeElement as HTMLElement)?.blur();
+    fireEvent.keyDown(document, { key: "Escape", keyCode: 229 });
+    expect(screen.getByRole("listbox")).toBeTruthy();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(onDialogEscape).not.toHaveBeenCalled();
   });
 });

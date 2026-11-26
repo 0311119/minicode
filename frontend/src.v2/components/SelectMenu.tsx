@@ -4,6 +4,7 @@ import type { CSSProperties, KeyboardEvent, OptionHTMLAttributes, ReactElement, 
 import { Check, ChevronDown, Search } from "../lib/icons";
 import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
 import { usePanelVisible } from "../shell/panelVisibility";
+import { useI18n } from "../i18n";
 import "./select-menu.css";
 
 type SelectOption = {
@@ -112,6 +113,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
     search,
   } = props;
   const visible = usePanelVisible();
+  const { t } = useI18n();
   const [expanded, setOpen] = useState(false);
   const open = expanded && visible;
   const [position, setPosition] = useState({ left: 0, top: 0, width: 0, maxHeight: menuMaxHeight, above: false });
@@ -123,7 +125,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
   const [activeSearchValue, setActiveSearchValue] = useState<string>();
   const closeMenu = (restoreFocus = false) => {
     setOpen(false);
-    if (restoreFocus) triggerRef.current!.focus({ preventScroll: true });
+    if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
   };
   const openedByKeyboard = useRef(false);
   const typeahead = useRef({ value: "", time: 0 });
@@ -150,15 +152,28 @@ export const SelectMenu = (props: SelectMenuProps) => {
       const path = event.composedPath();
       if (!path.includes(rootRef.current!) && !path.includes(menuRef.current!)) closeMenu();
     };
+    const handleDocumentEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
+      const activeEl = document.activeElement;
+      const activeModal = activeEl instanceof Element ? activeEl.closest('[role="dialog"][aria-modal="true"]') : null;
+      const hostModal = rootRef.current?.closest('[role="dialog"][aria-modal="true"]') ?? null;
+      if (activeModal && activeModal !== hostModal && !(menuRef.current && activeModal.contains(menuRef.current))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      closeMenu(true);
+    };
     const closeOnViewportChange = () => setOpen(false);
     const closeOnScroll = (event: Event) => { if (!event.composedPath().includes(menuRef.current!)) setOpen(false); };
     document.addEventListener("pointerdown", close);
+    document.addEventListener("keydown", handleDocumentEscape, true);
     if (!settingsSelect) {
       window.addEventListener("resize", closeOnViewportChange);
       window.addEventListener("scroll", closeOnScroll, true);
     }
     return () => {
       document.removeEventListener("pointerdown", close);
+      document.removeEventListener("keydown", handleDocumentEscape, true);
       window.removeEventListener("resize", closeOnViewportChange);
       window.removeEventListener("scroll", closeOnScroll, true);
     };
@@ -215,6 +230,20 @@ export const SelectMenu = (props: SelectMenuProps) => {
     });
     return () => { active = false; };
   }, [open, settingsSelect, search, multiple]);
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    queueMicrotask(() => {
+      if (!active || !menuRef.current) return;
+      const current = document.activeElement;
+      if (current && current !== document.body && current !== document.documentElement) return;
+      if (search) { searchRef.current?.focus({ preventScroll: true }); return; }
+      const selectedOption = menuRef.current.querySelector<HTMLButtonElement>(`${optionSelector}[${multiple ? "aria-checked" : "aria-selected"}="true"]:not(:disabled)`);
+      const first = menuRef.current.querySelector<HTMLButtonElement>(`${optionSelector}:not(:disabled)`);
+      (selectedOption ?? first ?? menuRef.current).focus({ preventScroll: true });
+    });
+    return () => { active = false; };
+  }, [open, options, search, multiple, optionSelector]);
 
   const openMenu = (keyboard = false) => {
     if (disabled || !visible) return;
@@ -375,7 +404,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
         ref={triggerRef}
         type="button"
         className="mc-select-trigger"
-        aria-label={`${ariaLabel}，当前：${selectedText || "未选择"}`}
+        aria-label={t("{label}，当前：{value}", { label: ariaLabel, value: selectedText || t("未选择") })}
         aria-describedby={ariaDescribedBy}
         aria-expanded={open}
         aria-haspopup={search ? "dialog" : multiple ? "menu" : "listbox"}
@@ -392,7 +421,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
       >
         <span className="mc-select-trigger-value">
           {selected && renderOptionIcon && <span className="mc-select-option-icon" aria-hidden="true">{renderOptionIcon(selected.value)}</span>}
-          <span className="mc-select-trigger-label">{selectedText || "请选择"}</span>
+          <span className="mc-select-trigger-label">{selectedText || t("请选择")}</span>
         </span>
         {settingsSelect ? <MenuControlSourceIcon icon="chevronDown" size={14} /> : <ChevronDown size={15} aria-hidden="true" />}
       </button>

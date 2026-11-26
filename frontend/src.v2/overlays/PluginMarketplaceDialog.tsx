@@ -2,11 +2,11 @@ import { useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "../lib/icons";
 import { useI18n } from "../i18n";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 
 export type MarketplaceAddParams = { source: string; ref_name: string | null; sparse_paths: string[] | null };
 
-export function PluginMarketplaceDialog({ onAdd, onClose }: { onAdd: (params: MarketplaceAddParams) => Promise<void>; onClose: () => void }) {
+export function PluginMarketplaceDialog({ active = true, onAdd, onClose }: { active?: boolean; onAdd: (params: MarketplaceAddParams) => Promise<void>; onClose: () => void }) {
   const { t } = useI18n();
   const [source, setSource] = useState("");
   const [refName, setRefName] = useState("");
@@ -17,8 +17,10 @@ export function PluginMarketplaceDialog({ onAdd, onClose }: { onAdd: (params: Ma
   const params: MarketplaceAddParams = { source: source.trim(), ref_name: refName.trim() || null, sparse_paths: paths.length ? paths : null };
   const fingerprint = JSON.stringify(params);
   const error = failure?.params === fingerprint ? failure.message : "";
-  const dialog = useFocusTrap(true);
+  const dialog = useFocusTrap(active);
+  useEscapeKey(() => { if (!saving) onClose(); }, active, dialog);
   const submit = async () => {
+    if (!active || saving) return;
     setSaving(true);
     setFailure(null);
     try {
@@ -30,9 +32,10 @@ export function PluginMarketplaceDialog({ onAdd, onClose }: { onAdd: (params: Ma
       setSaving(false);
     }
   };
+  if (!active) return null;
   return createPortal(<div ref={dialog} className="plugin-marketplace-backdrop" onClick={() => { if (!saving) onClose(); }}>
     <form className="plugin-marketplace-dialog" role="dialog" aria-modal="true" aria-labelledby="plugin-marketplace-title" onClick={event => event.stopPropagation()}
-      onSubmit={event => { event.preventDefault(); void submit(); }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!saving) onClose(); } }}>
+      onSubmit={event => { event.preventDefault(); void submit(); }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (active && !saving) onClose(); } }}>
       <header><h2 id="plugin-marketplace-title">{t("添加插件市场")}</h2><p>{t("从 GitHub 仓库、Git URL 或本地文件夹添加。")} <a href="https://developers.openai.com/codex/plugins/build" target="_blank" rel="noreferrer">{t("了解更多")}</a></p></header>
       {!saving && <button className="plugin-marketplace-close" type="button" aria-label={t("关闭")} onClick={onClose}><X size={16} /></button>}
       <div className="plugin-marketplace-fields">

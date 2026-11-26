@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Check, LoaderCircle, Trash2, X } from "../lib/icons";
 import { useI18n } from "../i18n";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import type { PluginEntry, PluginMarketplace } from "./PluginsTab";
 import { MarketplaceIcon } from "./MarketplaceIcon";
 
@@ -35,13 +35,14 @@ export function MarketplaceSettings({ marketplaces, search, loading, error, busy
   </section>;
 }
 
-export function MarketplaceRemoveDialog({ marketplace, onLoadInstalled, onUninstall, onRefreshRuntime, onRemove, onClose }: {
+export function MarketplaceRemoveDialog({ active = true, marketplace, onLoadInstalled, onUninstall, onRefreshRuntime, onRemove, onClose }: {
+  active?: boolean;
   marketplace: PluginMarketplace; onLoadInstalled: (marketplace: string, signal: AbortSignal) => Promise<PluginEntry[]>;
   onUninstall: (plugin: PluginEntry) => Promise<string[]>; onRefreshRuntime: () => Promise<void>;
   onRemove: () => Promise<void>; onClose: () => void;
 }) {
   const { t } = useI18n();
-  const dialog = useFocusTrap(true);
+  const dialog = useFocusTrap(active);
   const loadInstalled = useRef(onLoadInstalled).current;
   const [plugins, setPlugins] = useState<PluginEntry[]>();
   const [loadError, setLoadError] = useState("");
@@ -62,8 +63,18 @@ export function MarketplaceRemoveDialog({ marketplace, onLoadInstalled, onUninst
       if (!controller.signal.aborted) setLoadError(cause instanceof Error ? cause.message : String(cause));
     }
   };
-  useEffect(() => { void load(); return () => { loadController.current?.abort(); removalController.current?.abort(); }; }, [marketplace.name, loadInstalled]);
+  const loadedTarget = useRef<{ name: string; fn: typeof onLoadInstalled } | null>(null);
+  useEscapeKey(() => { if (!running) onClose(); }, active, dialog);
+  useEffect(() => {
+    if (!active) return;
+    const loaded = loadedTarget.current;
+    if (loaded && loaded.name === marketplace.name && loaded.fn === loadInstalled) return;
+    loadedTarget.current = { name: marketplace.name, fn: loadInstalled };
+    void load();
+  }, [active, marketplace.name, loadInstalled]);
+  useEffect(() => () => { loadController.current?.abort(); removalController.current?.abort(); }, []);
   const remove = async () => {
+    if (!active || running || plugins === undefined || Boolean(loadError)) return;
     const controller = new AbortController(); removalController.current = controller;
     setRunning(true); setError("");
     let done = completed;
@@ -80,10 +91,11 @@ export function MarketplaceRemoveDialog({ marketplace, onLoadInstalled, onUninst
       if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : String(cause));
     } finally { if (!controller.signal.aborted) setRunning(false); }
   };
+  if (!active) return null;
   return createPortal(<div className="plugin-marketplace-backdrop" ref={dialog} onClick={() => { if (!running) onClose(); }}>
     <form className="plugin-marketplace-dialog plugin-marketplace-remove" role="dialog" aria-modal="true" aria-labelledby="marketplace-remove-title"
       onClick={event => event.stopPropagation()} onSubmit={event => { event.preventDefault(); void remove(); }}
-      onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!running) onClose(); } }}>
+      onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (active && !running) onClose(); } }}>
       <header><h2 id="marketplace-remove-title">{t("移除“{name}”？", { name: marketplaceName(marketplace) })}</h2></header>
       {!running && <button type="button" className="plugin-marketplace-close" aria-label={t("关闭")} onClick={onClose}><X size={16} /></button>}
       {loadError ? <div className="plugin-marketplace-submit-error" role="alert"><p>{t("无法加载已安装插件")}</p><code>{loadError}</code><button type="button" className="settings-action-button" onClick={() => void load()}>{t("重试")}</button></div>

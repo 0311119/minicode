@@ -3,6 +3,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { pushToast } from "./ToastContainer";
+import { hasActiveFocusTrap } from "../hooks/useFocusTrap";
 import { PluginsTab, PluginSettingsToolbar } from "./PluginsTab";
 import { useAppStore } from "../stores";
 import { sendClientCommand } from "../protocol/ws-outbox";
@@ -806,5 +807,30 @@ describe("PluginsTab loading", () => {
     await screen.findByText("没有找到插件");
     fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
     expect(screen.queryByRole("menuitem", { name: "录制技能" })).toBeNull();
+  });
+
+  it("hides open marketplace dialog and releases its focus trap while PluginsTab is inactive without discarding draft input", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/marketplaces")) return Response.json({ marketplaces: [] });
+      return Response.json({ plugins: [] });
+    }));
+    const view = render(<PluginsTab active />);
+    await screen.findByText("还没有本地插件");
+    fireEvent.click(screen.getByRole("button", { name: "添加", exact: true }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加插件市场", exact: true }));
+    const dialog = await screen.findByRole("dialog", { name: "添加插件市场" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "来源", exact: true }), { target: { value: "openai/plugins" } });
+    expect(hasActiveFocusTrap()).toBe(true);
+
+    view.rerender(<PluginsTab active={false} />);
+    expect(screen.queryByRole("dialog", { name: "添加插件市场" })).toBeNull();
+    expect(hasActiveFocusTrap()).toBe(false);
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    view.rerender(<PluginsTab active />);
+    const restored = await screen.findByRole("dialog", { name: "添加插件市场" });
+    expect((within(restored).getByRole("textbox", { name: "来源", exact: true }) as HTMLInputElement).value).toBe("openai/plugins");
+    expect(hasActiveFocusTrap()).toBe(true);
   });
 });
