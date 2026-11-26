@@ -189,3 +189,158 @@ it("syncs shortcut bindings when another window updates localStorage", async () 
   expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(["Mod+Alt+Q"]);
   localStorage.removeItem(LS.shortcutBindings);
 });
+
+it("fails closed across capture, reassignment, remove, single reset, and reset-all when localStorage persistence fails", async () => {
+  const { LS } = await import("../stores/shared-helpers");
+  localStorage.setItem("unrelated.shortcut.pref", "keep-me");
+  act(() => {
+    useAppStore.setState({ shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
+    expect(useAppStore.getState().setShortcutBinding("commandPalette", "Alt+Shift+Y").ok).toBe(true);
+  });
+  const seededCommandPalette = [...useAppStore.getState().shortcutBindings.commandPalette];
+  expect(seededCommandPalette[0]).toBe("Alt+Shift+Y");
+  const seededStorage = localStorage.getItem(LS.shortcutBindings);
+  expect(seededStorage).toBeTruthy();
+
+  const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Quota exceeded", "QuotaExceededError");
+  });
+  const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const host = toolbarHost();
+  try {
+    const view = render(<><Keyboard /><ShortcutsTab active toolbarHost={host} /></>);
+    await screen.findByRole("button", { name: /^在默认浏览器中打开网页链接/ });
+
+    // 1. Capture (replace/set) fails closed and rejected shortcut does not fire
+    const cmdRow = view.container.querySelector('[data-shortcut-id="commandPalette"]') as HTMLElement;
+    fireEvent.click(within(cmdRow).getAllByRole("button", { name: "编辑 命令面板" })[0]);
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "编辑 命令面板" }), { key: "k", code: "KeyK", altKey: true, shiftKey: true });
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seededCommandPalette);
+    expect(localStorage.getItem(LS.shortcutBindings)).toBe(seededStorage);
+    expect(within(cmdRow).getByRole("alert").textContent).toBe("无法保存快捷键更改，请检查存储空间后重试。");
+    fireEvent.keyDown(window, { key: "k", code: "KeyK", altKey: true, shiftKey: true });
+    expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+
+    // 2. Conflict reassignment fails closed without removing donor or mutating target
+    const newRow = view.container.querySelector('[data-shortcut-id="newConversation"]') as HTMLElement;
+    const beforeNew = [...useAppStore.getState().shortcutBindings.newConversation];
+    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    fireEvent.click(within(newRow).getAllByRole("button", { name: "编辑 新聊天" })[0]);
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "编辑 新聊天" }), { key: "y", code: "KeyY", altKey: true, shiftKey: true });
+    await waitFor(() => expect(within(newRow).getByRole("alert").textContent).toBe("无法保存快捷键更改，请检查存储空间后重试。"));
+    expect(useAppStore.getState().shortcutBindings.newConversation).toEqual(beforeNew);
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seededCommandPalette);
+
+    // 3. Remove fails closed
+    fireEvent.click(within(cmdRow).getAllByRole("button", { name: "删除 命令面板 快捷键" })[0]);
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seededCommandPalette);
+    expect(within(cmdRow).getByRole("alert").textContent).toBe("无法保存快捷键更改，请检查存储空间后重试。");
+
+    // 4. Single-row reset fails closed
+    fireEvent.click(within(cmdRow).getByRole("button", { name: "恢复 命令面板 默认快捷键" }));
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seededCommandPalette);
+    expect(within(cmdRow).getByRole("alert").textContent).toBe("无法保存快捷键更改，请检查存储空间后重试。");
+
+    // 5. Reset-all fails closed and surfaces alert + single toast
+    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    fireEvent.click(within(host).getByRole("button", { name: "全部恢复默认" }));
+    await waitFor(() => expect(pushToast).toHaveBeenCalledWith("无法保存快捷键更改，请检查存储空间后重试。", "error"));
+    expect(screen.getAllByRole("alert").some(el => el.textContent === "无法保存快捷键更改，请检查存储空间后重试。")).toBe(true);
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seededCommandPalette);
+    expect(localStorage.getItem(LS.shortcutBindings)).toBe(seededStorage);
+    expect(localStorage.getItem("unrelated.shortcut.pref")).toBe("keep-me");
+    expect(useAppStore.getState().draft).toBe("Keep keyboard draft");
+    expect(consoleErrorSpy).toHaveBeenCalled();
+
+    // 6. Clearing failure and retrying succeeds and clears errors
+    setItemSpy.mockRestore();
+    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    fireEvent.click(within(host).getByRole("button", { name: "全部恢复默认" }));
+    await waitFor(() => expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(DEFAULT_SHORTCUT_BINDINGS.commandPalette));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(within(host).queryByRole("button", { name: "全部恢复默认" })).toBeNull();
+    expect(localStorage.getItem("unrelated.shortcut.pref")).toBe("keep-me");
+    expect(useAppStore.getState().draft).toBe("Keep keyboard draft");
+  } finally {
+    setItemSpy.mockRestore();
+    consoleErrorSpy.mockRestore();
+    localStorage.removeItem(LS.shortcutBindings);
+    localStorage.removeItem("unrelated.shortcut.pref");
+  }
+});
+
+it("aborts reset-all before clearing bindings when primaryNumberShortcutTarget update fails", async () => {
+  const { LS } = await import("../stores/shared-helpers");
+  const preferences = { primaryNumberShortcutTarget: "sidebar", externalBrowserLinkShortcut: "alt", defaultTerminalLocation: "bottom", composerPlainTextMode: false };
+  native.get.mockResolvedValue(preferences);
+  native.set.mockRejectedValueOnce(new Error("Actual primary IPC failure"));
+  act(() => {
+    useAppStore.setState({ shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
+    expect(useAppStore.getState().setShortcutBinding("commandPalette", "Alt+Shift+Y").ok).toBe(true);
+  });
+  const seeded = [...useAppStore.getState().shortcutBindings.commandPalette];
+  vi.mocked(showConfirm).mockResolvedValueOnce(true);
+  const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const host = toolbarHost();
+  try {
+    render(<><Behavior /><ShortcutsTab toolbarHost={host} /></>);
+    fireEvent.click(await within(host).findByRole("button", { name: "全部恢复默认" }));
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
+    expect(pushToast).toHaveBeenCalledWith("未能重置数字快捷键偏好，所有快捷键未变更。请重试。", "error");
+    expect(pushToast).not.toHaveBeenCalledWith("Actual primary IPC failure", "error");
+    expect(screen.getByRole("alert").textContent).toBe("未能重置数字快捷键偏好，所有快捷键未变更。请重试。");
+    expect(native.set).toHaveBeenCalledExactlyOnceWith({ primaryNumberShortcutTarget: "tabs" });
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seeded);
+    expect(within(host).getByRole("button", { name: "全部恢复默认" })).toBeTruthy();
+    expect(consoleErrorSpy).toHaveBeenCalled();
+  } finally {
+    consoleErrorSpy.mockRestore();
+    localStorage.removeItem(LS.shortcutBindings);
+  }
+});
+
+it("surfaces partial failure and preserves retry when externalBrowserLinkShortcut reset fails", async () => {
+  const { LS } = await import("../stores/shared-helpers");
+  let preferences = { primaryNumberShortcutTarget: "sidebar", externalBrowserLinkShortcut: "alt", defaultTerminalLocation: "bottom", composerPlainTextMode: false };
+  native.get.mockResolvedValue(preferences);
+  native.set.mockImplementation(async patch => {
+    if ("externalBrowserLinkShortcut" in patch) throw new Error("Actual external IPC failure");
+    preferences = { ...preferences, ...patch };
+    for (const listener of native.listeners) listener(preferences as never);
+    return preferences;
+  });
+  act(() => {
+    useAppStore.setState({ shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
+    expect(useAppStore.getState().setShortcutBinding("commandPalette", "Alt+Shift+Y").ok).toBe(true);
+  });
+  vi.mocked(showConfirm).mockResolvedValueOnce(true);
+  const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const host = toolbarHost();
+  try {
+    render(<><Behavior /><ShortcutsTab toolbarHost={host} /></>);
+    fireEvent.click(await within(host).findByRole("button", { name: "全部恢复默认" }));
+    await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
+    expect(pushToast).toHaveBeenCalledWith("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。", "error");
+    expect(pushToast).not.toHaveBeenCalledWith("Actual external IPC failure", "error");
+    expect(screen.getByRole("alert").textContent).toBe("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。");
+    expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(DEFAULT_SHORTCUT_BINDINGS.commandPalette);
+    expect(preferences.primaryNumberShortcutTarget).toBe("tabs");
+    expect(preferences.externalBrowserLinkShortcut).toBe("alt");
+    const retryBtn = within(host).getByRole("button", { name: "全部恢复默认" });
+    expect(retryBtn).toBeTruthy();
+
+    native.set.mockImplementation(async patch => {
+      preferences = { ...preferences, ...patch };
+      for (const listener of native.listeners) listener(preferences as never);
+      return preferences;
+    });
+    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    fireEvent.click(retryBtn);
+    await waitFor(() => expect(within(host).queryByRole("button", { name: "全部恢复默认" })).toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(preferences.externalBrowserLinkShortcut).toBe("primary");
+  } finally {
+    consoleErrorSpy.mockRestore();
+    localStorage.removeItem(LS.shortcutBindings);
+  }
+});

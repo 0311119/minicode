@@ -113,13 +113,16 @@ export const readLS = (key: string): string | null => {
   }
 };
 
-export const writeLS = (key: string, value: string) => {
+export const tryWriteLS = (key: string, value: string): { ok: true } | { ok: false; error: unknown } => {
   try {
     localStorage.setItem(key, value);
-  } catch {
-    /* noop */
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error };
   }
 };
+
+export const writeLS = (key: string, value: string): boolean => tryWriteLS(key, value).ok;
 
 // ── Theme & text scale ─────────────────────────────────────────────
 

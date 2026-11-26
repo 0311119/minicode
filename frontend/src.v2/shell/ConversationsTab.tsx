@@ -639,6 +639,32 @@ export const ConversationsTab = memo(function ConversationsTab({
     renameStateRef.current = { ...renameStateRef.current, renaming: null };
     setRenaming(null);
   }, []);
+  const renameConversationFromMenu = useCallback(async (id: string, currentTitle: string) => {
+    const title = await showPrompt({
+      title: tr("重命名聊天"),
+      message: tr("聊天名称"),
+      defaultValue: currentTitle,
+      confirmLabel: tr("保存"),
+      allowEmpty: true,
+    });
+    if (title === null || title === currentTitle) return;
+    try {
+      const result = await wsOutbox.sendClientCommandAwaitResult({
+        type: "conversation.rename",
+        conversation_id: id,
+        title,
+      }, "conversation.rename");
+      if (!wsOutbox.commandResultSucceeded(result)) {
+        pushToast(result.message || "Unable to rename the conversation.", "error", 6000);
+      }
+    } catch (error) {
+      pushToast(
+        error instanceof Error ? error.message : "Unable to rename the conversation.",
+        "error",
+        6000,
+      );
+    }
+  }, [tr]);
   const commitRename = useCallback(() => {
     const current = renameStateRef.current;
     const title = current.renameValue;
@@ -760,6 +786,7 @@ export const ConversationsTab = memo(function ConversationsTab({
       onSwitch={handleSwitch}
       onSetMenuFor={setMenuFor}
       onStartRename={startRename}
+      onRenameFromMenu={renameConversationFromMenu}
       onCommitRename={commitRename}
       onCancelRename={cancelRename}
       onSetRenameValue={handleRenameValueChange}
@@ -791,6 +818,7 @@ export const ConversationsTab = memo(function ConversationsTab({
     renameValue,
     renaming,
     renamingRow,
+    renameConversationFromMenu,
     startRename,
     setPinned, setReadState, setProject, projectOptions, projectMemberships, sections, sectionByThread, pullRequestStatuses,
     moveToSection, createSectionForThread,

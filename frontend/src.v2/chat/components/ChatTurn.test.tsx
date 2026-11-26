@@ -872,7 +872,7 @@ describe("ChatTurn", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
     expect(screen.getByRole("button", { name: "展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
-    expect(screen.getByText("用时 3秒")).toBeTruthy();
+    expect(screen.getByText("处理失败（用时 3秒）")).toBeTruthy();
     expect(screen.getByText("HTTP 407 Proxy Authentication Required")).toBeTruthy();
     expect(screen.queryByText("已运行", { selector: ".activity-cell-name" })).toBeNull();
   });

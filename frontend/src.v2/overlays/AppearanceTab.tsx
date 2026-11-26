@@ -64,6 +64,7 @@ function AppearanceSettings({ active }: { active: boolean }) {
   const { preferences, update } = useDesktopPreferences();
   const [dockIconPreviews, setDockIconPreviews] = useState<DockIconPreviews | null>(null);
   const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
   useEffect(() => {
     if (!api || !macOS) return;
     let current = true;
@@ -90,13 +91,23 @@ function AppearanceSettings({ active }: { active: boolean }) {
   const canReset = separateModes || textScale !== 1 || codeScale * codeBase !== 12 || motion !== "system" || pointer || markers !== "color" || advancedThemeChanged || platformChanged;
   const reset = async () => {
     setResetting(true);
+    setResetError(null);
     const localReset = async () => { useAppStore.getState().resetAdvancedAppearance(supportsTranslucency); setSeparateModes(false); };
     try {
-      const results = await Promise.allSettled([localReset(), ...(platformChanged ? [update(platformReset)] : [])]);
-      for (const result of results) {
-        if (result.status === "rejected") pushToast(t("部分外观设置未能恢复。请重试：{error}", {
-          error: result.reason instanceof Error ? result.reason.message : String(result.reason),
-        }), "error");
+      const [localResult, platformResult] = await Promise.allSettled([
+        localReset(),
+        ...(platformChanged ? [update(platformReset, { silent: true, rethrow: true })] : []),
+      ]);
+      const localFailed = localResult.status === "rejected";
+      const platformFailed = platformResult?.status === "rejected";
+      if (localFailed) console.error("Failed to reset local appearance settings:", localResult.reason);
+      if (platformFailed) console.error("Failed to reset platform appearance settings:", platformResult.reason);
+      if (localFailed || platformFailed) {
+        const message = !localFailed && platformFailed
+          ? t("部分外观设置未能恢复（平台外观选项未保存），请重试。")
+          : t("部分外观设置未能恢复，请重试。");
+        setResetError(message);
+        pushToast(message, "error");
       }
     } finally { setResetting(false); }
   };
@@ -166,6 +177,7 @@ function AppearanceSettings({ active }: { active: boolean }) {
             onClick={() => { void update({ useFontSmoothing: !preferences.useFontSmoothing }); }}><span /></button>
         </div>}
       </div></section>
+      {resetError && <p role="alert" className="settings-inline-error">{resetError}</p>}
     </EditorPreferencesSettings>
   </>;
 }

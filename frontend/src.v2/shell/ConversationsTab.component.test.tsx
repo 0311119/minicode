@@ -7,16 +7,17 @@ beforeAll(async () => { await loadConversationMenu(); });
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { sendClientCommandMock, openWorkspaceFolderMock, showConfirmMock } = vi.hoisted(() => ({
+const { sendClientCommandMock, openWorkspaceFolderMock, showConfirmMock, showPromptMock } = vi.hoisted(() => ({
   sendClientCommandMock: vi.fn(() => true),
   openWorkspaceFolderMock: vi.fn(async (): Promise<string | null> => 'C:\\OpenedProject'),
   showConfirmMock: vi.fn(async () => false),
+  showPromptMock: vi.fn(async (): Promise<string | null> => null),
 }))
 
 vi.mock('../desktop/runtime', () => ({ isDesktop: () => false, desktop: () => undefined, revealPath: vi.fn() }))
 vi.mock('../overlays/ToastContainer', () => ({ pushToast: vi.fn() }))
 vi.mock('../workspace/openWorkspaceFolder', () => ({ openWorkspaceFolder: openWorkspaceFolderMock }))
-vi.mock('../overlays/DialogService', () => ({ showConfirm: showConfirmMock }))
+vi.mock('../overlays/DialogService', () => ({ showConfirm: showConfirmMock, showPrompt: showPromptMock }))
 vi.mock('../protocol/ws-outbox', () => ({
   LONG_COMMAND_RESULT_TIMEOUT_MS: 600_000,
   sendClientCommand: sendClientCommandMock,
@@ -41,6 +42,7 @@ describe('ConversationsTab project navigation', () => {
     openWorkspaceFolderMock.mockReset()
     openWorkspaceFolderMock.mockResolvedValue('C:\\OpenedProject')
     showConfirmMock.mockReset().mockResolvedValue(false)
+    showPromptMock.mockReset().mockResolvedValue(null)
     vi.mocked(pushToast).mockClear()
     vi.mocked(sendConversationDeleteCommand).mockReset().mockResolvedValue(true)
     vi.mocked(sendClientCommandAwaitResult).mockReset().mockImplementation(async command => ({
@@ -272,12 +274,17 @@ describe('ConversationsTab project navigation', () => {
     vi.mocked(sendClientCommandAwaitResult).mockResolvedValueOnce({
       type: 'command.result', command: 'conversation.rename', level: 'error', message: 'Thread name must not be empty', data: {},
     })
+    showPromptMock.mockResolvedValueOnce('   ')
     render(<ConversationsTab conversationId="conv-represented" showRecent={false} onSetConfirmDialog={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: '会话操作' }))
     fireEvent.click(screen.getByRole('menuitem', { name: '重命名', exact: true }))
-    const input = screen.getByDisplayValue('Existing workspace task')
-    fireEvent.change(input, { target: { value: '   ' } })
-    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(showPromptMock).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      title: '重命名聊天',
+      message: '聊天名称',
+      defaultValue: 'Existing workspace task',
+      confirmLabel: '保存',
+      allowEmpty: true,
+    })))
     await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledExactlyOnceWith({
       type: 'conversation.rename', conversation_id: 'conv-represented', title: '   ',
     }, 'conversation.rename'))
@@ -530,7 +537,8 @@ describe('ConversationsTab project navigation', () => {
     expect(projectAction.getAttribute('aria-expanded')).toBe('false')
     expect(recentAction.getAttribute('aria-expanded')).toBe('true')
 
-    fireEvent.click(within(menu).getByRole('menuitem', { name: '重命名' }))
+    fireEvent.keyDown(menu, { key: 'Escape' })
+    fireEvent.doubleClick(within(recent).getByText('Existing workspace task'))
     expect(screen.getAllByRole('textbox', { name: '重命名 Existing workspace task' })).toHaveLength(1)
     const input = within(recent).getByRole('textbox', { name: '重命名 Existing workspace task' })
     expect(within(project).queryByRole('textbox')).toBeNull()
@@ -554,8 +562,7 @@ describe('ConversationsTab project navigation', () => {
   it('returns keyboard focus to the same conversation occurrence when rename is cancelled', async () => {
     render(<ConversationsTab conversationId="conv-represented" showRecent onSetConfirmDialog={vi.fn()} />)
     const recent = screen.getByRole('region', { name: '最近' })
-    fireEvent.click(within(recent).getByRole('button', { name: '会话操作' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: '重命名' }))
+    fireEvent.doubleClick(within(recent).getByText('Existing workspace task'))
     const input = within(recent).getByRole('textbox', { name: '重命名 Existing workspace task' })
     fireEvent.change(input, { target: { value: '尚未提交的中文标题' } })
     fireEvent.keyDown(input, { key: 'Escape' })
@@ -773,5 +780,53 @@ describe('ConversationsTab project navigation', () => {
     const persisted = setItemSpy.mock.calls.find(([key]) => key === 'minicode.sidebar.conversations.state')
     expect(JSON.parse(String(persisted?.[1]))).toMatchObject({ scrollTop: 260 })
     setItemSpy.mockRestore()
+  })
+
+  it('prompts menu rename from more-button, contextMenu, and Shift+F10 on chat A while preserving active chat B and draft', async () => {
+    useAppStore.setState({
+      conversationId: 'conv-b',
+      workingDirectory: '',
+      recentWorkspaces: [],
+      draft: 'Unsent draft',
+      conversations: [
+        { id: 'conv-a', title: 'Chat A', updatedAt: '2026-08-15T00:00:00.000Z' },
+        { id: 'conv-b', title: 'Chat B', updatedAt: '2026-08-15T00:00:01.000Z' },
+      ],
+    })
+    render(<ConversationsTab conversationId="conv-b" showRecent onSetConfirmDialog={vi.fn()} />)
+    const rowA = document.querySelector('[data-session-presentation="recent:conv-a"]') as HTMLElement
+    expect(rowA).toBeTruthy()
+
+    // 1. More-button menu -> cancel (null) sends zero commands
+    showPromptMock.mockResolvedValueOnce(null)
+    fireEvent.click(within(rowA).getByRole('button', { name: '会话操作' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '重命名', exact: true }))
+    await waitFor(() => expect(showPromptMock).toHaveBeenCalledTimes(1))
+    expect(sendClientCommandAwaitResult).not.toHaveBeenCalled()
+
+    // 2. Right-click contextMenu -> confirm sends rename for conv-a only
+    showPromptMock.mockResolvedValueOnce('Renamed A via context')
+    fireEvent.contextMenu(within(rowA).getByRole('button', { name: 'Chat A', exact: true }), { clientX: 20, clientY: 30 })
+    fireEvent.click(screen.getByRole('menuitem', { name: '重命名', exact: true }))
+    await waitFor(() => expect(sendClientCommandAwaitResult).toHaveBeenCalledWith({
+      type: 'conversation.rename', conversation_id: 'conv-a', title: 'Renamed A via context',
+    }, 'conversation.rename'))
+
+    // 3. Keyboard Shift+F10 -> same-title confirmation is a no-op
+    showPromptMock.mockResolvedValueOnce('Chat A')
+    fireEvent.keyDown(rowA, { key: 'F10', shiftKey: true })
+    fireEvent.click(screen.getByRole('menuitem', { name: '重命名', exact: true }))
+    await waitFor(() => expect(showPromptMock).toHaveBeenCalledTimes(3))
+    expect(sendClientCommandAwaitResult).toHaveBeenCalledTimes(1)
+
+    expect(showPromptMock).toHaveBeenNthCalledWith(2, {
+      title: '重命名聊天',
+      message: '聊天名称',
+      defaultValue: 'Chat A',
+      confirmLabel: '保存',
+      allowEmpty: true,
+    })
+    expect(useAppStore.getState()).toMatchObject({ conversationId: 'conv-b', draft: 'Unsent draft' })
+    expect(useAppStore.getState().conversations.find(item => item.id === 'conv-b')?.title).toBe('Chat B')
   })
 })

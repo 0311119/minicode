@@ -47,6 +47,7 @@ export type EffortLevel =
   | (string & Record<never, never>);
 export type SendShortcut = "enter" | "cmdIfMultiline" | "mod-enter";
 export type FollowUpBehavior = "queue" | "steer";
+export type ShortcutPersistResult = { ok: true } | { ok: false; error: string };
 
 export interface SkillInfo {
   name: string;
@@ -560,9 +561,9 @@ export interface UISlice {
   setViewMode: (m: ViewMode) => void;
   setSendShortcut: (shortcut: SendShortcut) => void;
   setFollowUpBehavior: (behavior: FollowUpBehavior) => void;
-  setShortcutBinding: (action: ShortcutActionId, binding: string, index?: number) => void;
-  updateShortcutBinding: (action: ShortcutActionId, update: ShortcutBindingUpdate) => void;
-  resetShortcutBindings: () => void;
+  setShortcutBinding: (action: ShortcutActionId, binding: string, index?: number) => ShortcutPersistResult;
+  updateShortcutBinding: (action: ShortcutActionId, update: ShortcutBindingUpdate) => ShortcutPersistResult;
+  resetShortcutBindings: () => ShortcutPersistResult;
   setAppMode: (m: AppMode) => void;
   setWorkbenchLayout: (layout: "tabs" | "split") => void;
   ensureCodeLayout: () => void;

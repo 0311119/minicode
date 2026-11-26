@@ -64,5 +64,9 @@
   "用 {artifact} 创建新网站": "Create a new site with {artifact}",
   "按 Enter 或点击重新搜索": "Press Enter or click to retry",
   "路径超出当前工作区范围。": "Path is outside the current workspace.",
-  "路径指向目录，请输入文件路径。": "Path points to a directory. Enter a file path."
+  "路径指向目录，请输入文件路径。": "Path points to a directory. Enter a file path.",
+  "无法保存快捷键更改，请检查存储空间后重试。": "Could not save shortcut changes. Check storage space and try again.",
+  "未能重置数字快捷键偏好，所有快捷键未变更。请重试。": "Could not reset number shortcut preference; all shortcuts remain unchanged. Try again.",
+  "部分快捷键设置未能恢复（自定义快捷键未能写入存储），请释放存储空间后重试。": "Some shortcut settings could not be reset (custom shortcuts were not written to storage). Free up storage space and try again.",
+  "部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。": "Some shortcut settings could not be reset (web link shortcut was not saved). Try again."
 }
