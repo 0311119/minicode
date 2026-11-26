@@ -207,6 +207,24 @@
 .provider-settings .provider-save-button { color: var(--surface-base); background: var(--text-primary); }
 .provider-settings .provider-save-button:hover:not(:disabled) { background: var(--text-secondary); }
 .provider-save-error { padding: 10px 12px; border-radius: 8px; color: var(--state-danger); background: var(--state-danger-soft); overflow-wrap: anywhere; }
+.provider-field-error { margin: 4px 0 0; color: var(--state-danger); font-size: var(--text-xs); line-height: 16px; }
+.provider-context-conflict {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--text-xs);
+  line-height: 16px;
+  color: var(--state-warning, var(--text-secondary));
+}
+.provider-context-conflict-apply {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 8px;
+  font-size: var(--text-xs);
+}
 
 @container (max-width: 420px) {
   .provider-model-labels { display: none; }

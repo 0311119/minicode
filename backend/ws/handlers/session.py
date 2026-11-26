@@ -169,6 +169,13 @@ async def handle_session_restore(session: "WebSocketSession", data: dict[str, An
             superseded = not session.session_lifecycle.foreground_navigation_is_current()
             if not superseded:
                 session.active_conversation_id = target.id
+                recover_bg = getattr(
+                    getattr(session, "session_lifecycle", None),
+                    "recover_orphaned_background_commands_for_conversation",
+                    None,
+                )
+                if callable(recover_bg):
+                    await recover_bg(target.id)
                 session.session_lifecycle.record_workspace_activation(target.id, workspace_activated)
                 if not workspace_activated:
                     session.session_lifecycle.clear_workspace_runtime()

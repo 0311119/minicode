@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import psutil
+import threading
 import time
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -325,6 +326,145 @@ def _terminate_owned_process(task: PersistedTaskState) -> bool:
         return process_identity_matches(task.pid, task.process_start_time) is False
 
 
+_TASK_RECONCILE_LOCKS_GUARD = threading.Lock()
+_TASK_RECONCILE_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+
+
+def _task_reconcile_lock(tasks_dir: Path, task_id: str) -> threading.Lock:
+    clean_task_id = validate_storage_id(task_id, field_name="task_id")
+    key = (str(tasks_dir), clean_task_id)
+    with _TASK_RECONCILE_LOCKS_GUARD:
+        lock = _TASK_RECONCILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _TASK_RECONCILE_LOCKS[key] = lock
+        return lock
+
+
+def _reconcile_orphaned_task_locked(
+    session_id: str,
+    task_id: str,
+    *,
+    base_dir: Path | None = None,
+    require_dead_owner: bool = False,
+) -> PersistedTaskState | None:
+    task = load_task(session_id, task_id, base_dir)
+    if task is None:
+        return None
+    legacy_record = task.owner_pid is None or task.owner_start_time is None
+    owner_alive = process_identity_matches(task.owner_pid, task.owner_start_time)
+    child_alive = child_is_live(task)
+    if require_dead_owner:
+        if not (task.status == "running" or task.cleanup_pending):
+            return None
+        # Only a dead or legacy unowned record may be reaped across sessions.
+        if not legacy_record and owner_alive is True:
+            return None
+    else:
+        orphaned_record = (
+            (task.status == "running" or task.cleanup_pending)
+            and (
+                # A legacy record carries no owner fence, so this process cannot
+                # claim it; otherwise the owner or the child must be gone.
+                legacy_record
+                or owner_alive is not True
+                or (task.pid is not None and child_alive is not True)
+            )
+        )
+        if not orphaned_record:
+            return None
+
+    if task.executor_remote:
+        payload = asdict(task)
+        payload.update(
+            status="interrupted",
+            cleanup_pending=True,
+            cleanup_reason="executor_session_unavailable",
+            cleanup_requested_at=time.time(),
+            cleanup_completed_at=None,
+        )
+        save_task(session_id=session_id, base_dir=base_dir, **payload)
+        return load_task(session_id, task.task_id, base_dir)
+
+    cleanup_requested_at = time.time()
+    cleanup_completed = True
+    cleanup_reason = "background_owner_exited"
+    if owner_alive is None or child_alive is None:
+        cleanup_completed = False
+        cleanup_reason = "process_identity_unavailable"
+    elif legacy_record and child_alive:
+        # The old record has no owner/process start identity, so the
+        # child cannot be killed safely without risking PID reuse. It
+        # is nevertheless no longer an owned running task. Mark the
+        # uncertainty durably instead of leaving it as `running`.
+        cleanup_completed = False
+        cleanup_reason = "legacy_process_identity_unavailable"
+    elif not legacy_record and child_alive:
+        cleanup_completed = _terminate_owned_process(task)
+        if not cleanup_completed:
+            cleanup_reason = "owned_process_survived_reaper"
+    if task.container_ref and owner_alive is not None and child_alive is not None:
+        from backend.sandbox.runner import cleanup_owned_container
+
+        container_removed = cleanup_owned_container(task.container_engine, task.container_ref, task.container_cidfile)
+        cleanup_completed = cleanup_completed and container_removed
+        if not container_removed:
+            cleanup_reason = "container_cleanup_pending"
+    save_task(
+        session_id=session_id,
+        task_id=task.task_id,
+        command=task.command,
+        description=task.description,
+        cwd=task.cwd,
+        pid=task.pid,
+        started_at=task.started_at,
+        timeout_ms=task.timeout_ms,
+        status="interrupted",
+        base_dir=base_dir,
+        conversation_id=task.conversation_id,
+        owner_task_id=task.owner_task_id,
+        parent_run_id=task.parent_run_id,
+        environment_id=task.environment_id,
+        executor_remote=task.executor_remote,
+        executor_process_id=task.executor_process_id,
+        executor_session_id=task.executor_session_id,
+        network_audit=task.network_audit,
+        process_start_time=task.process_start_time,
+        owner_pid=task.owner_pid,
+        owner_start_time=task.owner_start_time,
+        cleanup_pending=not cleanup_completed,
+        cleanup_reason=cleanup_reason,
+        cleanup_requested_at=cleanup_requested_at,
+        cleanup_completed_at=(time.time() if cleanup_completed else None),
+        container_engine=task.container_engine,
+        container_ref=task.container_ref,
+        container_cidfile=task.container_cidfile,
+    )
+    recovered = load_task(session_id, task.task_id, base_dir)
+    if recovered is None:
+        raise RuntimeError(
+            f"Recovered background task {task.task_id!r} disappeared after commit"
+        )
+    return recovered
+
+
+def _reconcile_orphaned_task(
+    session_id: str,
+    task_id: str,
+    *,
+    base_dir: Path | None = None,
+    require_dead_owner: bool = False,
+) -> PersistedTaskState | None:
+    tasks_dir = get_tasks_dir(session_id, base_dir)
+    with _task_reconcile_lock(tasks_dir, task_id):
+        return _reconcile_orphaned_task_locked(
+            session_id,
+            task_id,
+            base_dir=base_dir,
+            require_dead_owner=require_dead_owner,
+        )
+
+
 def cleanup_orphaned_tasks(session_id: str, base_dir: Path | None = None) -> list[PersistedTaskState]:
     """
     Scan persisted tasks and fence records whose owning MiniCode process ended.
@@ -337,88 +477,88 @@ def cleanup_orphaned_tasks(session_id: str, base_dir: Path | None = None) -> lis
     """
     orphaned = []
     for task in list_persisted_tasks(session_id, base_dir):
-        legacy_record = task.owner_pid is None or task.owner_start_time is None
-        owner_alive = process_identity_matches(task.owner_pid, task.owner_start_time)
-        child_alive = child_is_live(task)
-        orphaned_record = (
-            (task.status == "running" or task.cleanup_pending)
-            and (
-                # A legacy record carries no owner fence, so this process cannot
-                # claim it; otherwise the owner or the child must be gone.
-                legacy_record
-                or owner_alive is not True
-                or (task.pid is not None and child_alive is not True)
-            )
+        recovered = _reconcile_orphaned_task(
+            session_id,
+            task.task_id,
+            base_dir=base_dir,
+            require_dead_owner=False,
         )
-        if orphaned_record:
-            if task.executor_remote:
-                payload = asdict(task)
-                payload.update(status="interrupted", cleanup_pending=True,
-                    cleanup_reason="executor_session_unavailable", cleanup_requested_at=time.time(), cleanup_completed_at=None)
-                save_task(session_id=session_id, base_dir=base_dir, **payload)
-                orphaned.append(load_task(session_id, task.task_id, base_dir))
-                continue
-            cleanup_requested_at = time.time()
-            cleanup_completed = True
-            cleanup_reason = "background_owner_exited"
-            if owner_alive is None or child_alive is None:
-                cleanup_completed = False
-                cleanup_reason = "process_identity_unavailable"
-            elif legacy_record and child_alive:
-                # The old record has no owner/process start identity, so the
-                # child cannot be killed safely without risking PID reuse. It
-                # is nevertheless no longer an owned running task. Mark the
-                # uncertainty durably instead of leaving it as `running`.
-                cleanup_completed = False
-                cleanup_reason = "legacy_process_identity_unavailable"
-            elif not legacy_record and child_alive:
-                cleanup_completed = _terminate_owned_process(task)
-                if not cleanup_completed:
-                    cleanup_reason = "owned_process_survived_reaper"
-            if task.container_ref and owner_alive is not None and child_alive is not None:
-                from backend.sandbox.runner import cleanup_owned_container
-
-                container_removed = cleanup_owned_container(task.container_engine, task.container_ref, task.container_cidfile)
-                cleanup_completed = cleanup_completed and container_removed
-                if not container_removed:
-                    cleanup_reason = "container_cleanup_pending"
-            save_task(
-                session_id=session_id,
-                task_id=task.task_id,
-                command=task.command,
-                description=task.description,
-                cwd=task.cwd,
-                pid=task.pid,
-                started_at=task.started_at,
-                timeout_ms=task.timeout_ms,
-                status="interrupted",
-                base_dir=base_dir,
-                conversation_id=task.conversation_id,
-                owner_task_id=task.owner_task_id,
-                parent_run_id=task.parent_run_id,
-                environment_id=task.environment_id,
-                executor_remote=task.executor_remote,
-                executor_process_id=task.executor_process_id,
-                executor_session_id=task.executor_session_id,
-                network_audit=task.network_audit,
-                process_start_time=task.process_start_time,
-                owner_pid=task.owner_pid,
-                owner_start_time=task.owner_start_time,
-                cleanup_pending=not cleanup_completed,
-                cleanup_reason=cleanup_reason,
-                cleanup_requested_at=cleanup_requested_at,
-                cleanup_completed_at=(time.time() if cleanup_completed else None),
-                container_engine=task.container_engine,
-                container_ref=task.container_ref,
-                container_cidfile=task.container_cidfile,
-            )
-            recovered = load_task(session_id, task.task_id, base_dir)
-            if recovered is None:
-                raise RuntimeError(
-                    f"Recovered background task {task.task_id!r} disappeared after commit"
-                )
+        if recovered is not None:
             orphaned.append(recovered)
     return orphaned
+
+
+def cleanup_orphaned_tasks_for_conversation(
+    conversation_id: str,
+    *,
+    base_dir: Path | None = None,
+) -> list[PersistedTaskState]:
+    """Reap persisted dead-owner tasks for one conversation across prior sessions."""
+    clean_conversation_id = str(conversation_id or "").strip()
+    if not clean_conversation_id:
+        return []
+    tasks_root = agent_runtime_root(base_dir) / "background_tasks"
+    if not tasks_root.exists():
+        return []
+    orphaned: list[PersistedTaskState] = []
+    for child in sorted(tasks_root.iterdir(), key=lambda entry: entry.name):
+        if not child.is_dir():
+            continue
+        try:
+            validate_storage_id(child.name, field_name="session_id")
+        except ValueError:
+            continue
+        for task_file in sorted(child.glob("*.json")):
+            try:
+                with file_mutation_locks([task_file]):
+                    data = json.loads(task_file.read_text(encoding="utf-8"))
+                saved = PersistedTaskState(**data)
+            except Exception as exc:
+                logger.warning("Skipping unreadable persisted background task %s: %s", task_file, exc)
+                continue
+            if saved.conversation_id != clean_conversation_id:
+                continue
+            if not (saved.status == "running" or saved.cleanup_pending):
+                continue
+            recovered = _reconcile_orphaned_task(
+                child.name,
+                saved.task_id,
+                base_dir=base_dir,
+                require_dead_owner=True,
+            )
+            if recovered is not None:
+                orphaned.append(recovered)
+    return orphaned
+
+
+def reconcile_persisted_task(
+    session_id: str,
+    task_id: str,
+    *,
+    base_dir: Path | None = None,
+) -> tuple[PersistedTaskState | None, bool, bool]:
+    """Reconcile one persisted task on explicit stop; report (task, stopped, foreign_live_owner)."""
+    clean_task_id = validate_storage_id(task_id, field_name="task_id")
+    tasks_dir = get_tasks_dir(session_id, base_dir)
+    with _task_reconcile_lock(tasks_dir, clean_task_id):
+        saved = load_task(session_id, clean_task_id, base_dir=base_dir)
+        if saved is None:
+            return None, False, False
+        if saved.status != "running" and not saved.cleanup_pending:
+            return saved, False, False
+        legacy_record = saved.owner_pid is None or saved.owner_start_time is None
+        owner_alive = process_identity_matches(saved.owner_pid, saved.owner_start_time)
+        if not legacy_record and owner_alive is True:
+            return saved, False, True
+        recovered = _reconcile_orphaned_task_locked(
+            session_id,
+            clean_task_id,
+            base_dir=base_dir,
+            require_dead_owner=True,
+        )
+        if recovered is None:
+            return saved, False, False
+        return recovered, not recovered.cleanup_pending, False
 
 
 def reconcile_owned_tasks(

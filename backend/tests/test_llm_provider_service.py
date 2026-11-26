@@ -505,3 +505,180 @@ def test_discovery_reads_explicit_native_tool_capability_without_importing_promp
     assert result.model_metadata["custom-model"]["supports_custom_tools"] is True
     assert result.model_metadata["custom-model"]["native_compaction"] is True
     assert "model_instructions" not in result.model_metadata["custom-model"]
+
+
+
+@pytest.mark.parametrize("bad_url", ["not-a-valid-url", "ftp://example.com/v1", "http://", "https://host name/v1"])
+def test_provider_settings_and_discovery_reject_invalid_base_url(tmp_path, bad_url: str) -> None:
+    from fastapi import HTTPException
+    from backend.api import routes_llm
+    from backend.config import SettingsError, get_llm_settings_payload, save_llm_settings
+
+    save_llm_settings({
+        "provider": "custom",
+        "custom": {
+            "base_url": "https://valid-saved.example/v1",
+            "api_key": "valid-key",
+            "model": "valid-model",
+            "available_models": ["valid-model"],
+            "wire_api": "chat",
+        },
+    })
+    before = get_llm_settings_payload(include_api_keys=True)
+
+    with pytest.raises(SettingsError, match="http:// or https://"):
+        save_llm_settings({
+            "provider": "custom",
+            "custom": {
+                "base_url": bad_url,
+                "model": "valid-model",
+                "available_models": ["valid-model"],
+                "wire_api": "chat",
+            },
+        })
+    assert get_llm_settings_payload(include_api_keys=True) == before
+
+    called = False
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    req = LLMSettingsUpdateRequest.model_validate({
+        "provider": "custom",
+        "custom": {
+            "base_url": bad_url,
+            "model": "valid-model",
+            "available_models": ["valid-model"],
+            "wire_api": "chat",
+        },
+    })
+    discovery = asyncio.run(llm_provider_service.refresh_llm_models(
+        req, fetch_openai_models=fail_if_called, fetch_anthropic_models=fail_if_called,
+    ))
+    assert not called
+    assert discovery["source"] == "manual"
+    assert discovery["failure_kind"] == "configuration_error"
+    assert discovery["retryable"] is False
+
+    # Confirm the FastAPI handler rejects invalid URL with HTTP 400 and preserves prior settings.
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(routes_llm.update_llm_settings_api(
+            LLMSettingsUpdateRequest.model_validate({
+                "provider": "custom",
+                "confirm_sensitive_change": True,
+                "custom": {
+                    "base_url": bad_url,
+                    "model": "valid-model",
+                    "available_models": ["valid-model"],
+                    "wire_api": "chat",
+                },
+            })
+        ))
+    assert exc_info.value.status_code == 400
+    assert get_llm_settings_payload(include_api_keys=True) == before
+
+    # Valid localhost endpoint saves cleanly.
+    saved = save_llm_settings({
+        "provider": "custom",
+        "custom": {
+            "base_url": "http://127.0.0.1:9123/v1",
+            "model": "local-model",
+            "available_models": ["local-model"],
+            "wire_api": "chat",
+        },
+    })
+    assert saved["custom"]["base_url"] == "http://127.0.0.1:9123/v1"
+
+
+def test_live_model_refresh_preserves_manual_context_window_and_exposes_conflict(monkeypatch, tmp_path) -> None:
+    from backend.config import get_llm_settings_payload, save_llm_settings
+
+    saved_before = save_llm_settings({
+        "provider": "custom",
+        "custom": {
+            "base_url": "https://gateway.example/v1",
+            "api_key": "fixture",
+            "model": "alpha",
+            "available_models": ["alpha", "beta"],
+            "wire_api": "responses",
+            "model_metadata": {
+                "alpha": {"context_window": 131_072, "context_window_manual": True},
+            },
+        },
+    })
+    assert saved_before["custom"]["model_metadata"]["alpha"]["context_window"] == 131_072
+    assert saved_before["custom"]["model_metadata"]["alpha"]["context_window_manual"] is True
+
+    monkeypatch.setattr(llm_provider_service, "get_custom_settings", lambda: {
+        **get_llm_settings_payload(include_api_keys=True)["custom"],
+        "api_key": "fixture",
+    })
+
+    # 1. Provider catalog only returns model ID without context window -> manual context stays on alpha and beta.
+    req = LLMSettingsUpdateRequest.model_validate({
+        "provider": "custom",
+        "custom": {
+            "base_url": "https://gateway.example/v1",
+            "model": "alpha",
+            "available_models": ["alpha", "beta"],
+            "wire_api": "responses",
+            "model_metadata": {
+                "alpha": {
+                    "context_window": 131_072,
+                    "context_window_manual": True,
+                    "model_instructions": "ROUND29_UNSAVED_MODEL_GUIDANCE_KEEP",
+                    "tool_mode": "code_mode_only",
+                },
+                "beta": {
+                    "context_window": 65_536,
+                    "context_window_manual": True,
+                },
+            },
+        },
+    })
+
+    async def discover_ids_only(*_args, **_kwargs):
+        return llm_provider_helpers.ModelDiscovery(["alpha"], {})
+
+    result_ids_only = asyncio.run(llm_provider_service.refresh_llm_models(req, fetch_openai_models=discover_ids_only))
+    assert result_ids_only["model_metadata"]["alpha"] == {
+        "context_window": 131_072,
+        "context_window_manual": True,
+        "model_instructions": "ROUND29_UNSAVED_MODEL_GUIDANCE_KEEP",
+        "tool_mode": "code_mode_only",
+    }
+    assert result_ids_only["model_metadata"]["beta"] == {
+        "context_window": 65_536,
+        "context_window_manual": True,
+    }
+    assert result_ids_only["context_window"] == 131_072
+
+    # 2. Server explicitly reports 200_000 -> manual draft wins and exposes discovered_context_window conflict.
+    async def discover_with_conflict(*_args, **_kwargs):
+        return llm_provider_helpers.ModelDiscovery(["alpha"], {"alpha": {"context_window": 200_000}})
+
+    result_conflict = asyncio.run(llm_provider_service.refresh_llm_models(req, fetch_openai_models=discover_with_conflict))
+    assert result_conflict["model_metadata"]["alpha"]["context_window"] == 131_072
+    assert result_conflict["model_metadata"]["alpha"]["context_window_manual"] is True
+    assert result_conflict["model_metadata"]["alpha"]["discovered_context_window"] == 200_000
+    assert result_conflict["context_window"] == 131_072
+
+    # 3. Switching endpoint without explicit manual metadata clears saved context instead of leaking old endpoint metadata.
+    req_other_endpoint = LLMSettingsUpdateRequest.model_validate({
+        "provider": "custom",
+        "custom": {
+            "base_url": "https://other.example/v1",
+            "model": "gamma",
+            "available_models": ["gamma"],
+            "wire_api": "responses",
+            "model_metadata": {},
+        },
+    })
+
+    async def discover_other(*_args, **_kwargs):
+        return llm_provider_helpers.ModelDiscovery(["gamma"], {})
+
+    result_other = asyncio.run(llm_provider_service.refresh_llm_models(req_other_endpoint, fetch_openai_models=discover_other))
+    assert result_other["model_metadata"] == {}

@@ -18,9 +18,11 @@ from backend.sandbox import SandboxCapability, SandboxPolicy, SandboxRunner
 from backend.terminal.manager import BackgroundCommand, BackgroundCommandManager
 from backend.terminal.task_persistence import (
     cleanup_orphaned_tasks,
+    cleanup_orphaned_tasks_for_conversation,
     get_process_start_time,
     get_tasks_dir,
     load_task,
+    reconcile_persisted_task,
     save_task,
 )
 from backend.tools.command_tool import RunCommandTool
@@ -595,3 +597,168 @@ def test_background_task_storage_rejects_path_like_ids(tmp_path, unsafe_id: str)
         get_tasks_dir(unsafe_id, base_dir=tmp_path)
     with pytest.raises(ValueError):
         load_task("safe-session", unsafe_id, base_dir=tmp_path)
+
+
+
+def test_cleanup_orphaned_tasks_for_conversation_scans_across_sessions_safely(tmp_path) -> None:
+    target_dead = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    other_conv_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    live_owner_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    reused_pid_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        save_task(
+            session_id="prior-session",
+            task_id="bg-target-dead",
+            command="sleep 60",
+            description="target dead orphan",
+            cwd=str(tmp_path),
+            pid=target_dead.pid,
+            process_start_time=get_process_start_time(target_dead.pid),
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+        save_task(
+            session_id="prior-session",
+            task_id="bg-other-conv",
+            command="sleep 60",
+            description="other conversation",
+            cwd=str(tmp_path),
+            pid=other_conv_child.pid,
+            process_start_time=get_process_start_time(other_conv_child.pid),
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-b",
+            base_dir=tmp_path,
+        )
+        save_task(
+            session_id="live-session",
+            task_id="bg-live-owner",
+            command="sleep 60",
+            description="live owner",
+            cwd=str(tmp_path),
+            pid=live_owner_child.pid,
+            process_start_time=get_process_start_time(live_owner_child.pid),
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+        actual_reused_start = get_process_start_time(reused_pid_child.pid)
+        save_task(
+            session_id="stale-session",
+            task_id="bg-pid-reuse",
+            command="sleep 60",
+            description="pid reused",
+            cwd=str(tmp_path),
+            pid=reused_pid_child.pid,
+            process_start_time=(actual_reused_start or 0.0) - 10.0,
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+
+        recovered = cleanup_orphaned_tasks_for_conversation("conv-a", base_dir=tmp_path)
+        assert {item.task_id for item in recovered} == {"bg-target-dead", "bg-pid-reuse"}
+        target_dead.wait(timeout=10)
+        assert other_conv_child.poll() is None
+        assert live_owner_child.poll() is None
+        assert reused_pid_child.poll() is None
+
+        persisted_target = load_task("prior-session", "bg-target-dead", base_dir=tmp_path)
+        assert persisted_target is not None
+        assert persisted_target.status == "interrupted"
+        assert persisted_target.cleanup_pending is False
+    finally:
+        for proc in (target_dead, other_conv_child, live_owner_child, reused_pid_child):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+
+
+def test_reconcile_persisted_task_reports_cleanup_stopped_pending_foreign_live_and_idempotency(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    foreign_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        save_task(
+            session_id="dead-session",
+            task_id="bg-stop-target",
+            command="sleep 60",
+            description="stop target",
+            cwd=str(tmp_path),
+            pid=child.pid,
+            process_start_time=get_process_start_time(child.pid),
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+        # First pass simulates a failed reaper leaving cleanup_pending=True so stop returns (task, False, False).
+        monkeypatch.setattr("backend.terminal.task_persistence._terminate_owned_process", lambda _task: False)
+        pending_task, stopped_first, foreign_first = reconcile_persisted_task(
+            "dead-session",
+            "bg-stop-target",
+            base_dir=tmp_path,
+        )
+        assert pending_task is not None and pending_task.cleanup_pending is True
+        assert stopped_first is False and foreign_first is False
+        assert child.poll() is None
+
+        # Retry after transient failure finishes terminating the child and clears cleanup_pending.
+        monkeypatch.undo()
+        done_task, stopped_retry, foreign_retry = reconcile_persisted_task(
+            "dead-session",
+            "bg-stop-target",
+            base_dir=tmp_path,
+        )
+        assert done_task is not None and done_task.cleanup_pending is False
+        assert stopped_retry is True and foreign_retry is False
+        child.wait(timeout=10)
+
+        # Third pass on completed terminal state is idempotent (stopped=False).
+        idempotent_task, stopped_third, foreign_third = reconcile_persisted_task(
+            "dead-session",
+            "bg-stop-target",
+            base_dir=tmp_path,
+        )
+        assert idempotent_task is not None and stopped_third is False and foreign_third is False
+
+        # Foreign live owner is never terminated and reports foreign_live_owner=True.
+        save_task(
+            session_id="live-foreign-session",
+            task_id="bg-live-foreign",
+            command="sleep 60",
+            description="live foreign",
+            cwd=str(tmp_path),
+            pid=foreign_child.pid,
+            process_start_time=get_process_start_time(foreign_child.pid),
+            started_at=time.time(),
+            timeout_ms=60_000,
+            conversation_id="conv-a",
+            base_dir=tmp_path,
+        )
+        live_task, stopped_live, foreign_live = reconcile_persisted_task(
+            "live-foreign-session",
+            "bg-live-foreign",
+            base_dir=tmp_path,
+        )
+        assert live_task is not None and stopped_live is False and foreign_live is True
+        assert foreign_child.poll() is None
+    finally:
+        for proc in (child, foreign_child):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)

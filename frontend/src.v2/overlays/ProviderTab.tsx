@@ -56,6 +56,32 @@ const credentialEndpointIdentity = (value: string): string => {
   }
 };
 
+const validateProviderBaseUrl = (value: string, tr: Translate): string => {
+  const trimmed = value.trim();
+  if (!trimmed) return "";
+  if (/[\s\u0000-\u001f]/.test(trimmed) || !/^https?:\/\/[^/?#]/i.test(trimmed)) {
+    return tr("接口地址必须是以 http:// 或 https:// 开头的有效 URL。");
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+      return tr("接口地址必须是以 http:// 或 https:// 开头的有效 URL。");
+    }
+    return "";
+  } catch {
+    return tr("接口地址必须是以 http:// 或 https:// 开头的有效 URL。");
+  }
+};
+
+const MANUAL_BEHAVIOR_METADATA_KEYS = [
+  "supports_custom_tools",
+  "supports_hosted_web_search",
+  "model_instructions",
+  "responses_websocket",
+  "native_compaction",
+  "tool_mode",
+] as const;
+
 const isDedicatedImageModel = (value: string): boolean =>
   String(value || "").trim().toLowerCase().split("/").pop()?.startsWith("gpt-image-") === true;
 
@@ -205,6 +231,9 @@ export const ProviderTab = ({
   const [oauthNow, setOauthNow] = useState(() => Date.now());
   const detailDrafts = useRef(new Map<string, ProviderDraft>());
   const detailKey = useRef("");
+  const baseUrlErrorId = useId();
+  const loadedEndpointRef = useRef("");
+  const manualMetadataEditsRef = useRef<Set<string>>(new Set());
 
   const beginOperation = (operation: Exclude<ProviderOperation, "">): boolean => {
     if (operationRef.current) return false;
@@ -230,10 +259,12 @@ export const ProviderTab = ({
   const showFixedAnthropicFormat = backendProvider(provider) === "anthropic";
   const configuredModelList = availableModelList.filter((item) => item.trim() && !isDraftModelId(item));
   const hasIncompleteModelMapping = availableModelList.some(isDraftModelId);
+  const baseUrlError = !isBedrockProvider && providerConfig.hasBaseUrl ? validateProviderBaseUrl(baseUrl, tr) : "";
+  const hasValidBaseUrl = !baseUrlError;
   const hasRequiredBaseUrl = provider !== "custom" || Boolean(baseUrl.trim());
   const hasRequiredModel = configuredModelList.length > 0;
-  const canDiscoverModels = !busy && hasRequiredBaseUrl;
-  const canSaveProvider = !busy && hasRequiredBaseUrl && hasRequiredModel && !hasIncompleteModelMapping;
+  const canDiscoverModels = !busy && hasRequiredBaseUrl && hasValidBaseUrl;
+  const canSaveProvider = !busy && hasRequiredBaseUrl && hasValidBaseUrl && hasRequiredModel && !hasIncompleteModelMapping;
 
   const draftFromState = (): ProviderDraft => ({
     aws: providerAws, awsEndpoint,
@@ -318,6 +349,8 @@ export const ProviderTab = ({
 
   const applyProviderSection = (nextProvider: ProviderId, section?: ProviderSection) => {
     const fallback = defaultSectionForProvider(nextProvider);
+    loadedEndpointRef.current = credentialEndpointIdentity(section?.base_url ?? fallback.base_url ?? "");
+    manualMetadataEditsRef.current.clear();
     setDisplayName(providerDisplayName(section));
     setApiKey(section?.api_key ?? "");
     setProviderHeaders(section?.headers ?? {});
@@ -599,6 +632,7 @@ export const ProviderTab = ({
     detailKey.current = "new";
     const existingDraft = detailDrafts.current.get("new");
     if (existingDraft) {
+      loadedEndpointRef.current = "";
       restoreDetailDraft(existingDraft); pinDetailDraft(); setProviderView("detail"); onProviderChange(existingDraft.provider);
       return;
     }
@@ -699,7 +733,10 @@ export const ProviderTab = ({
     }
   };
 
-  const payload = (draft = draftFromState(), options: { activate?: boolean; includeProvider?: boolean } = {}) => {
+  const payload = (
+    draft = draftFromState(),
+    options: { activate?: boolean; includeProvider?: boolean; metadataIdsFilter?: Set<string> } = {},
+  ) => {
     const bp = backendProvider(draft.provider);
     const wireApi = effectiveCustomWireApi(draft.provider, draft.baseUrl, draft.customWireApi);
     const configuredModels = draft.availableModelList
@@ -710,8 +747,11 @@ export const ProviderTab = ({
       : configuredModels[0] || "";
     const configuredModelMetadata = Object.fromEntries(
       configuredModels
-        .filter((id) => draft.modelMetadata[id])
-        .map((id) => [id, draft.modelMetadata[id]]),
+        .filter((id) => draft.modelMetadata[id] && (!options.metadataIdsFilter || options.metadataIdsFilter.has(id)))
+        .map((id) => {
+          const { discovered_context_window: _ignored, ...persisted } = draft.modelMetadata[id];
+          return [id, persisted];
+        }),
     );
     const configuredModelLabels = Object.fromEntries(
       configuredModels.map((id) => [id, id]),
@@ -757,6 +797,18 @@ export const ProviderTab = ({
   };
 
   const saveProvider = async (draft = draftFromState(), options: { activate?: boolean; quiet?: boolean } = {}) => {
+    const draftIsBedrock = draft.provider === "custom" && !!draft.aws && credentialEndpointIdentity(draft.baseUrl) === draft.awsEndpoint;
+    const draftHasBaseUrl = PROVIDERS.find((item) => item.id === draft.provider)?.hasBaseUrl ?? false;
+    const draftBaseUrlError = !draftIsBedrock && draftHasBaseUrl ? validateProviderBaseUrl(draft.baseUrl, tr) : "";
+    if (draftBaseUrlError) {
+      if (!options.activate) {
+        setSaveError(draftBaseUrlError);
+        requestAnimationFrame(() => saveErrorRef.current?.focus());
+      } else {
+        pushToast(draftBaseUrlError, "error");
+      }
+      return;
+    }
     if (!beginOperation("save")) return;
     const ownerAtSave = useAppStore.getState();
     const conversationId = ownerAtSave.conversationId || "";
@@ -820,6 +872,8 @@ export const ProviderTab = ({
       setImageQuality(section?.image_quality ?? draft.imageQuality);
       setResponsesReasoningSummary(section?.responses_reasoning_summary ?? draft.responsesReasoningSummary);
       setPromptCacheRetention(section?.prompt_cache_retention ?? draft.promptCacheRetention);
+      loadedEndpointRef.current = credentialEndpointIdentity(section?.base_url || draft.baseUrl);
+      manualMetadataEditsRef.current.clear();
       applyCapabilitySection(draft.provider, section, active || draft.modelName);
       // Persisting a global profile and applying it to this conversation are
       // separate operations. The latter retains the initiating owner across IO.
@@ -950,8 +1004,10 @@ export const ProviderTab = ({
     pinDetailDraft();
     setProvider(card.provider);
     const savedDraft = detailDrafts.current.get(key);
-    if (savedDraft) restoreDetailDraft(savedDraft);
-    else { captureInitialDraft.current = true; applyProviderSection(card.provider, card.section); }
+    if (savedDraft) {
+      loadedEndpointRef.current = credentialEndpointIdentity(card.section.base_url || "");
+      restoreDetailDraft(savedDraft);
+    } else { captureInitialDraft.current = true; applyProviderSection(card.provider, card.section); }
     setModelsStatus("idle");
     setModelsResult(null);
     setProviderView("detail");
@@ -992,6 +1048,9 @@ export const ProviderTab = ({
       delete next[previousId];
       return next;
     });
+    if (manualMetadataEditsRef.current.delete(previousId)) {
+      manualMetadataEditsRef.current.add(nextId);
+    }
     setModelLabels((current) => {
       const next = { ...current };
       next[nextId] = String(next[previousId] || next[nextId] || nextId).trim() || nextId;
@@ -1024,23 +1083,69 @@ export const ProviderTab = ({
 
   const updateModelContext = (modelId: string, rawValue: string) => {
     const value = Math.max(0, Math.trunc(Number(rawValue) || 0));
+    manualMetadataEditsRef.current.add(modelId);
     setModelMetadata((current) => {
       const existing = { ...(current[modelId] ?? {}) };
-      if (value > 0) existing.context_window = value;
-      else delete existing.context_window;
+      if (value > 0) {
+        existing.context_window = value;
+        existing.context_window_manual = true;
+      } else {
+        delete existing.context_window;
+        delete existing.context_window_manual;
+      }
+      delete existing.discovered_context_window;
       return { ...current, [modelId]: existing };
     });
   };
 
+  const useDiscoveredModelContext = (modelId: string, value: number) => {
+    manualMetadataEditsRef.current.add(modelId);
+    setModelMetadata((current) => {
+      const existing = { ...(current[modelId] ?? {}) };
+      if (value > 0) existing.context_window = value;
+      delete existing.context_window_manual;
+      delete existing.discovered_context_window;
+      return { ...current, [modelId]: existing };
+    });
+  };
+
+  const updateModelBehaviorField = <K extends keyof ProviderModelMetadata>(
+    modelId: string,
+    key: K,
+    value: ProviderModelMetadata[K],
+  ) => {
+    manualMetadataEditsRef.current.add(modelId);
+    setModelMetadata((previous) => ({
+      ...previous,
+      [modelId]: { ...previous[modelId], [key]: value },
+    }));
+  };
+
   const discoverModels = async () => {
+    if (baseUrlError) {
+      setModelsStatus("error");
+      pushToast(baseUrlError, "error");
+      return;
+    }
     if (!beginOperation("models")) return;
     setModelsStatus("loading");
     setModelsResult(null);
+    const currentEndpoint = credentialEndpointIdentity(baseUrl);
+    const endpointChangedFromSaved = Boolean(
+      loadedEndpointRef.current && currentEndpoint && loadedEndpointRef.current !== currentEndpoint,
+    );
+    const previousMetadataSnapshot = { ...modelMetadata };
+    const manualEditsSnapshot = new Set(manualMetadataEditsRef.current);
     try {
       const res = await fetchWithTimeout(`${apiBase()}/api/llm/models/refresh`, {
         method: "POST",
         headers: authHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify(payload(undefined, { includeProvider: true })),
+        body: JSON.stringify(
+          payload(undefined, {
+            includeProvider: true,
+            ...(endpointChangedFromSaved ? { metadataIdsFilter: manualEditsSnapshot } : {}),
+          }),
+        ),
       }, { timeoutMessage: tr("发现模型超时，请检查接口后重试。") });
       if (!res.ok) {
         const text = await res.text().catch(() => "");
@@ -1053,6 +1158,34 @@ export const ProviderTab = ({
         const discovered = buildModelChoices(data.models ?? [], "");
         const models = availableModelList.filter((item) => !isDraftModelId(item));
         const nextModel = models.includes(modelName) ? modelName : models[0] || "";
+        const mergedMetadata: Record<string, ProviderModelMetadata> = { ...(data.model_metadata ?? {}) };
+        for (const id of models) {
+          if (endpointChangedFromSaved && !manualEditsSnapshot.has(id)) continue;
+          const prev = previousMetadataSnapshot[id];
+          if (!prev) continue;
+          const returned = mergedMetadata[id];
+          const nextEntry: ProviderModelMetadata = { ...(returned ?? {}) };
+          if (manualEditsSnapshot.has(id)) {
+            const retainField = <K extends (typeof MANUAL_BEHAVIOR_METADATA_KEYS)[number]>(key: K) => {
+              if (prev[key] !== undefined && nextEntry[key] === undefined) {
+                nextEntry[key] = prev[key];
+              }
+            };
+            for (const key of MANUAL_BEHAVIOR_METADATA_KEYS) retainField(key);
+          }
+          if (prev.context_window_manual === true && (prev.context_window ?? 0) > 0) {
+            const serverReported = returned?.discovered_context_window
+              ?? (!returned?.context_window_manual ? returned?.context_window : undefined);
+            nextEntry.context_window = prev.context_window;
+            nextEntry.context_window_manual = true;
+            if (serverReported && serverReported > 0 && serverReported !== prev.context_window) {
+              nextEntry.discovered_context_window = serverReported;
+            }
+          }
+          if (Object.keys(nextEntry).length > 0) {
+            mergedMetadata[id] = nextEntry;
+          }
+        }
         setDiscoveredModelList(discovered);
         setModelsSource("live");
         const nextSection: ProviderSection = {
@@ -1062,7 +1195,7 @@ export const ProviderTab = ({
           available_models: models,
           model: nextModel,
           models_source: "live",
-          model_metadata: data.model_metadata ?? {},
+          model_metadata: mergedMetadata,
           model_labels: Object.fromEntries(models.map((id) => [id, id])),
           configured_reasoning_effort: configuredReasoningEffort,
           effective_reasoning_effort: data.effective_reasoning_effort || "",
@@ -1364,16 +1497,37 @@ export const ProviderTab = ({
           <input
             type="text"
             aria-label={tr("接口地址")}
+            aria-invalid={Boolean(baseUrlError) || undefined}
+            aria-describedby={baseUrlError ? baseUrlErrorId : undefined}
             value={baseUrl}
             disabled={busy}
             required
             onChange={(event) => {
-              setBaseUrl(event.target.value);
+              const nextBaseUrl = event.target.value;
+              if (credentialEndpointIdentity(nextBaseUrl) !== credentialEndpointIdentity(baseUrl)) {
+                manualMetadataEditsRef.current.clear();
+                setModelMetadata((current) => {
+                  let mutated = false;
+                  const next: Record<string, ProviderModelMetadata> = {};
+                  for (const [id, entry] of Object.entries(current)) {
+                    if (entry && "discovered_context_window" in entry) {
+                      mutated = true;
+                      const { discovered_context_window: _ignored, ...rest } = entry;
+                      next[id] = rest;
+                    } else {
+                      next[id] = entry;
+                    }
+                  }
+                  return mutated ? next : current;
+                });
+              }
+              setBaseUrl(nextBaseUrl);
               clearDiscoveredModels();
             }}
             placeholder="https://api.example.com/v1"
             className="provider-input"
           />
+          {baseUrlError && <p id={baseUrlErrorId} role="alert" className="provider-field-error">{baseUrlError}</p>}
         </Section>
       )}
 
@@ -1420,7 +1574,7 @@ export const ProviderTab = ({
       <Section title={tr("模型")} description={tr("只显示你添加的模型；模型 ID 会原样出现在 Composer 中。")}>
         <div className="provider-models">
           <div className="provider-model-toolbar">
-            <button type="button" onClick={discoverModels} disabled={!canDiscoverModels} title={hasRequiredBaseUrl ? tr("从接口获取模型列表") : tr("请先填写接口地址")} className="settings-action-button provider-action">
+            <button type="button" onClick={discoverModels} disabled={!canDiscoverModels} title={baseUrlError || (hasRequiredBaseUrl ? tr("从接口获取模型列表") : tr("请先填写接口地址"))} className="settings-action-button provider-action">
               <RefreshCw size={14} />{modelsStatus === "loading" ? tr("正在获取…") : tr("获取模型列表")}
             </button>
             <button type="button" onClick={addModelMapping} disabled={busy} title={tr("添加一个模型映射")} className="settings-action-button provider-action">
@@ -1499,6 +1653,22 @@ export const ProviderTab = ({
                   className="provider-input"
                 />
                 <button type="button" onClick={() => removeModelMapping(modelId)} disabled={busy} title={tr("移除模型映射")} className="settings-action-button provider-action" aria-label={tr("移除 {v0}", { v0: modelId })}><Trash2 size={14} /></button>
+                {metadata.context_window_manual
+                  && metadata.discovered_context_window
+                  && metadata.discovered_context_window > 0
+                  && metadata.discovered_context_window !== metadata.context_window && (
+                    <div className="provider-context-conflict" role="status">
+                      <span>{tr("服务端报告 {v0}，已保留手动值", { v0: String(metadata.discovered_context_window) })}</span>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        className="settings-action-button provider-context-conflict-apply"
+                        onClick={() => useDiscoveredModelContext(modelId, metadata.discovered_context_window!)}
+                      >
+                        {tr("采用 {v0}", { v0: String(metadata.discovered_context_window) })}
+                      </button>
+                    </div>
+                  )}
               </div>
             );
           })}
@@ -1602,9 +1772,11 @@ export const ProviderTab = ({
             <span>{tr("工具调用模式")}</span>
             <SelectMenu ariaLabel={tr("工具调用模式")} className="settings-select settings-select-regular" align="end" disabled={busy}
               value={modelMetadata[modelName]?.tool_mode ?? "default"}
-              onValueChange={(value) => setModelMetadata((previous) => ({ ...previous, [modelName]: {
-                ...previous[modelName], tool_mode: value === "default" ? undefined : value as ProviderModelMetadata["tool_mode"],
-              } }))}>
+              onValueChange={(value) => updateModelBehaviorField(
+                modelName,
+                "tool_mode",
+                value === "default" ? undefined : value as ProviderModelMetadata["tool_mode"],
+              )}>
               <option value="default">{tr("跟随 MiniCode 默认")}</option>
               <option value="direct">{tr("直接工具")}</option>
               <option value="code_mode">{tr("直接工具与代码编排")}</option>
@@ -1616,9 +1788,11 @@ export const ProviderTab = ({
               <span>{tr("提供商联网搜索")}</span>
               <SelectMenu ariaLabel={tr("提供商联网搜索")} className="settings-select settings-select-regular" align="end" disabled={busy}
                 value={modelMetadata[modelName]?.supports_hosted_web_search == null ? "auto" : modelMetadata[modelName]?.supports_hosted_web_search ? "supported" : "disabled"}
-                onValueChange={(value) => setModelMetadata((previous) => ({ ...previous, [modelName]: {
-                  ...previous[modelName], supports_hosted_web_search: value === "auto" ? null : value === "supported",
-                } }))}>
+                onValueChange={(value) => updateModelBehaviorField(
+                  modelName,
+                  "supports_hosted_web_search",
+                  value === "auto" ? null : value === "supported",
+                )}>
                 <option value="auto">{tr("自动识别官方接口")}</option>
                 <option value="supported">{tr("该接口支持联网搜索")}</option>
                 <option value="disabled">{tr("禁用")}</option>
@@ -1632,10 +1806,7 @@ export const ProviderTab = ({
                 type="checkbox"
                 disabled={busy}
                 checked={modelMetadata[modelName]?.supports_custom_tools === true}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
-                  setModelMetadata((previous) => ({ ...previous, [modelName]: { ...previous[modelName], supports_custom_tools: enabled } }));
-                }}
+                onChange={(event) => updateModelBehaviorField(modelName, "supports_custom_tools", event.target.checked)}
               />
               <span>{tr("原生补丁输入（需要模型及接口支持 custom tools）")}</span>
             </label>
@@ -1646,10 +1817,7 @@ export const ProviderTab = ({
                 type="checkbox"
                 disabled={busy}
                 checked={modelMetadata[modelName]?.responses_websocket === true}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
-                  setModelMetadata((previous) => ({ ...previous, [modelName]: { ...previous[modelName], responses_websocket: enabled } }));
-                }}
+                onChange={(event) => updateModelBehaviorField(modelName, "responses_websocket", event.target.checked)}
               />
               <span>{tr("WebSocket 增量传输（接口支持时启用）")}</span>
             </label>
@@ -1659,9 +1827,11 @@ export const ProviderTab = ({
               <span>{tr("上下文压缩方式")}</span>
               <SelectMenu ariaLabel={tr("上下文压缩方式")} className="settings-select settings-select-regular" align="end" disabled={busy}
                 value={modelMetadata[modelName]?.native_compaction == null ? "auto" : modelMetadata[modelName]?.native_compaction ? "native" : "local"}
-                onValueChange={(value) => setModelMetadata((previous) => ({ ...previous, [modelName]: {
-                  ...previous[modelName], native_compaction: value === "auto" ? null : value === "native",
-                } }))}>
+                onValueChange={(value) => updateModelBehaviorField(
+                  modelName,
+                  "native_compaction",
+                  value === "auto" ? null : value === "native",
+                )}>
                 <option value="auto">{tr("自动选择")}</option>
                 <option value="native">{tr("提供商原生压缩")}</option>
                 <option value="local">{tr("文本摘要")}</option>
@@ -1675,10 +1845,7 @@ export const ProviderTab = ({
               rows={4}
               disabled={busy}
               value={modelMetadata[modelName]?.model_instructions ?? ""}
-              onChange={(event) => {
-                const instructions = event.target.value;
-                setModelMetadata((previous) => ({ ...previous, [modelName]: { ...previous[modelName], model_instructions: instructions } }));
-              }}
+              onChange={(event) => updateModelBehaviorField(modelName, "model_instructions", event.target.value)}
               placeholder={tr("留空使用 MiniCode 默认指令；填写该模型需要的补充指导。")}
               style={{ ...inputStyle, width: "100%", resize: "vertical" }}
             />
@@ -1767,7 +1934,7 @@ export const ProviderTab = ({
       {saveError && <div ref={saveErrorRef} className="provider-save-error" role="alert" tabIndex={-1}>{saveError}</div>}
       <div className="provider-detail-actions">
         <button ref={cancelButtonRef} type="button" onClick={() => void cancelDetail()} disabled={busy} className="settings-action-button">{tr("取消")}</button>
-        <button type="button" onClick={() => void saveProvider()} disabled={!canSaveProvider} title={!hasRequiredBaseUrl ? tr("请先填写接口地址") : !hasRequiredModel ? tr("请先添加模型") : hasIncompleteModelMapping ? tr("请完成或删除空模型行") : tr("保存提供商")} className="settings-action-button provider-save-button">{saving ? tr("正在保存…") : tr("保存")}</button>
+        <button type="button" onClick={() => void saveProvider()} disabled={!canSaveProvider} title={baseUrlError || (!hasRequiredBaseUrl ? tr("请先填写接口地址") : !hasRequiredModel ? tr("请先添加模型") : hasIncompleteModelMapping ? tr("请完成或删除空模型行") : tr("保存提供商"))} className="settings-action-button provider-save-button">{saving ? tr("正在保存…") : tr("保存")}</button>
       </div>
     </div>
   );

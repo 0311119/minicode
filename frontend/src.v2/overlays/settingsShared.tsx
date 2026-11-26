@@ -10,6 +10,8 @@ export type ProviderProxyMode = "inherit" | "direct";
 
 export type ProviderModelMetadata = {
   context_window?: number;
+  context_window_manual?: boolean;
+  discovered_context_window?: number;
   max_context_window?: number;
   max_output_tokens?: number;
   reasoning_effort_levels?: EffortLevel[];

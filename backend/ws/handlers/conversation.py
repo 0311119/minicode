@@ -1250,6 +1250,13 @@ async def handle_conversation_switch(session: "WebSocketSession", data: dict[str
         return True
     if not await session.switch_workspace_for_conversation(target, announce=True, error_command="conversation.switch"):
         return True
+    recover_bg = getattr(
+        getattr(session, "session_lifecycle", None),
+        "recover_orphaned_background_commands_for_conversation",
+        None,
+    )
+    if callable(recover_bg):
+        await recover_bg(target.id)
     await _publish_conversation_switch(session, target, view, data)
     return True
 

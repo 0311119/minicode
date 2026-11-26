@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -404,6 +405,64 @@ class SessionLifecycle:
         except Exception as exc:
             logger.debug("Failed to send background.started for %s: %s", bg_cmd.command_id, exc)
 
+    async def _emit_recovered_background_tasks(self, tasks: Iterable[Any]) -> list[Any]:
+        pending: list[Any] = []
+        for task in tasks:
+            conversation_id = str(task.conversation_id or "").strip()
+            if not conversation_id:
+                event = AgentEvent.error(
+                    "A recovered background command has no conversation owner and was not projected.",
+                    recoverable=True,
+                    error_type="background_recovery",
+                    error_code="background.owner_missing",
+                )
+                event.data.update(
+                    {
+                        "task_id": str(task.task_id or ""),
+                        "cleanup_pending": bool(task.cleanup_pending),
+                    }
+                )
+                await self._session.send_event(event)
+                continue
+            completed_at = float(task.cleanup_completed_at or time.time())
+            payload = {
+                "type": "background.completed",
+                "command_id": str(task.task_id or ""),
+                "command": str(task.command or "")[:100],
+                "description": str(task.description or ""),
+                "status": "interrupted",
+                "output": "",
+                "duration": max(
+                    0.0,
+                    round(
+                        completed_at
+                        - float(task.started_at or 0.0),
+                        1,
+                    ),
+                ),
+                "started_at": float(task.started_at or 0.0),
+                "completed_at": completed_at,
+                "conversation_id": conversation_id,
+                "task_id": str(task.owner_task_id or ""),
+                "parent_run_id": str(task.parent_run_id or ""),
+                "cleanup_pending": bool(task.cleanup_pending),
+                "cleanup_reason": str(task.cleanup_reason or "background_owner_exited"),
+                "error": {
+                    "code": "background_owner_exited",
+                    "message": (
+                        "The previous MiniCode process exited before this "
+                        "background command completed."
+                    ),
+                },
+            }
+            sent = await self._session.send_payload(
+                payload,
+                log_context="background.completed.recovered",
+            )
+            if not sent and self._session.is_connected:
+                pending.append(task)
+        return pending
+
     async def recover_orphaned_background_commands(self) -> None:
         """Reconcile and project durable commands left by a dead process."""
 
@@ -430,62 +489,42 @@ class SessionLifecycle:
                 self._pending_background_recovery = list(recovered)
                 self._background_recovery_loaded = True
 
-            pending: list[Any] = []
-            for task in self._pending_background_recovery:
-                conversation_id = str(task.conversation_id or "").strip()
-                if not conversation_id:
-                    event = AgentEvent.error(
-                        "A recovered background command has no conversation owner and was not projected.",
-                        recoverable=True,
-                        error_type="background_recovery",
-                        error_code="background.owner_missing",
-                    )
-                    event.data.update(
-                        {
-                            "task_id": str(task.task_id or ""),
-                            "cleanup_pending": bool(task.cleanup_pending),
-                        }
-                    )
-                    await self._session.send_event(event)
-                    continue
-                completed_at = float(task.cleanup_completed_at or time.time())
-                payload = {
-                    "type": "background.completed",
-                    "command_id": str(task.task_id or ""),
-                    "command": str(task.command or "")[:100],
-                    "description": str(task.description or ""),
-                    "status": "interrupted",
-                    "output": "",
-                    "duration": max(
-                        0.0,
-                        round(
-                            completed_at
-                            - float(task.started_at or 0.0),
-                            1,
-                        ),
-                    ),
-                    "started_at": float(task.started_at or 0.0),
-                    "completed_at": completed_at,
-                    "conversation_id": conversation_id,
-                    "task_id": str(task.owner_task_id or ""),
-                    "parent_run_id": str(task.parent_run_id or ""),
-                    "cleanup_pending": bool(task.cleanup_pending),
-                    "cleanup_reason": str(task.cleanup_reason or "background_owner_exited"),
-                    "error": {
-                        "code": "background_owner_exited",
-                        "message": (
-                            "The previous MiniCode process exited before this "
-                            "background command completed."
-                        ),
-                    },
-                }
-                sent = await self._session.send_payload(
-                    payload,
-                    log_context="background.completed.recovered",
+            self._pending_background_recovery = await self._emit_recovered_background_tasks(
+                self._pending_background_recovery
+            )
+
+    async def recover_orphaned_background_commands_for_conversation(self, conversation_id: str) -> list[Any]:
+        """Reconcile dead-owner persisted commands for one conversation across prior sessions."""
+        clean_id = str(conversation_id or "").strip()
+        if not clean_id:
+            return []
+        manager = getattr(self._session, "background_manager", None)
+        cleanup = getattr(manager, "cleanup_orphaned_tasks_for_conversation", None)
+        if not callable(cleanup):
+            return []
+        async with self._background_recovery_lock:
+            try:
+                recovered = list(await asyncio.to_thread(cleanup, clean_id))
+            except Exception as exc:
+                logger.exception(
+                    "Conversation background recovery failed for %s in session %s",
+                    clean_id,
+                    self._session.session_id,
                 )
-                if not sent and self._session.is_connected:
-                    pending.append(task)
-            self._pending_background_recovery = pending
+                event = AgentEvent.error(
+                    "MiniCode could not reconcile background commands for this conversation.",
+                    recoverable=True,
+                    error_type="background_recovery",
+                    error_code="background.recovery_failed",
+                )
+                event.data["detail"] = str(exc)
+                await self._session.send_event(event)
+                return []
+            if recovered:
+                undelivered = await self._emit_recovered_background_tasks(recovered)
+                if undelivered:
+                    self._pending_background_recovery.extend(undelivered)
+            return recovered
 
     def _sync_runtime_skill_watch_roots(
         self,

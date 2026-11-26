@@ -41,7 +41,9 @@ export const BackgroundCommandDetails = ({ conversationId, commandId, onBack }: 
   }
   const status = detail?.cleanup_pending ? '清理未完成' : detail ? ({ running: '运行中', stalled: '等待输入', completed: '已完成', failed: '失败', cancelled: '已停止', unknown: '已退出 · 结果未知' })[detail.status] : '正在读取'
   const seconds = detail ? Math.max(0, Math.round(((detail.completed_at ?? Date.now() / 1000) - detail.started_at))) : 0
-  const canStop = detail?.managed && (detail.status === 'running' || detail.status === 'stalled' || detail.cleanup_pending)
+  const canStop = Boolean(
+    detail && ((detail.managed && (detail.status === 'running' || detail.status === 'stalled')) || detail.cleanup_pending),
+  )
   return <section style={{ display: 'grid', gap: 12 }} aria-label="后台进程详情">
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
       <button type="button" className="btn-ghost" onClick={onBack} style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><ArrowLeft size={14} />返回上下文</button>

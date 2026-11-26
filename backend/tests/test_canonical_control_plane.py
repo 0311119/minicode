@@ -435,3 +435,48 @@ def test_websocket_does_not_guess_owner_for_recovered_background_terminal() -> N
     event = session.send_event.await_args.args[0]
     assert event.type == "error"
     assert event.data["error_code"] == "background.owner_missing"
+
+
+
+def test_session_lifecycle_recovers_cross_session_background_orphans_for_switched_conversation() -> None:
+    recovered = PersistedTaskState(
+        task_id="bg-prior-session",
+        command="python worker.py",
+        description="worker",
+        cwd="C:/repo",
+        pid=4242,
+        started_at=10.0,
+        timeout_ms=0,
+        status="interrupted",
+        conversation_id="conv-target",
+        owner_task_id="turn-9",
+        parent_run_id="run-9",
+        cleanup_pending=True,
+        cleanup_reason="legacy_process_identity_unavailable",
+        cleanup_requested_at=11.0,
+        cleanup_completed_at=None,
+    )
+    seen_conversations: list[str] = []
+    session = SimpleNamespace(
+        session_id="session-new",
+        background_manager=SimpleNamespace(
+            cleanup_orphaned_tasks_for_conversation=lambda cid: seen_conversations.append(cid) or [recovered]
+        ),
+        send_event=AsyncMock(return_value=True),
+        send_payload=AsyncMock(return_value=True),
+        is_connected=True,
+    )
+    lifecycle = SessionLifecycle(session)
+
+    result = asyncio.run(lifecycle.recover_orphaned_background_commands_for_conversation("conv-target"))
+
+    assert seen_conversations == ["conv-target"]
+    assert [item.task_id for item in result] == ["bg-prior-session"]
+    session.send_payload.assert_awaited_once()
+    payload = session.send_payload.await_args.args[0]
+    assert payload["type"] == "background.completed"
+    assert payload["conversation_id"] == "conv-target"
+    assert payload["command_id"] == "bg-prior-session"
+    assert payload["status"] == "interrupted"
+    assert payload["cleanup_pending"] is True
+    assert payload["cleanup_reason"] == "legacy_process_identity_unavailable"

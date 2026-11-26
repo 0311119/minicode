@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { useRef, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ProviderTab } from "./ProviderTab";
@@ -228,4 +229,158 @@ it("edits each model independently and submits native tools and prompt settings 
     alpha: { context_window: 128000, model_instructions: "Edited alpha guidance", supports_custom_tools: true, responses_websocket: true, native_compaction: true, tool_mode: "direct", supports_hosted_web_search: true },
     beta: { model_instructions: "Beta guidance", tool_mode: "code_mode_only", supports_hosted_web_search: false },
   });
+});
+
+
+it("blocks invalid non-empty endpoints before save or discovery and succeeds after correcting to localhost", async () => {
+  const payload: LLMSettingsPayload = {
+    provider: "custom",
+    active_model: "local-model",
+    custom: {
+      display_name: "Local gateway",
+      base_url: "http://127.0.0.1:9123/v1",
+      model: "local-model",
+      available_models: ["local-model"],
+      wire_api: "chat",
+      auth_header: false,
+    },
+    provider_history: [],
+  };
+  vi.mocked(fetchWithTimeout).mockImplementation(async (_url, options) => {
+    const request = JSON.parse(String(options?.body));
+    return new Response(JSON.stringify({ provider: "custom", custom: request.custom, active_model: request.custom.model }), { status: 200 });
+  });
+
+  render(<ProviderTab selectedProvider="custom" settingsPayload={payload} settingsPayloadRef={{ current: payload }} onProviderChange={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Local gateway" }));
+
+  const endpointInput = screen.getByRole("textbox", { name: "接口地址" });
+  const discoverButton = screen.getByRole("button", { name: "获取模型列表" }) as HTMLButtonElement;
+  const saveButton = screen.getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+
+  for (const invalidUrl of ["not-a-valid-url", "ftp://example.com/v1", "http://"]) {
+    fireEvent.change(endpointInput, { target: { value: invalidUrl } });
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("接口地址必须是以 http:// 或 https:// 开头的有效 URL。");
+    expect(endpointInput.getAttribute("aria-invalid")).toBe("true");
+    expect(discoverButton.disabled).toBe(true);
+    expect(saveButton.disabled).toBe(true);
+    fireEvent.click(saveButton);
+    fireEvent.click(discoverButton);
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  }
+
+  fireEvent.change(endpointInput, { target: { value: "http://127.0.0.1:9124/v1" } });
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(endpointInput.hasAttribute("aria-invalid")).toBe(false);
+  expect(discoverButton.disabled).toBe(false);
+  expect(saveButton.disabled).toBe(false);
+
+  fireEvent.click(saveButton);
+  await waitFor(() => expect(fetchWithTimeout).toHaveBeenCalledOnce());
+  expect(JSON.parse(String(vi.mocked(fetchWithTimeout).mock.calls[0][1]?.body)).custom.base_url).toBe("http://127.0.0.1:9124/v1");
+});
+
+it("retains manual context windows and behavior across live model discovery, surfaces conflicts, and isolates endpoints", async () => {
+  const payload: LLMSettingsPayload = {
+    provider: "custom",
+    active_model: "alpha",
+    custom: {
+      display_name: "Gateway A",
+      base_url: "https://gateway-a.example/v1",
+      model: "alpha",
+      available_models: ["alpha", "beta"],
+      wire_api: "responses",
+      auth_header: false,
+    },
+    provider_history: [],
+  };
+
+  let refreshMode: "ids_only" | "conflict" = "ids_only";
+  const savedRequests: Array<Record<string, unknown>> = [];
+  const refreshBodies: Array<Record<string, unknown>> = [];
+  vi.mocked(fetchWithTimeout).mockImplementation(async (url, options) => {
+    const body = JSON.parse(String(options?.body ?? "{}")) as Record<string, unknown>;
+    if (String(url).includes("/api/llm/models/refresh")) {
+      refreshBodies.push(body);
+      if (refreshMode === "ids_only") {
+        return new Response(JSON.stringify({
+          source: "live",
+          models: ["alpha"],
+          selected_model: "alpha",
+          model_metadata: {},
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({
+        source: "live",
+        models: ["alpha"],
+        selected_model: "alpha",
+        model_metadata: { alpha: { context_window: 200000 } },
+      }), { status: 200 });
+    }
+    savedRequests.push(body);
+    return new Response(JSON.stringify({ provider: "custom", custom: body.custom, active_model: "alpha" }), { status: 200 });
+  });
+
+  const StatefulProviderTab = () => {
+    const [current, setCurrent] = useState(payload);
+    const currentRef = useRef(current);
+    currentRef.current = current;
+    return (
+      <ProviderTab
+        selectedProvider="custom"
+        settingsPayload={current}
+        settingsPayloadRef={currentRef}
+        onSettingsPayloadChange={setCurrent}
+        onProviderChange={vi.fn()}
+      />
+    );
+  };
+  render(<StatefulProviderTab />);
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Gateway A" }));
+
+  // Author manual context windows for alpha and beta plus behavior fields on alpha.
+  fireEvent.change(screen.getByRole("spinbutton", { name: "alpha 上下文窗口" }), { target: { value: "131072" } });
+  fireEvent.change(screen.getByRole("spinbutton", { name: "beta 上下文窗口" }), { target: { value: "65536" } });
+  fireEvent.click(screen.getByText("高级设置"));
+  fireEvent.change(screen.getByLabelText("模型附加指令"), { target: { value: "ROUND29_UNSAVED_MODEL_GUIDANCE_KEEP" } });
+  fireEvent.click(screen.getByRole("button", { name: "工具调用模式，当前：跟随 MiniCode 默认" }));
+  fireEvent.click(screen.getByRole("option", { name: "仅代码编排" }));
+
+  // 1. Discovery returns IDs only without metadata -> manual context on both models and behavior must survive.
+  fireEvent.click(screen.getByRole("button", { name: "获取模型列表" }));
+  await screen.findByText("已获取 1 个候选模型");
+  expect((screen.getByRole("spinbutton", { name: "alpha 上下文窗口" }) as HTMLInputElement).value).toBe("131072");
+  expect((screen.getByRole("spinbutton", { name: "beta 上下文窗口" }) as HTMLInputElement).value).toBe("65536");
+  expect((screen.getByLabelText("模型附加指令") as HTMLTextAreaElement).value).toBe("ROUND29_UNSAVED_MODEL_GUIDANCE_KEEP");
+  expect(screen.getByRole("button", { name: "工具调用模式，当前：仅代码编排" })).toBeTruthy();
+
+  // 2. Discovery returns a different server context window (200000) -> keep manual 131072 & show explicit conflict action.
+  refreshMode = "conflict";
+  fireEvent.click(screen.getByRole("button", { name: "获取模型列表" }));
+  await screen.findByRole("button", { name: "采用 200000" });
+  expect(screen.getByText("服务端报告 200000，已保留手动值")).toBeTruthy();
+  expect((screen.getByRole("spinbutton", { name: "alpha 上下文窗口" }) as HTMLInputElement).value).toBe("131072");
+
+  // Saving keeps the manual value and strips UI-only conflict marker from payload.
+  fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+  await waitFor(() => expect(savedRequests).toHaveLength(1));
+  const savedAlpha = (savedRequests[0].custom as { model_metadata: Record<string, Record<string, unknown>> }).model_metadata.alpha;
+  expect(savedAlpha.context_window).toBe(131072);
+  expect(savedAlpha.context_window_manual).toBe(true);
+  expect(savedAlpha.discovered_context_window).toBeUndefined();
+
+  // Reopen, trigger conflict again, then explicitly adopt server-reported 200000.
+  fireEvent.click(screen.getByRole("button", { name: "编辑 Gateway A" }));
+  fireEvent.click(screen.getByRole("button", { name: "获取模型列表" }));
+  fireEvent.click(await screen.findByRole("button", { name: "采用 200000" }));
+  expect((screen.getByRole("spinbutton", { name: "alpha 上下文窗口" }) as HTMLInputElement).value).toBe("200000");
+  expect(screen.queryByRole("button", { name: "采用 200000" })).toBeNull();
+
+  // Switching endpoint to Gateway B must not carry over old endpoint metadata into discovery.
+  refreshMode = "ids_only";
+  fireEvent.change(screen.getByRole("textbox", { name: "接口地址" }), { target: { value: "https://gateway-b.example/v1" } });
+  fireEvent.click(screen.getByRole("button", { name: "获取模型列表" }));
+  await waitFor(() => expect(refreshBodies).toHaveLength(4));
+  expect((refreshBodies[3].custom as { model_metadata: Record<string, unknown> }).model_metadata).toEqual({});
 });

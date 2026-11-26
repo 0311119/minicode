@@ -511,6 +511,8 @@ def _coerce_model_metadata(value: Any) -> dict[str, dict[str, Any]]:
         )
         if context_window > 0:
             metadata["context_window"] = context_window
+            if raw_metadata.get("context_window_manual") is True:
+                metadata["context_window_manual"] = True
         max_context_window = normalize_model_limit(
             next(
                 (
@@ -1674,6 +1676,30 @@ def _load_effective_settings_json(
 ) -> dict[str, Any]:
     return load_config_layer_stack(session_flags=session_flags, cwd=cwd).effective_config()
 
+
+
+def validate_provider_base_url(
+    base_url: str,
+    *,
+    field_name: str = "Base URL",
+    required: bool = False,
+) -> str:
+    """Validate an HTTP(S) provider endpoint before saving or fetching models."""
+    raw = str(base_url or "").strip()
+    if not raw:
+        if required:
+            raise SettingsError(f"{field_name} is required.")
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise SettingsError(f"{field_name} must be a valid http:// or https:// URL with a host.")
+    parts = urlsplit(raw)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname or not parts.netloc:
+        raise SettingsError(f"{field_name} must be a valid http:// or https:// URL with a host.")
+    try:
+        _ = parts.port
+    except ValueError as exc:
+        raise SettingsError(f"{field_name} has an invalid port.") from exc
+    return raw
 
 
 def _normalize_openai_base_url(base_url: str) -> str:

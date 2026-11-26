@@ -12,6 +12,8 @@ from backend.config import (
     normalize_custom_wire_api,
     resolve_provider_api_key_for_base_url,
 )
+from backend.config_helpers import SettingsError, validate_provider_base_url
+from backend.llm.provider_contracts import normalize_model_limit
 from backend.llm.reasoning_effort import normalize_reasoning_effort, reasoning_effort_levels
 from backend.llm.proxy_policy import normalize_provider_proxy_mode
 from backend.application_network import ApplicationNetworkDenied
@@ -254,11 +256,31 @@ def _selected_model_capability_payload(
     }
 
 
+def _invalid_base_url_discovery_failure(message: str) -> dict[str, Any]:
+    return {
+        "status_code": None,
+        "failure_kind": "configuration_error",
+        "retryable": False,
+        "message": message,
+        "hint": "Enter a valid http:// or https:// Base URL before discovering models.",
+    }
+
+
+_BEHAVIOR_METADATA_KEYS = frozenset({
+    "supports_custom_tools",
+    "supports_hosted_web_search",
+    "model_instructions",
+    "responses_websocket",
+    "native_compaction",
+    "tool_mode",
+})
+
+
 def _retain_model_behavior(
     discovered: dict[str, dict[str, Any]], *, current: dict[str, Any], incoming: Any,
     base_url: str, wire_api: str, models: list[str],
 ) -> dict[str, dict[str, Any]]:
-    """Keep explicit model behavior when refreshing the same provider draft."""
+    """Keep explicit model behavior and manual context limits on the same provider draft."""
     if _request_field_was_set(incoming, "model_metadata"):
         configured = incoming.model_metadata
     elif (base_url.rstrip("/") == str(current.get("base_url") or "").rstrip("/")
@@ -268,10 +290,23 @@ def _retain_model_behavior(
         configured = {}
     merged = {name: dict(value) for name, value in discovered.items()}
     for name in models:
-        behavior = {key: value for key, value in configured.get(name, {}).items()
-                    if key in {"supports_custom_tools", "supports_hosted_web_search", "model_instructions", "responses_websocket", "native_compaction", "tool_mode"}}
+        entry = configured.get(name, {})
+        if not isinstance(entry, Mapping):
+            continue
+        behavior = {key: value for key, value in entry.items() if key in _BEHAVIOR_METADATA_KEYS}
+        merged_entry = dict(merged.get(name, {}))
         if behavior:
-            merged[name] = {**merged.get(name, {}), **behavior}
+            merged_entry.update(behavior)
+        if entry.get("context_window_manual") is True:
+            manual_ctx = normalize_model_limit(entry.get("context_window"))
+            if manual_ctx > 0:
+                discovered_ctx = normalize_model_limit(merged_entry.get("context_window"))
+                merged_entry["context_window"] = manual_ctx
+                merged_entry["context_window_manual"] = True
+                if discovered_ctx > 0 and discovered_ctx != manual_ctx:
+                    merged_entry["discovered_context_window"] = discovered_ctx
+        if merged_entry:
+            merged[name] = merged_entry
     return merged
 
 
@@ -302,12 +337,17 @@ async def refresh_llm_models(
         source_message = ""
         manual_models = _manual_models_from_payload(request.anthropic)
         discovery_failure: dict[str, Any] = {}
-        if auth_header and not api_key.strip():
+        if base_url:
+            try:
+                validate_provider_base_url(base_url, field_name="Base URL")
+            except SettingsError as exc:
+                discovery_failure = _invalid_base_url_discovery_failure(str(exc))
+        if not discovery_failure and auth_header and not api_key.strip():
             discovery_failure = _model_discovery_failure(
                 provider_id,
                 missing_fields=["API key required by auth_header=true"],
             )
-        else:
+        elif not discovery_failure:
             try:
                 models = await _call_provider_helper(
                     fetch_anthropic_models,
@@ -351,9 +391,10 @@ async def refresh_llm_models(
                       else current.get("model_metadata", {}))
         )
         if source == "live":
+            retained_models = list(dict.fromkeys([*final_models, *manual_models]))
             model_metadata = _retain_model_behavior(
                 model_metadata, current=current, incoming=request.anthropic,
-                base_url=base_url, wire_api="anthropic", models=final_models,
+                base_url=base_url, wire_api="anthropic", models=retained_models,
             )
         payload = {
             "provider": provider,
@@ -392,6 +433,11 @@ async def refresh_llm_models(
     source_message = ""
     manual_models = _manual_models_from_payload(incoming)
     discovery_failure: dict[str, Any] = {}
+    if base_url:
+        try:
+            validate_provider_base_url(base_url, field_name="Base URL")
+        except SettingsError as exc:
+            discovery_failure = _invalid_base_url_discovery_failure(str(exc))
     # A wire protocol is not a model-vendor assertion. Custom Messages
     # gateways may expose arbitrary model ids, so never inject/filter Claude
     # models merely because wire_api=anthropic.
@@ -403,7 +449,9 @@ async def refresh_llm_models(
         )
         if missing
     ]
-    if missing_fields:
+    if discovery_failure:
+        pass
+    elif missing_fields:
         discovery_failure = _model_discovery_failure(
             provider_id,
             missing_fields=missing_fields,
@@ -463,9 +511,10 @@ async def refresh_llm_models(
                   else current.get("model_metadata", {}))
     )
     if source == "live":
+        retained_models = list(dict.fromkeys([*final_models, *manual_models]))
         model_metadata = _retain_model_behavior(
             model_metadata, current=current, incoming=incoming,
-            base_url=base_url, wire_api=wire_api, models=final_models,
+            base_url=base_url, wire_api=wire_api, models=retained_models,
         )
     payload = {
         "provider": provider,

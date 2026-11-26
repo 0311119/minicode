@@ -202,3 +202,133 @@ def test_persisted_background_task_resolves_across_owner_sessions_without_cross_
 
     with pytest.raises(ChatApiServiceError, match="not found"):
         background_command_detail(session_b, "other-conv", "bg_persisted", cursor=0, max_chars=100, ws_manager=ws_manager)
+
+
+
+@pytest.mark.asyncio
+async def test_new_session_observes_cleanup_pending_stops_cold_orphan_and_rejects_live_owner(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    import subprocess
+    import sys
+    from fastapi import HTTPException
+    from backend.api import _state, routes_chat
+    from backend.terminal.task_persistence import get_process_start_time
+
+    monkeypatch.setenv("MINICODE_STATE_ROOT", str(tmp_path))
+    dead_owner_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    live_owner_child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        save_task(
+            "dead-session",
+            "bg_orphan_cold",
+            "sleep 60",
+            "cold orphan",
+            str(tmp_path),
+            dead_owner_child.pid,
+            10.0,
+            60_000,
+            status="running",
+            conversation_id="conv-a",
+            process_start_time=get_process_start_time(dead_owner_child.pid),
+            owner_pid=2_147_483_647,
+            owner_start_time=1.0,
+        )
+        # Seed a second task still owned by our currently running Python test process.
+        save_task(
+            "other-live-session",
+            "bg_foreign_live",
+            "sleep 60",
+            "live owner command",
+            str(tmp_path),
+            live_owner_child.pid,
+            10.0,
+            60_000,
+            status="running",
+            conversation_id="conv-a",
+            process_start_time=get_process_start_time(live_owner_child.pid),
+        )
+        log_path = get_task_output_path("dead-session", "conv-a", "bg_orphan_cold")
+        log_path.write_text("orphan output\n", encoding="utf-8")
+
+        emitted: list[list] = []
+
+        async def emit_recovered(tasks):
+            emitted.append(list(tasks))
+            return []
+
+        summary_repo = SimpleNamespace(
+            get_conversation_summary=lambda identifier: SimpleNamespace(
+                id=identifier,
+                archived=False,
+                workspace_root="",
+            ) if identifier in {"conv-a", "conv-b"} else None,
+        )
+        new_session = SimpleNamespace(
+            session_id="new-session",
+            active_conversation_id="conv-a",
+            background_manager=BackgroundCommandManager(session_id="new-session"),
+            conversation_repo=summary_repo,
+            resolve_requested_workspace=lambda path: path,
+            session_lifecycle=SimpleNamespace(
+                current_workspace_root=lambda: None,
+                workspace_root=None,
+                _emit_recovered_background_tasks=emit_recovered,
+            ),
+        )
+        monkeypatch.setattr(
+            _state,
+            "ws_manager",
+            SimpleNamespace(
+                get_session=lambda identifier: new_session if identifier == "new-session" else None,
+                resource_sessions=lambda: (new_session,),
+            ),
+        )
+
+        # GET on the new session before conversation recovery must report cleanup_pending=True.
+        detail_before = await routes_chat.background_command(
+            "conv-a",
+            "bg_orphan_cold",
+            session_id="new-session",
+            cursor=0,
+            max_chars=20000,
+        )
+        assert detail_before["status"] == "unknown"
+        assert detail_before["managed"] is False
+        assert detail_before["cleanup_pending"] is True
+        assert detail_before["output"] == "orphan output\n"
+
+        # POST /stop from the new session reaps the orphan instead of returning 404.
+        stopped_first = await routes_chat.stop_background_command("conv-a", "bg_orphan_cold", session_id="new-session")
+        dead_owner_child.wait(timeout=10)
+        assert stopped_first["stopped"] is True
+        assert stopped_first["cleanup_pending"] is False
+        assert len(emitted) == 1 and emitted[0][0].task_id == "bg_orphan_cold"
+
+        # A repeated stop remains 200 and reports stopped=False once already reconciled.
+        stopped_second = await routes_chat.stop_background_command("conv-a", "bg_orphan_cold", session_id="new-session")
+        assert stopped_second["stopped"] is False
+        assert stopped_second["cleanup_pending"] is False
+
+        # Mismatched active conversation returns 409; missing/cross-conversation lookup on active conv returns 404.
+        with pytest.raises(HTTPException) as stale_conv:
+            await routes_chat.stop_background_command("conv-b", "bg_orphan_cold", session_id="new-session")
+        assert stale_conv.value.status_code == 409
+
+        new_session.active_conversation_id = "conv-b"
+        with pytest.raises(HTTPException) as wrong_conv:
+            await routes_chat.stop_background_command("conv-b", "bg_orphan_cold", session_id="new-session")
+        assert wrong_conv.value.status_code == 404
+        new_session.active_conversation_id = "conv-a"
+
+        # Tasks owned by another live MiniCode PID cannot be stopped across processes (409).
+        with pytest.raises(HTTPException) as live_owner_stop:
+            await routes_chat.stop_background_command("conv-a", "bg_foreign_live", session_id="new-session")
+        assert live_owner_stop.value.status_code == 409
+        assert live_owner_child.poll() is None
+    finally:
+        for proc in (dead_owner_child, live_owner_child):
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)

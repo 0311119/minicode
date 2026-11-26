@@ -180,7 +180,11 @@ def background_command_detail(
         ws_manager=ws_manager,
     )
     if resolved is None:
-        from backend.terminal.task_persistence import find_persisted_task_for_conversation
+        from backend.terminal.task_persistence import (
+            child_is_live,
+            find_persisted_task_for_conversation,
+            process_identity_matches,
+        )
         from backend.terminal.task_output import get_task_output_path, read_task_output_chunk
 
         candidates = _candidate_background_sessions(session, ws_manager)
@@ -197,16 +201,66 @@ def background_command_detail(
         if persisted is None:
             raise ChatApiServiceError(404, "Background command was not found in this conversation.")
         owner_session_id, saved = persisted
+        cleanup_pending = bool(saved.cleanup_pending)
+        cleanup_reason = saved.cleanup_reason
+        if saved.status == "running" and not cleanup_pending:
+            legacy_record = saved.owner_pid is None or saved.owner_start_time is None
+            owner_alive = process_identity_matches(saved.owner_pid, saved.owner_start_time)
+            child_alive = child_is_live(saved)
+            if saved.executor_remote or ((legacy_record or owner_alive is not True) and child_alive is not False):
+                cleanup_pending = True
+                cleanup_reason = cleanup_reason or (
+                    "executor_session_unavailable" if saved.executor_remote else "background_owner_exited"
+                )
         output_path = get_task_output_path(owner_session_id, conversation_id, command_id)
         output, next_cursor, has_more = read_task_output_chunk(output_path, cursor, max_chars)
         return {"command_id": saved.task_id, "command": saved.command, "description": saved.description,
                 "cwd": saved.cwd, "status": "unknown", "exit_code": None,
                 "started_at": saved.started_at, "completed_at": saved.cleanup_completed_at,
-                "conversation_id": conversation_id, "cleanup_pending": saved.cleanup_pending,
-                "cleanup_reason": saved.cleanup_reason, "cleanup_error": {}, "managed": False,
+                "conversation_id": conversation_id, "cleanup_pending": cleanup_pending,
+                "cleanup_reason": cleanup_reason, "cleanup_error": {}, "managed": False,
                 "output": output, "next_cursor": next_cursor, "has_more": has_more}
     owner, command = resolved
     output, next_cursor, has_more, _ = owner.background_manager.get_output_chunk(
         command_id, conversation_id=conversation_id, cursor=cursor, max_chars=max_chars,
     )
     return {**command.to_dict(), "managed": True, "output": output, "next_cursor": next_cursor, "has_more": has_more}
+
+
+def stop_persisted_background_command(
+    session: Any,
+    conversation_id: str,
+    command_id: str,
+    *,
+    ws_manager: Any | None = None,
+) -> tuple[bool, Any | None]:
+    """Reconcile and terminate an orphaned persisted command when no live owner exists."""
+    from backend.terminal.task_persistence import (
+        find_persisted_task_for_conversation,
+        reconcile_persisted_task,
+    )
+
+    conversation = _repository_read(session.conversation_repo.get_conversation_summary, conversation_id)
+    if conversation is None or conversation.archived:
+        raise ChatApiServiceError(404, "Conversation is not available.")
+    candidates = _candidate_background_sessions(session, ws_manager)
+    preferred_ids = [
+        sid
+        for candidate in candidates
+        if isinstance((sid := getattr(candidate, "session_id", None)), str) and sid.strip()
+    ]
+    persisted = find_persisted_task_for_conversation(
+        conversation_id,
+        command_id,
+        preferred_session_ids=preferred_ids,
+    )
+    if persisted is None:
+        raise ChatApiServiceError(404, "Background command was not found in this conversation.")
+    owner_session_id, saved = persisted
+    reconciled, stopped, foreign_live_owner = reconcile_persisted_task(owner_session_id, saved.task_id)
+    if foreign_live_owner:
+        raise ChatApiServiceError(
+            409,
+            "Background command is owned by another live MiniCode process and cannot be stopped from this session.",
+        )
+    return stopped, reconciled

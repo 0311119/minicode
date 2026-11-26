@@ -29,6 +29,7 @@ from backend.terminal.task_output import (
 from backend.terminal.task_persistence import (
     PersistedTaskState,
     cleanup_orphaned_tasks,
+    cleanup_orphaned_tasks_for_conversation,
 )
 from backend.terminal.shell_commands import normalize_windows_shell_command
 from backend.terminal.stdin_authority import TerminalInputApproval, TerminalLaunchAuthority, StdinAuthorityError
@@ -244,6 +245,10 @@ class BackgroundCommandManager:
         if not self._session_id:
             return []
         return cleanup_orphaned_tasks(self._session_id)
+
+    def cleanup_orphaned_tasks_for_conversation(self, conversation_id: str) -> list[PersistedTaskState]:
+        """Reconcile persisted dead-owner commands for one conversation across sessions."""
+        return cleanup_orphaned_tasks_for_conversation(conversation_id)
 
     async def run_background(
         self,

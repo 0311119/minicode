@@ -173,9 +173,26 @@ async def stop_background_command(
             ws_manager=_state.ws_manager,
         )
         if resolved is None:
-            raise ChatApiServiceError(404, "Background command was not found in this conversation.")
-        owner, _command = resolved
-        stopped = await owner.background_manager.cancel(command_id, conversation_id=scope.conversation_id)
+            from backend.services.conversation_resources_service import stop_persisted_background_command
+
+            stopped, reconciled = await run_in_threadpool(
+                stop_persisted_background_command,
+                session,
+                scope.conversation_id,
+                command_id,
+                ws_manager=_state.ws_manager,
+            )
+            if reconciled is not None and stopped:
+                emit_recovered = getattr(
+                    getattr(session, "session_lifecycle", None),
+                    "_emit_recovered_background_tasks",
+                    None,
+                )
+                if callable(emit_recovered):
+                    await emit_recovered([reconciled])
+        else:
+            owner, _command = resolved
+            stopped = await owner.background_manager.cancel(command_id, conversation_id=scope.conversation_id)
         detail = await run_in_threadpool(
             background_command_detail,
             session,

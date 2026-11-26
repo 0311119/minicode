@@ -59,6 +59,7 @@ from backend.config_helpers import (
     get_openai_settings,
     get_provider_model_metadata,
     normalize_custom_wire_api,
+    validate_provider_base_url,
 )
 
 
@@ -237,6 +238,8 @@ def _next_image_settings(
     base_url = str(
         updates.get("image_base_url", current.get("image_base_url", "")) or ""
     ).strip()
+    if "image_base_url" in updates and base_url:
+        validate_provider_base_url(base_url, field_name="Image base URL", required=False)
     normalized_base_url = _normalize_openai_base_url(base_url) if base_url else ""
     image_key_provided = "image_api_key" in updates
     image_key = str(updates.get("image_api_key") or "").strip()
@@ -399,6 +402,12 @@ def save_llm_settings(
     raw_openai = payload.get("openai", {})
     openai_updates = raw_openai if isinstance(raw_openai, dict) else {}
     openai_base_url = str(openai_updates.get("base_url", current_openai["base_url"])).strip()
+    if "base_url" in openai_updates:
+        validate_provider_base_url(
+            openai_base_url,
+            field_name="OpenAI base URL",
+            required=False,
+        )
     openai_model = str(openai_updates.get("model", current_openai["model"])).strip()
     openai_capabilities_match = (
         (openai_model or current_openai["model"]) == current_openai["model"]
@@ -512,6 +521,12 @@ def save_llm_settings(
     raw_anthropic = payload.get("anthropic", {})
     anthropic_updates = raw_anthropic if isinstance(raw_anthropic, dict) else {}
     anthropic_base_url = str(anthropic_updates.get("base_url", current_anthropic["base_url"])).strip()
+    if "base_url" in anthropic_updates:
+        validate_provider_base_url(
+            anthropic_base_url,
+            field_name="Anthropic base URL",
+            required=False,
+        )
     anthropic_model = str(anthropic_updates.get("model", current_anthropic["model"])).strip()
     next_anthropic_model = anthropic_model or current_anthropic["model"]
     anthropic_capabilities_match = (
@@ -574,6 +589,20 @@ def save_llm_settings(
     raw_custom = payload.get("custom", {})
     custom_updates = raw_custom if isinstance(raw_custom, dict) else {}
     custom_base_url = str(custom_updates.get("base_url", current_custom["base_url"])).strip()
+    has_aws_config = bool(custom_updates.get("aws") or current_custom.get("aws"))
+    if "base_url" in custom_updates:
+        if custom_base_url:
+            validate_provider_base_url(
+                custom_base_url,
+                field_name="Custom provider base URL",
+                required=True,
+            )
+        elif provider == "custom" and not has_aws_config:
+            validate_provider_base_url(
+                "",
+                field_name="Custom provider base URL",
+                required=True,
+            )
     custom_model = str(custom_updates.get("model", current_custom["model"])).strip()
     custom_wire_api = normalize_custom_wire_api(
         custom_base_url,
