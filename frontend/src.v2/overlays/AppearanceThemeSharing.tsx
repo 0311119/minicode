@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { X } from "../lib/icons";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
@@ -6,9 +6,26 @@ import { copyText } from "../lib/clipboard";
 import { canImportThemeString, exportThemeString, parseThemeString, type CodeThemeAppearance } from "../lib/theme-sharing";
 import type { AppearanceVariant } from "../lib/appearance-colors";
 import { useFocusTrap } from "../hooks/useFocusTrap";
+import { synchronizeVisibleSpin } from "../components/loading-animation";
+import { GoalLoadingIcon } from "../composer/goal-source-icons";
 import { useI18n } from "../i18n";
 import { pushToast } from "./ToastContainer";
 import "./AppearanceThemeSharing.css";
+
+function ThemeImportLoadingIndicator() {
+  const element = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => synchronizeVisibleSpin(element.current!), []);
+  return (
+    <span
+      ref={element}
+      className="appearance-theme-import-spinner animate-spin"
+      data-loading-indicator=""
+      aria-hidden="true"
+    >
+      <GoalLoadingIcon size={12} />
+    </span>
+  );
+}
 
 export interface AppearanceThemeSharingProps {
   variant: AppearanceVariant;
@@ -41,17 +58,26 @@ function ThemeImportDialog({ variant, exampleValue, onClose, onSubmit, trigger, 
         if (event.key !== "Escape") return;
         event.preventDefault(); event.stopPropagation(); if (!pending) onClose();
       }}>
-      <form onSubmit={event => { event.preventDefault(); if (valid && !pending) void onSubmit(); }}>
+      <form onSubmit={event => {
+        event.preventDefault();
+        if (valid && !pending) {
+          dialog.current?.focus({ preventScroll: true });
+          void onSubmit();
+        }
+      }}>
         <div className="appearance-theme-import-heading">
           <h2>{t("导入主题")}</h2>
-          <button type="button" className="appearance-theme-share-button" aria-label={t("关闭")} disabled={pending} onClick={onClose}><X size={18} /></button>
+          {!pending && <button type="button" className="appearance-theme-share-button" aria-label={t("关闭")} onClick={onClose}><X size={18} /></button>}
         </div>
         <input type="text" className="appearance-theme-import-input" aria-label={t("{variant}主题分享字符串", { variant: variantLabel })}
           autoFocus spellCheck={false} disabled={pending} placeholder={exampleValue} value={value} onChange={event => onValueChange(event.target.value)}
           onKeyDown={event => { if (event.key === "Enter" && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault(); }} />
         <div className="appearance-theme-import-actions">
           <button type="button" className="appearance-theme-import-cancel" disabled={pending} onClick={onClose}>{t("取消")}</button>
-          <button type="submit" className="appearance-theme-import-submit" disabled={!valid || pending} aria-busy={pending}>{t("导入主题")}</button>
+          <button type="submit" className="appearance-theme-import-submit" disabled={!valid || pending} aria-busy={pending}>
+            {pending && <ThemeImportLoadingIndicator />}
+            <span>{t("导入主题")}</span>
+          </button>
         </div>
       </form>
     </div>

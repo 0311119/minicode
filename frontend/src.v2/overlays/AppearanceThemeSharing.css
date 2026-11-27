@@ -42,7 +42,7 @@
   .appearance-theme-import-dialog { border-radius: 25px; corner-shape: superellipse(1.5); }
 }
 .appearance-theme-import-dialog form { display: flex; flex-direction: column; gap: 12px; }
-.appearance-theme-import-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.appearance-theme-import-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 28px; }
 .appearance-theme-import-heading h2 { margin: 0; font: inherit; }
 .appearance-theme-import-input {
   box-sizing: border-box;
@@ -69,5 +69,36 @@
 .appearance-theme-import-cancel { background: transparent; color: var(--text-primary); }
 .appearance-theme-import-cancel:hover:not(:disabled) { background: var(--surface-hover); }
 .appearance-theme-import-cancel:disabled { opacity: .4; cursor: default; }
-.appearance-theme-import-submit { background: var(--text-primary); color: var(--surface-base); }
+.appearance-theme-import-submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--text-primary);
+  color: var(--surface-base);
+}
 .appearance-theme-import-submit:disabled { opacity: .4; cursor: default; }
+.appearance-theme-import-spinner {
+  display: inline-flex;
+  width: fit-content;
+  height: fit-content;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  contain: layout paint style;
+  animation-play-state: var(--decorative-animation-play-state, running);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .appearance-theme-import-spinner {
+    animation: spin var(--duration-spin, 1s) linear infinite;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .appearance-theme-import-spinner {
+    animation: none;
+  }
+}
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}

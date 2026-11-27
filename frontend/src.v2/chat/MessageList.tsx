@@ -22,7 +22,7 @@ import type { ChatTurnState } from "./cells/cellTypes";
 import { loadRevealMessage } from "./revealConversationMessage";
 import { useReplyViewport } from "./useReplyViewport";
 import { conversationReadingState } from "./transcriptReadingState";
-import { canonicalWorkspacePath, workspaceDisplayName } from "../lib/workspace-display";
+import { ProjectScopePicker } from "../composer/ProjectScopePicker";
 import { selectPendingDraftUserMessage } from "../stores/conversation-drafts";
 import { useShallow } from "zustand/react/shallow";
 import { visibleRetainedComposerInputs } from "../composer/retainedComposerInputs";
@@ -1023,7 +1023,7 @@ const EmptyState = () => {
         <div className="workbench-empty-mark" aria-hidden="true">
           <HomeTaskMark />
         </div>
-        <h1 className="workbench-empty-title">{workingDirectory ? <>{tr("你想让我们在")}<button type="button" className="workbench-empty-project" onClick={() => window.dispatchEvent(new CustomEvent("composer:open-project-picker"))}>{workspaceDisplayName(canonicalWorkspacePath(workingDirectory))}</button> {tr("中构建什么？")}</> : tr("我们要构建什么？")}</h1>
+        <h1 className="workbench-empty-title">{workingDirectory ? <>{tr("你想让我们在")}<ProjectScopePicker variant="hero" /> {tr("中构建什么？")}</> : tr("我们要构建什么？")}</h1>
       </div>
     </section>
   </div>

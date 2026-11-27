@@ -124,14 +124,24 @@ it("keeps an asynchronous import pending until the actual save finishes and prev
   fireEvent.change(screen.getByRole("textbox"), { target: { value: exportThemeString(snapshot, "light") } });
   const submit = screen.getByRole("button", { name: "导入主题" });
   const dialog = screen.getByRole("dialog");
+  expect(screen.getByRole("button", { name: "关闭" })).toBeTruthy();
+  expect(submit.querySelector("[data-loading-indicator]")).toBeNull();
   fireEvent.submit(submit.closest("form")!);
   fireEvent.submit(submit.closest("form")!);
   expect(onImport).toHaveBeenCalledTimes(1);
   expect(submit).toHaveProperty("disabled", true);
   expect(submit.getAttribute("aria-busy")).toBe("true");
+  const indicator = submit.querySelector("[data-loading-indicator]");
+  expect(indicator).toBeTruthy();
+  expect(indicator?.getAttribute("aria-hidden")).toBe("true");
+  expect(indicator?.querySelector("svg")).toBeTruthy();
+  const labelSpan = Array.from(submit.querySelectorAll("span")).find(node => node.textContent === "导入主题");
+  expect(labelSpan).toBeTruthy();
+  expect(indicator?.nextElementSibling).toBe(labelSpan);
+  expect(dialog.contains(document.activeElement)).toBe(true);
   expect(screen.getByRole("textbox")).toHaveProperty("disabled", true);
   expect(screen.getByRole("button", { name: "取消" })).toHaveProperty("disabled", true);
-  expect(screen.getByRole("button", { name: "关闭" })).toHaveProperty("disabled", true);
+  expect(screen.queryByRole("button", { name: "关闭" })).toBeNull();
   fireEvent.keyDown(dialog, { key: "Escape" });
   fireEvent.pointerDown(dialog.parentElement!);
   expect(screen.getByRole("dialog")).toBe(dialog);
@@ -193,5 +203,55 @@ it("retains an import retired by a newer edit and only announces success after a
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入主题" })); });
   expect(onImport).toHaveBeenCalledTimes(2);
   expect(screen.queryByRole("dialog")).toBeNull();
+  expect(mocks.toast).toHaveBeenCalledWith("已导入浅色主题", "success");
+});
+
+it("FE-APPEARANCE-THEME-IMPORT-PENDING-FEEDBACK: keeps indicator and hidden close button across hide/reopen, restores close button on failure retry, and ships reduced-motion CSS", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const css = readFileSync(resolve(process.cwd(), "src.v2/overlays/AppearanceThemeSharing.css"), "utf8");
+  expect(css).toMatch(/\.appearance-theme-import-spinner\b/);
+  expect(css).toMatch(/@media\s*\(\s*prefers-reduced-motion:\s*no-preference\s*\)[\s\S]*\.appearance-theme-import-spinner[\s\S]*animation:\s*spin/);
+  expect(css).toMatch(/@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)[\s\S]*\.appearance-theme-import-spinner[\s\S]*animation:\s*none/);
+
+  let rejectFirst!: (reason?: unknown) => void;
+  const onImport = vi.fn()
+    .mockImplementationOnce(() => new Promise<boolean>((_resolve, reject) => { rejectFirst = reject; }))
+    .mockResolvedValueOnce(true);
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+
+  const view = render(<AppearanceThemeSharing variant="light" snapshot={snapshot} onImport={onImport} />);
+  const trigger = screen.getByRole("button", { name: "导入浅色主题" });
+  trigger.focus();
+  fireEvent.click(trigger);
+
+  const text = exportThemeString(snapshot, "light");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
+  fireEvent.submit(screen.getByRole("button", { name: "导入主题" }).closest("form")!);
+
+  // While pending across hide and reopen: spinner stays visible and close button stays omitted.
+  view.rerender(<AppearanceThemeSharing variant="light" snapshot={snapshot} onImport={onImport} active={false} />);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  view.rerender(<AppearanceThemeSharing variant="light" snapshot={snapshot} onImport={onImport} />);
+  fireEvent.click(trigger);
+  const submitAfterReopen = screen.getByRole("button", { name: "导入主题" });
+  expect(submitAfterReopen.querySelector("[data-loading-indicator] svg")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "关闭" })).toBeNull();
+
+  // After rejection: editable again, indicator gone, close button restored, input draft retained.
+  const err = new Error("theme resource blocked");
+  await act(async () => rejectFirst(err));
+  expect(logged).toHaveBeenCalledWith("Theme import failed", err);
+  expect(mocks.toast).toHaveBeenCalledWith("无法导入浅色主题", "error");
+  expect(screen.getByRole("textbox")).toHaveProperty("value", text);
+  expect(screen.getByRole("textbox")).toHaveProperty("disabled", false);
+  expect(screen.getByRole("button", { name: "导入主题" }).querySelector("[data-loading-indicator]")).toBeNull();
+  expect(screen.getByRole("button", { name: "关闭" })).toBeTruthy();
+
+  // Retry succeeds, closes dialog, and restores focus to trigger.
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "导入主题" })); });
+  expect(onImport).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
   expect(mocks.toast).toHaveBeenCalledWith("已导入浅色主题", "success");
 });

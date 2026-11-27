@@ -7,6 +7,7 @@ import { fetchDraftModelSelection, type DraftModelSelection } from "../protocol/
 import { activateWorkspaceFolder, openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { isDesktop } from "../desktop/runtime";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
+import { MessageList } from "../chat/MessageList";
 import { ProjectScopePicker } from "./ProjectScopePicker";
 vi.mock("../workspace/openWorkspaceFolder",()=>({activateWorkspaceFolder:vi.fn(async()=>"C:/selected"),openWorkspaceFolder:vi.fn()}));
 vi.mock("../desktop/runtime",async()=>({...await vi.importActual<typeof import("../desktop/runtime")>("../desktop/runtime"),isDesktop:vi.fn(()=>true)}));
@@ -493,4 +494,189 @@ it("closes the body portal when its retained owner hides and ignores hidden open
   expect(screen.getByRole("dialog")).toBeTruthy();
   expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索项目" }));
   expect(useAppStore.getState().draft).toBe("Preserve this task");
+});
+
+it("FE-HOME-PROJECT-TITLE-TRIGGER & FE-HOME-PROJECT-TITLE-LABEL: uses the home project title as an independent center-aligned picker and displays registered project names even for managed workspace paths", async () => {
+  const alphaRoot = "/data/projects/alpha-uuid/workspace";
+  const betaRoot = "/data/projects/beta-uuid/workspace";
+  const alphaProject = { path: "/projects/alpha-id", name: "Audit Alpha Named Project", sourceFolders: [] as string[], managedWorkspaceRoot: alphaRoot, named: true };
+  const betaProject = { path: "/projects/beta-id", name: "Audit Beta Named Project", sourceFolders: [] as string[], managedWorkspaceRoot: betaRoot, named: true };
+
+  const previousMatchMedia = Object.getOwnPropertyDescriptor(window, "matchMedia");
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    writable: true,
+    value: () => ({ matches: false, media: "", onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false }),
+  });
+  restoreGeometry.push(() => {
+    if (previousMatchMedia) Object.defineProperty(window, "matchMedia", previousMatchMedia);
+    else delete (window as unknown as Record<string, unknown>).matchMedia;
+  });
+
+  const composerAnchor = { left: 128, top: 600, width: 104, height: 28 };
+  const heroAnchor = { left: 650, top: 200, width: 120, height: 34 };
+  setViewportProperty("innerWidth", 1200);
+  setViewportProperty("innerHeight", 800);
+  setViewportProperty("visualViewport", undefined);
+  const originalRect = HTMLElement.prototype.getBoundingClientRect;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function () {
+    if (this.matches(".composer-project-trigger")) return projectRect(composerAnchor);
+    if (this.matches(".workbench-empty-project")) return projectRect(heroAnchor);
+    return originalRect.call(this);
+  });
+  const originalWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth")!.get!;
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function () {
+    return this.matches(".composer-project-menu") ? Math.min(260, window.innerWidth - 16) : originalWidth.call(this);
+  });
+  const originalHeight = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!.get!;
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(function () {
+    return this.matches(".composer-project-menu") ? 220 : originalHeight.call(this);
+  });
+
+  useAppStore.setState({
+    appMode: "cowork",
+    conversationId: null,
+    activeConversationDraftId: null,
+    messages: [],
+    conversations: [],
+    recentWorkspaces: [alphaProject, betaProject],
+  });
+  act(() => {
+    useAppStore.getState().startConversationDraft({ bindWorkspace: true, workspaceRoot: alphaRoot, appMode: "cowork" });
+  });
+  act(() => {
+    useAppStore.setState({ draft: "Alpha unsent draft" });
+  });
+
+  const renderHome = (visible = true) => (
+    <PanelVisibilityContext.Provider value={visible}>
+      <MessageList />
+      <div className="composer-container">
+        <textarea data-composer-input="" aria-label="Composer input" />
+        <ProjectScopePicker />
+      </div>
+      <button type="button">Outside target</button>
+    </PanelVisibilityContext.Provider>
+  );
+
+  const view = render(renderHome(true));
+  const titleBtn = () => within(screen.getByRole("heading", { level: 1 })).getByRole("button");
+  const composerTrigger = () => screen.getByRole("button", { name: "选择项目" });
+
+  // Shows registered project name instead of "workspace" for managed path.
+  expect(titleBtn().textContent).toBe("Audit Alpha Named Project");
+  expect(titleBtn().className).toContain("workbench-empty-project");
+  expect(titleBtn().getAttribute("aria-expanded")).toBe("false");
+  expect(titleBtn().getAttribute("aria-haspopup")).toBe("dialog");
+  expect(titleBtn().getAttribute("aria-controls")).toBeNull();
+  expect(document.getElementById(composerTrigger().getAttribute("aria-describedby")!)?.textContent).toBe("Audit Alpha Named Project");
+
+  // First click opens hero-anchored center-aligned menu; capsule trigger stays closed.
+  fireEvent.click(titleBtn());
+  let dialog = screen.getByRole("dialog", { name: "选择项目" });
+  expect(titleBtn().getAttribute("aria-expanded")).toBe("true");
+  expect(titleBtn().getAttribute("aria-controls")).toBe(dialog.id);
+  expect(composerTrigger().getAttribute("aria-expanded")).toBe("false");
+  expect(composerTrigger().getAttribute("aria-controls")).toBeNull();
+  expect(dialog.getAttribute("data-side")).toBe("bottom");
+  expect(dialog.style.left).toBe("580px"); // 650 + (120 - 260) / 2
+  expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "搜索项目" }));
+
+  // Narrow viewport resize clamps hero menu within viewport collisions and stays anchored.
+  setViewportProperty("innerWidth", 300);
+  heroAnchor.left = 200;
+  act(() => window.dispatchEvent(new Event("resize")));
+  expect(dialog.style.left).toBe("34px"); // 300 - 260 - 6
+
+  setViewportProperty("innerWidth", 1200);
+  heroAnchor.left = 650;
+  act(() => window.dispatchEvent(new Event("resize")));
+  expect(dialog.style.left).toBe("580px");
+
+  // Second click on same title button closes the menu.
+  fireEvent.click(titleBtn());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(titleBtn().getAttribute("aria-expanded")).toBe("false");
+  expect(titleBtn().getAttribute("aria-controls")).toBeNull();
+
+  // Reopen via title and press Escape -> returns focus to the title button, NOT the composer capsule.
+  fireEvent.click(titleBtn());
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "搜索项目" }), { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(titleBtn());
+
+  // Reopen via title and click outside -> closes without stealing focus from external target.
+  fireEvent.click(titleBtn());
+  const outsideBtn = screen.getByRole("button", { name: "Outside target" });
+  outsideBtn.focus();
+  fireEvent.mouseDown(outsideBtn);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(outsideBtn);
+
+  // Composer capsule keeps start alignment independently when opened.
+  fireEvent.click(composerTrigger());
+  dialog = screen.getByRole("dialog", { name: "选择项目" });
+  expect(composerTrigger().getAttribute("aria-expanded")).toBe("true");
+  expect(titleBtn().getAttribute("aria-expanded")).toBe("false");
+  expect(dialog.style.left).toBe("128px");
+  fireEvent.keyDown(screen.getByRole("textbox", { name: "搜索项目" }), { key: "Escape" });
+  expect(document.activeElement).toBe(composerTrigger());
+
+  // Selecting Beta from hero title switches project, updates hero title to Beta name, focuses composer input, and isolates drafts.
+  fireEvent.click(titleBtn());
+  fireEvent.change(screen.getByRole("textbox", { name: "搜索项目" }), { target: { value: "Beta" } });
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Audit Beta Named Project" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  const betaTitleBtn = titleBtn();
+  expect(betaTitleBtn.textContent).toBe("Audit Beta Named Project");
+  expect(betaTitleBtn.className).toContain("workbench-empty-project");
+  expect(useAppStore.getState().workingDirectory).toBe(betaRoot);
+  expect(document.activeElement).toBe(screen.getByLabelText("Composer input"));
+  expect(useAppStore.getState().draft).toBe("");
+  act(() => {
+    useAppStore.setState({ draft: "Beta unsent draft" });
+  });
+
+  // Switching back to Alpha via hero title restores Alpha label and Alpha's unsent draft.
+  fireEvent.click(betaTitleBtn);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: "Audit Alpha Named Project" }));
+  expect(titleBtn().textContent).toBe("Audit Alpha Named Project");
+  expect(titleBtn().className).toContain("workbench-empty-project");
+  expect(useAppStore.getState().workingDirectory).toBe(alphaRoot);
+  expect(useAppStore.getState().draft).toBe("Alpha unsent draft");
+
+  // Hiding panel while hero picker is open closes body portal cleanly.
+  fireEvent.click(titleBtn());
+  expect(screen.getByRole("dialog")).toBeTruthy();
+  view.rerender(renderHome(false));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  view.rerender(renderHome(true));
+  expect(screen.queryByRole("dialog")).toBeNull();
+
+  // Renaming, whitespace-only name fallback to basename, multi-source project name, and projectless title fallback.
+  act(() => {
+    useAppStore.setState({
+      recentWorkspaces: [
+        { ...alphaProject, name: "  Renamed Alpha  " },
+        { path: "/custom/fallback-dir", name: "   ", sourceFolders: ["/custom/fallback-dir"], named: true },
+        { path: "/multi/source-id", name: "Multi Source Display", sourceFolders: ["/multi/one", "/multi/two"], named: true },
+      ],
+    });
+  });
+  expect(screen.getByRole("button", { name: "Renamed Alpha" }).className).toContain("workbench-empty-project");
+
+  act(() => {
+    useAppStore.setState({ workingDirectory: "/custom/fallback-dir" });
+  });
+  expect(screen.getByRole("button", { name: "fallback-dir" }).className).toContain("workbench-empty-project");
+
+  act(() => {
+    useAppStore.setState({ workingDirectory: "/multi/two" });
+  });
+  expect(screen.getByRole("button", { name: "Multi Source Display" }).className).toContain("workbench-empty-project");
+
+  act(() => {
+    useAppStore.setState({ workingDirectory: "" });
+  });
+  expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("我们要构建什么？");
 });

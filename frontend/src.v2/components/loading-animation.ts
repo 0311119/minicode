@@ -70,7 +70,7 @@ export function synchronizeVisibleSpin(element: HTMLElement) {
     if (!canSynchronize()) return;
     queueMicrotask(() => {
       if (!canSynchronize()) return;
-      const spin = element.getAnimations().find((animation): animation is CSSAnimation =>
+      const spin = element.getAnimations?.().find((animation): animation is CSSAnimation =>
         animation instanceof CSSAnimation && animation.animationName === "spin");
       if (spin?.playState === "running") {
         void spin.ready.then(() => {
