@@ -15,6 +15,8 @@ import { artifactResourceUrl } from "../lib/artifact-resource";
 import { fileIcon } from "../lib/file-icons";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { openAttachmentPreview, openLocalFilePreview } from "../chat/openAttachmentPreview";
+import { isDesktop } from "../desktop/runtime";
+import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 const NO_MESSAGES: ChatMessage[] = [];
 
 export const QueuedMessageList = ({ wide = false, minimal = false, ownerId }: { wide?: boolean; minimal?: boolean; ownerId?: string }) => {
@@ -24,6 +26,11 @@ export const QueuedMessageList = ({ wide = false, minimal = false, ownerId }: { 
   const conversationId = useAppStore((state) => ownerId ?? state.conversationId);
   const isStreaming = useAppStore((state) => ownerId ? state.sideChats[ownerId]?.isStreaming : state.isStreaming);
   const isConnected = useAppStore((state) => state.isConnected);
+  const localFollowUpBehavior = useAppStore((state) => state.followUpBehavior);
+  const setFollowUpBehavior = useAppStore((state) => state.setFollowUpBehavior);
+  const { preferences: desktopPreferences, update: updateDesktopPreferences } = useDesktopPreferences();
+  const followUpBehavior = desktopPreferences?.followUpBehavior ?? localFollowUpBehavior;
+  const isQueueingEnabled = followUpBehavior === "queue";
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const menuRootRef = useRef<HTMLDivElement>(null);
   const menuTriggerRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -96,6 +103,18 @@ export const QueuedMessageList = ({ wide = false, minimal = false, ownerId }: { 
     if (action === "cancel") void deleteQueuedMessage(conversationId, message);
     else if (expectedTurnId === undefined) sendClientCommand({ type: "user_message.queue.start", ...target });
     else sendClientCommand({ type: "user_message.queue.steer", ...target, expected_turn_id: expectedTurnId });
+  };
+  const toggleQueueing = () => {
+    const nextBehavior = isQueueingEnabled ? "steer" : "queue";
+    if (isDesktop()) {
+      void updateDesktopPreferences({ followUpBehavior: nextBehavior }, { rethrow: true }).then(() => {
+        if (useAppStore.getState().followUpBehavior !== nextBehavior) {
+          setFollowUpBehavior(nextBehavior);
+        }
+      }, () => {});
+    } else {
+      setFollowUpBehavior(nextBehavior);
+    }
   };
 
   return (
@@ -189,6 +208,17 @@ export const QueuedMessageList = ({ wide = false, minimal = false, ownerId }: { 
                   >
                     <Copy size={14} aria-hidden="true" />
                     {tr("复制内容")}</button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuFor(null);
+                      toggleQueueing();
+                    }}
+                  >
+                    <ListEnd size={14} aria-hidden="true" />
+                    {isQueueingEnabled ? tr("关闭排队") : tr("开启排队")}
+                  </button>
                 </div>
               ) : null}
             </div>

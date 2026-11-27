@@ -9,9 +9,23 @@ import type { PendingAskUser } from "../stores/types";
 
 export function McpUrlElicitationCard({ request }: { request: PendingAskUser & { elicitation: NonNullable<PendingAskUser["elicitation"]> } }) {
   const { t } = useI18n();
+  const mcpServers = useAppStore(state => state.mcpServers);
   const [opened, setOpened] = useState(false);
   const responding = request.status === "submitted";
   const [opening, setOpening] = useState(false);
+  const rawServerName = request.elicitation.serverName?.trim() || "";
+  const serverRecord = rawServerName ? mcpServers.find(server => server.name === rawServerName) : undefined;
+  const metaRecord = request.elicitation.meta as {
+    serverInfo?: { title?: unknown; name?: unknown };
+    server_info?: { title?: unknown; name?: unknown };
+  } | undefined;
+  const metaServerInfo = metaRecord?.serverInfo ?? metaRecord?.server_info;
+  const pickNonEmpty = (value: unknown) => typeof value === "string" && value.trim() ? value.trim() : "";
+  const requesterName = pickNonEmpty(metaServerInfo?.title)
+    || pickNonEmpty(serverRecord?.title)
+    || pickNonEmpty(metaServerInfo?.name)
+    || pickNonEmpty(serverRecord?.name)
+    || rawServerName;
   const respond = async (action: "accept" | "decline" | "cancel") => {
     useAppStore.getState().updateAskUserStatus(request.requestId, { status: "submitted", error: undefined }, request);
     try {
@@ -36,6 +50,7 @@ export function McpUrlElicitationCard({ request }: { request: PendingAskUser & {
     onKeyDown={event => { if (event.key === "Escape" && !responding) { event.preventDefault(); event.stopPropagation(); void respond("cancel"); } }}>
     <div className="inline-prompt-header"><ExternalLink size={17} aria-hidden="true" />
       <div className="inline-prompt-header-copy"><div className="inline-prompt-title">{t("需要操作")}</div>
+        {requesterName && <div className="inline-prompt-context inline-mcp-url-requester">{t("由 {serverName} 请求", { serverName: requesterName })}</div>}
         <div className="inline-prompt-context inline-prompt-context-body">{request.question}</div>
         <div className="inline-mcp-url"><span>URL</span><span>{request.elicitation.url}</span></div>
       </div>

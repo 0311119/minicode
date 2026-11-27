@@ -164,6 +164,7 @@ export interface McpServerStatus {
   enabledTools?: string[] | null;
   disabledTools?: string[];
   name: string;
+  title?: string;
   status: "connected" | "disconnected" | "error" | "reconnecting" | "starting" | "offline";
   tools?: number;
   capabilities?: {

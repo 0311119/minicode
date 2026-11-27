@@ -217,3 +217,57 @@ test("a renderer crash during setup loading keeps the original load error and de
   window.webContents.emit("render-process-gone"); rejectLoad(reason); await opening;
   assert.equal(destroyed, 1); assert.equal(setup.getWindowForSender(window.webContents), null);
 });
+
+test("setup window pushes updated application locale on reopen after hide and live locale changes", async () => {
+  const { EventEmitter } = require("node:events");
+  let currentLocale = "zh-CN";
+  const windows = [], sent = [], loads = [];
+  class Window extends EventEmitter {
+    constructor(options) {
+      super();
+      this.options = options;
+      this.dead = false;
+      this.visible = false;
+      this.webContents = Object.assign(new EventEmitter(), {
+        id: windows.length + 1,
+        send(channel, value) { sent.push([channel, value]); },
+        setWindowOpenHandler() {},
+      });
+      windows.push(this);
+    }
+    isDestroyed() { return this.dead; }
+    isFocused() { return this.visible; }
+    setBounds() {}
+    show() { this.visible = true; }
+    focus() { this.emit("focus"); }
+    hide() { this.visible = false; this.emit("hide"); }
+    close() { this.emit("close", { preventDefault() {} }); this.hide(); }
+    async loadURL(url) { loads.push(url); }
+    destroy() { this.dead = true; this.emit("closed"); }
+  }
+  const setup = createDictationSetupWindow({
+    BrowserWindow: Window,
+    screen: { getCursorScreenPoint: () => ({ x: 0, y: 0 }), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1000, height: 900 } }) },
+    hotkeys: { setSetupWindow() {}, setSetupFocused: async () => {}, releaseWindow() {} },
+    getFrontendTarget: () => ({ type: "url", value: "http://127.0.0.1:5173/" }),
+    getLocale: () => currentLocale,
+    onError: reason => { throw reason; },
+  });
+  await setup.open();
+  assert.equal(windows.length, 1);
+  assert.equal(loads.length, 1);
+  assert.deepEqual(sent.at(-1), ["minicode:dictation:locale", "zh-CN"]);
+
+  setup.close(windows[0].webContents);
+  assert.equal(windows[0].visible, false);
+  currentLocale = "en-US";
+  await setup.open();
+  assert.equal(windows.length, 1);
+  assert.equal(loads.length, 1);
+  assert.deepEqual(sent.at(-1), ["minicode:dictation:locale", "en-US"]);
+
+  currentLocale = "en-GB";
+  setup.syncLocale();
+  assert.deepEqual(sent.at(-1), ["minicode:dictation:locale", "en-GB"]);
+  windows[0].destroy();
+});

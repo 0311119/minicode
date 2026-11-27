@@ -9,7 +9,7 @@ from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
 from backend.runtime_env import sanitized_git_env
-from backend.services.git_settings_service import generated_branch_name
+from backend.services.git_settings_service import generated_branch_name, validate_git_branch_name
 from backend.services.workspace_service import readonly_git_policy, run_readonly_git
 from backend.workspace.worktree import isolated_worktree_root
 from backend.sandbox.runner import SandboxUnavailableError
@@ -160,7 +160,12 @@ def build_handoff_preflight(
     local_checkout_branch = ""
     local_checkout_head = ""
     if direction == "local_to_worktree":
-        ok, branch_ref = _git_snapshot(base_root, "show-ref", "--verify", f"refs/heads/{worktree_branch}", sandbox_policy=main_policy) if base_root.exists() else (False, "")
+        branch_error = validate_git_branch_name(worktree_branch)
+        if branch_error:
+            checks.append(_check("branch.invalid", "blocking", f"Invalid Git branch name '{worktree_branch}': {branch_error}", branch=worktree_branch))
+            ok, branch_ref = (False, "")
+        else:
+            ok, branch_ref = _git_snapshot(base_root, "show-ref", "--verify", f"refs/heads/{worktree_branch}", sandbox_policy=main_policy) if base_root.exists() else (False, "")
         if ok and branch_ref:
             reuse_branch = source_branch == worktree_branch == str(getattr(conversation, "git_branch", "") or "")
             if reuse_branch:

@@ -21,8 +21,130 @@ export interface CustomScheduleDraft {
   minute: string;
 }
 
+const VALID_FREQUENCIES = new Set(["YEARLY", "MONTHLY", "WEEKLY", "DAILY", "HOURLY", "MINUTELY", "SECONDLY"]);
+const VALID_WEEKDAYS = new Set(["MO", "TU", "WE", "TH", "FR", "SA", "SU"]);
+const STRICT_INT_RE = /^[+-]?\d+$/;
+
+function parseStrictInt(raw: string): number | null {
+  if (!STRICT_INT_RE.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function isValidIntList(raw: string, min: number, max: number, allowZero = true): boolean {
+  if (!raw) return false;
+  return raw.split(",").every(part => {
+    const parsed = parseStrictInt(part);
+    return parsed !== null && (allowZero || parsed !== 0) && parsed >= min && parsed <= max;
+  });
+}
+
+function isValidByDayList(raw: string): boolean {
+  if (!raw) return false;
+  return raw.split(",").every(part => {
+    const prefixMatch = /^([+-]?\d+)?(MO|TU|WE|TH|FR|SA|SU)$/.exec(part);
+    const parenMatch = prefixMatch ? null : /^(MO|TU|WE|TH|FR|SA|SU)\(([+-]?\d+)\)$/.exec(part);
+    const ordinalText = prefixMatch ? prefixMatch[1] : parenMatch?.[2];
+    if (!prefixMatch && !parenMatch) return false;
+    if (!ordinalText) return true;
+    const ordinal = parseStrictInt(ordinalText);
+    return ordinal !== null && ordinal !== 0 && ordinal >= -53 && ordinal <= 53;
+  });
+}
+
+function isValidRuleBody(body: string): boolean {
+  if (!body) return false;
+  const parts = body.split(";");
+  let hasFreq = false;
+  const seen = new Set<string>();
+  for (const part of parts) {
+    if (!part) return false;
+    const eq = part.indexOf("=");
+    if (eq <= 0 || eq !== part.lastIndexOf("=")) return false;
+    const key = part.slice(0, eq).toUpperCase();
+    const rawValue = part.slice(eq + 1).toUpperCase();
+    if (!rawValue || seen.has(key)) return false;
+    seen.add(key);
+    switch (key) {
+      case "FREQ":
+        if (!VALID_FREQUENCIES.has(rawValue)) return false;
+        hasFreq = true;
+        break;
+      case "INTERVAL":
+      case "COUNT": {
+        const parsed = parseStrictInt(rawValue);
+        if (parsed === null || parsed < 1) return false;
+        break;
+      }
+      case "BYHOUR":
+        if (!isValidIntList(rawValue, 0, 23)) return false;
+        break;
+      case "BYMINUTE":
+      case "BYSECOND":
+        if (!isValidIntList(rawValue, 0, 59)) return false;
+        break;
+      case "BYMONTH":
+        if (!isValidIntList(rawValue, 1, 12)) return false;
+        break;
+      case "BYMONTHDAY":
+        if (!isValidIntList(rawValue, -31, 31, false)) return false;
+        break;
+      case "BYYEARDAY":
+      case "BYSETPOS":
+        if (!isValidIntList(rawValue, -366, 366, false)) return false;
+        break;
+      case "BYWEEKNO":
+        if (!isValidIntList(rawValue, -53, 53, false)) return false;
+        break;
+      case "BYEASTER":
+        if (!isValidIntList(rawValue, -366, 366, true)) return false;
+        break;
+      case "WKST":
+        if (!VALID_WEEKDAYS.has(rawValue)) return false;
+        break;
+      case "BYDAY":
+      case "BYWEEKDAY":
+        if (!isValidByDayList(rawValue)) return false;
+        break;
+      case "UNTIL":
+        break;
+      default:
+        return false;
+    }
+  }
+  return hasFreq;
+}
+
+function hasValidRRuleSyntax(value: string): boolean {
+  const unfolded = value.replace(/\r?\n[ \t]/g, "");
+  const lines = unfolded.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  if (!lines.length) return false;
+  let hasRRuleLine = false;
+  for (const line of lines) {
+    const upper = line.toUpperCase();
+    if (upper.startsWith("DTSTART:") || upper.startsWith("DTSTART;")
+      || upper.startsWith("RDATE:") || upper.startsWith("RDATE;")
+      || upper.startsWith("EXDATE:") || upper.startsWith("EXDATE;")) {
+      continue;
+    }
+    if (upper.startsWith("RRULE:")) {
+      hasRRuleLine = true;
+      if (!isValidRuleBody(line.slice(6))) return false;
+    } else if (upper.startsWith("EXRULE:")) {
+      if (!isValidRuleBody(line.slice(7))) return false;
+    } else if (lines.length === 1 && !line.includes(":") && upper.includes("FREQ=")) {
+      hasRRuleLine = true;
+      if (!isValidRuleBody(line)) return false;
+    } else {
+      return false;
+    }
+  }
+  return hasRRuleLine;
+}
+
 /** RFC 5545 parsing at the user-edited schedule boundary. */
 export function parseAutomationRRule(value: string): RRuleSet | null {
+  if (!hasValidRRuleSyntax(value)) return null;
   try {
     const rules = rrulestr(value.replace(/TZID="([^"\r\n]+)"/gi, "TZID=$1"), { forceset: true }) as RRuleSet;
     return rules.rrules().length ? rules : null;

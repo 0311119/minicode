@@ -1385,7 +1385,7 @@ ipcHandlers.init({
   desktopPreferences,
   dockIcon,
   taskPresence,
-  onLocaleChanged: () => { buildApplicationMenu(); taskPresence.syncPreferences(); },
+  onLocaleChanged: () => { buildApplicationMenu(); taskPresence.syncPreferences(); dictationSetup.syncLocale(); },
   popoutWindow,
   browserHistory,
   getMainWindows: windowManager.getMainWindows,

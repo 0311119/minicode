@@ -49,6 +49,7 @@
 .inline-request-body > .inline-prompt-error { margin: 4px 8px; }
 .inline-mcp-url-card { padding: 16px; border-radius: 24px; background: var(--surface-base); }
 .inline-mcp-url-card > .inline-prompt-header > svg { color: var(--text-secondary); }
+.inline-mcp-url-requester { min-width: 0; overflow-wrap: anywhere; }
 .inline-mcp-url { display: flex; gap: 8px; margin-top: 6px; font-size: var(--text-sm); line-height: 1.5; }
 .inline-mcp-url > span:first-child { flex-shrink: 0; color: var(--text-muted); }
 .inline-mcp-url > span:last-child { min-width: 0; overflow-wrap: anywhere; }

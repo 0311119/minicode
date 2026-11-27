@@ -22,6 +22,7 @@ vi.hoisted(() => {
 });
 
 import { useAppStore } from "../stores";
+import { LanguageProvider } from "../i18n";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { QueuedMessageList } from "./QueuedMessageList";
 import type { DiffCommentContextRef } from "../stores/types";
@@ -173,5 +174,40 @@ describe("QueuedMessageList", () => {
     expect(sendClientCommand).toHaveBeenCalledWith({ type: "user_message.queue.steer", conversation_id: "conv-queue",
       message_id: "assistant-two", user_message_id: "user-two", expected_turn_id: "new-real-turn" });
     expect(useAppStore.getState().messages.find(message => message.id === "user-two")?.queueState).toBe("queued");
+  });
+
+  it("toggles followUpBehavior between queueing and steering from the queued message menu in both locales", async () => {
+    const { LS } = await import("../stores/shared-helpers");
+    try {
+      act(() => {
+        useAppStore.setState({ draft: "keep composer draft" });
+        useAppStore.getState().setFollowUpBehavior("queue");
+      });
+      const beforeMessages = useAppStore.getState().messages;
+      const view = render(<QueuedMessageList />);
+
+      fireEvent.click(screen.getByRole("button", { name: "排队消息 2 的更多操作" }));
+      expect(screen.getByRole("menuitem", { name: "关闭排队" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: "关闭排队" }));
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(useAppStore.getState().followUpBehavior).toBe("steer");
+      expect(localStorage.getItem(LS.followUpBehavior)).toBe("steer");
+      expect(sendClientCommand).not.toHaveBeenCalled();
+      expect(useAppStore.getState().messages).toBe(beforeMessages);
+      expect(useAppStore.getState().draft).toBe("keep composer draft");
+
+      view.rerender(<LanguageProvider locale="en-US"><QueuedMessageList /></LanguageProvider>);
+      fireEvent.click(screen.getByRole("button", { name: "More actions for queued message 2" }));
+      expect(screen.getByRole("menuitem", { name: "Turn on queueing" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Turn on queueing" }));
+      expect(useAppStore.getState().followUpBehavior).toBe("queue");
+      expect(localStorage.getItem(LS.followUpBehavior)).toBe("queue");
+
+      fireEvent.click(screen.getByRole("button", { name: "More actions for queued message 2" }));
+      expect(screen.getByRole("menuitem", { name: "Turn off queueing" })).toBeTruthy();
+    } finally {
+      localStorage.removeItem(LS.followUpBehavior);
+      act(() => { useAppStore.setState({ followUpBehavior: "queue" }); });
+    }
   });
 });

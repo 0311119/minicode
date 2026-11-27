@@ -6,6 +6,7 @@
   "执行这个计划吗？": "Implement this plan?",
   "是的，执行这个计划": "Yes, implement this plan",
   "需要操作": "Action required",
+  "由 {serverName} 请求": "Requested by {serverName}",
   "提交": "Submit",
   "下一步": "Next",
   "跳过": "Skip",

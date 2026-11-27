@@ -21,9 +21,11 @@ function createDictationSetupWindow({ BrowserWindow, screen, hotkeys, getFronten
     const width = Math.min(600, area.width), height = Math.min(900, area.height);
     return { x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height };
   };
-  const show = current => { current.setBounds(bounds()); current.show(); current.focus(); };
+  const sendLocale = current => { if (current && !current.isDestroyed()) current.webContents.send("minicode:dictation:locale", getLocale()); };
+  const show = current => { sendLocale(current); current.setBounds(bounds()); current.show(); current.focus(); };
   return {
     getWindowForSender: owns,
+    syncLocale() { sendLocale(window); },
     async open() {
       if (opening) { const current = await opening; show(current); return; }
       if (window && !window.isDestroyed()) { show(window); return; }

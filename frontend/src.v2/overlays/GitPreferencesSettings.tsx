@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
-import type { GitPreferences } from "../protocol/git-preferences";
+import { validateGitBranchPrefix, type GitPreferences } from "../protocol/git-preferences";
 import { isImeComposingEvent } from "../hooks/useFocusTrap";
 import { GitInstructionField } from "./GitInstructionField";
 import "./GitPreferencesSettings.css";
@@ -14,6 +14,7 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
   const pendingFields = useRef(new Set<keyof GitPreferences>());
   const readOperation = useRef<AbortController | null>(null);
   const [error, setError] = useState("");
+  const [prefixError, setPrefixError] = useState("");
   const savedRevision = useRef(0);
   useEffect(() => {
     if (!active) return;
@@ -53,14 +54,23 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
     }
   };
   const savePrefix = () => {
-    if (prefix !== null && prefix !== preferences?.branch_prefix && !pendingFields.current.has("branch_prefix")) void save({ branch_prefix: prefix });
+    if (prefix === null || pendingFields.current.has("branch_prefix")) return;
+    if (validateGitBranchPrefix(prefix)) {
+      setPrefixError(t("分支前缀无法生成有效的 Git 分支名。不能包含空格、连续点（..）、连续斜杠（//）、.lock 段或 Git 保留字符。"));
+      return;
+    }
+    setPrefixError("");
+    if (prefix !== preferences?.branch_prefix) void save({ branch_prefix: prefix });
   };
+  const loadedPrefixInvalid = Boolean(preferences && prefix === null && validateGitBranchPrefix(preferences.branch_prefix));
+  const prefixInvalid = Boolean(prefixError) || loadedPrefixInvalid;
+  const activeError = prefixError || error || (loadedPrefixInvalid ? t("分支前缀无法生成有效的 Git 分支名。不能包含空格、连续点（..）、连续斜杠（//）、.lock 段或 Git 保留字符。") : "");
   return <div className="settings-git-groups"><section className="settings-group settings-git-preferences" aria-label={t("Git 偏好")}>
     <div className="settings-card">
       <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("分支前缀")}</div>
         <div className="settings-row-description">{t("MiniCode 创建新分支时使用的前缀")}</div></div>
-        <div className="settings-row-control"><input className="settings-git-prefix" aria-label={t("分支前缀")} placeholder="codex/" value={prefix ?? preferences?.branch_prefix ?? ""} disabled={!preferences || saving.has("branch_prefix")}
-          onChange={(event) => setPrefix(event.target.value)} onBlur={savePrefix} onKeyDown={(event) => {
+        <div className="settings-row-control"><input className="settings-git-prefix" aria-label={t("分支前缀")} aria-invalid={prefixInvalid} placeholder="codex/" value={prefix ?? preferences?.branch_prefix ?? ""} disabled={!preferences || saving.has("branch_prefix")}
+          onChange={(event) => { setPrefix(event.target.value); setPrefixError(""); }} onBlur={savePrefix} onKeyDown={(event) => {
             if (isImeComposingEvent(event)) return;
             if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); savePrefix(); }
           }} /></div></div>
@@ -87,7 +97,7 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
             onClick={() => void save({ review_delivery: delivery })}>{label}</button>)}
         </div></div></div>
     </div>
-    {error && <p className="settings-inline-error" role="alert">{error}</p>}
+    {activeError && <p className="settings-inline-error" role="alert">{activeError}</p>}
   </section>
     {preferences && <>
       <GitInstructionField field="commit_instructions" title={t("提交指令")} subtitle={t("添加到提交说明生成提示词中")} placeholder={t("添加提交说明指引…")} value={preferences.commit_instructions} onSave={save} />

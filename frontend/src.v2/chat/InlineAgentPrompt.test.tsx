@@ -56,6 +56,9 @@ vi.mock("../protocol/ws-outbox", () => ({
 }));
 
 import { InlineAgentPrompt } from "./InlineAgentPrompt";
+import { LanguageProvider } from "../i18n";
+import { handleControlEvent } from "./controlEvents";
+import { normalizeInboundServerEvent } from "../protocol/server-event-validation";
 import { useAppStore } from "../stores";
 import { loadPromptDrafts } from "../stores/prompt-drafts";
 
@@ -1098,5 +1101,70 @@ describe("InlineAgentPrompt control protocol responses", () => {
     }
     expect(fireEvent.keyDown(singleInput, { key: "Escape", isComposing: false })).toBe(false);
     await waitFor(() => expect(mocks.sendPromptResponseCommand).toHaveBeenCalledTimes(2));
+  });
+
+  it("displays the requesting MCP server across queued URL elicitations, locales, opened state, and retry errors", async () => {
+    const openSpy = vi.fn();
+    vi.stubGlobal("open", openSpy);
+    const receiveUrl = (id: string, serverName: string) => {
+      const normalized = normalizeInboundServerEvent({
+        type: "control_request",
+        request_id: id,
+        conversation_id: "conv-inline",
+        turn_id: `turn-${id}`,
+        message_id: `msg-${id}`,
+        task_id: `task-${id}`,
+        request: {
+          subtype: "elicitation",
+          tool_use_id: id,
+          mode: "url",
+          url: "https://auth.example.com/authorize",
+          elicitation_id: `elicit-${id}`,
+          mcp_server_name: serverName,
+          prompt: "Authorize access in your browser.",
+          question: "Authorize access in your browser.",
+        },
+      });
+      expect(normalized).not.toBeNull();
+      handleControlEvent(normalized!);
+    };
+
+    try {
+      useAppStore.setState({
+        mcpServers: [{ name: "oauth-server-a", title: "Alpha Docs MCP", status: "connected" }],
+      });
+      receiveUrl("url-req-a", "oauth-server-a");
+      receiveUrl("url-req-b", "oauth-server-b");
+
+      const view = render(<InlineAgentPrompt />);
+      expect(screen.getByText("由 Alpha Docs MCP 请求")).toBeTruthy();
+
+      view.rerender(<LanguageProvider locale="en-US"><InlineAgentPrompt /></LanguageProvider>);
+      expect(screen.getByText("Requested by Alpha Docs MCP")).toBeTruthy();
+      view.rerender(<InlineAgentPrompt />);
+
+      fireEvent.click(screen.getByRole("button", { name: "拒绝" }));
+      await waitFor(() => expect(screen.getByText("由 oauth-server-b 请求")).toBeTruthy());
+      expect(screen.queryByText("由 Alpha Docs MCP 请求")).toBeNull();
+
+      await act(async () => { fireEvent.click(screen.getByRole("button", { name: "打开链接" })); });
+      expect(openSpy).toHaveBeenCalledWith("https://auth.example.com/authorize", "_blank", "noopener,noreferrer");
+      expect(screen.getByRole("button", { name: "继续" })).toBeTruthy();
+      expect(screen.getByText("由 oauth-server-b 请求")).toBeTruthy();
+
+      mocks.sendPromptResponseCommand.mockResolvedValueOnce({
+        type: "command.result",
+        command: "control_response",
+        level: "error",
+        message: "Authorization not verified",
+        data: {},
+      });
+      fireEvent.click(screen.getByRole("button", { name: "继续" }));
+      await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("Authorization not verified"));
+      expect(screen.getByText("由 oauth-server-b 请求")).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+      useAppStore.setState({ mcpServers: [] });
+    }
   });
 });

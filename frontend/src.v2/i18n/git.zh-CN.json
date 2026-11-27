@@ -6,6 +6,7 @@
   "压缩合并": "压缩合并",
   "Git 偏好": "Git 偏好",
   "分支前缀": "分支前缀",
+  "分支前缀无法生成有效的 Git 分支名。不能包含空格、连续点（..）、连续斜杠（//）、.lock 段或 Git 保留字符。": "分支前缀无法生成有效的 Git 分支名。不能包含空格、连续点（..）、连续斜杠（//）、.lock 段或 Git 保留字符。",
   "MiniCode 创建新分支时使用的前缀": "MiniCode 创建新分支时使用的前缀",
   "Pull Request 合并方式": "Pull Request 合并方式",
   "选择 MiniCode 合并 Pull Request 的方式": "选择 MiniCode 合并 Pull Request 的方式",

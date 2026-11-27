@@ -21,7 +21,7 @@ from pathlib import Path
 
 from backend.atomic_io import atomic_write_text, canonical_file_path_key, file_mutation_locks
 from backend.runtime_env import sanitized_git_env
-from backend.services.git_settings_service import generated_branch_name
+from backend.services.git_settings_service import generated_branch_name, validate_git_branch_name
 from backend.services.worktree_settings_service import (
     is_managed_worktree_path, managed_worktree_root, refresh_worktree_upstream,
     register_managed_worktree, unregister_managed_worktree,
@@ -111,6 +111,9 @@ def create_agent_worktree(slug: str, base: Path) -> tuple[AgentWorktree | None, 
     worktrees_dir = managed_worktree_root()
     worktree_path = worktrees_dir / slug
     branch = generated_branch_name(slug)
+    branch_error = validate_git_branch_name(branch)
+    if branch_error:
+        return None, f"Invalid Git branch name '{branch}': {branch_error}"
     if worktree_path.exists():
         return None, f"worktree path already exists: {worktree_path}"
     try:

@@ -8,6 +8,7 @@ export interface DictationSetupRuntime extends Pick<DictationService,
   trialCancel(): Promise<void>;
   close(): Promise<void>;
   onError(callback: (message: string) => void): () => void;
+  onLocale?(callback: (locale: string) => void): () => void;
 }
 
 declare global { interface Window { __MINICODE_DICTATION_SETUP__?: DictationSetupRuntime } }

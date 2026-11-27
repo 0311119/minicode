@@ -434,4 +434,41 @@ describe("ThreadAutomationPanel", () => {
       expect(destTrigger.title).toBe("中文候选目标聊天");
     });
   });
+
+  it("blocks invalid numeric and out-of-bounds RRULE values in the editor before saving or scheduling", async () => {
+    mocks.send.mockResolvedValue(ack("scheduler.list", { tasks: [] }));
+    render(<ThreadAutomationPanel editor={editor()} />);
+    change("提示词", "Valid scheduled prompt");
+    fireEvent.click(screen.getByRole("button", { name: /^重复计划，当前：/ }));
+    fireEvent.click(screen.getByRole("option", { name: "自定义" }));
+    const editRule = screen.getByRole("button", { name: "编辑计划规则" });
+    fireEvent.click(editRule);
+    const dialog = screen.getByRole("dialog", { name: "编辑计划规则" });
+    const textarea = within(dialog).getByLabelText("RRULE") as HTMLTextAreaElement;
+    const saveButton = within(dialog).getByRole("button", { name: "保存" }) as HTMLButtonElement;
+
+    for (const invalidRule of [
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=中文候选",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30abc",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30,中文候选",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=25;BYMINUTE=30",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=60",
+    ]) {
+      fireEvent.change(textarea, { target: { value: invalidRule } });
+      expect(textarea.getAttribute("aria-invalid")).toBe("true");
+      expect(within(dialog).getByRole("alert").textContent).toBe("请输入有效的 RRULE");
+      expect(saveButton.disabled).toBe(true);
+      expect(textarea.value).toBe(invalidRule);
+      expect(mutations()).toHaveLength(0);
+    }
+
+    const validRule = "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30";
+    fireEvent.change(textarea, { target: { value: validRule } });
+    expect(textarea.getAttribute("aria-invalid")).toBe("false");
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(saveButton.disabled).toBe(false);
+    fireEvent.click(saveButton);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "创建定时任务" })); });
+    expect(mocks.send).toHaveBeenCalledWith(expect.objectContaining({ type: "scheduler.add", schedule: validRule }), "scheduler.add");
+  });
 });

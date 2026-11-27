@@ -11,6 +11,43 @@ from backend.atomic_io import atomic_write_text, file_mutation_locks
 
 
 GIT_PREFERENCES_FILE = get_minicode_config_home_dir() / "git-preferences.json"
+_SAMPLE_BRANCH_SUFFIX = "thread"
+_FORBIDDEN_REF_CHARS = frozenset("~^:?*[\\")
+
+
+def validate_git_branch_name(branch: str) -> str | None:
+    """Validate a full branch name against git check-ref-format --branch rules."""
+    if not branch:
+        return "Branch name cannot be empty."
+    if branch == "@":
+        return "Branch name cannot be '@'."
+    if branch.startswith("-"):
+        return "Branch name cannot start with '-'."
+    if branch.startswith("/") or branch.endswith("/"):
+        return "Branch name cannot start or end with '/'."
+    if branch.endswith("."):
+        return "Branch name cannot end with '.'."
+    if ".." in branch or "//" in branch or "@{" in branch:
+        return "Branch name cannot contain '..', '//', or '@{'."
+    for ch in branch:
+        code = ord(ch)
+        if code <= 0x20 or code == 0x7F or ch in _FORBIDDEN_REF_CHARS:
+            return f"Branch name contains invalid character {ch!r}."
+    for segment in branch.split("/"):
+        if not segment:
+            return "Branch name cannot contain empty path segments."
+        if segment.startswith("."):
+            return "Branch path segments cannot start with '.'."
+        if segment.endswith(".lock"):
+            return "Branch path segments cannot end with '.lock'."
+    return None
+
+
+def validate_git_branch_prefix(prefix: str) -> str | None:
+    """Validate a configured prefix by checking a generated sample branch name."""
+    if prefix == "":
+        return None
+    return validate_git_branch_name(f"{prefix}{_SAMPLE_BRANCH_SUFFIX}")
 
 
 class GitPreferences(BaseModel):
@@ -39,6 +76,10 @@ def get_git_preferences() -> GitPreferences:
 
 
 def update_git_preferences(updates: GitPreferences) -> GitPreferences:
+    if "branch_prefix" in updates.model_fields_set:
+        error = validate_git_branch_prefix(updates.branch_prefix)
+        if error:
+            raise ValueError(error)
     with file_mutation_locks([GIT_PREFERENCES_FILE]):
         preferences = _read_preferences().model_copy(update=updates.model_dump(exclude_unset=True))
         atomic_write_text(GIT_PREFERENCES_FILE, json.dumps(preferences.model_dump(), ensure_ascii=False, indent=2) + "\n")

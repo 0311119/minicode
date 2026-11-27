@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
-import { useI18n, type Translate } from "../i18n";
+import { LanguageProvider, resolveLocale, useI18n, type Translate } from "../i18n";
 import type { DictationEnableResult, DictationPermission, DictationSetupState, NativeDictationEvent } from "../desktop/runtime";
 import type { DictationSetupRuntime } from "../desktop/dictation-runtime";
 import { dictationController, type DictationTarget } from "../composer/dictation-controller";
@@ -16,17 +16,34 @@ function enableError(result: Extract<DictationEnableResult, { success: false }>,
   return tr("快捷键尚未连接。请重试；如果 macOS 提示重新打开应用，请重新打开。");
 }
 
+export function DictationSetupApp({ runtime }: { runtime: DictationSetupRuntime }) {
+  const [locale, setLocale] = useState(() => runtime.locale);
+  useEffect(() => {
+    if (runtime.locale !== locale) setLocale(runtime.locale);
+    return runtime.onLocale?.(next => setLocale(next));
+  }, [runtime]);
+  return (
+    <LanguageProvider locale={resolveLocale(null, locale)}>
+      <DictationSetupWindow runtime={runtime} />
+    </LanguageProvider>
+  );
+}
+
 export function DictationSetupWindow({ runtime }: { runtime: DictationSetupRuntime }) {
   const { t: tr } = useI18n();
   const [permissions, setPermissions] = useState<DictationSetupState | null>(null);
   const [pending, setPending] = useState(false);
   const [setupError, setSetupError] = useState("");
+  const [enableFailure, setEnableFailure] = useState<Extract<DictationEnableResult, { success: false }> | null>(null);
   const [transcript, setTranscript] = useState("");
   const [trialError, setTrialError] = useState<TrialError | null>(null);
   const reading = useRef(0);
   const operation = useRef(false);
   const trialToken = useRef("");
-  const reportNativeError = useCallback((reason: unknown) => setSetupError(messageOf(reason)), []);
+  const reportNativeError = useCallback((reason: unknown) => {
+    setEnableFailure(null);
+    setSetupError(messageOf(reason));
+  }, []);
   const trialTarget = useCallback((event: NativeDictationEvent): DictationTarget => {
     trialToken.current = event.token;
     setTranscript(""); setTrialError(null);
@@ -66,13 +83,13 @@ export function DictationSetupWindow({ runtime }: { runtime: DictationSetupRunti
   }, [runtime, readPermissions, reportNativeError]);
   const request = async (permission?: DictationPermission) => {
     if (operation.current) return;
-    operation.current = true; setPending(true); setSetupError("");
+    operation.current = true; setPending(true); setSetupError(""); setEnableFailure(null);
     try {
       if (permission) setPermissions(await runtime.requestPermission(permission));
       else {
         const result = await runtime.enable();
         if (result.success) await runtime.close();
-        else setSetupError(enableError(result, tr) + (result.error ? " " + result.error : ""));
+        else setEnableFailure(result);
       }
     } catch (reason) { reportNativeError(reason); }
     finally { await readPermissions(); operation.current = false; setPending(false); }
@@ -89,7 +106,8 @@ export function DictationSetupWindow({ runtime }: { runtime: DictationSetupRunti
   const accessibilityGranted = permissions?.accessibility === true;
   const allGranted = microphoneGranted && inputGranted && accessibilityGranted;
   const disabled = pending || !permissions?.supported;
-  const observation = setupError || (permissions?.supported === false ? tr("此应用当前无法使用全局听写。") : permissions?.inputMonitoring === "unavailable" ? tr("无法检查 macOS 权限，请重试。") : "");
+  const enableErrorText = enableFailure ? enableError(enableFailure, tr) + (enableFailure.error ? " " + enableFailure.error : "") : "";
+  const observation = setupError || enableErrorText || (permissions?.supported === false ? tr("此应用当前无法使用全局听写。") : permissions?.inputMonitoring === "unavailable" ? tr("无法检查 macOS 权限，请重试。") : "");
   return <form className="dictation-setup-window" aria-labelledby="dictation-setup-title"
     onKeyDown={event => { if (event.key === "Escape") void runtime.close().catch(reportNativeError); }}
     onSubmit={event => { event.preventDefault(); if (allGranted && !disabled) void request(); }}>
@@ -112,7 +130,7 @@ export function DictationSetupWindow({ runtime }: { runtime: DictationSetupRunti
           label={tr("辅助功能")} description={tr("允许 MiniCode 将听写文字插入你正在使用的应用。")} onAllow={() => void request("accessibility")} />
       </div>
       {(observation || !permissions) && <div className="dictation-setup-feedback" aria-live="polite">
-        {observation ? <div role="alert"><p>{observation}</p><button type="button" className="dictation-setup-action" disabled={pending} onClick={() => { setSetupError(""); void readPermissions(); }}>{tr("重试")}</button></div>
+        {observation ? <div role="alert"><p>{observation}</p><button type="button" className="dictation-setup-action" disabled={pending} onClick={() => { setSetupError(""); setEnableFailure(null); void readPermissions(); }}>{tr("重试")}</button></div>
           : <p>{tr("正在检查 macOS 权限…")}</p>}
       </div>}
     </div>

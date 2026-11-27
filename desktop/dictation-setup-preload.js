@@ -7,8 +7,10 @@ const subscribe = (channel, callback) => {
   return () => ipcRenderer.removeListener(channel, listener);
 };
 
+let currentLocale = (process.argv.find(value => value.startsWith("--minicode-dictation-locale=")) || "").slice("--minicode-dictation-locale=".length);
+
 contextBridge.exposeInMainWorld("__MINICODE_DICTATION_SETUP__", {
-  locale: process.argv.find(value => value.startsWith("--minicode-dictation-locale=")).slice("--minicode-dictation-locale=".length),
+  get locale() { return currentLocale; },
   get: () => ipcRenderer.invoke("minicode:dictation:get"),
   getSetup: () => ipcRenderer.invoke("minicode:dictation:getSetup"),
   getPreferences: () => ipcRenderer.invoke("minicode:dictation:getPreferences"),
@@ -25,4 +27,8 @@ contextBridge.exposeInMainWorld("__MINICODE_DICTATION_SETUP__", {
   onEvent: callback => subscribe("minicode:dictation:event", callback),
   onState: callback => subscribe("minicode:dictation:state", callback),
   onError: callback => subscribe("minicode:dictation:setup-error", callback),
+  onLocale: callback => subscribe("minicode:dictation:locale", value => {
+    if (typeof value === "string") currentLocale = value;
+    callback(value);
+  }),
 });

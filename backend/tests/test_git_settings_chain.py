@@ -147,3 +147,87 @@ async def test_git_generation_uses_scoped_instructions_and_original_executor_wit
         await generation.generate_git_message(service, generation.GitMessageRequest(kind="commit", expected_branch="other"))
     assert stale.value.status_code == 409 and adapter.side_query.await_count == 2
     if target == "remote": registration.assert_any_call(service, "accepted")
+
+
+@pytest.mark.parametrize(
+    "invalid_prefix",
+    ["bad prefix/", "bad..prefix/", "bad//prefix/", "blocked.lock/", "/lead/", "-dash/", ".dot/", "a~b/"],
+)
+def test_put_git_settings_rejects_invalid_branch_prefix_without_mutating_saved_file(invalid_prefix):
+    initial = routes_git_settings.put_git_settings(settings.GitPreferences(branch_prefix="feature/"), Response())
+    assert initial.branch_prefix == "feature/"
+    before_bytes = settings.GIT_PREFERENCES_FILE.read_bytes()
+
+    with pytest.raises(HTTPException) as exc:
+        routes_git_settings.put_git_settings(settings.GitPreferences(branch_prefix=invalid_prefix), Response())
+    assert exc.value.status_code == 422
+    assert settings.GIT_PREFERENCES_FILE.read_bytes() == before_bytes
+    assert routes_git_settings.get_git_settings(Response()).branch_prefix == "feature/"
+
+
+@pytest.mark.parametrize("valid_prefix", ["", "feature/", "feature-", "功能/分支-"])
+def test_put_git_settings_preserves_valid_branch_prefixes_and_cold_reads(valid_prefix):
+    saved = routes_git_settings.put_git_settings(settings.GitPreferences(branch_prefix=valid_prefix), Response())
+    assert saved.branch_prefix == valid_prefix
+    reloaded = routes_git_settings.get_git_settings(Response())
+    assert reloaded.branch_prefix == valid_prefix
+
+
+def test_legacy_invalid_prefix_reads_cleanly_allows_other_updates_recovers_and_blocks_worktree_consumers(tmp_path, monkeypatch):
+    from backend.agent import worktree
+    from backend.services import conversation_payload_service, conversation_worktree_handoff_service
+
+    settings.GIT_PREFERENCES_FILE.write_text(
+        json.dumps({"branch_prefix": "bad prefix/"}),
+        encoding="utf-8",
+    )
+    loaded = routes_git_settings.get_git_settings(Response())
+    assert loaded.branch_prefix == "bad prefix/"
+
+    updated = routes_git_settings.put_git_settings(settings.GitPreferences(always_force_push=True), Response())
+    assert updated.always_force_push is True and updated.branch_prefix == "bad prefix/"
+
+    manager = Mock()
+    result = conversation_payload_service.create_isolated_worktree_binding(
+        SimpleNamespace(id="audit-thread", workspace_root=str(tmp_path)),
+        current_workspace_root=tmp_path,
+        main_worktree_root=lambda root: root,
+        worktree_manager_factory=lambda _root: manager,
+    )
+    assert result.created is False
+    assert result.error_event is not None and "Invalid Git branch name" in result.error_event.data["message"]
+    manager.create_worktree.assert_not_called()
+
+    monkeypatch.setattr(worktree, "find_git_root", lambda _root: tmp_path)
+    monkeypatch.setattr(worktree, "_git_output", lambda *args: "frozen-head")
+    git_calls = []
+    monkeypatch.setattr(worktree, "_git", lambda *args: git_calls.append(args))
+    created, err = worktree.create_agent_worktree("agent-slug", tmp_path)
+    assert created is None and "Invalid Git branch name" in err
+    assert git_calls == []
+
+    monkeypatch.setattr(conversation_worktree_handoff_service, "readonly_git_policy", lambda _path: "readonly")
+    monkeypatch.setattr(
+        conversation_worktree_handoff_service,
+        "_workspace_snapshot",
+        lambda *_args, **_kwargs: conversation_worktree_handoff_service.HandoffGitSnapshot("", "head", "main", []),
+    )
+    snapshot_calls = []
+    monkeypatch.setattr(
+        conversation_worktree_handoff_service,
+        "_git_snapshot",
+        lambda *_args, **_kwargs: snapshot_calls.append(_args) or (False, ""),
+    )
+    preflight = conversation_worktree_handoff_service.build_handoff_preflight(
+        SimpleNamespace(id="audit-thread", workspace_root=str(tmp_path), git_isolated=False),
+        target="worktree",
+        conversation_repo=SimpleNamespace(list_conversations=lambda **_kwargs: []),
+        main_worktree_root=lambda root: root,
+        has_running_turn=False,
+    )
+    assert preflight["allowed"] is False
+    assert any(check["code"] == "branch.invalid" for check in preflight["checks"])
+    assert snapshot_calls == []
+
+    recovered = routes_git_settings.put_git_settings(settings.GitPreferences(branch_prefix="feature/"), Response())
+    assert recovered.branch_prefix == "feature/"

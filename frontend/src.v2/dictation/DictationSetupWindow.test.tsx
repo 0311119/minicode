@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { DictationSetupWindow } from "./DictationSetupWindow";
+import { DictationSetupApp, DictationSetupWindow } from "./DictationSetupWindow";
 import { dictationController } from "../composer/dictation-controller";
 import { useAppStore } from "../stores";
 import { defaultWorkbenchPreferences, dictationPreferencesOf } from "../lib/workbench-preferences";
@@ -198,4 +198,55 @@ it("retries a failed local save using the captured audio and projects that stora
   const forms = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith("/recordings")).map(([, init]) => init!.body as FormData);
   expect(forms.map(form => (form.get("audio") as Blob).size)).toEqual(["trial-original-audio".length, "trial-original-audio".length]);
   expect(f.runtime.complete).toHaveBeenCalledExactlyOnceWith("trial-1"); expect(useAppStore.getState().draft).toBe("保留主窗口的草稿");
+});
+
+it("updates title, localized enable errors, controls, and document.lang when desktop locale changes after hide/reopen", async () => {
+  const f = runtimeFixture();
+  let pushLocale: ((locale: string) => void) | undefined;
+  f.runtime.enable.mockResolvedValue({ success: false, reason: "permissions-required" });
+  const runtime = {
+    ...f.runtime,
+    onLocale: vi.fn((callback: (locale: string) => void) => {
+      pushLocale = callback;
+      return () => { pushLocale = undefined; };
+    }),
+  };
+  window.__MINICODE_DICTATION_SETUP__ = runtime;
+
+  try {
+    render(<DictationSetupApp runtime={runtime} />);
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(screen.getByRole("heading", { name: "在任何应用中听写" })).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole("button", { name: "完成" }));
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("允许下方三项权限，然后重试。"));
+
+    act(() => {
+      runtime.locale = "en-US";
+      pushLocale?.("en-US");
+    });
+    expect(document.documentElement.lang).toBe("en-US");
+    expect(screen.getByRole("heading", { name: "Dictate anywhere" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Done" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("Allow all three permissions below, then try again.");
+
+    act(() => {
+      runtime.locale = "en-GB";
+      pushLocale?.("en-GB");
+    });
+    expect(document.documentElement.lang).toBe("en-US");
+
+    act(() => {
+      runtime.locale = "zh-CN";
+      pushLocale?.("zh-CN");
+    });
+    expect(document.documentElement.lang).toBe("zh-CN");
+    expect(screen.getByRole("heading", { name: "在任何应用中听写" })).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("允许下方三项权限，然后重试。");
+    expect(f.runtime.requestPermission).not.toHaveBeenCalled();
+    expect(f.runtime.trialPress).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("保留主窗口的草稿");
+  } finally {
+    document.documentElement.lang = "";
+  }
 });

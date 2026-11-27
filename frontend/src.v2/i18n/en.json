@@ -402,6 +402,8 @@
   "删除排队消息": "Delete queued message",
   "更多排队消息操作": "More queued message actions",
   "复制内容": "Copy content",
+  "关闭排队": "Turn off queueing",
+  "开启排队": "Turn on queueing",
   "搜索输入历史": "Search input history",
   "清空输入历史": "Clear input history",
   "输入历史": "Input history",

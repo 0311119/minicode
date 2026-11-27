@@ -144,3 +144,36 @@ it("ignores Ctrl+S and Meta+S during IME composition across prefix and instructi
   await waitFor(() => expect(screen.queryAllByRole("button", { name: "保存" })).toHaveLength(0));
   expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "PUT")).toHaveLength(3);
 });
+
+it("blocks invalid branch prefixes before PUT, surfaces an alert, and recovers cleanly once fixed", async () => {
+  let preferences = { branch_prefix: "codex/", always_force_push: false, create_draft_pull_requests: true,
+    pull_request_merge_method: "merge", commit_instructions: "", pull_request_instructions: "", review_delivery: "inline" };
+  const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") preferences = { ...preferences, ...JSON.parse(String(init.body)) };
+    return new Response(JSON.stringify(preferences));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<GitPreferencesSettings />);
+  const prefix = await screen.findByRole("textbox", { name: "分支前缀" }) as HTMLInputElement;
+  await waitFor(() => expect(prefix.value).toBe("codex/"));
+
+  for (const invalidPrefix of ["bad prefix/", "bad..prefix/", "bad//prefix/", "blocked.lock/"]) {
+    fireEvent.change(prefix, { target: { value: invalidPrefix } });
+    fireEvent.blur(prefix);
+    expect(prefix.getAttribute("aria-invalid")).toBe("true");
+    expect(screen.getByRole("alert").textContent).toContain("分支前缀无法生成有效的 Git 分支名");
+    expect(prefix.value).toBe(invalidPrefix);
+    expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "PUT")).toHaveLength(0);
+
+    fireEvent.keyDown(prefix, { key: "s", ctrlKey: true });
+    expect(prefix.getAttribute("aria-invalid")).toBe("true");
+    expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "PUT")).toHaveLength(0);
+  }
+
+  fireEvent.change(prefix, { target: { value: "feature/" } });
+  expect(prefix.getAttribute("aria-invalid")).toBe("false");
+  expect(screen.queryByRole("alert")).toBeNull();
+  fireEvent.blur(prefix);
+  await waitFor(() => expect(preferences.branch_prefix).toBe("feature/"));
+  expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "PUT")).toHaveLength(1);
+});

@@ -51,4 +51,28 @@ describe("automation schedules", () => {
     expect(readCustomSchedule("RRULE:FREQ=DAILY;UNTIL=20270101T000000Z;BYHOUR=9;BYMINUTE=0")).toBeNull();
     expect(buildCustomSchedule({ ...draft, monthDays: [] })).toBeNull();
   });
+
+  it("rejects non-numeric, out-of-range, and unknown RRULE parts matching backend parser contracts", () => {
+    for (const invalid of [
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=中文候选",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30abc",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30,中文候选",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=25;BYMINUTE=30",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=60",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30;BYSECOND=60",
+      "RRULE:FREQ=DAILY;INTERVAL=0",
+      "RRULE:FREQ=DAILY;COUNT=0",
+      "RRULE:FREQ=YEARLY;BYMONTH=13",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=0",
+      "RRULE:FREQ=MONTHLY;BYDAY=0MO",
+      "RRULE:FREQ=DAILY;UNKNOWN=1",
+      "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30;",
+    ]) {
+      expect(parseAutomationRRule(invalid)).toBeNull();
+      expect(buildAutomationSchedule({ mode: "custom", intervalMinutes: "30", time: "09:00", weekdays: [], customRrule: invalid })).toBeNull();
+    }
+    const validMonthly = "RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=18;BYMINUTE=30";
+    expect(parseAutomationRRule(validMonthly)).not.toBeNull();
+    expect(buildAutomationSchedule({ mode: "custom", intervalMinutes: "30", time: "09:00", weekdays: [], customRrule: validMonthly })).toBe(validMonthly);
+  });
 });

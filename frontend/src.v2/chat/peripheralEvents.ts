@@ -342,6 +342,7 @@ export const handlePeripheralEvent = (e: ServerEvent): boolean => {
         const prev = useAppStore.getState().mcpServers;
         s.setMcpServers(ev.servers.map((srv) => ({
           name: srv.name,
+          title: (srv as { title?: string }).title,
           status: srv.status as "connected" | "disconnected" | "error" | "reconnecting",
           tools: srv.tools_count ?? srv.tools,
           enabledTools: srv.enabled_tools,

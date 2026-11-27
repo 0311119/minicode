@@ -45,7 +45,7 @@ test("the isolated dictation preload carries its real owner and exposes only the
     },
   });
   assert.equal(exposedKey, "__MINICODE_DICTATION_SETUP__"); assert.equal(runtime.locale, "zh-CN");
-  assert.deepEqual(Object.keys(runtime).sort(), ["locale", "get", "getSetup", "getPreferences", "getLocalRuntime", "openProviderSettings", "requestPermission", "enable", "trialPress", "trialCancel", "started", "insert", "complete", "close", "onEvent", "onState", "onError"].sort());
+  assert.deepEqual(Object.keys(runtime).sort(), ["locale", "get", "getSetup", "getPreferences", "getLocalRuntime", "openProviderSettings", "requestPermission", "enable", "trialPress", "trialCancel", "started", "insert", "complete", "close", "onEvent", "onState", "onError", "onLocale"].sort());
   assert.equal(await runtime.get(), hotkeys); assert.equal(await runtime.getSetup(), setupState); assert.equal(await runtime.getPreferences(), preferences);
   assert.deepEqual({ ...await runtime.getLocalRuntime() }, { apiBaseUrl: localRuntime.apiBaseUrl, runtimeToken: localRuntime.runtimeToken, revision: 4 });
   assert.equal(await runtime.requestPermission("microphone"), setupState); assert.deepEqual(await runtime.enable(), { success: false, reason: "permissions-required" });
@@ -55,10 +55,13 @@ test("the isolated dictation preload carries its real owner and exposes only the
   assert.deepEqual(calls.slice(0, 8), [["permission", "microphone"], ["trialPress", 27, true], ["trialPress", 27, false], ["trialCancel", 27], ["started", 27, "actual-trial-token"], ["insert", 27, "actual-trial-token", "retained Notes text"], ["complete", 27, "actual-trial-token"], ["close", 27]]);
   assert.equal(record.pendingProviderSettings, true); assert.deepEqual(calls.at(-1), ["focus", 11]);
   const payloads = [["onEvent", "minicode:dictation:event", { action: "cancel", token: "actual-trial-token", targetKind: "trial" }],
-    ["onState", "minicode:dictation:state", hotkeys], ["onError", "minicode:dictation:setup-error", "actual setup error"]];
+    ["onState", "minicode:dictation:state", hotkeys], ["onError", "minicode:dictation:setup-error", "actual setup error"],
+    ["onLocale", "minicode:dictation:locale", "en-US"]];
   for (const [method, channel, payload] of payloads) {
     let delivered; const stop = runtime[method](value => { delivered = value; });
-    listeners.get(channel)({}, payload); assert.equal(delivered, payload); stop(); assert.equal(listeners.has(channel), false);
+    listeners.get(channel)({}, payload); assert.equal(delivered, payload);
+    if (method === "onLocale") assert.equal(runtime.locale, "en-US");
+    stop(); assert.equal(listeners.has(channel), false);
   }
   for (const method of ["get", "getSetup", "getPreferences", "getLocalRuntime", "openProviderSettings", "requestPermission", "enable", "trialPress", "trialCancel", "started", "insert", "complete", "closeSetup"]) {
     assert.throws(() => handlers.get("minicode:dictation:" + method)({ ...event, senderFrame: {} }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
