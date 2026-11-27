@@ -19,7 +19,7 @@ from typing import Any, Callable, Coroutine
 
 from backend.config import PROJECT_ROOT
 from backend.runtime_env import sanitized_subprocess_env
-from backend.lsp.client import LSPClient
+from backend.lsp.client import LSPClient, LSPTransportClosed
 from backend.subprocesses import communicate, spawn_exec, terminate_process_tree
 
 
@@ -205,6 +205,8 @@ class EditorLanguageServers:
         self.window_bindings: dict[str, tuple[str, str]] = {}
         self.operations: dict[tuple[str, str, str, str], tuple[asyncio.Task[Any], set[str]]] = {}
         self._stop_reasons: dict[asyncio.Task[Any], tuple[str, str]] = {}
+        self._client_epochs: dict[tuple[str, str, str, str], int] = {}
+        self._document_epochs: dict[tuple[str, str, str, str], dict[str, int]] = {}
 
     def bind_browser_window(self, instance_id: str, owner_id: str, binding_token: str) -> bool:
         bound = self.window_bindings.get(instance_id)
@@ -361,21 +363,58 @@ class EditorLanguageServers:
             # that snapshot before publishing any didOpen/didChange message.
             self._check_snapshot(key, documents, snapshot_revision)
             owned = self.documents.setdefault(key, {})
+            primary_doc = documents[0]
+            primary_path_key = self._path_key(primary_doc["path"])
+            primary_prev = owned.get(primary_path_key)
+            primary_was_open = (
+                primary_prev is not None and primary_prev.document_id == primary_doc["document_id"]
+            )
+            dependency_changed = False
+            synced_paths: set[str] = set()
             # The requested document is first. Publish its dirty dependencies
             # before asking a synchronous server to parse that document.
-            for document in [*documents[1:], documents[0]]:
+            for document in [*documents[1:], primary_doc]:
                 self._check_snapshot(key, documents, snapshot_revision)
                 path_key = self._path_key(document["path"])
                 previous = owned.get(path_key)
-                if previous is not None and previous.document_id != document["document_id"]:
+                replaced_document = previous is not None and previous.document_id != document["document_id"]
+                if replaced_document:
                     self.closed_documents.add((*key[:2], previous.document_id))
                     await client.close_file(previous.path)
                 owned[path_key] = EditorDocumentState(
                     document["document_id"], snapshot_revision, document["model_version"], document["path"],
                 )
-                await self._await_document_operation(key, documents, snapshot_revision,
+                synced = await self._await_document_operation(key, documents, snapshot_revision,
                     lambda: client._sync_file(document["path"], document["content"], document.get("language"),
                         **({"model_version": document["model_version"]} if executor is not None else {})))
+                if path_key != primary_path_key and (previous is None or replaced_document or bool(synced)):
+                    dependency_changed = True
+                if previous is None or replaced_document or bool(synced):
+                    synced_paths.add(path_key)
+            primary_synced = primary_path_key in synced_paths
+            if dependency_changed:
+                self._client_epochs[key] = self._client_epochs.get(key, 0) + 1
+            current_epoch = self._client_epochs.get(key, 0)
+            doc_epochs = self._document_epochs.setdefault(key, {})
+            for synced_key in synced_paths:
+                doc_epochs[synced_key] = current_epoch
+            if (
+                primary_was_open
+                and not primary_synced
+                and (dependency_changed or doc_epochs.get(primary_path_key, 0) < current_epoch)
+                and hasattr(client, "refresh_open_file")
+            ):
+                await self._await_document_operation(
+                    key,
+                    documents,
+                    snapshot_revision,
+                    lambda: client.refresh_open_file(
+                        primary_doc["path"],
+                        primary_doc["content"],
+                        primary_doc.get("language"),
+                    ),
+                )
+            doc_epochs[primary_path_key] = current_epoch
             self._check_snapshot(key, documents, snapshot_revision)
             if method == "diagnostics":
                 path = documents[0]["path"]
@@ -414,6 +453,8 @@ class EditorLanguageServers:
             await client.stop()
             self.clients.pop(key)
         self.documents.pop(key, None)
+        self._client_epochs.pop(key, None)
+        self._document_epochs.pop(key, None)
 
     async def close_documents(self, *, window_instance_id: str, client_id: str, document_ids: list[str]):
         owner = (window_instance_id, client_id)
@@ -426,13 +467,59 @@ class EditorLanguageServers:
             async with lock:
                 owned = self.documents.get(key, {})
                 client = self.clients.get(key)
+                closed_any = False
                 for path, document in list(owned.items()):
                     if document.document_id in closed:
                         if client is not None and client.is_running():
                             await client.close_file(document.path)
                         owned.pop(path)
+                        self._document_epochs.get(key, {}).pop(path, None)
+                        closed_any = True
                 if not owned:
                     await self._stop_context(key)
+                elif closed_any:
+                    self._client_epochs[key] = self._client_epochs.get(key, 0) + 1
+
+    async def notify_file_changes(
+        self,
+        workspace_root: Path | str,
+        path: Path | str,
+        event_type: str = "modified",
+    ) -> None:
+        raw_root = str(workspace_root)
+        raw_path = str(path)
+        try:
+            resolved_path = Path(raw_path).expanduser().resolve()
+            resolved_root = Path(raw_root).expanduser().resolve()
+            uri_root = resolved_root.as_uri()
+            uri_path = resolved_path.as_uri()
+        except (OSError, ValueError):
+            resolved_path = None
+            uri_root = ""
+            uri_path = raw_path
+        change_type = 1 if event_type == "created" else 3 if event_type == "deleted" else 2
+        for key, lock in list(self.locks.items()):
+            root_key = key[2]
+            matches = _workspace_root_matches(root_key, raw_root) or (
+                bool(uri_root) and _workspace_root_matches(root_key, uri_root)
+            )
+            if not matches:
+                continue
+            async with lock:
+                client = self.clients.get(key)
+                if client is None or not client.is_running():
+                    continue
+                self._client_epochs[key] = self._client_epochs.get(key, 0) + 1
+                notify = getattr(client, "notify_watched_files", None)
+                if not callable(notify):
+                    continue
+                target = uri_path if root_key.startswith("executor:") else (
+                    str(resolved_path) if resolved_path is not None else raw_path
+                )
+                try:
+                    await notify([(target, change_type)])
+                except (OSError, ValueError, RuntimeError, LSPTransportClosed):
+                    pass
 
     async def release_client(self, *, window_instance_id: str, client_id: str):
         owner = (window_instance_id, client_id)

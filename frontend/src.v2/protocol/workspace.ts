@@ -169,7 +169,7 @@ const conflictPayload = async (response: Response): Promise<WorkspaceCompareWrit
       message: typeof detail === "string" ? detail : "File has changed on disk.",
     };
   } catch {
-    return { ok: false, conflict: true, message: "File has changed on disk." };
+    return { ok: false, conflict: false, message: "Workspace request failed." };
   }
 };
 

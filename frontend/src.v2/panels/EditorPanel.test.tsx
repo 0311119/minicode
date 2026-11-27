@@ -1,6 +1,8 @@
 /* @vitest-environment jsdom */
 
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fsListTree, fsReadFileInfo, fsSearchFiles, isDesktop, registeredSettingsEditorOwner, revealPath } from "../desktop/runtime";
@@ -25,6 +27,8 @@ const editorMocks = vi.hoisted(() => ({
   editOperations: [] as string[],
   trigger: vi.fn(),
   focus: vi.fn(),
+  indexState: null as { phase: "idle" | "loading" | "ready" | "partial" | "error"; sourceCount: number; issues: Array<{ path: string; message: string }> } | null,
+  indexRefresh: vi.fn(),
 }));
 
 vi.mock("../overlays/DialogService", () => ({ showConfirm: editorMocks.showConfirm }));
@@ -208,8 +212,10 @@ vi.mock("./monacoRuntime", async () => {
 });
 vi.mock("./monacoTheme", () => ({ defineMiniCodeMonacoTheme: vi.fn(), miniCodeMonacoThemeName: (theme: string) => `minicode-${theme}` }));
 vi.mock("./useWorkspaceModelIndex", () => ({ useWorkspaceModelIndex: () => ({
-  initialize: vi.fn(), retainsModel: () => false, ownsModel: () => false, refresh: vi.fn(), sourceFiles: () => [],
-  status: { phase: "idle", sourceCount: 0, issues: [] },
+  initialize: vi.fn(), retainsModel: () => false, ownsModel: () => false,
+  refresh: (...args: unknown[]) => editorMocks.indexRefresh(...args),
+  sourceFiles: () => [],
+  status: editorMocks.indexState ?? { phase: "idle", sourceCount: 0, issues: [] },
 }) }));
 vi.mock("monaco-editor/languages/definitions/typescript/register.js", () => ({}));
 vi.mock("monaco-editor/languages/definitions/javascript/register.js", () => ({}));
@@ -257,6 +263,8 @@ describe("EditorPanel", () => {
     vi.resetAllMocks();
     editorMocks.actions.length = 0;
     editorMocks.editOperations.length = 0;
+    editorMocks.indexState = null;
+    editorMocks.indexRefresh.mockReset();
     clearEditorWorkspaceBufferCacheForTests();
     localStorage.clear();
     vi.mocked(isDesktop).mockReturnValue(false);
@@ -2645,5 +2653,410 @@ describe("EditorPanel", () => {
       });
       await settleEditorTimers();
     });
+  });
+
+  it("FE-EDITOR-EMPTY-QUICKOPEN-SHORTCUT: formats empty quick-open hint for platform, custom bindings, empty bindings, and disabled global_search", () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(window.navigator, "platform");
+    const previousBindings = useAppStore.getState().shortcutBindings;
+    const previousCapabilities = useAppStore.getState().runtimeCapabilities;
+    const setPlatform = (platform: string) => Object.defineProperty(window.navigator, "platform", {
+      configurable: true,
+      value: platform,
+    });
+
+    try {
+      setPlatform("MacIntel");
+      useAppStore.setState({
+        editorTabs: [],
+        activeTabPath: null,
+        shortcutBindings: { ...previousBindings, globalSearch: ["Mod+P"] },
+        runtimeCapabilities: null,
+      });
+      const rendered = render(<EditorPanel />);
+      expect(screen.getByText("从项目文件中选择文件，或按 ⌘P 快速打开。")).toBeTruthy();
+      expect(screen.queryByText(/Ctrl\+P/)).toBeNull();
+
+      setPlatform("Win32");
+      rendered.rerender(<EditorPanel key="win32" />);
+      expect(screen.getByText("从项目文件中选择文件，或按 Ctrl+P 快速打开。")).toBeTruthy();
+
+      setPlatform("MacIntel");
+      act(() => {
+        useAppStore.setState({
+          shortcutBindings: { ...previousBindings, globalSearch: ["Mod+Alt+O"] },
+        });
+      });
+      rendered.rerender(<EditorPanel key="mac-custom" />);
+      expect(screen.getByText("从项目文件中选择文件，或按 ⌥⌘O 快速打开。")).toBeTruthy();
+
+      act(() => {
+        useAppStore.setState({
+          shortcutBindings: { ...previousBindings, globalSearch: [] },
+        });
+      });
+      expect(screen.getByText("从项目文件中选择文件。")).toBeTruthy();
+
+      act(() => {
+        useAppStore.setState({
+          shortcutBindings: { ...previousBindings, globalSearch: ["Mod+P"] },
+          runtimeCapabilities: { feature_flags: { global_search: { enabled: false } } },
+        });
+      });
+      expect(screen.getByText("从项目文件中选择文件。")).toBeTruthy();
+    } finally {
+      if (originalPlatform) Object.defineProperty(window.navigator, "platform", originalPlatform);
+      else delete (window.navigator as { platform?: string }).platform;
+      useAppStore.setState({
+        shortcutBindings: previousBindings,
+        runtimeCapabilities: previousCapabilities,
+      });
+    }
+  });
+
+  it("FE-EDITOR-STATUS-NARROW-CLIPPED: measures status container width, folds secondary controls into accessible overflow dialog at 350px, and restores inline at 528px", async () => {
+    const css = readFileSync(resolve(__dirname, "./EditorChrome.css"), "utf8");
+    expect(css).toContain("container-type: inline-size;");
+    expect(css).toContain("container-name: mc-editor-document;");
+    expect(css).toContain("@container mc-editor-document (max-width: 520px)");
+    expect(css).not.toContain("@container mc-editor-panel");
+
+    const originalResizeObserver = globalThis.ResizeObserver;
+    let statusWidth = 350;
+    const observedStatusBars: Array<{ element: HTMLElement; callback: ResizeObserverCallback }> = [];
+    class MockResizeObserver {
+      private callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        if (target instanceof HTMLElement && target.classList.contains("mc-editor-status")) {
+          Object.defineProperty(target, "clientWidth", {
+            configurable: true,
+            get: () => statusWidth,
+          });
+          observedStatusBars.push({ element: target, callback: this.callback });
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", MockResizeObserver);
+
+    try {
+      editorMocks.indexState = { phase: "ready", sourceCount: 3, issues: [] };
+      vi.mocked(compareWriteWorkspaceFile).mockResolvedValueOnce({
+        ok: false,
+        conflict: false,
+        message: "Permission denied",
+      });
+      useAppStore.setState({
+        editorExplorerOpen: true,
+        editorTabs: [{
+          id: "status-py-tab",
+          path: "src/main.py",
+          content: "x = 2\n",
+          original: "x = 1\n",
+          contentHash: "hash-py-1",
+          sizeBytes: 128,
+          loading: false,
+          workspaceOwner: { session_id: "sess-1", conversation_id: "conv-1" },
+        }],
+        activeTabPath: "src/main.py",
+        gitChanges: {
+          workingTree: [{ path: "src/main.py", patch: "@@ -1 +1 @@\n-x = 1\n+x = 2\n", additions: 1, deletions: 1 }],
+          staged: [],
+          untracked: [],
+          loading: false,
+          live: null,
+        },
+      });
+
+      const { container } = render(<EditorPanel />);
+      await screen.findByTestId("monaco-editor");
+      await act(async () => {
+        window.dispatchEvent(new Event("editor:save"));
+      });
+
+      const emitStatusResize = (width: number) => {
+        statusWidth = width;
+        for (const entry of observedStatusBars) {
+          if (entry.element.isConnected) {
+            entry.callback(
+              [{ target: entry.element } as unknown as ResizeObserverEntry],
+              {} as ResizeObserver,
+            );
+          }
+        }
+      };
+
+      act(() => emitStatusResize(350));
+
+      const statusBar = container.querySelector(".mc-editor-status") as HTMLElement;
+      expect(statusBar).toBeTruthy();
+
+      await waitFor(() => {
+        expect(within(statusBar).getByRole("button", { name: "更多编辑器状态选项" })).toBeTruthy();
+      });
+
+      expect(within(statusBar).getByText("main.py · 已修改")).toBeTruthy();
+      expect(within(statusBar).getByText("保存失败")).toBeTruthy();
+      expect(within(statusBar).getByText("第 1 行，第 1 列")).toBeTruthy();
+      expect(within(statusBar).queryByRole("button", { name: /文件语言/ })).toBeNull();
+      expect(within(statusBar).queryByText("Diff")).toBeNull();
+      expect(within(statusBar).queryByText("项目索引 · 3 个源码")).toBeNull();
+
+      const overflowTrigger = within(statusBar).getByRole("button", { name: "更多编辑器状态选项" });
+      expect(overflowTrigger.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(overflowTrigger);
+      expect(overflowTrigger.getAttribute("aria-expanded")).toBe("true");
+
+      const overflowDialog = screen.getByRole("dialog", { name: "编辑器状态选项" });
+      expect(within(overflowDialog).getByRole("button", { name: /文件语言/ })).toBeTruthy();
+      expect(within(overflowDialog).getByRole("button", { name: /Diff/ })).toBeTruthy();
+      const indexButton = within(overflowDialog).getByRole("button", { name: "项目索引 · 3 个源码" });
+      fireEvent.click(indexButton);
+      expect(editorMocks.indexRefresh).toHaveBeenCalledTimes(1);
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => {
+        expect(screen.queryByRole("dialog", { name: "编辑器状态选项" })).toBeNull();
+        expect(document.activeElement).toBe(overflowTrigger);
+      });
+
+      act(() => {
+        useAppStore.getState().setEditorExplorerOpen(false);
+      });
+      act(() => emitStatusResize(528));
+
+      await waitFor(() => {
+        expect(within(statusBar).queryByRole("button", { name: "更多编辑器状态选项" })).toBeNull();
+      });
+      expect(within(statusBar).getByRole("button", { name: /文件语言/ })).toBeTruthy();
+      expect(within(statusBar).getByRole("button", { name: /Diff/ })).toBeTruthy();
+      expect(within(statusBar).getByRole("button", { name: "项目索引 · 3 个源码" })).toBeTruthy();
+      expect(within(statusBar).getByText("main.py · 已修改")).toBeTruthy();
+      expect(within(statusBar).getByText("第 1 行，第 1 列")).toBeTruthy();
+    } finally {
+      globalThis.ResizeObserver = originalResizeObserver;
+    }
+  });
+
+  it("FE-EDITOR-RESTORED-WORKSPACE-STALE-OWNER: rebinds active workspace tab owners across workspace and conversation switches while preserving stale-owner guards and real conflict detection", async () => {
+    const rootA = "/ws-stale-a";
+    const rootB = "/ws-stale-b";
+    const diskState: Record<string, { content: string; hash: string }> = {
+      [`${rootA}/shared.txt`]: { content: "ORIG_A", hash: "hash-a-orig" },
+      [`${rootB}/shared.txt`]: { content: "ORIG_B", hash: "hash-b-orig" },
+    };
+    let liveOwner: { session_id: string; conversation_id: string; workspace_root: string } = {
+      session_id: "sess-B1",
+      conversation_id: "conv_B1",
+      workspace_root: rootB,
+    };
+    workspaceOwnerRuntime.bindWorkspaceOwnerRuntime(() => liveOwner);
+
+    try {
+      vi.mocked(readWorkspaceFile).mockImplementation(async (path, dir) => {
+        const key = `${dir}/${path}`;
+        const entry = diskState[key];
+        if (!entry) throw new Error(`ENOENT: ${key}`);
+        return {
+          path,
+          content: entry.content,
+          content_hash: entry.hash,
+          size_bytes: entry.content.length,
+          session_id: liveOwner.session_id,
+          conversation_id: liveOwner.conversation_id,
+          path_uri: `file://${dir}/${path}`,
+        };
+      });
+      vi.mocked(compareWriteWorkspaceFile).mockImplementation(async (path, expectedHash, content, dir) => {
+        const key = `${dir}/${path}`;
+        const entry = diskState[key];
+        if (!entry || entry.hash !== expectedHash) {
+          return { ok: false, conflict: true, actualHash: entry?.hash, message: "File changed on disk." };
+        }
+        const nextHash = `saved-${entry.hash}-${content.length}`;
+        diskState[key] = { content, hash: nextHash };
+        return {
+          ok: true,
+          file: {
+            path,
+            content,
+            content_hash: nextHash,
+            size_bytes: content.length,
+            session_id: liveOwner.session_id,
+            conversation_id: liveOwner.conversation_id,
+            path_uri: `file://${dir}/${path}`,
+          },
+        };
+      });
+
+      useAppStore.setState({
+        workingDirectory: rootB,
+        conversationId: "conv_B1",
+        conversations: [
+          { id: "conv_A1", title: "A1", updatedAt: "2026-11-28T00:00:00Z", workspaceRoot: rootA },
+          { id: "conv_B1", title: "B1", updatedAt: "2026-11-28T00:01:00Z", workspaceRoot: rootB },
+          { id: "conv_B2", title: "B2", updatedAt: "2026-11-28T00:02:00Z", workspaceRoot: rootB },
+          { id: "conv_B3", title: "B3", updatedAt: "2026-11-28T00:03:00Z", workspaceRoot: rootB },
+        ],
+        editorTabs: [],
+        activeTabPath: null,
+      });
+
+      render(<EditorPanel />);
+      act(() => {
+        useAppStore.getState().openEditorFile("shared.txt", undefined, { exact: true });
+      });
+      await waitFor(() => expect(useAppStore.getState().editorTabs[0]?.loading).toBe(false));
+      const tabBId = useAppStore.getState().editorTabs[0].id;
+      act(() => {
+        useAppStore.getState().updateTabContent("shared.txt", "DIRTY_B");
+      });
+
+      // Switch B -> A -> B where returning to B creates a new conversation conv_B2.
+      liveOwner = { session_id: "sess-A1", conversation_id: "conv_A1", workspace_root: rootA };
+      act(() => {
+        useAppStore.getState().setWorkingDirectory(rootA);
+        useAppStore.setState({ conversationId: "conv_A1" });
+      });
+      await settleEditorTimers();
+
+      vi.mocked(readWorkspaceFile).mockClear();
+      liveOwner = { session_id: "sess-B2", conversation_id: "conv_B2", workspace_root: rootB };
+      act(() => {
+        useAppStore.getState().setWorkingDirectory(rootB);
+        useAppStore.setState({ conversationId: "conv_B2" });
+      });
+
+      await waitFor(() => {
+        expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+          id: tabBId,
+          content: "DIRTY_B",
+          original: "ORIG_B",
+          contentHash: "hash-b-orig",
+          externalChanged: false,
+          workspaceOwner: {
+            session_id: "sess-B2",
+            conversation_id: "conv_B2",
+            path_uri: `file://${rootB}/shared.txt`,
+          },
+        });
+      });
+      expect(readWorkspaceFile).toHaveBeenCalledWith(
+        "shared.txt",
+        rootB,
+        undefined,
+        expect.objectContaining({
+          session_id: "sess-B2",
+          conversation_id: "conv_B2",
+          path_uri: `file://${rootB}/shared.txt`,
+        }),
+      );
+
+      await act(async () => {
+        window.dispatchEvent(new Event("editor:save"));
+      });
+      expect(compareWriteWorkspaceFile).toHaveBeenLastCalledWith(
+        "shared.txt",
+        "hash-b-orig",
+        "DIRTY_B",
+        rootB,
+        expect.objectContaining({
+          session_id: "sess-B2",
+          conversation_id: "conv_B2",
+          path_uri: `file://${rootB}/shared.txt`,
+        }),
+      );
+      expect(diskState[`${rootB}/shared.txt`].content).toBe("DIRTY_B");
+      expect(diskState[`${rootA}/shared.txt`].content).toBe("ORIG_A");
+
+      // Switching between conversations within the same workspace B rebinds owner for subsequent saves.
+      liveOwner = { session_id: "sess-B2", conversation_id: "conv_B3", workspace_root: rootB };
+      act(() => {
+        useAppStore.setState({ conversationId: "conv_B3" });
+        useAppStore.getState().updateTabContent("shared.txt", "DIRTY_B_SECOND_EDIT");
+      });
+      await waitFor(() => {
+        expect(useAppStore.getState().editorTabs[0].workspaceOwner?.conversation_id).toBe("conv_B3");
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("editor:save"));
+      });
+      expect(compareWriteWorkspaceFile).toHaveBeenLastCalledWith(
+        "shared.txt",
+        expect.any(String),
+        "DIRTY_B_SECOND_EDIT",
+        rootB,
+        expect.objectContaining({ conversation_id: "conv_B3", path_uri: `file://${rootB}/shared.txt` }),
+      );
+      expect(diskState[`${rootB}/shared.txt`].content).toBe("DIRTY_B_SECOND_EDIT");
+
+      // Switching back to original conversation conv_B2 also rebinds cleanly.
+      liveOwner = { session_id: "sess-B2", conversation_id: "conv_B2", workspace_root: rootB };
+      act(() => {
+        useAppStore.setState({ conversationId: "conv_B2" });
+        useAppStore.getState().updateTabContent("shared.txt", "DIRTY_B_KEEP");
+      });
+      await waitFor(() => {
+        expect(useAppStore.getState().editorTabs[0].workspaceOwner?.conversation_id).toBe("conv_B2");
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("editor:save"));
+      });
+      expect(diskState[`${rootB}/shared.txt`].content).toBe("DIRTY_B_KEEP");
+
+      // Non-conflict 409 owner/permission failures must not fake externalChanged.
+      act(() => {
+        useAppStore.getState().updateTabContent("shared.txt", "DIRTY_OWNER_ERR");
+      });
+      vi.mocked(compareWriteWorkspaceFile).mockResolvedValueOnce({
+        ok: false,
+        conflict: false,
+        message: "Workspace conversation owner is stale.",
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("editor:save"));
+      });
+      expect(screen.getByText("保存失败")).toBeTruthy();
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({
+        content: "DIRTY_OWNER_ERR",
+        externalChanged: false,
+      });
+
+      // Reload owner/permission errors must not mark the tab externally changed either.
+      vi.mocked(readWorkspaceFile).mockRejectedValueOnce(new Error("Workspace conversation owner is stale."));
+      act(() => {
+        useAppStore.getState().addFileChange({ path: "shared.txt", event: "change", timestamp: 99 });
+      });
+      await waitFor(() => expect(readWorkspaceFile).toHaveBeenCalled());
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs[0].externalChanged).toBe(false);
+
+      // Genuine disk hash conflict still sets externalChanged.
+      vi.mocked(compareWriteWorkspaceFile).mockResolvedValueOnce({
+        ok: false,
+        conflict: true,
+        actualHash: "disk-newer",
+        message: "File changed on disk.",
+      });
+      await act(async () => {
+        window.dispatchEvent(new Event("editor:save"));
+      });
+      expect(useAppStore.getState().editorTabs[0].externalChanged).toBe(true);
+
+      // Cross-workspace guard: if liveOwner points at workspace A while tab B is active, B's owner is never rebound to conv_A1.
+      liveOwner = { session_id: "sess-A1", conversation_id: "conv_A1", workspace_root: rootA };
+      act(() => {
+        useAppStore.setState({ conversationId: "conv_A1" });
+      });
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs[0].workspaceOwner?.conversation_id).toBe("conv_B2");
+      expect(useAppStore.getState().editorTabs[0].workspaceOwner?.path_uri).toBe(`file://${rootB}/shared.txt`);
+    } finally {
+      workspaceOwnerRuntime.bindWorkspaceOwnerRuntime(() => undefined);
+      useAppStore.setState({ conversations: [] });
+    }
   });
 });

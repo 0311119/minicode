@@ -138,6 +138,7 @@ class LSPClient:
         self._initialized = False
         self._opened_files: dict[str, tuple[int, str]] = {}
         self._file_versions: dict[str, int] = {}
+        self._file_model_versions: dict[str, int | None] = {}
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
@@ -184,6 +185,7 @@ class LSPClient:
         self._initialized = False
         self._opened_files.clear()
         self._file_versions.clear()
+        self._file_model_versions.clear()
         self.diagnostics.clear()
         try:
             try:
@@ -258,6 +260,7 @@ class LSPClient:
         self._initialized = False
         self._opened_files.clear()
         self._file_versions.clear()
+        self._file_model_versions.clear()
         self.diagnostics.clear()
         self.diagnostics_changed.set()
         self.startup_cleanup_pending = False
@@ -284,6 +287,7 @@ class LSPClient:
                 },
                 "workspace": {
                     "symbol": {"dynamicRegistration": False},
+                    "didChangeWatchedFiles": {"dynamicRegistration": False},
                 },
             },
             "workspaceFolders": [
@@ -298,20 +302,33 @@ class LSPClient:
         async with self._lock:
             await self._sync_file(file_path)
 
-    async def _sync_file(self, file_path: str, content: str | None = None, language_id: str | None = None,
-                         *, model_version: int | None = None) -> None:
+    async def _sync_file(
+        self,
+        file_path: str,
+        content: str | None = None,
+        language_id: str | None = None,
+        *,
+        model_version: int | None = None,
+    ) -> bool:
         abs_path = self._normalize_file_path(file_path)
         if content is None:
             content = await self._read_source_file(abs_path)
         content_hash = __import__("hashlib").sha256(content.encode("utf-8")).hexdigest()
         opened = self._opened_files.get(abs_path)
         if opened is not None:
-            version, previous_hash = opened
-            if previous_hash == content_hash and (model_version is None or model_version == version):
-                return
+            _opened_version, previous_hash = opened
+            previous_model_version = self._file_model_versions.get(abs_path)
+            if previous_hash == content_hash and (
+                model_version is None or model_version == previous_model_version
+            ):
+                return False
             self.diagnostics.pop(self._file_key(abs_path), None)
-            version = model_version if model_version is not None else self._file_versions[abs_path] + 1
+            version = max(
+                int(model_version) if model_version is not None else 0,
+                self._file_versions.get(abs_path, 0) + 1,
+            )
             self._file_versions[abs_path] = version
+            self._file_model_versions[abs_path] = model_version
             self._opened_files[abs_path] = (version, content_hash)
             try:
                 await self._send_notification("textDocument/didChange", {
@@ -320,12 +337,20 @@ class LSPClient:
                 })
             except (OSError, LSPTransportClosed):
                 self._opened_files[abs_path] = opened
+                if previous_model_version is None:
+                    self._file_model_versions.pop(abs_path, None)
+                else:
+                    self._file_model_versions[abs_path] = previous_model_version
                 self.diagnostics.pop(self._file_key(abs_path), None)
                 raise
-            return
+            return True
         lang_id = language_id or _language_id_for_extension(Path(abs_path).suffix.lstrip("."))
-        version = model_version if model_version is not None else self._file_versions.get(abs_path, 0) + 1
+        version = max(
+            int(model_version) if model_version is not None else 0,
+            self._file_versions.get(abs_path, 0) + 1,
+        )
         self._file_versions[abs_path] = version
+        self._file_model_versions[abs_path] = model_version
         self._opened_files[abs_path] = (version, content_hash)
         try:
             await self._send_notification("textDocument/didOpen", {
@@ -337,9 +362,50 @@ class LSPClient:
                 }
             })
         except (OSError, LSPTransportClosed):
-            self._opened_files.pop(abs_path)
+            self._opened_files.pop(abs_path, None)
+            self._file_model_versions.pop(abs_path, None)
             self.diagnostics.pop(self._file_key(abs_path), None)
             raise
+        return True
+
+    async def refresh_open_file(
+        self,
+        file_path: str,
+        content: str | None = None,
+        language_id: str | None = None,
+    ) -> None:
+        """Re-publish an unchanged open buffer so the LSP invalidates stale dependency types."""
+        del language_id
+        abs_path = self._normalize_file_path(file_path)
+        opened = self._opened_files.get(abs_path)
+        if opened is None:
+            return
+        if content is None:
+            content = await self._read_source_file(abs_path)
+        content_hash = __import__("hashlib").sha256(content.encode("utf-8")).hexdigest()
+        self.diagnostics.pop(self._file_key(abs_path), None)
+        version = self._file_versions.get(abs_path, 0) + 1
+        self._file_versions[abs_path] = version
+        self._opened_files[abs_path] = (version, content_hash)
+        try:
+            await self._send_notification("textDocument/didChange", {
+                "textDocument": {"uri": self._path_to_uri(abs_path), "version": version},
+                "contentChanges": [{"text": content}],
+            })
+        except (OSError, LSPTransportClosed):
+            self._opened_files[abs_path] = opened
+            self.diagnostics.pop(self._file_key(abs_path), None)
+            raise
+
+    async def notify_watched_files(self, changes: list[tuple[str, int]]) -> None:
+        """Notify a running server that watched files changed outside open buffers."""
+        if not changes or not self.is_running():
+            return
+        payload = [
+            {"uri": self._path_to_uri(self._normalize_file_path(file_path)), "type": int(change_type)}
+            for file_path, change_type in changes
+        ]
+        await self._send_notification("workspace/didChangeWatchedFiles", {"changes": payload})
 
     async def close_file(self, file_path: str) -> None:
         """Notify the server that a tracked document is no longer active."""
@@ -351,6 +417,7 @@ class LSPClient:
                 "textDocument": {"uri": self._path_to_uri(abs_path)},
             })
             self._opened_files.pop(abs_path, None)
+            self._file_model_versions.pop(abs_path, None)
             self.diagnostics.pop(self._file_key(abs_path), None)
             self.diagnostics_changed.set()
 

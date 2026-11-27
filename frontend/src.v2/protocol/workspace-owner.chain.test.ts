@@ -121,5 +121,14 @@ describe("actual workspace request ownership", () => {
     scope.conversationId = "c1";
     await compareWriteWorkspaceFile("second-renamed.ts", "base-hash", "dirty edit", "/Users/demo/repo", updatedOwner);
     expect(JSON.parse(fetch.mock.calls[1][1].body).path).toBe("file:///Users/demo/repo/second-renamed.ts");
+
+    // Non-JSON / non-hash-conflict 409 responses must never be misclassified as disk conflicts.
+    fetch.mockResolvedValueOnce(new Response("Workspace conversation owner is stale.", { status: 409 }));
+    const nonJson409 = await compareWriteWorkspaceFile("second-renamed.ts", "next-hash", "more edits", "/Users/demo/repo", updatedOwner);
+    expect(nonJson409).toEqual({
+      ok: false,
+      conflict: false,
+      message: "Workspace request failed.",
+    });
   });
 });

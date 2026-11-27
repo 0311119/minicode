@@ -838,3 +838,137 @@ async def test_settings_disable_and_explicit_stop_return_controlled_response_for
         assert close_resp.status_code == 200
         assert (await pending_close_query).status_code == 409
     await servers.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_real_pyright_dependency_external_change_and_reopen_refreshes_hover_and_diagnostics(
+    tmp_path, monkeypatch
+):
+    proj_a = (tmp_path / "proj_a").resolve()
+    proj_b = (tmp_path / "proj_b").resolve()
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    dep_a = proj_a / "dep.py"
+    main_a = proj_a / "main.py"
+    dep_a.write_text("exported: int = 1\n", encoding="utf-8")
+    main_text = "from dep import exported\nval: int = exported\n"
+    main_a.write_text(main_text, encoding="utf-8")
+
+    dep_b = proj_b / "dep.py"
+    main_b = proj_b / "main.py"
+    dep_b.write_text("exported: float = 1.5\n", encoding="utf-8")
+    main_b.write_text("from dep import exported\nval = exported\n", encoding="utf-8")
+
+    trust_file = tmp_path / "trusted_workspaces.json"
+    trust_file.write_text(json.dumps([str(proj_a), str(proj_b)]), encoding="utf-8")
+    monkeypatch.setattr("backend.workspace.trust.TRUSTED_WORKSPACES_FILE", trust_file)
+
+    app = FastAPI()
+    app.include_router(create_workspace_router())
+    headers = {"x-minicode-window-binding-token": "pyright-dep-reopen-token"}
+    base_a = {
+        "window_owner_id": "primary",
+        "window_instance_id": "pyright-dep-window",
+        "client_id": "pyright-dep-renderer",
+    }
+    base_b = {
+        "window_owner_id": "primary",
+        "window_instance_id": "pyright-dep-window",
+        "client_id": "pyright-dep-renderer-b",
+    }
+    url_a = f"/api/workspace/language?workspace_root={proj_a}"
+    url_b = f"/api/workspace/language?workspace_root={proj_b}"
+
+    doc_main_a = document(main_a, "main-a-model", main_text, version=1)
+    doc_main_b = document(main_b, "main-b-model", main_b.read_text(encoding="utf-8"), version=1)
+
+    async def post_query(client, url, base, method, docs, rev, **extra):
+        payload = {
+            **base,
+            "snapshot_revision": rev,
+            "method": method,
+            "documents": docs,
+            **extra,
+        }
+        return await client.post(url, json=payload, headers=headers)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://editor.test",
+    ) as client:
+        try:
+            # 1. Dirty dependency v1 (str) -> v2 (bytes).
+            dep_a_v1 = document(dep_a, "dep-a-1", "exported: str = 'one'\n", version=1)
+            r1 = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_v1], 1, line=1, character=14)
+            assert r1.status_code == 200 and "str" in json.dumps(r1.json()["result"]), r1.text
+
+            dep_a_v2 = document(dep_a, "dep-a-1", "exported: bytes = b'two'\n", version=2)
+            r2 = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_v2], 2, line=1, character=14)
+            assert r2.status_code == 200 and "bytes" in json.dumps(r2.json()["result"]), r2.text
+
+            # 2. Close dep-a-1 -> hover returns disk int, diagnostics clean.
+            closed = await client.post(
+                "/api/workspace/language/lifecycle",
+                json={**base_a, "action": "close", "document_ids": ["dep-a-1"]},
+                headers=headers,
+            )
+            assert closed.status_code == 200, closed.text
+
+            r3_hover = await post_query(client, url_a, base_a, "hover", [doc_main_a], 3, line=1, character=14)
+            assert r3_hover.status_code == 200 and "int" in json.dumps(r3_hover.json()["result"]), r3_hover.text
+            r3_diag = await post_query(client, url_a, base_a, "diagnostics", [doc_main_a], 4)
+            assert r3_diag.status_code == 200 and r3_diag.json()["result"] == [], r3_diag.text
+
+            # 3. External disk change (bool) + workspace notification without editing main.
+            dep_a.write_text("exported: bool = True\n", encoding="utf-8")
+            await editor_language_servers.notify_file_changes(proj_a, dep_a, "modified")
+            r4_hover = await post_query(client, url_a, base_a, "hover", [doc_main_a], 5, line=1, character=14)
+            assert r4_hover.status_code == 200 and "bool" in json.dumps(r4_hover.json()["result"]), r4_hover.text
+
+            # 4. Close -> reopen with new document_id + model_version=1 + list[int] on line 3 while main stays unchanged.
+            dep_a_reopen = document(dep_a, "dep-a-2", "\n\n\nexported: list[int] = [1]\n", version=1)
+            r5_hover1 = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_reopen], 6, line=1, character=14)
+            assert r5_hover1.status_code == 200 and "list[int]" in json.dumps(r5_hover1.json()["result"]), r5_hover1.text
+
+            r5_def = await post_query(client, url_a, base_a, "definition", [doc_main_a, dep_a_reopen], 7, line=1, character=14)
+            assert r5_def.status_code == 200, r5_def.text
+            def_locs = r5_def.json()["result"]
+            assert any(loc["uri"].endswith("/proj_a/dep.py") and loc["range"]["start"]["line"] == 3 for loc in def_locs), def_locs
+
+            r5_hover2 = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_reopen], 8, line=1, character=14)
+            assert r5_hover2.status_code == 200 and "list[int]" in json.dumps(r5_hover2.json()["result"]), r5_hover2.text
+
+            r5_diag = await post_query(client, url_a, base_a, "diagnostics", [doc_main_a, dep_a_reopen], 9)
+            assert r5_diag.status_code == 200 and any(
+                item.get("code") == "reportAssignmentType" and "list[int]" in item.get("message", "")
+                for item in r5_diag.json()["result"]
+            ), r5_diag.text
+
+            r5_hover3 = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_reopen], 10, line=1, character=14)
+            assert r5_hover3.status_code == 200 and "list[int]" in json.dumps(r5_hover3.json()["result"]), r5_hover3.text
+
+            # 5. Stale revision, closed dep-a-1, and stale model_version continue returning 409.
+            stale_rev = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_reopen], 5, line=1, character=14)
+            assert stale_rev.status_code == 409
+            closed_dep = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_v1], 11, line=1, character=14)
+            assert closed_dep.status_code == 409
+            dep_a_reopen_v2 = document(dep_a, "dep-a-2", "\n\n\nexported: list[int] = [2]\n", version=2)
+            r6 = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_reopen_v2], 12, line=1, character=14)
+            assert r6.status_code == 200
+            stale_ver = await post_query(client, url_a, base_a, "hover", [doc_main_a, dep_a_reopen], 13, line=1, character=14)
+            assert stale_ver.status_code == 409
+
+            # 6. Project B with identically named module stays isolated on float; A's disk stays bool.
+            r_b = await post_query(client, url_b, base_b, "hover", [doc_main_b], 1, line=1, character=8)
+            assert r_b.status_code == 200 and "float" in json.dumps(r_b.json()["result"]), r_b.text
+            assert dep_a.read_text(encoding="utf-8") == "exported: bool = True\n"
+
+            native_processes = [c._process for c in editor_language_servers.clients.values()]
+            rel_a = await client.post("/api/workspace/language/lifecycle", json={**base_a, "action": "release"}, headers=headers)
+            rel_b = await client.post("/api/workspace/language/lifecycle", json={**base_b, "action": "release"}, headers=headers)
+            assert rel_a.status_code == 200 and rel_b.status_code == 200
+            assert all(proc.returncode == 0 for proc in native_processes)
+            assert not editor_language_servers.clients
+        finally:
+            await editor_language_servers.shutdown()

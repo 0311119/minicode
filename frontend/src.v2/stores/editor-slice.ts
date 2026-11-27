@@ -369,13 +369,22 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         persistEditorTabs(loadedTabs, s.workingDirectory);
         return { editorTabs: loadedTabs };
       }),
-    markTabSaved: (path, savedContent, contentHash, sizeBytes, workspaceRoot = get().workingDirectory) =>
+    markTabSaved: (path, savedContent, contentHash, sizeBytes, workspaceRoot = get().workingDirectory, workspaceOwner) =>
       updateWorkspace(workspaceRoot, (s) => {
         const normalizedPath = normalizeEditorPath(path, workspaceRoot);
         return {
           editorTabs: s.editorTabs.map((tab) =>
             editorPathsEqual(tab.path, normalizedPath, workspaceRoot)
-              ? { ...tab, original: savedContent, contentHash, sizeBytes, externalChanged: false, error: null, draftRestored: false }
+              ? {
+                  ...tab,
+                  original: savedContent,
+                  contentHash,
+                  sizeBytes,
+                  externalChanged: false,
+                  error: null,
+                  draftRestored: false,
+                  ...(workspaceOwner ? { workspaceOwner } : {}),
+                }
               : tab,
           ),
         };
@@ -391,5 +400,32 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           }),
         };
       }),
+    rebindEditorTabOwners: (workspaceRoot, owner) => {
+      if (!owner.session_id || !owner.conversation_id) return;
+      updateWorkspace(workspaceRoot, (s) => {
+        let changed = false;
+        const nextTabs = s.editorTabs.map((tab) => {
+          if (tab.loading || !tab.workspaceOwner || tab.workspaceOwner.conversation_id === "") {
+            return tab;
+          }
+          if (
+            tab.workspaceOwner.session_id === owner.session_id
+            && tab.workspaceOwner.conversation_id === owner.conversation_id
+          ) {
+            return tab;
+          }
+          changed = true;
+          return {
+            ...tab,
+            workspaceOwner: {
+              ...tab.workspaceOwner,
+              session_id: owner.session_id,
+              conversation_id: owner.conversation_id,
+            },
+          };
+        });
+        return changed ? { editorTabs: nextTabs } : {};
+      });
+    },
   };
 };

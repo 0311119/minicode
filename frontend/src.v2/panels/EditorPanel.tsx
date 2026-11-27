@@ -2,14 +2,16 @@ import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { lazy, Suspense } from "react";
 import type { EditorProps as MonacoEditorProps } from "@monaco-editor/react";
-import { ArrowLeft, ArrowRight, Braces, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, RefreshCw, Sparkles, X } from "../lib/icons";
+import { ArrowLeft, ArrowRight, Braces, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, MoreHorizontal, RefreshCw, Sparkles, X } from "../lib/icons";
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
 import type { EditorOpenRequest, EditorTab } from "../stores/types";
 import { editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, loadEditorViewState, persistEditorViewState, programmaticScrollBehavior, restoreWorkspaceEditorDrafts, mergeRestoredEditorTabs } from "../stores/shared-helpers";
 import { workspaceRawResourceUrlWithToken } from "../protocol/api";
-import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
+import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner, workspaceViewRoot, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
+import { capabilityFeatureEnabled } from "../protocol/capabilities";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import {
   compareWriteWorkspaceFile,
   readWorkspaceFile,
@@ -368,6 +370,29 @@ const reactNodeText = (node: React.ReactNode): string => {
   return "";
 };
 
+const isOwnerOrPermissionWorkspaceError = (message: string): boolean =>
+  /stale|not connected|not available|not trusted|permission|forbidden|required for executor|owner/i.test(message);
+
+const resolveEditorWorkspaceOwner = (
+  tabOwner: WorkspaceRequestOwner | undefined,
+  path: string,
+  workspaceRoot: string,
+): WorkspaceRequestOwner | undefined => {
+  const registeredOwner = registeredSettingsEditorOwner(path, workspaceRoot);
+  if (registeredOwner) return registeredOwner;
+  if (!tabOwner || tabOwner.conversation_id === "") return tabOwner;
+  const currentOwner = workspaceRequestOwner();
+  if (!currentOwner || !workspaceRootsEqual(workspaceViewRoot(), workspaceRoot)) return tabOwner;
+  const conversation = useAppStore.getState().conversations.find((item) => item.id === currentOwner.conversation_id);
+  const convRoot = conversation?.executionCwd || conversation?.worktreePath || conversation?.workspaceRoot;
+  if (convRoot && !workspaceRootsEqual(convRoot, workspaceRoot)) return tabOwner;
+  return {
+    ...tabOwner,
+    session_id: currentOwner.session_id,
+    conversation_id: currentOwner.conversation_id,
+  };
+};
+
 const readFileSnapshot = async (path: string, workingDirectory: string, owner?: WorkspaceRequestOwner): Promise<FileSnapshot | null> => {
   if (!isEditablePath(path)) return null;
   const registeredOwner = registeredSettingsEditorOwner(path, workingDirectory);
@@ -437,6 +462,65 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const markTabLoaded = useAppStore((s) => s.markTabLoaded);
   const markTabSaved = useAppStore((s) => s.markTabSaved);
   const markTabExternalChanged = useAppStore((s) => s.markTabExternalChanged);
+  const rebindEditorTabOwners = useAppStore((s) => s.rebindEditorTabOwners);
+  const shortcutBindings = useAppStore((s) => s.shortcutBindings);
+  const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
+  const quickOpenShortcut = capabilityFeatureEnabled(runtimeCapabilities, "global_search", true)
+    ? formatShortcutForDisplay((shortcutBindings.globalSearch ?? []).filter(Boolean))
+    : "";
+
+  const statusOverflowId = useId();
+  const statusWrapRef = useRef<HTMLDivElement>(null);
+  const statusBarRef = useRef<HTMLDivElement>(null);
+  const statusOverflowBtnRef = useRef<HTMLButtonElement>(null);
+  const [statusBarWidth, setStatusBarWidth] = useState(0);
+  const [statusOverflowOpen, setStatusOverflowOpen] = useState(false);
+  const compactStatus = statusBarWidth > 0 && statusBarWidth < 460;
+  useEffect(() => {
+    if (!compactStatus) setStatusOverflowOpen(false);
+  }, [compactStatus]);
+  useEffect(() => {
+    const el = statusBarRef.current;
+    if (!el) return;
+    const measure = () => setStatusBarWidth(el.clientWidth || Math.round(el.getBoundingClientRect().width));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [editorExplorerOpen, activeTabPath]);
+  useEffect(() => {
+    if (!statusOverflowOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && (statusWrapRef.current?.contains(target) || target.closest(".mc-select-menu, [role='listbox'], [role='menu']"))) return;
+      setStatusOverflowOpen(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setStatusOverflowOpen(false);
+      queueMicrotask(() => statusOverflowBtnRef.current?.focus({ preventScroll: true }));
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [statusOverflowOpen]);
+  useEffect(() => {
+    const currentOwner = workspaceRequestOwner();
+    if (!currentOwner || !workspaceRootsEqual(workspaceViewRoot(), workingDirectory)) return;
+    const conv = useAppStore.getState().conversations.find((item) => item.id === currentOwner.conversation_id);
+    const convRoot = conv?.executionCwd || conv?.worktreePath || conv?.workspaceRoot;
+    if (convRoot && !workspaceRootsEqual(convRoot, workingDirectory)) return;
+    if (!tabs.some((tab) => !tab.loading && tab.workspaceOwner && tab.workspaceOwner.conversation_id !== ""
+      && (tab.workspaceOwner.session_id !== currentOwner.session_id || tab.workspaceOwner.conversation_id !== currentOwner.conversation_id))) {
+      return;
+    }
+    rebindEditorTabOwners(workingDirectory, currentOwner);
+  }, [conversationId, workingDirectory, tabs, rebindEditorTabOwners]);
 
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const navigation = useMemo(() => new EditorNavigation(), [workingDirectory]);
@@ -696,7 +780,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       return;
     }
     try {
-      const snapshot = await readFileSnapshot(path, directory, tab.workspaceOwner);
+      const requestOwner = resolveEditorWorkspaceOwner(tab.workspaceOwner, path, directory);
+      const snapshot = await readFileSnapshot(path, directory, requestOwner);
       if (snapshot != null) {
         commit(() => applyFileSnapshot(path, snapshot));
       } else {
@@ -822,7 +907,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         }
         // Both single-file and project saves share the backend's guarded mutation
         // queue and acknowledge the exact submitted buffer, preserving newer edits.
-        const result = await compareWriteWorkspaceFile(savePath, expectedHash, saveContent, saveWorkspace, registeredSettingsEditorOwner(savePath, saveWorkspace) ?? tab.workspaceOwner);
+        const saveOwner = resolveEditorWorkspaceOwner(tab.workspaceOwner, savePath, saveWorkspace);
+        const result = await compareWriteWorkspaceFile(savePath, expectedHash, saveContent, saveWorkspace, saveOwner);
         const state = useAppStore.getState();
         const workspace = workspaceRootsEqual(state.workingDirectory, saveWorkspace)
           ? state : editorStateForWorkspace(saveWorkspace);
@@ -833,7 +919,14 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         const saveIsVisible = workspaceRootsEqual(state.workingDirectory, saveWorkspace)
           && editorPathsEqual(state.activeTabPath, currentPath, saveWorkspace);
         if (result.ok) {
-          markTabSaved(currentPath, saveContent, result.file.content_hash, result.file.size_bytes ?? result.file.size, saveWorkspace);
+          markTabSaved(
+            currentPath,
+            saveContent,
+            result.file.content_hash,
+            result.file.size_bytes ?? result.file.size,
+            saveWorkspace,
+            registeredSettingsEditorOwner(currentPath, saveWorkspace) ?? workspaceFileOwner(result.file),
+          );
           if (currentTab.externalChanged && workspaceRootsEqual(state.workingDirectory, saveWorkspace)) {
             void reloadFileFromDisk(currentPath, { silent: true, preserveEdits: true });
           }
@@ -966,7 +1059,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       );
     };
     try {
-      const snapshot = await readFileSnapshot(path, directory, tabAtRequest.workspaceOwner);
+      const requestOwner = resolveEditorWorkspaceOwner(tabAtRequest.workspaceOwner, path, directory);
+      const snapshot = await readFileSnapshot(path, directory, requestOwner);
       if (snapshot == null) throw new Error(tr("无法读取 {v0}", { v0: path }));
       if (!canCommit()) return;
       const currentTab = useAppStore.getState().editorTabs.find((tab) => editorPathsEqual(tab.path, path, directory))!;
@@ -982,7 +1076,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       const currentTab = useAppStore.getState().editorTabs.find((tab) => editorPathsEqual(tab.path, path, directory))!;
       if (isLargeFileError(message) && (!preserveEdits || currentTab.content === currentTab.original)) {
         markTabLoaded(path, "", null, undefined, { largeFile: true, loadWarning: message });
-      } else {
+      } else if (!isOwnerOrPermissionWorkspaceError(message)) {
         markTabExternalChanged(path);
       }
       if (!silent) pushToast(message || tr("无法重新加载 {v0}。", { v0: basename(path) }), "error", 3500);
@@ -1593,73 +1687,111 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             <span className="editor-empty-file-icon" aria-hidden="true"><FileCode2 size={28} strokeWidth={1.8} className="editor-empty-file-icon-svg" /></span>
             <div className="font-semibold" style={{ color: "var(--text-secondary)" }}>{tr("未打开文件")}</div>
             <div className="max-w-[420px] text-center">
-              {tr("从项目文件中选择文件，或按 Ctrl+P 快速打开。")}</div>
+              {quickOpenShortcut
+                ? tr("从项目文件中选择文件，或按 {v0} 快速打开。", { v0: quickOpenShortcut })
+                : tr("从项目文件中选择文件。")}</div>
           </div>
         )}
       </div>
 
-      <div title={activeTabPath ?? ""} className="mc-editor-status">
-        <span className="mc-editor-status-file" data-dirty={dirty || undefined}>
-          {activeTabPath ? basename(activeTabPath) : tr("未打开文件")}{dirty ? tr(" · 已修改") : ""}
-        </span>
-        {activeTab?.sizeBytes != null && <span className="mc-editor-status-size">{formatBytes(activeTab.sizeBytes)}</span>}
-        {activeTab?.draftRestored && <span title={activeTab.loadWarning || tr("未保存正文已从本机草稿恢复")}>{tr("已恢复草稿")}</span>}
-        {activeTab?.readOnly && (
-          <span className="inline-flex items-center gap-1" title={tr("MiniCode 生成的只读工具结果")}>
-            <LockKeyhole size={14} /> {tr("只读")}</span>
-        )}
-        {activeTab && canAskAboutSelection && !canRenderMarkdown ? (
-          <SelectMenu
-            className="mc-editor-language-select"
-            ariaLabel={tr("文件语言")}
-            title={tr("更改文件语言模式；纯文本不会显示语法颜色")}
-            align="end"
-            value={activeTab.language ?? "auto"}
-            onValueChange={(value) => useAppStore.getState().setEditorTabLanguage(activeTab.path, value === "auto" ? undefined : value)}
-          >
-            <option value="auto">{tr("自动 ·") + " "}{editorLanguageName(guessLanguage(activeTab.path), tr)}</option>
-            {editorLanguages.map(([id, name]) => <option key={id} value={id}>{id === "plaintext" ? tr("纯文本") : name}</option>)}
-          </SelectMenu>
-        ) : <span>{editorLanguageName(language, tr)}</span>}
-        {activeTab && !canRenderMarkdown && !isImagePath(activeTab.path) && !isPdfPath(activeTab.path) && !activeTab.readOnly && !activeTab.largeFile && <button
-          type="button" className="mc-editor-prediction-status" data-error={Boolean(predictionUsage.lastError)}
-          aria-label={preferences.aiEnabled ? tr("触发代码预测") : tr("开启代码预测")}
-          title={predictionUsage.lastError || tr("暂停输入自动预测。Alt + \\ 手动触发，Tab 接受，Esc 取消。")}
-          disabled={!predictionReady || predictionUsage.pending}
-          onClick={() => {
-            const target = editorRef.current as unknown as import("monaco-editor").editor.IStandaloneCodeEditor;
-            target.focus();
-            void target.getAction("minicode.predict")!.run();
-          }}><Sparkles size={12} /><span>{predictionUsage.pending ? tr("正在预测…") : predictionUsage.lastError ? tr("预测失败 · 重试") : preferences.aiEnabled ? tr("代码预测") : tr("开启预测")}</span></button>}
-        {activeGitChange?.patch && (
-          <button
-            type="button"
-            onClick={openActiveFileDiff}
-            className="mc-editor-status-diff"
-          >
-            <GitCompare size={14} />
-            Diff
-            <span style={{ color: "var(--diff-added-foreground)" }}>+{activeGitChange.additions}</span>
-            <span style={{ color: "var(--diff-removed-foreground)" }}>-{activeGitChange.deletions}</span>
-          </button>
-        )}
-        {saveStatus === "saved" && <span style={{ color: "var(--state-success)" }}>{tr("已保存")}</span>}
-        {saveStatus === "error" && <span style={{ color: "var(--state-danger)" }}>{tr("保存失败")}</span>}
-        {showEditorToolbar && projectIndex.status.phase !== "idle" && <button
-          type="button"
-          className="mc-editor-index-status"
-          data-phase={projectIndex.status.phase}
-          onClick={projectIndex.refresh}
-          disabled={projectIndex.status.phase === "loading"}
-          title={projectIndex.status.issues.length
-            ? projectIndex.status.issues.map((issue) => `${issue.path}: ${issue.message}`).join("\n")
-            : tr("TS/JS 项目索引，编辑缓冲区优先；点击重新索引项目与依赖类型")}
-        >{projectIndex.status.phase === "loading" ? tr("正在索引…")
-          : projectIndex.status.phase === "error" ? tr("索引失败 · 重试")
-          : projectIndex.status.phase === "partial" ? tr("索引有缺项 · {v0}", { v0: projectIndex.status.issues.length })
-          : tr("项目索引 · {v0} 个源码", { v0: projectIndex.status.sourceCount })}</button>}
-        {showEditorToolbar && <span>{tr("第 {v0} 行，第 {v1} 列", { v0: cursor.line, v1: cursor.column })}</span>}
-      </div>
+      {(() => {
+        const secondaryStatus = (
+          <>
+            {activeTab?.sizeBytes != null && <span className="mc-editor-status-size">{formatBytes(activeTab.sizeBytes)}</span>}
+            {activeTab?.draftRestored && <span title={activeTab.loadWarning || tr("未保存正文已从本机草稿恢复")}>{tr("已恢复草稿")}</span>}
+            {activeTab?.readOnly && (
+              <span className="inline-flex items-center gap-1" title={tr("MiniCode 生成的只读工具结果")}>
+                <LockKeyhole size={14} /> {tr("只读")}</span>
+            )}
+            {activeTab && canAskAboutSelection && !canRenderMarkdown ? (
+              <SelectMenu
+                className="mc-editor-language-select"
+                ariaLabel={tr("文件语言")}
+                title={tr("更改文件语言模式；纯文本不会显示语法颜色")}
+                align="end"
+                value={activeTab.language ?? "auto"}
+                onValueChange={(value) => useAppStore.getState().setEditorTabLanguage(activeTab.path, value === "auto" ? undefined : value)}
+              >
+                <option value="auto">{tr("自动 ·") + " "}{editorLanguageName(guessLanguage(activeTab.path), tr)}</option>
+                {editorLanguages.map(([id, name]) => <option key={id} value={id}>{id === "plaintext" ? tr("纯文本") : name}</option>)}
+              </SelectMenu>
+            ) : <span>{editorLanguageName(language, tr)}</span>}
+            {activeTab && !canRenderMarkdown && !isImagePath(activeTab.path) && !isPdfPath(activeTab.path) && !activeTab.readOnly && !activeTab.largeFile && <button
+              type="button" className="mc-editor-prediction-status" data-error={Boolean(predictionUsage.lastError)}
+              aria-label={preferences.aiEnabled ? tr("触发代码预测") : tr("开启代码预测")}
+              title={predictionUsage.lastError || tr("暂停输入自动预测。Alt + \\ 手动触发，Tab 接受，Esc 取消。")}
+              disabled={!predictionReady || predictionUsage.pending}
+              onClick={() => {
+                const target = editorRef.current as unknown as import("monaco-editor").editor.IStandaloneCodeEditor;
+                target.focus();
+                void target.getAction("minicode.predict")!.run();
+              }}><Sparkles size={12} /><span>{predictionUsage.pending ? tr("正在预测…") : predictionUsage.lastError ? tr("预测失败 · 重试") : preferences.aiEnabled ? tr("代码预测") : tr("开启预测")}</span></button>}
+            {activeGitChange?.patch && (
+              <button
+                type="button"
+                onClick={openActiveFileDiff}
+                className="mc-editor-status-diff"
+              >
+                <GitCompare size={14} />
+                Diff
+                <span style={{ color: "var(--diff-added-foreground)" }}>+{activeGitChange.additions}</span>
+                <span style={{ color: "var(--diff-removed-foreground)" }}>-{activeGitChange.deletions}</span>
+              </button>
+            )}
+            {showEditorToolbar && projectIndex.status.phase !== "idle" && <button
+              type="button"
+              className="mc-editor-index-status"
+              data-phase={projectIndex.status.phase}
+              onClick={projectIndex.refresh}
+              disabled={projectIndex.status.phase === "loading"}
+              title={projectIndex.status.issues.length
+                ? projectIndex.status.issues.map((issue) => `${issue.path}: ${issue.message}`).join("\n")
+                : tr("TS/JS 项目索引，编辑缓冲区优先；点击重新索引项目与依赖类型")}
+            >{projectIndex.status.phase === "loading" ? tr("正在索引…")
+              : projectIndex.status.phase === "error" ? tr("索引失败 · 重试")
+              : projectIndex.status.phase === "partial" ? tr("索引有缺项 · {v0}", { v0: projectIndex.status.issues.length })
+              : tr("项目索引 · {v0} 个源码", { v0: projectIndex.status.sourceCount })}</button>}
+          </>
+        );
+        return (
+          <div ref={statusWrapRef} className="mc-editor-status-wrap">
+            {compactStatus && statusOverflowOpen && (
+              <div
+                id={statusOverflowId}
+                role="dialog"
+                aria-label={tr("编辑器状态选项")}
+                className="mc-editor-status-overflow-popover"
+              >
+                {secondaryStatus}
+              </div>
+            )}
+            <div ref={statusBarRef} title={activeTabPath ?? ""} className="mc-editor-status">
+              <span className="mc-editor-status-file" data-dirty={dirty || undefined}>
+                {activeTabPath ? basename(activeTabPath) : tr("未打开文件")}{dirty ? tr(" · 已修改") : ""}
+              </span>
+              {!compactStatus && secondaryStatus}
+              {saveStatus === "saved" && <span className="mc-editor-status-save" style={{ color: "var(--state-success)" }}>{tr("已保存")}</span>}
+              {saveStatus === "error" && <span className="mc-editor-status-save" style={{ color: "var(--state-danger)" }}>{tr("保存失败")}</span>}
+              {compactStatus && (
+                <button
+                  ref={statusOverflowBtnRef}
+                  type="button"
+                  className="mc-editor-status-more"
+                  aria-label={tr("更多编辑器状态选项")}
+                  title={tr("更多编辑器状态选项")}
+                  aria-haspopup="dialog"
+                  aria-expanded={statusOverflowOpen}
+                  aria-controls={statusOverflowOpen ? statusOverflowId : undefined}
+                  onClick={() => setStatusOverflowOpen((open) => !open)}
+                >
+                  <MoreHorizontal size={14} aria-hidden="true" />
+                </button>
+              )}
+              {showEditorToolbar && <span className="mc-editor-status-cursor">{tr("第 {v0} 行，第 {v1} 列", { v0: cursor.line, v1: cursor.column })}</span>}
+            </div>
+          </div>
+        );
+      })()}
         </div>
       </div>
 

@@ -1548,6 +1548,14 @@ class SessionLifecycle:
                 log_context="file.changed",
             )
 
+            from backend.lsp.editor import editor_language_servers
+
+            await editor_language_servers.notify_file_changes(
+                owner_workspace_root,
+                path,
+                event_type,
+            )
+
             from backend.preview.launcher import running_preview_processes
 
             active_previews = running_preview_processes(

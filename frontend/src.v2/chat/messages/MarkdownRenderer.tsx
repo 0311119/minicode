@@ -2946,9 +2946,12 @@ function MarkdownTablePreview({ children, triggerRef, onClose }: {
   const dialogRef = useFocusTrap(true, triggerRef);
   useEscapeKey(onClose, true, dialogRef);
   return createPortal(<div ref={dialogRef} role="dialog" aria-modal="true" aria-label={labels.preview}
-    className="mc-image-view-dialog" tabIndex={-1} data-markdown-copy="exclude"
-    data-windows-electron={layout.windowsElectron || undefined} style={{ "--codex-window-zoom": layout.windowZoom } as React.CSSProperties}>
-    <div className="mc-image-view-dialog-frame" data-right-window-controls={layout.rightWindowControls || undefined}>
+    className="mc-image-view-dialog" tabIndex={-1} data-presentation="classic" data-markdown-copy="exclude"
+    data-windows-electron={layout.windowsElectron || undefined} style={{ "--codex-window-zoom": layout.windowZoom } as React.CSSProperties}
+    onClick={event => event.stopPropagation()} onAuxClick={event => event.stopPropagation()}
+    onPointerDown={event => { if (event.target === event.currentTarget) { event.preventDefault(); onClose(); } }}>
+    <div className="mc-image-view-dialog-frame" data-right-window-controls={layout.rightWindowControls || undefined}
+      onPointerDown={event => { if (event.target === event.currentTarget) { event.preventDefault(); onClose(); } }}>
       <div className="mc-image-view-dialog-actions">
         <button type="button" className="mc-image-view-dialog-control" aria-label={labels.close}
           onPointerDown={event => { event.preventDefault(); event.stopPropagation(); }}

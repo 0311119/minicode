@@ -1980,6 +1980,71 @@ describe("MarkdownRenderer", () => {
     } finally { widths.mockRestore(); client.mockRestore(); }
   });
 
+  it("FE-MARKDOWN-TABLE-PREVIEW-BACKDROP-CLOSE: closes classic table preview on backdrop pointerdown while keeping content interactions and streaming open", async () => {
+    const initial = "| Name | Link |\n| --- | --- |\n| alpha | [Docs](https://docs.example.test) |";
+    const updated = `${initial}\n| beta | [Guide](https://guide.example.test) |`;
+    const outerClick = vi.fn();
+    const view = render(
+      <div onClick={outerClick}>
+        <MarkdownRenderer content={initial} allowWideBlocks isStreaming />
+      </div>,
+    );
+    const expand = screen.getByRole("button", { name: "展开表格" });
+    expand.focus();
+    fireEvent.click(expand);
+    outerClick.mockClear();
+
+    const dialog = () => screen.getByRole("dialog", { name: "表格预览" });
+    expect(dialog().getAttribute("data-presentation")).toBe("classic");
+    const closeBtn = within(dialog()).getByRole("button", { name: "关闭表格预览" });
+    await waitFor(() => expect(document.activeElement).toBe(closeBtn));
+
+    // Interacting with inner preview surfaces, cells, or links must never trigger backdrop close.
+    for (const target of [
+      dialog().querySelector(".md-table-preview")!,
+      dialog().querySelector(".md-table-preview-scroller")!,
+      within(dialog()).getByText("alpha"),
+      within(dialog()).getByRole("link", { name: "Docs" }),
+    ]) {
+      fireEvent.pointerDown(target);
+      fireEvent.click(target);
+      expect(screen.getByRole("dialog", { name: "表格预览" })).toBeTruthy();
+    }
+    expect(outerClick).not.toHaveBeenCalled();
+
+    // Streaming table row additions preserve the open preview dialog.
+    view.rerender(
+      <div onClick={outerClick}>
+        <MarkdownRenderer content={updated} allowWideBlocks isStreaming={false} />
+      </div>,
+    );
+    expect(within(dialog()).getByText("beta")).toBeTruthy();
+
+    // Classic frame backdrop pointerdown closes and returns focus to the trigger.
+    const frame = dialog().querySelector(".mc-image-view-dialog-frame")!;
+    fireEvent.pointerDown(frame);
+    expect(screen.queryByRole("dialog", { name: "表格预览" })).toBeNull();
+    expect(document.activeElement).toBe(expand);
+
+    // Outer dialog backdrop pointerdown closes as well, and Escape / close button keep working.
+    fireEvent.click(expand);
+    fireEvent.pointerDown(dialog());
+    expect(screen.queryByRole("dialog", { name: "表格预览" })).toBeNull();
+    expect(document.activeElement).toBe(expand);
+
+    fireEvent.click(expand);
+    await waitFor(() => expect(document.activeElement).toBe(within(dialog()).getByRole("button", { name: "关闭表格预览" })));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "表格预览" })).toBeNull();
+    expect(document.activeElement).toBe(expand);
+
+    fireEvent.click(expand);
+    fireEvent.click(within(dialog()).getByRole("button", { name: "关闭表格预览" }));
+    expect(screen.queryByRole("dialog", { name: "表格预览" })).toBeNull();
+    expect(document.activeElement).toBe(expand);
+    view.unmount();
+  });
+
   it.each(["- > ", "1. > ", "> - "])("copies a table within alternating list/quote containers %j", async prefix => {
     const source = "| A | B |\n| --- | --- |\n| x | y |";
     const continuation = prefix.replace(/(?:[-+*]|\d+[.)]) /g, marker => " ".repeat(marker.length));

@@ -2486,8 +2486,9 @@ export interface EditorSlice {
     contentHash?: string,
     meta?: Pick<EditorTab, "largeFile" | "loadWarning" | "sizeBytes" | "readOnly" | "workspaceOwner">,
   ) => void;
-  markTabSaved: (path: string, savedContent: string, contentHash?: string, sizeBytes?: number, workspaceRoot?: string) => void;
+  markTabSaved: (path: string, savedContent: string, contentHash?: string, sizeBytes?: number, workspaceRoot?: string, workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner) => void;
   markTabExternalChanged: (path: string, options?: { workspaceRoot?: string; changed?: boolean }) => void;
+  rebindEditorTabOwners: (workspaceRoot: string, owner: Pick<import("../protocol/workspace-owner").WorkspaceRequestOwner, "session_id" | "conversation_id">) => void;
 }
 
 // ── Combined Store ────────────────────────────────────────────────
