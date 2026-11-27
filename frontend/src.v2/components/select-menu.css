@@ -77,6 +77,30 @@
 
 .mc-select-option-icon:empty { display: none; }
 
+.mc-select-trigger-loading {
+  display: inline-flex;
+  width: fit-content;
+  height: fit-content;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  contain: layout paint style;
+  animation-play-state: var(--decorative-animation-play-state, running);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .mc-select-trigger-loading {
+    animation: spin var(--duration-spin, 1s) linear infinite;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html:not([data-reduced-motion="false"]) .mc-select-trigger-loading {
+    animation: none;
+  }
+}
+
 .mc-select-option-icon > img,
 .mc-select-option-icon > svg {
   flex-shrink: 0;

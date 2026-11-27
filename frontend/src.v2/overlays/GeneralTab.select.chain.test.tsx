@@ -7,7 +7,7 @@ import { NotificationsTab } from "./NotificationsTab";
 import { useAppStore } from "../stores";
 import type { DesktopPreferences, DesktopPreferenceTargets } from "../desktop/runtime";
 
-const native = vi.hoisted(() => ({ preferences: null as DesktopPreferences | null, targets: null as DesktopPreferenceTargets | null, update: vi.fn(), openExternal: vi.fn(),
+const native = vi.hoisted(() => ({ preferences: null as DesktopPreferences | null, targets: null as DesktopPreferenceTargets | null, pendingKeys: new Set<string>(), update: vi.fn(), openExternal: vi.fn(),
   pickNotificationSound: vi.fn(), importNotificationSound: vi.fn(), previewNotificationSound: vi.fn(), getStartupStatus: vi.fn(), openStartupSettings: vi.fn() }));
 const pluginsFeature = vi.hoisted(() => ({ state: { enabled: true, locked: false, error: "" }, set: vi.fn() }));
 vi.mock("../hooks/usePluginsFeature", () => ({ usePluginsFeature: () => pluginsFeature.state, setPluginsFeatureEnabled: pluginsFeature.set }));
@@ -40,6 +40,7 @@ beforeEach(() => {
     showFullUrl: false, annotationScreenshotsMode: "always", dockIconPreference: "app-default", useFontSmoothing: true,
   };
   native.update.mockReset();
+  native.pendingKeys = new Set();
   native.openExternal.mockReset();
   native.pickNotificationSound.mockReset();
   native.importNotificationSound.mockReset();
@@ -323,4 +324,15 @@ it("hides Full access immediately without a confirmation or changing the mandato
   fireEvent.click(screen.getByRole("switch", { name: "完整访问权限" }));
   expect(native.update).toHaveBeenCalledExactlyOnceWith({ showFullAccess: false });
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("shows loading state and disables the notification sound menu when notificationSound is pending", () => {
+  native.pendingKeys = new Set(["notificationSound"]);
+  render(<NotificationsTab active />);
+  const trigger = screen.getByRole("button", { name: "通知提示音，当前：默认" }) as HTMLButtonElement;
+  expect(trigger.disabled).toBe(true);
+  expect(trigger.getAttribute("aria-busy")).toBe("true");
+  expect(trigger.querySelector("[data-loading-indicator] svg")).toBeTruthy();
+  fireEvent.click(trigger);
+  expect(screen.queryByRole("listbox", { name: "通知提示音" })).toBeNull();
 });

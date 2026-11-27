@@ -2,28 +2,61 @@ import { useSyncExternalStore } from "react";
 import { desktop, type DesktopPreferences, type DesktopPreferencesPatch, type MiniCodeDesktop } from "../desktop/runtime";
 import { pushToast } from "../overlays/ToastContainer";
 
-const EMPTY_PENDING_KEYS: ReadonlySet<keyof DesktopPreferencesPatch> = new Set();
+type PreferenceKey = keyof DesktopPreferencesPatch;
+type OptimisticWrite = {
+  key: PreferenceKey;
+  seq: number;
+  previousValue: unknown;
+  optimisticValue: unknown;
+  previousWrite?: OptimisticWrite;
+  status: "pending" | "saved" | "failed";
+};
+
+const EMPTY_PENDING_KEYS: ReadonlySet<PreferenceKey> = new Set();
+const OPTIMISTIC_PREFERENCE_KEYS: ReadonlySet<PreferenceKey> = new Set([
+  "turnCompletionNotifications",
+  "permissionNotifications",
+  "questionNotifications",
+]);
 
 type Snapshot = {
   preferences: DesktopPreferences | null;
   error: string;
-  pendingKeys: ReadonlySet<keyof DesktopPreferencesPatch>;
+  pendingKeys: ReadonlySet<PreferenceKey>;
 };
-export type DesktopPreferenceUpdateOptions = { silent?: boolean; rethrow?: boolean };
+export type DesktopPreferenceUpdateOptions = { silent?: boolean; rethrow?: boolean; optimistic?: boolean };
 
 function createPreferencesOwner(api: MiniCodeDesktop) {
+  let committed: DesktopPreferences | null = null;
   let snapshot: Snapshot = { preferences: null, error: "", pendingKeys: EMPTY_PENDING_KEYS };
   let revision = 0;
   let stop: (() => void) | undefined;
   let reading: Promise<DesktopPreferences> | undefined;
+  let writeSeq = 0;
   const listeners = new Set<() => void>();
-  const pendingCounts = new Map<keyof DesktopPreferencesPatch, number>();
-  const pendingKeySet = (): ReadonlySet<keyof DesktopPreferencesPatch> =>
+  const pendingCounts = new Map<PreferenceKey, number>();
+  const latestWrites = new Map<PreferenceKey, OptimisticWrite>();
+  const committedSeq = new Map<PreferenceKey, number>();
+  const pendingKeySet = (): ReadonlySet<PreferenceKey> =>
     pendingCounts.size > 0 ? new Set(pendingCounts.keys()) : EMPTY_PENDING_KEYS;
+  const projectPreferences = (): DesktopPreferences | null => {
+    if (!committed) return null;
+    let projected: DesktopPreferences | null = null;
+    for (const [key, write] of latestWrites) {
+      if (write.status !== "pending") continue;
+      if (!projected) projected = { ...committed };
+      (projected as unknown as Record<string, unknown>)[key] = write.optimisticValue;
+    }
+    return projected ?? committed;
+  };
   const publish = (next: Snapshot) => { snapshot = next; for (const listener of listeners) listener(); };
+  const publishCurrent = (error = "") => {
+    publish({ preferences: projectPreferences(), error, pendingKeys: pendingKeySet() });
+  };
   const receive = (preferences: DesktopPreferences) => {
     revision++;
-    publish({ preferences, error: "", pendingKeys: pendingKeySet() });
+    committed = preferences;
+    publishCurrent("");
   };
   return {
     getSnapshot: () => snapshot,
@@ -42,18 +75,71 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
       return () => { listeners.delete(listener); if (!listeners.size) { revision++; stop!(); stop = undefined; } };
     },
     async update(patch: DesktopPreferencesPatch, options?: DesktopPreferenceUpdateOptions) {
-      const patchKeys = Object.keys(patch) as Array<keyof DesktopPreferencesPatch>;
+      const patchKeys = Object.keys(patch) as Array<PreferenceKey>;
+      const baseSnapshot = snapshot.preferences ?? committed;
+      const optimisticEntries: OptimisticWrite[] = [];
+      let hasNonOptimisticKey = false;
       for (const key of patchKeys) {
         pendingCounts.set(key, (pendingCounts.get(key) ?? 0) + 1);
+        const useOptimistic = options?.optimistic ?? OPTIMISTIC_PREFERENCE_KEYS.has(key);
+        if (useOptimistic) {
+          const entry: OptimisticWrite = {
+            key,
+            seq: ++writeSeq,
+            previousValue: (baseSnapshot as Record<string, unknown> | null)?.[key],
+            optimisticValue: (patch as Record<string, unknown>)[key],
+            previousWrite: latestWrites.get(key),
+            status: "pending",
+          };
+          latestWrites.set(key, entry);
+          optimisticEntries.push(entry);
+        } else {
+          hasNonOptimisticKey = true;
+        }
       }
       if (patchKeys.length > 0) {
-        publish({ ...snapshot, pendingKeys: pendingKeySet() });
+        publishCurrent("");
       }
       const requested = revision;
       try {
         const preferences = await api.preferences.set(patch);
-        if (revision === requested) receive(preferences);
+        if (hasNonOptimisticKey && revision === requested) {
+          revision++;
+          committed = preferences;
+        }
+        for (const entry of optimisticEntries) {
+          entry.status = "saved";
+          entry.previousWrite = undefined;
+          if (latestWrites.get(entry.key) === entry) {
+            latestWrites.delete(entry.key);
+          }
+          if (entry.seq > (committedSeq.get(entry.key) ?? 0)) {
+            committedSeq.set(entry.key, entry.seq);
+            committed = committed
+              ? { ...committed, [entry.key]: (preferences as unknown as Record<string, unknown>)[entry.key] }
+              : preferences;
+          }
+        }
+        if (hasNonOptimisticKey || optimisticEntries.length > 0) {
+          publishCurrent("");
+        }
       } catch (reason) {
+        for (const entry of optimisticEntries) {
+          entry.status = "failed";
+          if (latestWrites.get(entry.key) !== entry) continue;
+          let fallback = entry.previousWrite;
+          while (fallback?.status === "failed") {
+            fallback = fallback.previousWrite;
+          }
+          if (fallback?.status === "pending") {
+            latestWrites.set(entry.key, fallback);
+          } else {
+            latestWrites.delete(entry.key);
+          }
+        }
+        if (optimisticEntries.length > 0) {
+          publishCurrent("");
+        }
         if (!options?.silent) {
           pushToast(reason instanceof Error ? reason.message : String(reason), "error");
         }
@@ -65,7 +151,7 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
           else pendingCounts.delete(key);
         }
         if (patchKeys.length > 0) {
-          publish({ ...snapshot, pendingKeys: pendingKeySet() });
+          publishCurrent(snapshot.error);
         }
       }
     },

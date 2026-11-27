@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import type { CSSProperties, KeyboardEvent, OptionHTMLAttributes, ReactElement, ReactNode } from "react";
 import { Check, ChevronDown, Search } from "../lib/icons";
 import { MenuControlSourceIcon } from "../lib/menu-control-source-icons";
+import { synchronizeVisibleSpin } from "./loading-animation";
+import { GoalLoadingIcon } from "../composer/goal-source-icons";
 import { usePanelVisible } from "../shell/panelVisibility";
 import { useI18n } from "../i18n";
 import "./select-menu.css";
@@ -37,6 +39,7 @@ type SelectMenuProps = ({
   id?: string;
   title?: string;
   disabled?: boolean;
+  loading?: boolean;
   className?: string;
   style?: CSSProperties;
   menuMaxHeight?: number;
@@ -87,6 +90,21 @@ const optionsFromChildren = (children: ReactNode, group?: string, groupDisabled 
   return options;
 };
 
+function SelectMenuLoadingIndicator() {
+  const element = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => synchronizeVisibleSpin(element.current!), []);
+  return (
+    <span
+      ref={element}
+      className="mc-select-trigger-loading animate-spin"
+      data-loading-indicator=""
+      aria-hidden="true"
+    >
+      <GoalLoadingIcon size={12} />
+    </span>
+  );
+}
+
 export const SelectMenu = (props: SelectMenuProps) => {
   const {
     value,
@@ -102,6 +120,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
     id,
     title,
     disabled = false,
+    loading = false,
     className = "",
     style,
     menuMaxHeight = 280,
@@ -114,6 +133,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
     optionDescriptions,
     search,
   } = props;
+  const effectiveDisabled = disabled || loading;
   const visible = usePanelVisible();
   const { t } = useI18n();
   const [expanded, setOpen] = useState(false);
@@ -145,8 +165,8 @@ export const SelectMenu = (props: SelectMenuProps) => {
   const optionId = (option: SelectOption) => `${menuId}-option-${options.indexOf(option)}`;
 
   useEffect(() => {
-    if (disabled || !visible) setOpen(false);
-  }, [disabled, visible]);
+    if (effectiveDisabled || !visible) setOpen(false);
+  }, [effectiveDisabled, visible]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -248,7 +268,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
   }, [open, options, search, multiple, optionSelector]);
 
   const openMenu = (keyboard = false) => {
-    if (disabled || !visible) return;
+    if (effectiveDisabled || !visible) return;
     openedByKeyboard.current = keyboard;
     typeahead.current = { value: "", time: 0 };
     if (search) setActiveSearchValue(undefined);
@@ -387,7 +407,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
         tabIndex={-1}
         multiple={multiple}
         value={value}
-        disabled={disabled}
+        disabled={effectiveDisabled}
         onChange={(event) => {
           if (props.multiple) {
             const next = Array.from(event.target.selectedOptions, option => option.value);
@@ -411,11 +431,12 @@ export const SelectMenu = (props: SelectMenuProps) => {
           value: (selectedDescription ? `${selectedText || t("未选择")}（${selectedDescription}）` : selectedText) || t("未选择"),
         })}
         aria-describedby={ariaDescribedBy}
+        aria-busy={loading || undefined}
         aria-expanded={open}
         aria-haspopup={search ? "dialog" : multiple ? "menu" : "listbox"}
         aria-controls={open ? menuId : undefined}
         title={title || (selectedDescription ? `${selectedText} (${selectedDescription})` : selectedText) || ariaLabel}
-        disabled={disabled}
+        disabled={effectiveDisabled}
         onPointerDown={event => {
           if (!settingsSelect || event.button !== 0 || event.ctrlKey) return;
           if (open) closeMenu(true);
@@ -425,6 +446,7 @@ export const SelectMenu = (props: SelectMenuProps) => {
         onKeyDown={handleTriggerKeyDown}
       >
         <span className="mc-select-trigger-value">
+          {loading && <SelectMenuLoadingIndicator />}
           {selected && renderOptionIcon && <span className="mc-select-option-icon" aria-hidden="true">{renderOptionIcon(selected.value)}</span>}
           <span className="mc-select-trigger-label">{selectedText || t("请选择")}</span>
           {selectedDescription && <span className="mc-select-trigger-description">{selectedDescription}</span>}

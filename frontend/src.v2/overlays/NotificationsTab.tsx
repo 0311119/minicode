@@ -1,7 +1,7 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { SelectMenu } from "../components/SelectMenu";
-import { desktop, isDesktop } from "../desktop/runtime";
+import { desktop, isDesktop, type NotificationSound } from "../desktop/runtime";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { notificationSoundWav } from "./notificationSoundImport";
 import { pushToast } from "./ToastContainer";
@@ -9,14 +9,53 @@ import { pushToast } from "./ToastContainer";
 export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
   const { t } = useI18n();
   const desktopRuntime = isDesktop();
-  const { preferences, error, update } = useDesktopPreferences();
-  const [soundImporting, setSoundImporting] = useState(false);
+  const { preferences, error, pendingKeys, update } = useDesktopPreferences();
+  const [soundSaving, setSoundSaving] = useState(false);
+  const soundSavingRef = useRef(false);
+  const previewControllerRef = useRef<AbortController | null>(null);
+  const previewInFlightRef = useRef(false);
+  const soundPending = soundSaving || Boolean(pendingKeys?.has("notificationSound"));
+  const soundDisabled = !active || soundPending;
+
+  useEffect(() => () => {
+    previewControllerRef.current?.abort();
+    previewControllerRef.current = null;
+  }, []);
+
+  const startSoundPreview = (sound: NotificationSound, controller: AbortController) => {
+    const api = desktop();
+    if (!api || controller.signal.aborted) return;
+    previewInFlightRef.current = sound !== "none";
+    Promise.resolve(api.preferences.previewNotificationSound(sound)).then(
+      () => {
+        if (previewControllerRef.current === controller) {
+          previewInFlightRef.current = false;
+        }
+      },
+      (reason) => {
+        if (previewControllerRef.current === controller) {
+          previewInFlightRef.current = false;
+        }
+        if (!controller.signal.aborted) {
+          pushToast(reason instanceof Error ? reason.message : String(reason), "error");
+        }
+      },
+    );
+  };
 
   const setNotificationSound = async (value: string) => {
+    if (soundDisabled || soundSavingRef.current) return;
+    previewControllerRef.current?.abort();
+    const controller = new AbortController();
+    previewControllerRef.current = controller;
+    soundSavingRef.current = true;
+    setSoundSaving(true);
     try {
       let sound = preferences!.notificationSound;
       if (value === "choose-custom") {
-        setSoundImporting(true);
+        if (previewInFlightRef.current) {
+          startSoundPreview("none", controller);
+        }
         const selected = await desktop()!.preferences.pickNotificationSound();
         if (selected === null) return;
         const saved = await desktop()!.preferences.importNotificationSound({
@@ -24,15 +63,18 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
           wav: await notificationSoundWav(selected.bytes),
         });
         sound = saved.notificationSound;
+        startSoundPreview(sound, controller);
       } else {
         sound = value === "custom" ? sound : value as "default" | "classic" | "none";
+        startSoundPreview(sound, controller);
         await update({ notificationSound: sound });
       }
-      await desktop()!.preferences.previewNotificationSound(sound);
     } catch (reason) {
+      controller.abort();
       pushToast(reason instanceof Error ? reason.message : String(reason), "error");
     } finally {
-      setSoundImporting(false);
+      soundSavingRef.current = false;
+      setSoundSaving(false);
     }
   };
 
@@ -115,7 +157,8 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
                 ariaLabel={t("通知提示音")}
                 className="settings-select settings-select-regular"
                 align="end"
-                disabled={!active || soundImporting}
+                disabled={soundDisabled}
+                loading={soundPending}
                 value={typeof preferences.notificationSound === "object" ? "custom" : preferences.notificationSound}
                 onValueChange={(value) => void setNotificationSound(value)}
               >

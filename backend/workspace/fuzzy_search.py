@@ -20,7 +20,11 @@ from typing import Callable, Literal, Optional
 
 from pathspec.gitignore import GitIgnoreSpec
 
-from backend.security.sensitive_files import application_state_roots, is_protected_write_path
+from backend.security.sensitive_files import (
+    application_state_roots,
+    is_protected_write_path,
+    registered_managed_workspace_roots,
+)
 from backend.workspace.path_filters import is_windows_reserved_path
 
 logger = logging.getLogger(__name__)
@@ -181,11 +185,21 @@ class FuzzySearchEngine:
         # every Windows file paid that cost even for paths no query would return,
         # and an index-time permission decision went stale when links changed.
         application_roots = application_state_roots()
+        resolved_workspace = self.workspace_root.resolve()
+        managed_roots = (
+            registered_managed_workspace_roots()
+            if any(resolved_workspace.is_relative_to(root) for root in application_roots)
+            else ()
+        )
         permitted_matches: list[FuzzyMatch] = []
         for match in matches:
             if len(permitted_matches) == max_results:
                 break
-            if is_protected_write_path(match.path, application_roots=application_roots):
+            if is_protected_write_path(
+                match.path,
+                application_roots=application_roots,
+                managed_roots=managed_roots,
+            ):
                 continue
             if is_allowed is not None and not is_allowed(match.path):
                 continue

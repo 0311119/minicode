@@ -453,4 +453,116 @@ describe("read-only conversation Files tree", () => {
       expect(badge.closest('[role="treeitem"]')?.getAttribute("data-change-status")).toBe(status);
     }
   });
+
+  it("FE-FILES-TREE-ROVING-TABSTOP & FE-FILES-TREE-RIGHT-ON-FILE: keeps one roving tabIndex=0 across flat and sectioned trees and advances ArrowRight from files/expanded directories", async () => {
+    const executionOwner = { ...owner, browserRoot: owner.executionCwd };
+    const pages: Record<string, ConversationBrowserEntry[]> = {
+      ".": [entry("docs", true), entry("empty-dir", true), entry("README.txt"), entry("z-last.txt")],
+      docs: [entry("docs/notes.md")],
+      "empty-dir": [],
+    };
+    mocks.tree.mockImplementation(async (_owner, path) => page(pages[path] ?? [], executionOwner.browserRoot));
+
+    const itemByPath = (path: string) => document.querySelector<HTMLElement>(`[role="treeitem"][data-browser-path="${path}"]`)!;
+    const tabStops = () => Array.from(document.querySelectorAll<HTMLElement>('[role="treeitem"][tabindex="0"]'));
+
+    const treeEl = (connected = true) => (
+      <ConversationFilesTree
+        owner={executionOwner}
+        browserRoot={executionOwner.browserRoot}
+        connected={connected}
+        version={1}
+      />
+    );
+
+    const view = render(treeEl(true));
+    await screen.findByText("README.txt");
+
+    // 1. Initial roving tabstop points only to the first visible item.
+    expect(tabStops()).toEqual([itemByPath("docs")]);
+
+    // 2. Clicking or moving to docs expands it, and ArrowRight on expanded dir enters docs/notes.md; ArrowRight on file advances to empty-dir -> README.txt -> z-last.txt without opening files.
+    const docsRow = itemByPath("docs");
+    docsRow.focus();
+    fireEvent.keyDown(docsRow, { key: "ArrowRight" }); // expands docs
+    await screen.findByText("notes.md");
+    expect(tabStops()).toEqual([itemByPath("docs")]);
+    expect(mocks.preview).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(itemByPath("docs"), { key: "ArrowRight" }); // expanded dir -> docs/notes.md
+    expect(document.activeElement).toBe(itemByPath("docs/notes.md"));
+    expect(tabStops()).toEqual([itemByPath("docs/notes.md")]);
+
+    // Collapse docs while docs/notes.md was focused -> unique tabstop migrates safely to docs!
+    fireEvent.keyDown(itemByPath("docs/notes.md"), { key: "ArrowLeft" });
+    expect(document.activeElement).toBe(itemByPath("docs"));
+    fireEvent.keyDown(itemByPath("docs"), { key: "ArrowLeft" }); // collapse docs
+    expect(itemByPath("docs").getAttribute("aria-expanded")).toBe("false");
+    expect(tabStops()).toEqual([itemByPath("docs")]);
+
+    // Expand empty-dir, press ArrowRight on empty expanded dir -> advances to README.txt -> z-last.txt -> clamps at z-last.txt.
+    itemByPath("empty-dir").focus();
+    fireEvent.keyDown(itemByPath("empty-dir"), { key: "ArrowRight" }); // expand empty-dir
+    await act(async () => {});
+    fireEvent.keyDown(itemByPath("empty-dir"), { key: "ArrowRight" }); // advance past empty-dir -> README.txt
+    expect(document.activeElement).toBe(itemByPath("README.txt"));
+    expect(tabStops()).toEqual([itemByPath("README.txt")]);
+
+    fireEvent.keyDown(itemByPath("README.txt"), { key: "ArrowRight" }); // ordinary file -> z-last.txt
+    expect(document.activeElement).toBe(itemByPath("z-last.txt"));
+    expect(tabStops()).toEqual([itemByPath("z-last.txt")]);
+
+    fireEvent.keyDown(itemByPath("z-last.txt"), { key: "ArrowRight" }); // last row clamps cleanly
+    expect(document.activeElement).toBe(itemByPath("z-last.txt"));
+    expect(tabStops()).toEqual([itemByPath("z-last.txt")]);
+    expect(mocks.preview).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("authored draft");
+
+    // Disconnected tree holds 0 tab stops, reconnecting restores tab stop.
+    view.rerender(treeEl(false));
+    expect(tabStops()).toHaveLength(0);
+    view.rerender(treeEl(true));
+    expect(tabStops()).toEqual([itemByPath("z-last.txt")]);
+    // Empty filter on non-sectioned tree leaves 0 tabIndex=0 rows; clearing restores single roving tabstop.
+    mocks.search.mockResolvedValue({ results: [] });
+    fireEvent.change(screen.getByRole("textbox", { name: "筛选文件" }), { target: { value: "no-match-anywhere" } });
+    await waitFor(() => expect(screen.getByText("未找到文件。")).toBeTruthy());
+    expect(tabStops()).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
+    await screen.findByText("README.txt");
+    expect(tabStops()).toHaveLength(1);
+    view.unmount();
+
+    // Sectioned tree (changed + all sections): still only 1 tabIndex=0 across entire tree, and sectionHeader ArrowRight steps in.
+    mocks.changes.mockResolvedValue({
+      isGitRepo: true,
+      source: "unstaged",
+      files: [{ path: "docs/notes.md", status: "M" }],
+      status: "success",
+    });
+    const sectionedView = render(
+      <ConversationFilesTree
+        owner={executionOwner}
+        browserRoot={executionOwner.browserRoot}
+        comparison={{ is_git_repo: true, current_branch: "main", default_base_branch: null, branches: [], commits: [] }}
+        connected
+        version={1}
+      />,
+    );
+    const changedHeader = await waitFor(() => screen.getByRole("treeitem", { name: /已更改的文件/ }));
+    const secondRoot = sectionedView.container.querySelector('[role="tree"]')!;
+    const sectionedStops = () => Array.from(secondRoot.querySelectorAll<HTMLElement>('[role="treeitem"][tabindex="0"]'));
+    expect(sectionedStops()).toEqual([changedHeader]);
+    changedHeader.focus();
+    fireEvent.keyDown(changedHeader, { key: "ArrowRight" });
+    expect(sectionedStops()).toHaveLength(1);
+    expect(document.activeElement).not.toBe(changedHeader);
+
+    // Filtering out the focused changed file migrates roving tabstop back to a visible section header (still 1 tabIndex=0).
+    mocks.search.mockResolvedValue({ results: [] });
+    fireEvent.change(sectionedView.getByRole("textbox", { name: "筛选文件" }), { target: { value: "no-match-anywhere" } });
+    await waitFor(() => expect(sectionedView.getByText("未找到文件。")).toBeTruthy());
+    expect(sectionedStops()).toHaveLength(1);
+    sectionedView.unmount();
+  });
 });

@@ -15,6 +15,50 @@ import "./ConversationFilesTree.css";
 
 const NO_ENTRIES: ConversationBrowserEntry[] = [];
 
+export function treeItemKey(entry: Pick<ConversationBrowserEntry, "is_dir" | "path">, scope = "all"): string {
+  return `${scope}:${entry.is_dir ? "d" : "f"}:${entry.path}`;
+}
+
+export function collectVisibleTreeKeys(
+  entries: ConversationBrowserEntry[],
+  directories: Record<string, ConversationBrowserTree | undefined>,
+  expanded: ReadonlySet<string>,
+  scope = "all",
+): string[] {
+  const keys: string[] = [];
+  const visit = (values: ConversationBrowserEntry[]) => {
+    for (const entry of values) {
+      keys.push(treeItemKey(entry, scope));
+      if (entry.is_dir && expanded.has(entry.path)) {
+        visit(directories[entry.path]?.entries ?? NO_ENTRIES);
+      }
+    }
+  };
+  visit(entries);
+  return keys;
+}
+
+export function resolveTreeTabstopKey(visibleKeys: readonly string[], focusedKey: string | null | undefined): string | null {
+  if (visibleKeys.length === 0) return null;
+  if (focusedKey && visibleKeys.includes(focusedKey)) return focusedKey;
+  if (focusedKey) {
+    const firstColon = focusedKey.indexOf(":");
+    const secondColon = firstColon >= 0 ? focusedKey.indexOf(":", firstColon + 1) : -1;
+    if (firstColon >= 0 && secondColon > firstColon) {
+      const scope = focusedKey.slice(0, firstColon);
+      const path = focusedKey.slice(secondColon + 1).replaceAll("\\", "/");
+      const segments = path.split("/");
+      for (let length = segments.length - 1; length >= 1; length -= 1) {
+        const ancestorKey = `${scope}:d:${segments.slice(0, length).join("/")}`;
+        if (visibleKeys.includes(ancestorKey)) return ancestorKey;
+      }
+      const sectionKey = `section:${scope}`;
+      if (visibleKeys.includes(sectionKey)) return sectionKey;
+    }
+  }
+  return visibleKeys[0];
+}
+
 export function useConversationFilesTree({ owner, browserRoot, connected, version, activeFilePath, expandSelectedDirectory = false, view }: {
   owner: WorkspaceFileOwner; browserRoot: string; connected: boolean; version: number; activeFilePath?: string;
   expandSelectedDirectory?: boolean;
@@ -89,7 +133,7 @@ export function useConversationFilesTree({ owner, browserRoot, connected, versio
 
 export function ConversationFilesTreeBody({ owner, connected, tree, entries = tree.directories[tree.basePath]?.entries ?? NO_ENTRIES,
   onSelectFile, onKeepFile, onContextMenu, revealBlock = "nearest", consumeNavigation = false, autoFocus = false, preserveFolderSelection = true,
-  getChangeStatus, containsChange, depthOffset = 0, asGroup = false }: {
+  getChangeStatus, containsChange, depthOffset = 0, asGroup = false, focusScope = "all", focusedKey, onFocusItem }: {
   owner: WorkspaceFileOwner; connected: boolean; tree: ReturnType<typeof useConversationFilesTree>; entries?: ConversationBrowserEntry[];
   onSelectFile: (entry: ConversationBrowserEntry) => void; onKeepFile?: (entry: ConversationBrowserEntry) => void;
   onContextMenu?: (entry: ConversationBrowserEntry, event: MouseEvent<HTMLElement>) => void;
@@ -98,11 +142,26 @@ export function ConversationFilesTreeBody({ owner, connected, tree, entries = tr
   containsChange?: (entry: ConversationBrowserEntry) => boolean;
   depthOffset?: number;
   asGroup?: boolean;
+  focusScope?: string;
+  focusedKey?: string | null;
+  onFocusItem?: (key: string) => void;
 }) {
   const { t } = useI18n();
   const treeRef = useRef<HTMLDivElement>(null);
   const revealedPathRef = useRef<string | null>(null);
   const focused = useRef(false);
+  const [localFocusedKey, setLocalFocusedKey] = useState<string | null>(null);
+  const localVisibleKeys = useMemo(
+    () => (focusedKey === undefined ? collectVisibleTreeKeys(entries, tree.directories, tree.expanded, focusScope) : []),
+    [focusedKey, entries, tree.directories, tree.expanded, focusScope],
+  );
+  const activeTabstopKey = connected
+    ? (focusedKey === undefined ? resolveTreeTabstopKey(localVisibleKeys, localFocusedKey) : focusedKey)
+    : null;
+  const handleFocusItem = (rowKey: string) => {
+    if (onFocusItem) onFocusItem(rowKey);
+    else setLocalFocusedKey(rowKey);
+  };
   useEffect(() => { revealedPathRef.current = null; }, [tree.activePath]);
   useLayoutEffect(() => {
     if (!connected || !tree.activePath || revealedPathRef.current === tree.activePath) return;
@@ -121,12 +180,13 @@ export function ConversationFilesTreeBody({ owner, connected, tree, entries = tr
     const open = tree.expanded.has(entry.path);
     const status = getChangeStatus?.(entry);
     const selected = tree.selected === entry.path;
+    const rowKey = treeItemKey(entry, focusScope);
     const select = () => { if (!entry.is_dir || preserveFolderSelection) tree.setSelected(entry.path); entry.is_dir ? tree.toggle(entry) : onSelectFile(entry); };
     return <div key={`${entry.is_dir ? "directory" : "file"}:${entry.path}`}>
-      <div role="treeitem" tabIndex={connected ? 0 : -1} aria-level={depth + 1} aria-expanded={entry.is_dir ? open : undefined}
+      <div role="treeitem" tabIndex={connected && activeTabstopKey === rowKey ? 0 : -1} aria-level={depth + 1} aria-expanded={entry.is_dir ? open : undefined}
         aria-selected={selected} aria-disabled={!connected} className="mc-file-tree-row" data-browser-path={entry.path}
         data-change-status={status} data-contains-change={containsChange?.(entry) || undefined}
-        title={workspaceFileAbsolutePath(owner, entry.path)} onClick={() => { if (connected) select(); }}
+        title={workspaceFileAbsolutePath(owner, entry.path)} onFocus={() => handleFocusItem(rowKey)} onClick={() => { if (connected) select(); }}
         onDoubleClick={onKeepFile ? () => { if (connected && !entry.is_dir) onKeepFile(entry); } : undefined}
         onKeyDown={(event) => {
           if (!connected) return;
@@ -142,7 +202,7 @@ export function ConversationFilesTreeBody({ owner, connected, tree, entries = tr
           const index = rows.indexOf(event.currentTarget);
           if (event.key === "ArrowRight") {
             if (entry.is_dir && !open) tree.toggle(entry);
-            else if (entry.is_dir && rows[index + 1]?.getAttribute("aria-level") === String(depth + 2)) rows[index + 1].focus();
+            else rows[index + 1]?.focus();
           } else if (event.key === "ArrowLeft") {
             if (entry.is_dir && open) tree.toggle(entry);
             else rows.slice(0, index).reverse().find(row => row.getAttribute("aria-level") === String(depth))?.focus();

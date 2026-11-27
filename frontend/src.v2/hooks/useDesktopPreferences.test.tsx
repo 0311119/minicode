@@ -1,6 +1,6 @@
 /* @vitest-environment jsdom */
 import { StrictMode } from "react";
-import { act, cleanup, fireEvent, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { DesktopPreferences, DesktopPreferenceTargets } from "../desktop/runtime";
 import { useDesktopPreferences } from "./useDesktopPreferences";
@@ -9,6 +9,7 @@ import { useDesktopBehaviorPreferences } from "./useDesktopBehaviorPreferences";
 import { useAppStore } from "../stores";
 import { flushComposerDrafts } from "../stores/composer-drafts";
 import { defaultWorkbenchPreferences, useDesktopDictationPreferences } from "../lib/workbench-preferences";
+import { NotificationsTab } from "../overlays/NotificationsTab";
 import { pushToast } from "../overlays/ToastContainer";
 
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
@@ -35,7 +36,7 @@ function bindNative(platform = "linux") {
 }
 
 afterEach(() => {
-  cleanup(); delete window.__MINICODE_RUNTIME__; vi.clearAllMocks(); vi.restoreAllMocks();
+  cleanup(); delete window.__MINICODE_RUNTIME__; vi.clearAllMocks(); vi.restoreAllMocks(); vi.unstubAllGlobals();
   for (const element of [document.documentElement, document.body]) element.style.removeProperty("-webkit-font-smoothing");
 });
 
@@ -294,4 +295,272 @@ it("tracks per-key pendingKeys during in-flight updates and clears them after re
   });
   expect(view.result.current.pendingKeys.size).toBe(0);
   expect(pushToast).toHaveBeenCalledWith("Confirm close save failed", "error");
+});
+
+it("FE-NOTIFICATIONS-OPTIMISTIC-PREFERENCE: updates notification controls optimistically, sends true->false on rapid double-clicks, handles failure/interleaved receipts safely, and persists across page hide/reopen", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const listeners = new Set<(value: DesktopPreferences) => void>();
+  let current = {
+    ...defaultWorkbenchPreferences,
+    turnCompletionNotifications: "never" as const,
+    permissionNotifications: false,
+    questionNotifications: true,
+    notificationSound: "default" as const,
+  } as DesktopPreferences;
+  const setCalls: Array<{ patch: Partial<DesktopPreferences>; d: ReturnType<typeof deferred<DesktopPreferences>> }> = [];
+  window.__MINICODE_RUNTIME__ = {
+    desktop: {
+      platformInfo: { isDesktop: true, platform: "darwin", arch: "arm64" },
+      preferences: {
+        get: vi.fn(async () => current),
+        set: vi.fn((patch: Partial<DesktopPreferences>) => {
+          const d = deferred<DesktopPreferences>();
+          setCalls.push({ patch, d });
+          return d.promise;
+        }),
+        getTargets: vi.fn(async () => ({ fileOpenTargets: [], terminalShellTargets: [] })),
+        onChanged: vi.fn((listener: (value: DesktopPreferences) => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        }),
+        pickNotificationSound: vi.fn(),
+        importNotificationSound: vi.fn(),
+        previewNotificationSound: vi.fn(async () => true),
+      },
+    },
+  } as never;
+  useAppStore.setState({ draft: "Keep notifications draft" });
+
+  const view = render(<NotificationsTab active />);
+  const turnBtn = () => screen.getByRole("button", { name: /^轮次完成通知，当前：/ }) as HTMLButtonElement;
+  const permSwitch = () => screen.getByRole("switch", { name: "启用权限通知" }) as HTMLButtonElement;
+  const qSwitch = () => screen.getByRole("switch", { name: "启用问题通知" }) as HTMLButtonElement;
+
+  await waitFor(() => expect(turnBtn().textContent).toBe("从不"));
+  expect(permSwitch().getAttribute("aria-checked")).toBe("false");
+  expect(qSwitch().getAttribute("aria-checked")).toBe("true");
+
+  // 1. Dropdown updates immediately before set resolves and keeps system-gate disabled only by active=false.
+  fireEvent.click(turnBtn());
+  fireEvent.click(screen.getByRole("option", { name: "始终" }));
+  expect(turnBtn().textContent).toBe("始终");
+  expect(turnBtn().disabled).toBe(false);
+  fireEvent.click(turnBtn());
+  expect(screen.getByRole("option", { name: "始终" }).getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(screen.getByRole("listbox", { name: "轮次完成通知" }), { key: "Escape" });
+
+  // 2. Rapid double-click on permission switch sends [true, false] instead of [true, true].
+  fireEvent.click(permSwitch());
+  expect(permSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(permSwitch().disabled).toBe(false);
+  fireEvent.click(permSwitch());
+  expect(permSwitch().getAttribute("aria-checked")).toBe("false");
+
+  // 3. Question switch concurrent failure rolls back only questionNotifications, never clobbering permission/turn.
+  fireEvent.click(qSwitch());
+  expect(qSwitch().getAttribute("aria-checked")).toBe("false");
+  expect(setCalls.map(item => item.patch)).toEqual([
+    { turnCompletionNotifications: "always" },
+    { permissionNotifications: true },
+    { permissionNotifications: false },
+    { questionNotifications: false },
+  ]);
+
+  // Hide and reopen tab while pending retains optimistic state & draft.
+  view.rerender(<NotificationsTab active={false} />);
+  expect(turnBtn().disabled).toBe(true);
+  view.rerender(<NotificationsTab active />);
+  expect(turnBtn().textContent).toBe("始终");
+  expect(permSwitch().getAttribute("aria-checked")).toBe("false");
+
+  // Turn save commits, perm write #2 commits, older perm write #1 rejects AFTER #2 succeeded -> stays false!
+  await act(async () => {
+    current = { ...current, turnCompletionNotifications: "always" };
+    setCalls[0].d.resolve(current);
+  });
+  await act(async () => {
+    current = { ...current, permissionNotifications: false };
+    setCalls[2].d.resolve(current);
+  });
+  await act(async () => {
+    setCalls[1].d.reject(new Error("Stale permission failure"));
+  });
+  expect(permSwitch().getAttribute("aria-checked")).toBe("false");
+
+  // Question save fails -> reverts only questionNotifications to true and allows retry.
+  await act(async () => {
+    setCalls[3].d.reject(new Error("Question write failed"));
+  });
+  expect(qSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(turnBtn().textContent).toBe("始终");
+  expect(pushToast).toHaveBeenCalledWith("Question write failed", "error");
+
+  fireEvent.click(qSwitch());
+  expect(qSwitch().getAttribute("aria-checked")).toBe("false");
+  await act(async () => {
+    current = { ...current, questionNotifications: false };
+    setCalls[4].d.resolve(current);
+  });
+  expect(qSwitch().getAttribute("aria-checked")).toBe("false");
+  expect(useAppStore.getState().draft).toBe("Keep notifications draft");
+});
+
+it("FE-NOTIFICATION-SOUND-PENDING-CONTROL & FE-NOTIFICATION-SOUND-PREVIEW-BLOCKS-CONTROL: locks with loading spinner during sound save/import, unlocks before playback finishes, and cancels stale preview cleanly", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const selectCss = readFileSync(resolve(process.cwd(), "src.v2/components/select-menu.css"), "utf8");
+  expect(selectCss).toMatch(/\.mc-select-trigger-loading\b/);
+  expect(selectCss).toMatch(/@media\s*\(\s*prefers-reduced-motion:\s*no-preference\s*\)[\s\S]*\.mc-select-trigger-loading[\s\S]*animation:\s*spin/);
+  expect(selectCss).toMatch(/@media\s*\(\s*prefers-reduced-motion:\s*reduce\s*\)[\s\S]*\.mc-select-trigger-loading[\s\S]*animation:\s*none/);
+
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  vi.stubGlobal("OfflineAudioContext", class {
+    decodeAudioData = async () => ({
+      numberOfChannels: 1,
+      length: 4,
+      duration: 0.001,
+      getChannelData: () => new Float32Array([0, 0, 0, 0]),
+    });
+  });
+
+  const listeners = new Set<(value: DesktopPreferences) => void>();
+  let current = {
+    ...defaultWorkbenchPreferences,
+    turnCompletionNotifications: "onlyWhenUnfocused" as const,
+    permissionNotifications: true,
+    questionNotifications: true,
+    notificationSound: "default" as const,
+  } as DesktopPreferences;
+  const emit = (next: DesktopPreferences) => {
+    current = next;
+    listeners.forEach(listener => listener(next));
+  };
+
+  let setDeferred!: ReturnType<typeof deferred<DesktopPreferences>>;
+  let pickDeferred!: ReturnType<typeof deferred<{ name: string; bytes: number[] } | null>>;
+  let importDeferred!: ReturnType<typeof deferred<DesktopPreferences>>;
+  const previewCalls: Array<{ sound: DesktopPreferences["notificationSound"]; d: ReturnType<typeof deferred<boolean>> }> = [];
+
+  const setSpy = vi.fn(() => {
+    setDeferred = deferred<DesktopPreferences>();
+    return setDeferred.promise;
+  });
+  const pickSpy = vi.fn(() => {
+    pickDeferred = deferred<{ name: string; bytes: number[] } | null>();
+    return pickDeferred.promise;
+  });
+  const importSpy = vi.fn(() => {
+    importDeferred = deferred<DesktopPreferences>();
+    return importDeferred.promise;
+  });
+  const previewSpy = vi.fn((sound: DesktopPreferences["notificationSound"]) => {
+    const d = deferred<boolean>();
+    previewCalls.push({ sound, d });
+    return d.promise;
+  });
+
+  window.__MINICODE_RUNTIME__ = {
+    desktop: {
+      platformInfo: { isDesktop: true, platform: "darwin", arch: "arm64" },
+      preferences: {
+        get: vi.fn(async () => current),
+        set: setSpy,
+        getTargets: vi.fn(async () => ({ fileOpenTargets: [], terminalShellTargets: [] })),
+        onChanged: vi.fn((listener: (value: DesktopPreferences) => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        }),
+        pickNotificationSound: pickSpy,
+        importNotificationSound: importSpy,
+        previewNotificationSound: previewSpy,
+      },
+    },
+  } as never;
+  useAppStore.setState({ draft: "Preserve sound draft" });
+
+  render(<NotificationsTab active />);
+  const soundBtn = () => screen.getByRole("button", { name: /^通知提示音，当前：/ }) as HTMLButtonElement;
+  await waitFor(() => expect(soundBtn().textContent).toBe("默认"));
+
+  // 1. Standard save locks trigger + shows loading spinner before label; non-blocking preview doesn't keep lock after set commits.
+  fireEvent.click(soundBtn());
+  fireEvent.click(screen.getByRole("option", { name: "经典" }));
+  expect(soundBtn().disabled).toBe(true);
+  expect(soundBtn().getAttribute("aria-busy")).toBe("true");
+  const indicator = soundBtn().querySelector("[data-loading-indicator]");
+  expect(indicator?.querySelector("svg")).toBeTruthy();
+  expect(indicator?.nextElementSibling?.textContent).toBe("默认");
+  fireEvent.click(soundBtn());
+  expect(screen.queryByRole("listbox", { name: "通知提示音" })).toBeNull();
+  expect(setSpy).toHaveBeenCalledTimes(1);
+  expect(previewCalls.map(call => call.sound)).toEqual(["classic"]);
+
+  await act(async () => {
+    emit({ ...current, notificationSound: "classic" });
+    setDeferred.resolve(current);
+  });
+  expect(soundBtn().disabled).toBe(false);
+  expect(soundBtn().textContent).toBe("经典");
+  expect(soundBtn().querySelector("[data-loading-indicator]")).toBeNull();
+
+  // 2. Custom pick/decode/import stays pending with spinner until import completes, then unlocks BEFORE preview resolves!
+  fireEvent.click(soundBtn());
+  fireEvent.click(screen.getByRole("option", { name: "选择自定义声音…" }));
+  expect(soundBtn().disabled).toBe(true);
+  expect(soundBtn().querySelector("[data-loading-indicator] svg")).toBeTruthy();
+  // Starting custom picker while classic preview was pending stops active preview cleanly.
+  expect(previewCalls.at(-1)?.sound).toBe("none");
+
+  await act(async () => {
+    pickDeferred.resolve({ name: "audit-silence.wav", bytes: [1, 2, 3, 4] });
+  });
+  await waitFor(() => expect(importSpy).toHaveBeenCalledOnce());
+  expect(soundBtn().disabled).toBe(true);
+  expect(soundBtn().querySelector("[data-loading-indicator] svg")).toBeTruthy();
+
+  const customSound = { fileName: "minicode-custom-0000000000000000000000000000000000000000000000000000000000000001.wav", name: "audit-silence.wav" };
+  await act(async () => {
+    const saved = { ...current, notificationSound: customSound };
+    emit(saved);
+    importDeferred.resolve(saved);
+  });
+  // Unlocked immediately once saved, even though customSound preview is still pending!
+  expect(soundBtn().textContent).toBe("audit-silence.wav");
+  expect(soundBtn().disabled).toBe(false);
+  expect(soundBtn().querySelector("[data-loading-indicator]")).toBeNull();
+  const customPreview = previewCalls.at(-1)!;
+  expect(customPreview.sound).toEqual(customSound);
+
+  // 3. Switch to "无" immediately while custom preview is still running -> stops playback via "none" & saves "none".
+  fireEvent.click(soundBtn());
+  fireEvent.click(screen.getByRole("option", { name: "无" }));
+  expect(previewCalls.at(-1)?.sound).toBe("none");
+  await act(async () => {
+    emit({ ...current, notificationSound: "none" });
+    setDeferred.resolve(current);
+  });
+  expect(soundBtn().disabled).toBe(false);
+  expect(soundBtn().textContent).toBe("无");
+
+  // 4. Late failure from aborted custom preview does NOT toast or revert "无"; active preview failure toasts without rollback.
+  await act(async () => {
+    customPreview.d.reject(new Error("Stale preview failure"));
+  });
+  expect(pushToast).not.toHaveBeenCalled();
+  expect(soundBtn().textContent).toBe("无");
+
+  fireEvent.click(soundBtn());
+  fireEvent.click(screen.getByRole("option", { name: "默认" }));
+  const defaultPreview = previewCalls.at(-1)!;
+  await act(async () => {
+    emit({ ...current, notificationSound: "default" });
+    setDeferred.resolve(current);
+  });
+  await act(async () => {
+    defaultPreview.d.reject(new Error("Audio device error"));
+  });
+  expect(pushToast).toHaveBeenCalledWith("Audio device error", "error");
+  expect(soundBtn().textContent).toBe("默认");
+  expect(soundBtn().disabled).toBe(false);
+  expect(useAppStore.getState().draft).toBe("Preserve sound draft");
 });

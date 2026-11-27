@@ -23,7 +23,7 @@ import { workspaceRequestPath } from "../../protocol/workspace-request-path";
 import type { GitChangeFile, GitReviewSelection, WorkspaceFileOwner } from "../../stores/types";
 import { openWorkspaceSourceFile } from "../../workspace/openWorkspaceFolder";
 import { useAppStore } from "../../stores";
-import { ConversationFilesTreeBody, useConversationFilesTree } from "./ConversationFilesTreeBody";
+import { collectVisibleTreeKeys, ConversationFilesTreeBody, resolveTreeTabstopKey, useConversationFilesTree } from "./ConversationFilesTreeBody";
 import { useFileBrowserTreeView } from "../../panels/file-browser-state";
 import { createFilePathMatcher } from "../../lib/file-path-match";
 import { fileSupportsComparison } from "../../lib/file-comparison";
@@ -292,23 +292,57 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
         : loading.size > 0 && directories[basePath]
           ? { text: `${t("刷新")}…` }
           : null;
+  const allEntries = isFiltering ? filteredTree.directories[basePath].entries : directories[basePath]?.entries;
+  const [focusedItemKey, setFocusedItemKey] = useState<string | null>(null);
+  const visibleTreeKeys = useMemo(() => {
+    const keys: string[] = [];
+    if (sectioned) {
+      keys.push("section:changed");
+      if (!view.changedCollapsed) {
+        keys.push(...collectVisibleTreeKeys(changesTree.directories[basePath].entries, changedTree.directories, changedTree.expanded, "changed"));
+      }
+      keys.push("section:all");
+      if (!view.allCollapsed) {
+        keys.push(...collectVisibleTreeKeys(allEntries ?? [], allTree.directories, allTree.expanded, "all"));
+      }
+    } else {
+      keys.push(...collectVisibleTreeKeys(allEntries ?? [], allTree.directories, allTree.expanded, "all"));
+    }
+    return keys;
+  }, [sectioned, view.changedCollapsed, view.allCollapsed, changesTree.directories, basePath, changedTree.directories, changedTree.expanded, allEntries, allTree.directories, allTree.expanded]);
+  const activeTabstopKey = connected ? resolveTreeTabstopKey(visibleTreeKeys, focusedItemKey) : null;
   const sectionHeader = (
+    sectionKey: string,
     label: string,
     collapsed: boolean,
     setCollapsed: (value: boolean) => void,
     changed = false,
     statusNote: { text: string; title?: string } | null = null,
   ) =>
-    <button type="button" role="treeitem" aria-level={1} aria-expanded={!collapsed} aria-selected={false} className="mc-file-tree-section" onClick={() => setCollapsed(!collapsed)}
+    <button type="button" role="treeitem" tabIndex={connected && activeTabstopKey === sectionKey ? 0 : -1} aria-level={1} aria-expanded={!collapsed} aria-selected={false} className="mc-file-tree-section"
+      onFocus={() => setFocusedItemKey(sectionKey)}
+      onClick={() => setCollapsed(!collapsed)}
       onKeyDown={event => {
-        if (["Enter", " ", "ArrowLeft", "ArrowRight"].includes(event.key)) {
-          event.preventDefault(); setCollapsed(event.key === "ArrowLeft" ? true : event.key === "ArrowRight" ? false : !collapsed);
+        if (!connected) return;
+        if (["Enter", " "].includes(event.key)) {
+          event.preventDefault(); setCollapsed(!collapsed);
+        } else if (event.key === "ArrowLeft") {
+          event.preventDefault();
+          if (!collapsed) setCollapsed(true);
+        } else if (event.key === "ArrowRight") {
+          event.preventDefault();
+          if (collapsed) setCollapsed(false);
+          else {
+            const rows = Array.from(event.currentTarget.closest('[role="tree"]')!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+            const index = rows.indexOf(event.currentTarget);
+            rows[index + 1]?.focus();
+          }
         } else if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
           event.preventDefault();
           const rows = Array.from(event.currentTarget.closest('[role="tree"]')!.querySelectorAll<HTMLElement>('[role="treeitem"]'));
           const index = rows.indexOf(event.currentTarget);
           const next = event.key === "Home" ? 0 : event.key === "End" ? rows.length - 1 : Math.max(0, Math.min(rows.length - 1, index + (event.key === "ArrowDown" ? 1 : -1)));
-          rows[next].focus();
+          rows[next]?.focus();
         }
       }}><ChevronRight size={16} aria-hidden="true" style={{ transform: !collapsed ? "rotate(90deg)" : undefined }} /><span>{label}</span>
       {statusNote && <span className="mc-file-tree-section-status" title={statusNote.title}>{statusNote.text}</span>}
@@ -319,7 +353,6 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
     const value = changesTree.changes.get(entry.path)?.status;
     return value === "D" ? "deleted" : value === "A" || value === "C" || value === "U" ? "added" : value ? "modified" : undefined;
   };
-  const allEntries = isFiltering ? filteredTree.directories[basePath].entries : directories[basePath]?.entries;
   const failure = changeFailure?.key === changesKey ? changeFailure.message : gitFailure?.key === gitOwnerKey ? gitFailure.message : null;
   const body = <section className="mc-file-tree" data-sectioned={sectioned ? "true" : undefined}>
     {renderFrame && navigationPosition === "tree" && rootOptions.length > 1 && rootNavigation}
@@ -336,20 +369,22 @@ export function ConversationFilesTree({ owner, browserRoot, connected, version, 
     <div ref={treeScroll} className="mc-file-tree-scroll" onScroll={event => view.setScrollTop(event.currentTarget.scrollTop)}>
     {(filtering || loading.has(basePath) && !directories[basePath]) && <div className="mc-file-tree-loading" role="status" aria-label={t("正在加载文件…")}><LoaderCircle size={16} className="animate-spin" /></div>}
     {sectioned && <div role="tree" aria-label={t("文件")}>
-      {sectionHeader(t("已更改的文件"), view.changedCollapsed, view.setChangedCollapsed, Array.from(changesTree.changes.values()).some(file => Boolean(file.status)))}
+      {sectionHeader("section:changed", t("已更改的文件"), view.changedCollapsed, view.setChangedCollapsed, Array.from(changesTree.changes.values()).some(file => Boolean(file.status)))}
       {!view.changedCollapsed && <ConversationFilesTreeBody owner={owner} connected={connected} tree={changedTree} entries={changesTree.directories[basePath].entries}
-        asGroup depthOffset={1} consumeNavigation preserveFolderSelection={false}
+        asGroup depthOffset={1} consumeNavigation preserveFolderSelection={false} focusScope="changed" focusedKey={activeTabstopKey} onFocusItem={setFocusedItemKey}
         getChangeStatus={status} containsChange={entry => entry.is_dir && changesTree.directoryPaths.has(entry.path)}
         onSelectFile={entry => openChangedFile(entry)} onKeepFile={entry => openChangedFile(entry, true)}
         onContextMenu={(entry, event) => setMenu({ entry, section: "changed", x: event.clientX, y: event.clientY })} />}
-      <div className="mc-file-tree-all-section">{sectionHeader(t("所有文件"), view.allCollapsed, view.setAllCollapsed, false, allFilesStatus)}
+      <div className="mc-file-tree-all-section">{sectionHeader("section:all", t("所有文件"), view.allCollapsed, view.setAllCollapsed, false, allFilesStatus)}
         {!view.allCollapsed && <ConversationFilesTreeBody owner={owner} connected={connected} tree={allTree} entries={allEntries}
-          asGroup depthOffset={1} consumeNavigation onSelectFile={entry => openFile(entry)} onKeepFile={entry => openFile(entry, true)}
+          asGroup depthOffset={1} consumeNavigation focusScope="all" focusedKey={activeTabstopKey} onFocusItem={setFocusedItemKey}
+          onSelectFile={entry => openFile(entry)} onKeepFile={entry => openFile(entry, true)}
           onContextMenu={(entry, event) => setMenu({ entry, section: "all", x: event.clientX, y: event.clientY })} />}
       </div>
     </div>}
     {!sectioned && <ConversationFilesTreeBody owner={owner} connected={connected} tree={allTree} entries={allEntries}
-      consumeNavigation onSelectFile={entry => openFile(entry)} onKeepFile={entry => openFile(entry, true)}
+      consumeNavigation focusScope="all" focusedKey={activeTabstopKey} onFocusItem={setFocusedItemKey}
+      onSelectFile={entry => openFile(entry)} onKeepFile={entry => openFile(entry, true)}
       onContextMenu={(entry, event) => setMenu({ entry, section: "all", x: event.clientX, y: event.clientY })} />}
     {!filtering && !error && (isFiltering ? filteredTree.directories[basePath].entries.length === 0 && (!sectioned || changesTree.directories[basePath].entries.length === 0) : directories[basePath]?.entries.length === 0) && <p style={{ margin: "4px 14px", color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>{t("未找到文件。")}</p>}
     {error && <div role="alert" className="mc-file-tree-error">{error.message}
