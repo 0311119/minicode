@@ -7,6 +7,7 @@ import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import "pdfjs-dist/web/pdf_viewer.css";
 import "./PdfAttachmentPreview.css";
 import { withPreviewCacheBust } from "../lib/artifact-resource";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 
 pdfjs.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -153,7 +154,7 @@ export const PdfAttachmentPreview = ({ url, name, onRetry }: { url: string; name
         <label className="mc-pdf-page-control">
           <input aria-label={tr("当前页")} value={pageInput} onChange={(event) => setPageInput(event.target.value)} onBlur={commitPageInput}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (event.key === "Enter" && !isImeComposingEvent(event)) {
                 event.preventDefault();
                 commitPageInput();
               }

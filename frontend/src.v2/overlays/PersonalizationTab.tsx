@@ -9,6 +9,7 @@ import { showConfirm } from "./DialogService";
 import { type MemorySettingsPayload, type MemorySettingsUpdate, type PersonalizationPayload } from "../protocol/memory-settings";
 import { settingsRequest } from "../protocol/settings-host";
 import { useSettingsHost } from "../hooks/useSettingsHost";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 import "./PersonalizationTab.css";
 
 type InstructionsState = { payload?: PersonalizationPayload; draft?: string; loading?: boolean; saving?: boolean; loadError?: string; saveError?: string };
@@ -94,7 +95,7 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     } finally { patchInstructions(owner, { saving: false }); }
   };
   const onEditorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (!active || event.nativeEvent.isComposing || !(event.metaKey || event.ctrlKey) || !["s", "Enter"].includes(event.key)) return;
+    if (!active || isImeComposingEvent(event) || !(event.metaKey || event.ctrlKey) || !["s", "Enter"].includes(event.key)) return;
     event.preventDefault(); event.stopPropagation(); void save();
   };
   const updateMemory = async (updates: MemorySettingsUpdate) => {

@@ -3,6 +3,7 @@ import { useRef, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { ProviderTab } from "./ProviderTab";
+import { useEscapeKey } from "../hooks/useFocusTrap";
 import { fetchWithTimeout } from "../protocol/api";
 import type { LLMSettingsPayload } from "./settingsShared";
 import { useAppStore } from "../stores";
@@ -738,4 +739,37 @@ it("renders multi custom cards independently and isolates create, edit, activate
   await waitFor(() => expect(requests).toHaveLength(4));
   expect(requests[3].method).toBe("DELETE");
   expect(requests[3].body.profile_id).toBe("custom-a");
+});
+
+it("keeps provider add and edit details open with authored drafts on composing Escape", async () => {
+  const exitOuter = vi.fn();
+  function Boundary() {
+    const ref = useRef<HTMLElement>(null);
+    useEscapeKey(exitOuter, true, ref);
+    return <section ref={ref}><ProviderTab selectedProvider="custom" settingsPayload={disclosurePayload} settingsPayloadRef={{ current: disclosurePayload }} onProviderChange={vi.fn()} /></section>;
+  }
+  render(<Boundary />);
+
+  for (const [buttonName, expectedDraft] of [
+    ["编辑 Local gateway", "未确认编辑提供商"],
+    ["添加提供商", "未确认新增提供商"],
+  ] as const) {
+    fireEvent.click(screen.getByRole("button", { name: buttonName, exact: true }));
+    const nameInput = screen.getByRole("textbox", { name: "提供商显示名称" }) as HTMLInputElement;
+    fireEvent.change(nameInput, { target: { value: expectedDraft } });
+    nameInput.focus();
+
+    for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+      expect(fireEvent.keyDown(nameInput, { key: "Escape", ...composition })).toBe(true);
+      expect(screen.getByRole("textbox", { name: "提供商显示名称" })).toBe(nameInput);
+      expect(nameInput.value).toBe(expectedDraft);
+      expect(document.activeElement).toBe(nameInput);
+      expect(exitOuter).not.toHaveBeenCalled();
+      expect(fetchWithTimeout).not.toHaveBeenCalled();
+    }
+
+    expect(fireEvent.keyDown(nameInput, { key: "Escape", isComposing: false })).toBe(false);
+    expect(screen.queryByRole("textbox", { name: "提供商显示名称" })).toBeNull();
+    expect(exitOuter).not.toHaveBeenCalled();
+  }
 });

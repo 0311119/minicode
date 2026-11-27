@@ -1035,4 +1035,68 @@ describe("InlineAgentPrompt control protocol responses", () => {
     expect(state.pendingAskUser?.requestId).toBe("ask-other");
     expect(state.askUserQueue).toEqual([]);
   });
+
+  it("keeps request_user_input question, draft, and focus across composing Enter/Escape before ordinary keys", async () => {
+    useAppStore.getState().setAskUser({
+      requestId: "req-input-ime",
+      conversationId: "conv-inline",
+      question: "First question?",
+      requestUserInput: {
+        toolCallId: "tool-ime",
+        isBlocking: true,
+        questions: [
+          { id: "q1", header: "Q1", question: "First question?", isOther: true, options: [{ label: "Option A", description: "" }] },
+          { id: "q2", header: "Q2", question: "Second question?", isOther: true, options: [{ label: "Option B", description: "" }] },
+        ],
+      },
+    });
+
+    render(<InlineAgentPrompt />);
+    expect(screen.getByText("第 1 题，共 2 题")).toBeTruthy();
+    const firstInput = screen.getByRole("textbox", { name: "回答当前问题" }) as HTMLTextAreaElement;
+    fireEvent.change(firstInput, { target: { value: "第一题中文候选未确认" } });
+    firstInput.focus();
+
+    for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+      for (const key of ["Enter", "Escape"] as const) {
+        expect(fireEvent.keyDown(firstInput, { key, ...composition })).toBe(true);
+        expect(screen.getByText("第 1 题，共 2 题")).toBeTruthy();
+        expect(screen.getByRole("textbox", { name: "回答当前问题" })).toBe(firstInput);
+        expect(firstInput.value).toBe("第一题中文候选未确认");
+        expect(document.activeElement).toBe(firstInput);
+        expect(mocks.sendPromptResponseCommand).not.toHaveBeenCalled();
+      }
+    }
+
+    expect(fireEvent.keyDown(firstInput, { key: "Enter", isComposing: false })).toBe(false);
+    expect(screen.getByText("第 2 题，共 2 题")).toBeTruthy();
+    expect(mocks.sendPromptResponseCommand).not.toHaveBeenCalled();
+
+    const secondInput = screen.getByRole("textbox", { name: "回答当前问题" }) as HTMLTextAreaElement;
+    fireEvent.change(secondInput, { target: { value: "第二题确认" } });
+    expect(fireEvent.keyDown(secondInput, { key: "Enter", isComposing: false })).toBe(false);
+    await waitFor(() => expect(mocks.sendPromptResponseCommand).toHaveBeenCalledOnce());
+
+    useAppStore.getState().setAskUser({
+      requestId: "req-input-cancel-ime",
+      conversationId: "conv-inline",
+      question: "Single question?",
+      requestUserInput: {
+        toolCallId: "tool-cancel-ime",
+        isBlocking: true,
+        questions: [{ id: "only", header: "Only", question: "Single question?", isOther: true, options: [] }],
+      },
+    });
+    const singleInput = await screen.findByRole("textbox", { name: "回答当前问题" }) as HTMLTextAreaElement;
+    fireEvent.change(singleInput, { target: { value: "取消前的草稿" } });
+    singleInput.focus();
+    for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+      expect(fireEvent.keyDown(singleInput, { key: "Escape", ...composition })).toBe(true);
+      expect(singleInput.value).toBe("取消前的草稿");
+      expect(document.activeElement).toBe(singleInput);
+      expect(mocks.sendPromptResponseCommand).toHaveBeenCalledTimes(1);
+    }
+    expect(fireEvent.keyDown(singleInput, { key: "Escape", isComposing: false })).toBe(false);
+    await waitFor(() => expect(mocks.sendPromptResponseCommand).toHaveBeenCalledTimes(2));
+  });
 });

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import type { GitPreferences } from "../protocol/git-preferences";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 import { GitInstructionField } from "./GitInstructionField";
 import "./GitPreferencesSettings.css";
 
@@ -60,6 +61,7 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
         <div className="settings-row-description">{t("MiniCode 创建新分支时使用的前缀")}</div></div>
         <div className="settings-row-control"><input className="settings-git-prefix" aria-label={t("分支前缀")} placeholder="codex/" value={prefix ?? preferences?.branch_prefix ?? ""} disabled={!preferences || saving.has("branch_prefix")}
           onChange={(event) => setPrefix(event.target.value)} onBlur={savePrefix} onKeyDown={(event) => {
+            if (isImeComposingEvent(event)) return;
             if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); savePrefix(); }
           }} /></div></div>
       <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("Pull Request 合并方式")}</div>

@@ -135,6 +135,33 @@ describe("Browser Use permission preferences and exceptions", () => {
     expect(screen.getByRole("dialog")).toBe(dialog);
     expect(onChange).toHaveBeenCalledWith({ operation: "remove", origin: "https://example.com" });
   });
+
+  it("keeps the Add Site dialog, draft origin, expanded options, and focus on composing Escape", async () => {
+    const { onChange } = show();
+    const dialog = addDialog();
+    const origin = within(dialog).getByRole("textbox", { name: "网站" }) as HTMLInputElement;
+    const candidate = "https://正在输入的中文候选.example";
+    fireEvent.change(origin, { target: { value: candidate } });
+    await screen.findByRole("status");
+    fireEvent.click(within(dialog).getByRole("button", { name: "更多选项" }));
+    choose("网站的浏览权限", "阻止");
+    origin.focus();
+
+    for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+      expect(fireEvent.keyDown(origin, { key: "Escape", ...composition })).toBe(true);
+      expect(screen.getByRole("dialog", { name: "添加网站权限" })).toBe(dialog);
+      expect(within(dialog).queryByRole("button", { name: "更多选项" })).toBeNull();
+      expect(within(dialog).getByRole("button", { name: /^网站的浏览权限，当前：阻止/ })).toBeTruthy();
+      expect(within(dialog).getByRole("button", { name: /^网站的上传权限，当前：/ })).toBeTruthy();
+      expect(origin.value).toBe(candidate);
+      expect(document.activeElement).toBe(origin);
+      expect(onChange).not.toHaveBeenCalled();
+    }
+
+    expect(fireEvent.keyDown(origin, { key: "Escape", isComposing: false })).toBe(false);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });
 
 describe("Browser Use permission matrix paging", () => {

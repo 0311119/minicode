@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { GitPreferences } from "../protocol/git-preferences";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 
 type InstructionKey = "commit_instructions" | "pull_request_instructions";
 
@@ -52,6 +53,7 @@ export function GitInstructionField({ field, title, subtitle, placeholder, value
       latest.current = text === value && !saving ? null : text;
       setDraft(latest.current);
     }} onKeyDown={(event) => {
+      if (isImeComposingEvent(event)) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") { event.preventDefault(); flush(true); }
     }} />
   </section>;

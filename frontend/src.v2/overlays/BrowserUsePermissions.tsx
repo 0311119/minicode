@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 
 import { createPortal } from "react-dom";
 import { SelectMenu } from "../components/SelectMenu";
 import { embeddedBrowserValidateUseOrigin, type BrowserUsePermissionValue, type BrowserUseResource, type BrowserUseSettings, type BrowserUseSettingsMutation, type BrowserUseSitePermissionValue } from "../desktop/runtime";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { isImeComposingEvent, useFocusTrap } from "../hooks/useFocusTrap";
 import { useAppStore } from "../stores";
 import { programmaticScrollBehavior } from "../stores/shared-helpers";
 import { useI18n, type Translate } from "../i18n";
@@ -96,7 +96,10 @@ function PermissionsMatrix({ settings, saving, onChange, onRemove }: { settings:
 function PermissionDialog({ title, description, saving, onClose, children }: { title: string; description: string; saving: boolean; onClose: () => void; children: ReactNode }) {
   const { t } = useI18n();
   const trap = useFocusTrap(true);
-  return createPortal(<div className="settings-browser-import-backdrop" onClick={() => { if (!saving) onClose(); }}><div ref={trap} role="dialog" aria-modal="true" aria-labelledby="browser-site-permission-title" aria-describedby="browser-site-permission-description" tabIndex={-1} className="settings-browser-import-dialog settings-browser-permission-dialog" onClick={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!saving) onClose(); } }}>
+  return createPortal(<div className="settings-browser-import-backdrop" onClick={() => { if (!saving) onClose(); }}><div ref={trap} role="dialog" aria-modal="true" aria-labelledby="browser-site-permission-title" aria-describedby="browser-site-permission-description" tabIndex={-1} className="settings-browser-import-dialog settings-browser-permission-dialog" onClick={event => event.stopPropagation()} onKeyDown={event => {
+    if (isImeComposingEvent(event)) return;
+    if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); if (!saving) onClose(); }
+  }}>
     <header><h2 id="browser-site-permission-title">{title}</h2><button type="button" aria-label={t("关闭")} disabled={saving} onClick={onClose}><X size={18} /></button><p id="browser-site-permission-description">{description}</p></header>{children}
   </div></div>, document.body);
 }

@@ -99,3 +99,48 @@ it("ignores a failed old read after a successful preference change", async () =>
   await act(async () => failRead(new Error("Obsolete read failure")));
   expect(screen.queryByRole("alert")).toBeNull();
 });
+
+it("ignores Ctrl+S and Meta+S during IME composition across prefix and instruction fields", async () => {
+  let preferences = { branch_prefix: "codex/", always_force_push: false, create_draft_pull_requests: true,
+    pull_request_merge_method: "merge", commit_instructions: "", pull_request_instructions: "", review_delivery: "inline" };
+  const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") preferences = { ...preferences, ...JSON.parse(String(init.body)) };
+    return new Response(JSON.stringify(preferences));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<GitPreferencesSettings />);
+  const prefix = await screen.findByRole("textbox", { name: "分支前缀" }) as HTMLInputElement;
+  await waitFor(() => expect(prefix.value).toBe("codex/"));
+  const commitField = screen.getByRole("textbox", { name: "提交指令" }) as HTMLTextAreaElement;
+  const prField = screen.getByRole("textbox", { name: "Pull Request 指令" }) as HTMLTextAreaElement;
+
+  const fields = [
+    { el: commitField, draft: "第一行中文提交指令\n第二行保留" },
+    { el: prField, draft: "第一行中文 PR 指令\n第二行保留" },
+    { el: prefix, draft: "功能/完整中文候选-" },
+  ] as const;
+
+  for (const { el, draft } of fields) {
+    fireEvent.change(el, { target: { value: draft } });
+    el.focus();
+    for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+      for (const modifier of [{ ctrlKey: true }, { metaKey: true }] as const) {
+        expect(fireEvent.keyDown(el, { key: "s", ...modifier, ...composition })).toBe(true);
+        expect(el.value).toBe(draft);
+        expect(document.activeElement).toBe(el);
+        expect(screen.queryByText("已保存")).toBeNull();
+        expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "PUT")).toHaveLength(0);
+      }
+    }
+  }
+
+  expect(fireEvent.keyDown(prefix, { key: "s", ctrlKey: true, isComposing: false })).toBe(false);
+  await waitFor(() => expect(preferences.branch_prefix).toBe("功能/完整中文候选-"));
+  await waitFor(() => expect(prefix.disabled).toBe(false));
+  expect(fireEvent.keyDown(commitField, { key: "s", ctrlKey: true, isComposing: false })).toBe(false);
+  await waitFor(() => expect(preferences.commit_instructions).toBe("第一行中文提交指令\n第二行保留"));
+  expect(fireEvent.keyDown(prField, { key: "s", ctrlKey: true, isComposing: false })).toBe(false);
+  await waitFor(() => expect(preferences.pull_request_instructions).toBe("第一行中文 PR 指令\n第二行保留"));
+  await waitFor(() => expect(screen.queryAllByRole("button", { name: "保存" })).toHaveLength(0));
+  expect(fetchMock.mock.calls.filter(([, options]) => options?.method === "PUT")).toHaveLength(3);
+});

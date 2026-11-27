@@ -227,4 +227,39 @@ describe("Codex Wr completed-plan request", () => {
     expect(modeCommands()).toHaveLength(2);
     expect(useAppStore.getState().agentMode).toBe("plan");
   });
+
+  it("ignores IME Enter and Escape composition on plan feedback without submitting or switching mode", async () => {
+    const view = renderPrompt();
+    const textarea = screen.getByRole("textbox", { name: "回答当前问题" }) as HTMLTextAreaElement;
+    const draft = "未确认的计划修改意见";
+    fireEvent.change(textarea, { target: { value: draft } });
+    textarea.focus();
+
+    for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+      for (const key of ["Enter", "Escape"] as const) {
+        expect(fireEvent.keyDown(textarea, { key, ...composition })).toBe(true);
+        expect(userCommands()).toEqual([]);
+        expect(modeCommands()).toEqual([]);
+        expect(screen.getByRole("textbox", { name: "回答当前问题" })).toBe(textarea);
+        expect(textarea.disabled).toBe(false);
+        expect(textarea.value).toBe(draft);
+        expect(document.activeElement).toBe(textarea);
+        expect(useAppStore.getState().agentMode).toBe("plan");
+      }
+    }
+
+    expect(fireEvent.keyDown(textarea, { key: "Enter", isComposing: false })).toBe(false);
+    await waitFor(() => expect(userCommands()).toHaveLength(1));
+    expect(userCommands()[0]).toMatchObject({ content: draft, agent_mode: "plan" });
+    await reply(userCommands()[0]);
+    view.unmount();
+
+    act(() => { useAppStore.setState({ promptDrafts: persistPromptDrafts({}), agentMode: "plan" }); });
+    const escapeView = renderPrompt();
+    const form = escapeView.container.querySelector("form")!;
+    expect(fireEvent.keyDown(form, { key: "Escape", isComposing: false })).toBe(false);
+    expect(modeCommands()).toHaveLength(1);
+    expect(modeCommands()[0]).toMatchObject({ type: "conversation.agent_mode.set", agent_mode: "build" });
+    await reply(modeCommands()[0]);
+  });
 });

@@ -4,6 +4,7 @@ import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { showConfirm } from "./DialogService";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 import { SelectMenu } from "../components/SelectMenu";
 import { Tip } from "../components/Tooltip";
 import { pushToast } from "./ToastContainer";
@@ -30,14 +31,20 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [removing, setRemoving] = useState(false);
+  const [confirmingAutoCleanupDisable, setConfirmingAutoCleanupDisable] = useState(false);
   const busy = saving || removing;
   const [loading, setLoading] = useState(active);
   const [revision, setRevision] = useState(0);
   const readOperation = useRef<AbortController>();
   const removalOperation = useRef<symbol>();
+  const autoCleanupConfirmOperation = useRef<symbol>();
   useEffect(() => {
     setRemoving(false);
-    return () => { removalOperation.current = undefined; };
+    setConfirmingAutoCleanupDisable(false);
+    return () => {
+      removalOperation.current = undefined;
+      autoCleanupConfirmOperation.current = undefined;
+    };
   }, [active]);
   useEffect(() => {
     if (!active) return;
@@ -140,6 +147,34 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     }
     void save({ keep_count: nextCount });
   };
+  const autoCleanupEnabled = preferences?.auto_cleanup_enabled ?? true;
+  const toggleAutoCleanup = async () => {
+    if (!preferences || busy || autoCleanupConfirmOperation.current) return;
+    if (!preferences.auto_cleanup_enabled) {
+      void save({ auto_cleanup_enabled: true });
+      return;
+    }
+    const operation = autoCleanupConfirmOperation.current = Symbol();
+    setConfirmingAutoCleanupDisable(true);
+    let confirmed = false;
+    let stillCurrent = false;
+    try {
+      confirmed = await showConfirm({
+        title: t("停用工作树自动删除？"),
+        message: t("关闭后，MiniCode 将停止自动清理旧工作树，需要自行管理磁盘空间。"),
+        confirmLabel: t("停用自动删除"),
+        cancelLabel: t("保持自动删除"),
+      });
+    } finally {
+      stillCurrent = autoCleanupConfirmOperation.current === operation;
+      if (stillCurrent) {
+        autoCleanupConfirmOperation.current = undefined;
+        setConfirmingAutoCleanupDisable(false);
+      }
+    }
+    if (!stillCurrent || !confirmed) return;
+    void save({ auto_cleanup_enabled: false });
+  };
   const isEmpty = preferences !== null && trees.length === 0;
   const savedRepositoryCount = repositories.filter(row => row.preference !== null).length;
   const repositoryName = (row: RepositoryPreference) => row.repository.root.split(/[\\/]/).filter(Boolean).pop() || row.repository.root;
@@ -165,10 +200,10 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
                 </SelectMenu></div></div>;
           })}</div>}
         </div>}
-        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("工作树根目录")}</div><div className="settings-row-description">{t("MiniCode 创建托管工作树的目录。留空则使用默认位置。")}</div></div><input className="settings-git-prefix" aria-label={t("工作树根目录")} disabled={!preferences || busy} placeholder={preferences?.default_worktree_root} value={root ?? preferences?.worktree_root ?? ""} onChange={event => setRoot(event.target.value)} onBlur={commitRoot} onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); commitRoot(); } }} /></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("工作树根目录")}</div><div className="settings-row-description">{t("MiniCode 创建托管工作树的目录。留空则使用默认位置。")}</div></div><input className="settings-git-prefix" aria-label={t("工作树根目录")} disabled={!preferences || busy} placeholder={preferences?.default_worktree_root} value={root ?? preferences?.worktree_root ?? ""} onChange={event => setRoot(event.target.value)} onBlur={commitRoot} onKeyDown={event => { if (event.key === "Enter" && !isImeComposingEvent(event)) { event.preventDefault(); commitRoot(); } }} /></div>
         <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("创建工作树前始终获取上游更新")}</div><div className="settings-row-description">{t("通常会在常规 Git 操作中获取分支更新。开启后还会在每次新建工作树前获取。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("创建工作树前始终获取上游更新")} disabled={!preferences || busy} aria-checked={preferences?.upstream_refresh_mode === "best-effort"} data-active={preferences?.upstream_refresh_mode === "best-effort"} onClick={() => { void save({ upstream_refresh_mode: preferences!.upstream_refresh_mode === "best-effort" ? "never" : "best-effort" }); }}><span /></button></div>
-        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("自动删除旧工作树")}</div><div className="settings-row-description"><span className="settings-worktrees-snapshot-copy">{t("先保存一份恢复快照")}<Tip inline interactive preventDismissOnClick content={t("在原仓库中保存本地提交和当前文件更改（包括 Git 未忽略的未跟踪文件），以便恢复工作树")}><button type="button" className="settings-worktrees-snapshot-info" aria-label={t("关于恢复快照")}><Info size={15} aria-hidden="true" /></button></Tip></span></div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("自动删除旧工作树")} disabled={!preferences || busy} aria-checked={preferences?.auto_cleanup_enabled ?? true} data-active={preferences?.auto_cleanup_enabled ?? true} onClick={async () => { if (preferences!.auto_cleanup_enabled && !await showConfirm({ title: t("停用工作树自动删除？"), message: t("关闭后，MiniCode 将停止自动清理旧工作树，需要自行管理磁盘空间。"), confirmLabel: t("停用自动删除"), cancelLabel: t("保持自动删除") })) return; void save({ auto_cleanup_enabled: !preferences!.auto_cleanup_enabled }); }}><span /></button></div>
-        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("保留的工作树数量")}</div><div className="settings-row-description">{t("较旧的工作树会自动删除。已置顶或进行中的聊天所用的工作树会保留。")}</div></div><input type="number" min={1} step={1} inputMode="numeric" aria-label={t("保留的工作树数量")} disabled={!preferences || busy || !preferences.auto_cleanup_enabled} value={count ?? preferences?.keep_count ?? ""} onChange={event => setCount(event.target.value)} onBlur={commitKeepCount} onKeyDown={event => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); commitKeepCount(); } }} /></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("自动删除旧工作树")}</div><div className="settings-row-description"><span className="settings-worktrees-snapshot-copy">{t("先保存一份恢复快照")}<Tip inline interactive preventDismissOnClick content={t("在原仓库中保存本地提交和当前文件更改（包括 Git 未忽略的未跟踪文件），以便恢复工作树")}><button type="button" className="settings-worktrees-snapshot-info" aria-label={t("关于恢复快照")}><Info size={15} aria-hidden="true" /></button></Tip></span></div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("自动删除旧工作树")} disabled={!preferences || busy} aria-checked={autoCleanupEnabled} data-active={autoCleanupEnabled} aria-haspopup={autoCleanupEnabled ? "dialog" : undefined} aria-expanded={autoCleanupEnabled ? confirmingAutoCleanupDisable : undefined} onClick={() => { void toggleAutoCleanup(); }}><span /></button></div>
+        <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("保留的工作树数量")}</div><div className="settings-row-description">{t("较旧的工作树会自动删除。已置顶或进行中的聊天所用的工作树会保留。")}</div></div><input type="number" min={1} step={1} inputMode="numeric" aria-label={t("保留的工作树数量")} disabled={!preferences || busy || !preferences.auto_cleanup_enabled} value={count ?? preferences?.keep_count ?? ""} onChange={event => setCount(event.target.value)} onBlur={commitKeepCount} onKeyDown={event => { if (event.key === "Enter" && !isImeComposingEvent(event)) { event.preventDefault(); commitKeepCount(); } }} /></div>
         <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("删除工作树前询问")}</div><div className="settings-row-description">{t("适用于你手动删除的工作树。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("删除工作树前询问")} disabled={!preferences || busy} aria-checked={preferences?.confirm_before_delete ?? true} data-active={preferences?.confirm_before_delete ?? true} onClick={() => void save({ confirm_before_delete: !preferences!.confirm_before_delete })}><span /></button></div>
       </div></section>
       <section className="settings-group"><div className="settings-section-heading settings-section-heading-row"><h3 className="settings-group-title">{t(isEmpty ? "暂无工作树" : "工作树")}</h3><button type="button" className="settings-icon-button settings-refresh-button settings-worktrees-refresh" aria-label={t("刷新")} title={t("刷新")} disabled={loading} aria-busy={loading} onClick={() => setRevision(value => value + 1)}>

@@ -192,3 +192,105 @@ it("labels retain count cleanly, saves keep_count updates, and shows snapshot sc
     vi.unstubAllGlobals();
   }
 });
+
+it("keeps worktree root input editable and uncommitted across IME Enter (isComposing and keyCode 229)", async () => {
+  let current = { ...preferences };
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") { current = { ...current, ...JSON.parse(init.body) }; return response(current); }
+    return snapshot(url);
+  });
+  render(<WorktreesTab />); await ready();
+  const rootInput = screen.getByRole("textbox", { name: "工作树根目录" }) as HTMLInputElement;
+  const candidate = "/audit/工作树根目录/完整中文候选未确认";
+  fireEvent.change(rootInput, { target: { value: candidate } });
+  rootInput.focus();
+
+  for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+    expect(fireEvent.keyDown(rootInput, { key: "Enter", ...composition })).toBe(true);
+    expect(rootInput.disabled).toBe(false);
+    expect(rootInput.value).toBe(candidate);
+    expect(document.activeElement).toBe(rootInput);
+    expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
+  }
+
+  expect(fireEvent.keyDown(rootInput, { key: "Enter", isComposing: false })).toBe(false);
+  await waitFor(() => expect(current.worktree_root).toBe(candidate));
+  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
+});
+
+it("declares and updates dialog trigger accessibility attributes on the auto cleanup toggle", async () => {
+  let current = { ...preferences, auto_cleanup_enabled: true };
+  let failNextPut = false;
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "PUT") {
+      if (failNextPut) { failNextPut = false; return response({ detail: "Auto cleanup save failed" }, 500); }
+      current = { ...current, ...JSON.parse(init.body) };
+      return response(current);
+    }
+    return url.pathname === "/api/settings/worktrees" ? response(current) : snapshot(url);
+  });
+  render(<WorktreesTab />); await ready();
+  const toggleSwitch = () => screen.getByRole("switch", { name: "自动删除旧工作树" });
+  expect(toggleSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(toggleSwitch().getAttribute("aria-haspopup")).toBe("dialog");
+  expect(toggleSwitch().getAttribute("aria-expanded")).toBe("false");
+
+  // 1. Cancel via button
+  toggleSwitch().focus();
+  fireEvent.click(toggleSwitch());
+  const dialog1 = await screen.findByRole("dialog", { name: "停用工作树自动删除？" });
+  expect(toggleSwitch().getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(within(dialog1).getByRole("button", { name: "保持自动删除", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(toggleSwitch().getAttribute("aria-expanded")).toBe("false"));
+  expect(document.activeElement).toBe(toggleSwitch());
+
+  // 2. Dismiss via Escape
+  toggleSwitch().focus();
+  fireEvent.click(toggleSwitch());
+  const dialog2 = await screen.findByRole("dialog", { name: "停用工作树自动删除？" });
+  expect(toggleSwitch().getAttribute("aria-expanded")).toBe("true");
+  fireEvent.keyDown(dialog2, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(toggleSwitch().getAttribute("aria-expanded")).toBe("false"));
+  expect(document.activeElement).toBe(toggleSwitch());
+
+  // 3. Dismiss via backdrop click
+  toggleSwitch().focus();
+  fireEvent.click(toggleSwitch());
+  const dialog3 = await screen.findByRole("dialog", { name: "停用工作树自动删除？" });
+  expect(toggleSwitch().getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(dialog3.parentElement!);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(toggleSwitch().getAttribute("aria-expanded")).toBe("false"));
+  expect(document.activeElement).toBe(toggleSwitch());
+  expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
+
+  // 4. Confirm disable -> PUT fails: stays checked with dialog attributes and expanded=false
+  failNextPut = true;
+  toggleSwitch().focus();
+  fireEvent.click(toggleSwitch());
+  const dialog4 = await screen.findByRole("dialog", { name: "停用工作树自动删除？" });
+  fireEvent.click(within(dialog4).getByRole("button", { name: "停用自动删除", exact: true }));
+  await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("Auto cleanup save failed"));
+  expect(toggleSwitch().getAttribute("aria-checked")).toBe("true");
+  expect(toggleSwitch().getAttribute("aria-haspopup")).toBe("dialog");
+  expect(toggleSwitch().getAttribute("aria-expanded")).toBe("false");
+
+  // 5. Confirm disable -> PUT succeeds: unchecked and clears dialog trigger attributes
+  toggleSwitch().focus();
+  fireEvent.click(toggleSwitch());
+  const dialog5 = await screen.findByRole("dialog", { name: "停用工作树自动删除？" });
+  fireEvent.click(within(dialog5).getByRole("button", { name: "停用自动删除", exact: true }));
+  await waitFor(() => expect(toggleSwitch().getAttribute("aria-checked")).toBe("false"));
+  expect(toggleSwitch().getAttribute("aria-haspopup")).toBeNull();
+  expect(toggleSwitch().getAttribute("aria-expanded")).toBeNull();
+  expect(current.auto_cleanup_enabled).toBe(false);
+
+  // 6. Re-enable directly without confirmation -> restores closed dialog trigger attributes
+  fireEvent.click(toggleSwitch());
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(toggleSwitch().getAttribute("aria-checked")).toBe("true"));
+  expect(toggleSwitch().getAttribute("aria-haspopup")).toBe("dialog");
+  expect(toggleSwitch().getAttribute("aria-expanded")).toBe("false");
+});

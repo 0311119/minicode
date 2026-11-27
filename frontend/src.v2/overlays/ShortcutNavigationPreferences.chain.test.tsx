@@ -1,8 +1,10 @@
 /* @vitest-environment jsdom */
 import { sidebarWidthHost } from "../../test/sidebar-width-host";
+import { useRef } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ShortcutsTab } from "./ShortcutsTab";
+import { useEscapeKey } from "../hooks/useFocusTrap";
 import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { useDesktopBehaviorPreferences } from "../hooks/useDesktopBehaviorPreferences";
 import { useAppStore } from "../stores";
@@ -343,4 +345,35 @@ it("surfaces partial failure and preserves retry when externalBrowserLinkShortcu
     consoleErrorSpy.mockRestore();
     localStorage.removeItem(LS.shortcutBindings);
   }
+});
+
+it("preserves the text search query, filtered results, and outer settings on composing Escape", async () => {
+  const closeOuter = vi.fn();
+  function Boundary() {
+    const ref = useRef<HTMLElement>(null);
+    useEscapeKey(closeOuter, true, ref);
+    return <section ref={ref}><ShortcutsTab active /></section>;
+  }
+  render(<Boundary />);
+  const search = await screen.findByRole("textbox", { name: "搜索快捷键" }) as HTMLInputElement;
+  await waitFor(() => expect(screen.getByRole("button", { name: /^数字快捷键，当前：/ })).toHaveProperty("disabled", false));
+  const initialRows = document.querySelectorAll("[data-shortcut-id]").length;
+  expect(initialRows).toBeGreaterThan(0);
+
+  fireEvent.change(search, { target: { value: "中文候选未确认" } });
+  search.focus();
+  expect(document.querySelectorAll("[data-shortcut-id]")).toHaveLength(0);
+
+  for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+    expect(fireEvent.keyDown(search, { key: "Escape", ...composition })).toBe(true);
+    expect(search.value).toBe("中文候选未确认");
+    expect(document.querySelectorAll("[data-shortcut-id]")).toHaveLength(0);
+    expect(document.activeElement).toBe(search);
+    expect(closeOuter).not.toHaveBeenCalled();
+  }
+
+  expect(fireEvent.keyDown(search, { key: "Escape", isComposing: false })).toBe(false);
+  expect(search.value).toBe("");
+  expect(document.querySelectorAll("[data-shortcut-id]").length).toBe(initialRows);
+  expect(closeOuter).not.toHaveBeenCalled();
 });

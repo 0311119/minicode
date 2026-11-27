@@ -10,6 +10,7 @@ import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { SelectMenu } from "../components/SelectMenu";
 import type { BedrockGuidance, BedrockSignIn } from "./BedrockSetup";
 import { showConfirm } from "./DialogService";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 import type { EffortLevel } from "../stores/types";
 import { useAppStore } from "../stores";
 import { selectableModelsForProvider } from "../lib/provider-models";
@@ -1504,6 +1505,7 @@ export const ProviderTab = ({
 
   const providerList = () => (
     <div className="provider-settings" onKeyDown={(event) => {
+      if (isImeComposingEvent(event)) return;
       if (event.key === "Escape" && !event.defaultPrevented && providerView === "detail") {
         event.preventDefault(); event.stopPropagation(); openProviderList();
       }

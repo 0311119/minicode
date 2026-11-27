@@ -154,4 +154,30 @@ describe("PDF viewer integration", () => {
     expect(page.value).toBe("12");
     await act(async () => {});
   });
+
+  it("ignores IME Enter composition (isComposing and keyCode 229) without jumping pages or resetting candidate text", async () => {
+    render(<PdfAttachmentPreview url="http://localhost/report.pdf" name="Report" />);
+    const page = screen.getByRole("textbox", { name: "当前页" }) as HTMLInputElement;
+    await waitFor(() => expect(page.disabled).toBe(false));
+    page.focus();
+
+    for (const [candidate, composition] of [
+      ["12", { isComposing: true }],
+      ["12", { isComposing: false, keyCode: 229 }],
+      ["１２", { isComposing: true }],
+      ["１２", { isComposing: false, keyCode: 229 }],
+    ] as const) {
+      fireEvent.change(page, { target: { value: candidate } });
+      expect(fireEvent.keyDown(page, { key: "Enter", ...composition })).toBe(true);
+      expect(pdf.viewer.currentPageNumber).toBe(1);
+      expect(page.value).toBe(candidate);
+      expect(document.activeElement).toBe(page);
+    }
+
+    fireEvent.change(page, { target: { value: "12" } });
+    expect(fireEvent.keyDown(page, { key: "Enter", isComposing: false })).toBe(false);
+    expect(pdf.viewer.currentPageNumber).toBe(12);
+    expect(page.value).toBe("12");
+    await act(async () => {});
+  });
 });

@@ -283,3 +283,28 @@ it("uses an explicit Edit button that keeps row copy non-interactive and restore
   const restored = await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" });
   expect(document.activeElement).toBe(restored);
 });
+
+it("ignores IME Ctrl+Enter and Meta+S composition events without saving or closing the instructions editor", async () => {
+  const draft = "尚在组合输入的完整中文自定义指令\n第二行应保留";
+  render(<PersonalizationTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" }));
+  const editor = await screen.findByRole("textbox", { name: "自定义指令" }) as HTMLTextAreaElement;
+  await waitFor(() => expect(editor.value).toBe("original instruction"));
+  fireEvent.change(editor, { target: { value: draft } });
+  editor.focus();
+
+  for (const composition of [{ isComposing: true }, { isComposing: false, keyCode: 229 }] as const) {
+    for (const keyInit of [{ key: "Enter", ctrlKey: true }, { key: "s", metaKey: true }] as const) {
+      expect(fireEvent.keyDown(editor, { ...keyInit, ...composition })).toBe(true);
+      expect(screen.getByRole("textbox", { name: "自定义指令" })).toBe(editor);
+      expect(editor.value).toBe(draft);
+      expect(document.activeElement).toBe(editor);
+      expect(mocks.request.mock.calls.filter(([, action]) => action === "update-instructions")).toEqual([]);
+      expect(mocks.toast).not.toHaveBeenCalled();
+    }
+  }
+
+  expect(fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true, isComposing: false })).toBe(false);
+  await waitFor(() => expect(mocks.request).toHaveBeenCalledWith("local", "update-instructions", { instructions: draft }));
+  expect(mocks.request.mock.calls.filter(([, action]) => action === "update-instructions")).toHaveLength(1);
+});

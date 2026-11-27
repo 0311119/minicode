@@ -195,6 +195,24 @@ export function useFocusTrap(isActive: boolean, fallbackFocusRef?: RefObject<HTM
   return containerRef;
 }
 
+export function isImeComposingEvent(
+  event: {
+    key?: string;
+    keyCode?: number;
+    isComposing?: boolean;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number; key?: string };
+  },
+): boolean {
+  return Boolean(
+    event.isComposing
+    || event.nativeEvent?.isComposing
+    || event.keyCode === 229
+    || event.nativeEvent?.keyCode === 229
+    || event.key === "Process"
+    || event.nativeEvent?.key === "Process",
+  );
+}
+
 /**
  * useEscapeKey - Call a function when Escape key is pressed
  *
@@ -211,7 +229,7 @@ export function useEscapeKey(callback: () => void, isActive = true, scopeRef?: R
     if (!isActive) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposingEvent(e)) return;
       const trap = activeFocusTraps.at(-1);
       const ownsEscape = !scopeRef || (trap ? trap === scopeRef.current
         : Boolean(scopeRef.current?.contains(e.target as Node)) || e.target === document.body || e.target === document);

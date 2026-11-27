@@ -3,6 +3,7 @@ import { PromptSourceIcon } from "../lib/prompt-source-icons";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { UserInputQuestionDraft } from "../stores/types";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 
 export interface RequestInputPanelQuestion {
   id: string;
@@ -75,7 +76,7 @@ export function RequestInputPanel({ questions, initialDraft, responding, error, 
   return <form ref={root} tabIndex={0} className="inline-request-input" aria-busy={responding}
     data-request-input-navigation="true" onSubmit={event => { event.preventDefault(); if (!busy) submitCurrent(); }}
     onKeyDown={event => {
-      if (event.nativeEvent.isComposing || event.defaultPrevented) return;
+      if (isImeComposingEvent(event) || event.defaultPrevented) return;
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); stopAdvance(); if (!responding) onCancel(); return; }
       if (busy || event.target instanceof HTMLElement && event.target.closest("textarea, input")) return;
       if (event.key >= "1" && event.key <= "9" && !event.altKey && !event.ctrlKey && !event.metaKey) {
@@ -133,7 +134,11 @@ export function RequestInputPanel({ questions, initialDraft, responding, error, 
           onFocus={() => { if (answer.selectedOptionId !== null) setAnswer({ ...answer, selectedOptionId: null }); }}
           onChange={event => setAnswer({ selectedOptionId: null, freeformText: event.target.value })}
           onKeyDown={event => {
-            if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); if (!event.nativeEvent.isComposing && !busy) advance(draft.answers); }
+            if (isImeComposingEvent(event)) return;
+            if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              if (!busy) advance(draft.answers);
+            }
           }} />}
         <button type="button" className="inline-request-submit" data-has-answer={Boolean(answer.freeformText.trim())}
           disabled={busy} onClick={skipOrSubmitCustom}>{answer.freeformText.trim() ? last ? t("提交") : t("下一步") : t("跳过")}</button>

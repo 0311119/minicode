@@ -12,6 +12,7 @@ import { pushToast } from "./ToastContainer";
 import { SelectMenu } from "../components/SelectMenu";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { isDesktop } from "../desktop/runtime";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
 import type { ExternalBrowserLinkShortcut, PrimaryNumberShortcutTarget } from "../lib/shortcut-navigation";
 
 type ShortcutCapture = { action: ShortcutActionId; mode: "set" | "replace" | "append"; previousBinding: string | null };
@@ -246,10 +247,14 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
             aria-label={tr(byKeystrokes ? "请按快捷键搜索" : "搜索快捷键")}
             onKeyDown={event => {
               if (!byKeystrokes) {
-                if (event.key === "Escape" && query) { event.preventDefault(); event.stopPropagation(); setQuery(""); }
+                if (event.key === "Escape" && query && !isImeComposingEvent(event)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setQuery("");
+                }
                 return;
               }
-              if (event.nativeEvent.isComposing || event.repeat) return;
+              if (isImeComposingEvent(event) || event.repeat) return;
               event.preventDefault(); event.stopPropagation();
               if (event.key === "Escape" && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) { setQuery(""); setByKeystrokes(false); return; }
               const chord = shortcutFromEvent(event.nativeEvent);
