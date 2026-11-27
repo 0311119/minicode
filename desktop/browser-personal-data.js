@@ -85,7 +85,8 @@ function createBrowserPersonalData({ filePath, safeStorage }) {
     const current = load();
     const existing = raw.id ? passwordById(raw.id) : null;
     const note = normalizePasswordNote(raw.note, typeof existing?.note === "string" ? existing.note : "");
-    const record = { id: raw.id || randomUUID(), origin: passwordOrigin(raw.origin), username: raw.username.trim(), password: raw.password, note };
+    const origin = existing ? existing.origin : passwordOrigin(raw.origin);
+    const record = { id: raw.id || randomUUID(), origin, username: raw.username.trim(), password: raw.password, note };
     if (current.passwords.some(item => item.id !== record.id && item.origin === record.origin && item.username === record.username)) throw new Error("A password for this website and username already exists.");
     commit({ ...current, passwords: [...current.passwords.filter(item => item.id !== record.id), record] });
   }

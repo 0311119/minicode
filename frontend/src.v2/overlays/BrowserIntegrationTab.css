@@ -64,6 +64,11 @@
 .settings-browser-password-toggle:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
 .settings-browser-password-note-footer { display: flex; justify-content: space-between; gap: 12px; font-size: var(--mc-font-caption); color: var(--text-muted); }
 .settings-browser-password-note-footer[data-invalid="true"] { color: var(--state-danger); }
+.settings-browser-password-site-list { display: grid; gap: 4px; min-width: 0; }
+.settings-browser-password-site-link { color: var(--accent-primary); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: fit-content; max-width: 100%; }
+.settings-browser-password-site-link:hover { text-decoration: underline; }
+.settings-browser-password-site-link:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; border-radius: 4px; }
+.settings-browser-personal-field-error { margin: 0; color: var(--state-danger); font-size: var(--mc-font-caption); }
 .settings-browser-password-details-list { display: grid; gap: 14px; }
 .settings-browser-password-detail-label { font-size: var(--mc-font-secondary); color: var(--text-secondary); }
 .settings-browser-password-detail-value { padding: 8px 11px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--surface-subtle); color: var(--text-primary); word-break: break-all; }

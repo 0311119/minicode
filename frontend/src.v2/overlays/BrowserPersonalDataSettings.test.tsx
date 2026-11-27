@@ -984,3 +984,209 @@ it("moves focus to the first password result on Enter when matched and provides 
   expect(document.activeElement).toBe(enSearch);
   expect(screen.queryByRole("button", { name: "Clear search" })).toBeNull();
 });
+
+it("enforces missing-TLD blur and submit gating on Add password with localized suggestions in both locales", async () => {
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  // 1. Chinese locale: http://localhost blur shows missing-TLD suggestion, sets aria-invalid & aria-describedby, disables Save.
+  fireEvent.click(await screen.findByRole("button", { name: "添加", exact: true }));
+  const zhSite = screen.getByLabelText("网站") as HTMLInputElement;
+  const zhPassword = screen.getByLabelText("密码") as HTMLInputElement;
+  fireEvent.change(zhSite, { target: { value: "http://localhost" } });
+  fireEvent.blur(zhSite);
+
+  const zhAlert = await screen.findByRole("alert");
+  expect(zhAlert.textContent).toBe("添加顶级域名，例如 http://localhost.com");
+  expect(zhSite.getAttribute("aria-invalid")).toBe("true");
+  expect(zhSite.getAttribute("aria-describedby")).toBe(zhAlert.id);
+
+  fireEvent.change(zhPassword, { target: { value: "secret-123" } });
+  const zhSaveBtn = screen.getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+  expect(zhSaveBtn.disabled).toBe(true);
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // Submitting without blur via form still blocks dotless origin cleanly.
+  fireEvent.change(zhSite, { target: { value: "http://intranet" } });
+  fireEvent.submit(zhSite.closest("form")!);
+  expect((await screen.findByRole("alert")).textContent).toBe("添加顶级域名，例如 http://intranet.com");
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // Correcting website to dotted URL clears error and restores Save.
+  fireEvent.change(zhSite, { target: { value: "https://example.com" } });
+  fireEvent.blur(zhSite);
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(zhSite.getAttribute("aria-invalid")).toBeNull();
+  expect(zhSaveBtn.disabled).toBe(false);
+  fireEvent.click(zhSaveBtn);
+  await waitFor(() => expect(api.savePassword).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加密码" })).toBeNull());
+
+  // 2. English locale: http://[::1] blur shows English missing-TLD suggestion and blocks save.
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Add", exact: true }));
+  const enSite = screen.getByLabelText("Website") as HTMLInputElement;
+  const enPassword = screen.getByLabelText("Password") as HTMLInputElement;
+  fireEvent.change(enSite, { target: { value: "http://[::1]" } });
+  fireEvent.blur(enSite);
+
+  const enAlert = await screen.findByRole("alert");
+  expect(enAlert.textContent).toBe("Add a top-level domain, like http://[::1].com");
+  expect(enSite.getAttribute("aria-invalid")).toBe("true");
+  expect(enSite.getAttribute("aria-describedby")).toBe(enAlert.id);
+
+  fireEvent.change(enPassword, { target: { value: "secret-123" } });
+  expect((screen.getByRole("button", { name: "Save", exact: true }) as HTMLButtonElement).disabled).toBe(true);
+  expect(api.savePassword).toHaveBeenCalledTimes(1);
+});
+
+it("exposes accessible list and listitem semantics with localized list labels across filtered and empty states", async () => {
+  records.passwords = [
+    { id: "list-1", origin: "https://alpha.example", username: "user-a", password: "pa" },
+    { id: "list-2", origin: "https://beta.example", username: "user-b", password: "pb" },
+  ];
+
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  const zhList = await screen.findByRole("list", { name: "已保存的密码" });
+  expect(within(zhList).getAllByRole("listitem")).toHaveLength(2);
+
+  // Filtered match keeps list/listitem semantics for the remaining entry.
+  const zhSearch = screen.getByRole("textbox", { name: "搜索 密码管理器" });
+  fireEvent.change(zhSearch, { target: { value: "alpha" } });
+  expect(within(screen.getByRole("list", { name: "已保存的密码" })).getAllByRole("listitem")).toHaveLength(1);
+
+  // Activation still fetches the original record ID without extra writes.
+  fireEvent.click(screen.getByRole("button", { name: "alpha.example user-a" }));
+  await screen.findByRole("dialog", { name: "密码详情" });
+  expect(api.getPassword).toHaveBeenCalledWith({ id: "list-1" });
+  fireEvent.click(screen.getByRole("button", { name: "完成", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // No-match state hides list and shows empty state.
+  fireEvent.change(zhSearch, { target: { value: "nonexistent" } });
+  expect(screen.queryByRole("list")).toBeNull();
+  expect(screen.getByText("没有匹配的密码")).toBeTruthy();
+
+  // English locale exposes localized list aria-label.
+  fireEvent.change(zhSearch, { target: { value: "" } });
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  const enList = await screen.findByRole("list", { name: "Saved passwords" });
+  expect(within(enList).getAllByRole("listitem")).toHaveLength(2);
+
+  records.passwords = [];
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="passwords" active={false} breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  await screen.findByText("No saved passwords");
+  expect(screen.queryByRole("list")).toBeNull();
+});
+
+it("keeps website immutable as a site link in Edit, focuses username, allows unchanged Save, and gates empty/duplicate/overlong inputs", async () => {
+  records.passwords = [
+    { id: "pw-a", origin: "https://site.example", username: "alice", password: "secret-a", note: "existing note" },
+    { id: "pw-b", origin: "https://site.example", username: "bob", password: "secret-b", note: "" },
+  ];
+
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  // Open Edit directly from row menu on alice -> site is rendered as link (no website textbox), username has focus, Save is enabled with 0 changes.
+  fireEvent.click(await screen.findByRole("button", { name: "site.example alice" }));
+  const details = await screen.findByRole("dialog", { name: "密码详情" });
+  fireEvent.click(within(details).getByRole("button", { name: "编辑", exact: true }));
+  const editDialog = await screen.findByRole("dialog", { name: "编辑密码" });
+
+  expect(within(editDialog).queryByLabelText("网站")).toBeNull();
+  const siteLink = within(editDialog).getByRole("link", { name: "site.example" }) as HTMLAnchorElement;
+  expect(siteLink.getAttribute("href")).toBe("https://site.example");
+  expect(siteLink.getAttribute("target")).toBe("_blank");
+
+  const usernameInput = within(editDialog).getByLabelText("用户名") as HTMLInputElement;
+  expect(document.activeElement).toBe(usernameInput);
+
+  const saveBtn = within(editDialog).getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+  expect(saveBtn.disabled).toBe(false);
+
+  // Unchanged save succeeds, closes Edit dialog, and retains exact ID, origin, username, password, note.
+  fireEvent.click(saveBtn);
+  await waitFor(() => expect(api.savePassword).toHaveBeenCalledWith({
+    id: "pw-a",
+    origin: "https://site.example",
+    username: "alice",
+    password: "secret-a",
+    note: "existing note",
+  }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+  fireEvent.click(within(await screen.findByRole("dialog", { name: "密码详情" })).getByRole("button", { name: "完成", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  // Duplicate username, empty password, and overlong note remain disabled with errors; switching to English keeps contract.
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "site.example alice" }));
+  fireEvent.click(within(await screen.findByRole("dialog", { name: "Password details" })).getByRole("button", { name: "Edit", exact: true }));
+  const enEdit = await screen.findByRole("dialog", { name: "Edit password" });
+  const enUser = within(enEdit).getByLabelText("Username") as HTMLInputElement;
+  const enPw = within(enEdit).getByLabelText("Password") as HTMLInputElement;
+  const enNote = within(enEdit).getByLabelText("Note") as HTMLTextAreaElement;
+  const enSave = within(enEdit).getByRole("button", { name: "Save", exact: true }) as HTMLButtonElement;
+
+  fireEvent.change(enUser, { target: { value: "bob" } });
+  const dupAlert = await within(enEdit).findByRole("alert");
+  expect(dupAlert.textContent).toBe("A password for this website and username is already saved.");
+  expect(enUser.getAttribute("aria-invalid")).toBe("true");
+  expect(enSave.disabled).toBe(true);
+
+  fireEvent.change(enUser, { target: { value: "alice-v2" } });
+  expect(within(enEdit).queryByRole("alert")).toBeNull();
+  expect(enSave.disabled).toBe(false);
+
+  fireEvent.change(enPw, { target: { value: "" } });
+  expect(enPw.getAttribute("aria-invalid")).toBe("true");
+  expect(enSave.disabled).toBe(true);
+
+  fireEvent.change(enPw, { target: { value: "secret-a2" } });
+  fireEvent.change(enNote, { target: { value: "n".repeat(1001) } });
+  expect(enSave.disabled).toBe(true);
+
+  fireEvent.change(enNote, { target: { value: "updated note" } });
+  expect(enSave.disabled).toBe(false);
+  fireEvent.click(enSave);
+  await waitFor(() => expect(api.savePassword).toHaveBeenLastCalledWith({
+    id: "pw-a",
+    origin: "https://site.example",
+    username: "alice-v2",
+    password: "secret-a2",
+    note: "updated note",
+  }));
+});

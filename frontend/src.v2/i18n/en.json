@@ -2870,5 +2870,6 @@
   "备注最多支持 {max} 个字符。": "Notes can be up to {max} characters.",
   "备注不能超过 {max} 个字符。": "Notes must be {max} characters or fewer.",
   "备注必须是文本。": "Password note must be text.",
+  "添加顶级域名，例如 {suggestion}": "Add a top-level domain, like {suggestion}",
   "{count}/{max}": "{count}/{max}"
 }

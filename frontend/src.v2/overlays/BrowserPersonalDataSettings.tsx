@@ -10,7 +10,7 @@ import { registerActiveSurfaceUndoHandler } from "../composer/composer-edit-hist
 import { BrowserSiteSettings } from "./BrowserSiteSettings";
 
 type ManagementSection = "passwords" | "contacts" | "sites";
-type PersonalDataErrorField = "origin" | "password" | "note" | "fullName" | "email" | null;
+type PersonalDataErrorField = "origin" | "username" | "password" | "note" | "fullName" | "email" | null;
 type PasswordOriginIssue = "invalid_url" | "unsupported_protocol" | "url_credentials";
 
 const PASSWORD_NOTE_WARNING_CHARACTER_COUNT = 900;
@@ -71,6 +71,24 @@ function normalizeSavedPasswordOrigin(origin: string): string {
   }
 }
 
+function formatPasswordSiteLabel(origin: string): string {
+  try {
+    return new URL(origin.trim()).host || origin.trim();
+  } catch {
+    return origin.trim();
+  }
+}
+
+function safePasswordSiteHref(origin: string): string | undefined {
+  try {
+    const trimmed = origin.trim();
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isValidContactEmail(email: string, input?: HTMLInputElement | null): boolean {
   return !input?.validity?.typeMismatch && CONTACT_EMAIL_RE.test(email);
 }
@@ -114,13 +132,13 @@ function originIssueMessage(issue: PasswordOriginIssue, t: Translate): string {
 function formatPersonalDataError(
   reason: unknown,
   t: Translate,
-  context: { scope: "save" | "action"; origin?: string; hasOrigin?: boolean },
+  context: { scope: "save" | "action"; origin?: string; hasOrigin?: boolean; isEdit?: boolean },
 ): { field: PersonalDataErrorField; message: string } {
   console.warn("[browser-personal-data]", reason);
   const detail = stripElectronIpcPrefix(reason);
 
   if (/already exists/i.test(detail)) {
-    return { field: "origin", message: t("该网站和用户名已保存过密码。") };
+    return { field: context.isEdit ? "username" : "origin", message: t("该网站和用户名已保存过密码。") };
   }
   if (/1000 characters or fewer/i.test(detail)) {
     return { field: "note", message: t("备注不能超过 {max} 个字符。", { max: PASSWORD_NOTE_MAX_CHARACTER_COUNT }) };
@@ -514,7 +532,7 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
         )}
       </div>
       <div className="settings-browser-history-section-heading"><h3>{section === "passwords" ? t("已保存的密码") : t("已保存的地址")}</h3><button ref={addButtonRef} type="button" className="settings-action-button" disabled={busy || openingPassword} onClick={event => section === "passwords" ? openNewPassword(event.currentTarget) : openContactEditor({ ...EMPTY_CONTACT }, event.currentTarget)}>{t("添加")}</button></div>
-      {section === "passwords" ? passwords.length ? <div className="settings-card">{passwords.map((item, index) => <div className="settings-row settings-browser-personal-row" key={item.id}><Globe2 size={18} aria-hidden="true" /><button ref={index === 0 ? firstPasswordButtonRef : undefined} type="button" disabled={busy || openingPassword} className="settings-browser-personal-item" aria-label={[new URL(item.origin).hostname, item.username].filter(Boolean).join(" ")} onClick={event => void openPasswordDetails(item.id, event.currentTarget)}><span>{new URL(item.origin).hostname}</span><small>{item.username}</small></button><button type="button" className="settings-browser-history-actions" aria-label={t("密码操作：{site}", { site: item.origin })} aria-haspopup="menu" disabled={busy || openingPassword} onClick={event => actions(event, item.id)}><MoreHorizontal size={16} /></button></div>)}</div> : <p>{query ? t("没有匹配的密码") : t("尚未保存密码")}</p>
+      {section === "passwords" ? passwords.length ? <div className="settings-card" role="list" aria-label={t("已保存的密码")}>{passwords.map((item, index) => <div className="settings-row settings-browser-personal-row" role="listitem" key={item.id}><Globe2 size={18} aria-hidden="true" /><button ref={index === 0 ? firstPasswordButtonRef : undefined} type="button" disabled={busy || openingPassword} className="settings-browser-personal-item" aria-label={[new URL(item.origin).hostname, item.username].filter(Boolean).join(" ")} onClick={event => void openPasswordDetails(item.id, event.currentTarget)}><span>{new URL(item.origin).hostname}</span><small>{item.username}</small></button><button type="button" className="settings-browser-history-actions" aria-label={t("密码操作：{site}", { site: item.origin })} aria-haspopup="menu" disabled={busy || openingPassword} onClick={event => actions(event, item.id)}><MoreHorizontal size={16} /></button></div>)}</div> : <p>{query ? t("没有匹配的密码") : t("尚未保存密码")}</p>
         : matchingContacts.length ? <div className="settings-card">{matchingContacts.map(item => {
           const primary = contactSummaryLabel(item);
           const sublabel = contactSummarySublabel(item, primary);
@@ -566,6 +584,7 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
       <PasswordEditor
         active={active}
         initial={passwordDraft}
+        existingPasswords={status?.items ?? []}
         fallbackFocusRef={editorReturnFocusTargetRef}
         onClose={() => setPasswordDraft(null)}
         onSaved={saved => {
@@ -919,19 +938,38 @@ function PersonalDataDialog({
   );
 }
 
-function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }: { active: boolean; initial: BrowserSavedPassword; fallbackFocusRef?: RefObject<HTMLElement | null>; onClose: () => void; onSaved: (saved: BrowserSavedPassword) => void }) {
+function PasswordEditor({
+  active,
+  initial,
+  existingPasswords = [],
+  fallbackFocusRef,
+  onClose,
+  onSaved,
+}: {
+  active: boolean;
+  initial: BrowserSavedPassword;
+  existingPasswords?: Array<{ id: string; origin: string; username: string }>;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  onSaved: (saved: BrowserSavedPassword) => void;
+}) {
   const { t } = useI18n();
   const normalizedInitial = useMemo(() => normalizePasswordDraft(initial), [initial]);
+  const isEdit = Boolean(normalizedInitial.id);
   const [draft, setDraft] = useState<BrowserSavedPassword>(() => normalizedInitial);
   const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [errorField, setErrorField] = useState<PersonalDataErrorField>(null);
+  const [websiteBlurError, setWebsiteBlurError] = useState<string | null>(null);
   const [errorVersion, setErrorVersion] = useState(0);
   const errorId = useId();
+  const websiteErrorId = useId();
+  const usernameErrorId = useId();
   const noteHintId = useId();
   const passwordInputId = useId();
   const originRef = useRef<HTMLInputElement>(null);
+  const usernameRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
   const noteRef = useRef<HTMLTextAreaElement>(null);
 
@@ -947,18 +985,65 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
   const noteText = draft.note ?? "";
   const showNoteCounter = noteText.length >= PASSWORD_NOTE_WARNING_CHARACTER_COUNT;
   const noteTooLong = noteText.length > PASSWORD_NOTE_MAX_CHARACTER_COUNT;
-  const hasChanges = !normalizedInitial.id
-    || draft.origin !== normalizedInitial.origin
-    || draft.username !== normalizedInitial.username
-    || draft.password !== normalizedInitial.password
-    || noteText !== (normalizedInitial.note ?? "");
+  const trimmedUsername = draft.username.trim();
+  const normalizedInitialOrigin = useMemo(
+    () => normalizeSavedPasswordOrigin(normalizedInitial.origin),
+    [normalizedInitial.origin],
+  );
+  const editUsernameConflict = isEdit
+    && trimmedUsername !== normalizedInitial.username.trim()
+    && existingPasswords.some(
+      item =>
+        item.id !== normalizedInitial.id
+        && normalizeSavedPasswordOrigin(item.origin) === normalizedInitialOrigin
+        && item.username.trim() === trimmedUsername,
+    );
+
+  const handleWebsiteBlur = () => {
+    if (isEdit) return;
+    const rawWebsite = draft.origin.trim();
+    if (!rawWebsite) {
+      setWebsiteBlurError(null);
+      return;
+    }
+    const issue = classifyPasswordOriginIssue(rawWebsite);
+    if (issue) {
+      setWebsiteBlurError(originIssueMessage(issue, t));
+      return;
+    }
+    if (!rawWebsite.includes(".")) {
+      setWebsiteBlurError(t("添加顶级域名，例如 {suggestion}", { suggestion: `${rawWebsite}.com` }));
+      return;
+    }
+    setWebsiteBlurError(null);
+  };
+
+  const canSave = isEdit
+    ? Boolean(draft.password) && !noteTooLong && !editUsernameConflict
+    : Boolean(draft.origin.trim() && draft.password) && !noteTooLong && !websiteBlurError;
 
   const save = async () => {
     if (busy) return;
-    const originIssue = classifyPasswordOriginIssue(draft.origin);
-    if (originIssue) {
-      setErrorField("origin");
-      setError(originIssueMessage(originIssue, t));
+    if (!isEdit) {
+      const rawWebsite = draft.origin.trim();
+      const originIssue = classifyPasswordOriginIssue(rawWebsite);
+      if (originIssue) {
+        setWebsiteBlurError(null);
+        setErrorField("origin");
+        setError(originIssueMessage(originIssue, t));
+        setErrorVersion(version => version + 1);
+        return;
+      }
+      if (!rawWebsite.includes(".")) {
+        setWebsiteBlurError(null);
+        setErrorField("origin");
+        setError(t("添加顶级域名，例如 {suggestion}", { suggestion: `${rawWebsite}.com` }));
+        setErrorVersion(version => version + 1);
+        return;
+      }
+    } else if (editUsernameConflict) {
+      setErrorField("username");
+      setError(t("该网站和用户名已保存过密码。"));
       setErrorVersion(version => version + 1);
       return;
     }
@@ -977,23 +1062,26 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
 
     const payload: BrowserSavedPassword = {
       ...draft,
+      origin: isEdit ? normalizedInitial.origin : draft.origin,
       note: noteText,
     };
     setBusy(true);
     setError("");
     setErrorField(null);
+    setWebsiteBlurError(null);
     try {
       await desktop()!.browserPersonalData.savePassword(payload);
       onSaved({
         ...payload,
-        origin: normalizeSavedPasswordOrigin(payload.origin),
+        origin: isEdit ? normalizedInitial.origin : normalizeSavedPasswordOrigin(payload.origin),
         username: payload.username.trim(),
       });
     } catch (reason) {
       const formatted = formatPersonalDataError(reason, t, {
         scope: "save",
-        origin: draft.origin,
-        hasOrigin: Boolean(draft.origin.trim()),
+        origin: payload.origin,
+        hasOrigin: Boolean(payload.origin.trim()),
+        isEdit,
       });
       setErrorField(formatted.field);
       setError(formatted.message);
@@ -1007,51 +1095,96 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
     ? passwordRef
     : errorField === "note"
       ? noteRef
-      : errorField === "origin"
-        ? originRef
-        : undefined;
+      : errorField === "username"
+        ? usernameRef
+        : errorField === "origin"
+          ? originRef
+          : undefined;
+
+  const showInlineWebsiteError = Boolean(!isEdit && websiteBlurError && !error);
+  const showInlineUsernameError = Boolean(isEdit && editUsernameConflict && !error);
+  const editSiteHref = isEdit ? safePasswordSiteHref(normalizedInitial.origin) : undefined;
+  const editSiteLabel = isEdit ? formatPasswordSiteLabel(normalizedInitial.origin) : "";
 
   return (
     <PersonalDataDialog
       active={active}
-      title={initial.id ? t("编辑密码") : t("添加密码")}
+      title={isEdit ? t("编辑密码") : t("添加密码")}
       busy={busy}
       error={error}
       errorId={errorId}
       errorVersion={errorVersion}
       errorFieldRef={errorFieldRef}
       fallbackFocusRef={fallbackFocusRef}
-      canSave={Boolean(draft.origin.trim() && draft.password) && !noteTooLong && hasChanges}
+      canSave={canSave}
       onClose={onClose}
       onSave={() => void save()}
     >
-      <label>
-        {t("网站")}
-        <input
-          ref={originRef}
-          required
-          type="url"
-          autoComplete="off"
-          aria-invalid={errorField === "origin" ? true : undefined}
-          aria-describedby={error && errorField === "origin" ? errorId : undefined}
-          value={draft.origin}
-          onChange={event => {
-            clearError();
-            setDraft(current => ({ ...current, origin: event.target.value }));
-          }}
-        />
-      </label>
+      {isEdit ? (
+        <div className="settings-browser-personal-field">
+          <span className="settings-browser-password-detail-label">{t("网站")}</span>
+          <div className="settings-browser-password-site-list">
+            <a
+              className="settings-browser-password-site-link"
+              href={editSiteHref}
+              target="_blank"
+              rel="noreferrer"
+            >
+              {editSiteLabel}
+            </a>
+          </div>
+        </div>
+      ) : (
+        <label>
+          {t("网站")}
+          <input
+            ref={originRef}
+            required
+            autoFocus
+            type="url"
+            autoComplete="off"
+            aria-invalid={errorField === "origin" || Boolean(websiteBlurError) ? true : undefined}
+            aria-describedby={[
+              showInlineWebsiteError ? websiteErrorId : "",
+              error && errorField === "origin" ? errorId : "",
+            ].filter(Boolean).join(" ") || undefined}
+            value={draft.origin}
+            onChange={event => {
+              clearError();
+              if (websiteBlurError) setWebsiteBlurError(null);
+              setDraft(current => ({ ...current, origin: event.target.value }));
+            }}
+            onBlur={handleWebsiteBlur}
+          />
+          {showInlineWebsiteError && (
+            <p id={websiteErrorId} className="settings-browser-personal-field-error" role="alert">
+              {websiteBlurError}
+            </p>
+          )}
+        </label>
+      )}
       <label>
         {t("用户名")}
         <input
+          ref={usernameRef}
+          autoFocus={isEdit}
           autoComplete="off"
-          aria-describedby={error && errorField === "origin" ? errorId : undefined}
+          aria-invalid={editUsernameConflict || errorField === "username" ? true : undefined}
+          aria-describedby={[
+            showInlineUsernameError ? usernameErrorId : "",
+            error && (errorField === "username" || errorField === "origin") ? errorId : "",
+          ].filter(Boolean).join(" ") || undefined}
           value={draft.username}
           onChange={event => {
             clearError();
             setDraft(current => ({ ...current, username: event.target.value }));
           }}
         />
+        {showInlineUsernameError && (
+          <p id={usernameErrorId} className="settings-browser-personal-field-error" role="alert">
+            {t("该网站和用户名已保存过密码。")}
+          </p>
+        )}
       </label>
       <div className="settings-browser-personal-field">
         <label htmlFor={passwordInputId}>{t("密码")}</label>
@@ -1062,7 +1195,7 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
             required
             type={showPassword ? "text" : "password"}
             autoComplete="new-password"
-            aria-invalid={errorField === "password" ? true : undefined}
+            aria-invalid={errorField === "password" || (isEdit && !draft.password) ? true : undefined}
             aria-describedby={error && errorField === "password" ? errorId : undefined}
             value={draft.password}
             onChange={event => {

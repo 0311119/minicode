@@ -1449,4 +1449,259 @@ describe("image preview batch 83 reliability fixes", () => {
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull());
     expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
   });
+
+  it("FE-IMAGE-PREVIEW-TOOLBAR-ARROW-NAV: ignores Left/Right inside role=toolbar and inner spans/svgs while keeping backdrop navigation", async () => {
+    const items = [
+      { id: "nav-1", conversationId: "conv-A", alt: "nav-one.png", src: "data:image/png;base64,iVBORw0KGgo=" },
+      { id: "nav-2", conversationId: "conv-A", alt: "nav-two.png", src: "data:image/png;base64,R0lGODlhAQAB" },
+    ];
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "nav-gallery", items, initialIndex: 0 });
+    });
+
+    const dialog = await screen.findByRole("dialog", { name: "Image preview" });
+    expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-one.png");
+
+    // 4 ordinary toolbar buttons and their inner <span>/<svg> descendants must not switch images on ArrowLeft/Right.
+    const toolNames = ["Annotate", "Add comment", "Erase", "Resize"];
+    for (const name of toolNames) {
+      const btn = screen.getByRole("button", { name });
+      btn.focus();
+      dispatchKey(btn, "ArrowRight");
+      expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-one.png");
+
+      const innerSpan = btn.querySelector("span")!;
+      dispatchKey(innerSpan, "ArrowRight");
+      expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-one.png");
+
+      const innerSvg = btn.querySelector("svg")!;
+      dispatchKey(innerSvg, "ArrowLeft");
+      expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-one.png");
+    }
+
+    // Toolbar drag grip handles its own ArrowRight without switching the preview image.
+    const grip = screen.getByRole("button", { name: "Move toolbar" });
+    grip.focus();
+    dispatchKey(grip, "ArrowRight");
+    expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-one.png");
+
+    // Ordinary dialog/backdrop focus switches forward (0 -> 1) and backward (1 -> 0), then Escape closes.
+    dialog.focus();
+    dispatchKey(dialog, "ArrowRight");
+    expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-two.png");
+
+    for (const name of toolNames) {
+      const btn = screen.getByRole("button", { name });
+      btn.focus();
+      dispatchKey(btn, "ArrowLeft");
+      expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-two.png");
+    }
+
+    dialog.focus();
+    dispatchKey(dialog, "ArrowLeft");
+    expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("nav-one.png");
+
+    dispatchKey(dialog, "Escape");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull());
+  });
+
+  it("FE-IMAGE-COPY-OWNER-REFRESH & FE-IMAGE-COPY-NONPNG: refreshes internal owner on expired src, converts non-PNG to real PNG, preserves Save As, and aborts on close/switch", async () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const jpegBytes = new Uint8Array([255, 216, 255, 224, 0, 16, 74, 70]);
+    const webpBytes = new Uint8Array([82, 73, 70, 70, 12, 0, 0, 0, 87, 69, 66, 80]);
+    const pngBlob = new Blob([pngBytes], { type: "image/png" });
+    const jpegBlob = new Blob([jpegBytes], { type: "image/jpeg" });
+    const webpBlob = new Blob([webpBytes], { type: "image/webp" });
+
+    class StubClipboardItem {
+      constructor(public readonly data: Record<string, Blob | Promise<Blob>>) {}
+    }
+    vi.stubGlobal("ClipboardItem", StubClipboardItem);
+
+    const writtenItems: StubClipboardItem[] = [];
+    let rejectNextWrite = false;
+    const clipboardWriteMock = vi.fn(async (items: StubClipboardItem[]) => {
+      if (rejectNextWrite) {
+        rejectNextWrite = false;
+        throw new DOMException("Clipboard write denied", "NotAllowedError");
+      }
+      for (const entry of items) {
+        const keys = Object.keys(entry.data);
+        if (keys.length !== 1 || keys[0] !== "image/png") {
+          throw new DOMException("Only image/png supported", "NotSupportedError");
+        }
+        const payload = await entry.data["image/png"];
+        const head = new Uint8Array(await payload.slice(0, 8).arrayBuffer());
+        if (head[0] !== 137 || head[1] !== 80 || head[2] !== 78 || head[3] !== 71) {
+          throw new DOMException("Clipboard payload is not valid PNG bytes", "NotSupportedError");
+        }
+      }
+      writtenItems.push(...items);
+    });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { write: clipboardWriteMock },
+    });
+
+    // 1. Owned attachment expired direct URL (401) refreshes using captured owner A even after switching store to B.
+    let resolveOriginal!: (blob: Blob) => void;
+    fetchAttachmentOriginalMock.mockImplementationOnce(
+      () => new Promise<Blob>((resolve) => { resolveOriginal = resolve; }),
+    );
+    getWebSocketMock.mockReturnValue({ sessionId: "sess-copy-1" });
+    useAppStore.setState({ conversationId: "conv-A" });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 401 })));
+
+    const ownedItem = {
+      id: "att-item-a",
+      attachmentId: "att-A1",
+      conversationId: "conv-A",
+      source: "attachment" as const,
+      alt: "owned-a.png",
+      src: "http://img.test/api/attachments/raw?artifact_id=att-A1&exp=expired",
+    };
+    const view = render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "copy-owned", items: [ownedItem] });
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open options menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy image" }));
+    await waitFor(() => expect(fetchAttachmentOriginalMock).toHaveBeenCalledTimes(1));
+    expect(fetchAttachmentOriginalMock).toHaveBeenCalledWith("sess-copy-1", "conv-A", "att-A1");
+
+    // Mutate active store conversation to B mid-flight -> copied payload still resolves A cleanly.
+    useAppStore.setState({ conversationId: "conv-B" });
+    await act(async () => {
+      resolveOriginal(pngBlob);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(clipboardWriteMock).toHaveBeenCalledTimes(1));
+    expect(pushToastMock).toHaveBeenCalledWith("Image copied", "success", 1800);
+    expect(pushToastMock).not.toHaveBeenCalledWith(
+      "System cannot copy this image directly; use save image instead.",
+      "warning",
+      3200,
+    );
+
+    // 2. Non-PNG (JPEG and WebP) decode via createImageBitmap + drawImage + bitmap.close() + toBlob("image/png").
+    const bitmapClose = vi.fn();
+    const createBitmapMock = vi.fn(async () => ({ width: 320, height: 180, close: bitmapClose }));
+    vi.stubGlobal("createImageBitmap", createBitmapMock);
+    const drawImageMock = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      drawImage: drawImageMock,
+    }) as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb, mimeType) => {
+      expect(mimeType).toBe("image/png");
+      cb(new Blob([pngBytes], { type: "image/png" }));
+    });
+
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (String(url).includes("photo.jpg")) {
+        return { ok: true, blob: async () => jpegBlob } as unknown as Response;
+      }
+      if (String(url).includes("photo.webp")) {
+        return { ok: true, blob: async () => webpBlob } as unknown as Response;
+      }
+      return { ok: false, blob: async () => new Blob([]) } as unknown as Response;
+    }));
+
+    for (const [id, srcUrl, alt, origBlob, expectedName] of [
+      ["jpg-1", "https://cdn.example/photo.jpg", "photo.jpg", jpegBlob, "photo.jpg"],
+      ["webp-1", "https://cdn.example/photo.webp", "photo.webp", webpBlob, "photo.webp"],
+    ] as const) {
+      pushToastMock.mockClear();
+      createBitmapMock.mockClear();
+      bitmapClose.mockClear();
+      drawImageMock.mockClear();
+
+      act(() => {
+        openImagePreviewOverlay({
+          ownerId: `fmt-${id}`,
+          items: [{ id, alt, src: srcUrl, mediaType: origBlob.type }],
+        });
+      });
+      fireEvent.click(await screen.findByRole("button", { name: "Open options menu" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Copy image" }));
+      await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("Image copied", "success", 1800));
+      expect(createBitmapMock).toHaveBeenCalledWith(origBlob);
+      expect(drawImageMock).toHaveBeenCalledTimes(1);
+      expect(bitmapClose).toHaveBeenCalledTimes(1);
+
+      const saved = await downloadImageItem({ id, alt, src: srcUrl, mediaType: origBlob.type });
+      expect(saved).toBe("saved");
+      expect(saveMock).toHaveBeenLastCalledWith(origBlob, expectedName);
+    }
+
+    // 3. Unowned 3rd-party HTTP 401 never triggers owner refresh and emits clear read error.
+    pushToastMock.mockClear();
+    fetchAttachmentOriginalMock.mockClear();
+    clipboardWriteMock.mockClear();
+    act(() => {
+      openImagePreviewOverlay({
+        ownerId: "third-party-fail",
+        items: [{ id: "tp-1", alt: "tp.png", source: "browser", src: "https://cdn.example/fail.png?artifact_id=decoy" }],
+      });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Open options menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy image" }));
+    await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("Unable to read image data", "error", 3200));
+    expect(fetchAttachmentOriginalMock).not.toHaveBeenCalled();
+    expect(clipboardWriteMock).not.toHaveBeenCalled();
+
+    // 4. Null canvas context / clipboard rejection keep preview open without success toast, and retry works.
+    pushToastMock.mockClear();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValueOnce(null);
+    vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, blob: async () => jpegBlob } as unknown as Response)));
+    act(() => {
+      openImagePreviewOverlay({
+        ownerId: "retry-owner",
+        items: [{ id: "retry-1", alt: "retry.jpg", src: "https://cdn.example/photo.jpg", mediaType: "image/jpeg" }],
+      });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Open options menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy image" }));
+    await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("Could not copy image", "error", 3200));
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    pushToastMock.mockClear();
+    rejectNextWrite = true;
+    fireEvent.click(await screen.findByRole("button", { name: "Open options menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy image" }));
+    await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("Could not copy image", "error", 3200));
+
+    pushToastMock.mockClear();
+    fireEvent.click(await screen.findByRole("button", { name: "Open options menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy image" }));
+    await waitFor(() => expect(pushToastMock).toHaveBeenCalledWith("Image copied", "success", 1800));
+
+    // 5. Closing preview mid-copy aborts late completion cleanly (zero clipboard write, zero toast).
+    pushToastMock.mockClear();
+    clipboardWriteMock.mockClear();
+    let resolveLate!: (blob: Blob) => void;
+    fetchAttachmentOriginalMock.mockImplementationOnce(
+      () => new Promise<Blob>((resolve) => { resolveLate = resolve; }),
+    );
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 401 })));
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "abort-copy", items: [{ ...ownedItem, id: "abort-item" }] });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Open options menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Copy image" }));
+    await waitFor(() => expect(fetchAttachmentOriginalMock).toHaveBeenCalledTimes(1));
+
+    act(() => {
+      closeImagePreviewOverlay();
+    });
+    view.unmount();
+    await act(async () => {
+      resolveLate(pngBlob);
+      await Promise.resolve();
+    });
+    expect(clipboardWriteMock).not.toHaveBeenCalled();
+    expect(pushToastMock).not.toHaveBeenCalled();
+    expect(writtenItems).toHaveLength(4);
+  });
 });

@@ -84,15 +84,49 @@ export async function fetchPreviewImageBlob(src: string, signal?: AbortSignal): 
   }
 }
 
-function extractArtifactIdFromItem(item: Pick<ImagePreviewItem, "artifactId" | "src">): string {
-  const explicit = item.artifactId?.trim();
+function extractArtifactIdFromItem(
+  item: Pick<ImagePreviewItem, "artifactId" | "attachmentId" | "source" | "src">,
+): string {
+  const explicit = item.artifactId?.trim() || item.attachmentId?.trim();
   if (explicit) return explicit;
   if (!item.src) return "";
   try {
     const parsed = new URL(item.src, "http://localhost");
-    return parsed.searchParams.get("artifact_id")?.trim() || "";
+    const isInternalPath = /^\/api\/(?:artifacts|attachments)\b/.test(parsed.pathname);
+    if (isInternalPath || item.source === "artifact" || item.source === "attachment") {
+      return parsed.searchParams.get("artifact_id")?.trim() || "";
+    }
+    return "";
   } catch {
     return "";
+  }
+}
+
+export async function convertImageBlobToPng(blob: Blob): Promise<Blob> {
+  const mimeType = blob.type.trim().toLowerCase().split(";", 1)[0];
+  if (mimeType === "image/png") return blob;
+  if (typeof createImageBitmap !== "function") {
+    throw new Error("Could not decode image for clipboard copy");
+  }
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const context = canvas.getContext("2d");
+    if (!context) {
+      throw new Error("Could not create image clipboard canvas");
+    }
+    context.drawImage(bitmap, 0, 0);
+    const pngBlob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob(resolve, "image/png");
+    });
+    if (!pngBlob) {
+      throw new Error("Could not encode image for clipboard copy");
+    }
+    return pngBlob;
+  } finally {
+    bitmap.close();
   }
 }
 

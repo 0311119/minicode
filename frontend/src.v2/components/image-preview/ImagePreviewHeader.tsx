@@ -8,6 +8,7 @@ import {
 import { createPortal } from "react-dom";
 import * as desktopRuntime from "../../desktop/runtime";
 import type { FileOpenTargetId } from "../../desktop/runtime";
+import { getWebSocket } from "../../hooks/useWebSocket";
 import { useDesktopPreferences } from "../../hooks/useDesktopPreferences";
 import { useDesktopPreferenceTargets } from "../../hooks/useDesktopPreferenceTargets";
 import { useImagePreviewI18n } from "./image-preview-i18n";
@@ -15,6 +16,7 @@ import { copyText } from "../../lib/clipboard";
 import { AppWindow, Copy, ExternalLink, Maximize2 } from "../../lib/icons";
 import { preferredFileTargetForWorkspace } from "../../lib/open-preferred-target";
 import { pushToast } from "../../overlays/ToastContainer";
+import { useAppStore } from "../../stores";
 import { FileOpenTargetIcon } from "../FileOpenTargetIcon";
 import {
   CheckIcon,
@@ -26,8 +28,9 @@ import {
   OpenInSidePanelIcon,
 } from "./image-preview-icons";
 import {
+  convertImageBlobToPng,
   downloadImageItem,
-  fetchPreviewImageBlob,
+  fetchPreviewImageBlobForItem,
   suggestedImageFilename,
 } from "./image-preview-composer-bridge";
 import { IMAGE_PREVIEW_MENU_PRESETS, type ImageDimensions } from "./image-preview-zoom-core";
@@ -73,6 +76,7 @@ export function ImagePreviewHeader({
   const zoomBtnRef = useRef<HTMLButtonElement | null>(null);
   const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const copyAbortRef = useRef<AbortController | null>(null);
 
   const [openMenu, setOpenMenu] = useState<OpenMenuKind>(null);
   const [menuPosition, setMenuPosition] = useState<{ left: number; top: number; alignEnd?: boolean }>({
@@ -147,6 +151,11 @@ export function ImagePreviewHeader({
     };
   }, [openMenu]);
 
+  useEffect(() => () => {
+    copyAbortRef.current?.abort();
+    copyAbortRef.current = null;
+  }, [item.id, item.src]);
+
   const toggleMenu = (kind: Exclude<OpenMenuKind, null>, anchor: HTMLElement | null, alignEnd = false) => {
     if (openMenu === kind) {
       setOpenMenu(null);
@@ -179,20 +188,44 @@ export function ImagePreviewHeader({
 
   const copyImageToClipboard = async () => {
     setOpenMenu(null);
-    if (!item.src) return;
+    if (!item.src && !item.artifactId && !item.attachmentId) return;
+    const ClipboardItemCtor = globalThis.ClipboardItem;
+    if (!ClipboardItemCtor || typeof navigator.clipboard?.write !== "function") {
+      pushToast(tr("当前系统无法直接复制图片，请使用保存图片。"), "warning", 3200);
+      return;
+    }
+    copyAbortRef.current?.abort();
+    const controller = new AbortController();
+    copyAbortRef.current = controller;
+    const capturedItem = item;
+    const capturedSessionId = getWebSocket()?.sessionId?.trim() || "";
+    const capturedConversationId = (item.conversationId ?? useAppStore.getState().conversationId ?? "").trim();
     try {
-      const ClipboardItemCtor = globalThis.ClipboardItem;
-      if (!ClipboardItemCtor || typeof navigator.clipboard?.write !== "function") {
-        throw new Error("Image clipboard is unavailable.");
+      const blob = await fetchPreviewImageBlobForItem(capturedItem, {
+        sessionId: capturedSessionId,
+        conversationId: capturedConversationId,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (!blob) {
+        pushToast(tr("无法读取图片内容"), "error", 3200);
+        return;
       }
-      const blob = await fetchPreviewImageBlob(item.src);
-      if (!blob) throw new Error(tr("无法读取图片内容"));
+      const pngBlob = await convertImageBlobToPng(blob);
+      if (controller.signal.aborted) return;
       await navigator.clipboard.write([
-        new ClipboardItemCtor({ [blob.type || item.mediaType || "image/png"]: blob }),
+        new ClipboardItemCtor({ "image/png": pngBlob }),
       ]);
+      if (controller.signal.aborted) return;
       pushToast(tr("图片已复制"), "success", 1800);
     } catch {
-      pushToast(tr("当前系统无法直接复制图片，请使用保存图片。"), "warning", 3200);
+      if (!controller.signal.aborted) {
+        pushToast(tr("无法复制图片"), "error", 3200);
+      }
+    } finally {
+      if (copyAbortRef.current === controller) {
+        copyAbortRef.current = null;
+      }
     }
   };
 

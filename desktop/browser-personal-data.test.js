@@ -220,3 +220,32 @@ test("contactChoices exposes non-empty recognizable labels for every single vali
     assert.equal(choices[0].label, value);
   }
 });
+
+test("editing a saved password keeps original origin immutable and allows unchanged save while enforcing same-origin duplicates", t => {
+  const { store, reopen } = fixture(t);
+  store.savePassword({ origin: "https://original.example", username: "alice", password: "secret-1", note: "note-1" });
+  store.savePassword({ origin: "https://original.example", username: "bob", password: "secret-2", note: "note-2" });
+  const original = store.listPasswords().items.find(item => item.username === "alice");
+
+  // Unchanged save succeeds cleanly and retains ID, origin, username, password, note.
+  store.savePassword({ id: original.id, origin: "https://original.example", username: "alice", password: "secret-1", note: "note-1" });
+  const unchangedReload = reopen().getPassword({ id: original.id });
+  assert.equal(unchangedReload.origin, "https://original.example");
+  assert.equal(unchangedReload.username, "alice");
+  assert.equal(unchangedReload.password, "secret-1");
+  assert.equal(unchangedReload.note, "note-1");
+
+  // Passing a mutated origin on edit preserves existing.origin and still validates duplicates against original.origin.
+  store.savePassword({ id: original.id, origin: "https://mutated.example", username: "alice-renamed", password: "secret-1b", note: "note-1b" });
+  const editedReload = reopen().getPassword({ id: original.id });
+  assert.equal(editedReload.origin, "https://original.example");
+  assert.equal(editedReload.username, "alice-renamed");
+  assert.equal(editedReload.password, "secret-1b");
+  assert.equal(editedReload.note, "note-1b");
+
+  assert.throws(
+    () => store.savePassword({ id: original.id, origin: "https://mutated.example", username: "bob", password: "secret-1b", note: "note-1b" }),
+    /already exists/,
+  );
+  assert.equal(reopen().getPassword({ id: original.id }).username, "alice-renamed");
+});
