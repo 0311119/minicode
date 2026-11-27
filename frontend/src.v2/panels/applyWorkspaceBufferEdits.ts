@@ -1,6 +1,14 @@
 import type { EditorTextSurface } from "./editor-text-surface";
 import { useAppStore } from "../stores";
-import { editorWorkspaceKey, editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, normalizeEditorPath } from "../stores/shared-helpers";
+import {
+  editorWorkspaceKey,
+  editorPathComparisonKey,
+  editorPathsEqual,
+  editorStateForWorkspace,
+  normalizeEditorPath,
+  registerTrackedEditModelBaselineListener,
+  registerTrackedEditModelRenameListener,
+} from "../stores/shared-helpers";
 import { workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import { editorModelUri } from "./monacoLanguageServices";
 import { readWorkspaceFile } from "../protocol/workspace";
@@ -15,9 +23,50 @@ export interface WorkspaceBufferEdit {
 
 const surfaces = new Map<string, EditorTextSurface>();
 const surfaceKey = (workspace: string, path: string) => JSON.stringify([editorWorkspaceKey(workspace), editorPathComparisonKey(path, workspace)]);
-const trackedModels = new WeakSet<object>();
+type TrackedModelState = {
+  workspaceRoot: string;
+  path: string;
+  key: string;
+  original: string;
+  contentHash: string;
+  sizeBytes?: number;
+};
+
+const trackedModels = new WeakMap<Monaco.editor.ITextModel, TrackedModelState>();
+const trackedStatesByKey = new Map<string, TrackedModelState>();
 const retainedModels = new Set<string>();
 export const retainsWorkspaceBufferEditModel = (workspace: string, path: string): boolean => retainedModels.has(surfaceKey(workspace, path));
+
+registerTrackedEditModelBaselineListener(({ workspaceRoot, path, original, contentHash, sizeBytes }) => {
+  const state = trackedStatesByKey.get(surfaceKey(workspaceRoot, path));
+  if (!state) return;
+  state.original = original;
+  state.contentHash = contentHash ?? "";
+  if (sizeBytes !== undefined) state.sizeBytes = sizeBytes;
+});
+
+registerTrackedEditModelRenameListener(({ workspaceRoot, oldPath, newPath }) => {
+  const source = normalizeEditorPath(oldPath, workspaceRoot);
+  const destination = normalizeEditorPath(newPath, workspaceRoot);
+  const sourceKey = editorPathComparisonKey(source, workspaceRoot);
+  const workspaceKey = editorWorkspaceKey(workspaceRoot);
+  for (const state of [...trackedStatesByKey.values()]) {
+    if (editorWorkspaceKey(state.workspaceRoot) !== workspaceKey) continue;
+    const normalizedOld = normalizeEditorPath(state.path, workspaceRoot);
+    const key = editorPathComparisonKey(normalizedOld, workspaceRoot);
+    if (key !== sourceKey && !key.startsWith(`${sourceKey}/`)) continue;
+    const nextPath = `${destination}${normalizedOld.slice(source.length)}`;
+    const nextKey = surfaceKey(workspaceRoot, nextPath);
+    if (trackedStatesByKey.get(state.key) === state) {
+      trackedStatesByKey.delete(state.key);
+      retainedModels.delete(state.key);
+    }
+    state.path = nextPath;
+    state.key = nextKey;
+    trackedStatesByKey.set(nextKey, state);
+    retainedModels.add(nextKey);
+  }
+});
 
 export function registerWorkspaceEditorSurface(workspace: string, path: string, editor: EditorTextSurface): () => void {
   const key = surfaceKey(workspace, path);
@@ -52,19 +101,64 @@ type EditModelFile = { path: string; resource: Monaco.Uri; before: string; origi
  * change shows up as a dirty buffer the user can review and save. */
 export function trackWorkspaceEditModel(monaco: EditModelHost, workspaceRoot: string, file: EditModelFile, existing?: Monaco.editor.ITextModel | null): Monaco.editor.ITextModel {
   const model = existing ?? monaco.editor.createModel(file.before, undefined, file.resource);
-  if (!trackedModels.has(model)) {
-    trackedModels.add(model);
-    const key = surfaceKey(workspaceRoot, file.path);
-    retainedModels.add(key);
-    const changed = model.onDidChangeContent(() => {
-      const current = useAppStore.getState();
-      const owner = workspaceRootsEqual(current.workingDirectory, workspaceRoot) ? current : editorStateForWorkspace(workspaceRoot);
-      const tab = owner.editorTabs.find((entry) => editorPathsEqual(entry.path, file.path, workspaceRoot));
-      current.adoptEditorModelChanges([{ path: file.path, content: model.getValue(undefined, true), original: tab?.original ?? file.original ?? file.before,
-        contentHash: tab?.contentHash ?? file.contentHash ?? "", sizeBytes: file.sizeBytes }], workspaceRoot);
-    });
-    model.onWillDispose(() => { changed.dispose(); retainedModels.delete(key); });
+  const key = surfaceKey(workspaceRoot, file.path);
+  const nextOriginal = file.original ?? file.before;
+  const existingState = trackedModels.get(model);
+  if (existingState) {
+    const current = useAppStore.getState();
+    const owner = workspaceRootsEqual(current.workingDirectory, workspaceRoot) ? current : editorStateForWorkspace(workspaceRoot);
+    const tab = owner.editorTabs.find((entry) => editorPathsEqual(entry.path, file.path, workspaceRoot));
+    const isTabDirty = Boolean(tab && tab.content !== tab.original);
+    if (!tab || (!isTabDirty && tab.original === nextOriginal)) {
+      if (existingState.key !== key) {
+        if (trackedStatesByKey.get(existingState.key) === existingState) {
+          trackedStatesByKey.delete(existingState.key);
+          retainedModels.delete(existingState.key);
+        }
+        existingState.key = key;
+      }
+      existingState.workspaceRoot = workspaceRoot;
+      existingState.path = file.path;
+      existingState.original = nextOriginal;
+      existingState.contentHash = file.contentHash ?? "";
+      existingState.sizeBytes = file.sizeBytes;
+      trackedStatesByKey.set(key, existingState);
+      retainedModels.add(key);
+    }
+    return model;
   }
+
+  const state: TrackedModelState = {
+    workspaceRoot,
+    path: file.path,
+    key,
+    original: nextOriginal,
+    contentHash: file.contentHash ?? "",
+    sizeBytes: file.sizeBytes,
+  };
+  trackedModels.set(model, state);
+  trackedStatesByKey.set(key, state);
+  retainedModels.add(key);
+  const changed = model.onDidChangeContent(() => {
+    const current = useAppStore.getState();
+    const owner = workspaceRootsEqual(current.workingDirectory, state.workspaceRoot) ? current : editorStateForWorkspace(state.workspaceRoot);
+    const tab = owner.editorTabs.find((entry) => editorPathsEqual(entry.path, state.path, state.workspaceRoot));
+    current.adoptEditorModelChanges([{
+      path: state.path,
+      content: model.getValue(undefined, true),
+      original: tab?.original ?? state.original,
+      contentHash: tab?.contentHash ?? state.contentHash,
+      sizeBytes: tab?.sizeBytes ?? state.sizeBytes,
+    }], state.workspaceRoot);
+  });
+  model.onWillDispose(() => {
+    changed.dispose();
+    trackedModels.delete(model);
+    if (trackedStatesByKey.get(state.key) === state) {
+      trackedStatesByKey.delete(state.key);
+      retainedModels.delete(state.key);
+    }
+  });
   return model;
 }
 

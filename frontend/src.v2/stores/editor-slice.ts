@@ -9,6 +9,8 @@ import {
   ensureCodePanelSlots,
   normalizeEditorPath,
   normalizePanelSlots,
+  notifyTrackedEditModelBaseline,
+  notifyTrackedEditModelRename,
   persistPanelSlots,
   persistEditorTabs,
   renameEditorViewState,
@@ -305,6 +307,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         persistPanelSlots(panelSlots);
         return { panelSlots };
       });
+      notifyTrackedEditModelRename({ workspaceRoot, oldPath: source, newPath: destination });
     },
     setActiveTab: (path) => set((s) => {
       const normalizedPath = normalizeEditorPath(path, s.workingDirectory);
@@ -342,7 +345,8 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         return { editorTabs };
       });
     },
-    markTabLoaded: (path, content, error, contentHash, meta) =>
+    markTabLoaded: (path, content, error, contentHash, meta) => {
+      let syncedUpdate: { workspaceRoot: string; path: string; original: string; contentHash?: string; sizeBytes?: number } | null = null;
       set((s) => {
         const normalizedPath = normalizeEditorPath(path, s.workingDirectory);
         const loadedTabs = s.editorTabs.map((t) =>
@@ -366,29 +370,47 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
               }
             : t,
         );
+        const updatedTab = loadedTabs.find((t) => editorPathsEqual(t.path, normalizedPath, s.workingDirectory));
+        if (updatedTab && !error && !updatedTab.largeFile && !updatedTab.readOnly) {
+          syncedUpdate = {
+            workspaceRoot: s.workingDirectory,
+            path: normalizedPath,
+            original: updatedTab.original,
+            contentHash: updatedTab.contentHash,
+            sizeBytes: updatedTab.sizeBytes,
+          };
+        }
         persistEditorTabs(loadedTabs, s.workingDirectory);
         return { editorTabs: loadedTabs };
-      }),
-    markTabSaved: (path, savedContent, contentHash, sizeBytes, workspaceRoot = get().workingDirectory, workspaceOwner) =>
-      updateWorkspace(workspaceRoot, (s) => {
-        const normalizedPath = normalizeEditorPath(path, workspaceRoot);
-        return {
-          editorTabs: s.editorTabs.map((tab) =>
-            editorPathsEqual(tab.path, normalizedPath, workspaceRoot)
-              ? {
-                  ...tab,
-                  original: savedContent,
-                  contentHash,
-                  sizeBytes,
-                  externalChanged: false,
-                  error: null,
-                  draftRestored: false,
-                  ...(workspaceOwner ? { workspaceOwner } : {}),
-                }
-              : tab,
-          ),
-        };
-      }),
+      });
+      if (syncedUpdate) notifyTrackedEditModelBaseline(syncedUpdate);
+    },
+    markTabSaved: (path, savedContent, contentHash, sizeBytes, workspaceRoot = get().workingDirectory, workspaceOwner) => {
+      const normalizedPath = normalizeEditorPath(path, workspaceRoot);
+      updateWorkspace(workspaceRoot, (s) => ({
+        editorTabs: s.editorTabs.map((tab) =>
+          editorPathsEqual(tab.path, normalizedPath, workspaceRoot)
+            ? {
+                ...tab,
+                original: savedContent,
+                contentHash,
+                sizeBytes,
+                externalChanged: false,
+                error: null,
+                draftRestored: false,
+                ...(workspaceOwner ? { workspaceOwner } : {}),
+              }
+            : tab,
+        ),
+      }));
+      notifyTrackedEditModelBaseline({
+        workspaceRoot,
+        path: normalizedPath,
+        original: savedContent,
+        contentHash,
+        sizeBytes,
+      });
+    },
     markTabExternalChanged: (path, { workspaceRoot = get().workingDirectory, changed = true } = {}) =>
       updateWorkspace(workspaceRoot, (s) => {
         const normalized = path.replace(/\\/g, "/");

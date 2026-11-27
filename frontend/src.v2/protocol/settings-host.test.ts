@@ -83,6 +83,8 @@ it("routes code-navigation settings through desktop settings bridge when availab
     await updateCodeNavigationSettings({ host_id: "remote-window", workspace_root: "", enabled: false });
     await stopCodeNavigationServer("pyright", "remote-window", "");
     expect(events).toHaveLength(2);
+    expect(events[0]).toMatchObject({ reason: "update", changed: { enabled: false } });
+    expect(events[1]).toMatchObject({ reason: "stop", stopped_server_id: "pyright" });
     expect(request.mock.calls).toEqual([
       ["local", "read-code-navigation", { workspace_root: "/local/ws" }],
       ["local", "update-code-navigation", { host_id: "local", workspace_root: "/local/ws", enabled: false }],

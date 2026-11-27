@@ -1,9 +1,23 @@
 import { currentSettingsHost, settingsRequest } from "./settings-host";
 
 export const CODE_NAVIGATION_SETTINGS_CHANGED_EVENT = "code-navigation:settings-changed";
+export const CODE_NAVIGATION_STATUS_REFRESH_EVENT = "code-navigation:status-refresh";
 
 export type CodeNavigationLanguageId = "python" | "yaml" | "c" | "cpp";
 export type CodeNavigationServerId = "pyright" | "yaml-language-server" | "clangd";
+export type CodeNavigationSettingsChangeReason = "update" | "stop";
+
+export interface CodeNavigationSettingsChangeMeta {
+  reason?: CodeNavigationSettingsChangeReason;
+  stopped_server_id?: CodeNavigationServerId;
+  changed?: {
+    enabled?: boolean;
+    project?: boolean;
+    language_id?: CodeNavigationLanguageId;
+  };
+}
+
+export interface CodeNavigationSettingsChangedDetail extends CodeNavigationSnapshot, CodeNavigationSettingsChangeMeta {}
 
 export interface CodeNavigationProject {
   key: string;
@@ -52,9 +66,18 @@ export interface CodeNavigationUpdatePayload {
   language?: { id: CodeNavigationLanguageId; enabled: boolean };
 }
 
-export function emitCodeNavigationSettingsChanged(snapshot?: CodeNavigationSnapshot): void {
+export function emitCodeNavigationSettingsChanged(
+  snapshot?: CodeNavigationSnapshot,
+  meta?: CodeNavigationSettingsChangeMeta,
+): void {
   if (typeof window === "undefined") return;
-  window.dispatchEvent(new CustomEvent(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, { detail: snapshot ?? null }));
+  const detail = snapshot ? { ...snapshot, ...(meta ?? {}) } : (meta ?? null);
+  window.dispatchEvent(new CustomEvent(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, { detail }));
+}
+
+export function emitCodeNavigationStatusRefresh(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(CODE_NAVIGATION_STATUS_REFRESH_EVENT));
 }
 
 export async function fetchCodeNavigationSettings(
@@ -83,7 +106,14 @@ export async function updateCodeNavigationSettings(
   );
   const normalized: CodeNavigationSnapshot = { ...snapshot, host_id: targetHost };
   if (targetHost === currentSettingsHost().id) {
-    emitCodeNavigationSettingsChanged(normalized);
+    emitCodeNavigationSettingsChanged(normalized, {
+      reason: "update",
+      changed: {
+        ...(payload.enabled !== undefined ? { enabled: payload.enabled } : {}),
+        ...(payload.project !== undefined ? { project: true } : {}),
+        ...(payload.language !== undefined ? { language_id: payload.language.id } : {}),
+      },
+    });
   }
   return normalized;
 }
@@ -105,7 +135,10 @@ export async function stopCodeNavigationServer(
   );
   const normalized: CodeNavigationSnapshot = { ...snapshot, host_id: targetHost };
   if (targetHost === currentSettingsHost().id) {
-    emitCodeNavigationSettingsChanged(normalized);
+    emitCodeNavigationSettingsChanged(normalized, {
+      reason: "stop",
+      stopped_server_id: serverId,
+    });
   }
   return normalized;
 }

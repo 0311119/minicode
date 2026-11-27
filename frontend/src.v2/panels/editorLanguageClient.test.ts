@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Monaco from "monaco-editor/editor/editor.api.js";
 import { registerEditorLanguageServices, requestEditorLanguage, releaseEditorLanguageClient } from "./editorLanguageClient";
+import { stopCodeNavigationServer, updateCodeNavigationSettings } from "../protocol/code-navigation-settings";
 import { useAppStore } from "../stores";
 import { editorModelUri } from "./monacoLanguageServices";
 import { isCancellationError } from "monaco-editor/base/common/errors.js";
@@ -241,6 +242,113 @@ describe("native C/C++ Monaco provider bridge", () => {
       );
       expect(renameResult).toEqual({});
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("FE-CODE-NAV-STOP-SELF-RESTART: stops matching diagnostics without self-restarting on idle, ignores unrelated language updates, and restarts on demand on real edits", async () => {
+    await import("monaco-editor/languages/definitions/python/register.js");
+    await import("monaco-editor/languages/definitions/yaml/register.js");
+    vi.useFakeTimers();
+    const statusRefreshes: number[] = [];
+    const onStatusRefresh = () => statusRefreshes.push(Date.now());
+    window.addEventListener("code-navigation:status-refresh", onStatusRefresh);
+    try {
+      const pyModel = Monaco.editor.createModel("x: int = 'bad'", "python", Monaco.Uri.parse(editorModelUri("code.py", "/cpp-editor-test")));
+      const yamlModel = Monaco.editor.createModel("key: [", "yaml", Monaco.Uri.parse(editorModelUri("config.yaml", "/cpp-editor-test")));
+      const languageCalls: Array<{ path: string; method: string }> = [];
+      let yamlEnabled = true;
+      let pyEnabled = true;
+
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const pathname = new URL(String(input), "http://localhost").pathname;
+        if (pathname === "/api/settings/code-navigation/servers/stop") {
+          return new Response(JSON.stringify({
+            host_id: "local",
+            enabled: true,
+            projects: [],
+            languages: [
+              { id: "python", label: "Python", server_id: "pyright", server_name: "Pyright", enabled: pyEnabled },
+              { id: "yaml", label: "YAML", server_id: "yaml-language-server", server_name: "YAML Language Server", enabled: yamlEnabled },
+            ],
+            servers: [
+              { id: "pyright", name: "Pyright", languages: ["Python"], version: "1.1.414", installed: true, status: "installed", running_count: 0, path: null, can_remove: false },
+            ],
+          }), { status: 200 });
+        }
+        if (pathname === "/api/settings/code-navigation") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { language?: { id: string; enabled: boolean } };
+          if (body.language?.id === "yaml") yamlEnabled = body.language.enabled;
+          if (body.language?.id === "python") pyEnabled = body.language.enabled;
+          return new Response(JSON.stringify({
+            host_id: "local",
+            enabled: true,
+            projects: [],
+            languages: [
+              { id: "python", label: "Python", server_id: "pyright", server_name: "Pyright", enabled: pyEnabled },
+              { id: "yaml", label: "YAML", server_id: "yaml-language-server", server_name: "YAML Language Server", enabled: yamlEnabled },
+            ],
+            servers: [],
+          }), { status: 200 });
+        }
+        const body = JSON.parse(String(init?.body ?? "{}")) as { method: string; documents: Array<{ path: string; language: string }> };
+        const primary = body.documents[0];
+        languageCalls.push({ path: primary.path, method: body.method });
+        const enabled = primary.language === "python" ? pyEnabled : yamlEnabled;
+        if (!enabled) return new Response(JSON.stringify({ result: [], disabled: true }), { status: 200 });
+        return new Response(JSON.stringify({
+          result: [{
+            range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } },
+            message: `${primary.language} diagnostic`,
+            severity: 1,
+          }],
+        }), { status: 200 });
+      }));
+
+      await vi.advanceTimersByTimeAsync(550);
+      await vi.waitFor(() => {
+        expect(Monaco.editor.getModelMarkers({ resource: pyModel.uri })).toHaveLength(1);
+        expect(Monaco.editor.getModelMarkers({ resource: yamlModel.uri })).toHaveLength(1);
+      });
+
+      // Trigger a pending scan timer on code.py, then click Stop Pyright.
+      pyModel.pushEditOperations([], [{ range: new Monaco.Range(1, 1, 1, 1), text: " " }], () => null);
+      languageCalls.length = 0;
+
+      await stopCodeNavigationServer("pyright", "local", "/cpp-editor-test");
+      expect(Monaco.editor.getModelMarkers({ resource: pyModel.uri })).toHaveLength(0);
+      expect(Monaco.editor.getModelMarkers({ resource: yamlModel.uri })).toHaveLength(1);
+
+      // Idle wait >2s must trigger 0 Python/YAML diagnostics calls (no self-restart).
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(languageCalls).toHaveLength(0);
+      expect(statusRefreshes).toHaveLength(0);
+
+      // Toggling an unrelated language (YAML) scans YAML without waking stopped Pyright.
+      await updateCodeNavigationSettings({ host_id: "local", workspace_root: "/cpp-editor-test", language: { id: "yaml", enabled: false } });
+      await vi.advanceTimersByTimeAsync(550);
+      await vi.waitFor(() => expect(Monaco.editor.getModelMarkers({ resource: yamlModel.uri })).toHaveLength(0));
+      expect(languageCalls.every((entry) => entry.path === "config.yaml")).toBe(true);
+      expect(languageCalls.some((entry) => entry.path === "code.py")).toBe(false);
+
+      // Real edit in code.py restarts Python diagnostics on demand and notifies status refresh.
+      languageCalls.length = 0;
+      pyModel.pushEditOperations([], [{ range: new Monaco.Range(1, 1, 1, 1), text: "# edited\n" }], () => null);
+      await vi.advanceTimersByTimeAsync(550);
+      await vi.waitFor(() => expect(Monaco.editor.getModelMarkers({ resource: pyModel.uri })).toHaveLength(1));
+      expect(languageCalls.some((entry) => entry.path === "code.py" && entry.method === "diagnostics")).toBe(true);
+      expect(statusRefreshes).toHaveLength(1);
+
+      // Disabling and re-enabling Python via settings continues to clear and restore diagnostics.
+      await updateCodeNavigationSettings({ host_id: "local", workspace_root: "/cpp-editor-test", language: { id: "python", enabled: false } });
+      await vi.advanceTimersByTimeAsync(550);
+      await vi.waitFor(() => expect(Monaco.editor.getModelMarkers({ resource: pyModel.uri })).toHaveLength(0));
+
+      await updateCodeNavigationSettings({ host_id: "local", workspace_root: "/cpp-editor-test", language: { id: "python", enabled: true } });
+      await vi.advanceTimersByTimeAsync(550);
+      await vi.waitFor(() => expect(Monaco.editor.getModelMarkers({ resource: pyModel.uri })).toHaveLength(1));
+    } finally {
+      window.removeEventListener("code-navigation:status-refresh", onStatusRefresh);
       vi.useRealTimers();
     }
   });

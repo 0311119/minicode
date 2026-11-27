@@ -3397,6 +3397,15 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       await waitFor(() => expect(screen.queryByRole("button", { name: "停止 Pyright" })).toBeNull());
       expect(screen.getByText(/Python · 已安装/)).toBeTruthy();
 
+      // Subsequent on-demand restart emits status refresh so the active settings tab syncs back to running
+      snapshots.local.servers[0].status = "running";
+      snapshots.local.servers[0].running_count = 1;
+      act(() => {
+        window.dispatchEvent(new CustomEvent("code-navigation:status-refresh"));
+      });
+      expect(await screen.findByRole("button", { name: "停止 Pyright" })).toBeTruthy();
+      expect(screen.getByText(/运行中（1）/)).toBeTruthy();
+
       // Host switching keeps local and remote snapshots completely separate
       act(() => {
         useSettingsHostStore.setState({

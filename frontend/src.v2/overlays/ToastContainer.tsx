@@ -1,5 +1,13 @@
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
 import { CheckCircle2, CircleAlert, Info, TriangleAlert, X } from "../lib/icons";
+import { synchronizeVisibleSpin } from "../components/loading-animation";
+import { GoalLoadingIcon } from "../composer/goal-source-icons";
+
+export interface ToastOptions {
+  id?: string;
+  loading?: boolean;
+  dismissible?: boolean;
+}
 
 export interface ToastItem {
   id: string;
@@ -7,7 +15,40 @@ export interface ToastItem {
   type: "info" | "success" | "warning" | "error";
   duration: number;
   createdAt: number;
+  loading?: boolean;
+  dismissible?: boolean;
   action?: { id: string; label: string; onClick: () => void };
+}
+
+export function ToastLoadingIndicator({ size = 14 }: { size?: number }) {
+  const element = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => synchronizeVisibleSpin(element.current!), []);
+  return (
+    <span ref={element} className="mc-loading-indicator animate-spin" data-loading-indicator="" aria-hidden="true">
+      <GoalLoadingIcon size={size} />
+    </span>
+  );
+}
+
+const MAX_VISIBLE_TOASTS = 3;
+const explicitToastIds = new WeakSet<ToastItem>();
+
+function trimToastsKeepingActiveLoading(items: ToastItem[], next: ToastItem): ToastItem[] {
+  let overflow = Math.max(0, items.length + 1 - MAX_VISIBLE_TOASTS);
+  if (overflow === 0) return [...items, next];
+  const dropIndices = new Set<number>();
+  for (let i = 0; i < items.length && overflow > 0; i += 1) {
+    const item = items[i];
+    if (item.loading && item.dismissible === false) continue;
+    dropIndices.add(i);
+    overflow -= 1;
+  }
+  for (let i = 0; i < items.length && overflow > 0; i += 1) {
+    if (dropIndices.has(i)) continue;
+    dropIndices.add(i);
+    overflow -= 1;
+  }
+  return [...items.filter((_item, idx) => !dropIndices.has(idx)), next];
 }
 
 let toastListeners: ((t: ToastItem) => void)[] = [];
@@ -18,18 +59,23 @@ export const pushToast = (
   type: ToastItem["type"] = "info",
   duration?: number,
   action?: ToastItem["action"],
+  options?: ToastOptions,
 ): string | null => {
   const text = message.trim();
   if (!text) return null;
   const createdAt = Date.now();
+  const explicitId = options?.id ?? action?.id;
   const item: ToastItem = {
-    id: action?.id ?? `t-${createdAt}-${Math.random().toString(36).slice(2, 5)}`,
+    id: explicitId ?? `t-${createdAt}-${Math.random().toString(36).slice(2, 5)}`,
     message: text,
     type,
     duration: duration ?? (type === "error" ? 6000 : type === "warning" ? 4500 : 2600),
     createdAt,
+    loading: Boolean(options?.loading),
+    dismissible: options?.dismissible ?? true,
     action,
   };
+  if (explicitId) explicitToastIds.add(item);
   for (const fn of toastListeners) fn(item);
   return item.id;
 };
@@ -115,8 +161,11 @@ export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bot
         return next;
       });
       setToasts((prev) => {
-        const deduped = prev.filter((item) => t.action ? item.id !== t.id : item.message !== t.message || item.type !== t.type);
-        return [...deduped.slice(-2), t];
+        const useIdDedup = explicitToastIds.has(t) || prev.some((item) => item.id === t.id);
+        const deduped = prev.filter((item) =>
+          useIdDedup ? item.id !== t.id : item.message !== t.message || item.type !== t.type,
+        );
+        return trimToastsKeepingActiveLoading(deduped, t);
       });
     };
     const dismissHandler = (id: string) => dismiss(id);
@@ -177,6 +226,7 @@ export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bot
           key={t.id}
           className={`toast-card ${exiting.has(t.id) ? "toast-exit" : "toast-enter"}`}
           data-has-action={t.action ? "true" : undefined}
+          data-loading={t.loading ? "true" : undefined}
           data-type={t.type}
           data-paused={isPaused ? "true" : undefined}
           role={t.type === "error" || t.type === "warning" ? "alert" : "status"}
@@ -185,18 +235,20 @@ export const ToastContainer = ({ placement = "top" }: { placement?: "top" | "bot
           onMouseLeave={() => setToastHovered(t.id, false)}
         >
           <span className="toast-icon" aria-hidden="true">
-            {TYPE_ICONS[t.type]}
+            {t.loading ? <ToastLoadingIndicator size={14} /> : TYPE_ICONS[t.type]}
           </span>
           <span className="toast-message">{t.message}</span>
           {t.action && <button type="button" className="toast-action" onClick={() => { if (exitingRef.current.has(t.id)) return; dismiss(t.id); t.action!.onClick(); }}>{t.action.label}</button>}
-          <button
-            type="button"
-            aria-label="关闭通知"
-            onClick={() => dismiss(t.id)}
-            className="toast-dismiss"
-          >
-            <X size={14} />
-          </button>
+          {t.dismissible !== false && (
+            <button
+              type="button"
+              aria-label="关闭通知"
+              onClick={() => dismiss(t.id)}
+              className="toast-dismiss"
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
         );
       })}

@@ -220,4 +220,50 @@ describe("ToastContainer", () => {
     view.unmount();
     expect(removeSpy).toHaveBeenCalledWith("visibilitychange", expect.any(Function));
   });
+
+  it("FE-STORAGE-CLEANUP-PENDING-NOTICE: renders spinning non-dismissible loading toast without breaking ordinary toasts and settles when replaced by id", () => {
+    vi.useFakeTimers();
+    render(<ToastContainer />);
+
+    let pendingId: string | null = null;
+    act(() => {
+      pendingId = pushToast("正在删除聊天…", "info", 0, undefined, { loading: true, dismissible: false });
+      pushToast("普通提示", "info", 0);
+    });
+    expect(pendingId).toBeTruthy();
+
+    const cards = screen.getAllByRole("status");
+    const pendingCard = cards.find((card) => card.textContent?.includes("正在删除聊天…"))!;
+    const ordinaryCard = cards.find((card) => card.textContent?.includes("普通提示"))!;
+    expect(pendingCard.getAttribute("data-loading")).toBe("true");
+    expect(pendingCard.querySelector("[data-loading-indicator] svg")).toBeTruthy();
+    expect(pendingCard.querySelector("button[aria-label='关闭通知']")).toBeNull();
+
+    // Ordinary info toasts retain static icon and dismiss button.
+    expect(ordinaryCard.getAttribute("data-loading")).toBeNull();
+    expect(ordinaryCard.querySelector("[data-loading-indicator]")).toBeNull();
+    expect(ordinaryCard.querySelector("button[aria-label='关闭通知']")).toBeTruthy();
+
+    // Additional transient notifications do not evict an active non-dismissible loading toast.
+    act(() => {
+      pushToast("Extra-1", "info", 0);
+      pushToast("Extra-2", "info", 0);
+      pushToast("Extra-3", "info", 0);
+    });
+    expect(screen.getByText("正在删除聊天…")).toBeTruthy();
+
+    // Replacing by the same id clears loading state, restores dismiss button, and arms auto-dismiss.
+    act(() => {
+      pushToast("已释放聊天存储空间：1.2 KB", "success", undefined, undefined, { id: pendingId! });
+    });
+    expect(screen.queryByText("正在删除聊天…")).toBeNull();
+    const settledCard = screen.getByText("已释放聊天存储空间：1.2 KB").closest(".toast-card")!;
+    expect(settledCard.getAttribute("data-loading")).toBeNull();
+    expect(settledCard.querySelector("[data-loading-indicator]")).toBeNull();
+    expect(settledCard.querySelector("button[aria-label='关闭通知']")).toBeTruthy();
+
+    act(() => vi.advanceTimersByTime(2600));
+    act(() => vi.advanceTimersByTime(200));
+    expect(screen.queryByText("已释放聊天存储空间：1.2 KB")).toBeNull();
+  });
 });

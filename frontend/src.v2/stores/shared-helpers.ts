@@ -1069,3 +1069,46 @@ export const requestWorkspaceTrust = (targetWorkspace: string): void => {
     pushToast(`无法信任工作区 ${target}：${error instanceof Error ? error.message : String(error)}`, "error");
   });
 };
+
+export interface TrackedEditModelBaselineUpdate {
+  workspaceRoot: string;
+  path: string;
+  original: string;
+  contentHash?: string;
+  sizeBytes?: number;
+}
+
+export interface TrackedEditModelRenameUpdate {
+  workspaceRoot: string;
+  oldPath: string;
+  newPath: string;
+}
+
+const trackedEditModelBaselineListeners = new Set<(update: TrackedEditModelBaselineUpdate) => void>();
+const trackedEditModelRenameListeners = new Set<(update: TrackedEditModelRenameUpdate) => void>();
+
+export const registerTrackedEditModelBaselineListener = (
+  listener: (update: TrackedEditModelBaselineUpdate) => void,
+): (() => void) => {
+  trackedEditModelBaselineListeners.add(listener);
+  return () => {
+    trackedEditModelBaselineListeners.delete(listener);
+  };
+};
+
+export const notifyTrackedEditModelBaseline = (update: TrackedEditModelBaselineUpdate): void => {
+  trackedEditModelBaselineListeners.forEach((listener) => listener(update));
+};
+
+export const registerTrackedEditModelRenameListener = (
+  listener: (update: TrackedEditModelRenameUpdate) => void,
+): (() => void) => {
+  trackedEditModelRenameListeners.add(listener);
+  return () => {
+    trackedEditModelRenameListeners.delete(listener);
+  };
+};
+
+export const notifyTrackedEditModelRename = (update: TrackedEditModelRenameUpdate): void => {
+  trackedEditModelRenameListeners.forEach((listener) => listener(update));
+};

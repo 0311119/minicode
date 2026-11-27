@@ -5,7 +5,12 @@ import { useAppStore } from "../stores";
 import { apiBase, authHeaders, fetchWithTimeout, errorMessageFromResponseText } from "../protocol/api";
 import { workspacePathWithin } from "../lib/workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
-import { CODE_NAVIGATION_SETTINGS_CHANGED_EVENT } from "../protocol/code-navigation-settings";
+import {
+  CODE_NAVIGATION_SETTINGS_CHANGED_EVENT,
+  emitCodeNavigationStatusRefresh,
+  type CodeNavigationServerId,
+  type CodeNavigationSettingsChangedDetail,
+} from "../protocol/code-navigation-settings";
 
 type Position = { line: number; character: number };
 type Range = { start: Position; end: Position };
@@ -17,6 +22,11 @@ type CompletionItem = { label: string; kind?: number; detail?: string; documenta
 type Diagnostic = { range: Range; message: string; severity?: number; code?: string | number; source?: string };
 const serverLanguages = ["python", "yaml", "c", "cpp"];
 const isCpp = (language: string) => language === "c" || language === "cpp";
+const SERVER_ID_LANGUAGES: Record<CodeNavigationServerId, readonly string[]> = {
+  pyright: ["python"],
+  "yaml-language-server": ["yaml"],
+  clangd: ["c", "cpp"],
+};
 
 type OwnedModel = {
   model: Monaco.editor.ITextModel;
@@ -32,6 +42,8 @@ type LanguageOwner = {
   clientId: string;
   revision: number;
   released: boolean;
+  stopGeneration: number;
+  stoppedLanguages: Set<string>;
   models: WeakMap<Monaco.editor.ITextModel, OwnedModel>;
   liveModels: Set<OwnedModel>;
   pending: Set<{ controller: AbortController; models: OwnedModel[] }>;
@@ -91,7 +103,7 @@ function languageOwner(monaco: typeof Monaco): LanguageOwner {
       windowOwnerId: window.__MINICODE_RUNTIME__?.windowOwnerId ?? "primary",
       windowInstanceId: window.__MINICODE_RUNTIME__?.windowInstanceId ?? clientId, clientId,
       windowBindingToken: window.__MINICODE_RUNTIME__?.windowBindingToken ?? crypto.randomUUID(),
-      revision: 0, released: false, models: new WeakMap(), liveModels: new Set(), pending: new Set(), closes: new Set(),
+      revision: 0, released: false, stopGeneration: 0, stoppedLanguages: new Set(), models: new WeakMap(), liveModels: new Set(), pending: new Set(), closes: new Set(),
       unload: () => { void releaseOwner(created).catch((error) => pushToast(String(error), "error")); },
     };
     window.addEventListener("pagehide", created.unload);
@@ -161,6 +173,7 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
     // snapshot can use the discarded document's old language-server state.
     await flushClosedModels(owner);
     if (controller.signal.aborted || owner.released || records.some((record) => record.closed)) throw new CancellationError();
+    const requestStopGeneration = owner.stopGeneration;
     const url = new URL("/api/workspace/language", apiBase());
     url.searchParams.set("workspace_root", root);
   appendWorkspaceOwner(url);
@@ -175,9 +188,16 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
       if (response.status === 409 && JSON.parse(body).detail?.code === "editor.document_stale") throw new CancellationError();
       throw new Error(errorMessageFromResponseText(body, response.statusText));
     }
-    const result = (await response.json()).result as T;
+    const payload = (await response.json()) as { result: T; disabled?: boolean };
     if (controller.signal.aborted || records.some((record, index) => record.closed || record.model.getVersionId() !== snapshot[index].model_version)) throw new CancellationError();
-    return result;
+    if (
+      payload.disabled !== true
+      && owner.stopGeneration === requestStopGeneration
+      && owner.stoppedLanguages.delete(model.getLanguageId())
+    ) {
+      emitCodeNavigationStatusRefresh();
+    }
+    return payload.result;
   } finally {
     owner.pending.delete(pending);
     signal?.removeEventListener("abort", abort);
@@ -271,14 +291,21 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     );
   }
   const modelSubscriptions = new Map<Monaco.editor.ITextModel, () => void>();
-  const modelScanners = new Set<() => void>();
+  const modelControllers = new Map<Monaco.editor.ITextModel, { scan: () => void; stop: (clearMarkers?: boolean) => void }>();
   const observe = (model: Monaco.editor.ITextModel) => {
     if (!serverLanguages.includes(model.getLanguageId()) || model.uri.scheme !== "file" || modelSubscriptions.has(model)) return;
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
-    const scan = () => {
+    const stop = (clearMarkers = false) => {
       clearTimeout(timer);
-      controller?.abort();
+      controller?.abort(new CancellationError());
+      controller = undefined;
+      if (clearMarkers && !model.isDisposed()) {
+        monaco.editor.setModelMarkers(model, "minicode-language", []);
+      }
+    };
+    const scan = () => {
+      stop(false);
       timer = setTimeout(async () => {
         const root = useAppStore.getState().workingDirectory;
         if (!root || !workspacePathWithin(model.uri.fsPath, root)) return;
@@ -299,14 +326,57 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       }, 500);
     };
     const change = model.onDidChangeContent(scan);
-    const dispose = () => { clearTimeout(timer); controller?.abort(); change.dispose(); modelSubscriptions.delete(model); modelScanners.delete(scan); };
+    const dispose = () => { stop(false); change.dispose(); modelSubscriptions.delete(model); modelControllers.delete(model); };
     modelSubscriptions.set(model, dispose);
-    modelScanners.add(scan);
+    modelControllers.set(model, { scan, stop });
     model.onWillDispose(dispose);
     scan();
   };
-  const onCodeNavigationChanged = () => {
-    modelScanners.forEach((scan) => scan());
+  const onCodeNavigationChanged = (event: Event) => {
+    const owner = languageOwners.get(monaco);
+    const detail = event instanceof CustomEvent ? (event.detail as CodeNavigationSettingsChangedDetail | null | undefined) : null;
+    if (detail?.reason === "stop") {
+      const targets = new Set(
+        detail.stopped_server_id ? SERVER_ID_LANGUAGES[detail.stopped_server_id] : serverLanguages,
+      );
+      if (owner) {
+        owner.stopGeneration += 1;
+        targets.forEach((lang) => owner.stoppedLanguages.add(lang));
+      }
+      modelControllers.forEach((ctrl, model) => {
+        if (targets.has(model.getLanguageId())) ctrl.stop(true);
+      });
+      return;
+    }
+    if (detail?.reason === "update") {
+      const changed = detail.changed;
+      if (owner) {
+        if (changed?.enabled !== undefined || changed?.project) {
+          if (detail.enabled) owner.stoppedLanguages.clear();
+        } else if (changed?.language_id) {
+          const entry = detail.languages?.find((item) => item.id === changed.language_id);
+          if (entry && !entry.enabled) {
+            owner.stoppedLanguages.add(changed.language_id);
+          } else if (entry?.enabled) {
+            owner.stoppedLanguages.delete(changed.language_id);
+          }
+        }
+      }
+      modelControllers.forEach((ctrl, model) => {
+        const langId = model.getLanguageId();
+        if (changed?.language_id) {
+          if (langId !== changed.language_id) return;
+        } else if (!changed && owner?.stoppedLanguages.has(langId)) {
+          return;
+        }
+        ctrl.scan();
+      });
+      return;
+    }
+    modelControllers.forEach((ctrl, model) => {
+      if (owner?.stoppedLanguages.has(model.getLanguageId())) return;
+      ctrl.scan();
+    });
   };
   if (typeof window !== "undefined") {
     window.addEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, onCodeNavigationChanged);
@@ -327,7 +397,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       }
       disposables.forEach((item) => item.dispose());
       modelSubscriptions.forEach((dispose) => dispose());
-      modelScanners.clear();
+      modelControllers.clear();
     },
   };
 }

@@ -4,6 +4,7 @@ import { useAppStore } from "../stores";
 import { useSettingsHost } from "../hooks/useSettingsHost";
 import { currentSettingsHost } from "../protocol/settings-host";
 import {
+  CODE_NAVIGATION_STATUS_REFRESH_EVENT,
   fetchCodeNavigationSettings,
   stopCodeNavigationServer,
   updateCodeNavigationSettings,
@@ -73,6 +74,16 @@ export const CodeNavigationTab = ({ active = true }: { active?: boolean }) => {
       if (reads.current.get(pageId) === controller) reads.current.delete(pageId);
     };
   }, [active, hostId, effectiveWorkspace, pageId, reloadNonce]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onRefresh = () => {
+      if (!active || hostId !== currentSettingsHost().id) return;
+      setReloadNonce((n) => n + 1);
+    };
+    window.addEventListener(CODE_NAVIGATION_STATUS_REFRESH_EVENT, onRefresh);
+    return () => window.removeEventListener(CODE_NAVIGATION_STATUS_REFRESH_EVENT, onRefresh);
+  }, [active, hostId]);
 
   const enqueueWrite = (
     pendingKey: string,

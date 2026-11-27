@@ -9,7 +9,7 @@ import { SelectMenu } from "../components/SelectMenu";
 import { isDesktop, openManagedSettingsTarget } from "../desktop/runtime";
 import { useFocusTrap } from "../hooks/useFocusTrap";
 import { Check, LoaderCircle, X } from "../lib/icons";
-import { dismissToast, pushToast } from "./ToastContainer";
+import { dismissToast, pushToast, ToastLoadingIndicator } from "./ToastContainer";
 import "./StorageTab.css";
 
 type CategoryName = "chats" | "archived" | "subagents" | "unclassified" | "worktrees" | "visualizations" | "other";
@@ -142,29 +142,40 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     const targetIds = targets.map(chat => chat.id);
     setBusy(true);
     setReviewOpen(false);
-    const pendingToast = pushToast(t("正在删除聊天…"), "info", 0);
-    const beforeCleanup = await measureCleanupBytes(sessionId, targetIds);
-    let deleted = 0, skipped = 0, failed = 0;
-    for (const chat of targets) {
-      try {
-        const response = await sendClientCommandAwaitResult({ type: "conversation.delete", conversation_id: chat.id, storage_review: chat.snapshot, client_resource_cleanup: isDesktop() }, "conversation.delete", { silent: true, timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS });
-        if (response && commandResultSucceeded(response) && response.data?.deleted === true) deleted += 1;
-        else if (response?.data?.reason === "storage_review_changed") skipped += 1;
-        else failed += 1;
-      } catch { failed += 1; }
-    }
-    let freedMessage = "";
-    if (deleted > 0 && failed === 0 && skipped === 0 && beforeCleanup !== null) {
-      const afterCleanup = await measureCleanupBytes(sessionId, targetIds, beforeCleanup.agentIds);
-      if (afterCleanup !== null) {
-        const freed = Math.max(0, beforeCleanup.bytes - afterCleanup.bytes);
-        freedMessage = t("已释放聊天存储空间：{size}", { size: bytes(freed, locale) });
+    const pendingToast = pushToast(t("正在删除聊天…"), "info", 0, undefined, { loading: true, dismissible: false });
+    let settled = false;
+    try {
+      const beforeCleanup = await measureCleanupBytes(sessionId, targetIds);
+      let deleted = 0, skipped = 0, failed = 0;
+      for (const chat of targets) {
+        try {
+          const response = await sendClientCommandAwaitResult({ type: "conversation.delete", conversation_id: chat.id, storage_review: chat.snapshot, client_resource_cleanup: isDesktop() }, "conversation.delete", { silent: true, timeoutMs: LONG_COMMAND_RESULT_TIMEOUT_MS });
+          if (response && commandResultSucceeded(response) && response.data?.deleted === true) deleted += 1;
+          else if (response?.data?.reason === "storage_review_changed") skipped += 1;
+          else failed += 1;
+        } catch { failed += 1; }
       }
+      let freedMessage = "";
+      if (deleted > 0 && failed === 0 && skipped === 0 && beforeCleanup !== null) {
+        const afterCleanup = await measureCleanupBytes(sessionId, targetIds, beforeCleanup.agentIds);
+        if (afterCleanup !== null) {
+          const freed = Math.max(0, beforeCleanup.bytes - afterCleanup.bytes);
+          freedMessage = t("已释放聊天存储空间：{size}", { size: bytes(freed, locale) });
+        }
+      }
+      const resultMessage = freedMessage || t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。", { deleted, skipped, failed });
+      const resultType = failed ? "error" : "success";
+      if (pendingToast) {
+        pushToast(resultMessage, resultType, undefined, undefined, { id: pendingToast });
+      } else {
+        pushToast(resultMessage, resultType);
+      }
+      settled = true;
+    } finally {
+      if (!settled) dismissToast(pendingToast);
+      setBusy(false);
+      setRevision(value => value + 1);
     }
-    dismissToast(pendingToast);
-    pushToast(freedMessage || t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。", { deleted, skipped, failed }), failed ? "error" : "success");
-    setBusy(false);
-    setRevision(value => value + 1);
   };
   const dismissReview = () => {
     if (busy) return;
@@ -174,7 +185,7 @@ export function StorageTab({ active = true }: { active?: boolean }) {
     <div className="settings-storage-page">
     <section className="settings-group settings-storage-overview"><div className="settings-section-heading"><h3 className="settings-group-title">{t("这台电脑")}</h3><p className="settings-section-description">{t("管理保存在这台电脑上的聊天和工作树。")}</p></div>
       <div className="settings-storage-breakdown">
-        <div className="settings-storage-summary"><p id={totalLabelId} className="settings-storage-total">{usage ? t("MiniCode 占用 {label}", { label: bytes(usage.total_bytes, locale) }) : t("MiniCode 存储空间")}</p><button type="button" className="settings-action-button" disabled={measuring} aria-busy={measuring} onClick={() => setRevision(value => value + 1)}>{measuring ? t("正在计算存储空间…") : t("刷新")}</button></div>
+        <div className="settings-storage-summary"><p id={totalLabelId} className="settings-storage-total">{usage ? t("MiniCode 占用 {label}", { label: bytes(usage.total_bytes, locale) }) : t("MiniCode 存储空间")}</p><button type="button" className="settings-action-button" disabled={measuring} aria-busy={measuring} onClick={() => setRevision(value => value + 1)}>{measuring && <ToastLoadingIndicator size={14} />}{measuring ? t("正在计算存储空间…") : t("刷新")}</button></div>
         {!usage && measuring && <div className="settings-storage-chart settings-storage-chart-loading" role="progressbar" aria-label={t("正在计算存储空间…")} />}
         {error && <p className="settings-storage-error" role="alert">{error}</p>}
         {usage && categories && chatCategories && <>

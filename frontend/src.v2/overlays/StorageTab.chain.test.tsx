@@ -13,7 +13,11 @@ const runtime = vi.hoisted(() => {
 const command = vi.hoisted(() => vi.fn());
 const toast = vi.hoisted(() => ({ push: vi.fn(() => "storage-pending-toast"), dismiss: vi.fn() }));
 vi.mock("../hooks/useWebSocket", () => ({ getWebSocket: () => ({ sessionId: session.id }) }));
-vi.mock("./ToastContainer", () => ({ pushToast: toast.push, dismissToast: toast.dismiss }));
+vi.mock("./ToastContainer", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./ToastContainer")>()),
+  pushToast: toast.push,
+  dismissToast: toast.dismiss,
+}));
 vi.mock("../protocol/ws-outbox", () => ({
   sendClientCommandAwaitResult: (...args: unknown[]) => command(...args),
   commandResultSucceeded: (event: { level?: string }) => event.level !== "error",
@@ -168,11 +172,11 @@ it("closes on confirmed deletion, keeps the real snapshot contract, and reports 
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", true);
   expect(command.mock.calls[0][0]).toMatchObject({ type: "conversation.delete", conversation_id: "Archived parent", storage_review: { revision: 7 }, client_resource_cleanup: false });
-  expect(toast.push).toHaveBeenCalledWith("正在删除聊天…", "info", 0);
+  expect(toast.push).toHaveBeenCalledWith("正在删除聊天…", "info", 0, undefined, { loading: true, dismissible: false });
   await act(async () => finish({ type: "command.result", level: "warning", data: { deleted: false, reason: "storage_review_changed" } }));
   await waitFor(() => expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", false));
-  expect(toast.dismiss).toHaveBeenCalledWith("storage-pending-toast");
-  expect(toast.push).toHaveBeenCalledWith("已删除：0。已变化并跳过：1。未完成：0。", "success");
+  expect(toast.dismiss).not.toHaveBeenCalled();
+  expect(toast.push).toHaveBeenCalledWith("已删除：0。已变化并跳过：1。未完成：0。", "success", undefined, undefined, { id: "storage-pending-toast" });
 });
 
 it.each(["cancel", "escape", "outside"])("replaces the review with confirmation and restores its exact selection on %s", async dismiss => {
@@ -250,7 +254,7 @@ it("renders workspace_root folder usage when reported, includes light accent blu
   afterDelete = true;
   fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
-  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(expect.stringContaining("已释放聊天存储空间"), "success"));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(expect.stringContaining("已释放聊天存储空间"), "success", undefined, undefined, { id: "storage-pending-toast" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", false));
   expect(vi.mocked(fetch).mock.calls.filter(([input]) => new URL(String(input)).pathname === "/api/settings/storage")).toHaveLength(2);
 });
@@ -288,7 +292,7 @@ it("measures cleanup freed bytes strictly from selected conversations and agents
   let dialog = await readyReview();
   fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
-  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(1234)}`, "success"));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(1234)}`, "success", undefined, undefined, { id: "storage-pending-toast" }));
   expect(measureBodies).toHaveLength(2);
   expect(measureBodies[0]).toEqual({ session_id: session.id, conversation_ids: ["Archived parent"] });
   expect(measureBodies[1]).toEqual({ session_id: session.id, conversation_ids: ["Archived parent"], agent_ids: ["run-archived", "sub-archived"] });
@@ -303,7 +307,7 @@ it("measures cleanup freed bytes strictly from selected conversations and agents
   dialog = await readyReview();
   fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
-  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(2048)}`, "success"));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(2048)}`, "success", undefined, undefined, { id: "storage-pending-toast" }));
 
   totalMode = "measure-fail";
   deletedPhase = false;
@@ -315,7 +319,7 @@ it("measures cleanup freed bytes strictly from selected conversations and agents
   dialog = await readyReview();
   fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
-  await waitFor(() => expect(toast.push).toHaveBeenCalledWith("已删除：1。已变化并跳过：0。未完成：0。", "success"));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith("已删除：1。已变化并跳过：0。未完成：0。", "success", undefined, undefined, { id: "storage-pending-toast" }));
   view.unmount();
 });
 
@@ -329,4 +333,103 @@ it("keeps review filter sections non-shrinking above the scrollable results regi
   const dialog = await readyReview();
   const filtersSection = dialog.querySelector(".settings-storage-review-filters-section");
   expect(filtersSection?.classList.contains("settings-storage-review-section")).toBe(true);
+});
+
+it("FE-STORAGE-MEASUREMENT-PENDING-INDICATOR: renders native loading indicator during initial measurement and refresh, preserves old stats on 503 failure, and supports explicit retry", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const componentsCss = readFileSync(resolve(process.cwd(), "src.v2/styles/components.css"), "utf8");
+  expect(componentsCss).toContain(".mc-loading-indicator");
+  expect(componentsCss).toMatch(/@media \(prefers-reduced-motion: reduce\)\s*\{[^}]*\.mc-loading-indicator\s*\{[^}]*animation:\s*none !important;/);
+  expect(componentsCss).toMatch(/html\[data-reduced-motion="true"\] \.mc-loading-indicator\s*\{[^}]*animation:\s*none !important;/);
+
+  let resolveUsage!: (value: Response) => void;
+  const usageRequests: number[] = [];
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/settings/storage") {
+      usageRequests.push(usageRequests.length + 1);
+      return new Promise<Response>((res) => { resolveUsage = res; });
+    }
+    throw new Error(`Unexpected storage request: ${input}`);
+  }));
+
+  render(<StorageTab />);
+  const initialBtn = screen.getByRole("button", { name: "正在计算存储空间…" });
+  expect(initialBtn).toHaveProperty("disabled", true);
+  expect(initialBtn.getAttribute("aria-busy")).toBe("true");
+  expect(initialBtn.querySelector("[data-loading-indicator] svg")).toBeTruthy();
+  expect(initialBtn.querySelector("[data-loading-indicator]")?.className).toContain("animate-spin");
+
+  await act(async () => resolveUsage(Response.json(usage)));
+  const refreshBtn = await screen.findByRole("button", { name: "刷新" });
+  expect(refreshBtn).toHaveProperty("disabled", false);
+  expect(refreshBtn.querySelector("[data-loading-indicator]")).toBeNull();
+  expect(screen.getByText(/MiniCode 占用/)).toBeTruthy();
+
+  fireEvent.click(refreshBtn);
+  const refreshingBtn = screen.getByRole("button", { name: "正在计算存储空间…" });
+  expect(refreshingBtn).toHaveProperty("disabled", true);
+  expect(refreshingBtn.getAttribute("aria-busy")).toBe("true");
+  expect(refreshingBtn.querySelector("[data-loading-indicator] svg")).toBeTruthy();
+  expect(screen.getByText(/MiniCode 占用/)).toBeTruthy();
+  fireEvent.click(refreshingBtn);
+  expect(usageRequests).toHaveLength(2);
+
+  await act(async () => resolveUsage(new Response("Storage backend unavailable", { status: 503 })));
+  const afterFailureBtn = await screen.findByRole("button", { name: "刷新" });
+  expect(afterFailureBtn).toHaveProperty("disabled", false);
+  expect(afterFailureBtn.querySelector("[data-loading-indicator]")).toBeNull();
+  expect(screen.getByRole("alert").textContent).toContain("Storage backend unavailable");
+  expect(screen.getByText(/MiniCode 占用/)).toBeTruthy();
+
+  fireEvent.click(afterFailureBtn);
+  expect(screen.getByRole("button", { name: "正在计算存储空间…" }).querySelector("[data-loading-indicator] svg")).toBeTruthy();
+  await act(async () => resolveUsage(Response.json({ ...usage, total_bytes: 12_288 })));
+  await waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toHaveProperty("disabled", false));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(usageRequests).toHaveLength(3);
+});
+
+it("FE-STORAGE-CLEANUP-PENDING-NOTICE: keeps non-dismissible loading toast alive across pre-measure, delete, post-measure, tab switches, and failure settlement while preserving draft", async () => {
+  const fetcher = vi.mocked(fetch).getMockImplementation()!;
+  let resolveMeasure!: (value: Response) => void;
+  let resolveDelete!: (value: unknown) => void;
+  let measureCount = 0;
+
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/settings/storage/measure") {
+      measureCount += 1;
+      return new Promise<Response>((res) => { resolveMeasure = res; });
+    }
+    return fetcher(input, init);
+  }));
+  command.mockImplementation(() => new Promise((res) => { resolveDelete = res; }));
+
+  const view = render(<StorageTab />);
+  const dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+
+  await waitFor(() => {
+    expect(toast.push).toHaveBeenCalledWith("正在删除聊天…", "info", 0, undefined, { loading: true, dismissible: false });
+  });
+  expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", true);
+  expect(toast.dismiss).not.toHaveBeenCalled();
+  expect(measureCount).toBe(1);
+
+  view.rerender(<StorageTab active={false} />);
+  view.rerender(<StorageTab active />);
+  expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", true);
+
+  await act(async () => resolveMeasure(Response.json({ bytes: 2048, agent_ids: ["run-1"] })));
+  await waitFor(() => expect(command).toHaveBeenCalledTimes(1));
+
+  await act(async () => resolveDelete({ type: "command.result", level: "error", message: "disconnected" }));
+  await waitFor(() => {
+    expect(toast.push).toHaveBeenCalledWith("已删除：0。已变化并跳过：0。未完成：1。", "error", undefined, undefined, { id: "storage-pending-toast" });
+  });
+  await waitFor(() => expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", false));
+  expect(useAppStore.getState().draft).toBe("Keep this unsent draft");
 });
