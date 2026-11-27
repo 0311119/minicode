@@ -381,29 +381,37 @@ export function ImagePreviewWorkspace({
 
   const handleZoomCommand = useCallback(
     (command: ImagePreviewZoomCommand) => {
-      if (mode !== "view" || loadFailed) return;
+      if (loadFailed || !naturalSize || effectiveZoomPercent === null) return;
       if (command.type === "reset-zoom") {
-        setCustomZoom(null);
+        flushSync(() => {
+          setCustomZoom(null);
+        });
         if (viewportRef.current) {
           viewportRef.current.scrollLeft = 0;
           viewportRef.current.scrollTop = 0;
         }
+        syncEditingSurfaceRect();
       } else {
         handleStepZoom(command.delta);
       }
     },
-    [handleStepZoom, loadFailed, mode],
+    [effectiveZoomPercent, handleStepZoom, loadFailed, naturalSize, syncEditingSurfaceRect],
   );
+
+  const handleZoomCommandRef = useRef(handleZoomCommand);
+  handleZoomCommandRef.current = handleZoomCommand;
 
   useEffect(() => {
     if (presentation !== "overlay") return;
     const releaseContext = retainImagePreviewContext();
-    const unregisterHandler = registerImagePreviewZoomHandler(handleZoomCommand);
+    const unregisterHandler = registerImagePreviewZoomHandler((command) => {
+      handleZoomCommandRef.current(command);
+    });
     return () => {
       unregisterHandler();
       releaseContext();
     };
-  }, [handleZoomCommand, presentation]);
+  }, [presentation]);
 
   useEffect(() => {
     if (presentation !== "overlay" || mode !== "view" || loadFailed) return;

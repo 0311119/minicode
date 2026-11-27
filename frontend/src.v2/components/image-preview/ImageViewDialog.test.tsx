@@ -1704,4 +1704,183 @@ describe("image preview batch 83 reliability fixes", () => {
     expect(pushToastMock).not.toHaveBeenCalled();
     expect(writtenItems).toHaveLength(4);
   });
+
+  it("FE-IMAGE-PREVIEW-EDITING-NATIVE-ZOOM: executes desktop step/reset zoom across markup, erase, and comment modes while keeping drafts and loadFailed/close gates", async () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.classList.contains("mc-image-preview-viewport")) return new DOMRect(0, 0, 800, 500);
+      if (this instanceof HTMLImageElement) {
+        return new DOMRect(0, 0, parseFloat(this.style.width) || 800, parseFloat(this.style.height) || 480);
+      }
+      if (this.classList.contains("mc-image-preview-toolbar-stage")) return new DOMRect(0, 0, 800, 500);
+      if (this.classList.contains("mc-image-preview-toolbar-pill")) return new DOMRect(200, 440, 400, 42);
+      return new DOMRect(0, 0, 800, 500);
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-preview-viewport")) return new DOMRect(0, 0, 800, 500);
+      if (this instanceof HTMLImageElement) {
+        return new DOMRect(0, 0, parseFloat(this.style.width) || 800, parseFloat(this.style.height) || 480);
+      }
+      if (this.classList.contains("mc-image-preview-toolbar-stage")) return new DOMRect(0, 0, 800, 500);
+      if (this.classList.contains("mc-image-preview-toolbar-pill")) return new DOMRect(200, 440, 400, 42);
+      return new DOMRect(0, 0, 800, 500);
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      if (this instanceof HTMLImageElement) return parseFloat(this.style.width) || 800;
+      return 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (this instanceof HTMLImageElement) return parseFloat(this.style.height) || 480;
+      return 0;
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+
+    const item = {
+      id: "edit-zoom-item",
+      conversationId: "conv-A",
+      alt: "zoom-target.png",
+      src: "data:image/png;base64,iVBORw0KGgo=",
+    };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "edit-zoom-owner", items: [item] });
+    });
+
+    const img = markOverlayImageLoaded("zoom-target.png");
+    const zoomBtn = () => screen.getByRole("button", { name: "Zoom" });
+    const workspace = () => document.querySelector("[data-image-preview-workspace]") as HTMLElement;
+    const surface = () => document.querySelector(".mc-image-editing-surface") as HTMLElement;
+
+    await waitFor(() => expect(zoomBtn().textContent).toBe("80%"));
+    expect(imagePreviewIsOpen()).toBe(true);
+    expect(img.style.width).toBe("800px");
+    expect(img.style.height).toBe("480px");
+
+    const expectZoomState = (percentText: string, widthPx: string, heightPx: string, mode?: string) => {
+      expect(zoomBtn().textContent).toBe(percentText);
+      expect(img.style.width).toBe(widthPx);
+      expect(img.style.height).toBe(heightPx);
+      if (mode) {
+        expect(workspace().getAttribute("data-editing-mode")).toBe(mode);
+        expect(surface().style.width).toBe(widthPx);
+        expect(surface().style.height).toBe(heightPx);
+      }
+      expect(img.src).toBe(item.src);
+    };
+
+    // 1. View mode native zoom 80% -> 90%.
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: 1 }); });
+    expectZoomState("90%", "900px", "540px");
+
+    // 2. Markup mode preserves stroke draft across native step-in -> 100%, step-out -> 90%, reset -> 80%, Header 100%, and exit control.
+    fireEvent.click(screen.getByRole("button", { name: "Annotate" }));
+    const svg = (await screen.findByRole("application", { name: "Markup canvas" })) as unknown as SVGSVGElement;
+    dispatchPointer(svg, "pointerdown", 1, 100, 100);
+    dispatchPointer(svg, "pointermove", 1, 220, 180);
+    dispatchPointer(svg, "pointerup", 1, 220, 180);
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+    expectZoomState("90%", "900px", "540px", "markup");
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: 1 }); });
+    expectZoomState("100%", "1000px", "600px", "markup");
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: -1 }); });
+    expectZoomState("90%", "900px", "540px", "markup");
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "reset-zoom" }); });
+    expectZoomState("80%", "800px", "480px", "markup");
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+
+    fireEvent.click(zoomBtn());
+    fireEvent.click(await screen.findByRole("menuitem", { name: "100%" }));
+    expectZoomState("100%", "1000px", "600px", "markup");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+    expect(workspace().getAttribute("data-editing-mode")).toBe("view");
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: -1 }); });
+    expectZoomState("90%", "900px", "540px");
+
+    // 3. Erase mode preserves mask stroke across native zoom commands and Header control.
+    fireEvent.click(screen.getByRole("button", { name: "Erase" }));
+    const canvas = await screen.findByLabelText("Erase mask canvas");
+    dispatchPointer(canvas, "pointerdown", 2, 40, 40);
+    dispatchPointer(canvas, "pointermove", 2, 120, 100);
+    dispatchPointer(canvas, "pointerup", 2, 120, 100);
+    expect((screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement).disabled).toBe(false);
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: 1 }); });
+    expectZoomState("100%", "1000px", "600px", "erase");
+    expect((screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement).disabled).toBe(false);
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: -1 }); });
+    expectZoomState("90%", "900px", "540px", "erase");
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "reset-zoom" }); });
+    expectZoomState("80%", "800px", "480px", "erase");
+
+    fireEvent.click(zoomBtn());
+    fireEvent.click(await screen.findByRole("menuitem", { name: "100%" }));
+    expectZoomState("100%", "1000px", "600px", "erase");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(workspace().getAttribute("data-editing-mode")).toBe("view");
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: -1 }); });
+    expectZoomState("90%", "900px", "540px");
+
+    // 4. Comment mode preserves comment pins across native zoom commands and Header control.
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    const commentLayer = await waitFor(() => document.querySelector(".mc-image-comment-layer") as HTMLDivElement);
+    fireEvent.click(commentLayer, { clientX: 250, clientY: 180 });
+    fireEvent.change(await screen.findByPlaceholderText("Add a comment..."), { target: { value: "Pin draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("button", { name: "Comment 1: Pin draft" })).toBeTruthy();
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: 1 }); });
+    expectZoomState("100%", "1000px", "600px", "comment");
+    expect(screen.getByRole("button", { name: "Comment 1: Pin draft" })).toBeTruthy();
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: -1 }); });
+    expectZoomState("90%", "900px", "540px", "comment");
+    expect(screen.getByRole("button", { name: "Comment 1: Pin draft" })).toBeTruthy();
+
+    act(() => { dispatchImagePreviewZoomCommand({ type: "reset-zoom" }); });
+    expectZoomState("80%", "800px", "480px", "comment");
+    expect(screen.getByRole("button", { name: "Comment 1: Pin draft" })).toBeTruthy();
+
+    fireEvent.click(zoomBtn());
+    fireEvent.click(await screen.findByRole("menuitem", { name: "100%" }));
+    expectZoomState("100%", "1000px", "600px", "comment");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(workspace().getAttribute("data-editing-mode")).toBe("view");
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: -1 }); });
+    act(() => { dispatchImagePreviewZoomCommand({ type: "reset-zoom" }); });
+    expectZoomState("80%", "800px", "480px");
+
+    // 5. Failed image ignores desktop zoom commands and closing clears imagePreviewIsOpen.
+    fireEvent.error(img);
+    act(() => { dispatchImagePreviewZoomCommand({ type: "step-zoom", delta: 1 }); });
+    expect(zoomBtn().textContent).toBe("80%");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));
+    expect(imagePreviewIsOpen()).toBe(false);
+  });
 });
