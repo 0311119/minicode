@@ -37,7 +37,7 @@ export const CodeNavigationTab = ({ active = true }: { active?: boolean }) => {
   const { t } = useI18n();
   const workingDirectory = useAppStore((s) => s.workingDirectory);
   const { hostId } = useSettingsHost(active);
-  const effectiveWorkspace = hostId === "local" && currentSettingsHost().id === "local" ? workingDirectory || "" : "";
+  const effectiveWorkspace = hostId === currentSettingsHost().id ? workingDirectory || "" : "";
   const pageId = JSON.stringify([hostId, effectiveWorkspace]);
   const [pages, setPages] = useState<Record<string, CodeNavigationPageState>>({});
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -198,12 +198,19 @@ export const CodeNavigationTab = ({ active = true }: { active?: boolean }) => {
               </div>
             </div>
           ) : (
-            snapshot.projects.map((project) => (
+            snapshot.projects.map((project) => {
+              const inheritedNotice = !project.enabled && (project.disabled_by_label || project.disabled_by)
+                ? t("已随上级项目「{parent}」禁用", { parent: project.disabled_by_label || project.disabled_by || "" })
+                : "";
+              const description = [project.is_current ? t("当前工作区") : "", inheritedNotice, project.path]
+                .filter(Boolean)
+                .join(" · ");
+              return (
               <div className="settings-row settings-row-compact" key={project.key}>
                 <div className="settings-row-copy">
                   <div className="settings-row-title">{project.label}</div>
                   <div className="settings-row-description">
-                    {project.is_current ? `${t("当前工作区")} · ${project.path}` : project.path}
+                    {description}
                   </div>
                 </div>
                 <div className="settings-row-control">
@@ -223,7 +230,8 @@ export const CodeNavigationTab = ({ active = true }: { active?: boolean }) => {
                   </button>
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </section>

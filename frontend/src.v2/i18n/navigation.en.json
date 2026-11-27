@@ -300,5 +300,6 @@
   "查看并调整各网站的摄像头、麦克风、弹窗、下载、PDF 等权限。": "Review site permissions including camera, microphone, popups, downloads, and PDFs.",
   "管理内置浏览器下载目录、询问提示与下载历史。": "Manage download folder, prompt settings, and download history.",
   "登录系统时启动 MiniCode。": "Launch MiniCode when you log in.",
-  "在输入框上方或底部显示当前上下文用量。": "Show context window usage in the composer."
+  "在输入框上方或底部显示当前上下文用量。": "Show context window usage in the composer.",
+  "已随上级项目「{parent}」禁用": "Disabled by parent project \"{parent}\""
 }

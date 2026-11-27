@@ -5,6 +5,12 @@ vi.mock("../desktop/runtime", () => ({ desktop: () => mocks.native, runtime: () 
 vi.mock("./api", () => ({ apiBase: () => "http://bound-window.test", authHeaders: () => ({ "X-MiniCode-Token": "window-token" }), fetchWithTimeout: mocks.fetch,
   errorMessageFromResponseText: (text: string) => text }));
 import { listSettingsHosts, settingsRequest } from "./settings-host";
+import {
+  CODE_NAVIGATION_SETTINGS_CHANGED_EVENT,
+  fetchCodeNavigationSettings,
+  stopCodeNavigationServer,
+  updateCodeNavigationSettings,
+} from "./code-navigation-settings";
 beforeEach(() => { mocks.native = null; mocks.fetch.mockReset().mockImplementation(async () => Response.json({ feature_enabled: false })); });
 afterEach(() => vi.restoreAllMocks());
 
@@ -53,4 +59,57 @@ it("writes only the captured host's config patch with its explicit null cwd and 
   expect(mocks.fetch.mock.calls[0][1]).toMatchObject({ method: "PUT", body: JSON.stringify(patch), headers: { "X-MiniCode-Token": "window-token" } });
   await expect(settingsRequest("local", "update-config", patch)).rejects.toThrow("not connected");
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
+});
+
+it("routes code-navigation settings through desktop settings bridge when available and limits changed events to current window host", async () => {
+  const request = vi.fn(async (_hostId: string, action: string, payload: unknown) => ({
+    host_id: "local",
+    enabled: action !== "update-code-navigation" || (payload as { enabled?: boolean }).enabled !== false,
+    projects: [],
+    languages: [],
+    servers: [],
+  }));
+  mocks.native = { settings: { listHosts: vi.fn(async () => []), request } };
+
+  const events: unknown[] = [];
+  const listener = (event: Event) => events.push((event as CustomEvent).detail);
+  window.addEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, listener);
+  try {
+    const snap = await fetchCodeNavigationSettings("local", "/local/ws");
+    expect(snap.host_id).toBe("local");
+    await updateCodeNavigationSettings({ host_id: "local", workspace_root: "/local/ws", enabled: false });
+    expect(events).toHaveLength(0);
+
+    await updateCodeNavigationSettings({ host_id: "remote-window", workspace_root: "", enabled: false });
+    await stopCodeNavigationServer("pyright", "remote-window", "");
+    expect(events).toHaveLength(2);
+    expect(request.mock.calls).toEqual([
+      ["local", "read-code-navigation", { workspace_root: "/local/ws" }],
+      ["local", "update-code-navigation", { host_id: "local", workspace_root: "/local/ws", enabled: false }],
+      ["remote-window", "update-code-navigation", { host_id: "remote-window", workspace_root: "", enabled: false }],
+      ["remote-window", "stop-code-navigation-server", { server_id: "pyright", host_id: "remote-window", workspace_root: "" }],
+    ]);
+    expect(mocks.fetch).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, listener);
+  }
+});
+
+it("routes remote-window browser code-navigation requests with canonical host_id=local and rejects disconnected hosts", async () => {
+  mocks.fetch.mockImplementation(async () => Response.json({ host_id: "local", enabled: true, projects: [], languages: [], servers: [] }));
+  await fetchCodeNavigationSettings("remote-window", "/remote/ws");
+  const getUrl = new URL(mocks.fetch.mock.calls[0][0]);
+  expect(getUrl.pathname).toBe("/api/settings/code-navigation");
+  expect(getUrl.searchParams.get("host_id")).toBe("local");
+  expect(getUrl.searchParams.get("workspace_root")).toBe("/remote/ws");
+
+  await updateCodeNavigationSettings({ host_id: "remote-window", workspace_root: "/remote/ws", enabled: false });
+  expect(JSON.parse(mocks.fetch.mock.calls[1][1].body)).toEqual({ host_id: "local", workspace_root: "/remote/ws", enabled: false });
+
+  await stopCodeNavigationServer("pyright", "remote-window", "/remote/ws");
+  expect(new URL(mocks.fetch.mock.calls[2][0]).pathname).toBe("/api/settings/code-navigation/servers/stop");
+  expect(JSON.parse(mocks.fetch.mock.calls[2][1].body)).toEqual({ server_id: "pyright", host_id: "local", workspace_root: "/remote/ws" });
+
+  await expect(fetchCodeNavigationSettings("local", "")).rejects.toThrow("not connected");
+  expect(mocks.fetch).toHaveBeenCalledTimes(3);
 });

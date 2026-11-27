@@ -118,7 +118,11 @@ def _empty_language_result(method: str):
 async def editor_language_request(
     service: WorkspaceService, request: EditorLanguageRequest, *, binding_token: str
 ):
-    from backend.lsp.editor import EditorLanguageStateError, editor_language_servers
+    from backend.lsp.editor import (
+        EditorLanguageStateError,
+        EditorLanguageStoppedError,
+        editor_language_servers,
+    )
     from backend.services.code_navigation_settings import check_code_navigation_enabled
     from backend.workspace.executor_editor import ExecutorEditorService
 
@@ -185,11 +189,31 @@ async def editor_language_request(
         result = await editor_language_servers.request(
             root, language, request.method, documents, params,
             window_instance_id=request.window_instance_id, client_id=request.client_id, snapshot_revision=request.snapshot_revision,
+            check_enabled=lambda: check_code_navigation_enabled(root, language),
             **options,
         )
         return {**result, **service.identity(path)} if executor else result
     except EditorLanguageStateError as exc:
         raise HTTPException(status_code=409, detail={"code": "editor.document_stale", "message": str(exc)}) from exc
+    except EditorLanguageStoppedError as exc:
+        if exc.reason in {"global_disabled", "project_disabled", "language_disabled"}:
+            payload = {
+                "result": _empty_language_result(request.method),
+                "capabilities": {},
+                "snapshot_revision": request.snapshot_revision,
+                "disabled": True,
+                "disabled_reason": exc.reason,
+                "cancelled": True,
+            }
+        else:
+            payload = {
+                "result": _empty_language_result(request.method),
+                "capabilities": {},
+                "snapshot_revision": request.snapshot_revision,
+                "cancelled": True,
+                "cancelled_reason": exc.reason,
+            }
+        return {**payload, **service.identity(path)} if executor else payload
     except (RuntimeError, TimeoutError) as exc:
         raise HTTPException(
             status_code=503, detail=str(exc) or "语言服务未及时返回诊断，请重试。"

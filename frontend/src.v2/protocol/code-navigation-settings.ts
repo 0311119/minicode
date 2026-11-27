@@ -1,4 +1,4 @@
-import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
+import { currentSettingsHost, settingsRequest } from "./settings-host";
 
 export const CODE_NAVIGATION_SETTINGS_CHANGED_EVENT = "code-navigation:settings-changed";
 
@@ -10,6 +10,8 @@ export interface CodeNavigationProject {
   label: string;
   path: string;
   enabled: boolean;
+  disabled_by?: string | null;
+  disabled_by_label?: string | null;
   is_current?: boolean;
   saved?: boolean;
 }
@@ -60,37 +62,30 @@ export async function fetchCodeNavigationSettings(
   workspaceRoot: string,
   signal?: AbortSignal,
 ): Promise<CodeNavigationSnapshot> {
-  const url = new URL("/api/settings/code-navigation", apiBase());
-  url.searchParams.set("host_id", hostId || "local");
-  if (workspaceRoot) url.searchParams.set("workspace_root", workspaceRoot);
-  const response = await fetchWithTimeout(url, {
-    method: "GET",
-    headers: authHeaders(),
-    cache: "no-store",
+  const targetHost = hostId || currentSettingsHost().id;
+  const snapshot = await settingsRequest<CodeNavigationSnapshot>(
+    targetHost,
+    "read-code-navigation",
+    { workspace_root: workspaceRoot || "" },
     signal,
-  });
-  if (!response.ok) {
-    throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-  }
-  return await response.json() as CodeNavigationSnapshot;
+  );
+  return { ...snapshot, host_id: targetHost };
 }
 
 export async function updateCodeNavigationSettings(
   payload: CodeNavigationUpdatePayload,
 ): Promise<CodeNavigationSnapshot> {
-  const url = new URL("/api/settings/code-navigation", apiBase());
-  const response = await fetchWithTimeout(url, {
-    method: "PUT",
-    headers: authHeaders({ "content-type": "application/json" }),
-    cache: "no-store",
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+  const targetHost = payload.host_id || currentSettingsHost().id;
+  const snapshot = await settingsRequest<CodeNavigationSnapshot>(
+    targetHost,
+    "update-code-navigation",
+    { ...payload, host_id: targetHost },
+  );
+  const normalized: CodeNavigationSnapshot = { ...snapshot, host_id: targetHost };
+  if (targetHost === currentSettingsHost().id) {
+    emitCodeNavigationSettingsChanged(normalized);
   }
-  const snapshot = await response.json() as CodeNavigationSnapshot;
-  emitCodeNavigationSettingsChanged(snapshot);
-  return snapshot;
+  return normalized;
 }
 
 export async function stopCodeNavigationServer(
@@ -98,21 +93,19 @@ export async function stopCodeNavigationServer(
   hostId: string,
   workspaceRoot: string,
 ): Promise<CodeNavigationSnapshot> {
-  const url = new URL("/api/settings/code-navigation/servers/stop", apiBase());
-  const response = await fetchWithTimeout(url, {
-    method: "POST",
-    headers: authHeaders({ "content-type": "application/json" }),
-    cache: "no-store",
-    body: JSON.stringify({
+  const targetHost = hostId || currentSettingsHost().id;
+  const snapshot = await settingsRequest<CodeNavigationSnapshot>(
+    targetHost,
+    "stop-code-navigation-server",
+    {
       server_id: serverId,
-      host_id: hostId || "local",
+      host_id: targetHost,
       workspace_root: workspaceRoot || "",
-    }),
-  });
-  if (!response.ok) {
-    throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+    },
+  );
+  const normalized: CodeNavigationSnapshot = { ...snapshot, host_id: targetHost };
+  if (targetHost === currentSettingsHost().id) {
+    emitCodeNavigationSettingsChanged(normalized);
   }
-  const snapshot = await response.json() as CodeNavigationSnapshot;
-  emitCodeNavigationSettingsChanged(snapshot);
-  return snapshot;
+  return normalized;
 }

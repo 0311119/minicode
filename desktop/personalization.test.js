@@ -127,3 +127,77 @@ test("settings config transport reads and writes the actual connected server wit
   await assert.rejects(remote.settingsRequest("remote-a", "update-config", { workspace_root: null, scope_id: "user", expected_version: "stale-version", web_search: "disabled" }, localRuntime), /Connected config version changed/);
   assert.equal(states.remote.web_search, "live");
 });
+
+test("code-navigation host routing hits the selected host backend with its token and canonicalizes host_id=local", async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-codenav-host-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const receipts = [];
+  const stateByHost = {
+    local: { enabled: true, runningCount: 1 },
+    remote: { enabled: true, runningCount: 2 },
+  };
+  async function startHost(owner) {
+    const token = `${owner}-nav-secret-token`;
+    const server = http.createServer((request, response) => {
+      const url = new URL(request.url, "http://nav-fixture");
+      let body = "";
+      request.on("data", chunk => { body += chunk; });
+      request.on("end", () => {
+        const payload = body ? JSON.parse(body) : undefined;
+        receipts.push({ owner, method: request.method, pathname: url.pathname, search: Object.fromEntries(url.searchParams), token: request.headers["x-minicode-token"], payload });
+        response.setHeader("Content-Type", "application/json");
+        if (request.headers["x-minicode-token"] !== token) {
+          response.writeHead(401).end(JSON.stringify({ detail: "Wrong code-navigation token" }));
+          return;
+        }
+        if (url.pathname === "/api/settings/code-navigation" && request.method === "PUT") {
+          assert.equal(payload.host_id, "local");
+          if (typeof payload.enabled === "boolean") stateByHost[owner].enabled = payload.enabled;
+        } else if (url.pathname === "/api/settings/code-navigation/servers/stop" && request.method === "POST") {
+          assert.equal(payload.host_id, "local");
+          stateByHost[owner].runningCount = 0;
+        } else if (url.pathname === "/api/settings/code-navigation" && request.method === "GET") {
+          assert.equal(url.searchParams.get("host_id"), "local");
+        } else {
+          response.writeHead(404).end(JSON.stringify({ detail: "Not found" }));
+          return;
+        }
+        response.end(JSON.stringify({
+          host_id: "local",
+          enabled: stateByHost[owner].enabled,
+          projects: [],
+          languages: [],
+          servers: [{ id: "pyright", name: "Pyright", languages: ["Python"], version: "1.1.0", installed: true, status: stateByHost[owner].runningCount > 0 ? "running" : "installed", running_count: stateByHost[owner].runningCount, path: null, can_remove: false }],
+        }));
+      });
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    return { apiBaseUrl: `http://127.0.0.1:${server.address().port}`, runtimeToken: token };
+  }
+  const localRuntime = await startHost("local");
+  const remoteRuntime = await startHost("remote");
+  const remote = new RemoteDesktop({ userData: directory, windowManager: { getMainWindows: () => [] } });
+  remote.hosts.hosts.set("ssh-b", { closed: false, status: "connected", connection: { id: "ssh-b", displayName: "Remote B", kind: "ssh" }, runtime: () => remoteRuntime });
+  remote.hosts.hosts.set("offline-b", { closed: false, status: "disconnected", connection: { id: "offline-b", displayName: "Offline", kind: "wsl" } });
+
+  const remoteBefore = await remote.settingsRequest("ssh-b", "read-code-navigation", { workspace_root: "/remote/repo" }, localRuntime);
+  assert.equal(remoteBefore.servers[0].running_count, 2);
+  const remoteDisabled = await remote.settingsRequest("ssh-b", "update-code-navigation", { host_id: "ssh-b", workspace_root: "/remote/repo", enabled: false }, localRuntime);
+  assert.equal(remoteDisabled.enabled, false);
+  const remoteStopped = await remote.settingsRequest("ssh-b", "stop-code-navigation-server", { server_id: "pyright", host_id: "ssh-b", workspace_root: "/remote/repo" }, localRuntime);
+  assert.equal(remoteStopped.servers[0].running_count, 0);
+  const localSnap = await remote.settingsRequest("local", "read-code-navigation", { workspace_root: "/local/repo" }, localRuntime);
+  assert.equal(localSnap.enabled, true);
+  assert.equal(localSnap.servers[0].running_count, 1);
+
+  assert.deepEqual(receipts.map(r => [r.owner, r.method, r.pathname]), [
+    ["remote", "GET", "/api/settings/code-navigation"],
+    ["remote", "PUT", "/api/settings/code-navigation"],
+    ["remote", "POST", "/api/settings/code-navigation/servers/stop"],
+    ["local", "GET", "/api/settings/code-navigation"],
+  ]);
+  assert.equal(stateByHost.local.enabled, true);
+  assert.equal(stateByHost.remote.enabled, false);
+  await assert.rejects(remote.settingsRequest("offline-b", "read-code-navigation", { workspace_root: "" }, localRuntime), /disconnected/);
+});

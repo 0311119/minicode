@@ -178,6 +178,14 @@ class EditorLanguageStateError(RuntimeError):
     """The renderer retired or superseded this document snapshot."""
 
 
+class EditorLanguageStoppedError(RuntimeError):
+    """An active editor language request was interrupted by a settings disable or explicit server stop."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 @dataclass
 class EditorDocumentState:
     document_id: str
@@ -196,6 +204,7 @@ class EditorLanguageServers:
         self.closed_windows: set[str] = set()
         self.window_bindings: dict[str, tuple[str, str]] = {}
         self.operations: dict[tuple[str, str, str, str], tuple[asyncio.Task[Any], set[str]]] = {}
+        self._stop_reasons: dict[asyncio.Task[Any], tuple[str, str]] = {}
 
     def bind_browser_window(self, instance_id: str, owner_id: str, binding_token: str) -> bool:
         bound = self.window_bindings.get(instance_id)
@@ -232,12 +241,17 @@ class EditorLanguageServers:
         try:
             return await task
         except asyncio.CancelledError:
-            # Lifecycle cancellation has a concrete 409 receipt. External
-            # request cancellation keeps its original cancellation semantics.
+            # Lifecycle cancellation has a concrete 409 receipt. Settings disable /
+            # explicit stop produces a controlled result instead of bubbling raw cancellation.
             self._check_snapshot(key, documents, snapshot_revision)
+            stopped = self._stop_reasons.pop(task, None)
+            if stopped is not None:
+                raise EditorLanguageStoppedError(stopped[0], stopped[1]) from None
             raise
         finally:
-            self.operations.pop(key)
+            self._stop_reasons.pop(task, None)
+            if self.operations.get(key, (None,))[0] is task:
+                self.operations.pop(key, None)
 
     def _cancel_document_operations(self, owner, document_ids: set[str] | None = None):
         for key, (task, dependencies) in self.operations.items():
@@ -257,6 +271,7 @@ class EditorLanguageServers:
         snapshot_revision: int,
         executor=None,
         server_spec=None,
+        check_enabled: Callable[[], tuple[bool, str | None]] | None = None,
     ) -> dict:
         root_key = str(root)
         if executor is not None:
@@ -266,6 +281,13 @@ class EditorLanguageServers:
         self._check_snapshot(key, documents, snapshot_revision)
         async with self.locks.setdefault(key, asyncio.Lock()):
             self._check_snapshot(key, documents, snapshot_revision)
+            if check_enabled is not None:
+                enabled, disabled_reason = check_enabled()
+                if not enabled:
+                    raise EditorLanguageStoppedError(
+                        disabled_reason or "global_disabled",
+                        "Code navigation is disabled.",
+                    )
             client = self.clients.get(key)
             changed_launch = (executor is not None and client is not None
                 and (client.server_spec != server_spec or client.execution_sandbox != executor.scope.process_sandbox_context()))
@@ -476,6 +498,8 @@ class EditorLanguageServers:
         *,
         workspace_root: str | None = None,
         languages: set[str] | None = None,
+        reason: str = "server_stopped",
+        message: str = "Editor language server was stopped.",
     ) -> int:
         """Stop active LSP servers matching workspace_root/languages without retiring open documents."""
         stopped = 0
@@ -489,6 +513,7 @@ class EditorLanguageServers:
             pending = self.operations.get(key)
             if pending is not None:
                 task, _deps = pending
+                self._stop_reasons[task] = (reason, message)
                 task.cancel()
             async with lock:
                 had_client = key in self.clients

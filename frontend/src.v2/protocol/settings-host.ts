@@ -20,15 +20,25 @@ export async function settingsRequest<T>(hostId: string, action: SettingsAction,
     "read-instructions": ["GET", "/api/settings/personalization"], "update-instructions": ["PUT", "/api/settings/personalization"],
     "reset-memory": ["POST", "/api/settings/memory/reset"],
     "read-config": ["GET", "/api/settings/agent-config"], "update-config": ["PUT", "/api/settings/agent-config"],
+    "read-code-navigation": ["GET", "/api/settings/code-navigation"],
+    "update-code-navigation": ["PUT", "/api/settings/code-navigation"],
+    "stop-code-navigation-server": ["POST", "/api/settings/code-navigation/servers/stop"],
   } as const;
   const [method, path] = operations[action];
   const url = new URL(path, apiBase());
   if (action === "read-config") {
     const { workspace_root } = payload as { workspace_root: string | null };
     if (workspace_root !== null) url.searchParams.set("workspace_root", workspace_root);
+  } else if (action === "read-code-navigation") {
+    const { workspace_root } = (payload as { workspace_root?: string } | undefined) ?? {};
+    url.searchParams.set("host_id", "local");
+    if (workspace_root) url.searchParams.set("workspace_root", workspace_root);
   }
+  const bodyPayload = (action === "update-code-navigation" || action === "stop-code-navigation-server")
+    ? { ...(payload && typeof payload === "object" ? payload as Record<string, unknown> : {}), host_id: "local" }
+    : payload;
   const response = await fetchWithTimeout(url, { method, headers: authHeaders({ "content-type": "application/json" }),
-    cache: "no-store", signal, ...method !== "GET" ? { body: JSON.stringify(payload) } : {} });
+    cache: "no-store", signal, ...method !== "GET" ? { body: JSON.stringify(bodyPayload) } : {} });
   if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
   return await response.json() as T;
 }

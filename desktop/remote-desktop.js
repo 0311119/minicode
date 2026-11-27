@@ -191,15 +191,27 @@ class RemoteDesktop {
       "read-instructions": ["GET", "/api/settings/personalization"], "update-instructions": ["PUT", "/api/settings/personalization"],
       "reset-memory": ["POST", "/api/settings/memory/reset"],
       "read-config": ["GET", "/api/settings/agent-config"], "update-config": ["PUT", "/api/settings/agent-config"],
+      "read-code-navigation": ["GET", "/api/settings/code-navigation"],
+      "update-code-navigation": ["PUT", "/api/settings/code-navigation"],
+      "stop-code-navigation-server": ["POST", "/api/settings/code-navigation/servers/stop"],
     };
     if (!Object.hasOwn(operations, action)) throw new Error("Unknown settings operation");
     const runtime = this.settingsRuntime(hostId, localRuntime);
     const [method, path] = operations[action];
     const url = new URL(path, runtime.apiBaseUrl);
-    if (action === "read-config" && payload.workspace_root !== null) url.searchParams.set("workspace_root", payload.workspace_root);
+    if (action === "read-config" && payload?.workspace_root !== null && payload?.workspace_root !== undefined) {
+      url.searchParams.set("workspace_root", payload.workspace_root);
+    }
+    if (action === "read-code-navigation") {
+      url.searchParams.set("host_id", "local");
+      if (payload?.workspace_root) url.searchParams.set("workspace_root", payload.workspace_root);
+    }
+    const bodyPayload = (action === "update-code-navigation" || action === "stop-code-navigation-server")
+      ? { ...(payload && typeof payload === "object" ? payload : {}), host_id: "local" }
+      : payload;
     const response = await fetch(url, { method,
       headers: { "X-MiniCode-Token": runtime.runtimeToken, "content-type": "application/json" },
-      ...method !== "GET" ? { body: JSON.stringify(payload) } : {}, signal: AbortSignal.timeout(30_000), cache: "no-store" });
+      ...method !== "GET" ? { body: JSON.stringify(bodyPayload) } : {}, signal: AbortSignal.timeout(30_000), cache: "no-store" });
     if (!response.ok) {
       const text = await response.text();
       let detail;

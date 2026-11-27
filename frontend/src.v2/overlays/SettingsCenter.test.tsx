@@ -36,6 +36,10 @@ let removeThemeTokens: () => void;
 beforeEach(() => { removeThemeTokens = installAppThemeTokens(); });
 afterEach(() => removeThemeTokens());
 const desktopPreferences = vi.hoisted(() => ({ value: null as Record<string, unknown> | null, update: vi.fn() }));
+const runtimeHostOverride = vi.hoisted(() => ({ value: undefined as undefined | { id: string; displayName: string; kind: "local" | "ssh" | "wsl" } }));
+const settingsNativeOverride = vi.hoisted(() => ({
+  api: null as null | { listHosts: () => Promise<Array<{ id: string; displayName: string; kind: "local" | "ssh" | "wsl" }>>; request: (hostId: string, action: string, payload?: unknown) => Promise<unknown> },
+}));
 const pluginsFeature = vi.hoisted(() => ({ enabled: true as boolean | undefined }));
 const appshotsNative = vi.hoisted(() => ({ api: null as Pick<AppshotsComposerApi, "get" | "onStateChanged"> | null }));
 const memoryFixture = vi.hoisted(() => ({ value: { feature_enabled: true, memories: { generate_memories: true, use_memories: true, disable_on_external_context: false }, path: "/config/settings.json", feature_locked: false, locked_fields: [] as string[] }, calls: [] as Array<{ url: string; body: Record<string, boolean> }> }));
@@ -121,10 +125,14 @@ vi.mock("../protocol/ws-outbox", () => ({
 }));
 
 vi.mock("../desktop/runtime", () => ({
-  runtime: () => undefined,
-  desktop: () => appshotsNative.api
-    ? { platformInfo: { platform: "darwin" }, preferences: { getOpenSourceLicenses: licensesRequest }, windowControls: windowControlsMock, appshots: appshotsNative.api }
-    : desktopModeMock() ? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest }, windowControls: windowControlsMock } : null,
+  runtime: () => (runtimeHostOverride.value ? { remoteHost: runtimeHostOverride.value } : undefined),
+  desktop: () => {
+    const base = appshotsNative.api
+      ? { platformInfo: { platform: "darwin" }, preferences: { getOpenSourceLicenses: licensesRequest }, windowControls: windowControlsMock, appshots: appshotsNative.api }
+      : desktopModeMock() ? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest }, windowControls: windowControlsMock } : null;
+    if (!settingsNativeOverride.api) return base;
+    return { ...(base ?? { platformInfo: { platform: "linux" }, preferences: { getOpenSourceLicenses: licensesRequest }, windowControls: windowControlsMock }), settings: settingsNativeOverride.api };
+  },
   embeddedBrowserGetSettings: vi.fn(async () => embeddedBrowserSettings()),
   browserHistorySearch: vi.fn(async () => []),
   browserHistoryRemove: vi.fn(async () => true),
@@ -3302,7 +3310,55 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
     };
 
     const cloneSnap = (h: string) => structuredClone(snapshots[h] ?? snapshots.local);
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    settingsNativeOverride.api = {
+      listHosts: async () => [
+        { id: "local", displayName: "Local", kind: "local" },
+        { id: "remote", displayName: "Remote", kind: "ssh" },
+      ],
+      request: async (hostId, action, payload) => {
+        if (action === "read-code-navigation") {
+          if (hostId === "local" && failFirstLoad) {
+            failFirstLoad = false;
+            throw new Error("Backend unavailable");
+          }
+          return cloneSnap(hostId || "local");
+        }
+        if (action === "update-code-navigation") {
+          if (failNextSave) {
+            failNextSave = false;
+            throw new Error("Disk read-only");
+          }
+          const body = payload as {
+            host_id?: string;
+            enabled?: boolean;
+            project?: { key: string; enabled: boolean };
+            language?: { id: string; enabled: boolean };
+          };
+          const h = hostId || body.host_id || "local";
+          const snap = snapshots[h];
+          if (body.enabled !== undefined) snap.enabled = body.enabled;
+          if (body.project) {
+            const p = snap.projects.find((item) => item.key === body.project!.key);
+            if (p) p.enabled = body.project.enabled;
+          }
+          if (body.language) {
+            const l = snap.languages.find((item) => item.id === body.language!.id);
+            if (l) l.enabled = body.language.enabled;
+          }
+          return cloneSnap(h);
+        }
+        if (action === "stop-code-navigation-server") {
+          const body = payload as { host_id?: string; server_id: string };
+          const h = hostId || body.host_id || "local";
+          const snap = snapshots[h];
+          const srv = snap.servers.find((s) => s.id === body.server_id);
+          if (srv) { srv.status = "installed"; srv.running_count = 0; }
+          return cloneSnap(h);
+        }
+        throw new Error(`Unexpected settings action: ${action}`);
+      },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://test.local");
       if (url.pathname === "/api/plugins") return Response.json({ plugins: [] });
       if (url.pathname === "/api/plugins/marketplaces") return Response.json({ marketplaces: [] });
@@ -3310,40 +3366,6 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       if (url.pathname === "/api/settings/agent-config") return Response.json(defaultAgentConfigSnapshot);
       if (url.pathname === "/api/settings/import/detect") return Response.json({ detection_id: "empty", items: [], issues: [] });
       if (url.pathname === "/api/settings/import") return Response.json({ providers: [], history: [], sync: { enabled: false, item_types: [] }, connected_provider_ids: [], item_types: [], running_import: null });
-      if (url.pathname === "/api/settings/code-navigation" && (!init?.method || init.method === "GET")) {
-        const hostId = url.searchParams.get("host_id") || "local";
-        if (hostId === "local" && failFirstLoad) {
-          failFirstLoad = false;
-          return new Response(JSON.stringify({ detail: "Backend unavailable" }), { status: 503 });
-        }
-        return Response.json(cloneSnap(hostId));
-      }
-      if (url.pathname === "/api/settings/code-navigation" && init?.method === "PUT") {
-        if (failNextSave) {
-          failNextSave = false;
-          return new Response(JSON.stringify({ detail: "Disk read-only" }), { status: 500 });
-        }
-        const body = JSON.parse(String(init.body));
-        const h = body.host_id || "local";
-        const snap = snapshots[h];
-        if (body.enabled !== undefined) snap.enabled = body.enabled;
-        if (body.project) {
-          const p = snap.projects.find((item) => item.key === body.project.key);
-          if (p) p.enabled = body.project.enabled;
-        }
-        if (body.language) {
-          const l = snap.languages.find((item) => item.id === body.language.id);
-          if (l) l.enabled = body.language.enabled;
-        }
-        return Response.json(cloneSnap(h));
-      }
-      if (url.pathname === "/api/settings/code-navigation/servers/stop" && init?.method === "POST") {
-        const body = JSON.parse(String(init.body));
-        const snap = snapshots[body.host_id || "local"];
-        const srv = snap.servers.find((s) => s.id === body.server_id);
-        if (srv) { srv.status = "installed"; srv.running_count = 0; }
-        return Response.json(cloneSnap(body.host_id || "local"));
-      }
       throw new Error(`Unexpected fetch: ${url.pathname}`);
     }));
 
@@ -3386,6 +3408,7 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       expect(screen.getByText("RemoteRepo")).toBeTruthy();
       expect(screen.getByText("未安装任何语言服务器")).toBeTruthy();
     } finally {
+      settingsNativeOverride.api = null;
       window.removeEventListener("code-navigation:settings-changed", onChanged);
     }
   });
@@ -3616,5 +3639,85 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       expect(document.activeElement).toBe(restored);
     });
     expect(useAppStore.getState().settingsTab).toBe("computerUse");
+  });
+
+  it("displays inherited parent disable source and recovers explicit child workspace across remote and bridged hosts", async () => {
+    const nativeCalls: Array<[string, string, unknown]> = [];
+    const remoteState = {
+      enabled: true,
+      childEnabled: false,
+      disabledBy: "/remote/workspace",
+      disabledByLabel: "WorkspaceParent",
+    };
+    const buildRemoteSnapshot = () => ({
+      host_id: "local",
+      enabled: remoteState.enabled,
+      projects: [
+        { key: "/remote/workspace", label: "WorkspaceParent", path: "/remote/workspace", enabled: false, disabled_by: null, disabled_by_label: null, is_current: false, saved: true },
+        {
+          key: "/remote/workspace/nested",
+          label: "WorkspaceNested",
+          path: "/remote/workspace/nested",
+          enabled: remoteState.childEnabled,
+          disabled_by: remoteState.childEnabled ? null : remoteState.disabledBy,
+          disabled_by_label: remoteState.childEnabled ? null : remoteState.disabledByLabel,
+          is_current: true,
+          saved: true,
+        },
+      ],
+      languages: [{ id: "python", label: "Python", server_id: "pyright", server_name: "Pyright", enabled: true }],
+      servers: [{ id: "pyright", name: "Pyright", languages: ["Python"], version: "1.1.0", installed: true, status: "running", running_count: 1, path: null, can_remove: false }],
+    });
+
+    runtimeHostOverride.value = { id: "ssh-b", displayName: "Remote B", kind: "ssh" };
+    settingsNativeOverride.api = {
+      listHosts: async () => [
+        { id: "local", displayName: "Local", kind: "local" },
+        { id: "ssh-b", displayName: "Remote B", kind: "ssh" },
+      ],
+      request: async (hostId, action, payload) => {
+        nativeCalls.push([hostId, action, payload]);
+        if (hostId === "ssh-b" && action === "update-code-navigation") {
+          const patch = payload as { enabled?: boolean; project?: { key: string; enabled: boolean } };
+          if (typeof patch.enabled === "boolean") remoteState.enabled = patch.enabled;
+          if (patch.project?.key === "/remote/workspace/nested") remoteState.childEnabled = patch.project.enabled;
+        }
+        return hostId === "ssh-b"
+          ? buildRemoteSnapshot()
+          : { host_id: "local", enabled: true, projects: [], languages: [], servers: [] };
+      },
+    };
+    useSettingsHostStore.setState({
+      selectedHostId: "ssh-b",
+      hosts: [
+        { id: "local", displayName: "Local", kind: "local" },
+        { id: "ssh-b", displayName: "Remote B", kind: "ssh" },
+      ],
+      error: "",
+    });
+    useAppStore.setState({
+      settingsTab: "codeReview",
+      workingDirectory: "/remote/workspace/nested",
+    });
+
+    try {
+      render(<SettingsCenter />);
+      await screen.findByText(/已随上级项目「WorkspaceParent」禁用/);
+      const childSwitch = await screen.findByRole("switch", { name: "为 WorkspaceNested 启用代码导航" });
+      expect(childSwitch.getAttribute("aria-checked")).toBe("false");
+      expect(nativeCalls[0]).toEqual(["ssh-b", "read-code-navigation", { workspace_root: "/remote/workspace/nested" }]);
+
+      fireEvent.click(childSwitch);
+      await waitFor(() => expect(childSwitch.getAttribute("aria-checked")).toBe("true"));
+      expect(screen.queryByText(/已随上级项目「WorkspaceParent」禁用/)).toBeNull();
+      expect(nativeCalls.some(([h, a, p]) => h === "ssh-b" && a === "update-code-navigation" && (p as { project?: { key: string; enabled: boolean } }).project?.key === "/remote/workspace/nested")).toBe(true);
+
+      // Switching settings host to local empties workspace_root (cross-host) and reads local backend.
+      act(() => useSettingsHostStore.setState({ selectedHostId: "local" }));
+      await waitFor(() => expect(nativeCalls.some(([h, a, p]) => h === "local" && a === "read-code-navigation" && (p as { workspace_root?: string }).workspace_root === "")).toBe(true));
+    } finally {
+      runtimeHostOverride.value = undefined;
+      settingsNativeOverride.api = null;
+    }
   });
 });

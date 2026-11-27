@@ -551,3 +551,290 @@ async def test_code_navigation_settings_persist_isolate_and_control_live_lsp(tmp
         assert code_nav.check_code_navigation_enabled(proj_b, "cpp") == (True, None)
         _ = (doc_b_c, doc_b_cpp)
     await servers.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_nested_workspace_reflects_inherited_parent_disable_and_allows_explicit_child_recovery(
+    tmp_path, monkeypatch, language_servers,
+):
+    import backend.services.code_navigation_settings as code_nav
+    from backend.api.routes_code_navigation import router as code_nav_router
+    from backend.workspace.recent_projects import RecentProjectStore
+
+    servers = language_servers
+    monkeypatch.setattr("backend.lsp.editor.editor_language_servers", servers)
+    monkeypatch.setattr(code_nav, "editor_language_servers", servers)
+    prefs_file = tmp_path / "code-navigation-preferences.json"
+    projects_file = tmp_path / "recent_projects.json"
+    monkeypatch.setattr(code_nav, "CODE_NAVIGATION_PREFERENCES_FILE", prefs_file)
+    monkeypatch.setattr(code_nav, "RECENT_PROJECTS_STORE_PATH", projects_file)
+
+    parent = tmp_path / "workspace"
+    child = parent / "nested"
+    other_child = parent / "other"
+    sibling = tmp_path / "workspace2"
+    for folder in (parent, child, other_child, sibling):
+        folder.mkdir(parents=True, exist_ok=True)
+    store = RecentProjectStore(projects_file)
+    store.create("WorkspaceParent", [str(parent)])
+    store.create("WorkspaceNested", [str(child)])
+    store.create("WorkspaceOther", [str(other_child)])
+    store.create("WorkspaceSibling", [str(sibling)])
+
+    trust_file = tmp_path / "trusted_workspaces.json"
+    trust_file.write_text(
+        json.dumps([str(parent), str(child), str(other_child), str(sibling)]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("backend.workspace.trust.TRUSTED_WORKSPACES_FILE", trust_file)
+
+    app = FastAPI()
+    app.include_router(code_nav_router)
+    app.include_router(create_workspace_router())
+
+    identity = {"window_owner_id": "nav-owner", "window_instance_id": "nav-win", "client_id": "nav-client"}
+    headers = {"x-minicode-window-binding-token": "nav-token"}
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://nested.test") as client:
+        for idx, ws_path in enumerate((parent, child, sibling), start=1):
+            res = await client.post(
+                "/api/workspace/language",
+                params={"workspace_root": str(ws_path)},
+                json={**identity, "method": "definition", "snapshot_revision": idx, "documents": [document(ws_path / "a.py", f"doc-{idx}")]},
+                headers=headers,
+            )
+            assert res.status_code == 200 and res.json()["result"]
+        assert len(_LanguageClient.instances) == 3 and all(inst.running for inst in _LanguageClient.instances)
+
+        # Disable parent project -> stops parent and child, leaves workspace2 running, marks child inherited-disabled.
+        disabled_snap = (
+            await client.put(
+                "/api/settings/code-navigation",
+                json={"host_id": "local", "workspace_root": str(child), "project": {"key": str(parent), "enabled": False}},
+            )
+        ).json()
+        assert not _LanguageClient.instances[0].running
+        assert not _LanguageClient.instances[1].running
+        assert _LanguageClient.instances[2].running
+
+        rows = {row["path"]: row for row in disabled_snap["projects"]}
+        assert rows[str(parent.resolve())]["enabled"] is False
+        assert rows[str(parent.resolve())]["disabled_by"] is None
+        assert rows[str(child.resolve())]["enabled"] is False
+        assert rows[str(child.resolve())]["disabled_by"] == str(parent.resolve())
+        assert rows[str(child.resolve())]["disabled_by_label"] == "WorkspaceParent"
+        assert rows[str(sibling.resolve())]["enabled"] is True
+        assert rows[str(sibling.resolve())]["disabled_by"] is None
+
+        blocked_child = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(child)},
+            json={**identity, "method": "definition", "snapshot_revision": 4, "documents": [document(child / "a.py", "doc-2")]},
+            headers=headers,
+        )
+        assert blocked_child.status_code == 200 and blocked_child.json()["disabled_reason"] == "project_disabled"
+
+        # Explicitly enable child exception -> child becomes enabled & recovers symbols while parent and other_child remain disabled.
+        recovered_snap = (
+            await client.put(
+                "/api/settings/code-navigation",
+                json={"host_id": "local", "workspace_root": str(child), "project": {"key": str(child), "enabled": True}},
+            )
+        ).json()
+        rows_after_child = {row["path"]: row for row in recovered_snap["projects"]}
+        assert rows_after_child[str(child.resolve())]["enabled"] is True
+        assert rows_after_child[str(child.resolve())]["disabled_by"] is None
+        assert rows_after_child[str(parent.resolve())]["enabled"] is False
+        assert rows_after_child[str(other_child.resolve())]["enabled"] is False
+        assert rows_after_child[str(other_child.resolve())]["disabled_by"] == str(parent.resolve())
+
+        recovered_res = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(child)},
+            json={**identity, "method": "definition", "snapshot_revision": 5, "documents": [document(child / "a.py", "doc-2")]},
+            headers=headers,
+        )
+        assert recovered_res.status_code == 200 and "disabled" not in recovered_res.json() and recovered_res.json()["result"]
+
+        still_blocked_other = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(other_child)},
+            json={**identity, "method": "definition", "snapshot_revision": 6, "documents": [document(other_child / "a.py", "doc-other")]},
+            headers=headers,
+        )
+        assert still_blocked_other.status_code == 200 and still_blocked_other.json()["disabled_reason"] == "project_disabled"
+
+        # Cold re-read of store keeps exception state accurately.
+        cold_snap = code_nav.get_code_navigation_snapshot(workspace_root=str(child))
+        assert next(r for r in cold_snap["projects"] if r["path"] == str(child.resolve()))["enabled"] is True
+        assert next(r for r in cold_snap["projects"] if r["path"] == str(other_child.resolve()))["disabled_by"] == str(parent.resolve())
+
+        # Re-disabling parent overrides the child exception and stops child's running LSP.
+        re_disabled = await client.put(
+            "/api/settings/code-navigation",
+            json={"host_id": "local", "workspace_root": str(child), "project": {"key": str(parent), "enabled": False}},
+        )
+        assert re_disabled.status_code == 200
+        assert not _LanguageClient.instances[3].running
+        assert next(r for r in re_disabled.json()["projects"] if r["path"] == str(child.resolve()))["enabled"] is False
+
+        # Enabling parent clears residual enabled_projects entries and restores all nested workspaces.
+        restored_parent = await client.put(
+            "/api/settings/code-navigation",
+            json={"host_id": "local", "workspace_root": str(child), "project": {"key": str(parent), "enabled": True}},
+        )
+        assert restored_parent.status_code == 200
+        persisted = json.loads(prefs_file.read_text(encoding="utf-8"))["hosts"]["local"]
+        assert persisted["disabled_projects"] == []
+        assert persisted["enabled_projects"] == []
+    await servers.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_settings_disable_and_explicit_stop_return_controlled_response_for_pending_requests(
+    tmp_path, monkeypatch, language_servers,
+):
+    import backend.services.code_navigation_settings as code_nav
+    from backend.api.routes_code_navigation import router as code_nav_router
+
+    servers = language_servers
+    monkeypatch.setattr("backend.lsp.editor.editor_language_servers", servers)
+    monkeypatch.setattr(code_nav, "editor_language_servers", servers)
+    monkeypatch.setattr(code_nav, "CODE_NAVIGATION_PREFERENCES_FILE", tmp_path / "code-navigation-preferences.json")
+    monkeypatch.setattr(code_nav, "RECENT_PROJECTS_STORE_PATH", tmp_path / "recent_projects.json")
+
+    proj = tmp_path / "proj-pending"
+    proj.mkdir()
+    trust_file = tmp_path / "trusted_workspaces.json"
+    trust_file.write_text(json.dumps([str(proj)]), encoding="utf-8")
+    monkeypatch.setattr("backend.workspace.trust.TRUSTED_WORKSPACES_FILE", trust_file)
+
+    app = FastAPI()
+    app.include_router(code_nav_router)
+    app.include_router(create_workspace_router())
+
+    identity = {"window_owner_id": "pend-owner", "window_instance_id": "pend-win", "client_id": "pend-client"}
+    headers = {"x-minicode-window-binding-token": "pend-token"}
+    doc = document(proj / "mod.py", "doc-pend")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://pending.test") as client:
+        # 1. Pending request during initialize interrupted by global disable returns 200 controlled payload, never 500.
+        startup_entered = asyncio.Event()
+        startup_gate = asyncio.Event()
+
+        class _GateStartClient(_LanguageClient):
+            async def start(self):
+                startup_entered.set()
+                await startup_gate.wait()
+                self.running = True
+
+        monkeypatch.setattr("backend.lsp.editor.LSPClient", _GateStartClient)
+        pending_init = asyncio.create_task(
+            client.post(
+                "/api/workspace/language",
+                params={"workspace_root": str(proj)},
+                json={**identity, "method": "documentSymbol", "snapshot_revision": 1, "documents": [doc]},
+                headers=headers,
+            )
+        )
+        await asyncio.wait_for(startup_entered.wait(), timeout=5)
+        disable_resp = await client.put("/api/settings/code-navigation", json={"enabled": False, "workspace_root": str(proj)})
+        assert disable_resp.status_code == 200
+        init_res = await pending_init
+        assert init_res.status_code == 200
+        assert init_res.json()["disabled"] is True
+        assert init_res.json()["disabled_reason"] == "global_disabled"
+        assert init_res.json()["cancelled"] is True
+        assert init_res.json()["result"] == []
+
+        # Re-enable restores normal execution without retiring doc-pend.
+        monkeypatch.setattr("backend.lsp.editor.LSPClient", _LanguageClient)
+        assert (await client.put("/api/settings/code-navigation", json={"enabled": True, "workspace_root": str(proj)})).status_code == 200
+        ok_res = await client.post(
+            "/api/workspace/language",
+            params={"workspace_root": str(proj)},
+            json={**identity, "method": "documentSymbol", "snapshot_revision": 2, "documents": [doc]},
+            headers=headers,
+        )
+        assert ok_res.status_code == 200 and ok_res.json()["result"]
+
+        # 2. In-flight documentSymbol query interrupted by explicit stop / language disable / project disable.
+        for revision, trigger_fn, expect_payload in (
+            (
+                3,
+                lambda: client.post(
+                    "/api/settings/code-navigation/servers/stop",
+                    json={"server_id": "pyright", "workspace_root": str(proj), "host_id": "local"},
+                ),
+                {"cancelled": True, "cancelled_reason": "server_stopped", "result": []},
+            ),
+            (
+                5,
+                lambda: client.put(
+                    "/api/settings/code-navigation",
+                    json={"language": {"id": "python", "enabled": False}, "workspace_root": str(proj)},
+                ),
+                {"disabled": True, "disabled_reason": "language_disabled", "cancelled": True, "result": []},
+            ),
+            (
+                7,
+                lambda: client.put(
+                    "/api/settings/code-navigation",
+                    json={"project": {"key": str(proj), "enabled": False}, "workspace_root": str(proj)},
+                ),
+                {"disabled": True, "disabled_reason": "project_disabled", "cancelled": True, "result": []},
+            ),
+        ):
+            _LanguageClient.request_entered = asyncio.Event()
+            _LanguageClient.request_gate = asyncio.Event()
+            pending_query = asyncio.create_task(
+                client.post(
+                    "/api/workspace/language",
+                    params={"workspace_root": str(proj)},
+                    json={**identity, "method": "documentSymbol", "snapshot_revision": revision, "documents": [doc]},
+                    headers=headers,
+                )
+            )
+            await asyncio.wait_for(_LanguageClient.request_entered.wait(), timeout=5)
+            ctrl_res = await trigger_fn()
+            assert ctrl_res.status_code == 200
+            query_res = await pending_query
+            assert query_res.status_code == 200
+            for k, v in expect_payload.items():
+                assert query_res.json()[k] == v
+
+            # Restore for next scenario and verify document remains open/usable.
+            _LanguageClient.request_entered = None
+            _LanguageClient.request_gate = None
+            await client.put(
+                "/api/settings/code-navigation",
+                json={"language": {"id": "python", "enabled": True}, "project": {"key": str(proj), "enabled": True}},
+            )
+            recovered = await client.post(
+                "/api/workspace/language",
+                params={"workspace_root": str(proj)},
+                json={**identity, "method": "documentSymbol", "snapshot_revision": revision + 1, "documents": [doc]},
+                headers=headers,
+            )
+            assert recovered.status_code == 200 and recovered.json()["result"]
+
+        # 3. Document close still produces 409 semantics for pending query.
+        _LanguageClient.request_entered = asyncio.Event()
+        _LanguageClient.request_gate = asyncio.Event()
+        pending_close_query = asyncio.create_task(
+            client.post(
+                "/api/workspace/language",
+                params={"workspace_root": str(proj)},
+                json={**identity, "method": "documentSymbol", "snapshot_revision": 9, "documents": [doc]},
+                headers=headers,
+            )
+        )
+        await asyncio.wait_for(_LanguageClient.request_entered.wait(), timeout=5)
+        close_resp = await client.post(
+            "/api/workspace/language/lifecycle",
+            json={**identity, "action": "close", "document_ids": ["doc-pend"]},
+            headers=headers,
+        )
+        assert close_resp.status_code == 200
+        assert (await pending_close_query).status_code == 409
+    await servers.shutdown()
