@@ -37,6 +37,31 @@ async def to_thread_cancel_safe(func: Any, /, *args: Any, **kwargs: Any) -> Any:
         raise
 
 
+async def to_thread_cancel_safe_settled(func: Any, /, *args: Any, **kwargs: Any) -> tuple[bool, Any]:
+    """Run ``func`` in a worker thread and always wait for settlement.
+
+    Returns ``(False, value)`` on normal completion. If cancelled while waiting,
+    continues shielding until the worker settles, then returns ``(True, value)``
+    if the worker succeeded, or re-raises ``asyncio.CancelledError`` if it failed.
+    """
+    inner = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return False, await asyncio.shield(inner)
+    except asyncio.CancelledError:
+        while not inner.done():
+            try:
+                await asyncio.shield(inner)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        try:
+            value = inner.result()
+        except BaseException:
+            raise asyncio.CancelledError from None
+        return True, value
+
+
 @dataclass(frozen=True, slots=True)
 class CleanupReceipt:
     """Durable-shaped evidence for one cancellation/cleanup attempt.

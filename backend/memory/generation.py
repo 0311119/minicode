@@ -24,6 +24,7 @@ from filelock import Timeout as FileLockTimeout
 from backend.atomic_io import atomic_write_text
 from backend.async_cleanup import cancel_and_drain
 from backend.async_cleanup import to_thread_cancel_safe as _to_thread_cancel_safe
+from backend.async_cleanup import to_thread_cancel_safe_settled as _to_thread_cancel_safe_settled
 from backend.llm.base import LLMMessage, SideQueryOptions
 from backend.ids import new_uuid7
 from backend.memory.consolidation_agent import run_memory_consolidation_agent
@@ -88,13 +89,19 @@ _INJECTED_FRAGMENT_RES = (
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 _RESET_STATE_LOCK = threading.Lock()
 _RESET_IN_PROGRESS = False
+_SHUTDOWN_DRAIN_IN_PROGRESS = False
 
 
 def memory_reset_in_progress() -> bool:
-    """Return whether memory maintenance is currently behind a reset barrier."""
+    """Return whether memory maintenance is currently behind a destructive reset barrier."""
 
     with _RESET_STATE_LOCK:
         return _RESET_IN_PROGRESS
+
+
+def _memory_scheduling_paused() -> bool:
+    with _RESET_STATE_LOCK:
+        return _RESET_IN_PROGRESS or _SHUTDOWN_DRAIN_IN_PROGRESS
 
 
 async def begin_memory_reset(*, timeout: float = 5.0) -> set[asyncio.Task[Any]] | None:
@@ -107,7 +114,7 @@ async def begin_memory_reset(*, timeout: float = 5.0) -> set[asyncio.Task[Any]] 
 
     global _RESET_IN_PROGRESS
     with _RESET_STATE_LOCK:
-        if _RESET_IN_PROGRESS:
+        if _RESET_IN_PROGRESS or _SHUTDOWN_DRAIN_IN_PROGRESS:
             return None
         _RESET_IN_PROGRESS = True
     try:
@@ -131,13 +138,22 @@ def end_memory_reset() -> None:
 
 
 async def drain_memory_background_tasks(*, timeout: float = 5.0) -> set[asyncio.Task[Any]]:
-    """Drain memory workers during application shutdown."""
+    """Drain memory workers during normal application shutdown without enabling reset suppression."""
 
-    pending = await begin_memory_reset(timeout=timeout)
-    if pending is None:
-        return set(_BACKGROUND_TASKS)
-    end_memory_reset()
-    return pending
+    global _SHUTDOWN_DRAIN_IN_PROGRESS
+    with _RESET_STATE_LOCK:
+        if _RESET_IN_PROGRESS or _SHUTDOWN_DRAIN_IN_PROGRESS:
+            return set(_BACKGROUND_TASKS)
+        _SHUTDOWN_DRAIN_IN_PROGRESS = True
+    try:
+        return await cancel_and_drain(
+            list(_BACKGROUND_TASKS),
+            timeout=timeout,
+            label="memory maintenance",
+        )
+    finally:
+        with _RESET_STATE_LOCK:
+            _SHUTDOWN_DRAIN_IN_PROGRESS = False
 
 
 class MemoryGenerationError(RuntimeError):
@@ -181,7 +197,7 @@ def schedule_memory_startup(
 ) -> asyncio.Task[Any] | None:
     """Start maintenance in a clean task context so turn usage is not inherited."""
 
-    if llm is None or not workspace_root or memory_reset_in_progress():
+    if llm is None or not workspace_root or _memory_scheduling_paused():
         return None
     settings = settings or memory_settings_for_workspace(workspace_root)
     if not settings.generate_memories:
@@ -229,7 +245,7 @@ def evict_thread_memory_outputs(
     conversation_id: str,
 ) -> bool:
     """Synchronously drop stored Stage 1 outputs and queue forgetting across versions."""
-    if not workspace_root or not conversation_id or memory_reset_in_progress():
+    if not workspace_root or not conversation_id or _memory_scheduling_paused():
         return False
     removed = False
     for version in MemoryVersion:
@@ -255,7 +271,7 @@ def schedule_memory_forgetting(
     conversation_id: str,
     token_budget: int | None = None,
 ) -> asyncio.Task[Any] | None:
-    if not workspace_root or not conversation_id or memory_reset_in_progress():
+    if not workspace_root or not conversation_id or _memory_scheduling_paused():
         return None
     async def forget_versions():
         settings = await _to_thread_cancel_safe(memory_settings_for_workspace, workspace_root)
@@ -475,7 +491,7 @@ class MemoryGenerationCoordinator:
         await self._wait_for_foreground()
         source_revision = self._source_revision(conversation)
         source_updated_at = self._source_updated_at(conversation)
-        claim = await _to_thread_cancel_safe(
+        cancelled_during_claim, claim = await _to_thread_cancel_safe_settled(
             self.store.claim_stage1,
             thread_id=str(conversation.id),
             source_revision=source_revision,
@@ -484,6 +500,15 @@ class MemoryGenerationCoordinator:
             retry_limit=STAGE1_RETRY_LIMIT,
             max_running_jobs=MAX_STAGE1_RUNNING,
         )
+        if cancelled_during_claim:
+            if claim is not None and not memory_reset_in_progress():
+                await _to_thread_cancel_safe(
+                    self.store.fail_stage1,
+                    claim,
+                    "cancelled",
+                    retry_delay_seconds=STAGE1_RETRY_DELAY_SECONDS,
+                )
+            raise asyncio.CancelledError
         if claim is None:
             return
         try:
@@ -695,13 +720,22 @@ class MemoryGenerationCoordinator:
 
     async def _run_phase2(self) -> None:
         await self._wait_for_foreground()
-        claim = await _to_thread_cancel_safe(
+        cancelled_during_claim, claim = await _to_thread_cancel_safe_settled(
             self.store.claim_phase2,
             worker_id=self.worker_id,
             lease_seconds=PHASE2_LEASE_SECONDS,
             retry_limit=PHASE2_RETRY_LIMIT,
             success_cooldown_seconds=PHASE2_SUCCESS_COOLDOWN_SECONDS,
         )
+        if cancelled_during_claim:
+            if claim is not None and not memory_reset_in_progress():
+                await _to_thread_cancel_safe(
+                    self.store.fail_phase2,
+                    claim,
+                    "cancelled",
+                    retry_delay_seconds=PHASE2_RETRY_DELAY_SECONDS,
+                )
+            raise asyncio.CancelledError
         if claim is None:
             return
 
@@ -768,9 +802,16 @@ class MemoryGenerationCoordinator:
             )
         finally:
             heartbeat.cancel()
+            while not heartbeat.done():
+                try:
+                    await asyncio.shield(heartbeat)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
             try:
-                await heartbeat
-            except asyncio.CancelledError:
+                heartbeat.result()
+            except BaseException:
                 pass
 
     async def _heartbeat_phase2(self, claim: JobClaim, owner: asyncio.Task[Any] | None = None) -> None:

@@ -817,3 +817,435 @@ def test_phase1_crash_recovery_marks_partial_external_transcript_polluted_withou
 
     outputs = coordinator.store.list_stage1_outputs(limit=10, max_unused_days=36500)
     assert [item.thread_id for item in outputs] == [reenabled.id]
+
+
+def _read_phase2_job_row(db_path: Path) -> dict[str, Any]:
+    with sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM jobs WHERE kind = ? AND job_key = 'global'",
+            (PHASE2_JOB_KIND,),
+        ).fetchone()
+        assert row is not None
+        return dict(row)
+
+
+def _seed_stage1_output_for_phase2(coordinator: MemoryGenerationCoordinator, conversation: Any, suffix: str) -> None:
+    from backend.memory.generation import MAX_STAGE1_RUNNING, STAGE1_LEASE_SECONDS, STAGE1_RETRY_LIMIT
+
+    claim = coordinator.store.claim_stage1(
+        thread_id=conversation.id,
+        source_revision=conversation.content_revision,
+        worker_id=f"seed-{suffix}",
+        lease_seconds=STAGE1_LEASE_SECONDS,
+        retry_limit=STAGE1_RETRY_LIMIT,
+        max_running_jobs=MAX_STAGE1_RUNNING,
+    )
+    assert claim is not None
+    updated = datetime.fromisoformat(conversation.content_updated_at.replace("Z", "+00:00"))
+    assert coordinator.store.complete_stage1(
+        claim,
+        raw_memory=f"Seed fact {suffix}",
+        rollout_summary=f"Seed summary {suffix}",
+        rollout_slug=f"seed-{suffix}",
+        source_updated_at=int(updated.timestamp()),
+    )
+
+
+@pytest.mark.parametrize("version_name", ["v1", "v2"])
+@pytest.mark.parametrize("location", ["claim-return", "inside-try"])
+def test_phase2_cancellation_at_claim_or_try_releases_lease_and_accounts_retry(
+    tmp_path: Path,
+    version_name: str,
+    location: str,
+) -> None:
+    import subprocess
+    import threading
+    from backend.memory.generation import (
+        PHASE2_LEASE_SECONDS,
+        PHASE2_RETRY_DELAY_SECONDS,
+        PHASE2_RETRY_LIMIT,
+        PHASE2_SUCCESS_COOLDOWN_SECONDS,
+        memory_reset_in_progress,
+    )
+    from backend.memory.job_store import JobClaim
+    from backend.memory.settings import MemorySettings, MemoryVersion
+
+    version = MemoryVersion(version_name)
+    workspace = tmp_path / f"ws-{version_name}-{location}"
+    workspace.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True, capture_output=True)
+    repository = ConversationRepository(tmp_path / f"convs-{version_name}-{location}")
+    conversation = repository.create_conversation(
+        title=f"Cancel {version_name}",
+        memory_mode="enabled",
+        workspace_root=str(workspace),
+    )
+
+    class _NoModelLLM:
+        def __getattr__(self, name: str):
+            raise AssertionError(f"Model method unexpectedly accessed: {name}")
+
+    coordinator = MemoryGenerationCoordinator(
+        repository=repository,
+        llm=_NoModelLLM(),
+        workspace_root=workspace,
+        settings=MemorySettings(version=version),
+    )
+    _seed_stage1_output_for_phase2(coordinator, conversation, f"{version_name}-{location}")
+
+    async def exercise() -> None:
+        reached = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        claim_calls: list[JobClaim] = []
+        fail_calls: list[tuple[JobClaim, str]] = []
+        orig_claim = coordinator.store.claim_phase2
+        orig_outputs = coordinator.store.list_stage1_outputs
+        orig_fail = coordinator.store.fail_phase2
+
+        def pause(value: Any) -> Any:
+            loop.call_soon_threadsafe(reached.set)
+            assert release.wait(10)
+            return value
+
+        def wrapped_claim(*args: Any, **kwargs: Any) -> JobClaim | None:
+            value = orig_claim(*args, **kwargs)
+            if value is not None:
+                claim_calls.append(value)
+                if location == "claim-return":
+                    return pause(value)
+            return value
+
+        def wrapped_outputs(*args: Any, **kwargs: Any) -> Any:
+            value = orig_outputs(*args, **kwargs)
+            if location == "inside-try":
+                return pause(value)
+            return value
+
+        def wrapped_fail(claim: JobClaim, error: str, *args: Any, **kwargs: Any) -> bool:
+            ok = orig_fail(claim, error, *args, **kwargs)
+            fail_calls.append((claim, error))
+            return ok
+
+        coordinator.store.claim_phase2 = wrapped_claim  # type: ignore[method-assign]
+        coordinator.store.list_stage1_outputs = wrapped_outputs  # type: ignore[method-assign]
+        coordinator.store.fail_phase2 = wrapped_fail  # type: ignore[method-assign]
+
+        task = asyncio.create_task(coordinator._run_phase2())
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            at_barrier = _read_phase2_job_row(coordinator.store.path)
+            assert at_barrier["status"] == "running"
+            assert at_barrier["worker_id"] == coordinator.worker_id
+
+            assert task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not task.done(), "cancellation must wait until blocked worker thread settles"
+
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            release.set()
+            coordinator.store.claim_phase2 = orig_claim  # type: ignore[method-assign]
+            coordinator.store.list_stage1_outputs = orig_outputs  # type: ignore[method-assign]
+            coordinator.store.fail_phase2 = orig_fail  # type: ignore[method-assign]
+
+        assert not memory_reset_in_progress()
+        assert not [
+            t for t in asyncio.all_tasks()
+            if "MemoryGenerationCoordinator._heartbeat_phase2" in repr(t.get_coro())
+        ]
+        assert len(claim_calls) == 1
+        assert len(fail_calls) == 1 and fail_calls[0][1] == "cancelled"
+
+        after = _read_phase2_job_row(coordinator.store.path)
+        assert after["status"] == "error"
+        assert after["last_error"] == "cancelled"
+        assert after["worker_id"] is None
+        assert after["ownership_token"] is None
+        assert after["lease_until"] is None
+        assert after["finished_at"] is not None
+        assert after["retry_at"] is not None
+        assert after["retry_remaining"] == PHASE2_RETRY_LIMIT - 1
+
+        retry_at = int(after["retry_at"])
+        retry_kwargs = dict(
+            worker_id="retry-worker",
+            lease_seconds=PHASE2_LEASE_SECONDS,
+            retry_limit=PHASE2_RETRY_LIMIT,
+            success_cooldown_seconds=PHASE2_SUCCESS_COOLDOWN_SECONDS,
+        )
+        assert coordinator.store.claim_phase2(**retry_kwargs, now=retry_at - 1) is None
+        new_claim = coordinator.store.claim_phase2(**retry_kwargs, now=retry_at)
+        assert new_claim is not None
+        assert not coordinator.store.fail_phase2(
+            claim_calls[0],
+            "stale-token",
+            retry_delay_seconds=PHASE2_RETRY_DELAY_SECONDS,
+            now=retry_at,
+        )
+        assert coordinator.store.fail_phase2(
+            new_claim,
+            "owned-cleanup",
+            retry_delay_seconds=PHASE2_RETRY_DELAY_SECONDS,
+            now=retry_at,
+        )
+
+    asyncio.run(exercise())
+
+
+def test_phase1_claim_return_cancellation_releases_lease_and_decrements_retry(tmp_path: Path) -> None:
+    import subprocess
+    import threading
+    from backend.memory.generation import (
+        STAGE1_RETRY_DELAY_SECONDS,
+        STAGE1_RETRY_LIMIT,
+    )
+    from backend.memory.job_store import STAGE1_JOB_KIND
+
+    workspace = tmp_path / "ws-phase1"
+    workspace.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True, capture_output=True)
+    repository = ConversationRepository(tmp_path / "convs-phase1")
+    conversation = repository.create_conversation(
+        title="Stage1 cancel",
+        memory_mode="enabled",
+        workspace_root=str(workspace),
+    )
+
+    class _NoModelLLM:
+        pass
+
+    coordinator = MemoryGenerationCoordinator(
+        repository=repository,
+        llm=_NoModelLLM(),
+        workspace_root=workspace,
+    )
+
+    async def exercise() -> None:
+        reached = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_claim = coordinator.store.claim_stage1
+        claimed = []
+
+        def wrapped_claim(*args: Any, **kwargs: Any):
+            value = orig_claim(*args, **kwargs)
+            if value is not None:
+                claimed.append(value)
+                loop.call_soon_threadsafe(reached.set)
+                assert release.wait(10)
+            return value
+
+        coordinator.store.claim_stage1 = wrapped_claim  # type: ignore[method-assign]
+        task = asyncio.create_task(coordinator._run_phase1(conversation, startup_source=None))
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            assert task.cancel()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+        finally:
+            release.set()
+            coordinator.store.claim_stage1 = orig_claim  # type: ignore[method-assign]
+
+        assert len(claimed) == 1
+        with sqlite3.connect(coordinator.store.path.as_uri() + "?mode=ro", uri=True) as conn:
+            conn.row_factory = sqlite3.Row
+            row = dict(
+                conn.execute(
+                    "SELECT * FROM jobs WHERE kind = ? AND job_key = ?",
+                    (STAGE1_JOB_KIND, conversation.id),
+                ).fetchone()
+            )
+        assert row["status"] == "error"
+        assert row["last_error"] == "cancelled"
+        assert row["worker_id"] is None
+        assert row["ownership_token"] is None
+        assert row["lease_until"] is None
+        assert row["retry_remaining"] == STAGE1_RETRY_LIMIT - 1
+        assert row["retry_at"] is not None
+        assert not coordinator.store.fail_stage1(
+            claimed[0],
+            "stale",
+            retry_delay_seconds=STAGE1_RETRY_DELAY_SECONDS,
+        )
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("version_name", ["v1", "v2"])
+@pytest.mark.parametrize("location", ["claim-return", "inside-try"])
+def test_drain_memory_background_tasks_releases_cancelled_leases_while_reset_suppresses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version_name: str,
+    location: str,
+) -> None:
+    import subprocess
+    import threading
+    from backend.memory import generation
+    from backend.memory.settings import MemorySettings, MemoryVersion
+
+    version = MemoryVersion(version_name)
+    workspace = tmp_path / f"ws-drain-{version_name}-{location}"
+    workspace.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(workspace)], check=True, capture_output=True)
+    repository = ConversationRepository(tmp_path / f"convs-drain-{version_name}-{location}")
+    conversation = repository.create_conversation(
+        title=f"Drain {version_name}",
+        memory_mode="enabled",
+        workspace_root=str(workspace),
+    )
+
+    class _NoModelLLM:
+        def __getattr__(self, name: str):
+            raise AssertionError(f"Model method unexpectedly accessed: {name}")
+
+    settings = MemorySettings(version=version)
+    coordinator = MemoryGenerationCoordinator(
+        repository=repository,
+        llm=_NoModelLLM(),
+        workspace_root=workspace,
+        settings=settings,
+    )
+    _seed_stage1_output_for_phase2(coordinator, conversation, f"drain-{version_name}-{location}")
+    db_path = coordinator.store.path
+
+    async def exercise_normal_shutdown_and_reset() -> None:
+        reached = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        orig_claim = MemoryJobStore.claim_phase2
+        orig_outputs = MemoryJobStore.list_stage1_outputs
+        orig_fail = MemoryJobStore.fail_phase2
+        fail_records: list[str] = []
+
+        def pause(value: Any) -> Any:
+            loop.call_soon_threadsafe(reached.set)
+            assert release.wait(10)
+            return value
+
+        def observed_claim(self: MemoryJobStore, *args: Any, **kwargs: Any):
+            value = orig_claim(self, *args, **kwargs)
+            if self.path == db_path and location == "claim-return" and value is not None:
+                return pause(value)
+            return value
+
+        def observed_outputs(self: MemoryJobStore, *args: Any, **kwargs: Any):
+            value = orig_outputs(self, *args, **kwargs)
+            if self.path == db_path and location == "inside-try":
+                return pause(value)
+            return value
+
+        def observed_fail(self: MemoryJobStore, claim: Any, error: str, *args: Any, **kwargs: Any):
+            ok = orig_fail(self, claim, error, *args, **kwargs)
+            if self.path == db_path:
+                fail_records.append(error)
+            return ok
+
+        monkeypatch.setattr(MemoryJobStore, "claim_phase2", observed_claim)
+        monkeypatch.setattr(MemoryJobStore, "list_stage1_outputs", observed_outputs)
+        monkeypatch.setattr(MemoryJobStore, "fail_phase2", observed_fail)
+
+        worker = generation.schedule_memory_startup(
+            repository=repository,
+            llm=_NoModelLLM(),
+            workspace_root=workspace,
+            current_conversation_id=conversation.id,
+            settings=settings,
+        )
+        assert worker is not None
+        assert worker in generation._BACKGROUND_TASKS
+
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            drain_task = asyncio.create_task(generation.drain_memory_background_tasks(timeout=5.0))
+            while not worker.cancelling() and not drain_task.done():
+                await asyncio.sleep(0.005)
+            assert not generation.memory_reset_in_progress()
+            assert not drain_task.done()
+            assert not worker.done()
+            assert generation.schedule_memory_startup(
+                repository=repository,
+                llm=_NoModelLLM(),
+                workspace_root=workspace,
+                current_conversation_id=conversation.id,
+                settings=settings,
+            ) is None
+
+            release.set()
+            pending = await asyncio.wait_for(drain_task, timeout=5)
+            assert pending == set()
+        finally:
+            release.set()
+
+        assert len(generation._BACKGROUND_TASKS) == 0
+        assert not generation.memory_reset_in_progress()
+        assert fail_records == ["cancelled"]
+
+        after_drain = _read_phase2_job_row(db_path)
+        assert after_drain["status"] == "error"
+        assert after_drain["last_error"] == "cancelled"
+        assert after_drain["worker_id"] is None
+        assert after_drain["ownership_token"] is None
+        assert after_drain["lease_until"] is None
+        assert after_drain["retry_remaining"] == generation.PHASE2_RETRY_LIMIT - 1
+        assert after_drain["input_revision"] == 1
+
+        # Re-scheduling after cold start completes cleanly without restoring dead running ownership.
+        cold_worker = generation.schedule_memory_startup(
+            repository=repository,
+            llm=_NoModelLLM(),
+            workspace_root=workspace,
+            current_conversation_id=conversation.id,
+            settings=settings,
+        )
+        assert cold_worker is not None
+        await asyncio.wait_for(cold_worker, timeout=5)
+        after_cold = _read_phase2_job_row(db_path)
+        assert after_cold["status"] == "error"
+        assert after_cold["worker_id"] is None
+
+        # True destructive begin_memory_reset sets reset_in_progress, suppresses fail_phase2,
+        # and does not recreate deleted DB files after workers settle.
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("UPDATE jobs SET retry_at = NULL WHERE kind = ? AND job_key = 'global'", (PHASE2_JOB_KIND,))
+            conn.commit()
+        fail_records.clear()
+        reached.clear()
+        release.clear()
+
+        reset_worker = generation.schedule_memory_startup(
+            repository=repository,
+            llm=_NoModelLLM(),
+            workspace_root=workspace,
+            current_conversation_id=conversation.id,
+            settings=settings,
+        )
+        assert reset_worker is not None
+        try:
+            await asyncio.wait_for(reached.wait(), timeout=5)
+            reset_task = asyncio.create_task(generation.begin_memory_reset(timeout=5.0))
+            while not reset_worker.cancelling() and not reset_task.done():
+                await asyncio.sleep(0.005)
+            assert generation.memory_reset_in_progress()
+            release.set()
+            reset_pending = await asyncio.wait_for(reset_task, timeout=5)
+            assert reset_pending == set()
+            assert fail_records == []
+            import shutil
+            shutil.rmtree(coordinator.memory_root)
+            await asyncio.sleep(0.02)
+            assert not coordinator.memory_root.exists()
+        finally:
+            release.set()
+            generation.end_memory_reset()
+
+    asyncio.run(exercise_normal_shutdown_and_reset())

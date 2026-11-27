@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from typing import Any, Literal
 
 from backend.artifact.media import AUDIO_MEDIA_EXTENSIONS
 
@@ -16,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from backend.agent.query_engine import QueryEngine
 from backend.async_cleanup import _consume_task_result
 from backend.attachments.store import MAX_ATTACHMENT_CONTENT_BYTES
+from backend.conversations.models import CONVERSATION_ID_PATTERN
 from backend.services.chat_api_service import (
     ChatApiServiceError,
     attachment_native_payload,
@@ -284,6 +286,17 @@ async def chat(request: ChatRequest) -> ChatResponse:
     )
 
 
+def _validate_conversation_id(conversation_id: str, *, allow_empty: bool = False) -> str:
+    clean_id = str(conversation_id or "").strip()
+    if not clean_id:
+        if allow_empty:
+            return ""
+        raise HTTPException(status_code=400, detail="conversation_id is required.")
+    if not CONVERSATION_ID_PATTERN.fullmatch(clean_id):
+        raise HTTPException(status_code=400, detail="Invalid conversation_id.")
+    return clean_id
+
+
 @router.post("/api/uploads", response_model=UploadResponse)
 async def upload_document(
     session_id: str = Query(..., min_length=1),
@@ -293,16 +306,20 @@ async def upload_document(
 ) -> UploadResponse:
     """Upload a document into one fixed conversation owner."""
     try:
+        clean_conversation_id = _validate_conversation_id(conversation_id, allow_empty=True)
         # Reserve the owner on the ASGI event-loop thread before the first
         # await. Conversation switches during body transfer or parsing can no
         # longer move the attachment into a different chat.
         upload_context = reserve_attachment_upload_context(
             session_id=session_id,
-            conversation_id=conversation_id,
+            conversation_id=clean_conversation_id,
             workspace_root=workspace_root,
             ws_manager=_state.ws_manager,
             attachment_store=_get_attachment_store(),
         )
+    except HTTPException:
+        await file.close()
+        raise
     except ChatApiServiceError as exc:
         await file.close()
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -360,11 +377,12 @@ async def preview_attachment(
     artifact_id: str = Query(..., min_length=1),
 ) -> dict[str, object]:
     """Return a bounded, session-owned attachment preview over HTTP."""
+    clean_conversation_id = _validate_conversation_id(conversation_id)
     try:
         return await run_in_threadpool(
             attachment_preview_payload,
             session_id=session_id,
-            conversation_id=conversation_id,
+            conversation_id=clean_conversation_id,
             artifact_id=artifact_id,
             ws_manager=_state.ws_manager,
             attachment_store=_get_attachment_store(),
@@ -376,26 +394,43 @@ async def preview_attachment(
         raise HTTPException(status_code=500, detail=f"附件存储读取失败（{type(exc).__name__}）。原文件尚未删除。") from exc
 
 
-def _byte_range(value: str, total: int) -> tuple[int, int] | None:
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _parse_byte_range(
+    value: str,
+    total: int,
+) -> tuple[Literal["none", "range", "unsatisfiable"], tuple[int, int] | None]:
     raw = str(value or "").strip()
-    if not raw.startswith("bytes=") or "," in raw or total <= 0:
-        return None
-    start_text, separator, end_text = raw[6:].partition("-")
+    if not raw.startswith("bytes=") or "," in raw:
+        return "none", None
+    spec = raw[6:].strip()
+    if not spec:
+        return "none", None
+    start_text, separator, end_text = spec.partition("-")
     if not separator:
-        return None
-    try:
-        if not start_text:
-            suffix = int(end_text)
-            if suffix <= 0:
-                return None
-            return max(0, total - suffix), total - 1
-        start = int(start_text)
-        end = int(end_text) if end_text else total - 1
-    except ValueError:
-        return None
-    if start < 0 or start >= total or end < start:
-        return None
-    return start, min(end, total - 1)
+        return "none", None
+    if not start_text:
+        if not _is_ascii_digits(end_text):
+            return "none", None
+        suffix = int(end_text)
+        if suffix <= 0 or total <= 0:
+            return "unsatisfiable", None
+        return "range", (max(0, total - suffix), total - 1)
+    if not _is_ascii_digits(start_text):
+        return "none", None
+    start = int(start_text)
+    if end_text:
+        if not _is_ascii_digits(end_text):
+            return "none", None
+        end = int(end_text)
+        if end < start:
+            return "none", None
+    if total <= 0 or start >= total:
+        return "unsatisfiable", None
+    resolved_end = min(int(end_text), total - 1) if end_text else total - 1
+    return "range", (start, resolved_end)
 
 
 def _native_body_response(
@@ -417,8 +452,20 @@ def _native_body_response(
         "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(file_name, safe='')}",
         "X-Content-Type-Options": "nosniff",
     }
-    selected = _byte_range(request.headers.get("range", ""), total)
-    if selected is None:
+    kind, selected = _parse_byte_range(request.headers.get("range", ""), total)
+    if kind == "unsatisfiable":
+        return Response(
+            content=b"",
+            status_code=416,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "private, max-age=300",
+                "Content-Range": f"bytes */{total}",
+                "Content-Length": "0",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+    if kind == "none" or selected is None:
         headers["Content-Length"] = str(total)
         return Response(content=body, media_type=media_type, headers=headers)
     start, end = selected
@@ -441,11 +488,12 @@ async def raw_attachment(
     # session and artifact before routing the request. Keeping the query
     # parameter here makes that authorization boundary explicit.
     _ = asset_token
+    clean_conversation_id = _validate_conversation_id(conversation_id)
     try:
         body, media_type, file_name = await run_in_threadpool(
             attachment_native_payload,
             session_id=session_id,
-            conversation_id=conversation_id,
+            conversation_id=clean_conversation_id,
             artifact_id=artifact_id,
             ws_manager=_state.ws_manager,
             attachment_store=_get_attachment_store(),
@@ -476,11 +524,12 @@ async def raw_generated_artifact(
     """Stream owner-scoped generated images and audio, including byte ranges."""
 
     _ = asset_token
+    clean_conversation_id = _validate_conversation_id(conversation_id)
     try:
         body, media_type, file_name = await run_in_threadpool(
             generated_artifact_native_payload,
             session_id=session_id,
-            conversation_id=conversation_id,
+            conversation_id=clean_conversation_id,
             artifact_id=artifact_id,
             ws_manager=_state.ws_manager,
         )
@@ -503,9 +552,7 @@ def _goal_session_owner(
     session = _state.ws_manager.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=404, detail=f"Session '{session_id}' is not connected.")
-    clean_id = str(conversation_id or "").strip()
-    if not clean_id:
-        raise HTTPException(status_code=400, detail="conversation_id is required.")
+    clean_id = _validate_conversation_id(conversation_id)
     conversation = session.conversation_repo.get_conversation_summary(clean_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="The target conversation is not available.")
