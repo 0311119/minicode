@@ -865,9 +865,14 @@ def _unquote_git_path(token: str) -> str:
     return out.decode("utf-8", "replace")
 
 
+def _strip_crlf_line_ending(line: str) -> str:
+    """Strip one trailing physical CR from CRLF diff lines without trimming path whitespace."""
+    return line[:-1] if line.endswith("\r") else line
+
+
 def _split_diff_git_header(line: str) -> tuple[str, str] | None:
     """Read `diff --git a/old b/new` with either side possibly Git-quoted."""
-    rest = line[len("diff --git "):]
+    rest = _strip_crlf_line_ending(line)[len("diff --git "):]
     if rest.startswith('"'):
         match = _GIT_QUOTED_TOKEN.match(rest)
         if match is None:
@@ -900,32 +905,35 @@ def turn_diff_file_summaries(diff: str) -> list[dict[str, Any]]:
     current: dict[str, Any] | None = None
     in_hunk = False
     for line in diff.split("\n"):
-        if line.startswith("diff --git "):
-            header = _split_diff_git_header(line)
+        raw_line = _strip_crlf_line_ending(line)
+        if raw_line.startswith("diff --git "):
+            header = _split_diff_git_header(raw_line)
             current = None if header is None else {"path": header[1], "old_path": header[0], "additions": 0, "deletions": 0}
             if current is not None:
                 files.append(current)
             in_hunk = False
         elif current is not None:
-            if not in_hunk and line.startswith(("--- a/", '--- "a/')):
-                current["old_path"] = _unquote_git_path(line[4:])[2:]
-            elif not in_hunk and line.startswith(("+++ b/", '+++ "b/')):
-                current["path"] = _unquote_git_path(line[4:])[2:]
-            elif not in_hunk and line.startswith("rename from "):
-                current["old_path"] = _unquote_git_path(line[12:])
-            elif not in_hunk and line.startswith("rename to "):
-                current["path"] = _unquote_git_path(line[10:])
-            elif not in_hunk and line.startswith(("Binary files ", "GIT binary patch")):
+            if not in_hunk and (raw_line == "--- /dev/null" or raw_line.startswith("--- /dev/null\t")):
+                current["old_path"] = None
+            elif not in_hunk and raw_line.startswith(("--- a/", '--- "a/')):
+                current["old_path"] = _unquote_git_path(raw_line[4:])[2:]
+            elif not in_hunk and raw_line.startswith(("+++ b/", '+++ "b/')):
+                current["path"] = _unquote_git_path(raw_line[4:])[2:]
+            elif not in_hunk and raw_line.startswith("rename from "):
+                current["old_path"] = _unquote_git_path(raw_line[12:])
+            elif not in_hunk and raw_line.startswith("rename to "):
+                current["path"] = _unquote_git_path(raw_line[10:])
+            elif not in_hunk and raw_line.startswith(("Binary files ", "GIT binary patch")):
                 current["is_binary"] = True
-            elif line.startswith("@@ "):
+            elif raw_line.startswith("@@ "):
                 in_hunk = True
-            elif in_hunk and line.startswith("+"):
+            elif in_hunk and raw_line.startswith("+"):
                 current["additions"] += 1
-            elif in_hunk and line.startswith("-"):
+            elif in_hunk and raw_line.startswith("-"):
                 current["deletions"] += 1
     for file in files:
-        if file["old_path"] == file["path"]:
-            del file["old_path"]
+        if file.get("old_path") is None or file["old_path"] == file["path"]:
+            file.pop("old_path", None)
     return files
 
 

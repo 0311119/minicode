@@ -255,3 +255,43 @@ it("suppresses toast notifications and rethrows when update is called with silen
   expect(pushToast).not.toHaveBeenCalled();
   expect(view.result.current.preferences).toBe(native.initial);
 });
+
+it("tracks per-key pendingKeys during in-flight updates and clears them after resolve and reject without blocking unrelated keys", async () => {
+  const native = bindNative();
+  const view = renderHook(useDesktopPreferences);
+  await waitFor(() => expect(view.result.current.preferences).toBe(native.initial));
+  expect(view.result.current.pendingKeys.size).toBe(0);
+
+  const confettiSave = deferred<DesktopPreferences>();
+  const closeSave = deferred<DesktopPreferences>();
+  native.set.mockReturnValueOnce(confettiSave.promise).mockReturnValueOnce(closeSave.promise);
+
+  let p1!: Promise<void>;
+  let p2!: Promise<void>;
+  act(() => {
+    p1 = view.result.current.update({ confettiEnabled: true });
+  });
+  expect(view.result.current.pendingKeys.has("confettiEnabled")).toBe(true);
+  expect(view.result.current.pendingKeys.has("confirmBeforeClose")).toBe(false);
+
+  act(() => {
+    p2 = view.result.current.update({ confirmBeforeClose: "always" });
+  });
+  expect(view.result.current.pendingKeys.has("confettiEnabled")).toBe(true);
+  expect(view.result.current.pendingKeys.has("confirmBeforeClose")).toBe(true);
+
+  const committedConfetti = { ...native.initial, confettiEnabled: true } as DesktopPreferences;
+  await act(async () => {
+    confettiSave.resolve(committedConfetti);
+    await p1;
+  });
+  expect(view.result.current.pendingKeys.has("confettiEnabled")).toBe(false);
+  expect(view.result.current.pendingKeys.has("confirmBeforeClose")).toBe(true);
+
+  await act(async () => {
+    closeSave.reject(new Error("Confirm close save failed"));
+    await p2;
+  });
+  expect(view.result.current.pendingKeys.size).toBe(0);
+  expect(pushToast).toHaveBeenCalledWith("Confirm close save failed", "error");
+});

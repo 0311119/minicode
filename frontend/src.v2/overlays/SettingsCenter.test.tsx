@@ -3720,4 +3720,62 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       settingsNativeOverride.api = null;
     }
   });
+
+  it("FE-SETTINGS-SEARCH-LICENSES-RETURN: leaves OpenSourceLicenses and focuses the target control when choosing a General search item", async () => {
+    desktopModeMock.mockReturnValue(true);
+    desktopPreferences.value = {
+      defaultTaskDirectory: "C:/tasks", fileOpenTarget: "system", fileOpenTargetPerPath: {},
+      fileOpenTargets: [{ id: "system", label: "Default app", kind: "systemDefault" }],
+      terminalShell: "shell", terminalShellTargets: [{ id: "shell", label: "Shell" }], localeOverride: "zh-CN", systemLocale: "zh-CN",
+      confirmBeforeClose: "never", showFullAccess: false, showBottomPanel: true, autoArchiveAfterDays: 0, localHistoryCompression: false,
+      turnCompletionNotifications: "onlyWhenUnfocused", permissionNotifications: true, questionNotifications: true,
+      notificationSound: "default", dotNotifications: true,
+    };
+    useAppStore.setState({
+      settingsOpen: true,
+      settingsTab: "general",
+      draft: "Keep general search draft",
+    });
+
+    try {
+      const { container } = render(<SettingsCenter />);
+      const licensesRow = screen.getByText("打开源许可证").closest(".settings-row")! as HTMLElement;
+      fireEvent.click(within(licensesRow).getByRole("button", { name: "查看" }));
+      expect(await screen.findByRole("heading", { name: "开源许可证", level: 2 })).toBeTruthy();
+
+      const searchInput = screen.getByRole("searchbox", { name: "搜索设置" });
+      fireEvent.change(searchInput, { target: { value: "关闭窗口前确认" } });
+      const resultBtn = await screen.findByRole("button", { name: /关闭窗口前确认/ });
+      fireEvent.click(resultBtn);
+
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "开源许可证", level: 2 })).toBeNull());
+      const generalPane = container.querySelector<HTMLElement>('[data-settings-tab="general"]')!;
+      const hiddenWrapper = generalPane.firstElementChild as HTMLElement | null;
+      expect(hiddenWrapper?.hidden).toBe(false);
+      expect(screen.getByRole("heading", { name: "常规", level: 1 })).toBeTruthy();
+
+      const targetRow = within(generalPane).getByText("关闭窗口前确认").closest(".settings-row")! as HTMLElement;
+      const targetTrigger = within(targetRow).getByRole("button", { name: /^关闭窗口前确认，当前：/ }) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(targetRow.classList.contains("settings-search-highlight")).toBe(true);
+        expect(targetTrigger.disabled).toBe(false);
+        expect(targetRow.contains(document.activeElement)).toBe(true);
+      });
+      expect(useAppStore.getState().draft).toBe("Keep general search draft");
+
+      // Re-enter licenses, then choose a General switch search item and verify exact switch focus too.
+      fireEvent.click(within(licensesRow).getByRole("button", { name: "查看" }));
+      expect(await screen.findByRole("heading", { name: "开源许可证", level: 2 })).toBeTruthy();
+      fireEvent.change(searchInput, { target: { value: "运行时防止系统休眠" } });
+      fireEvent.click(await screen.findByRole("button", { name: /运行时防止系统休眠/ }));
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "开源许可证", level: 2 })).toBeNull());
+      const sleepSwitch = within(generalPane).getByRole("switch", { name: "运行时防止系统休眠" }) as HTMLButtonElement;
+      await waitFor(() => {
+        expect(sleepSwitch.disabled).toBe(false);
+        expect(document.activeElement).toBe(sleepSwitch);
+      });
+    } finally {
+      desktopModeMock.mockReturnValue(false);
+    }
+  });
 });

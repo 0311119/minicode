@@ -174,3 +174,55 @@ async def test_shell_mutation_leaves_committed_patch_aggregate_intact_while_git_
         assert "-old\n+shell-edited" in git_diff
     finally:
         artifacts.shutdown()
+
+
+def test_diff_summary_handles_imported_crlf_headers_and_dev_null_without_trailing_cr_or_fake_old_path():
+    added_lines = "".join(f"+<div>imported-line-{i:04d}</div>\r\n" for i in range(4000))
+    crlf_new_file = (
+        "diff --git a/index.html b/index.html\r\n"
+        "new file mode 100644\r\n"
+        "index 0000000..1234567\r\n"
+        "--- /dev/null\r\n"
+        "+++ b/index.html\r\n"
+        "@@ -0,0 +1,4000 @@\r\n"
+        + added_lines
+    )
+    crlf_mixed_patch = (
+        crlf_new_file
+        + "diff --git a/legacy.ts b/legacy.ts\r\n"
+        + "deleted file mode 100644\r\n"
+        + "--- a/legacy.ts\r\n"
+        + "+++ /dev/null\r\n"
+        + "@@ -1,2 +0,0 @@\r\n"
+        + "-old1\r\n"
+        + "-old2\r\n"
+        + "diff --git a/old name.ts b/new name.ts\r\n"
+        + "similarity index 95%\r\n"
+        + "rename from old name.ts\r\n"
+        + "rename to new name.ts\r\n"
+        + "--- a/old name.ts\r\n"
+        + "+++ b/new name.ts\r\n"
+        + "@@ -1 +1 @@\r\n"
+        + "-before\r\n"
+        + "+after\r\n"
+        + 'diff --git "a/tab\\t\\344\\270\\255.ts" "b/tab\\t\\344\\270\\255.ts"\r\n'
+        + '--- "a/tab\\t\\344\\270\\255.ts"\r\n'
+        + '+++ "b/tab\\t\\344\\270\\255.ts"\r\n'
+        + "@@ -1 +1 @@\r\n"
+        + "-x\r\n"
+        + "+y\r\n"
+    )
+
+    assert turn_diff_file_summaries(crlf_mixed_patch) == [
+        {"path": "index.html", "additions": 4000, "deletions": 0},
+        {"path": "legacy.ts", "additions": 0, "deletions": 2},
+        {"path": "new name.ts", "old_path": "old name.ts", "additions": 1, "deletions": 1},
+        {"path": "tab\t中.ts", "additions": 1, "deletions": 1},
+    ]
+
+    projected = project_public_transcript_message(_message("conv-crlf-defer", crlf_new_file), defer_turn_diff=True)
+    deferred = projected["metadata"]["turn_diff"]
+    assert deferred["deferred"] is True
+    assert deferred["files"] == [{"path": "index.html", "additions": 4000, "deletions": 0}]
+    assert "old_path" not in deferred["files"][0]
+    assert "\r" not in deferred["files"][0]["path"]

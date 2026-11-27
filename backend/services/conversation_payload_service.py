@@ -350,14 +350,36 @@ def build_side_chat_created_data(conversation: Any, source_conversation_id: str)
     }
 
 
-def restore_tool_artifact_sources(payload: dict[str, Any], artifact_store: Any) -> dict[str, Any]:
+def restore_tool_artifact_sources(
+    payload: dict[str, Any],
+    artifact_store: Any,
+    *,
+    conversation_id: str | None = None,
+    workspace_root: str | None = None,
+) -> dict[str, Any]:
     """Read old image provenance without mutating the stored conversation."""
+    resolved_conversation_id = str(
+        conversation_id if conversation_id is not None else (payload.get("id") or payload.get("conversation_id") or "")
+    )
+    resolved_workspace_root = str(
+        workspace_root if workspace_root is not None else (payload.get("execution_cwd") or payload.get("workspace_root") or "")
+    )
     transcript = []
     for message in payload.get("transcript", []):
         artifacts = []
         for artifact in message.get("artifacts", []):
-            if not artifact.get("source") and (artifact.get("kind") == "image" or str(artifact.get("mediaType") or "").startswith("image/")):
-                meta = artifact_store.get_meta(artifact["artifactId"], conversation_id=payload["id"], workspace_root=payload.get("execution_cwd") or payload.get("workspace_root", ""))
+            artifact_id = artifact.get("artifactId")
+            if (
+                artifact_id
+                and resolved_conversation_id
+                and not artifact.get("source")
+                and (artifact.get("kind") == "image" or str(artifact.get("mediaType") or "").startswith("image/"))
+            ):
+                meta = artifact_store.get_meta(
+                    artifact_id,
+                    conversation_id=resolved_conversation_id,
+                    workspace_root=resolved_workspace_root,
+                )
                 if meta is not None:
                     if meta.source == "generated_image":
                         artifact = {**artifact, "source": "image_generation"}

@@ -87,6 +87,7 @@ interface OverlaySurfaceRect {
 
 const MIN_ZOOM_PERCENT = 25;
 const MAX_ZOOM_PERCENT = 500;
+const BACKDROP_CLICK_MAX_DRAG_PX = 5;
 
 function readElementDimensions(node: HTMLElement | null): ImageDimensions | null {
   if (!node) return null;
@@ -143,6 +144,7 @@ export function ImagePreviewWorkspace({
     startScrollTop: number;
     moved: boolean;
   } | null>(null);
+  const viewportBackdropPressRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const suppressClickCloseRef = useRef(false);
 
   const abortPendingCommentSubmit = useCallback(() => {
@@ -510,11 +512,17 @@ export function ImagePreviewWorkspace({
       return;
     }
 
-    if (!event.isPrimary || event.button !== 0) return;
+    viewportBackdropPressRef.current = null;
+    if (!event.isPrimary || event.button !== 0 || event.defaultPrevented) return;
 
     const target = event.target as HTMLElement | null;
     if (presentation === "overlay" && target === viewportRef.current) {
+      viewportBackdropPressRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+      suppressClickCloseRef.current = false;
       return;
+    }
+    if (presentation === "overlay") {
+      suppressClickCloseRef.current = true;
     }
 
     if (!isScrollable || !viewportRef.current) return;
@@ -535,6 +543,14 @@ export function ImagePreviewWorkspace({
 
   const handleViewportPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
     lastMousePosRef.current = { clientX: event.clientX, clientY: event.clientY };
+
+    const backdropPress = viewportBackdropPressRef.current;
+    if (backdropPress && backdropPress.pointerId === event.pointerId) {
+      if (Math.hypot(event.clientX - backdropPress.x, event.clientY - backdropPress.y) > BACKDROP_CLICK_MAX_DRAG_PX) {
+        viewportBackdropPressRef.current = null;
+        suppressClickCloseRef.current = true;
+      }
+    }
 
     if (activePointersRef.current.has(event.pointerId)) {
       activePointersRef.current.set(event.pointerId, {
@@ -570,6 +586,17 @@ export function ImagePreviewWorkspace({
   };
 
   const handleViewportPointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const backdropPress = viewportBackdropPressRef.current;
+    if (backdropPress && backdropPress.pointerId === event.pointerId) {
+      if (
+        event.type === "pointercancel"
+        || Math.hypot(event.clientX - backdropPress.x, event.clientY - backdropPress.y) > BACKDROP_CLICK_MAX_DRAG_PX
+      ) {
+        viewportBackdropPressRef.current = null;
+        suppressClickCloseRef.current = true;
+      }
+    }
+
     const hadTouch = activePointersRef.current.has(event.pointerId);
     if (hadTouch) {
       activePointersRef.current.delete(event.pointerId);
@@ -608,14 +635,22 @@ export function ImagePreviewWorkspace({
   };
 
   const handleBackdropClick = (event: ReactPointerEvent<HTMLDivElement> | React.MouseEvent<HTMLDivElement>) => {
-    if (presentation !== "overlay" || mode !== "view") return;
-    if (suppressClickCloseRef.current) {
-      suppressClickCloseRef.current = false;
+    const backdropPress = viewportBackdropPressRef.current;
+    viewportBackdropPressRef.current = null;
+    const suppressed = suppressClickCloseRef.current;
+    suppressClickCloseRef.current = false;
+    if (presentation !== "overlay" || mode !== "view" || event.defaultPrevented) return;
+    if (suppressed || event.target !== viewportRef.current) {
       return;
     }
-    if (event.target === viewportRef.current) {
-      handleRequestClose?.();
+    if (backdropPress) {
+      if (Math.hypot(event.clientX - backdropPress.x, event.clientY - backdropPress.y) > BACKDROP_CLICK_MAX_DRAG_PX) {
+        return;
+      }
+    } else if (event.detail !== 0) {
+      return;
     }
+    handleRequestClose?.();
   };
 
   const handleImageDoubleClick = (event: React.MouseEvent<HTMLImageElement>) => {

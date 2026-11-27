@@ -2006,4 +2006,296 @@ describe("image preview batch 83 reliability fixes", () => {
     expect(screen.getByAltText("middle.png")).toBeTruthy();
     expect(useAppStore.getState().draft).toBe("Keep main draft");
   });
+
+  it("FE-IMAGE-PREVIEW-RESIZE-MENU-ANCHOR: keeps Resize menu anchored to its button across window resizes and toolbar movement", async () => {
+    let winWidth = 1280;
+    let winHeight = 720;
+    let btnRect = new DOMRect(400, 620, 84, 34);
+    Object.defineProperty(window, "innerWidth", { configurable: true, get: () => winWidth });
+    Object.defineProperty(window, "innerHeight", { configurable: true, get: () => winHeight });
+
+    let resizeObserverCb: ResizeObserverCallback | null = null;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        resizeObserverCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-preview-toolbar-stage")) return new DOMRect(0, 0, winWidth, winHeight - 60);
+      if (this.classList.contains("mc-image-preview-toolbar-pill")) return new DOMRect(winWidth / 2 - 200, winHeight - 80, 400, 42);
+      if (this instanceof HTMLButtonElement && this.getAttribute("aria-haspopup") === "menu") return btnRect;
+      return new DOMRect(0, 0, winWidth, winHeight);
+    });
+
+    const item = { id: "resize-anchor", alt: "anchor.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "resize-anchor-owner", items: [item] });
+    });
+
+    const img = screen.getByAltText("anchor.png") as HTMLImageElement;
+    Object.defineProperties(img, { naturalWidth: { configurable: true, value: 800 }, naturalHeight: { configurable: true, value: 600 } });
+    fireEvent.load(img);
+
+    const resizeBtn = await screen.findByRole("button", { name: "Resize" });
+    fireEvent.click(resizeBtn);
+
+    const menu = await screen.findByRole("menu", { name: "Resize" });
+    expect(menu.style.left).toBe("442px");
+    expect(menu.style.bottom).toBe("108px");
+
+    // Widen window and relocate Resize button as centered layout shifts.
+    winWidth = 1600;
+    winHeight = 900;
+    btnRect = new DOMRect(720, 800, 84, 34);
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+      resizeObserverCb?.([], {} as ResizeObserver);
+    });
+    expect(menu.style.left).toBe("762px");
+    expect(menu.style.bottom).toBe("108px");
+
+    // Move toolbar via keyboard while menu stays open and follow updated button coords.
+    btnRect = new DOMRect(752, 800, 84, 34);
+    const dragGrip = screen.getByRole("button", { name: "Move toolbar" });
+    fireEvent.keyDown(dragGrip, { key: "ArrowRight", shiftKey: true });
+    expect(menu.style.left).toBe("794px");
+
+    // Shrink back to initial viewport.
+    winWidth = 1280;
+    winHeight = 720;
+    btnRect = new DOMRect(400, 620, 84, 34);
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    expect(menu.style.left).toBe("442px");
+    expect(menu.style.bottom).toBe("108px");
+  });
+
+  it("FE-IMAGE-COMMENT-SURFACE-KEYBOARD: creates centered draft comments from the keyboard-focusable comment surface button", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-comment-layer")) return new DOMRect(0, 0, 1000, 600);
+      if (this instanceof HTMLImageElement) return new DOMRect(0, 0, 1000, 600);
+      return new DOMRect(0, 0, 1000, 600);
+    });
+
+    const item = { id: "kbd-comment", conversationId: "conv-A", alt: "kbd.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "kbd-comment-owner", items: [item] });
+    });
+
+    const img = screen.getByAltText("kbd.png") as HTMLImageElement;
+    Object.defineProperties(img, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 600 } });
+    fireEvent.load(img);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    const surfaceBtn = await screen.findByRole("button", { name: "Image comment surface" });
+    surfaceBtn.focus();
+    fireEvent.keyDown(surfaceBtn, { key: "Enter" });
+    fireEvent.click(surfaceBtn);
+
+    const input = await screen.findByPlaceholderText("Add a comment...");
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    const draftAnchor = input.closest(".mc-image-comment-anchor") as HTMLElement;
+    expect(draftAnchor.style.left).toBe("50%");
+    expect(draftAnchor.style.top).toBe("50%");
+
+    fireEvent.change(input, { target: { value: "Keyboard pin" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("button", { name: "Comment 1: Keyboard pin" })).toBeTruthy();
+
+    // Activating the surface again via keyboard Space opens a second centered draft.
+    surfaceBtn.focus();
+    fireEvent.keyDown(surfaceBtn, { key: " " });
+    fireEvent.click(surfaceBtn);
+    const secondInput = await screen.findByPlaceholderText("Add a comment...");
+    const secondAnchor = secondInput.closest(".mc-image-comment-anchor") as HTMLElement;
+    expect(secondAnchor.style.left).toBe("50%");
+    expect(secondAnchor.style.top).toBe("50%");
+  });
+
+  it("FE-IMAGE-COMMENT-DRAG-CREATES-PIN: blocks drags beyond 8px even when returning to origin while keeping <= 8px clicks active", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-comment-layer")) return new DOMRect(0, 0, 1000, 600);
+      if (this instanceof HTMLImageElement) return new DOMRect(0, 0, 1000, 600);
+      return new DOMRect(0, 0, 1000, 600);
+    });
+
+    const item = { id: "drag-comment", conversationId: "conv-A", alt: "drag.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "drag-comment-owner", items: [item] });
+    });
+
+    const img = screen.getByAltText("drag.png") as HTMLImageElement;
+    Object.defineProperties(img, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 600 } });
+    fireEvent.load(img);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    const surfaceBtn = await screen.findByRole("button", { name: "Image comment surface" });
+
+    // 1. Drag > 8px and release -> must not open draft even on trailing click.
+    dispatchPointer(surfaceBtn, "pointerdown", 1, 200, 200);
+    dispatchPointer(surfaceBtn, "pointermove", 1, 215, 200);
+    dispatchPointer(surfaceBtn, "pointerup", 1, 215, 200);
+    fireEvent.click(surfaceBtn, { clientX: 215, clientY: 200, detail: 1 });
+    expect(screen.queryByPlaceholderText("Add a comment...")).toBeNull();
+
+    // 2. Drag > 8px and move back onto origin before release -> stays suppressed.
+    dispatchPointer(surfaceBtn, "pointerdown", 2, 200, 200);
+    dispatchPointer(surfaceBtn, "pointermove", 2, 220, 200);
+    dispatchPointer(surfaceBtn, "pointermove", 2, 200, 200);
+    dispatchPointer(surfaceBtn, "pointerup", 2, 200, 200);
+    fireEvent.click(surfaceBtn, { clientX: 200, clientY: 200, detail: 1 });
+    expect(screen.queryByPlaceholderText("Add a comment...")).toBeNull();
+
+    // 3. Micro jitter <= 8px (~6.4px) creates one draft and trailing detail=1 click does not cancel it.
+    dispatchPointer(surfaceBtn, "pointerdown", 3, 300, 240);
+    dispatchPointer(surfaceBtn, "pointermove", 3, 305, 244);
+    dispatchPointer(surfaceBtn, "pointerup", 3, 305, 244);
+    fireEvent.click(surfaceBtn, { clientX: 305, clientY: 244, detail: 1 });
+    expect(await screen.findByPlaceholderText("Add a comment...")).toBeTruthy();
+  });
+
+  it("FE-IMAGE-BACKDROP-DRAG-CLOSE: ignores drags exceeding 5px on both overlay backdrop and viewport while allowing <= 5px clicks", async () => {
+    const item = { id: "backdrop-drag", alt: "backdrop.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "backdrop-drag-owner", items: [item] });
+    });
+
+    const backdrop = await screen.findByRole("dialog", { name: "Image preview" });
+    const viewportEl = document.querySelector(".mc-image-preview-viewport") as HTMLElement;
+    const img = screen.getByAltText("backdrop.png") as HTMLImageElement;
+
+    // 1. Backdrop drag > 5px -> trailing click keeps overlay open.
+    dispatchPointer(backdrop, "pointerdown", 1, 20, 20);
+    dispatchPointer(backdrop, "pointermove", 1, 30, 20);
+    dispatchPointer(backdrop, "pointerup", 1, 30, 20);
+    fireEvent.click(backdrop, { clientX: 30, clientY: 20, detail: 1 });
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // 2. Viewport drag > 5px (including returning to origin) keeps overlay open.
+    dispatchPointer(viewportEl, "pointerdown", 2, 100, 100);
+    dispatchPointer(viewportEl, "pointermove", 2, 112, 100);
+    dispatchPointer(viewportEl, "pointermove", 2, 100, 100);
+    dispatchPointer(viewportEl, "pointerup", 2, 100, 100);
+    fireEvent.click(viewportEl, { clientX: 100, clientY: 100, detail: 1 });
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // 3. Pressing on image and releasing on viewport background must not close.
+    dispatchPointer(img, "pointerdown", 3, 200, 200);
+    dispatchPointer(viewportEl, "pointerup", 3, 40, 40);
+    fireEvent.click(viewportEl, { clientX: 40, clientY: 40, detail: 1 });
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // 4. Short click <= 5px (~4.2px) on viewport closes overlay.
+    dispatchPointer(viewportEl, "pointerdown", 4, 10, 10);
+    dispatchPointer(viewportEl, "pointermove", 4, 13, 13);
+    dispatchPointer(viewportEl, "pointerup", 4, 13, 13);
+    fireEvent.click(viewportEl, { clientX: 13, clientY: 13, detail: 1 });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull());
+
+    // 5. Reopen and verify short click <= 5px directly on backdrop closes overlay too.
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "backdrop-drag-owner-2", items: [item] });
+    });
+    const backdropAgain = await screen.findByRole("dialog", { name: "Image preview" });
+    dispatchPointer(backdropAgain, "pointerdown", 5, 10, 10);
+    dispatchPointer(backdropAgain, "pointermove", 5, 12, 12);
+    dispatchPointer(backdropAgain, "pointerup", 5, 12, 12);
+    fireEvent.click(backdropAgain, { clientX: 12, clientY: 12, detail: 1 });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull());
+  });
+
+  it("FE-IMAGE-ERASE-BRUSH-HOVER-STALE & FE-IMAGE-ERASE-BRUSH-KEYBOARD-STEP: steps by 10 on PageUp/PageDown/Shift+Arrows and clears stale hover circle", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this instanceof HTMLCanvasElement) return new DOMRect(0, 0, 1000, 600);
+      if (this instanceof HTMLImageElement) return new DOMRect(0, 0, 1000, 600);
+      return new DOMRect(0, 0, 1000, 600);
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+
+    const item = { id: "erase-brush", alt: "erase.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "erase-brush-owner", items: [item] });
+    });
+
+    const img = screen.getByAltText("erase.png") as HTMLImageElement;
+    Object.defineProperties(img, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 600 } });
+    fireEvent.load(img);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Erase" }));
+    const canvas = await screen.findByLabelText("Erase mask canvas");
+    const slider = screen.getByRole("slider", { name: "Brush size" }) as HTMLInputElement;
+    expect(slider.value).toBe("70");
+
+    // Hover canvas at initial size -> 70px cursor circle appears.
+    dispatchPointer(canvas, "pointermove", 1, 200, 150);
+    const initialHover = document.querySelector(".mc-image-erase-cursor") as HTMLElement;
+    expect(initialHover).toBeTruthy();
+    expect(initialHover.style.width).toBe("70px");
+
+    // PageUp jumps +10 and immediately clears stale hover circle until next pointermove.
+    slider.focus();
+    fireEvent.keyDown(slider, { key: "PageUp" });
+    expect(slider.value).toBe("80");
+    expect(document.querySelector(".mc-image-erase-cursor")).toBeNull();
+
+    // Pointer move recreates circle with updated diameter.
+    dispatchPointer(canvas, "pointermove", 1, 220, 160);
+    expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("80px");
+
+    // PageDown (-10) and Shift+Arrow +/-10 also clear stale hover circle.
+    fireEvent.keyDown(slider, { key: "PageDown" });
+    expect(slider.value).toBe("70");
+    expect(document.querySelector(".mc-image-erase-cursor")).toBeNull();
+
+    fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
+    expect(slider.value).toBe("80");
+    fireEvent.keyDown(slider, { key: "ArrowUp", shiftKey: true });
+    expect(slider.value).toBe("90");
+    fireEvent.keyDown(slider, { key: "ArrowLeft", shiftKey: true });
+    expect(slider.value).toBe("80");
+    fireEvent.keyDown(slider, { key: "ArrowDown", shiftKey: true });
+    expect(slider.value).toBe("70");
+
+    // Regular Arrows step by 1, End/Home clamp to [5, 130].
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider.value).toBe("71");
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(slider.value).toBe("70");
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider.value).toBe("130");
+    fireEvent.keyDown(slider, { key: "PageUp" });
+    expect(slider.value).toBe("130");
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider.value).toBe("5");
+    fireEvent.keyDown(slider, { key: "PageDown" });
+    expect(slider.value).toBe("5");
+
+    dispatchPointer(canvas, "pointermove", 1, 240, 180);
+    expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("5px");
+  });
 });

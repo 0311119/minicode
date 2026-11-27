@@ -221,15 +221,41 @@ async def conversation_messages(
     if session is None:
         raise HTTPException(status_code=404, detail="Session not found")
     try:
-        page = await run_in_threadpool(
-            session.conversation_repo.get_transcript_page, conversation_id,
-            limit=limit, before_message_id=before_message_id,
-        )
+        if hasattr(session.conversation_repo, "get_conversation_view"):
+            view = await run_in_threadpool(
+                session.conversation_repo.get_conversation_view,
+                conversation_id,
+                limit=limit,
+                before_message_id=before_message_id,
+            )
+            if view is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            page = {
+                "conversation_id": conversation_id,
+                "revision": view["revision"],
+                "transcript": view["transcript"],
+                "transcript_page": view["transcript_page"],
+            }
+            workspace_root = view.get("execution_cwd") or view.get("workspace_root") or ""
+        else:
+            page = await run_in_threadpool(
+                session.conversation_repo.get_transcript_page,
+                conversation_id,
+                limit=limit,
+                before_message_id=before_message_id,
+            )
+            if page is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            workspace_root = page.get("execution_cwd") or page.get("workspace_root") or ""
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    if page is None:
-        raise HTTPException(status_code=404, detail="Conversation not found")
-    return await run_in_threadpool(restore_tool_artifact_sources, page, session.artifact_store)
+    return await run_in_threadpool(
+        restore_tool_artifact_sources,
+        page,
+        session.artifact_store,
+        conversation_id=conversation_id,
+        workspace_root=workspace_root,
+    )
 
 @router.get("/api/conversations/{conversation_id}/messages/{message_id}/tools")
 async def conversation_message_tools(

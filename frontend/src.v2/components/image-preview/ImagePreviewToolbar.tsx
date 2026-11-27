@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -188,6 +189,54 @@ export function ImagePreviewToolbar({
     };
   }, [position, mode]);
 
+  const syncResizeMenuPos = useCallback(() => {
+    const button = resizeBtnRef.current;
+    if (!button) return;
+    const rect = button.getBoundingClientRect();
+    const nextLeft = rect.left + rect.width / 2;
+    const nextBottom = window.innerHeight - rect.top + 8;
+    setResizeMenuPos((prev) =>
+      prev.left === nextLeft && prev.bottom === nextBottom
+        ? prev
+        : { left: nextLeft, bottom: nextBottom },
+    );
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!resizeOpen) return;
+    let rafId: number | null = null;
+    const scheduleSync = () => {
+      syncResizeMenuPos();
+      if (typeof requestAnimationFrame === "function") {
+        if (rafId !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(rafId);
+        }
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          syncResizeMenuPos();
+        });
+      }
+    };
+    scheduleSync();
+    window.addEventListener("resize", scheduleSync);
+    window.addEventListener("scroll", scheduleSync, true);
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleSync) : null;
+    if (observer) {
+      if (resizeBtnRef.current) observer.observe(resizeBtnRef.current);
+      if (pillRef.current) observer.observe(pillRef.current);
+      if (stageRef.current) observer.observe(stageRef.current);
+      if (dragBoundaryRef.current) observer.observe(dragBoundaryRef.current);
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      window.removeEventListener("resize", scheduleSync);
+      window.removeEventListener("scroll", scheduleSync, true);
+      observer?.disconnect();
+    };
+  }, [dragBoundaryRef, mode, resizeOpen, syncResizeMenuPos, translate.x, translate.y]);
+
   useEffect(() => {
     if (!resizeOpen) return;
     const closeOnPointerDown = (event: PointerEvent) => {
@@ -281,12 +330,8 @@ export function ImagePreviewToolbar({
   };
 
   const toggleResizeMenu = () => {
-    if (!resizeOpen && resizeBtnRef.current) {
-      const rect = resizeBtnRef.current.getBoundingClientRect();
-      setResizeMenuPos({
-        left: rect.left + rect.width / 2,
-        bottom: window.innerHeight - rect.top + 8,
-      });
+    if (!resizeOpen) {
+      syncResizeMenuPos();
     }
     setResizeOpen((prev) => !prev);
   };

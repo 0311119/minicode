@@ -233,7 +233,8 @@ const ReasoningEffortVisibility = ({ active }: { active: boolean }) => {
 
 const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean; onOpenLicenses?: () => void }) => {
   const { t, locale } = useI18n();
-  const { preferences, error, update } = useDesktopPreferences();
+  const { preferences, error, update, pendingKeys } = useDesktopPreferences();
+  const confirmClosePending = Boolean(pendingKeys?.has("confirmBeforeClose"));
   const languagePicker = useMemo(() => {
     const tags = { "en-US": "en", "zh-CN": "zh-Hans" };
     const nativeNames = { "en-US": "English", "zh-CN": "简体中文" };
@@ -309,7 +310,9 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
           onClick={() => void update({ macMenuBarEnabled: !preferences.macMenuBarEnabled })}><span /></button>
       </SettingsRow>}
       <SettingsRow title={t("关闭窗口前确认")} description={preferences.confirmBeforeClose === "keyboardOnly" ? t("当关闭标签页快捷键将关闭窗口时提醒。") : desktop()?.platformInfo.platform === "darwin" ? t("选择何时在关闭窗口前提醒；关闭按钮仅在始终确认时提醒。") : t("选择何时在关闭窗口前提醒；Alt+F4 和关闭按钮仅在始终确认时提醒。")}>
-        <SelectMenu ariaLabel={t("关闭窗口前确认")} className="settings-select settings-select-regular" align="end" disabled={!active} value={preferences.confirmBeforeClose} onValueChange={(value) => void update({ confirmBeforeClose: value as typeof preferences.confirmBeforeClose })}>
+        <SelectMenu ariaLabel={t("关闭窗口前确认")} className="settings-select settings-select-regular" align="end" disabled={!active || confirmClosePending} value={preferences.confirmBeforeClose} onValueChange={(value) => {
+          if (!confirmClosePending) void update({ confirmBeforeClose: value as typeof preferences.confirmBeforeClose });
+        }}>
           <option value="never">{t("从不")}</option><option value="keyboardOnly">{t("仅关闭快捷键")}</option><option value="always">{t("始终")}</option>
         </SelectMenu>
       </SettingsRow>
@@ -405,13 +408,17 @@ const PopoutWindowPreferences = ({ active }: { active: boolean }) => {
 
 const ToysPreferences = () => {
   const { t } = useI18n();
-  const { preferences, update } = useDesktopPreferences();
+  const { preferences, update, pendingKeys } = useDesktopPreferences();
   if (!preferences) return null;
+  const confettiPending = Boolean(pendingKeys?.has("confettiEnabled"));
   return <SettingsGroup title={t("趣味实验")}>
     <SettingsRow title={t("彩纸礼炮")} description={t("按你的要求，在应用内展示彩纸特效！")}>
       <button type="button" className="settings-toggle" role="switch" aria-label={t("彩纸礼炮")}
         aria-checked={preferences.confettiEnabled} data-active={preferences.confettiEnabled}
-        onClick={() => void update({ confettiEnabled: !preferences.confettiEnabled })}><span /></button>
+        disabled={confettiPending}
+        onClick={() => {
+          if (!confettiPending) void update({ confettiEnabled: !preferences.confettiEnabled });
+        }}><span /></button>
     </SettingsRow>
   </SettingsGroup>;
 };

@@ -5,6 +5,7 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import { useImagePreviewI18n } from "./image-preview-i18n";
 import { isImeComposingEvent } from "../../hooks/useFocusTrap";
@@ -24,6 +25,8 @@ interface DraftPin {
   x: number;
   y: number;
 }
+
+const COMMENT_CLICK_MAX_DRAG_PX = 8;
 
 function clampUnit(value: number): number {
   if (!Number.isFinite(value)) return 0.5;
@@ -47,8 +50,11 @@ export function ImageCommentLayer({
 }: ImageCommentLayerProps) {
   const { t: tr } = useImagePreviewI18n();
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const surfaceButtonRef = useRef<HTMLButtonElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const isComposingRef = useRef(false);
+  const pointerDownRef = useRef<{ pointerId: number; clientX: number; clientY: number } | null>(null);
+  const suppressNextClickRef = useRef(false);
 
   const [hoverPin, setHoverPin] = useState<DraftPin | null>(null);
   const [draftPin, setDraftPin] = useState<DraftPin | null>(null);
@@ -62,12 +68,21 @@ export function ImageCommentLayer({
   useEffect(() => {
     if (!active) {
       isComposingRef.current = false;
+      pointerDownRef.current = null;
+      suppressNextClickRef.current = false;
       setHoverPin(null);
       setDraftPin(null);
       setEditingId(null);
       setInputValue("");
     }
   }, [active]);
+
+  useEffect(() => {
+    if (disabled) {
+      pointerDownRef.current = null;
+      suppressNextClickRef.current = false;
+    }
+  }, [disabled]);
 
   useEffect(() => {
     const node = rootRef.current;
@@ -154,34 +169,139 @@ export function ImageCommentLayer({
     setInputValue("");
   };
 
-  const handleSurfaceClick = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (!active || disabled) return;
-    event.stopPropagation();
-    if (draftPin || editingId) {
-      cancelDraftOrEdit();
-      return;
-    }
-    const rect = rootRef.current?.getBoundingClientRect();
-    if (!rect || rect.width <= 0 || rect.height <= 0) return;
-    const x = clampUnit((event.clientX - rect.left) / rect.width);
-    const y = clampUnit((event.clientY - rect.top) / rect.height);
+  const isSurfaceTarget = (target: EventTarget | null) =>
+    target === rootRef.current || target === surfaceButtonRef.current;
+
+  const openDraftAt = (x: number, y: number) => {
     setEditingId(null);
     setDraftPin({ x, y });
     setInputValue("");
     setHoverPin(null);
   };
 
-  const handleMouseMove = (event: ReactMouseEvent<HTMLDivElement>) => {
-    if (!active || disabled || draftPin || editingId) {
+  const openDraftAtClient = (clientX: number, clientY: number) => {
+    const rect = rootRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return;
+    openDraftAt(
+      clampUnit((clientX - rect.left) / rect.width),
+      clampUnit((clientY - rect.top) / rect.height),
+    );
+  };
+
+  const updateHoverAtClient = (clientX: number, clientY: number) => {
+    if (!active || disabled || draftPin || editingId || pointerDownRef.current !== null) {
       if (hoverPin) setHoverPin(null);
       return;
     }
     const rect = rootRef.current?.getBoundingClientRect();
     if (!rect || rect.width <= 0 || rect.height <= 0) return;
     setHoverPin({
-      x: clampUnit((event.clientX - rect.left) / rect.width),
-      y: clampUnit((event.clientY - rect.top) / rect.height),
+      x: clampUnit((clientX - rect.left) / rect.width),
+      y: clampUnit((clientY - rect.top) / rect.height),
     });
+  };
+
+  const handleSurfacePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (!active) return;
+    if (!isSurfaceTarget(event.target)) return;
+    if (disabled || event.defaultPrevented || event.button !== 0 || event.isPrimary === false) {
+      pointerDownRef.current = null;
+      return;
+    }
+    event.stopPropagation();
+    pointerDownRef.current = {
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+    };
+    suppressNextClickRef.current = false;
+  };
+
+  const handleSurfacePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const start = pointerDownRef.current;
+    if (start && start.pointerId === event.pointerId) {
+      if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) > COMMENT_CLICK_MAX_DRAG_PX) {
+        pointerDownRef.current = null;
+        suppressNextClickRef.current = true;
+      }
+    }
+    updateHoverAtClient(event.clientX, event.clientY);
+  };
+
+  const handleSurfacePointerUp = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const start = pointerDownRef.current;
+    pointerDownRef.current = null;
+    if (!start || start.pointerId !== event.pointerId || !active || disabled || event.defaultPrevented) {
+      return;
+    }
+    if (!isSurfaceTarget(event.target)) {
+      suppressNextClickRef.current = true;
+      return;
+    }
+    event.stopPropagation();
+    if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) > COMMENT_CLICK_MAX_DRAG_PX) {
+      suppressNextClickRef.current = true;
+      return;
+    }
+    suppressNextClickRef.current = true;
+    if (draftPin || editingId) {
+      cancelDraftOrEdit();
+      return;
+    }
+    openDraftAtClient(event.clientX, event.clientY);
+  };
+
+  const handleSurfacePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (pointerDownRef.current && pointerDownRef.current.pointerId === event.pointerId) {
+      pointerDownRef.current = null;
+      suppressNextClickRef.current = true;
+    }
+    setHoverPin(null);
+  };
+
+  const handleSurfaceLeave = () => {
+    if (pointerDownRef.current) {
+      pointerDownRef.current = null;
+      suppressNextClickRef.current = true;
+    }
+    setHoverPin(null);
+  };
+
+  const handleSurfaceButtonClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
+    if (!active || disabled || event.detail !== 0) return;
+    if (draftPin || editingId) {
+      cancelDraftOrEdit();
+      return;
+    }
+    if (event.clientX === 0 && event.clientY === 0) {
+      openDraftAt(0.5, 0.5);
+      return;
+    }
+    openDraftAtClient(event.clientX, event.clientY);
+  };
+
+  const handleLayerClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!active || disabled) return;
+    event.stopPropagation();
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
+    if (event.target !== rootRef.current || event.detail !== 0) return;
+    if (draftPin || editingId) {
+      cancelDraftOrEdit();
+      return;
+    }
+    openDraftAtClient(event.clientX, event.clientY);
+  };
+
+  const handleMouseMove = (event: ReactMouseEvent<HTMLDivElement>) => {
+    updateHoverAtClient(event.clientX, event.clientY);
   };
 
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -212,11 +332,29 @@ export function ImageCommentLayer({
       data-image-comment-layer=""
       onMouseMove={handleMouseMove}
       onMouseLeave={() => setHoverPin(null)}
-      onClick={handleSurfaceClick}
-      onPointerDown={(event) => {
-        if (active) event.stopPropagation();
-      }}
+      onPointerDown={handleSurfacePointerDown}
+      onPointerMove={handleSurfacePointerMove}
+      onPointerUp={handleSurfacePointerUp}
+      onPointerCancel={handleSurfacePointerCancel}
+      onPointerLeave={handleSurfaceLeave}
+      onClick={handleLayerClick}
     >
+      {active && (
+        <button
+          ref={surfaceButtonRef}
+          type="button"
+          className="mc-image-comment-surface"
+          aria-label={tr("图片评论画布")}
+          disabled={disabled}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              suppressNextClickRef.current = false;
+            }
+          }}
+          onClick={handleSurfaceButtonClick}
+        />
+      )}
+
       {hoverPin && active && !draftPin && !editingId && (
         <span
           className="mc-image-comment-pin mc-image-comment-pin-hover"
@@ -236,6 +374,7 @@ export function ImageCommentLayer({
             style={{ left: `${entry.x * 100}%`, top: `${entry.y * 100}%` }}
             onClick={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
           >
             <button
               type="button"
@@ -265,6 +404,7 @@ export function ImageCommentLayer({
                 aria-label={tr("编辑评论")}
                 onClick={(event) => event.stopPropagation()}
                 onPointerDown={(event) => event.stopPropagation()}
+                onPointerUp={(event) => event.stopPropagation()}
               >
                 <input
                   ref={inputRef}
@@ -322,6 +462,7 @@ export function ImageCommentLayer({
           style={{ left: `${draftPin.x * 100}%`, top: `${draftPin.y * 100}%` }}
           onClick={(event) => event.stopPropagation()}
           onPointerDown={(event) => event.stopPropagation()}
+          onPointerUp={(event) => event.stopPropagation()}
         >
           <span className="mc-image-comment-pin is-selected" aria-hidden="true">
             {comments.length + 1}
@@ -333,6 +474,7 @@ export function ImageCommentLayer({
             aria-label={tr("添加评论")}
             onClick={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
+            onPointerUp={(event) => event.stopPropagation()}
           >
             <input
               ref={inputRef}

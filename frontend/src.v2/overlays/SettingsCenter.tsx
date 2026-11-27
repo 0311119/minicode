@@ -250,6 +250,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
 
   useEffect(() => {
     if (!settingsOpen || !searchTarget || searchTarget.tab !== activeTab) return;
+    if (activeTab === "general" && licensesOpen) return;
     let highlighted: Element | undefined;
     let clearHighlight: number;
     const locate = () => {
@@ -272,7 +273,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     observer.observe(pageRef.current!, { childList: true, subtree: true });
     locate();
     return () => { observer.disconnect(); window.clearTimeout(clearHighlight); highlighted?.classList.remove("settings-search-highlight"); };
-  }, [activeTab, searchTarget, settingsOpen, pageRef]);
+  }, [activeTab, licensesOpen, searchTarget, settingsOpen, pageRef]);
 
   useEffect(() => {
     if (settingsOpen && activeTab === "skills") {
@@ -391,6 +392,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     if (option.tab === "plugins" && (option.target?.sourceTitle === "插件来源" || option.target?.sourceTitle === "添加插件市场")) {
       setMarketplaceRequest(request => request + 1);
     }
+    if (option.tab === "general") setLicensesOpen(false);
     setPendingReturnFocus(null);
     setActiveTab(option.tab);
     setSearchTarget(option.target ? { tab: option.tab, ...option.target } : null);

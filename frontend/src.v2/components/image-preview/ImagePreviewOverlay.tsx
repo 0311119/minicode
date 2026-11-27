@@ -13,11 +13,15 @@ import {
 import type { ImageEditingMode } from "./ImagePreviewToolbar";
 import { ImagePreviewWorkspace } from "./ImagePreviewWorkspace";
 
+const BACKDROP_CLICK_MAX_DRAG_PX = 5;
+
 export function ImagePreviewOverlay() {
   const { t: tr } = useImagePreviewI18n();
   const snapshot = useImagePreviewOverlaySnapshot();
   const [editingMode, setEditingMode] = useState<ImageEditingMode>("view");
   const escapeCancelRef = useRef<(() => boolean) | null>(null);
+  const backdropPressRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const suppressBackdropClickRef = useRef(false);
 
   const items = snapshot.items;
   const activeIndex = snapshot.activeIndex;
@@ -84,10 +88,55 @@ export function ImagePreviewOverlay() {
       aria-modal="true"
       aria-label={snapshot.ariaLabel || tr("图片预览")}
       tabIndex={-1}
-      onClick={(event) => {
-        if (!isEditing && event.target === event.currentTarget) {
-          closeImagePreviewOverlay();
+      onPointerDownCapture={(event) => {
+        backdropPressRef.current = null;
+        if (isEditing || !event.isPrimary || event.button !== 0 || event.defaultPrevented) {
+          suppressBackdropClickRef.current = false;
+          return;
         }
+        if (event.target === event.currentTarget) {
+          backdropPressRef.current = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+          suppressBackdropClickRef.current = false;
+        } else {
+          suppressBackdropClickRef.current = true;
+        }
+      }}
+      onPointerMoveCapture={(event) => {
+        const press = backdropPressRef.current;
+        if (!press || press.pointerId !== event.pointerId) return;
+        if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > BACKDROP_CLICK_MAX_DRAG_PX) {
+          backdropPressRef.current = null;
+          suppressBackdropClickRef.current = true;
+        }
+      }}
+      onPointerUpCapture={(event) => {
+        const press = backdropPressRef.current;
+        if (!press || press.pointerId !== event.pointerId) return;
+        if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > BACKDROP_CLICK_MAX_DRAG_PX) {
+          backdropPressRef.current = null;
+          suppressBackdropClickRef.current = true;
+        }
+      }}
+      onPointerCancelCapture={() => {
+        backdropPressRef.current = null;
+        suppressBackdropClickRef.current = true;
+      }}
+      onClick={(event) => {
+        const press = backdropPressRef.current;
+        const suppressed = suppressBackdropClickRef.current;
+        backdropPressRef.current = null;
+        suppressBackdropClickRef.current = false;
+        if (isEditing || event.defaultPrevented || suppressed || event.target !== event.currentTarget) {
+          return;
+        }
+        if (press) {
+          if (Math.hypot(event.clientX - press.x, event.clientY - press.y) > BACKDROP_CLICK_MAX_DRAG_PX) {
+            return;
+          }
+        } else if (event.detail !== 0) {
+          return;
+        }
+        closeImagePreviewOverlay();
       }}
     >
       <div className="mc-image-preview-overlay-frame">

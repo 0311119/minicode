@@ -4,6 +4,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
@@ -290,6 +291,35 @@ export function ImageEraseLayer({
 
   const serverGateReason = tr("当前后端暂未提供服务端图片编辑端点");
 
+  const updateBrushSize = useCallback((next: number) => {
+    const clamped = Math.max(MIN_BRUSH_SIZE, Math.min(MAX_BRUSH_SIZE, Math.round(next)));
+    setCursorCss(null);
+    setBrushSize(clamped);
+  }, []);
+
+  const handleBrushKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+    let delta: number | null = null;
+    let absolute: number | null = null;
+    if (event.key === "PageUp") {
+      delta = 10;
+    } else if (event.key === "PageDown") {
+      delta = -10;
+    } else if (event.key === "ArrowRight" || event.key === "ArrowUp") {
+      delta = event.shiftKey ? 10 : 1;
+    } else if (event.key === "ArrowLeft" || event.key === "ArrowDown") {
+      delta = event.shiftKey ? -10 : -1;
+    } else if (event.key === "Home") {
+      absolute = MIN_BRUSH_SIZE;
+    } else if (event.key === "End") {
+      absolute = MAX_BRUSH_SIZE;
+    }
+    if (delta === null && absolute === null) return;
+    event.preventDefault();
+    event.stopPropagation();
+    updateBrushSize(absolute !== null ? absolute : brushSize + delta!);
+  };
+
   const controls = (
     <div className="mc-image-preview-subbar" data-image-erase-subbar="">
       <label className="mc-image-erase-slider-label">
@@ -301,7 +331,8 @@ export function ImageEraseLayer({
           step={1}
           value={brushSize}
           aria-label={tr("画笔大小")}
-          onChange={(event) => setBrushSize(Number(event.target.value))}
+          onChange={(event) => updateBrushSize(Number(event.target.value))}
+          onKeyDown={handleBrushKeyDown}
         />
         <span className="mc-image-erase-slider-val tabular-nums">{brushSize}</span>
       </label>

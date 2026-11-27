@@ -41,6 +41,7 @@ const IMAGE_PREVIEW_MESSAGES = {
   "移除背景": "Remove background",
   "擦除": "Erase",
   "调整大小": "Resize",
+  "图片评论画布": "Image comment surface",
   "点击图片以添加评论": "Click on the image to add a comment",
   "{v0} 条评论": "{v0} comments",
   "发送中…": "Sending...",

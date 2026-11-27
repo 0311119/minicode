@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../../i18n";
 import { ChangesToolbarActions, type ChangesToolbarActionsProps } from "./ChangesToolbarActions";
 
 const props = (changes: Partial<ChangesToolbarActionsProps> = {}): ChangesToolbarActionsProps => ({
@@ -100,5 +101,52 @@ describe("Source Changes toolbar actions", () => {
     expect((screen.getByRole("menuitem", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(true);
     view.rerender(<ChangesToolbarActions {...callbacks} width={700} />);
     expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("FE-DIFF-OPTIONS-ENGLISH-LABELS: renders Codex English fallback labels Rich preview and Hide white space while preserving Chinese labels", () => {
+    const callbacks = props({ width: 480, onRefresh: vi.fn() });
+    const view = render(
+      <LanguageProvider locale="en-US">
+        <ChangesToolbarActions {...callbacks} />
+      </LanguageProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Changes options" }));
+    const compactMenu = screen.getByRole("menu", { name: "Changes options" });
+    const compactLabels = Array.from(compactMenu.querySelectorAll('[role^="menuitem"]')).map((item) => item.textContent);
+    expect(compactLabels).toContain("Rich preview");
+    expect(compactLabels).toContain("Hide white space");
+    expect(compactLabels).not.toContain("Render previews");
+    expect(compactLabels).not.toContain("Hide whitespace");
+
+    view.rerender(
+      <LanguageProvider locale="en-US">
+        <ChangesToolbarActions {...callbacks} width={700} />
+      </LanguageProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Changes options" }));
+    const wideMenu = screen.getByRole("menu", { name: "Changes options" });
+    expect(Array.from(wideMenu.querySelectorAll('[role="menuitemcheckbox"]')).map((item) => item.textContent)).toEqual([
+      "Load full files",
+      "Rich preview",
+      "Word diffs",
+      "Hide white space",
+      "Hide imports",
+    ]);
+    fireEvent.keyDown(wideMenu, { key: "Escape" });
+
+    view.rerender(
+      <LanguageProvider locale="zh-CN">
+        <ChangesToolbarActions {...callbacks} width={700} />
+      </LanguageProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "“变更”选项" }));
+    const zhMenu = screen.getByRole("menu", { name: "“变更”选项" });
+    expect(Array.from(zhMenu.querySelectorAll('[role="menuitemcheckbox"]')).map((item) => item.textContent)).toEqual([
+      "加载完整文件",
+      "渲染预览",
+      "词级差异",
+      "隐藏空白字符",
+      "隐藏导入内容",
+    ]);
   });
 });

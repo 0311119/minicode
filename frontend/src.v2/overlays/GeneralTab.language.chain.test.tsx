@@ -75,7 +75,7 @@ it("searches native, English and current UI names and writes actual language pre
   }
   fireEvent.keyDown(input, { key: "Enter" });
   expect(native.set).toHaveBeenCalledExactlyOnceWith({ localeOverride: "en-US" });
-  expect(await screen.findByRole("button", { name: "Language，当前：English" })).toBe(trigger);
+  expect(await screen.findByRole("button", { name: "Language, current: English" })).toBe(trigger);
   expect(document.documentElement.lang).toBe("en-US");
   expect(useAppStore.getState().draft).toBe("原始未发送草稿 $skill @文件");
   fireEvent.click(trigger);
@@ -106,7 +106,7 @@ it("writes null from unmatched Auto detect and follows real automatic locale upd
   expect(native.set).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("option", { name: "自动检测" }));
   expect(native.set).toHaveBeenCalledExactlyOnceWith({ localeOverride: null });
-  expect(await screen.findByRole("button", { name: "Language，当前：Auto detect" })).toBe(trigger);
+  expect(await screen.findByRole("button", { name: "Language, current: Auto detect" })).toBe(trigger);
   expect(document.documentElement.lang).toBe("en-US");
   act(() => native.emit({ ...native.initial, localeOverride: null, systemLocale: "zh_Hans_CN" }));
   expect(screen.getByRole("button", { name: "语言，当前：自动检测" })).toBe(trigger);
@@ -114,4 +114,72 @@ it("writes null from unmatched Auto detect and follows real automatic locale upd
   expect(native.set).toHaveBeenCalledTimes(1);
   expect(native.get).toHaveBeenCalledOnce();
   expect(useAppStore.getState()).toMatchObject({ draft: "原始未发送草稿 $skill @文件", sendShortcut: "enter", followUpBehavior: "queue" });
+});
+
+it("disables confetti and confirm-before-close controls while their preference patches are in flight and recovers after resolve or reject", async () => {
+  const native = bindDesktopLanguage();
+  const { pushToast } = await import("./ToastContainer");
+  render(<DesktopLanguageProvider><GeneralTab /></DesktopLanguageProvider>);
+
+  const confettiSwitch = (await screen.findByRole("switch", { name: "彩纸礼炮" })) as HTMLButtonElement;
+  const confirmTrigger = screen.getByRole("button", { name: /^关闭窗口前确认，当前：/ }) as HTMLButtonElement;
+  expect(confettiSwitch.disabled).toBe(false);
+  expect(confirmTrigger.disabled).toBe(false);
+
+  let resolveConfetti!: (value: DesktopPreferences) => void;
+  native.set.mockImplementationOnce(
+    () => new Promise<DesktopPreferences>((resolve) => { resolveConfetti = resolve; }),
+  );
+  fireEvent.click(confettiSwitch);
+  expect(confettiSwitch.disabled).toBe(true);
+  expect(confirmTrigger.disabled).toBe(false);
+  expect(native.set).toHaveBeenCalledTimes(1);
+  expect(native.set).toHaveBeenLastCalledWith({ confettiEnabled: true });
+
+  // Clicking repeatedly while saving must not dispatch duplicate patches.
+  fireEvent.click(confettiSwitch);
+  expect(native.set).toHaveBeenCalledTimes(1);
+
+  await act(async () => {
+    resolveConfetti({ ...native.initial, confettiEnabled: true });
+  });
+  expect(confettiSwitch.disabled).toBe(false);
+  expect(confettiSwitch.getAttribute("aria-checked")).toBe("true");
+
+  // Failed save unlocks and allows retrying, showing error toast.
+  let rejectConfetti!: (reason: Error) => void;
+  native.set.mockImplementationOnce(
+    () => new Promise<DesktopPreferences>((_resolve, reject) => { rejectConfetti = reject; }),
+  );
+  fireEvent.click(confettiSwitch);
+  expect(confettiSwitch.disabled).toBe(true);
+  expect(native.set).toHaveBeenCalledTimes(2);
+  fireEvent.click(confettiSwitch);
+  expect(native.set).toHaveBeenCalledTimes(2);
+
+  await act(async () => {
+    rejectConfetti(new Error("Confetti save failed"));
+  });
+  expect(confettiSwitch.disabled).toBe(false);
+  expect(confettiSwitch.getAttribute("aria-checked")).toBe("true");
+  expect(pushToast).toHaveBeenCalledWith("Confetti save failed", "error");
+
+  // Confirm-before-close dropdown also locks while its save is pending and re-enables on settlement.
+  let resolveConfirm!: (value: DesktopPreferences) => void;
+  native.set.mockImplementationOnce(
+    () => new Promise<DesktopPreferences>((resolve) => { resolveConfirm = resolve; }),
+  );
+  fireEvent.click(confirmTrigger);
+  fireEvent.click(screen.getByRole("option", { name: "始终" }));
+  expect(confirmTrigger.disabled).toBe(true);
+  expect(native.set).toHaveBeenCalledTimes(3);
+  expect(native.set).toHaveBeenLastCalledWith({ confirmBeforeClose: "always" });
+  fireEvent.click(confirmTrigger);
+  expect(screen.queryByRole("listbox", { name: "关闭窗口前确认" })).toBeNull();
+
+  await act(async () => {
+    resolveConfirm({ ...native.initial, confettiEnabled: true, confirmBeforeClose: "always" });
+  });
+  expect(confirmTrigger.disabled).toBe(false);
+  expect(screen.getByRole("button", { name: "关闭窗口前确认，当前：始终" })).toBe(confirmTrigger);
 });

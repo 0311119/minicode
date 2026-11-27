@@ -265,3 +265,140 @@ def test_project_public_tool_call_preserves_trusted_mcp_app_fields_and_blocks_sp
     assert "mcpApp" not in untrusted
     assert "mcpAppResourceUri" not in untrusted
     assert "mcpAppUi" not in untrusted
+
+
+def test_restore_tool_artifact_sources_accepts_transcript_page_without_top_level_id():
+    calls = []
+
+    class Store:
+        def get_meta(self, artifact_id, *, conversation_id, workspace_root):
+            calls.append((artifact_id, conversation_id, workspace_root))
+            return SimpleNamespace(source="generated_image")
+
+    page = {
+        "conversation_id": "conv-page-1",
+        "revision": 4,
+        "transcript": [
+            {
+                "id": "m-old",
+                "role": "assistant",
+                "content": "Done",
+                "artifacts": [{"artifactId": "art-legacy", "kind": "image", "summary": "Legacy"}],
+            }
+        ],
+        "transcript_page": {"has_more": True, "before_message_id": "m-old", "total_messages": 2},
+    }
+    original = deepcopy(page)
+    restored = restore_tool_artifact_sources(page, Store(), workspace_root="/repo/exec")
+
+    assert list(restored.keys()) == ["conversation_id", "revision", "transcript", "transcript_page"]
+    assert restored["transcript"][0]["artifacts"][0]["source"] == "image_generation"
+    assert calls == [("art-legacy", "conv-page-1", "/repo/exec")]
+    assert page == original
+
+
+def test_messages_endpoint_restores_legacy_image_provenance_across_pages_without_500(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from backend.api import routes_chat
+    from backend.artifact.store import ArtifactStore
+    from backend.conversations.repository import ConversationRepository
+
+    workspace = tmp_path / "workspace"
+    exec_cwd = workspace / "subpkg"
+    exec_cwd.mkdir(parents=True)
+
+    repo = ConversationRepository(tmp_path / "conversations")
+    artifacts = ArtifactStore(storage_dir=tmp_path / "artifacts")
+    try:
+        gen_id = artifacts.save(
+            "gen-img",
+            source="generated_image",
+            type="image",
+            conversation_id="conv-legacy-img",
+            workspace_root=str(exec_cwd),
+            media_type="image/png",
+        )
+        browser_id = artifacts.save(
+            "shot-img",
+            source="browser_control.embedded_screenshot",
+            type="image",
+            conversation_id="conv-legacy-img",
+            workspace_root=str(exec_cwd),
+            media_type="image/png",
+        )
+        tool_id = artifacts.save(
+            "exec-img",
+            source="tool_exec.image",
+            type="image",
+            conversation_id="conv-legacy-img",
+            workspace_root=str(exec_cwd),
+            media_type="image/png",
+        )
+
+        transcript = [
+            {"id": "u1", "role": "user", "content": "older prompt"},
+            {
+                "id": "a1",
+                "role": "assistant",
+                "content": "older image",
+                "artifacts": [
+                    {"artifactId": gen_id, "kind": "image", "mediaType": "image/png", "summary": "Generated"},
+                    {"artifactId": browser_id, "kind": "image", "mediaType": "image/png", "summary": "Browser"},
+                ],
+            },
+            {"id": "u2", "role": "user", "content": "newer prompt"},
+            {
+                "id": "a2",
+                "role": "assistant",
+                "content": "newer image",
+                "artifacts": [
+                    {"artifactId": tool_id, "kind": "image", "mediaType": "image/png", "summary": "Tool"},
+                ],
+            },
+        ]
+        saved = repo.create_conversation(
+            conversation_id="conv-legacy-img",
+            workspace_root=str(workspace),
+            execution_cwd=str(exec_cwd),
+            transcript=transcript,
+        )
+        conv_disk = {path: path.read_bytes() for path in repo._base_dir.rglob("*") if path.is_file()}
+
+        cold = ConversationRepository(repo._base_dir)
+        session = SimpleNamespace(conversation_repo=cold, artifact_store=artifacts)
+        monkeypatch.setattr(routes_chat._state.ws_manager, "get_session", lambda sid: session if sid == "s-legacy" else None)
+
+        app = FastAPI()
+        app.include_router(routes_chat.router)
+        with TestClient(app) as client:
+            latest_resp = client.get(
+                f"/api/conversations/{saved.id}/messages",
+                params={"session_id": "s-legacy", "limit": 2},
+            )
+            assert latest_resp.status_code == 200, latest_resp.text
+            latest_json = latest_resp.json()
+            assert set(latest_json.keys()) == {"conversation_id", "revision", "transcript", "transcript_page"}
+            assert [m["id"] for m in latest_json["transcript"]] == ["u2", "a2"]
+            assert latest_json["transcript"][1]["artifacts"][0]["source"] == "tool"
+            assert latest_json["transcript"][1]["artifacts"][0]["operation"] == "tool_exec"
+
+            before_id = latest_json["transcript_page"]["before_message_id"]
+            older_resp = client.get(
+                f"/api/conversations/{saved.id}/messages",
+                params={"session_id": "s-legacy", "before_message_id": before_id, "limit": 2},
+            )
+            assert older_resp.status_code == 200, older_resp.text
+            older_json = older_resp.json()
+            assert set(older_json.keys()) == {"conversation_id", "revision", "transcript", "transcript_page"}
+            assert [m["id"] for m in older_json["transcript"]] == ["u1", "a1"]
+            older_artifacts = older_json["transcript"][1]["artifacts"]
+            assert older_artifacts[0]["source"] == "image_generation"
+            assert older_artifacts[1]["source"] == "tool"
+            assert older_artifacts[1]["operation"] == "browser_control"
+
+        reloaded = ConversationRepository(repo._base_dir).get_conversation(saved.id)
+        assert all("source" not in art for msg in reloaded.transcript for art in msg.get("artifacts", []))
+        assert all(path.read_bytes() == content for path, content in conv_disk.items())
+    finally:
+        artifacts.shutdown()
