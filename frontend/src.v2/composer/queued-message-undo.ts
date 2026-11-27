@@ -1,6 +1,14 @@
 import { useAppStore } from "../stores";
 import { pushToast } from "../overlays/ToastContainer";
-import { focusedEditContext, tryFocusedComposerHistory, type EditHistoryDirection } from "./composer-edit-history";
+import {
+  focusedEditContext,
+  registerActiveSurfaceUndoHandler,
+  tryActiveSurfaceUndo,
+  tryFocusedComposerHistory,
+  type EditHistoryDirection,
+} from "./composer-edit-history";
+
+export { registerActiveSurfaceUndoHandler };
 import { translateApp } from "../i18n";
 
 export type QueueUndoAction = {
@@ -114,6 +122,7 @@ export const routeQueuedMessageHistory = (direction: EditHistoryDirection, stand
     const context = focusedEditContext();
     if (context === "other" || context === "composer" && textHistory === null) return "native";
   }
+  if (direction === "undo" && tryActiveSurfaceUndo()) return "handled";
   return dispatchQueuedMessageHistory(direction) ? "handled" : "none";
 };
 

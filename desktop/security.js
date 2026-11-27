@@ -321,6 +321,7 @@ const IPC_CAPABILITIES = new Set([
   "minicode:visualization:release", "minicode:visualization:consume-user-gesture",
   "minicode:browserPersonalData:listPasswords", "minicode:browserPersonalData:getPassword",
   "minicode:browserPersonalData:savePassword", "minicode:browserPersonalData:removePassword",
+  "minicode:browserPersonalData:undoRemovePassword",
   "minicode:browserPersonalData:listContacts", "minicode:browserPersonalData:saveContact",
   "minicode:browserPersonalData:removeContact", "minicode:browserPersonalData:setAutofillSettings",
   "minicode:embeddedBrowser:listSitePermissions", "minicode:embeddedBrowser:removeSitePermissions",

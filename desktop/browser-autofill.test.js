@@ -193,3 +193,67 @@ test("page context menu offers localized Inspect on non-editable and editable pa
   await zh.open(zh.frame, { isEditable: false, x: 1, y: 2 });
   assert.equal(zh.templates.length, afterDestroyCount);
 });
+
+test("contact autofill submenus use recognizable non-empty labels for single-field partial contacts from real storage", async t => {
+  const fs = require("node:fs");
+  const os = require("node:os");
+  const path = require("node:path");
+  const { createCipheriv, createDecipheriv, randomBytes } = require("node:crypto");
+  const { createBrowserPersonalData } = require("./browser-personal-data");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-autofill-contacts-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const key = randomBytes(32);
+  const repository = createBrowserPersonalData({
+    filePath: path.join(directory, "personal.enc"),
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString(text) {
+        const iv = randomBytes(12);
+        const cipher = createCipheriv("aes-256-gcm", key, iv);
+        const encrypted = Buffer.concat([cipher.update(text, "utf8"), cipher.final()]);
+        return Buffer.concat([iv, cipher.getAuthTag(), encrypted]);
+      },
+      decryptString(bytes) {
+        const decipher = createDecipheriv("aes-256-gcm", key, bytes.subarray(0, 12));
+        decipher.setAuthTag(bytes.subarray(12, 28));
+        return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString("utf8");
+      },
+    },
+  });
+  const baseContact = { fullName: "", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "", phone: "" };
+  repository.saveContact({ ...baseContact, organization: "Partial Org" });
+  repository.saveContact({ ...baseContact, addressLine2: "Floor 8" });
+  repository.saveContact({ ...baseContact, city: "Hangzhou" });
+  repository.saveContact({ ...baseContact, postalCode: "310000" });
+
+  const form = formFixture();
+  form.globals.document.activeElement = form.email;
+  const templates = [];
+  const frame = {
+    url: "https://example.test/form",
+    detached: false,
+    isDestroyed: () => false,
+    get origin() { return new URL(this.url).origin; },
+    async executeJavaScript(expression) { return vm.runInNewContext(expression, form.globals); },
+  };
+  const contents = Object.assign(new EventEmitter(), {
+    url: "https://example.test/form",
+    getURL() { return this.url; },
+    isDestroyed: () => false,
+    executeJavaScript() { assert.fail("unexpected main-frame fill"); },
+  });
+  attachGuestAutofill(
+    { navigationVersion: 0, view: { webContents: contents }, window: { isDestroyed: () => false } },
+    () => repository,
+    {
+      text: en => en,
+      appendDesktopLog: () => {},
+      Menu: { buildFromTemplate(items) { templates.push(items); return { popup() {} }; } },
+      dialog: { async showMessageBox() {} },
+    },
+  );
+  contents.emit("context-menu", {}, { isEditable: true, frame, frameURL: frame.url });
+  await new Promise(resolve => setImmediate(resolve));
+  const contactSubmenu = templates.at(-1).find(item => item.label === "Contact info").submenu;
+  assert.deepEqual(contactSubmenu.map(item => item.label), ["Partial Org", "Floor 8", "Hangzhou", "310000"]);
+});

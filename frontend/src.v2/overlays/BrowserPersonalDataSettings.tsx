@@ -1,22 +1,75 @@
-import { useEffect, useId, useMemo, useRef, useState, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { Globe2, MoreHorizontal, Search, X } from "../lib/icons";
+import { Eye, EyeOff, Globe2, MoreHorizontal, Search, X } from "../lib/icons";
+import { XmarkCircleFill } from "../lib/codex-source-icons";
 import { desktop, type BrowserContact, type BrowserPersonalDataState, type BrowserSavedPassword } from "../desktop/runtime";
 import { useI18n, type Translate } from "../i18n";
-import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
+import { isImeComposingEvent, useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { ContextMenu } from "../components/ContextMenu";
+import { registerActiveSurfaceUndoHandler } from "../composer/composer-edit-history";
 import { BrowserSiteSettings } from "./BrowserSiteSettings";
 
 type ManagementSection = "passwords" | "contacts" | "sites";
-type PersonalDataErrorField = "origin" | "password" | "fullName" | "email" | null;
+type PersonalDataErrorField = "origin" | "password" | "note" | "fullName" | "email" | null;
 type PasswordOriginIssue = "invalid_url" | "unsupported_protocol" | "url_credentials";
+
+const PASSWORD_NOTE_WARNING_CHARACTER_COUNT = 900;
+const PASSWORD_NOTE_MAX_CHARACTER_COUNT = 1000;
+const PASSWORD_UNDO_TOAST_DURATION_MS = 5000;
 
 const EMPTY_CONTACT: BrowserContact = { id: "", fullName: "", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "", phone: "" };
 const CONTACT_FIELDS = [
   ["fullName", "姓名"], ["organization", "公司"], ["addressLine1", "地址行 1"], ["addressLine2", "地址行 2"],
   ["city", "城市"], ["region", "省/州"], ["postalCode", "邮政编码"], ["country", "国家或地区"], ["email", "电子邮箱"], ["phone", "电话号码"],
 ] as const;
+const CONTACT_SUMMARY_ORDER: Array<keyof Omit<BrowserContact, "id">> = [
+  "fullName", "email", "addressLine1", "phone", "organization", "addressLine2", "city", "region", "postalCode", "country",
+];
 const CONTACT_EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function contactSummaryLabel(item: BrowserContact): string {
+  for (const field of CONTACT_SUMMARY_ORDER) {
+    const value = typeof item[field] === "string" ? item[field].trim() : "";
+    if (value) return value;
+  }
+  return "";
+}
+
+function contactSummarySublabel(item: BrowserContact, primary: string): string {
+  const standard = [item.addressLine1, item.city, item.email, item.phone].filter(Boolean).join(" · ");
+  if (standard) return standard;
+  return [item.organization, item.addressLine2, item.region, item.postalCode, item.country]
+    .filter(value => Boolean(value) && value !== primary)
+    .join(" · ");
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable || target.closest('[contenteditable]:not([contenteditable="false"])')) return true;
+  const tag = target.tagName.toLowerCase();
+  if (tag === "textarea" || tag === "select") return true;
+  if (tag !== "input") return false;
+  const type = (target as HTMLInputElement).type.toLowerCase();
+  return !["button", "submit", "reset", "checkbox", "radio", "file", "range", "color"].includes(type);
+}
+
+function normalizePasswordDraft(item: BrowserSavedPassword): BrowserSavedPassword {
+  return {
+    id: item.id,
+    origin: item.origin,
+    username: item.username,
+    password: item.password,
+    note: typeof item.note === "string" ? item.note : "",
+  };
+}
+
+function normalizeSavedPasswordOrigin(origin: string): string {
+  try {
+    return new URL(origin.trim()).origin;
+  } catch {
+    return origin.trim();
+  }
+}
 
 function isValidContactEmail(email: string, input?: HTMLInputElement | null): boolean {
   return !input?.validity?.typeMismatch && CONTACT_EMAIL_RE.test(email);
@@ -68,6 +121,15 @@ function formatPersonalDataError(
 
   if (/already exists/i.test(detail)) {
     return { field: "origin", message: t("该网站和用户名已保存过密码。") };
+  }
+  if (/1000 characters or fewer/i.test(detail)) {
+    return { field: "note", message: t("备注不能超过 {max} 个字符。", { max: PASSWORD_NOTE_MAX_CHARACTER_COUNT }) };
+  }
+  if (/Password note must be text/i.test(detail)) {
+    return { field: "note", message: t("备注必须是文本。") };
+  }
+  if (/no removed password to restore/i.test(detail)) {
+    return { field: null, message: t("没有可撤销的已删除密码。") };
   }
   if (/without URL credentials/i.test(detail)) {
     const inferred = context.origin ? classifyPasswordOriginIssue(context.origin) : null;
@@ -129,10 +191,17 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
   const [busy, setBusy] = useState(false);
   const [openingPassword, setOpeningPassword] = useState(false);
   const passwordRead = useRef<symbol | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const firstPasswordButtonRef = useRef<HTMLButtonElement | null>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
   const editorReturnFocusRef = useRef<HTMLElement | null>(null);
   const menuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const wasOpeningPassword = useRef(false);
+  const busyRef = useRef(false);
+  const undoInFlightRef = useRef(false);
+  const undoTokensRef = useRef<Array<{ token?: string }>>([]);
+  const toastTimerRef = useRef<number | null>(null);
+  const undoSeqRef = useRef(0);
   const editorReturnFocusTargetRef = useMemo<RefObject<HTMLElement | null>>(() => ({
     get current() {
       const primary = editorReturnFocusRef.current;
@@ -148,23 +217,47 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
   }), []);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
+  const [passwordDetails, setPasswordDetails] = useState<BrowserSavedPassword | null>(null);
   const [passwordDraft, setPasswordDraft] = useState<BrowserSavedPassword | null>(null);
   const [contactDraft, setContactDraft] = useState<BrowserContact | null>(null);
+  const [contactToDelete, setContactToDelete] = useState<BrowserContact | null>(null);
   const [menu, setMenu] = useState<{ position: { x: number; y: number }; id: string } | null>(null);
+  const [hasUndoablePassword, setHasUndoablePassword] = useState(false);
+  const [passwordUndoToast, setPasswordUndoToast] = useState<{ id: number; token?: string } | null>(null);
+
+  busyRef.current = busy;
+
+  useEffect(() => () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     setOpeningPassword(false);
     if (!active) setMenu(null);
     return () => { passwordRead.current = null; };
   }, [active, section]);
+
   useEffect(() => {
-    const failedBeforeOpen = wasOpeningPassword.current && !openingPassword && !passwordDraft && !contactDraft;
+    setPasswordDetails(null);
+    setPasswordDraft(null);
+    setContactDraft(null);
+    setContactToDelete(null);
+    setMenu(null);
+  }, [section]);
+
+  useEffect(() => {
+    const failedBeforeOpen = wasOpeningPassword.current && !openingPassword && !passwordDraft && !passwordDetails && !contactDraft;
     wasOpeningPassword.current = openingPassword;
     if (!failedBeforeOpen || !active) return;
     const current = document.activeElement;
     if (!current || current === document.body || current === document.documentElement) {
       editorReturnFocusTargetRef.current?.focus({ preventScroll: true });
     }
-  }, [active, contactDraft, editorReturnFocusTargetRef, openingPassword, passwordDraft]);
+  }, [active, contactDraft, editorReturnFocusTargetRef, openingPassword, passwordDetails, passwordDraft]);
+
   useEffect(() => {
     if (!active) return;
     let mounted = true;
@@ -176,40 +269,195 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
       if (section === "contacts" && settings.available) {
         const records = await desktop()!.browserPersonalData.listContacts();
         if (mounted) setContacts(records);
+      } else if (section === "passwords") {
+        setContacts([]);
       }
     };
-    void load().catch(reason => { if (mounted) setError(formatPersonalDataError(reason, t, { scope: "action" }).message); }).finally(() => { if (mounted) setLoading(false); });
+    void load()
+      .catch(reason => {
+        if (!mounted) return;
+        setStatus(undefined);
+        setContacts([]);
+        setError(formatPersonalDataError(reason, t, { scope: "action" }).message);
+      })
+      .finally(() => { if (mounted) setLoading(false); });
     return () => { mounted = false; };
   }, [section, active, revision, t]);
+
   const perform = async (operation: () => Promise<unknown>) => {
     setBusy(true); setError("");
     try { await operation(); setRevision(current => current + 1); }
     catch (reason) { setError(formatPersonalDataError(reason, t, { scope: "action" }).message); }
     finally { setBusy(false); }
   };
+
+  const clearToastTimer = () => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+  };
+
+  const showPasswordDeletedToast = (token?: string) => {
+    clearToastTimer();
+    const toastId = ++undoSeqRef.current;
+    setPasswordUndoToast({ id: toastId, token });
+    toastTimerRef.current = window.setTimeout(() => {
+      setPasswordUndoToast(current => (current?.id === toastId ? null : current));
+      toastTimerRef.current = null;
+    }, PASSWORD_UNDO_TOAST_DURATION_MS);
+  };
+
+  const deletePassword = async (id: string, { rethrowOnError = false }: { rethrowOnError?: boolean } = {}) => {
+    setBusy(true);
+    setError("");
+    try {
+      const receipt = await desktop()!.browserPersonalData.removePassword({ id });
+      const token = receipt && typeof receipt === "object" && "undoToken" in receipt && typeof receipt.undoToken === "string"
+        ? receipt.undoToken
+        : undefined;
+      undoTokensRef.current.push({ token });
+      setHasUndoablePassword(true);
+      showPasswordDeletedToast(token);
+      setPasswordDetails(current => (current?.id === id ? null : current));
+      setRevision(current => current + 1);
+    } catch (reason) {
+      if (rethrowOnError) throw reason;
+      setError(formatPersonalDataError(reason, t, { scope: "action" }).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const findUndoEntryIndex = (token?: string) => {
+    const entries = undoTokensRef.current;
+    if (!token) return entries.length - 1;
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      if (entries[index]?.token === token) return index;
+    }
+    return -1;
+  };
+
+  const discardUndoEntry = (token?: string) => {
+    const removeAt = findUndoEntryIndex(token);
+    if (removeAt >= 0) undoTokensRef.current.splice(removeAt, 1);
+    setHasUndoablePassword(undoTokensRef.current.length > 0);
+    clearToastTimer();
+    setPasswordUndoToast(null);
+  };
+
+  const undoRemovedPassword = useCallback(async (explicitToken?: string) => {
+    if (busyRef.current || undoInFlightRef.current) return;
+    const targetIndex = findUndoEntryIndex(explicitToken);
+    if (targetIndex < 0) {
+      clearToastTimer();
+      setPasswordUndoToast(null);
+      setHasUndoablePassword(false);
+      return;
+    }
+    const targetToken = undoTokensRef.current[targetIndex]?.token;
+    undoInFlightRef.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await desktop()!.browserPersonalData.undoRemovePassword(targetToken ? { token: targetToken } : undefined);
+      discardUndoEntry(targetToken);
+      setRevision(current => current + 1);
+    } catch (reason) {
+      const detail = stripElectronIpcPrefix(reason);
+      if (/already exists|no removed password to restore/i.test(detail)) {
+        discardUndoEntry(targetToken);
+      }
+      setError(formatPersonalDataError(reason, t, { scope: "action" }).message);
+    } finally {
+      undoInFlightRef.current = false;
+      setBusy(false);
+    }
+  }, [t]);
+
+  const undoRemovedPasswordRef = useRef(undoRemovedPassword);
+  undoRemovedPasswordRef.current = undoRemovedPassword;
+
+  const canHandlePasswordUndoShortcut = active
+    && section === "passwords"
+    && hasUndoablePassword
+    && !passwordDraft
+    && !passwordDetails
+    && !contactDraft
+    && !contactToDelete;
+
+  useEffect(() => {
+    if (!canHandlePasswordUndoShortcut) return;
+    const unregisterSurfaceUndo = registerActiveSurfaceUndoHandler(() => {
+      if (isEditableKeyboardTarget(document.activeElement)) return false;
+      void undoRemovedPasswordRef.current();
+      return true;
+    });
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposingEvent(event) || event.altKey || event.shiftKey) return;
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== "z") return;
+      if (isEditableKeyboardTarget(document.activeElement) || isEditableKeyboardTarget(event.target)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void undoRemovedPasswordRef.current();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      unregisterSurfaceUndo();
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [canHandlePasswordUndoShortcut]);
+
   const captureEditorReturnFocus = (returnFocusTarget?: HTMLElement | null) => {
     editorReturnFocusRef.current = returnFocusTarget
       ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
   };
-  const editPassword = async (id: string, returnFocusTarget?: HTMLElement | null) => {
+
+  const fetchPasswordRecord = async (
+    id: string,
+    returnFocusTarget: HTMLElement | null | undefined,
+    onLoaded: (value: BrowserSavedPassword) => void,
+  ) => {
     if (!active || busy || openingPassword) return;
     captureEditorReturnFocus(returnFocusTarget);
     const operation = passwordRead.current = Symbol();
     setOpeningPassword(true); setError("");
     try {
       const value = await desktop()!.browserPersonalData.getPassword({ id });
-      if (passwordRead.current === operation) setPasswordDraft(value);
-    } catch (reason) { if (passwordRead.current === operation) setError(formatPersonalDataError(reason, t, { scope: "action" }).message); }
-    finally { if (passwordRead.current === operation) { passwordRead.current = null; setOpeningPassword(false); } }
+      if (passwordRead.current === operation) onLoaded(normalizePasswordDraft(value));
+    } catch (reason) {
+      if (passwordRead.current === operation) setError(formatPersonalDataError(reason, t, { scope: "action" }).message);
+    } finally {
+      if (passwordRead.current === operation) {
+        passwordRead.current = null;
+        setOpeningPassword(false);
+      }
+    }
   };
+
+  const openPasswordDetails = (id: string, returnFocusTarget?: HTMLElement | null) =>
+    fetchPasswordRecord(id, returnFocusTarget, value => setPasswordDetails(value));
+
+  const editPassword = (id: string, returnFocusTarget?: HTMLElement | null) =>
+    fetchPasswordRecord(id, returnFocusTarget, value => setPasswordDraft(value));
+
   const openNewPassword = (returnFocusTarget?: HTMLElement | null) => {
     captureEditorReturnFocus(returnFocusTarget);
-    setPasswordDraft({ id: "", origin: "", username: "", password: "" });
+    setPasswordDraft({ id: "", origin: "", username: "", password: "", note: "" });
   };
+
   const openContactEditor = (draft: BrowserContact, returnFocusTarget?: HTMLElement | null) => {
     captureEditorReturnFocus(returnFocusTarget);
     setContactDraft(draft);
   };
+
+  const confirmRemoveContact = (id: string, returnFocusTarget?: HTMLElement | null) => {
+    const target = contacts.find(item => item.id === id);
+    if (!target) return;
+    captureEditorReturnFocus(returnFocusTarget);
+    setContactToDelete(target);
+  };
+
   const title = section === "passwords" ? t("密码管理器") : t("联系信息");
   const toggleAutofill = () => void perform(async () => {
     const field = section === "passwords" ? "passwordAutofillEnabled" : "contactAutofillEnabled";
@@ -223,24 +471,354 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
     const rect = event.currentTarget.getBoundingClientRect();
     setMenu({ position: { x: rect.right - 180, y: rect.bottom + 6 }, id });
   };
+
+  const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (section !== "passwords" || isImeComposingEvent(event)) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key !== "Enter") return;
+    if (!query.trim() || passwords.length === 0) return;
+    const target = firstPasswordButtonRef.current;
+    if (!target || target.disabled) return;
+    event.preventDefault();
+    target.focus();
+  };
+
   return <section className="settings-browser-personal-data" aria-label={title}>
     {breadcrumb(title)}
     <header className="settings-page-heading"><div className="settings-page-heading-copy"><h2>{title}</h2></div></header>
     {error && <p role="alert">{error}</p>}
-    {loading ? <p role="status">{t("正在加载…")}</p> : !status?.available ? <p>{t("操作系统安全存储不可用，无法管理浏览器个人数据。")}</p> : <>
+    {loading ? <p role="status">{t("正在加载…")}</p> : status?.available === false ? <p>{t("操作系统安全存储不可用，无法管理浏览器个人数据。")}</p> : !status ? null : <>
       <div className="settings-card"><div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{section === "passwords" ? t("自动填充密码") : t("保存并填写地址")}</div></div><button type="button" role="switch" className="settings-toggle" aria-label={section === "passwords" ? t("自动填充密码") : t("保存并填写地址")} aria-checked={section === "passwords" ? status.passwordAutofillEnabled : status.contactAutofillEnabled} data-active={section === "passwords" ? status.passwordAutofillEnabled : status.contactAutofillEnabled} disabled={busy || openingPassword} onClick={toggleAutofill}><span /></button></div></div>
-      <label className="settings-search settings-browser-history-search"><Search size={16} aria-hidden="true" /><input aria-label={t("搜索 {title}", { title })} placeholder={t("搜索 {title}", { title })} value={query} onChange={event => setQuery(event.target.value)} /></label>
+      <div className="settings-search settings-browser-history-search">
+        <Search size={16} aria-hidden="true" />
+        <input
+          ref={searchInputRef}
+          aria-label={t("搜索 {title}", { title })}
+          placeholder={t("搜索 {title}", { title })}
+          value={query}
+          onChange={event => setQuery(event.target.value)}
+          onKeyDown={handleSearchKeyDown}
+        />
+        {query.length > 0 && (
+          <button
+            type="button"
+            className="settings-search-clear"
+            aria-label={t("清除搜索")}
+            title={t("清除搜索")}
+            onClick={() => {
+              setQuery("");
+              searchInputRef.current?.focus();
+            }}
+          >
+            <XmarkCircleFill size={16} aria-hidden="true" />
+          </button>
+        )}
+      </div>
       <div className="settings-browser-history-section-heading"><h3>{section === "passwords" ? t("已保存的密码") : t("已保存的地址")}</h3><button ref={addButtonRef} type="button" className="settings-action-button" disabled={busy || openingPassword} onClick={event => section === "passwords" ? openNewPassword(event.currentTarget) : openContactEditor({ ...EMPTY_CONTACT }, event.currentTarget)}>{t("添加")}</button></div>
-      {section === "passwords" ? passwords.length ? <div className="settings-card">{passwords.map(item => <div className="settings-row settings-browser-personal-row" key={item.id}><Globe2 size={18} aria-hidden="true" /><button type="button" disabled={busy || openingPassword} className="settings-browser-personal-item" aria-label={[new URL(item.origin).hostname, item.username].filter(Boolean).join(" ")} onClick={event => void editPassword(item.id, event.currentTarget)}><span>{new URL(item.origin).hostname}</span><small>{item.username}</small></button><button type="button" className="settings-browser-history-actions" aria-label={t("密码操作：{site}", { site: item.origin })} aria-haspopup="menu" disabled={busy || openingPassword} onClick={event => actions(event, item.id)}><MoreHorizontal size={16} /></button></div>)}</div> : <p>{query ? t("没有匹配的密码") : t("尚未保存密码")}</p>
-        : matchingContacts.length ? <div className="settings-card">{matchingContacts.map(item => <div className="settings-row settings-browser-personal-row" key={item.id}><button type="button" disabled={busy || openingPassword} className="settings-browser-personal-item" aria-label={[item.fullName || item.email || item.addressLine1 || item.phone, [item.addressLine1, item.city, item.email, item.phone].filter(Boolean).join(" · ")].filter(Boolean).join(" ")} onClick={event => openContactEditor({ ...item }, event.currentTarget)}><span>{item.fullName || item.email || item.addressLine1 || item.phone}</span><small>{[item.addressLine1, item.city, item.email, item.phone].filter(Boolean).join(" · ")}</small></button><button type="button" className="settings-browser-history-actions" aria-label={t("联系信息操作：{name}", { name: item.fullName || item.email || item.phone })} aria-haspopup="menu" disabled={busy || openingPassword} onClick={event => actions(event, item.id)}><MoreHorizontal size={16} /></button></div>)}</div> : <p>{query ? t("没有匹配的联系信息") : t("尚未保存地址")}</p>}
+      {section === "passwords" ? passwords.length ? <div className="settings-card">{passwords.map((item, index) => <div className="settings-row settings-browser-personal-row" key={item.id}><Globe2 size={18} aria-hidden="true" /><button ref={index === 0 ? firstPasswordButtonRef : undefined} type="button" disabled={busy || openingPassword} className="settings-browser-personal-item" aria-label={[new URL(item.origin).hostname, item.username].filter(Boolean).join(" ")} onClick={event => void openPasswordDetails(item.id, event.currentTarget)}><span>{new URL(item.origin).hostname}</span><small>{item.username}</small></button><button type="button" className="settings-browser-history-actions" aria-label={t("密码操作：{site}", { site: item.origin })} aria-haspopup="menu" disabled={busy || openingPassword} onClick={event => actions(event, item.id)}><MoreHorizontal size={16} /></button></div>)}</div> : <p>{query ? t("没有匹配的密码") : t("尚未保存密码")}</p>
+        : matchingContacts.length ? <div className="settings-card">{matchingContacts.map(item => {
+          const primary = contactSummaryLabel(item);
+          const sublabel = contactSummarySublabel(item, primary);
+          const itemLabel = [primary, sublabel].filter(Boolean).join(" ");
+          return <div className="settings-row settings-browser-personal-row" key={item.id}><button type="button" disabled={busy || openingPassword} className="settings-browser-personal-item" aria-label={itemLabel} onClick={event => openContactEditor({ ...item }, event.currentTarget)}><span>{primary}</span>{sublabel && <small>{sublabel}</small>}</button><button type="button" className="settings-browser-history-actions" aria-label={t("联系信息操作：{name}", { name: primary })} aria-haspopup="menu" disabled={busy || openingPassword} onClick={event => actions(event, item.id)}><MoreHorizontal size={16} /></button></div>;
+        })}</div> : <p>{query ? t("没有匹配的联系信息") : t("尚未保存地址")}</p>}
     </>}
-    {active && menu && <ContextMenu position={menu.position} onClose={() => setMenu(null)} items={[
+    {active && section === "passwords" && passwordUndoToast && (
+      <div className="settings-browser-password-toast" role="status" aria-live="polite">
+        <span>{t("密码已删除")}</span>
+        <button
+          type="button"
+          className="settings-browser-password-toast-undo"
+          disabled={busy}
+          aria-description={t("撤销删除密码")}
+          onClick={() => void undoRemovedPassword(passwordUndoToast.token)}
+        >
+          {t("撤销")}
+        </button>
+        <button
+          type="button"
+          className="settings-browser-password-toast-dismiss"
+          aria-label={t("关闭通知")}
+          onClick={() => {
+            clearToastTimer();
+            setPasswordUndoToast(null);
+          }}
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+    )}
+    {active && menu && <ContextMenu position={menu.position} returnFocusTo={menuTriggerRef.current ?? undefined} onClose={() => setMenu(null)} items={[
       { label: t("编辑"), onClick: () => section === "passwords" ? void editPassword(menu.id, menuTriggerRef.current) : openContactEditor({ ...contacts.find(item => item.id === menu.id)! }, menuTriggerRef.current) },
-      { label: t("删除"), onClick: () => void perform(() => section === "passwords" ? desktop()!.browserPersonalData.removePassword({ id: menu.id }) : desktop()!.browserPersonalData.removeContact({ id: menu.id })) },
+      { label: t("删除"), onClick: () => section === "passwords" ? void deletePassword(menu.id) : confirmRemoveContact(menu.id, menuTriggerRef.current) },
     ]} />}
-    {passwordDraft && <PasswordEditor active={active} initial={passwordDraft} fallbackFocusRef={editorReturnFocusTargetRef} onClose={() => setPasswordDraft(null)} onSaved={() => { setPasswordDraft(null); setRevision(current => current + 1); }} />}
+    {passwordDetails && (
+      <PasswordDetailsDialog
+        active={active && !passwordDraft}
+        record={passwordDetails}
+        busy={busy}
+        fallbackFocusRef={editorReturnFocusTargetRef}
+        onClose={() => setPasswordDetails(null)}
+        onEdit={() => setPasswordDraft({ ...passwordDetails })}
+        onDelete={() => deletePassword(passwordDetails.id, { rethrowOnError: true })}
+      />
+    )}
+    {passwordDraft && (
+      <PasswordEditor
+        active={active}
+        initial={passwordDraft}
+        fallbackFocusRef={editorReturnFocusTargetRef}
+        onClose={() => setPasswordDraft(null)}
+        onSaved={saved => {
+          setPasswordDraft(null);
+          setPasswordDetails(current => (current && current.id === saved.id ? saved : current));
+          setRevision(current => current + 1);
+        }}
+      />
+    )}
     {contactDraft && <ContactEditor active={active} initial={contactDraft} fallbackFocusRef={editorReturnFocusTargetRef} onClose={() => setContactDraft(null)} onSaved={() => { setContactDraft(null); setRevision(current => current + 1); }} />}
+    {contactToDelete && (
+      <ContactRemoveConfirmDialog
+        active={active}
+        contact={contactToDelete}
+        fallbackFocusRef={editorReturnFocusTargetRef}
+        onClose={() => setContactToDelete(null)}
+        onDeleted={() => {
+          setContactToDelete(null);
+          setRevision(current => current + 1);
+        }}
+      />
+    )}
   </section>;
+}
+
+function PasswordDetailsDialog({
+  active,
+  record,
+  busy,
+  fallbackFocusRef,
+  onClose,
+  onEdit,
+  onDelete,
+}: {
+  active: boolean;
+  record: BrowserSavedPassword;
+  busy: boolean;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  onEdit: () => void;
+  onDelete: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const trap = useFocusTrap(active, fallbackFocusRef);
+  const [showPassword, setShowPassword] = useState(false);
+  const [noteExpanded, setNoteExpanded] = useState(false);
+  const [noteOverflows, setNoteOverflows] = useState(false);
+  const [error, setError] = useState("");
+  const noteValueRef = useRef<HTMLDivElement>(null);
+  const passwordInputId = useId();
+  const noteLabelId = useId();
+  const titleId = useId();
+  const noteText = record.note ?? "";
+  const isNoteEmpty = noteText.length === 0;
+
+  useEffect(() => {
+    if (!active) setShowPassword(false);
+  }, [active]);
+
+  useEffect(() => {
+    setShowPassword(false);
+    setNoteExpanded(false);
+    setError("");
+  }, [record.id]);
+
+  useLayoutEffect(() => {
+    if (!active || isNoteEmpty) {
+      setNoteOverflows(false);
+      return;
+    }
+    const el = noteValueRef.current;
+    const lineCount = noteText.split(/\r?\n/).length;
+    const domOverflows = Boolean(el && el.scrollHeight > el.clientHeight + 1);
+    setNoteOverflows(domOverflows || lineCount > 3 || noteText.length > 180);
+  }, [active, isNoteEmpty, noteExpanded, noteText]);
+
+  useEscapeKey(() => {
+    if (!busy) onClose();
+  }, active, trap);
+
+  if (!active) return null;
+  return createPortal(
+    <div className="settings-browser-import-backdrop" onClick={() => { if (!busy) onClose(); }}>
+      <div
+        ref={trap}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        className="settings-browser-import-dialog settings-browser-personal-dialog"
+        onClick={event => event.stopPropagation()}
+      >
+        <header>
+          <h2 id={titleId}>{t("密码详情")}</h2>
+          <button type="button" aria-label={t("关闭")} disabled={busy} onClick={onClose}><X size={18} /></button>
+        </header>
+        <div className="settings-browser-password-details-list">
+          <div className="settings-browser-personal-field">
+            <span className="settings-browser-password-detail-label">{t("网站")}</span>
+            <div className="settings-browser-password-detail-value">{record.origin}</div>
+          </div>
+          <div className="settings-browser-personal-field">
+            <span className="settings-browser-password-detail-label">{t("用户名")}</span>
+            <div className="settings-browser-password-detail-value" data-empty={record.username ? undefined : "true"}>
+              {record.username || t("无用户名")}
+            </div>
+          </div>
+          <div className="settings-browser-personal-field">
+            <label htmlFor={passwordInputId}>{t("密码")}</label>
+            <div className="settings-browser-password-input-wrap">
+              <input
+                id={passwordInputId}
+                type={showPassword ? "text" : "password"}
+                readOnly
+                value={record.password}
+              />
+              <button
+                type="button"
+                className="settings-browser-password-toggle"
+                aria-label={showPassword ? t("隐藏密码") : t("显示密码")}
+                title={showPassword ? t("隐藏密码") : t("显示密码")}
+                aria-pressed={showPassword}
+                onClick={() => setShowPassword(visible => !visible)}
+              >
+                {showPassword ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
+              </button>
+            </div>
+          </div>
+          <div className="settings-browser-personal-field">
+            <span id={noteLabelId} className="settings-browser-password-detail-label">{t("备注")}</span>
+            <div className="settings-browser-password-note-card">
+              <div
+                ref={noteValueRef}
+                role="textbox"
+                aria-readonly="true"
+                aria-multiline="true"
+                aria-labelledby={noteLabelId}
+                className="settings-browser-password-note-value"
+                data-empty={isNoteEmpty ? "true" : undefined}
+                data-clamped={!isNoteEmpty && !noteExpanded ? "true" : undefined}
+              >
+                <span>{isNoteEmpty ? t("未添加备注") : noteText}</span>
+              </div>
+              {!isNoteEmpty && !noteExpanded && noteOverflows && (
+                <button
+                  type="button"
+                  className="settings-browser-password-note-more"
+                  onClick={() => setNoteExpanded(true)}
+                >
+                  {t("显示更多")}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+        {error && <p role="alert">{error}</p>}
+        <footer>
+          <button type="button" disabled={busy} onClick={onEdit}>{t("编辑")}</button>
+          <button
+            type="button"
+            data-danger="true"
+            disabled={busy}
+            onClick={() => {
+              setError("");
+              void onDelete().catch(reason => {
+                setError(formatPersonalDataError(reason, t, { scope: "action" }).message);
+              });
+            }}
+          >
+            {t("删除")}
+          </button>
+          <button type="button" data-primary="true" disabled={busy} onClick={onClose}>{t("完成")}</button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function ContactRemoveConfirmDialog({
+  active,
+  contact,
+  fallbackFocusRef,
+  onClose,
+  onDeleted,
+}: {
+  active: boolean;
+  contact: BrowserContact;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+  onClose: () => void;
+  onDeleted: () => void;
+}) {
+  const { t } = useI18n();
+  const trap = useFocusTrap(active, fallbackFocusRef);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const titleId = useId();
+  const descriptionId = useId();
+
+  useEscapeKey(() => {
+    if (!busy) onClose();
+  }, active, trap);
+
+  if (!active) return null;
+  return createPortal(
+    <div className="settings-browser-import-backdrop" onClick={() => { if (!busy) onClose(); }}>
+      <div
+        ref={trap}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={descriptionId}
+        tabIndex={-1}
+        className="settings-browser-import-dialog settings-browser-personal-dialog"
+        onClick={event => event.stopPropagation()}
+      >
+        <header>
+          <h2 id={titleId}>{t("删除地址")}</h2>
+          <button type="button" aria-label={t("关闭")} disabled={busy} onClick={onClose}><X size={18} /></button>
+        </header>
+        <p id={descriptionId} className="settings-browser-personal-confirm-description">
+          {t("此地址将从此设备中删除。")}
+        </p>
+        {error && <p role="alert">{error}</p>}
+        <footer>
+          <button type="button" disabled={busy} onClick={onClose}>{t("取消")}</button>
+          <button
+            type="button"
+            data-danger="true"
+            disabled={busy}
+            onClick={() => {
+              if (busy) return;
+              setBusy(true);
+              setError("");
+              void desktop()!.browserPersonalData.removeContact({ id: contact.id })
+                .then(() => {
+                  onDeleted();
+                })
+                .catch(reason => {
+                  setError(formatPersonalDataError(reason, t, { scope: "action" }).message);
+                })
+                .finally(() => {
+                  setBusy(false);
+                });
+            }}
+          >
+            {t("删除")}
+          </button>
+        </footer>
+      </div>
+    </div>,
+    document.body,
+  );
 }
 
 function PersonalDataDialog({
@@ -341,21 +919,39 @@ function PersonalDataDialog({
   );
 }
 
-function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }: { active: boolean; initial: BrowserSavedPassword; fallbackFocusRef?: RefObject<HTMLElement | null>; onClose: () => void; onSaved: () => void }) {
+function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }: { active: boolean; initial: BrowserSavedPassword; fallbackFocusRef?: RefObject<HTMLElement | null>; onClose: () => void; onSaved: (saved: BrowserSavedPassword) => void }) {
   const { t } = useI18n();
-  const [draft, setDraft] = useState(initial);
+  const normalizedInitial = useMemo(() => normalizePasswordDraft(initial), [initial]);
+  const [draft, setDraft] = useState<BrowserSavedPassword>(() => normalizedInitial);
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [errorField, setErrorField] = useState<PersonalDataErrorField>(null);
   const [errorVersion, setErrorVersion] = useState(0);
   const errorId = useId();
+  const noteHintId = useId();
+  const passwordInputId = useId();
   const originRef = useRef<HTMLInputElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const noteRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!active) setShowPassword(false);
+  }, [active]);
 
   const clearError = () => {
     if (error) setError("");
     if (errorField) setErrorField(null);
   };
+
+  const noteText = draft.note ?? "";
+  const showNoteCounter = noteText.length >= PASSWORD_NOTE_WARNING_CHARACTER_COUNT;
+  const noteTooLong = noteText.length > PASSWORD_NOTE_MAX_CHARACTER_COUNT;
+  const hasChanges = !normalizedInitial.id
+    || draft.origin !== normalizedInitial.origin
+    || draft.username !== normalizedInitial.username
+    || draft.password !== normalizedInitial.password
+    || noteText !== (normalizedInitial.note ?? "");
 
   const save = async () => {
     if (busy) return;
@@ -372,13 +968,27 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
       setErrorVersion(version => version + 1);
       return;
     }
+    if (noteTooLong) {
+      setErrorField("note");
+      setError(t("备注不能超过 {max} 个字符。", { max: PASSWORD_NOTE_MAX_CHARACTER_COUNT }));
+      setErrorVersion(version => version + 1);
+      return;
+    }
 
+    const payload: BrowserSavedPassword = {
+      ...draft,
+      note: noteText,
+    };
     setBusy(true);
     setError("");
     setErrorField(null);
     try {
-      await desktop()!.browserPersonalData.savePassword(draft);
-      onSaved();
+      await desktop()!.browserPersonalData.savePassword(payload);
+      onSaved({
+        ...payload,
+        origin: normalizeSavedPasswordOrigin(payload.origin),
+        username: payload.username.trim(),
+      });
     } catch (reason) {
       const formatted = formatPersonalDataError(reason, t, {
         scope: "save",
@@ -393,7 +1003,13 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
     }
   };
 
-  const errorFieldRef = errorField === "password" ? passwordRef : errorField === "origin" ? originRef : undefined;
+  const errorFieldRef = errorField === "password"
+    ? passwordRef
+    : errorField === "note"
+      ? noteRef
+      : errorField === "origin"
+        ? originRef
+        : undefined;
 
   return (
     <PersonalDataDialog
@@ -405,7 +1021,7 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
       errorVersion={errorVersion}
       errorFieldRef={errorFieldRef}
       fallbackFocusRef={fallbackFocusRef}
-      canSave={Boolean(draft.origin.trim() && draft.password) && (!initial.id || JSON.stringify(draft) !== JSON.stringify(initial))}
+      canSave={Boolean(draft.origin.trim() && draft.password) && !noteTooLong && hasChanges}
       onClose={onClose}
       onSave={() => void save()}
     >
@@ -437,21 +1053,66 @@ function PasswordEditor({ active, initial, fallbackFocusRef, onClose, onSaved }:
           }}
         />
       </label>
+      <div className="settings-browser-personal-field">
+        <label htmlFor={passwordInputId}>{t("密码")}</label>
+        <div className="settings-browser-password-input-wrap">
+          <input
+            id={passwordInputId}
+            ref={passwordRef}
+            required
+            type={showPassword ? "text" : "password"}
+            autoComplete="new-password"
+            aria-invalid={errorField === "password" ? true : undefined}
+            aria-describedby={error && errorField === "password" ? errorId : undefined}
+            value={draft.password}
+            onChange={event => {
+              clearError();
+              setDraft(current => ({ ...current, password: event.target.value }));
+            }}
+          />
+          <button
+            type="button"
+            className="settings-browser-password-toggle"
+            aria-label={showPassword ? t("隐藏密码") : t("显示密码")}
+            title={showPassword ? t("隐藏密码") : t("显示密码")}
+            aria-pressed={showPassword}
+            onClick={() => setShowPassword(visible => !visible)}
+          >
+            {showPassword ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
+          </button>
+        </div>
+      </div>
       <label>
-        {t("密码")}
-        <input
-          ref={passwordRef}
-          required
-          type="password"
-          autoComplete="new-password"
-          aria-invalid={errorField === "password" ? true : undefined}
-          aria-describedby={error && errorField === "password" ? errorId : undefined}
-          value={draft.password}
+        {t("备注")}
+        <textarea
+          ref={noteRef}
+          rows={3}
+          value={noteText}
+          aria-invalid={noteTooLong || errorField === "note" ? true : undefined}
+          aria-describedby={[
+            showNoteCounter ? noteHintId : "",
+            error && errorField === "note" ? errorId : "",
+          ].filter(Boolean).join(" ") || undefined}
           onChange={event => {
             clearError();
-            setDraft(current => ({ ...current, password: event.target.value }));
+            setDraft(current => ({ ...current, note: event.target.value }));
           }}
         />
+        {showNoteCounter && (
+          <div
+            id={noteHintId}
+            className="settings-browser-password-note-footer"
+            data-invalid={noteTooLong ? "true" : undefined}
+            role={noteTooLong ? "alert" : undefined}
+          >
+            <span>
+              {noteTooLong
+                ? t("备注不能超过 {max} 个字符。", { max: PASSWORD_NOTE_MAX_CHARACTER_COUNT })
+                : t("备注最多支持 {max} 个字符。", { max: PASSWORD_NOTE_MAX_CHARACTER_COUNT })}
+            </span>
+            <span>{t("{count}/{max}", { count: noteText.length, max: PASSWORD_NOTE_MAX_CHARACTER_COUNT })}</span>
+          </div>
+        )}
       </label>
     </PersonalDataDialog>
   );

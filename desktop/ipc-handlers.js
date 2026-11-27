@@ -756,7 +756,7 @@ function registerIpcHandlers() {
   ipcMain.handle("minicode:browser:removeHistory", withMainSender("minicode:browser:removeHistory", (_event, ids) => ctx.browserHistory.remove(ids)));
   ipcMain.handle("minicode:browserProfileImport:list", withMainSender("minicode:browserProfileImport:list", () => ctx.browserProfileImport.listImportableBrowserProfiles()));
   ipcMain.handle("minicode:browserProfileImport:import", withMainSender("minicode:browserProfileImport:import", (_event, request) => ctx.browserProfileImport.importBrowserProfile(request)));
-  for (const method of ["listPasswords", "getPassword", "savePassword", "removePassword", "listContacts", "saveContact", "removeContact", "setAutofillSettings"]) {
+  for (const method of ["listPasswords", "getPassword", "savePassword", "removePassword", "undoRemovePassword", "listContacts", "saveContact", "removeContact", "setAutofillSettings"]) {
     const channel = `minicode:browserPersonalData:${method}`;
     ipcMain.handle(channel, withMainSender(channel, (_event, request) => ctx.browserPersonalData[method](request)));
   }

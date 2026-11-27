@@ -25,3 +25,20 @@ export const focusedEditContext = (): "composer" | "other" | null => {
     || active.closest('[contenteditable]:not([contenteditable="false"])') || active.matches("input,textarea,select"))) return null;
   return active.closest("[data-composer-input]") ? "composer" : "other";
 };
+
+const surfaceUndoHandlers: Array<() => boolean> = [];
+
+export const registerActiveSurfaceUndoHandler = (handler: () => boolean) => {
+  surfaceUndoHandlers.push(handler);
+  return () => {
+    const index = surfaceUndoHandlers.indexOf(handler);
+    if (index >= 0) surfaceUndoHandlers.splice(index, 1);
+  };
+};
+
+export const tryActiveSurfaceUndo = (): boolean => {
+  for (let index = surfaceUndoHandlers.length - 1; index >= 0; index -= 1) {
+    if (surfaceUndoHandlers[index]()) return true;
+  }
+  return false;
+};

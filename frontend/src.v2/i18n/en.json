@@ -2854,5 +2854,21 @@
   "terminal.status.pasteFailedWithError": "Failed to paste terminal text: {error}",
   "terminal.status.clearNotOwned": "Cannot clear terminal because this session no longer belongs to the current conversation.",
   "terminal.status.clearFailed": "Failed to clear terminal.",
-  "terminal.status.clearFailedWithError": "Failed to clear terminal: {error}"
+  "terminal.status.clearFailedWithError": "Failed to clear terminal: {error}",
+  "备注": "Note",
+  "未添加备注": "No note added",
+  "无用户名": "No username",
+  "密码详情": "Password details",
+  "显示密码": "Show password",
+  "隐藏密码": "Hide password",
+  "密码已删除": "Password deleted",
+  "撤销删除密码": "Undo password deletion",
+  "没有可撤销的已删除密码。": "There is no removed password to restore.",
+  "关闭通知": "Dismiss notification",
+  "删除地址": "Delete address",
+  "此地址将从此设备中删除。": "This address will be deleted from this device.",
+  "备注最多支持 {max} 个字符。": "Notes can be up to {max} characters.",
+  "备注不能超过 {max} 个字符。": "Notes must be {max} characters or fewer.",
+  "备注必须是文本。": "Password note must be text.",
+  "{count}/{max}": "{count}/{max}"
 }

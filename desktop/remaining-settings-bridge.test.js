@@ -61,16 +61,24 @@ test("settings preload reaches native ownership and isolated data consumers", as
     contextBridge: { exposeInMainWorld: (_key, value) => { runtime = value; } } }),
     process: { env: {}, argv: [], contextIsolated: true, platform: "win32", arch: "x64" }, window: {}, console,
   });
-  await runtime.desktop.browserPersonalData.savePassword({ origin: "https://fixture.test/login", username: "fixture-user", password: "fixture-password" });
+  await runtime.desktop.browserPersonalData.savePassword({ origin: "https://fixture.test/login", username: "fixture-user", password: "fixture-password", note: "Bridge multiline\nnote" });
   const listed = await runtime.desktop.browserPersonalData.listPasswords();
   assert.equal(listed.items[0].origin, "https://fixture.test");
   assert.equal("password" in listed.items[0], false);
+  assert.equal("note" in listed.items[0], false);
   const selected = await runtime.desktop.browserPersonalData.getPassword({ id: listed.items[0].id });
   assert.equal(selected.password, "fixture-password");
+  assert.equal(selected.note, "Bridge multiline\nnote");
   assert.equal(fs.readFileSync(path.join(directory, "personal.enc"), "utf8").includes("fixture-password"), false);
   assert.throws(() => handlers.get("minicode:browserPersonalData:getPassword")({ sender: contents, senderFrame: {} }, { id: listed.items[0].id }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
   await runtime.desktop.browserPersonalData.setAutofillSettings({ passwordAutofillEnabled: false });
   assert.equal((await runtime.desktop.browserPersonalData.listPasswords()).passwordAutofillEnabled, false);
+  const removal = await runtime.desktop.browserPersonalData.removePassword({ id: listed.items[0].id });
+  assert.equal((await runtime.desktop.browserPersonalData.listPasswords()).items.length, 0);
+  assert.throws(() => handlers.get("minicode:browserPersonalData:undoRemovePassword")({ sender: contents, senderFrame: {} }, { token: removal.undoToken }), { code: "ERR_UNTRUSTED_IPC_SENDER" });
+  const restored = await runtime.desktop.browserPersonalData.undoRemovePassword({ token: removal.undoToken });
+  assert.equal(restored.id, listed.items[0].id);
+  assert.equal((await runtime.desktop.browserPersonalData.getPassword({ id: listed.items[0].id })).note, "Bridge multiline\nnote");
   await runtime.desktop.browserPersonalData.removePassword({ id: listed.items[0].id });
   assert.equal((await runtime.desktop.browserPersonalData.listPasswords()).items.length, 0);
   assert.equal((await runtime.desktop.embeddedBrowser.listSitePermissions())[0].origin, "https://fixture.test");

@@ -5,7 +5,25 @@ const { randomUUID } = require("node:crypto");
 const { atomicWriteTextSync } = require("./utils");
 
 const CONTACT_FIELDS = ["fullName", "organization", "addressLine1", "addressLine2", "city", "region", "postalCode", "country", "email", "phone"];
+const CONTACT_SUMMARY_ORDER = ["fullName", "email", "addressLine1", "phone", "organization", "addressLine2", "city", "region", "postalCode", "country"];
+const PASSWORD_NOTE_MAX_LENGTH = 1000;
 const CONTACT_EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$/;
+
+function contactSummaryLabel(contact) {
+  if (!contact || typeof contact !== "object") return "";
+  for (const field of CONTACT_SUMMARY_ORDER) {
+    const value = typeof contact[field] === "string" ? contact[field].trim() : "";
+    if (value) return value;
+  }
+  return "";
+}
+
+function normalizePasswordNote(value, fallback = "") {
+  if (value === undefined) return fallback;
+  if (typeof value !== "string") throw new Error("Password note must be text.");
+  if (value.length > PASSWORD_NOTE_MAX_LENGTH) throw new Error("Password note must be 1000 characters or fewer.");
+  return value;
+}
 
 function passwordOrigin(value) {
   let parsed;
@@ -25,6 +43,7 @@ function passwordOrigin(value) {
 
 function createBrowserPersonalData({ filePath, safeStorage }) {
   let data;
+  const removedPasswords = [];
   const available = () => safeStorage.isEncryptionAvailable() && safeStorage.getSelectedStorageBackend?.() !== "basic_text";
   function load() {
     if (!available()) throw new Error("The operating system's secure storage is unavailable.");
@@ -57,19 +76,49 @@ function createBrowserPersonalData({ filePath, safeStorage }) {
     return { available: true, passwordAutofillEnabled: current.passwordAutofillEnabled, contactAutofillEnabled: current.contactAutofillEnabled,
       items: current.passwords.map(({ id, origin, username }) => ({ id, origin, username })) };
   }
-  function getPassword({ id }) { return { ...passwordById(id) }; }
+  function getPassword({ id }) {
+    const item = passwordById(id);
+    return { ...item, note: typeof item.note === "string" ? item.note : "" };
+  }
   function savePassword(raw) {
     if (typeof raw.origin !== "string" || typeof raw.username !== "string" || typeof raw.password !== "string" || !raw.password) throw new Error("Enter a website and password.");
     const current = load();
-    if (raw.id) passwordById(raw.id);
-    const record = { id: raw.id || randomUUID(), origin: passwordOrigin(raw.origin), username: raw.username.trim(), password: raw.password };
+    const existing = raw.id ? passwordById(raw.id) : null;
+    const note = normalizePasswordNote(raw.note, typeof existing?.note === "string" ? existing.note : "");
+    const record = { id: raw.id || randomUUID(), origin: passwordOrigin(raw.origin), username: raw.username.trim(), password: raw.password, note };
     if (current.passwords.some(item => item.id !== record.id && item.origin === record.origin && item.username === record.username)) throw new Error("A password for this website and username already exists.");
     commit({ ...current, passwords: [...current.passwords.filter(item => item.id !== record.id), record] });
   }
   function removePassword({ id }) {
-    passwordById(id);
+    const existing = passwordById(id);
     const current = load();
+    const removed = {
+      id: existing.id,
+      origin: existing.origin,
+      username: existing.username,
+      password: existing.password,
+      note: typeof existing.note === "string" ? existing.note : "",
+    };
     commit({ ...current, passwords: current.passwords.filter(item => item.id !== id) });
+    const undoToken = randomUUID();
+    removedPasswords.push({ token: undoToken, record: removed });
+    if (removedPasswords.length > 20) removedPasswords.shift();
+    return { id: removed.id, origin: removed.origin, username: removed.username, undoToken };
+  }
+  function undoRemovePassword(request = {}) {
+    const current = load();
+    const token = typeof request?.token === "string" && request.token ? request.token : "";
+    const index = token
+      ? removedPasswords.findIndex(entry => entry.token === token)
+      : removedPasswords.length - 1;
+    if (index < 0) throw new Error("There is no removed password to restore.");
+    const { record } = removedPasswords[index];
+    if (current.passwords.some(item => item.id === record.id || (item.origin === record.origin && item.username === record.username))) {
+      throw new Error("A password for this website and username already exists.");
+    }
+    commit({ ...current, passwords: [...current.passwords, { ...record }] });
+    removedPasswords.splice(index, 1);
+    return { id: record.id, origin: record.origin, username: record.username };
   }
   function listContacts() { return load().contacts.map(item => ({ ...item })); }
   function saveContact(raw) {
@@ -111,7 +160,7 @@ function createBrowserPersonalData({ filePath, safeStorage }) {
   }
   function contactChoices() {
     const current = load();
-    return current.contactAutofillEnabled ? current.contacts.map(({ id, fullName, email, addressLine1, phone }) => ({ id, label: fullName || email || addressLine1 || phone })) : [];
+    return current.contactAutofillEnabled ? current.contacts.map(contact => ({ id: contact.id, label: contactSummaryLabel(contact) })) : [];
   }
   function passwordForFill(id, origin) {
     const item = passwordById(id);
@@ -125,8 +174,8 @@ function createBrowserPersonalData({ filePath, safeStorage }) {
     if (!contact) throw new Error("The saved contact no longer exists.");
     return { ...contact };
   }
-  return { listPasswords, getPassword, savePassword, removePassword, listContacts, saveContact, removeContact, clearContacts, setAutofillSettings,
+  return { listPasswords, getPassword, savePassword, removePassword, undoRemovePassword, listContacts, saveContact, removeContact, clearContacts, setAutofillSettings,
     passwordsForOrigin, contactChoices, passwordForFill, contactForFill };
 }
 
-module.exports = { createBrowserPersonalData, passwordOrigin, CONTACT_FIELDS };
+module.exports = { createBrowserPersonalData, passwordOrigin, contactSummaryLabel, CONTACT_FIELDS, PASSWORD_NOTE_MAX_LENGTH };

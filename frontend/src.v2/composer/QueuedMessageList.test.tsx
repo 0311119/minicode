@@ -134,8 +134,8 @@ describe("QueuedMessageList", () => {
       "second request",
       "third request",
     ]);
+    expect(screen.getByLabelText("队列第 1 项")).toBeTruthy();
     expect(screen.getByLabelText("队列第 2 项")).toBeTruthy();
-    expect(screen.getByLabelText("队列第 3 项")).toBeTruthy();
 
     fireEvent.click(screen.getAllByText("引导")[1]);
     expect(sendClientCommand).toHaveBeenCalledWith({
@@ -146,7 +146,7 @@ describe("QueuedMessageList", () => {
       expected_turn_id: "turn-active",
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "删除排队消息 2" }));
+    fireEvent.click(screen.getByRole("button", { name: "删除排队消息 1" }));
     expect(sendClientCommand).toHaveBeenCalledWith({
       type: "user_message.queue.cancel",
       conversation_id: "conv-queue",
@@ -186,7 +186,7 @@ describe("QueuedMessageList", () => {
       const beforeMessages = useAppStore.getState().messages;
       const view = render(<QueuedMessageList />);
 
-      fireEvent.click(screen.getByRole("button", { name: "排队消息 2 的更多操作" }));
+      fireEvent.click(screen.getByRole("button", { name: "排队消息 1 的更多操作" }));
       expect(screen.getByRole("menuitem", { name: "关闭排队" })).toBeTruthy();
       fireEvent.click(screen.getByRole("menuitem", { name: "关闭排队" }));
       expect(screen.queryByRole("menu")).toBeNull();
@@ -197,17 +197,54 @@ describe("QueuedMessageList", () => {
       expect(useAppStore.getState().draft).toBe("keep composer draft");
 
       view.rerender(<LanguageProvider locale="en-US"><QueuedMessageList /></LanguageProvider>);
-      fireEvent.click(screen.getByRole("button", { name: "More actions for queued message 2" }));
+      fireEvent.click(screen.getByRole("button", { name: "More actions for queued message 1" }));
       expect(screen.getByRole("menuitem", { name: "Turn on queueing" })).toBeTruthy();
       fireEvent.click(screen.getByRole("menuitem", { name: "Turn on queueing" }));
       expect(useAppStore.getState().followUpBehavior).toBe("queue");
       expect(localStorage.getItem(LS.followUpBehavior)).toBe("queue");
 
-      fireEvent.click(screen.getByRole("button", { name: "More actions for queued message 2" }));
+      fireEvent.click(screen.getByRole("button", { name: "More actions for queued message 1" }));
       expect(screen.getByRole("menuitem", { name: "Turn off queueing" })).toBeTruthy();
     } finally {
       localStorage.removeItem(LS.followUpBehavior);
       act(() => { useAppStore.setState({ followUpBehavior: "queue" }); });
     }
+  });
+
+  it("uses 1-based fallback numbering without queuePosition and updates accessible numbers after reorder", () => {
+    useAppStore.setState(state => ({
+      draft: "preserve draft",
+      messages: state.messages.map(message =>
+        message.queueState === "queued" ? { ...message, queuePosition: undefined } : message,
+      ),
+    }));
+    render(<QueuedMessageList />);
+    expect(screen.getByRole("button", { name: "队列第 1 项" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "队列第 2 项" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "删除排队消息 1" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "删除排队消息 2" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "排队消息 1 的更多操作" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "排队消息 2 的更多操作" })).toBeTruthy();
+
+    // After reorder/removal, remaining item renumbers to 1 while retaining its message identity and draft.
+    act(() => {
+      useAppStore.setState({
+        messages: [
+          { id: "assistant-active", turnId: "turn-active", role: "assistant", content: "working", artifacts: [], timestamp: 1, isStreaming: true },
+          { id: "user-three", role: "user", content: "third request", artifacts: [], timestamp: 3, queueState: "queued", queuePosition: 1, queueMessageId: "assistant-three" },
+          { id: "assistant-three", role: "assistant", content: "", artifacts: [], timestamp: 3, queueState: "queued", queuePosition: 1, queueMessageId: "assistant-three" },
+        ],
+      });
+    });
+    expect(screen.getByRole("button", { name: "队列第 1 项" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "队列第 2 项" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "删除排队消息 1" }));
+    expect(sendClientCommand).toHaveBeenCalledWith({
+      type: "user_message.queue.cancel",
+      conversation_id: "conv-queue",
+      message_id: "assistant-three",
+      user_message_id: "user-three",
+    });
+    expect(useAppStore.getState().draft).toBe("preserve draft");
   });
 });

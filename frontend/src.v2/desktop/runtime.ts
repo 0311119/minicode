@@ -322,8 +322,9 @@ export interface EmbeddedBrowserSettings {
   permissions: string[];
 }
 
-export interface BrowserSavedPassword { id: string; origin: string; username: string; password: string }
-export type BrowserPasswordSummary = Omit<BrowserSavedPassword, "password">;
+export interface BrowserSavedPassword { id: string; origin: string; username: string; password: string; note?: string }
+export type BrowserPasswordSummary = Omit<BrowserSavedPassword, "password" | "note">;
+export interface BrowserPasswordRemovalReceipt { id: string; origin: string; username: string; undoToken: string }
 export interface BrowserPersonalDataState {
   available: boolean;
   passwordAutofillEnabled: boolean;
@@ -643,7 +644,8 @@ export interface MiniCodeDesktop {
     listPasswords(): Promise<BrowserPersonalDataState>;
     getPassword(request: { id: string }): Promise<BrowserSavedPassword>;
     savePassword(request: Omit<BrowserSavedPassword, "id"> & { id?: string }): Promise<void>;
-    removePassword(request: { id: string }): Promise<void>;
+    removePassword(request: { id: string }): Promise<BrowserPasswordRemovalReceipt | void>;
+    undoRemovePassword(request?: { token?: string }): Promise<BrowserPasswordSummary>;
     listContacts(): Promise<BrowserContact[]>;
     saveContact(request: Omit<BrowserContact, "id"> & { id?: string }): Promise<void>;
     removeContact(request: { id: string }): Promise<void>;

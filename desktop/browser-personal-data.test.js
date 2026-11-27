@@ -121,3 +121,102 @@ test("an unreadable encrypted store preserves the file and surfaces the error", 
   assert.throws(() => store.saveContact(contact));
   assert.equal(fs.readFileSync(filePath, "utf8"), corrupt);
 });
+
+test("password notes round-trip through encryption, enforce 1000-char limits, stay out of metadata, and migrate legacy records", t => {
+  const { store, filePath, reopen } = fixture(t);
+  const multiline = "First line  \nSecond line with trailing space   \n\nFourth line";
+  store.savePassword({ origin: "https://notes.test", username: "note-user", password: "note-password", note: multiline });
+  const summary = store.listPasswords();
+  assert.deepEqual(Object.keys(summary.items[0]).sort(), ["id", "origin", "username"]);
+  const disk = fs.readFileSync(filePath, "utf8");
+  assert.equal(disk.includes("First line"), false);
+  assert.equal(disk.includes("note-password"), false);
+
+  const id = summary.items[0].id;
+  assert.equal(reopen().getPassword({ id }).note, multiline);
+  assert.deepEqual(reopen().passwordForFill(id, "https://notes.test"), { username: "note-user", password: "note-password" });
+
+  // Omitting note from background password updates preserves an existing user note.
+  store.savePassword({ id, origin: "https://notes.test", username: "note-user", password: "rotated-password" });
+  assert.equal(reopen().getPassword({ id }).note, multiline);
+
+  // Max length 1000 succeeds; > 1000 and non-string reject without mutating storage.
+  const exact1000 = "x".repeat(1000);
+  store.savePassword({ id, origin: "https://notes.test", username: "note-user", password: "rotated-password", note: exact1000 });
+  assert.equal(reopen().getPassword({ id }).note, exact1000);
+  const beforeInvalid = fs.readFileSync(filePath, "utf8");
+  assert.throws(() => store.savePassword({ id, origin: "https://notes.test", username: "note-user", password: "rotated-password", note: "x".repeat(1001) }), /1000 characters or fewer/);
+  assert.throws(() => store.savePassword({ id, origin: "https://notes.test", username: "note-user", password: "rotated-password", note: 123 }), /must be text/);
+  assert.equal(fs.readFileSync(filePath, "utf8"), beforeInvalid);
+
+  // Clearing note to empty string persists, and legacy records without note default to "".
+  store.savePassword({ id, origin: "https://notes.test", username: "note-user", password: "rotated-password", note: "" });
+  assert.equal(reopen().getPassword({ id }).note, "");
+
+  store.savePassword({ origin: "https://legacy.test", username: "legacy-user", password: "legacy-password" });
+  const legacyId = store.listPasswords().items.find(item => item.origin === "https://legacy.test").id;
+  assert.equal(reopen().getPassword({ id: legacyId }).note, "");
+});
+
+test("removed passwords can be undone in memory without disk tombstones or bypassing unknown-ID save validation", t => {
+  const { store, filePath, reopen } = fixture(t);
+  store.savePassword({ origin: "https://one.test", username: "u1", password: "p1", note: "keep note 1" });
+  store.savePassword({ origin: "https://two.test", username: "u2", password: "p2", note: "keep note 2" });
+  const items = store.listPasswords().items;
+  const first = items.find(item => item.origin === "https://one.test");
+  const second = items.find(item => item.origin === "https://two.test");
+
+  const receipt1 = store.removePassword({ id: first.id });
+  assert.equal(receipt1.id, first.id);
+  assert.equal(typeof receipt1.undoToken, "string");
+  assert.equal("password" in receipt1, false);
+  assert.equal("note" in receipt1, false);
+  assert.equal(fs.readFileSync(filePath, "utf8").includes("undoToken"), false);
+
+  const receipt2 = store.removePassword({ id: second.id });
+  assert.equal(reopen().listPasswords().items.length, 0);
+  // savePassword still rejects unknown/deleted IDs directly.
+  assert.throws(() => store.savePassword({ id: first.id, origin: "https://one.test", username: "u1", password: "p1" }), /no longer exists/);
+
+  const restored1 = store.undoRemovePassword({ token: receipt1.undoToken });
+  assert.equal(restored1.id, first.id);
+  assert.equal(reopen().getPassword({ id: first.id }).password, "p1");
+  assert.equal(reopen().getPassword({ id: first.id }).note, "keep note 1");
+
+  const restored2 = store.undoRemovePassword({ token: receipt2.undoToken });
+  assert.equal(restored2.id, second.id);
+  assert.equal(reopen().getPassword({ id: second.id }).password, "p2");
+  assert.equal(reopen().getPassword({ id: second.id }).note, "keep note 2");
+
+  // Consumed stack throws cleanly on extra undo; duplicate identity blocks restore cleanly.
+  assert.throws(() => store.undoRemovePassword(), /no removed password to restore/);
+  const dupReceipt = store.removePassword({ id: first.id });
+  store.savePassword({ origin: "https://one.test", username: "u1", password: "new-password" });
+  assert.throws(() => store.undoRemovePassword({ token: dupReceipt.undoToken }), /already exists/);
+});
+
+test("contactChoices exposes non-empty recognizable labels for every single valid contact field", t => {
+  const singleFields = [
+    ["fullName", "Only Name"],
+    ["organization", "Only Org"],
+    ["addressLine1", "100 Street"],
+    ["addressLine2", "Suite 200"],
+    ["city", "Only City"],
+    ["region", "CA"],
+    ["postalCode", "94107"],
+    ["country", "US"],
+    ["email", "only@example.test"],
+    ["phone", "555-0100"],
+  ];
+  for (const [field, value] of singleFields) {
+    const { store, reopen } = fixture(t);
+    store.saveContact({
+      fullName: "", organization: "", addressLine1: "", addressLine2: "",
+      city: "", region: "", postalCode: "", country: "", email: "", phone: "",
+      [field]: value,
+    });
+    const choices = reopen().contactChoices();
+    assert.equal(choices.length, 1);
+    assert.equal(choices[0].label, value);
+  }
+});

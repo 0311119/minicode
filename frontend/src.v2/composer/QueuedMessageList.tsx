@@ -142,7 +142,7 @@ export const QueuedMessageList = ({ wide = false, minimal = false, ownerId }: { 
         const commentCount = message.contextRefs?.filter(ref => ref.kind === "diff_comment").length ?? 0;
         const commentLabel = commentCount === 1 ? tr("1 条评论") : tr("{count} 条评论", { count: commentCount });
         const label = message.content.trim() || attachmentNames.join(", ") || (commentCount ? commentLabel : "Attachment");
-        const displayNumber = (message.queuePosition ?? index + 1) + 1;
+        const displayNumber = message.queuePosition ?? index + 1;
         return (
           <SortableQueuedRow key={message.id} id={message.queueMessageId!}
             numberLabel={tr("队列第 {count} 项", { count: displayNumber })} dragLabel={tr("拖动以重新排序排队消息")}>

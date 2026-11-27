@@ -1,4 +1,5 @@
 /* @vitest-environment jsdom */
+import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { useRef } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -7,17 +8,53 @@ import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { LanguageProvider } from "../i18n";
 import { clearBrowserData } from "../lib/browser-data";
 import * as toast from "./ToastContainer";
+import { recordQueuedMessageUndo, resetQueuedMessageHistoryForTests, routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import type { BrowserContact, BrowserDataSummary, BrowserDataTimeRange, BrowserSavedPassword } from "../desktop/runtime";
 
 const { records, api, clearBrowsingDataMock, getBrowsingDataSummaryMock } = vi.hoisted(() => {
-  const records = { passwords: [] as BrowserSavedPassword[], contacts: [] as BrowserContact[], available: true, passwordAutofillEnabled: true, contactAutofillEnabled: true };
+  let undoSeq = 0;
+  const records = {
+    passwords: [] as BrowserSavedPassword[],
+    removedPasswords: [] as Array<{ token: string; record: BrowserSavedPassword }>,
+    contacts: [] as BrowserContact[],
+    available: true,
+    passwordAutofillEnabled: true,
+    contactAutofillEnabled: true,
+  };
   const listPasswords = vi.fn(async () => ({ available: records.available, passwordAutofillEnabled: records.passwordAutofillEnabled,
     contactAutofillEnabled: records.contactAutofillEnabled, items: records.passwords.map(({ id, origin, username }) => ({ id, origin, username })) }));
   const api = { listPasswords,
     listContacts: vi.fn(async () => records.contacts),
-    getPassword: vi.fn(async ({ id }: { id: string }) => ({ ...records.passwords.find(item => item.id === id)! })),
-    savePassword: vi.fn(async (item: BrowserSavedPassword) => { records.passwords = [...records.passwords.filter(saved => saved.id !== item.id), { ...item, id: item.id || "added" }]; }),
-    removePassword: vi.fn(async ({ id }: { id: string }) => { records.passwords = records.passwords.filter(item => item.id !== id); }),
+    getPassword: vi.fn(async ({ id }: { id: string }) => {
+      const found = records.passwords.find(item => item.id === id)!;
+      return { ...found, note: found.note ?? "" };
+    }),
+    savePassword: vi.fn(async (item: BrowserSavedPassword) => {
+      const existing = item.id ? records.passwords.find(saved => saved.id === item.id) : undefined;
+      const next: BrowserSavedPassword = {
+        ...item,
+        id: item.id || "added",
+        note: item.note ?? existing?.note ?? "",
+      };
+      records.passwords = [...records.passwords.filter(saved => saved.id !== next.id), next];
+    }),
+    removePassword: vi.fn(async ({ id }: { id: string }) => {
+      const found = records.passwords.find(item => item.id === id);
+      records.passwords = records.passwords.filter(item => item.id !== id);
+      if (!found) return undefined;
+      const undoToken = `undo-${++undoSeq}`;
+      records.removedPasswords.push({ token: undoToken, record: { ...found, note: found.note ?? "" } });
+      return { id: found.id, origin: found.origin, username: found.username, undoToken };
+    }),
+    undoRemovePassword: vi.fn(async (request?: { token?: string }) => {
+      const idx = request?.token
+        ? records.removedPasswords.findIndex(entry => entry.token === request.token)
+        : records.removedPasswords.length - 1;
+      if (idx < 0) throw new Error("There is no removed password to restore.");
+      const [{ record }] = records.removedPasswords.splice(idx, 1);
+      records.passwords = [...records.passwords, { ...record }];
+      return { id: record.id, origin: record.origin, username: record.username };
+    }),
     saveContact: vi.fn(async (item: BrowserContact) => { records.contacts = [...records.contacts.filter(saved => saved.id !== item.id), { ...item, id: item.id || "added" }]; }),
     removeContact: vi.fn(async ({ id }: { id: string }) => { records.contacts = records.contacts.filter(item => item.id !== id); }),
     setAutofillSettings: vi.fn(async (patch: { passwordAutofillEnabled?: boolean; contactAutofillEnabled?: boolean }) => { Object.assign(records, patch); return listPasswords(); }),
@@ -34,7 +71,7 @@ const { records, api, clearBrowsingDataMock, getBrowsingDataSummaryMock } = vi.h
 });
 vi.mock("../desktop/runtime", async (load) => ({
   ...await load<typeof import("../desktop/runtime")>(),
-  desktop: () => ({ browserPersonalData: api, embeddedBrowser: { clearBrowsingData: clearBrowsingDataMock, getBrowsingDataSummary: getBrowsingDataSummaryMock } }),
+  desktop: () => ({ preferences: sidebarWidthHost, browserPersonalData: api, embeddedBrowser: { clearBrowsingData: clearBrowsingDataMock, getBrowsingDataSummary: getBrowsingDataSummaryMock } }),
   embeddedBrowserClearBrowsingData: (...args: Parameters<typeof clearBrowsingDataMock>) => clearBrowsingDataMock(...args),
   embeddedBrowserGetBrowsingDataSummary: (...args: Parameters<typeof getBrowsingDataSummaryMock>) => getBrowsingDataSummaryMock(...args),
 }));
@@ -42,25 +79,39 @@ vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable:
 
 beforeEach(() => {
   vi.clearAllMocks();
-  records.passwords = []; records.contacts = [];
+  records.passwords = []; records.removedPasswords = []; records.contacts = [];
   records.available = true; records.passwordAutofillEnabled = true; records.contactAutofillEnabled = true;
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  resetQueuedMessageHistoryForTests();
+  vi.useRealTimers();
+});
 const breadcrumb = (current: string) => <nav>{current}</nav>;
 
-it("keeps passwords out of the list and fetches the secret only after the owner chooses Edit", async () => {
+it("keeps passwords out of the list and fetches the secret only after opening password details then editing", async () => {
   records.passwords = [{ id: "saved", origin: "https://example.test", username: "fixture-user", password: "fixture-secret" }];
   render(<BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />);
   const entry = await screen.findByRole("button", { name: "example.test fixture-user" });
   expect(api.getPassword).not.toHaveBeenCalled();
   expect(screen.queryByDisplayValue("fixture-secret")).toBeNull();
   fireEvent.click(entry);
-  const dialog = await screen.findByRole("dialog", { name: "编辑密码" });
+  const details = await screen.findByRole("dialog", { name: "密码详情" });
+  expect(api.getPassword).toHaveBeenCalledTimes(1);
   expect(api.getPassword).toHaveBeenCalledWith({ id: "saved" });
+  expect(details.querySelector('input[type="password"]')).toHaveProperty("value", "fixture-secret");
+  expect(within(details).getByText("未添加备注")).toBeTruthy();
+
+  fireEvent.click(within(details).getByRole("button", { name: "编辑", exact: true }));
+  const dialog = await screen.findByRole("dialog", { name: "编辑密码" });
+  expect(api.getPassword).toHaveBeenCalledTimes(1);
   expect(dialog.querySelector('input[type="password"]')).toHaveProperty("value", "fixture-secret");
   fireEvent.change(screen.getByLabelText("密码"), { target: { value: "updated-secret" } });
   fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
-  await waitFor(() => expect(api.savePassword).toHaveBeenCalledWith({ id: "saved", origin: "https://example.test", username: "fixture-user", password: "updated-secret" }));
+  await waitFor(() => expect(api.savePassword).toHaveBeenCalledWith({ id: "saved", origin: "https://example.test", username: "fixture-user", password: "updated-secret", note: "" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+  const refreshedDetails = await screen.findByRole("dialog", { name: "密码详情" });
+  fireEvent.click(within(refreshedDetails).getByRole("button", { name: "完成", exact: true }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
@@ -462,7 +513,7 @@ it("blocks malformed ContactEditor emails on add and edit without invoking IPC, 
   }
 });
 
-it("restores focus to the originating password row or menu trigger after async edit load, Escape, failure, or row removal", async () => {
+it("restores focus to the originating password row or menu trigger after async details/edit load, Escape, failure, or row removal", async () => {
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
   try {
     records.passwords = [
@@ -475,7 +526,7 @@ it("restores focus to the originating password row or menu trigger after async e
     const rowButton = await screen.findByRole("button", { name: "r59-zh.invalid r59-fixture" }) as HTMLButtonElement;
 
     // 1. Row click with async getPassword disables the row button (dropping browser focus to body);
-    // plain Escape must restore focus to the row button, never document.body.
+    // plain Escape from Password Details must restore focus to the row button, never document.body.
     api.getPassword.mockImplementationOnce(() => new Promise((resolve) => { resolveRead = resolve; }));
     rowButton.focus();
     fireEvent.click(rowButton);
@@ -486,15 +537,17 @@ it("restores focus to the originating password row or menu trigger after async e
     expect(document.activeElement).toBe(document.body);
 
     await act(async () => resolveRead(records.passwords[0]));
-    await screen.findByRole("dialog", { name: "编辑密码" });
+    await screen.findByRole("dialog", { name: "密码详情" });
 
     fireEvent.keyDown(document, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "密码详情" })).toBeNull());
     expect(document.activeElement).toBe(rowButton);
 
-    // 2. Edit -> real save failure -> Escape also returns focus to the row button.
+    // 2. Details -> Edit -> real save failure -> Escape returns to Details, then Escape returns to the row button.
     api.savePassword.mockRejectedValueOnce(new Error("EISDIR: illegal operation on a directory"));
     fireEvent.click(rowButton);
+    const detailsDialog = await screen.findByRole("dialog", { name: "密码详情" });
+    fireEvent.click(within(detailsDialog).getByRole("button", { name: "编辑", exact: true }));
     await screen.findByRole("dialog", { name: "编辑密码" });
     fireEvent.change(screen.getByLabelText("密码"), { target: { value: "updated-secret" } });
     fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
@@ -502,6 +555,9 @@ it("restores focus to the originating password row or menu trigger after async e
 
     fireEvent.keyDown(document, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+    await screen.findByRole("dialog", { name: "密码详情" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "密码详情" })).toBeNull());
     expect(document.activeElement).toBe(rowButton);
 
     // 3. Menu -> Edit -> Escape restores focus to the row's More actions trigger.
@@ -526,19 +582,405 @@ it("restores focus to the originating password row or menu trigger after async e
     await screen.findByRole("alert");
     expect(document.activeElement).toBe(rowButton);
 
-    // 5. If the edited row vanishes before close, focus falls back to the Add button instead of body.
+    // 5. If the inspected row vanishes before close, focus falls back to the Add button instead of body.
     fireEvent.click(rowButton);
-    await screen.findByRole("dialog", { name: "编辑密码" });
+    await screen.findByRole("dialog", { name: "密码详情" });
     records.passwords = [];
-    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
-    // Cancel instead since draft wasn't modified; trigger re-render with removed row by toggling Save button disabled state via remove before close
-    // Simulate row removal in DOM while dialog is open by filtering list via search box or direct DOM removal fallback
     const addButton = screen.getByRole("button", { name: "添加", exact: true });
     rowButton.disabled = true;
     fireEvent.keyDown(document, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "密码详情" })).toBeNull());
     expect(document.activeElement).toBe(addButton);
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("requires confirmation before deleting a contact in both locales, preserves focus/records on cancel or failure, and deletes only after confirm", async () => {
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
+  try {
+    records.contacts = [
+      { id: "c1", fullName: "Alpha Contact", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "", phone: "" },
+      { id: "c2", fullName: "Beta Contact", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "", phone: "" },
+    ];
+    const onSettingsEscape = vi.fn();
+    const Wrapper = ({ locale }: { locale: "zh-CN" | "en-US" }) => {
+      const pageRef = useRef<HTMLDivElement>(null);
+      useFocusTrap(true);
+      useEscapeKey(onSettingsEscape, true, pageRef);
+      return (
+        <LanguageProvider locale={locale}>
+          <div ref={pageRef} tabIndex={-1}>
+            <BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} />
+          </div>
+        </LanguageProvider>
+      );
+    };
+
+    const view = render(<Wrapper locale="zh-CN" />);
+    const alphaMenuTrigger = await screen.findByRole("button", { name: "联系信息操作：Alpha Contact" });
+    alphaMenuTrigger.focus();
+    fireEvent.click(alphaMenuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
+
+    const confirmDialog = await screen.findByRole("dialog", { name: "删除地址" });
+    expect(confirmDialog.textContent).toContain("此地址将从此设备中删除。");
+    expect(api.removeContact).not.toHaveBeenCalled();
+
+    // Cancel preserves contact and restores focus to menu trigger.
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除地址" })).toBeNull());
+    expect(api.removeContact).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(alphaMenuTrigger);
+    expect(records.contacts).toHaveLength(2);
+
+    // Escape closes only confirmation dialog without dismissing outer settings.
+    fireEvent.click(alphaMenuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
+    await screen.findByRole("dialog", { name: "删除地址" });
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除地址" })).toBeNull());
+    expect(onSettingsEscape).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(alphaMenuTrigger);
+    expect(api.removeContact).not.toHaveBeenCalled();
+
+    // Failed removeContact keeps dialog open with alert and retains record until explicit retry succeeds.
+    api.removeContact.mockRejectedValueOnce(new Error("EACCES: locked"));
+    fireEvent.click(alphaMenuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
+    const confirmForDelete = await screen.findByRole("dialog", { name: "删除地址" });
+    fireEvent.click(within(confirmForDelete).getByRole("button", { name: "删除", exact: true }));
+    expect((await within(confirmForDelete).findByRole("alert")).textContent).toContain("EACCES: locked");
+    expect(records.contacts).toHaveLength(2);
+
+    fireEvent.click(within(confirmForDelete).getByRole("button", { name: "删除", exact: true }));
+    await waitFor(() => expect(api.removeContact).toHaveBeenCalledWith({ id: "c1" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "删除地址" })).toBeNull());
+    expect(records.contacts.map(c => c.id)).toEqual(["c2"]);
+
+    // Verify English locale confirmation copy and deletion flow.
+    view.rerender(<Wrapper locale="en-US" />);
+    const betaMenuTrigger = await screen.findByRole("button", { name: "Contact info actions for Beta Contact" });
+    fireEvent.click(betaMenuTrigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    const enDialog = await screen.findByRole("dialog", { name: "Delete address" });
+    expect(enDialog.textContent).toContain("This address will be deleted from this device.");
+    expect(api.removeContact).toHaveBeenCalledTimes(2);
+    fireEvent.click(within(enDialog).getByRole("button", { name: "Delete", exact: true }));
+    await waitFor(() => expect(api.removeContact).toHaveBeenLastCalledWith({ id: "c2" }));
+    await waitFor(() => expect(records.contacts).toEqual([]));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("displays recognizable summaries and action aria-labels for all ten single-field contact variants in Chinese and English", async () => {
+  const empty = { fullName: "", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "", phone: "" };
+  const samples = [
+    { id: "f-org", field: "organization", value: "Acme Org" },
+    { id: "f-addr2", field: "addressLine2", value: "Floor 9" },
+    { id: "f-city", field: "city", value: "Hangzhou" },
+    { id: "f-region", field: "region", value: "Zhejiang" },
+    { id: "f-zip", field: "postalCode", value: "310000" },
+    { id: "f-country", field: "country", value: "CN" },
+    { id: "f-addr1", field: "addressLine1", value: "100 Main Rd" },
+    { id: "f-name", field: "fullName", value: "Lin Wei" },
+    { id: "f-email", field: "email", value: "lin@example.test" },
+    { id: "f-phone", field: "phone", value: "13800138000" },
+  ] as const;
+
+  records.contacts = samples.map(({ id, field, value }) => ({ ...empty, id, [field]: value }));
+  const view = render(<LanguageProvider locale="zh-CN"><BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} /></LanguageProvider>);
+
+  for (const { value } of samples) {
+    const actionBtn = await screen.findByRole("button", { name: `联系信息操作：${value}` });
+    expect(actionBtn).toBeTruthy();
+    const editBtn = actionBtn.previousElementSibling as HTMLButtonElement;
+    expect(editBtn.getAttribute("aria-label")).toContain(value);
+    expect(editBtn.textContent).toContain(value);
+  }
+
+  view.rerender(<LanguageProvider locale="en-US"><BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} /></LanguageProvider>);
+  for (const { value } of samples) {
+    expect(await screen.findByRole("button", { name: `Contact info actions for ${value}` })).toBeTruthy();
+  }
+});
+
+it("distinguishes initial storage load failures from OS secure-storage unavailability on both tabs and locales", async () => {
+  for (const section of ["passwords", "contacts"] as const) {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      api.listPasswords.mockRejectedValueOnce(new Error("error:1C800064:Provider routines::bad decrypt"));
+      const view = render(
+        <LanguageProvider locale={locale}>
+          <BrowserPersonalDataSettings section={section} active breadcrumb={breadcrumb} />
+        </LanguageProvider>,
+      );
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("bad decrypt");
+      expect(screen.queryByText("操作系统安全存储不可用，无法管理浏览器个人数据。")).toBeNull();
+      expect(screen.queryByText(/Operating system secure storage is unavailable/)).toBeNull();
+      expect(screen.queryByRole("button", { name: locale === "zh-CN" ? "添加" : "Add", exact: true })).toBeNull();
+
+      // When backend recovers and page re-activates, normal records load cleanly.
+      view.rerender(
+        <LanguageProvider locale={locale}>
+          <BrowserPersonalDataSettings section={section} active={false} breadcrumb={breadcrumb} />
+        </LanguageProvider>,
+      );
+      view.rerender(
+        <LanguageProvider locale={locale}>
+          <BrowserPersonalDataSettings section={section} active breadcrumb={breadcrumb} />
+        </LanguageProvider>,
+      );
+      expect(await screen.findByRole("button", { name: locale === "zh-CN" ? "添加" : "Add", exact: true })).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+      view.unmount();
+    }
+  }
+});
+
+it("supports multiline password notes in add/details/edit with 900/1000 counter limits and show-more expansion", async () => {
+  render(<LanguageProvider locale="zh-CN"><BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} /></LanguageProvider>);
+  fireEvent.click(await screen.findByRole("button", { name: "添加", exact: true }));
+  const addDialog = await screen.findByRole("dialog", { name: "添加密码" });
+
+  fireEvent.change(within(addDialog).getByLabelText("网站"), { target: { value: "https://notes.example" } });
+  fireEvent.change(within(addDialog).getByLabelText("用户名"), { target: { value: "alice" } });
+  fireEvent.change(within(addDialog).getByLabelText("密码"), { target: { value: "s3cr3t!" } });
+
+  const addNote = within(addDialog).getByLabelText("备注") as HTMLTextAreaElement;
+  fireEvent.change(addNote, { target: { value: "a".repeat(899) } });
+  expect(within(addDialog).queryByText("899/1000")).toBeNull();
+
+  fireEvent.change(addNote, { target: { value: "a".repeat(900) } });
+  expect(within(addDialog).getByText("900/1000")).toBeTruthy();
+  expect(within(addDialog).getByText("备注最多支持 1000 个字符。")).toBeTruthy();
+
+  fireEvent.change(addNote, { target: { value: "a".repeat(1001) } });
+  expect(within(addDialog).getByText("1001/1000")).toBeTruthy();
+  expect(within(addDialog).getByText("备注不能超过 1000 个字符。")).toBeTruthy();
+  expect(within(addDialog).getByRole("button", { name: "保存", exact: true })).toHaveProperty("disabled", true);
+
+  const multilineLong = "Line 1  \nLine 2\nLine 3\nLine 4";
+  fireEvent.change(addNote, { target: { value: multilineLong } });
+  const saveBtn = within(addDialog).getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+  expect(saveBtn.disabled).toBe(false);
+  fireEvent.click(saveBtn);
+
+  await waitFor(() => expect(api.savePassword).toHaveBeenCalledWith({
+    id: "",
+    origin: "https://notes.example",
+    username: "alice",
+    password: "s3cr3t!",
+    note: multilineLong,
+  }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加密码" })).toBeNull());
+
+  // Open Details -> read-only multiline note collapses with "显示更多", expands when clicked.
+  fireEvent.click(await screen.findByRole("button", { name: "notes.example alice" }));
+  const details = await screen.findByRole("dialog", { name: "密码详情" });
+  const noteBox = within(details).getByRole("textbox", { name: "备注" });
+  expect(noteBox.getAttribute("aria-readonly")).toBe("true");
+  expect(noteBox.textContent).toBe(multilineLong);
+  const showMoreBtn = within(details).getByRole("button", { name: "显示更多" });
+  fireEvent.click(showMoreBtn);
+  expect(within(details).queryByRole("button", { name: "显示更多" })).toBeNull();
+
+  // Edit username only -> existing note is preserved; then clear note explicitly -> persisted as "".
+  fireEvent.click(within(details).getByRole("button", { name: "编辑", exact: true }));
+  const editDialog = await screen.findByRole("dialog", { name: "编辑密码" });
+  expect((within(editDialog).getByLabelText("备注") as HTMLTextAreaElement).value).toBe(multilineLong);
+  fireEvent.change(within(editDialog).getByLabelText("用户名"), { target: { value: "alice-updated" } });
+  fireEvent.click(within(editDialog).getByRole("button", { name: "保存", exact: true }));
+  await waitFor(() => expect(api.savePassword).toHaveBeenLastCalledWith({
+    id: "added",
+    origin: "https://notes.example",
+    username: "alice-updated",
+    password: "s3cr3t!",
+    note: multilineLong,
+  }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+
+  const updatedDetails = await screen.findByRole("dialog", { name: "密码详情" });
+  fireEvent.click(within(updatedDetails).getByRole("button", { name: "编辑", exact: true }));
+  const clearEditDialog = await screen.findByRole("dialog", { name: "编辑密码" });
+  fireEvent.change(within(clearEditDialog).getByLabelText("备注"), { target: { value: "" } });
+  fireEvent.click(within(clearEditDialog).getByRole("button", { name: "保存", exact: true }));
+  await waitFor(() => expect(api.savePassword).toHaveBeenLastCalledWith({
+    id: "added",
+    origin: "https://notes.example",
+    username: "alice-updated",
+    password: "s3cr3t!",
+    note: "",
+  }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "编辑密码" })).toBeNull());
+  const emptyDetails = await screen.findByRole("dialog", { name: "密码详情" });
+  expect(within(emptyDetails).getByText("未添加备注")).toBeTruthy();
+});
+
+it("toggles password visibility in add, details, and edit dialogs without leaking state across hide/reopen or triggering extra IPC", async () => {
+  records.passwords = [{ id: "vis-1", origin: "https://vis.example", username: "u", password: "top-secret", note: "hint" }];
+  const view = render(<LanguageProvider locale="en-US"><BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} /></LanguageProvider>);
+
+  // Add dialog visibility toggle
+  fireEvent.click(await screen.findByRole("button", { name: "Add", exact: true }));
+  const addDialog = await screen.findByRole("dialog", { name: "Add password" });
+  const addPw = within(addDialog).getByLabelText("Password") as HTMLInputElement;
+  expect(addPw.type).toBe("password");
+  fireEvent.change(addPw, { target: { value: "typed-secret" } });
+  const addToggle = within(addDialog).getByRole("button", { name: "Show password" });
+  fireEvent.click(addToggle);
+  expect(addPw.type).toBe("text");
+  expect(addPw.value).toBe("typed-secret");
+  expect(within(addDialog).getByRole("button", { name: "Hide password" }).getAttribute("aria-pressed")).toBe("true");
+  expect(api.getPassword).not.toHaveBeenCalled();
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // Hiding settings page resets visibility back to masked when reopened.
+  view.rerender(<LanguageProvider locale="en-US"><BrowserPersonalDataSettings section="passwords" active={false} breadcrumb={breadcrumb} /></LanguageProvider>);
+  view.rerender(<LanguageProvider locale="en-US"><BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} /></LanguageProvider>);
+  const reopenedPw = within(await screen.findByRole("dialog", { name: "Add password" })).getByLabelText("Password") as HTMLInputElement;
+  expect(reopenedPw.type).toBe("password");
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Add password" })).getByRole("button", { name: "Cancel", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  // Details & Edit visibility toggles
+  fireEvent.click(await screen.findByRole("button", { name: "vis.example u" }));
+  const details = await screen.findByRole("dialog", { name: "Password details" });
+  const detailPw = within(details).getByLabelText("Password") as HTMLInputElement;
+  expect(detailPw.type).toBe("password");
+  fireEvent.click(within(details).getByRole("button", { name: "Show password" }));
+  expect(detailPw.type).toBe("text");
+  fireEvent.click(within(details).getByRole("button", { name: "Hide password" }));
+  expect(detailPw.type).toBe("password");
+
+  fireEvent.click(within(details).getByRole("button", { name: "Edit", exact: true }));
+  const editDialog = await screen.findByRole("dialog", { name: "Edit password" });
+  const editPw = within(editDialog).getByLabelText("Password") as HTMLInputElement;
+  expect(editPw.type).toBe("password");
+  fireEvent.click(within(editDialog).getByRole("button", { name: "Show password" }));
+  expect(editPw.type).toBe("text");
+  expect(editPw.value).toBe("top-secret");
+  expect(api.getPassword).toHaveBeenCalledTimes(1);
+});
+
+it("shows a 5000ms Undo toast on password deletion, restores via IPC, and routes non-editable Mod+Z without touching queue undo", async () => {
+  const queueUndo = vi.fn(async () => {});
+  recordQueuedMessageUndo({ ownerId: "conv-1", expiresAfterMs: 30000, undo: queueUndo, redo: async () => {} });
+
+  records.passwords = [
+    { id: "pw-1", origin: "https://undo.example", username: "bob", password: "secret-password", note: "remember" },
+  ];
+  render(<LanguageProvider locale="zh-CN"><BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} /></LanguageProvider>);
+  const menuBtn = await screen.findByRole("button", { name: "密码操作：https://undo.example" });
+
+  // Delete via ContextMenu -> toast shows with 5000ms duration and Undo restores via undoRemovePassword.
+  fireEvent.click(menuBtn);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
+  await screen.findByText("密码已删除");
+  expect(records.passwords).toEqual([]);
+
+  fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+  await waitFor(() => expect(api.undoRemovePassword).toHaveBeenCalledWith({ token: "undo-1" }));
+  await screen.findByRole("button", { name: "undo.example bob" });
+  expect(screen.queryByText("密码已删除")).toBeNull();
+  expect(queueUndo).not.toHaveBeenCalled();
+
+  // Delete from Details dialog, test non-editable Mod+Z vs input Mod+Z, and test 5000ms toast dismissal.
+  fireEvent.click(screen.getByRole("button", { name: "undo.example bob" }));
+  const details = await screen.findByRole("dialog", { name: "密码详情" });
+  fireEvent.click(within(details).getByRole("button", { name: "删除", exact: true }));
+  await screen.findByText("密码已删除");
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "密码详情" })).toBeNull());
+
+  // Pressing Mod+Z while search input is focused must NOT trigger password undo or queue undo.
+  const searchInput = screen.getByRole("textbox", { name: "搜索 密码管理器" });
+  searchInput.focus();
+  fireEvent.keyDown(searchInput, { key: "z", metaKey: true });
+  expect(api.undoRemovePassword).toHaveBeenCalledTimes(1);
+
+  // Transient undo failure surfaces alert without faking restore, then explicit retry succeeds.
+  api.undoRemovePassword.mockRejectedValueOnce(new Error("EIO: disk busy"));
+  fireEvent.click(screen.getByRole("button", { name: "撤销" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("EIO: disk busy");
+  expect(records.passwords).toEqual([]);
+
+  // Focusing a non-editable container and routing global Mod+Z / undo-app-action triggers password undo (NOT queue undo).
+  searchInput.blur();
+  (document.body as HTMLElement).focus();
+  expect(routeQueuedMessageHistory("undo")).toBe("handled");
+  await waitFor(() => expect(api.undoRemovePassword).toHaveBeenCalledTimes(3));
+  await screen.findByRole("button", { name: "undo.example bob" });
+  expect(queueUndo).not.toHaveBeenCalled();
+
+  // Delete once more and test keyboard Mod+Z dispatch as well as 5000ms toast dismissal.
+  fireEvent.click(screen.getByRole("button", { name: "密码操作：https://undo.example" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
+  await screen.findByText("密码已删除");
+  fireEvent.keyDown(document, { key: "z", metaKey: true });
+  await waitFor(() => expect(api.undoRemovePassword).toHaveBeenCalledTimes(4));
+  await screen.findByRole("button", { name: "undo.example bob" });
+  expect(queueUndo).not.toHaveBeenCalled();
+
+  // Verify 5000ms toast auto-dismiss timer cleanly.
+  fireEvent.click(screen.getByRole("button", { name: "密码操作：https://undo.example" }));
+  const menuDelete = await screen.findByRole("menuitem", { name: "删除" });
+  vi.useFakeTimers();
+  fireEvent.click(menuDelete);
+  await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+  expect(screen.getByText("密码已删除")).toBeTruthy();
+  act(() => { vi.advanceTimersByTime(4999); });
+  expect(screen.getByText("密码已删除")).toBeTruthy();
+  act(() => { vi.advanceTimersByTime(1); });
+  expect(screen.queryByText("密码已删除")).toBeNull();
+});
+
+it("moves focus to the first password result on Enter when matched and provides a search clear button", async () => {
+  records.passwords = [
+    { id: "p-alpha", origin: "https://alpha.example", username: "alpha-user", password: "p1" },
+    { id: "p-beta", origin: "https://beta.example", username: "beta-user", password: "p2" },
+  ];
+
+  const view = render(<LanguageProvider locale="zh-CN"><BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} /></LanguageProvider>);
+  const searchInput = await screen.findByRole("textbox", { name: "搜索 密码管理器" }) as HTMLInputElement;
+  expect(screen.queryByRole("button", { name: "清除搜索" })).toBeNull();
+
+  // Empty query Enter stays in search input.
+  searchInput.focus();
+  fireEvent.keyDown(searchInput, { key: "Enter" });
+  expect(document.activeElement).toBe(searchInput);
+
+  // Matching query shows clear button; composing Enter stays in search input; ordinary Enter focuses first match without getPassword.
+  fireEvent.change(searchInput, { target: { value: "beta" } });
+  const clearBtn = screen.getByRole("button", { name: "清除搜索" });
+  fireEvent.keyDown(searchInput, { key: "Enter", isComposing: true });
+  expect(document.activeElement).toBe(searchInput);
+  fireEvent.keyDown(searchInput, { key: "Enter", keyCode: 229 });
+  expect(document.activeElement).toBe(searchInput);
+
+  fireEvent.keyDown(searchInput, { key: "Enter" });
+  const betaRow = screen.getByRole("button", { name: "beta.example beta-user" });
+  expect(document.activeElement).toBe(betaRow);
+  expect(api.getPassword).not.toHaveBeenCalled();
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // Clicking clear button empties query, restores full list, focuses search input, and hides clear button.
+  fireEvent.click(clearBtn);
+  expect(searchInput.value).toBe("");
+  expect(document.activeElement).toBe(searchInput);
+  expect(screen.queryByRole("button", { name: "清除搜索" })).toBeNull();
+  expect(screen.getByRole("button", { name: "alpha.example alpha-user" })).toBeTruthy();
+
+  // English locale non-matching query still shows Clear search button and keeps focus on Enter.
+  view.rerender(<LanguageProvider locale="en-US"><BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} /></LanguageProvider>);
+  const enSearch = await screen.findByRole("textbox", { name: "Search Password manager" }) as HTMLInputElement;
+  fireEvent.change(enSearch, { target: { value: "no-such-site" } });
+  enSearch.focus();
+  fireEvent.keyDown(enSearch, { key: "Enter" });
+  expect(document.activeElement).toBe(enSearch);
+  const enClear = screen.getByRole("button", { name: "Clear search" });
+  fireEvent.click(enClear);
+  expect(enSearch.value).toBe("");
+  expect(document.activeElement).toBe(enSearch);
+  expect(screen.queryByRole("button", { name: "Clear search" })).toBeNull();
 });

@@ -2854,5 +2854,21 @@
   "terminal.status.pasteFailedWithError": "粘贴终端文本失败：{error}",
   "terminal.status.clearNotOwned": "无法清空终端，因为该会话已不属于当前对话。",
   "terminal.status.clearFailed": "清空终端失败。",
-  "terminal.status.clearFailedWithError": "清空终端失败：{error}"
+  "terminal.status.clearFailedWithError": "清空终端失败：{error}",
+  "备注": "备注",
+  "未添加备注": "未添加备注",
+  "无用户名": "无用户名",
+  "密码详情": "密码详情",
+  "显示密码": "显示密码",
+  "隐藏密码": "隐藏密码",
+  "密码已删除": "密码已删除",
+  "撤销删除密码": "撤销删除密码",
+  "没有可撤销的已删除密码。": "没有可撤销的已删除密码。",
+  "关闭通知": "关闭通知",
+  "删除地址": "删除地址",
+  "此地址将从此设备中删除。": "此地址将从此设备中删除。",
+  "备注最多支持 {max} 个字符。": "备注最多支持 {max} 个字符。",
+  "备注不能超过 {max} 个字符。": "备注不能超过 {max} 个字符。",
+  "备注必须是文本。": "备注必须是文本。",
+  "{count}/{max}": "{count}/{max}"
 }

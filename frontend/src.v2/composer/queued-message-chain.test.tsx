@@ -304,10 +304,10 @@ it("does not overwrite a retained retry receipt received while a queued edit is 
 
 it("exposes the source edit action and semantic drag handle through the existing numbered queue rows", async () => {
   render(<QueuedMessageList />);
-  fireEvent.click(screen.getByRole("button", { name: "排队消息 2 的更多操作" }));
+  fireEvent.click(screen.getByRole("button", { name: "排队消息 1 的更多操作" }));
   fireEvent.click(screen.getByRole("menuitem", { name: "编辑" }));
   await waitFor(() => expect(useAppStore.getState().draft).toBe(first.content));
-  expect(screen.getByRole("button", { name: "队列第 2 项" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "队列第 1 项" })).toBeTruthy();
 });
 
 it("global skillsChanged requests fresh catalogs for the selected owner without fabricating catalog contents", () => {
