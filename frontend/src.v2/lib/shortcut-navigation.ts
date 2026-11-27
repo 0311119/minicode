@@ -2,7 +2,26 @@ export type LinkClickModifiers = Pick<MouseEvent, "ctrlKey" | "metaKey" | "altKe
 export type ExternalBrowserLinkShortcut = "unassigned" | "primary" | "alt" | "primaryShift";
 export type PrimaryNumberShortcutTarget = "tabs" | "sidebar";
 
-export function matchesExternalBrowserClick(event: LinkClickModifiers, shortcut: ExternalBrowserLinkShortcut, mac = /Mac/i.test(navigator.platform)): boolean {
+const APPLE_PLATFORM_RE = /Mac|iPhone|iPad|iPod/i;
+
+export function isPrimaryModifierClick(
+  event: Pick<LinkClickModifiers, "ctrlKey" | "metaKey">,
+  mac = APPLE_PLATFORM_RE.test(navigator.platform),
+): boolean {
+  return mac ? event.metaKey : event.ctrlKey;
+}
+
+export function resolveWebLinkClickDisposition(
+  event: Pick<LinkClickModifiers, "ctrlKey" | "metaKey" | "shiftKey"> & { button?: number },
+  mac = APPLE_PLATFORM_RE.test(navigator.platform),
+): "new-tab" | "new-background-tab" | undefined {
+  if (isPrimaryModifierClick(event, mac) || event.button === 1) {
+    return event.shiftKey ? "new-tab" : "new-background-tab";
+  }
+  return undefined;
+}
+
+export function matchesExternalBrowserClick(event: LinkClickModifiers, shortcut: ExternalBrowserLinkShortcut, mac = APPLE_PLATFORM_RE.test(navigator.platform)): boolean {
   const primary = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
   if (shortcut === "alt") return event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
   if (shortcut === "primary" || shortcut === "primaryShift") return primary && !event.altKey && event.shiftKey === (shortcut === "primaryShift");

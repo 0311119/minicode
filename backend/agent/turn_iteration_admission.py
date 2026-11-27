@@ -270,6 +270,8 @@ class TurnIterationAdmission:
             turn_kernel=self.turn_kernel,
             run_id=self.run_record.run_id,
         )
+        for warning_event in self._instruction_warning_events():
+            yield warning_event
 
         # Admission examines the exact post-media, post-mailbox and post-hook request.
         compacted = False
@@ -293,6 +295,8 @@ class TurnIterationAdmission:
                 turn_kernel=self.turn_kernel,
                 run_id=self.run_record.run_id,
             )
+            for warning_event in self._instruction_warning_events():
+                yield warning_event
 
         if self.state.stopped_reason:
             if self.state.stopped_reason == "budget_exceeded":
@@ -332,6 +336,32 @@ class TurnIterationAdmission:
             messages=prepared_context.messages,
             prompt_cache_safe_params=prepared_context.prompt_cache_safe_params,
             iteration_id_value=current_iteration_id,
+        )
+
+    def _instruction_warning_events(self) -> tuple[AgentEvent, ...]:
+        take_warnings = getattr(self.context, "take_pending_instruction_warnings", None)
+        if not callable(take_warnings):
+            return ()
+        warnings = tuple(take_warnings() or ())
+        if not warnings:
+            return ()
+        conversation_id = str(
+            getattr(self.run_record, "conversation_id", "")
+            or self.metadata.get("conversation_id")
+            or ""
+        )
+        return tuple(
+            AgentEvent(
+                type="system_notice",
+                data={
+                    "conversation_id": conversation_id,
+                    "content": warning,
+                    "message": warning,
+                    "level": "warning",
+                    "data": {"kind": "project_instructions_budget_warning"},
+                },
+            )
+            for warning in warnings
         )
 
     @staticmethod

@@ -13,6 +13,9 @@ import { collectConversationResourceProvenance, type ConversationResourceItem } 
 import { applyTextScale, applyTheme } from "../../stores/shared-helpers";
 import { SourcesTab } from "./SourcesTab";
 import { McpSourceCallDetails } from "./sources/McpSourceCallDetails";
+import { __resetOpenWebInBrowserForTests, projectBrowserRequestEvent, subscribeBrowserRequests } from "../../chat/openWebInBrowser";
+import { readBrowserWorkbench } from "../../stores/browser-workbench";
+import * as toastModule from "../../overlays/ToastContainer";
 
 const wave = "UklGRjQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YRAAAAAAAOgDGPz0AQz++gAG/wAA";
 const call = (id: string, result?: McpToolResult, tool = "read"): ToolCallRecord => ({ id, name: `mcp__actual__${tool}`, args: { actual: id }, status: "success", startedAt: 1, durationMs: 1275,
@@ -22,10 +25,14 @@ const message = (id: string, records: ToolCallRecord[]): ChatMessage => ({ id, r
 const setSources = (messages: ChatMessage[]) => useAppStore.setState({ conversationMessages: { owner: messages } });
 
 beforeEach(() => {
+  localStorage.clear();
+  delete (window as { __MINICODE_RUNTIME__?: unknown }).__MINICODE_RUNTIME__;
+  __resetOpenWebInBrowserForTests();
   useAppStore.setState({ conversationId: "different-active-owner", conversations: [{ id: "owner", title: "Owner", updatedAt: "", executionCwd: "/captured" }],
-    messages: [], conversationMessages: {}, sideChats: {}, conversationHistoryPages: {}, isConnected: false, reducedMotion: true, resolvedTheme: "light", draft: "Unsaved draft" });
+    messages: [], conversationMessages: {}, sideChats: {}, conversationHistoryPages: {}, isConnected: false, reducedMotion: true, resolvedTheme: "light", draft: "Unsaved draft",
+    pendingConversationSwitchId: null, rightStackTab: "sources:owner", toasts: [] });
 });
-afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); document.body.style.overflow = ""; });
+afterEach(() => { localStorage.clear(); delete (window as { __MINICODE_RUNTIME__?: unknown }).__MINICODE_RUNTIME__; __resetOpenWebInBrowserForTests(); cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); document.body.style.overflow = ""; });
 
 describe("ordinary MCP Sources content and raw output", () => {
   it("owns a single result under one disclosure and displays genuine structured and nontext content", () => {
@@ -392,5 +399,99 @@ describe("Sources presentation through the production stylesheet chain", () => {
     }
     expect(screen.getByText("Actual query")).toBeTruthy();
     expect(container.querySelector('.mc-conversation-source-web-link[title="https://actual.test/report"]')).toBeTruthy();
+  });
+
+  it("FE-SOURCES-LINK-PRIMARY-DISPOSITION: preserves primary-modifier background and Shift+primary foreground disposition in SourcesTab details and web-search opened links", async () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    const browserNavigate = vi.fn(async (conversationId: string, targetId: string, url: string) => ({
+      id: targetId, conversationId, type: "page" as const, url, title: "Background", active: false, loading: false, canGoBack: false, canGoForward: false,
+    }));
+    const openExternal = vi.fn(async () => true);
+    (window as unknown as { __MINICODE_RUNTIME__: unknown }).__MINICODE_RUNTIME__ = {
+      desktop: {
+        platformInfo: { isDesktop: true, platform: "darwin", arch: "arm64" },
+        openExternal,
+        preferences: {
+          get: async () => ({ urlOpenTarget: "in-app-browser", localUrlOpenTarget: "in-app-browser", externalBrowserLinkShortcut: "unassigned" }),
+          set: async () => ({}),
+          onChanged: () => () => {},
+        },
+        embeddedBrowser: {
+          navigate: ({ id, url, conversationId }: { id: string; url: string; conversationId: string }) => browserNavigate(conversationId, id, url),
+          close: async () => true,
+        },
+      },
+    };
+
+    const events: string[] = [];
+    const unsubscribe = subscribeBrowserRequests((req) => {
+      events.push(req.kind === "background" ? `${req.kind}:${req.phase}` : req.kind);
+    });
+
+    try {
+      useAppStore.setState({
+        conversationId: "owner",
+        conversations: [{ id: "owner", title: "Owner", updatedAt: "", executionCwd: "/captured" }],
+        rightStackTab: "sources:owner",
+        pendingConversationSwitchId: null,
+        toasts: [],
+      });
+      projectBrowserRequestEvent({
+        id: "existing-tab", conversationId: "owner", type: "page", url: "https://existing.example/",
+        title: "Existing", active: true, loading: false, canGoBack: false, canGoForward: false,
+      });
+
+      const records: ToolCallRecord[] = [
+        { id: "search", name: "search_web", args: { query: "Actual query" }, status: "success", startedAt: 1, resultKind: "search", activityKind: "webSearch" },
+        { id: "fetch", name: "fetch_web", args: {}, status: "success", startedAt: 1, resultKind: "web", evidenceType: "fetched", sourceUrl: "https://actual.test/report" },
+      ];
+      const sourceMessages: ChatMessage[] = [
+        {
+          id: "provided-url",
+          role: "user",
+          content: "",
+          timestamp: 1,
+          contextRefs: [{ kind: "url", name: "provided.test/doc", path: "https://provided.test/doc" }],
+        },
+        message("web", records),
+      ];
+      useAppStore.setState({ messages: sourceMessages });
+      setSources(sourceMessages);
+      const { container } = render(<div id="root"><SourcesTab conversationId="owner" /></div>);
+
+      // 1. All-sources URL row (`ConversationResourceRow` with details) opens background tab without leaving sources:owner.
+      const sourceRowButton = container.querySelector<HTMLButtonElement>("button.mc-conversation-source-detail-heading")!;
+      expect(sourceRowButton.title).toBe("https://provided.test/doc");
+      fireEvent.click(sourceRowButton, { metaKey: true });
+      await waitFor(() => expect(browserNavigate).toHaveBeenCalledTimes(1));
+      expect(browserNavigate.mock.calls[0][0]).toBe("owner");
+      expect(browserNavigate.mock.calls[0][2]).toBe("https://provided.test/doc");
+      expect(useAppStore.getState().rightStackTab).toBe("sources:owner");
+      expect(readBrowserWorkbench("owner")?.activeId).toBe("existing-tab");
+
+      // 2. WebSearchDetails "打开了 1 个网页" opened-page link button also honors Cmd-click background vs Shift+Cmd-click foreground.
+      fireEvent.click(screen.getByRole("button", { name: "打开了 1 个网页" }));
+      const webLinkBtn = container.querySelector<HTMLButtonElement>(".mc-conversation-source-web-link")!;
+      fireEvent.click(webLinkBtn, { metaKey: true });
+      await waitFor(() => expect(browserNavigate).toHaveBeenCalledTimes(2));
+      expect(browserNavigate.mock.calls[1][2]).toBe("https://actual.test/report");
+      expect(readBrowserWorkbench("owner")?.tabs).toHaveLength(3);
+      expect(readBrowserWorkbench("owner")?.activeId).toBe("existing-tab");
+      expect(useAppStore.getState().rightStackTab).toBe("sources:owner");
+
+      fireEvent.click(webLinkBtn, { metaKey: true, shiftKey: true });
+      await waitFor(() => expect(events).toContain("open"));
+      expect(useAppStore.getState().rightStackTab).toBe("browser");
+      expect(openExternal).not.toHaveBeenCalled();
+
+      // 3. Switching active owner away rejects click on stale owner's SourcesTab item without mutating new owner.
+      const pushToastSpy = vi.spyOn(toastModule, "pushToast");
+      useAppStore.setState({ conversationId: "other-owner" });
+      fireEvent.click(webLinkBtn, { metaKey: true });
+      await waitFor(() => expect(pushToastSpy).toHaveBeenCalledWith(expect.stringContaining("会话已切换"), "error"));
+      expect(browserNavigate).toHaveBeenCalledTimes(2);
+    } finally {
+      unsubscribe();
+    }
   });
 });

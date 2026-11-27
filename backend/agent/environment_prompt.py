@@ -15,12 +15,17 @@ from backend.workspace.executor_service import not_found
 
 logger = logging.getLogger(__name__)
 MAX_CONCURRENT_ANCESTOR_PROBES = 256
+PROJECT_DOC_BUDGET_GUIDANCE = (
+    "Trim your project instructions to fit the budget. "
+    "If you need to keep them all, increase `project_doc_max_bytes`."
+)
 
 
 @dataclass(frozen=True)
 class EnvironmentProjectInstructions:
     text: str
     directory: str | None = None
+    warnings: tuple[str, ...] = ()
 
 ENVIRONMENTS_INSTRUCTIONS = """<environments_instructions>
 ## Execution environments
@@ -120,11 +125,19 @@ def render_environment_context(snapshot, *, current_date: str, timezone: str, sh
 async def load_environment_project_instructions(snapshot, *, project_root_markers=None,
         fallback_filenames=(), max_bytes=32 * 1024) -> EnvironmentProjectInstructions:
     """agents_md.rs: ready environments, override-first discovery, shared budget."""
+    if max_bytes <= 0:
+        return EnvironmentProjectInstructions("")
     remaining = max_bytes
     documents = []
+    warnings: list[str] = []
     markers = (".git",) if project_root_markers is None else project_root_markers
     for environment in snapshot.turn_environments():
         if remaining == 0:
+            warnings.append(
+                f"The {max_bytes}-byte project instruction budget was exhausted before checking "
+                f"environment `{environment.selection.environment_id}` or any later environments. "
+                f"{PROJECT_DOC_BUDGET_GUIDANCE}"
+            )
             break
         environment_remaining = remaining
         scope = environment.permission_scope
@@ -182,6 +195,11 @@ async def load_environment_project_instructions(snapshot, *, project_root_marker
             entries = []
             for path in paths:
                 if environment_remaining == 0:
+                    warnings.append(
+                        f"Skipped project instructions in environment `{environment.selection.environment_id}` "
+                        f"starting at `{path.native}` because the {max_bytes}-byte budget was exhausted. "
+                        f"{PROJECT_DOC_BUDGET_GUIDANCE}"
+                    )
                     break
                 try:
                     data = await filesystem.read_file(path.uri, sandbox=sandbox)
@@ -189,7 +207,20 @@ async def load_environment_project_instructions(snapshot, *, project_root_marker
                     if not_found(error):
                         continue
                     raise
-                data = data[:environment_remaining]
+                size = len(data)
+                if size > environment_remaining:
+                    data = data[:environment_remaining]
+                    warnings.append(
+                        f"Loaded only {environment_remaining} of {size} bytes from `{path.native}` "
+                        f"in environment `{environment.selection.environment_id}` under the "
+                        f"{max_bytes}-byte project instruction budget. {PROJECT_DOC_BUDGET_GUIDANCE}"
+                    )
+                    logger.warning(
+                        "project doc exceeds remaining budget; truncating %s to %d of %d bytes",
+                        path.native,
+                        environment_remaining,
+                        size,
+                    )
                 text = data.decode("utf-8", errors="replace")
                 if text.strip():
                     entries.append(text)
@@ -201,9 +232,17 @@ async def load_environment_project_instructions(snapshot, *, project_root_marker
             if sandbox is not None:
                 raise
             logger.error("error trying to find AGENTS.md docs in environment `%s`: %s", environment.selection.environment_id, error)
+    warning_tuple = tuple(warnings)
     if len(documents) < 2:
-        return EnvironmentProjectInstructions(documents[0][2], documents[0][1]) if documents else EnvironmentProjectInstructions("")
-    return EnvironmentProjectInstructions("\n\n".join(f"for `{identity}` with root {cwd}\n\n{text}" for identity, cwd, text in documents))
+        return (
+            EnvironmentProjectInstructions(documents[0][2], documents[0][1], warnings=warning_tuple)
+            if documents
+            else EnvironmentProjectInstructions("", warnings=warning_tuple)
+        )
+    return EnvironmentProjectInstructions(
+        "\n\n".join(f"for `{identity}` with root {cwd}\n\n{text}" for identity, cwd, text in documents),
+        warnings=warning_tuple,
+    )
 
 
 async def build_environment_git_status(context) -> str:

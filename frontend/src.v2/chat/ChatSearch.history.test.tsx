@@ -3,19 +3,47 @@ import { createRef } from "react";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatSearch } from "./ChatSearch";
-import { MessageList } from "./MessageList";
+import { MessageList, type MessageListHandle } from "./MessageList";
 import { useAppStore } from "../stores";
 import type { ChatMessage } from "../stores/types";
 import { ExecCell } from "./cells/ExecCell";
 import { CollaborationCell } from "./cells/CollaborationCell";
 import { TranscriptSearchContext } from "./TranscriptSearchContext";
+import { releaseConversationReadingState } from "./transcriptReadingState";
 import * as historyPagination from "./historyPagination";
 
 // Keep windowing/projection/search real; isolate the presentational renderer.
-vi.mock("./components/ChatTurn", () => ({ ChatTurn: ({ turn }: { turn: {
-  id: string; userCell?: { content: string }; finalAnswerCell?: { markdownSource: string };
-  activeCell?: { partialMarkdown: string };
-} }) => <article data-turn={turn.id}>{turn.userCell?.content}{turn.finalAnswerCell?.markdownSource}{turn.activeCell?.partialMarkdown}</article> }));
+vi.mock("./components/ChatTurn", async () => {
+  const { useTranscriptSearch } = await import("./TranscriptSearchContext");
+  return {
+    ChatTurn: ({ turn }: {
+      turn: {
+        id: string;
+        userCell?: { content: string };
+        committedCells?: Array<{ kind?: string; id?: string; error?: string }>;
+        finalAnswerCell?: { markdownSource: string };
+        activeCell?: { partialMarkdown: string };
+      };
+    }) => {
+      const searching = useTranscriptSearch();
+      return (
+        <article data-turn={turn.id} data-message-id={turn.id}>
+          {turn.userCell?.content}
+          {turn.committedCells?.map((cell) =>
+            cell.kind === "collaboration" && cell.error ? (
+              <details key={cell.id} className="collaboration-delegated-error" open={searching}>
+                <summary>process</summary>
+                {cell.error}
+              </details>
+            ) : null,
+          )}
+          {turn.finalAnswerCell?.markdownSource}
+          {turn.activeCell?.partialMarkdown}
+        </article>
+      );
+    },
+  };
+});
 
 const initial = useAppStore.getState();
 const pair = (index: number): ChatMessage[] => [
@@ -25,6 +53,8 @@ const pair = (index: number): ChatMessage[] => [
     blocks: [{ type: "text", itemId: `answer-${index}`, source: "model_final", status: "completed", isStreaming: false, content: index === 0 ? "historic-exact-needle" : `answer ${index}` }] },
 ];
 beforeEach(() => {
+  releaseConversationReadingState("A");
+  releaseConversationReadingState("B");
   useAppStore.setState({ ...initial, reducedMotion: true, messages: Array.from({ length: 60 }, (_, index) => pair(index)).flat(),
     conversationId: "A", conversations: [{ id: "A", title: "search owner", updatedAt: "2026-09-30" }],
     isStreaming: false, conversationHistoryPages: {}, turnDiffs: {}, workingDirectory: "" }, true);
@@ -95,15 +125,40 @@ describe("loaded transcript search", () => {
     fireEvent.click(view.getByRole("button", { name: "载入更早历史继续搜索" }));
     expect(load).toHaveBeenCalledWith("A");
   });
-  it("mounts all loaded turns during search and returns to windowing when closed", async () => {
-    const view = render(surface(true));
+  it("mounts all loaded turns during search and restores virtualization while keeping the active match turn on close", async () => {
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset?.testid === "message-list-scroll" ? 800 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset?.testid === "message-list-scroll" ? 600 : this.hasAttribute("data-index") ? 220 : 0;
+    });
+    const containerRef = createRef<HTMLDivElement>();
+    const listRef = createRef<MessageListHandle>();
+    const renderHarness = (searchActive: boolean) => (
+      <>
+        <ChatSearch
+          containerRef={containerRef}
+          onClose={() => { listRef.current?.captureSearchCloseAnchor(); }}
+        />
+        <main ref={containerRef}>
+          <MessageList ref={listRef} searchActive={searchActive} />
+        </main>
+      </>
+    );
+    const view = render(renderHarness(true));
     expect(document.querySelector('[data-turn="assistant-0"]')).not.toBeNull();
+    expect(document.querySelector('[data-turn="assistant-25"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="virtual-turn-list"]')).toBeNull();
     fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "historic-exact-needle" } });
     await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
     expect(activeSearchMarks().map((m) => m.textContent).join("")).toBe("historic-exact-needle");
-    view.rerender(surface(false));
-    expect(document.querySelector('[data-turn="assistant-0"]')).toBeNull();
+
+    act(() => listRef.current?.captureSearchCloseAnchor());
+    view.rerender(renderHarness(false));
+
+    expect(document.querySelector('[data-testid="virtual-turn-list"]')).not.toBeNull();
+    expect(document.querySelector('[data-turn="assistant-0"]')).not.toBeNull();
+    expect(document.querySelector('[data-turn="assistant-25"]')).toBeNull();
     expect(view.queryByRole("button", { name: /显示更早的消息/ })).toBeNull();
   });
 
@@ -338,6 +393,233 @@ describe("loaded transcript search", () => {
       </TranscriptSearchContext.Provider>,
     );
     expect(view.container.querySelector<HTMLDetailsElement>(".collaboration-delegated-error")?.open).toBe(false);
+  });
+
+  it("FE-CHAT-FIND-CLOSE-READING-POSITION: keeps earliest-turn, collapsed-process, and recent-turn viewport anchor on Escape/close across long/short turns without full-mounting permanently", async () => {
+    // Prepare 45 turns (90 messages) with non-uniform long/short turn heights (440/220/620px),
+    // a collapsed process <details> block at turn 2 (outside the 40-turn recent window),
+    // and an unsent draft to reproduce both out-of-window earliest hits and in-window clamp jumps.
+    const richMessages: ChatMessage[] = Array.from({ length: 45 }, (_, index) => {
+      const text = index === 0
+        ? "HISTORY_TARGET_00 earliest answer"
+        : index === 44
+          ? "RECENT_TARGET_44 latest answer"
+          : `answer body ${index}`;
+      return [
+        { id: `u-${index}`, role: "user" as const, content: `question ${index}`, artifacts: [], timestamp: index + 1 },
+        {
+          id: `a-${index}`,
+          role: "assistant" as const,
+          content: text,
+          artifacts: [],
+          timestamp: index + 1,
+          terminalStatus: "completed" as const,
+          isStreaming: false,
+          blocks: [
+            ...(index === 2
+              ? [{
+                  type: "tool_call" as const,
+                  record: {
+                    id: "spawn-2",
+                    name: "spawn_agent",
+                    args: { name: "worker-2" },
+                    status: "failed" as const,
+                    startedAt: 2,
+                    finishedAt: 3,
+                    outputPreview: "COLLAPSED_PROCESS_NEEDLE",
+                    delegations: [{ agent_id: "sub-2", name: "worker-2", started_at: 2, status: "failed" as const }],
+                  },
+                }]
+              : []),
+            { type: "text" as const, itemId: `ans-${index}`, source: "model_final" as const, status: "completed" as const, isStreaming: false, content: text },
+          ],
+        },
+      ];
+    }).flat();
+
+    useAppStore.setState({
+      messages: richMessages,
+      conversationId: "A",
+      conversations: [
+        { id: "A", title: "History 45", updatedAt: "2026-11-27" },
+        { id: "B", title: "Other owner", updatedAt: "2026-11-27" },
+      ],
+      conversationMessages: { B: pair(0) },
+      draft: "UNSENT_CHAT_FIND_HISTORY",
+    });
+
+    const viewportHeight = 600;
+    const turnHeight = (turnIndex: number) => (turnIndex === 44 ? 220 : turnIndex % 3 === 0 ? 440 : turnIndex % 3 === 1 ? 220 : 620);
+    const turnTopOffset = (turnIndex: number) => {
+      let top = 0;
+      for (let i = 0; i < turnIndex; i += 1) top += turnHeight(i) + 10;
+      return top;
+    };
+    const turnIndexFromId = (turnId: string | undefined) => {
+      const idx = Number((turnId ?? "").replace(/^[au]-/, ""));
+      return Number.isFinite(idx) ? idx : 0;
+    };
+    let scrollElRef: HTMLElement | null = null;
+    const totalRenderedHeight = () => {
+      if (!scrollElRef) return 0;
+      const virtualEl = scrollElRef.querySelector<HTMLElement>('[data-testid="virtual-turn-list"]');
+      const turnsInDom = Array.from(scrollElRef.querySelectorAll<HTMLElement>("[data-turn-id]"));
+      if (virtualEl) {
+        const lastVirtual = turnsInDom.find((el) => el.parentElement === virtualEl);
+        const recentHeight = turnsInDom
+          .filter((el) => el.parentElement !== virtualEl)
+          .reduce((sum, el) => sum + turnHeight(turnIndexFromId(el.dataset.turnId)) + 10, 0);
+        const virtualHeight = Number.parseFloat(virtualEl.style.height || "0") || 0;
+        if (lastVirtual || recentHeight > 0) return Math.max(virtualHeight + recentHeight, viewportHeight);
+      }
+      const domHeight = turnsInDom.reduce((sum, el) => sum + turnHeight(turnIndexFromId(el.dataset.turnId)) + 10, 0);
+      return Math.max(domHeight, viewportHeight);
+    };
+
+    const nativeClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const nativeScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset?.testid === "message-list-scroll" ? 800 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === "message-list-scroll") return viewportHeight;
+      if (this.hasAttribute("data-turn-id")) return turnHeight(turnIndexFromId(this.dataset.turnId));
+      return 0;
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).dataset?.testid === "message-list-scroll") return viewportHeight;
+        return nativeClientHeight?.get ? nativeClientHeight.get.call(this) : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).dataset?.testid === "message-list-scroll") return totalRenderedHeight();
+        return nativeScrollHeight?.get ? nativeScrollHeight.get.call(this) : 0;
+      },
+    });
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === "message-list-scroll") {
+        return { left: 0, top: 0, right: 800, bottom: viewportHeight, width: 800, height: viewportHeight, x: 0, y: 0, toJSON() {} } as DOMRect;
+      }
+      const scrollTop = scrollElRef?.scrollTop ?? 0;
+      const turnHost = this.closest<HTMLElement>("[data-turn-id]");
+      if (turnHost) {
+        const idx = turnIndexFromId(turnHost.dataset.turnId);
+        const height = turnHeight(idx);
+        const top = turnTopOffset(idx) - scrollTop;
+        if (this === turnHost || this.hasAttribute("data-message-id")) {
+          return { left: 0, top, right: 800, bottom: top + height, width: 800, height, x: 0, y: top, toJSON() {} } as DOMRect;
+        }
+        if (this.matches?.("mark[data-search-match]")) {
+          const markTop = top + 120;
+          return { left: 20, top: markTop, right: 200, bottom: markTop + 20, width: 180, height: 20, x: 20, y: markTop, toJSON() {} } as DOMRect;
+        }
+      }
+      return { left: 0, top: 0, right: 800, bottom: 20, width: 800, height: 20, x: 0, y: 0, toJSON() {} } as DOMRect;
+    });
+
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement) {
+      if (!scrollElRef) return;
+      const rect = this.getBoundingClientRect();
+      scrollElRef.scrollTop = Math.max(0, scrollElRef.scrollTop + rect.top - 180);
+    });
+
+    try {
+      const containerRef = createRef<HTMLDivElement>();
+      const listRef = createRef<MessageListHandle>();
+      const state = { open: true };
+      const Harness = ({ open }: { open: boolean }) => {
+        const close = () => {
+          listRef.current?.captureSearchCloseAnchor();
+          state.open = false;
+          view.rerender(<Harness open={false} />);
+        };
+        return (
+          <>
+            {open && <ChatSearch containerRef={containerRef} onClose={close} />}
+            <main ref={containerRef}>
+              <TranscriptSearchContext.Provider value={open}>
+                <MessageList ref={listRef} searchActive={open} />
+              </TranscriptSearchContext.Provider>
+            </main>
+          </>
+        );
+      };
+      const view = render(<Harness open />);
+      scrollElRef = view.getByTestId("message-list-scroll");
+
+      // 1) Earliest turn (outside 40-turn recent window): search & close via Escape.
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_00" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preEarliestTop = document.querySelector<HTMLElement>('[data-turn-id="a-0"]')!.getBoundingClientRect().top;
+
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+
+      // Virtual list is restored (mid turns aren't permanently mounted), while a-0 remains visible near its reading position.
+      expect(document.querySelector('[data-testid="virtual-turn-list"]')).not.toBeNull();
+      expect(document.querySelector('[data-turn-id="a-20"]')).toBeNull();
+      const postEarliestTurn = document.querySelector<HTMLElement>('[data-turn-id="a-0"]');
+      expect(postEarliestTurn).not.toBeNull();
+      expect(Math.abs(postEarliestTurn!.getBoundingClientRect().top - preEarliestTop)).toBeLessThanOrEqual(2);
+      expect(useAppStore.getState().messages).toHaveLength(90);
+      expect(useAppStore.getState().draft).toBe("UNSENT_CHAT_FIND_HISTORY");
+
+      // 2) Collapsed process <details> hit outside recent 40-turn window (a-2, 620px tall): reveals during search, restores collapse on close, keeps a-2 anchored.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "COLLAPSED_PROCESS_NEEDLE" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preCollapsedDetails = document.querySelector<HTMLDetailsElement>('[data-turn-id="a-2"] .collaboration-delegated-error');
+      expect(preCollapsedDetails?.open).toBe(true);
+      const preCollapsedTop = document.querySelector<HTMLElement>('[data-turn-id="a-2"]')!.getBoundingClientRect().top;
+
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      const postCollapsedTurn = document.querySelector<HTMLElement>('[data-turn-id="a-2"]');
+      expect(postCollapsedTurn).not.toBeNull();
+      expect(document.querySelector('[data-turn-id="a-20"]')).toBeNull();
+      expect(postCollapsedTurn!.querySelector<HTMLDetailsElement>(".collaboration-delegated-error")?.open).toBe(false);
+      expect(Math.abs(postCollapsedTurn!.getBoundingClientRect().top - preCollapsedTop)).toBeLessThanOrEqual(2);
+
+      // 3) Reopen and search recent turn (a-44 near bottom): close via Close button -> stays at a-44 & resumes near-bottom follow for incoming reply.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "RECENT_TARGET_44" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preRecentTop = document.querySelector<HTMLElement>('[data-turn-id="a-44"]')!.getBoundingClientRect().top;
+      expect(scrollElRef.scrollTop).toBeGreaterThan(15_000);
+
+      fireEvent.click(view.getByRole("button", { name: "关闭搜索" }));
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+
+      const postRecentTurn = document.querySelector<HTMLElement>('[data-turn-id="a-44"]');
+      expect(postRecentTurn).not.toBeNull();
+      expect(Math.abs(postRecentTurn!.getBoundingClientRect().top - preRecentTop)).toBeLessThanOrEqual(2);
+      expect(scrollElRef.scrollTop).toBeGreaterThan(15_000);
+      expect(useAppStore.getState().messages).toHaveLength(90);
+      expect(useAppStore.getState().draft).toBe("UNSENT_CHAT_FIND_HISTORY");
+
+      // 4) User wheel scroll after close works freely, new incoming user turn follows bottom, and switching owner drops A's anchor.
+      fireEvent.wheel(scrollElRef, { deltaY: -120 });
+      act(() => {
+        useAppStore.setState({
+          messages: [...richMessages, { id: "u-45", role: "user", content: "follow-up after find", artifacts: [], timestamp: 99 }],
+        });
+      });
+      await waitFor(() => expect(document.querySelector('[data-turn-id="u-45"]')).not.toBeNull());
+
+      act(() => {
+        useAppStore.setState({ conversationId: "B", messages: pair(0) });
+      });
+      expect(document.querySelector('[data-turn-id="a-0"]')).toBeNull();
+      expect(useAppStore.getState().draft).toBe("UNSENT_CHAT_FIND_HISTORY");
+    } finally {
+      if (nativeClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", nativeClientHeight);
+      if (nativeScrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", nativeScrollHeight);
+    }
   });
 
 });

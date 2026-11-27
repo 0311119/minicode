@@ -1,17 +1,39 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { ConversationResourceRow } from "./ConversationResourceRow";
+import { ConversationResourcesSection } from "./ConversationResourcesSection";
 import { collectConversationResourceProvenance, type ConversationResourceItem } from "./conversationSources";
+import { __resetOpenWebInBrowserForTests, projectBrowserRequestEvent, subscribeBrowserRequests } from "./openWebInBrowser";
+import { readBrowserWorkbench } from "../stores/browser-workbench";
 import { useMcpAppSurfaces } from "./mcp-apps/app-surfaces";
 import * as preview from "./openAttachmentPreview";
+import * as toastModule from "../overlays/ToastContainer";
 
 beforeEach(() => {
+  localStorage.clear();
+  delete (window as { __MINICODE_RUNTIME__?: unknown }).__MINICODE_RUNTIME__;
+  __resetOpenWebInBrowserForTests();
   useMcpAppSurfaces.setState({ entries: [] });
-  useAppStore.setState({ conversationId: "different-active", conversations: [], workingDirectory: "/different", isConnected: false, resolvedTheme: "light", rightStackTab: "tasks" });
+  useAppStore.setState({
+    conversationId: "different-active",
+    conversations: [],
+    workingDirectory: "/different",
+    isConnected: false,
+    resolvedTheme: "light",
+    rightStackTab: "tasks",
+    pendingConversationSwitchId: null,
+    toasts: [],
+  });
 });
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => {
+  localStorage.clear();
+  delete (window as { __MINICODE_RUNTIME__?: unknown }).__MINICODE_RUNTIME__;
+  __resetOpenWebInBrowserForTests();
+  cleanup();
+  vi.restoreAllMocks();
+});
 
 describe("resource row ownership and actual targets", () => {
   it("keeps captured file roots and exact selection ranges after a workspace switch", () => {
@@ -66,5 +88,116 @@ describe("resource row ownership and actual targets", () => {
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector(".brand-icon")?.getAttribute("data-brand")).toBe("generic");
     expect(container.querySelector("svg")).toBeTruthy();
+  });
+
+  it.each([
+    { platform: "MacIntel", mod: { metaKey: true, ctrlKey: false } },
+    { platform: "Win32", mod: { metaKey: false, ctrlKey: true } },
+  ])("FE-SOURCES-LINK-PRIMARY-DISPOSITION ($platform): opens summary URL source in background on primary click and foreground on Shift+primary", async ({ platform, mod }) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    const openExternal = vi.fn(async () => true);
+    const browserNavigate = vi.fn(async (conversationId: string, targetId: string, url: string) => ({
+      id: targetId, conversationId, type: "page" as const, url, title: "Background", active: false, loading: false, canGoBack: false, canGoForward: false,
+    }));
+    let externalBrowserLinkShortcut: "unassigned" | "primary" = "unassigned";
+    let urlOpenTarget: "in-app-browser" | "external-browser" = "in-app-browser";
+    (window as unknown as { __MINICODE_RUNTIME__: unknown }).__MINICODE_RUNTIME__ = {
+      desktop: {
+        platformInfo: { isDesktop: true, platform: platform === "MacIntel" ? "darwin" : "win32", arch: "arm64" },
+        openExternal,
+        preferences: {
+          get: async () => ({ urlOpenTarget, localUrlOpenTarget: "in-app-browser", externalBrowserLinkShortcut }),
+          set: async () => ({}),
+          onChanged: () => () => {},
+        },
+        embeddedBrowser: {
+          navigate: ({ id, url, conversationId }: { id: string; url: string; conversationId: string }) => browserNavigate(conversationId, id, url),
+          close: async () => true,
+        },
+      },
+    };
+
+    const requests: string[] = [];
+    const unsubscribe = subscribeBrowserRequests((request) => {
+      requests.push(request.kind === "background" ? `${request.kind}:${request.phase}` : request.kind);
+    });
+
+    try {
+      useAppStore.setState({
+        conversationId: "owner",
+        conversations: [{ id: "owner", title: "Owner", updatedAt: "", executionCwd: "/captured" }],
+        rightStackTab: "tasks",
+        pendingConversationSwitchId: null,
+      });
+      projectBrowserRequestEvent({
+        id: "existing-1", conversationId: "owner", type: "page", url: "https://existing.test/", title: "Existing",
+        active: true, loading: false, canGoBack: false, canGoForward: false,
+      });
+
+      const urlItem: ConversationResourceItem = {
+        id: "url:https://source.example/docs",
+        label: "source.example/docs",
+        kind: "url",
+        source: "web",
+        url: "https://source.example/docs",
+        detail: "https://source.example/docs",
+        activities: ["provided"],
+        messageId: "m1",
+        conversationId: "owner",
+        references: [{ messageId: "m1" }],
+      };
+
+      render(<ConversationResourcesSection section="sources" items={[urlItem]} conversationId="owner" />);
+      const button = screen.getByRole("button", { name: "打开来源：source.example/docs" });
+
+      // 1. Primary modifier click -> new background tab; active tab & rightStackTab remain unchanged.
+      fireEvent.click(button, mod);
+      await waitFor(() => expect(browserNavigate).toHaveBeenCalledTimes(1));
+      expect(browserNavigate.mock.calls[0][0]).toBe("owner");
+      expect(browserNavigate.mock.calls[0][2]).toBe("https://source.example/docs");
+      expect(useAppStore.getState().rightStackTab).toBe("tasks");
+      expect(readBrowserWorkbench("owner")?.activeId).toBe("existing-1");
+      expect(readBrowserWorkbench("owner")?.tabs).toHaveLength(2);
+      expect(requests).not.toContain("open");
+
+      // 2. Repeating primary click on the same URL creates a second independent background target.
+      fireEvent.click(button, mod);
+      await waitFor(() => expect(browserNavigate).toHaveBeenCalledTimes(2));
+      expect(readBrowserWorkbench("owner")?.tabs).toHaveLength(3);
+
+      // 3. Shift + Primary -> new foreground tab and switches right panel to browser.
+      fireEvent.click(button, { ...mod, shiftKey: true });
+      await waitFor(() => expect(requests).toContain("open"));
+      expect(useAppStore.getState().rightStackTab).toBe("browser");
+
+      // 4. Right auxiliary click must not trigger navigation; middle click (button: 1) opens background tab.
+      fireEvent(button, new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 2 }));
+      await waitFor(() => expect(browserNavigate).toHaveBeenCalledTimes(2));
+      fireEvent(button, new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 }));
+      await waitFor(() => expect(browserNavigate).toHaveBeenCalledTimes(3));
+
+      // 5. Ordinary click follows urlOpenTarget (in-app vs external).
+      urlOpenTarget = "external-browser";
+      fireEvent.click(button);
+      await waitFor(() => expect(openExternal).toHaveBeenCalledWith("https://source.example/docs"));
+
+      // 6. Configured external shortcut precedes background tab open.
+      externalBrowserLinkShortcut = "primary";
+      urlOpenTarget = "in-app-browser";
+      openExternal.mockClear();
+      fireEvent.click(button, mod);
+      await waitFor(() => expect(openExternal).toHaveBeenCalledWith("https://source.example/docs"));
+      expect(browserNavigate).toHaveBeenCalledTimes(3);
+
+      // 7. Pending conversation switch fence blocks stale open.
+      const pushToastSpy = vi.spyOn(toastModule, "pushToast");
+      externalBrowserLinkShortcut = "unassigned";
+      useAppStore.setState({ pendingConversationSwitchId: "next-conv" });
+      fireEvent.click(button, mod);
+      await waitFor(() => expect(pushToastSpy).toHaveBeenCalledWith(expect.stringContaining("会话已切换"), "error"));
+      expect(browserNavigate).toHaveBeenCalledTimes(3);
+    } finally {
+      unsubscribe();
+    }
   });
 });

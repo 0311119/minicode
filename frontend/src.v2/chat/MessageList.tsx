@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { forwardRef, lazy, Suspense, useCallback, useDeferredValue, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
 import { useAppStore } from "../stores";
 import { programmaticScrollBehavior } from "../stores/shared-helpers";
@@ -52,7 +52,63 @@ const ESTIMATED_TURN_HEIGHT = 220;
 const ESTIMATED_TURN_GAP = 8;
 const INITIAL_VIRTUAL_VIEWPORT_HEIGHT = 800;
 const EMPTY_TURN_INDEXES: number[] = [];
-const estimateTurnHeight = () => ESTIMATED_TURN_HEIGHT;
+
+export interface MessageListHandle {
+  captureSearchCloseAnchor: () => void;
+}
+
+type SearchCloseAnchor = {
+  conversationId: string | null;
+  turnId: string;
+  messageId: string | null;
+  viewportOffset: number;
+  offsetWithinTurn: number;
+  offsetWithinMessage: number;
+  needsAllHistory: boolean;
+  fromActiveMatch: boolean;
+};
+
+function findActiveSearchMark(root: HTMLElement | null): HTMLElement | null {
+  if (!root) return null;
+  const direct = root.querySelector<HTMLElement>("mark[data-search-match][data-active]");
+  if (direct) return direct;
+  const queue: Element[] = [root];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    if (current.shadowRoot) {
+      const shadowMatch = current.shadowRoot.querySelector<HTMLElement>("mark[data-search-match][data-active]");
+      if (shadowMatch) return shadowMatch;
+      for (const child of current.shadowRoot.children) queue.push(child);
+    }
+    for (const child of current.children) queue.push(child);
+  }
+  return null;
+}
+
+function findContainingTurnAndMessage(node: Node | null, stopAt: HTMLElement): {
+  turnElement: HTMLElement | null;
+  messageElement: HTMLElement | null;
+} {
+  let cursor: Node | null = node;
+  let messageElement: HTMLElement | null = null;
+  let turnElement: HTMLElement | null = null;
+  while (cursor && cursor !== stopAt) {
+    if (cursor instanceof HTMLElement) {
+      if (!messageElement && cursor.dataset.messageId) messageElement = cursor;
+      if (!turnElement && cursor.dataset.turnId) {
+        turnElement = cursor;
+        break;
+      }
+    }
+    if (cursor.parentNode) {
+      cursor = cursor.parentNode;
+    } else {
+      const root = cursor.getRootNode();
+      cursor = root instanceof ShadowRoot ? root.host : null;
+    }
+  }
+  return { turnElement, messageElement };
+}
 
 function rangeIntersectsTurnElement(range: Range, element: HTMLElement): boolean {
   if (range.collapsed) return false;
@@ -100,7 +156,8 @@ function mergeVirtualIndexes(baseIndexes: number[], extraIndexes: number[], coun
   return Array.from(merged).sort((a, b) => a - b);
 }
 
-export const MessageList = ({ searchActive = false, previewConversationId }: { searchActive?: boolean; previewConversationId?: string } = {}) => {
+export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolean; previewConversationId?: string }>(
+  function MessageList({ searchActive = false, previewConversationId } = {}, forwardedRef) {
   const { t: tr } = useI18n();
   const messages = useAppStore((s) => previewConversationId ? s.conversationMessages[previewConversationId] ?? EMPTY_MESSAGES : s.messages);
   const retainedDraftInputs = useAppStore(useShallow(state => previewConversationId ? [] : visibleRetainedComposerInputs(state)));
@@ -282,6 +339,35 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   const recentTurns = shouldVirtualize ? turns.slice(-MAX_TURNS_WITHOUT_VIRTUALIZATION) : turns;
   const latestTimelineMessagesRef = useRef(timelineMessages);
   latestTimelineMessagesRef.current = timelineMessages;
+  const searchActiveRef = useRef(searchActive);
+  searchActiveRef.current = searchActive;
+  const measuredTurnHeightsRef = useRef<Map<string, number>>(new Map());
+  const turnsRef = useRef<ChatTurnState[]>([]);
+  turnsRef.current = turns;
+  const historicalTurnsRef = useRef<ChatTurnState[]>([]);
+  historicalTurnsRef.current = historicalTurns;
+  const estimateHistoricalTurnHeight = useCallback((index: number) => {
+    const turn = historicalTurnsRef.current[index];
+    return (turn && measuredTurnHeightsRef.current.get(turn.id)) ?? ESTIMATED_TURN_HEIGHT;
+  }, []);
+  const liveSearchAnchorRef = useRef<SearchCloseAnchor | null>(null);
+  const [pendingSearchAnchor, setPendingSearchAnchor] = useState<SearchCloseAnchor | null>(null);
+  const pendingSearchAnchorRef = useRef<SearchCloseAnchor | null>(null);
+  pendingSearchAnchorRef.current = pendingSearchAnchor;
+  const userScrolledSinceMatchRef = useRef(false);
+  const lastSeenActiveMarkRef = useRef<HTMLElement | null>(null);
+  const prevSearchActiveRef = useRef(searchActive);
+  const measuredCloseAnchorRef = useRef<SearchCloseAnchor | null>(null);
+  const searchAlignRafRef = useRef<number | null>(null);
+  const cancelSearchAnchorAlignment = useCallback(() => {
+    if (searchAlignRafRef.current !== null) {
+      cancelAnimationFrame(searchAlignRafRef.current);
+      searchAlignRafRef.current = null;
+    }
+    measuredCloseAnchorRef.current = null;
+    pendingSearchAnchorRef.current = null;
+    setPendingSearchAnchor((current) => (current === null ? current : null));
+  }, []);
   let navigationUserSignature = "";
   if (shouldShowMessages) {
     for (const message of timelineMessages) {
@@ -308,12 +394,17 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     if (pendingConversationSwitchId || activeConversationDraftId || revealTarget?.conversationId !== conversationId) {
       startedReveal.current = null;
     }
+    cancelSearchAnchorAlignment();
+    liveSearchAnchorRef.current = null;
+    lastSeenActiveMarkRef.current = null;
+    userScrolledSinceMatchRef.current = false;
+    measuredTurnHeightsRef.current.clear();
     setRetainedSelection((current) => (
       current.conversationId === conversationId && current.turnIds.length === 0
         ? current
         : { conversationId, turnIds: [] }
     ));
-  }, [conversationId, pendingConversationSwitchId, activeConversationDraftId]);
+  }, [cancelSearchAnchorAlignment, conversationId, pendingConversationSwitchId, activeConversationDraftId]);
   useEffect(() => {
     if (
       !revealTarget
@@ -441,18 +532,28 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   }, [conversationId, previewConversationId]);
 
   const retainedHistoricalIndexes = useMemo(() => {
-    if (!shouldVirtualize || retainedSelection.conversationId !== conversationId || retainedSelection.turnIds.length === 0) {
-      return EMPTY_TURN_INDEXES;
-    }
-    const retainedSet = new Set(retainedSelection.turnIds);
-    const indexes: number[] = [];
+    if (!shouldVirtualize) return EMPTY_TURN_INDEXES;
+    const retainedSet = retainedSelection.conversationId === conversationId && retainedSelection.turnIds.length > 0
+      ? new Set(retainedSelection.turnIds)
+      : null;
+    const anchorTurnId = pendingSearchAnchor && pendingSearchAnchor.conversationId === conversationId
+      ? pendingSearchAnchor.turnId
+      : null;
+    if (!retainedSet && !anchorTurnId) return EMPTY_TURN_INDEXES;
+    const indexes = new Set<number>();
     for (let index = 0; index < historicalTurns.length; index += 1) {
-      if (retainedSet.has(historicalTurns[index].id)) {
-        indexes.push(index);
+      const turnId = historicalTurns[index].id;
+      if (retainedSet?.has(turnId)) {
+        indexes.add(index);
+      }
+      if (anchorTurnId && turnId === anchorTurnId) {
+        for (let neighbor = Math.max(0, index - 1); neighbor <= Math.min(historicalTurns.length - 1, index + 1); neighbor += 1) {
+          indexes.add(neighbor);
+        }
       }
     }
-    return indexes.length > 0 ? indexes : EMPTY_TURN_INDEXES;
-  }, [conversationId, historicalTurns, retainedSelection, shouldVirtualize]);
+    return indexes.size > 0 ? Array.from(indexes).sort((a, b) => a - b) : EMPTY_TURN_INDEXES;
+  }, [conversationId, historicalTurns, pendingSearchAnchor, retainedSelection, shouldVirtualize]);
 
   const historicalRangeExtractor = useMemo(
     () => (
@@ -468,7 +569,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     enabled: shouldVirtualize,
     count: shouldVirtualize ? historicalTurns.length : 0,
     getScrollElement,
-    estimateSize: estimateTurnHeight,
+    estimateSize: estimateHistoricalTurnHeight,
     getItemKey: getHistoricalTurnKey,
     rangeExtractor: historicalRangeExtractor,
     overscan: 3,
@@ -478,6 +579,141 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     initialOffset: initialVirtualOffset,
     initialMeasurementsCache: readingState?.viewport?.measurements,
   });
+  const readSearchAnchor = useCallback((recordHeights: boolean): SearchCloseAnchor | null => {
+    const scrollEl = ref.current;
+    const contentEl = contentRef.current;
+    if (!scrollEl || !contentEl) return null;
+    const ownerId = renderedConversationIdRef.current ?? null;
+    if (recordHeights) {
+      for (const element of contentEl.querySelectorAll<HTMLElement>("[data-turn-id]")) {
+        const tid = element.dataset.turnId;
+        if (!tid) continue;
+        const height = element.getBoundingClientRect().height;
+        if (height > 0) measuredTurnHeightsRef.current.set(tid, height);
+      }
+    }
+    const scrollRect = scrollEl.getBoundingClientRect();
+    const hasLayout = scrollRect.height > 0;
+    const activeMark = findActiveSearchMark(contentEl);
+    if (activeMark) {
+      const { turnElement, messageElement } = findContainingTurnAndMessage(activeMark, contentEl);
+      const turnId = turnElement?.dataset.turnId;
+      if (turnElement && turnId) {
+        const markRect = activeMark.getBoundingClientRect();
+        const matchInViewport = !hasLayout || markRect.height <= 0
+          || (markRect.bottom >= scrollRect.top - 40 && markRect.top <= scrollRect.bottom + 40);
+        if (!userScrolledSinceMatchRef.current || matchInViewport) {
+          const turnRect = turnElement.getBoundingClientRect();
+          const messageRect = messageElement?.getBoundingClientRect();
+          const turnIndex = turnsRef.current.findIndex((turn) => turn.id === turnId);
+          return {
+            conversationId: ownerId,
+            turnId,
+            messageId: messageElement?.dataset.messageId ?? null,
+            viewportOffset: hasLayout && markRect.height > 0
+              ? Math.max(0, Math.min(Math.max(0, scrollRect.height - 24), markRect.top - scrollRect.top))
+              : 0,
+            offsetWithinTurn: hasLayout && turnRect.height > 0
+              ? Math.max(0, markRect.top - turnRect.top)
+              : 0,
+            offsetWithinMessage: hasLayout && messageRect && messageRect.height > 0 && markRect.height > 0
+              ? Math.max(0, markRect.top - messageRect.top)
+              : 0,
+            needsAllHistory: turnIndex >= 0 && turnIndex < turnsRef.current.length - RECENT_TURN_WINDOW,
+            fromActiveMatch: true,
+          };
+        }
+      }
+    }
+    if (isNearBottom.current && (!hasLayout || scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight < 80)) {
+      return null;
+    }
+    for (const element of contentEl.querySelectorAll<HTMLElement>("[data-turn-id]")) {
+      const tid = element.dataset.turnId;
+      if (!tid) continue;
+      const rect = element.getBoundingClientRect();
+      if (!hasLayout || rect.height <= 0 || rect.bottom <= scrollRect.top + 8) continue;
+      const turnIndex = turnsRef.current.findIndex((turn) => turn.id === tid);
+      return {
+        conversationId: ownerId,
+        turnId: tid,
+        messageId: null,
+        viewportOffset: Math.max(0, Math.min(Math.max(0, scrollRect.height - 24), rect.top - scrollRect.top)),
+        offsetWithinTurn: Math.max(0, scrollRect.top - rect.top),
+        offsetWithinMessage: 0,
+        needsAllHistory: turnIndex >= 0 && turnIndex < turnsRef.current.length - RECENT_TURN_WINDOW,
+        fromActiveMatch: false,
+      };
+    }
+    return null;
+  }, []);
+  const activateSearchCloseAnchor = useCallback((anchor: SearchCloseAnchor | null) => {
+    if (!anchor || anchor.conversationId !== renderedConversationIdRef.current) return;
+    if (anchor.needsAllHistory && !visibleHistoryRef.current) {
+      setShowAllHistory(true);
+    }
+    if (anchor.fromActiveMatch || !isNearBottom.current) {
+      cancelBottomScroll();
+      isNearBottom.current = false;
+      setIsFollowing(false);
+      setShowScrollBtn(true);
+    }
+    if (searchAlignRafRef.current !== null) {
+      cancelAnimationFrame(searchAlignRafRef.current);
+      searchAlignRafRef.current = null;
+    }
+    measuredCloseAnchorRef.current = null;
+    pendingSearchAnchorRef.current = anchor;
+    setPendingSearchAnchor(anchor);
+  }, [cancelBottomScroll]);
+  useImperativeHandle(forwardedRef, () => ({
+    captureSearchCloseAnchor: () => {
+      const anchor = readSearchAnchor(true) ?? liveSearchAnchorRef.current;
+      activateSearchCloseAnchor(anchor);
+    },
+  }), [activateSearchCloseAnchor, readSearchAnchor]);
+  useLayoutEffect(() => {
+    const wasActive = prevSearchActiveRef.current;
+    prevSearchActiveRef.current = searchActive;
+    if (searchActive && !wasActive) {
+      userScrolledSinceMatchRef.current = false;
+      lastSeenActiveMarkRef.current = null;
+      liveSearchAnchorRef.current = null;
+      cancelSearchAnchorAlignment();
+      return;
+    }
+    if (wasActive && !searchActive) {
+      if (!pendingSearchAnchorRef.current) {
+        const fallback = liveSearchAnchorRef.current;
+        if (fallback && fallback.conversationId === conversationId) {
+          activateSearchCloseAnchor(fallback);
+        }
+      }
+      liveSearchAnchorRef.current = null;
+      lastSeenActiveMarkRef.current = null;
+      userScrolledSinceMatchRef.current = false;
+    }
+  }, [activateSearchCloseAnchor, cancelSearchAnchorAlignment, conversationId, searchActive]);
+  useEffect(() => {
+    if (!searchActive) return;
+    const contentEl = contentRef.current;
+    if (!contentEl) return;
+    const sync = () => {
+      const activeMark = findActiveSearchMark(contentEl);
+      if (activeMark && activeMark !== lastSeenActiveMarkRef.current) {
+        lastSeenActiveMarkRef.current = activeMark;
+        userScrolledSinceMatchRef.current = false;
+      } else if (!activeMark) {
+        lastSeenActiveMarkRef.current = null;
+      }
+      liveSearchAnchorRef.current = readSearchAnchor(true);
+    };
+    sync();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(sync);
+    observer.observe(contentEl, { subtree: true, childList: true, attributes: true, attributeFilter: ["data-active"] });
+    return () => observer.disconnect();
+  }, [conversationId, readSearchAnchor, searchActive]);
   const renderedMeasurementsRef = useRef(turnVirtualizer.measurementsCache);
   useLayoutEffect(() => { renderedMeasurementsRef.current = turnVirtualizer.measurementsCache; });
   const revealNavigationItem = useCallback((item: ThreadNavigationItem, signal: AbortSignal) => new Promise<void>(resolve => {
@@ -617,8 +853,9 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
   }, [scheduleBottomScroll]);
   const startLatestTurn = useCallback(() => {
     navigationHoldRef.current = false;
+    cancelSearchAnchorAlignment();
     scheduleBottomScroll("auto", true, true);
-  }, [scheduleBottomScroll]);
+  }, [cancelSearchAnchorAlignment, scheduleBottomScroll]);
   const replyViewportHeight = useReplyViewport(ref);
   const reserveLatestReplyRef = useRef(reserveLatestReply);
   reserveLatestReplyRef.current = reserveLatestReply;
@@ -630,6 +867,153 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       : 0;
     return isPastScrollBottomThreshold(el, spacer);
   }, []);
+
+  useLayoutEffect(() => {
+    if (searchActive || !pendingSearchAnchor || pendingSearchAnchor.conversationId !== conversationId) return;
+    if (pendingSearchAnchor.needsAllHistory && hiddenTurnCount > 0) {
+      setShowAllHistory(true);
+      return;
+    }
+    const scrollEl = ref.current;
+    const contentEl = contentRef.current;
+    if (!scrollEl || !contentEl) return;
+
+    const historicalIndex = shouldVirtualize
+      ? historicalTurns.findIndex((turn) => turn.id === pendingSearchAnchor.turnId)
+      : -1;
+    let cancelled = false;
+    if (shouldVirtualize && measuredCloseAnchorRef.current !== pendingSearchAnchor) {
+      measuredCloseAnchorRef.current = pendingSearchAnchor;
+      queueMicrotask(() => {
+        if (cancelled || pendingSearchAnchorRef.current !== pendingSearchAnchor) return;
+        turnVirtualizer.measure();
+        if (Math.abs((turnVirtualizer.scrollOffset ?? 0) - scrollEl.scrollTop) > 1) {
+          turnVirtualizer.scrollToOffset(scrollEl.scrollTop, { align: "start", behavior: "auto" });
+        }
+      });
+    }
+
+    const alignOnce = (inLayoutEffect: boolean): "settled" | "adjust" => {
+      const turnEl = Array.from(contentEl.querySelectorAll<HTMLElement>("[data-turn-id]"))
+        .find((element) => element.dataset.turnId === pendingSearchAnchor.turnId);
+      if (!turnEl) {
+        if (!inLayoutEffect && historicalIndex >= 0) {
+          turnVirtualizer.scrollToIndex(historicalIndex, { align: "start", behavior: "auto" });
+        }
+        return "adjust";
+      }
+      const scrollRect = scrollEl.getBoundingClientRect();
+      if (scrollRect.height <= 0) {
+        if (historicalIndex >= 0) {
+          queueMicrotask(() => {
+            if (!cancelled) turnVirtualizer.scrollToIndex(historicalIndex, { align: "start", behavior: "auto" });
+          });
+        }
+        return "settled";
+      }
+      const turnRect = turnEl.getBoundingClientRect();
+      if (turnRect.height <= 0) return "adjust";
+
+      const msgEl = pendingSearchAnchor.messageId
+        ? Array.from(turnEl.querySelectorAll<HTMLElement>("[data-message-id]"))
+          .find((element) => element.dataset.messageId === pendingSearchAnchor.messageId)
+        : null;
+      const msgRect = msgEl?.getBoundingClientRect();
+
+      let currentTop: number;
+      let desiredTop: number;
+      if (pendingSearchAnchor.fromActiveMatch && msgRect && msgRect.height > 0) {
+        const clamped = Math.min(pendingSearchAnchor.offsetWithinMessage, Math.max(0, msgRect.height - 24));
+        desiredTop = pendingSearchAnchor.viewportOffset - clamped;
+        currentTop = msgRect.top - scrollRect.top;
+      } else {
+        const clamped = Math.min(pendingSearchAnchor.offsetWithinTurn, Math.max(0, turnRect.height - 24));
+        desiredTop = pendingSearchAnchor.viewportOffset - clamped;
+        currentTop = turnRect.top - scrollRect.top;
+      }
+      const delta = currentTop - desiredTop;
+      if (Math.abs(delta) > 1) {
+        setScrollTop(scrollEl, Math.max(0, scrollEl.scrollTop + delta));
+        setShowScrollBtn(shouldShowScrollButton(scrollEl));
+        return "adjust";
+      }
+      setShowScrollBtn(shouldShowScrollButton(scrollEl));
+      return "settled";
+    };
+
+    const finishAlignment = () => {
+      if (searchAlignRafRef.current !== null) {
+        cancelAnimationFrame(searchAlignRafRef.current);
+        searchAlignRafRef.current = null;
+      }
+      if (shouldVirtualize && Math.abs((turnVirtualizer.scrollOffset ?? 0) - scrollEl.scrollTop) > 1) {
+        turnVirtualizer.scrollToOffset(scrollEl.scrollTop, { align: "start", behavior: "auto" });
+      }
+      const hasLayout = scrollEl.getBoundingClientRect().height > 0;
+      if (hasLayout && pendingSearchAnchorRef.current === pendingSearchAnchor) {
+        if (scrollEl.clientHeight > 0 && !shouldShowScrollButton(scrollEl)) {
+          isNearBottom.current = true;
+          setIsFollowing(true);
+          setShowScrollBtn(false);
+        }
+        pendingSearchAnchorRef.current = null;
+        setPendingSearchAnchor((current) => (current === pendingSearchAnchor ? null : current));
+      }
+    };
+
+    let settledFrames = 0;
+    let totalFrames = 0;
+    if (alignOnce(true) === "settled") {
+      settledFrames = 1;
+      if (scrollEl.getBoundingClientRect().height <= 0) {
+        finishAlignment();
+        return () => {
+          cancelled = true;
+        };
+      }
+    }
+    const tick = () => {
+      searchAlignRafRef.current = null;
+      if (cancelled || pendingSearchAnchorRef.current !== pendingSearchAnchor) return;
+      totalFrames += 1;
+      if (shouldVirtualize && Math.abs((turnVirtualizer.scrollOffset ?? 0) - scrollEl.scrollTop) > 1) {
+        turnVirtualizer.scrollToOffset(scrollEl.scrollTop, { align: "start", behavior: "auto" });
+      }
+      if (alignOnce(false) === "settled") {
+        settledFrames += 1;
+        if (settledFrames >= 2) {
+          finishAlignment();
+          return;
+        }
+      } else {
+        settledFrames = 0;
+      }
+      if (totalFrames >= 8) {
+        finishAlignment();
+        return;
+      }
+      searchAlignRafRef.current = requestAnimationFrame(tick);
+    };
+    searchAlignRafRef.current = requestAnimationFrame(tick);
+
+    const virtualEl = virtualListRef.current;
+    const resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(() => {
+      if (cancelled || pendingSearchAnchorRef.current !== pendingSearchAnchor) return;
+      settledFrames = 0;
+      alignOnce(false);
+    }) : null;
+    resizeObserver?.observe(contentEl);
+    if (virtualEl) resizeObserver?.observe(virtualEl);
+
+    return () => {
+      cancelled = true;
+      resizeObserver?.disconnect();
+      if (searchAlignRafRef.current !== null) {
+        cancelAnimationFrame(searchAlignRafRef.current);
+        searchAlignRafRef.current = null;
+      }
+    };
+  }, [conversationId, hiddenTurnCount, historicalTurns, pendingSearchAnchor, searchActive, setScrollTop, shouldShowScrollButton, shouldVirtualize, turnVirtualizer]);
 
   useLayoutEffect(() => {
     const el = ref.current!;
@@ -701,10 +1085,11 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
 
   const scrollToBottom = useCallback(() => {
     navigationHoldRef.current = false;
+    cancelSearchAnchorAlignment();
     setSourceMessage(null);
     ref.current?.focus({ preventScroll: true });
     scheduleBottomScroll(programmaticScrollBehavior(useAppStore.getState()), true);
-  }, [scheduleBottomScroll]);
+  }, [cancelSearchAnchorAlignment, scheduleBottomScroll]);
 
   useEffect(() => {
     const el = ref.current;
@@ -759,6 +1144,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     };
     const takeUserScrollControl = () => {
       navigationHoldRef.current = false;
+      cancelSearchAnchorAlignment();
       const pending = bottomAnimationRafRef.current !== null || scrollRafRef.current !== null;
       cancelBottomScroll();
       if (pending) {
@@ -768,10 +1154,16 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
         setShowScrollBtn(shouldShowScrollButton(el));
       }
     };
+    const markUserSearchScroll = () => {
+      if (!searchActiveRef.current) return;
+      userScrolledSinceMatchRef.current = true;
+      liveSearchAnchorRef.current = readSearchAnchor(false);
+    };
     const onWheel = (event: WheelEvent) => {
       if (event.defaultPrevented || event.ctrlKey || event.shiftKey || Math.abs(event.deltaY) <= Math.abs(event.deltaX)
         || event.deltaY < 0 && nestedScrollConsumesUpwardInput(event)) return;
       takeUserScrollControl();
+      markUserSearchScroll();
       showScrollbarBriefly();
       if (event.deltaY < 0) {
         userScrollIntentRef.current = Date.now();
@@ -785,7 +1177,10 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
     el.addEventListener("wheel", onWheel, { passive: true });
     const onPointerDown = (event: PointerEvent) => {
       navigationHoldRef.current = false;
-      if (event.pointerType === "mouse" && event.target === el) takeUserScrollControl();
+      if (event.pointerType === "mouse" && event.target === el) {
+        takeUserScrollControl();
+        markUserSearchScroll();
+      }
     };
     const onKeyDown = (event: KeyboardEvent) => {
       navigationHoldRef.current = false;
@@ -798,6 +1193,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       if (!upward && !space && !["ArrowDown", "End", "PageDown"].includes(event.key)) return;
       if (upward && nestedScrollConsumesUpwardInput(event)) return;
       takeUserScrollControl();
+      markUserSearchScroll();
     };
     el.addEventListener("pointerdown", onPointerDown);
     el.addEventListener("keydown", onKeyDown);
@@ -808,7 +1204,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       el.removeEventListener("keydown", onKeyDown);
       if (scrollbarFadeTimerRef.current !== null) window.clearTimeout(scrollbarFadeTimerRef.current);
     };
-  }, [cancelBottomScroll, revealEarlierHistory, shouldShowScrollButton]);
+  }, [cancelBottomScroll, cancelSearchAnchorAlignment, readSearchAnchor, revealEarlierHistory, shouldShowScrollButton]);
 
   useLayoutEffect(() => {
     followBottom();
@@ -1008,7 +1404,7 @@ export const MessageList = ({ searchActive = false, previewConversationId }: { s
       />
     </div>
   );
-};
+});
 
 const EmptyState = () => {
   const { t: tr } = useI18n();

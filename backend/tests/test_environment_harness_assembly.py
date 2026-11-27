@@ -384,3 +384,321 @@ async def test_ancestor_project_instruction_probes_run_concurrently_in_root_to_c
     after_tasks = set(asyncio.all_tasks()) - before_tasks
     leaked_tasks.extend(task for task in after_tasks if not task.done())
     assert not leaked_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor_host", ["local"], indirect=True)
+async def test_environment_project_instructions_budget_warnings_matrix(executor_host, tmp_path):
+    from backend.agent.environment_prompt import (
+        EnvironmentProjectInstructions,
+        PROJECT_DOC_BUDGET_GUIDANCE,
+    )
+
+    host = executor_host
+    identity = host.environments.primary().selection.environment_id
+
+    async def load_for(ws_root, nested_dir, *, max_bytes: int):
+        request = TurnEnvironmentRequest(identity, nested_dir.as_uri(), (ws_root.as_uri(),))
+        await host.owner.update_selections((TurnEnvironmentSelection.from_request(request),))
+        snap = await host.owner.snapshot()
+        try:
+            return await load_environment_project_instructions(snap, max_bytes=max_bytes)
+        finally:
+            await snap.aclose()
+
+    # Case A: root AGENTS.md = 222 bytes + nested AGENTS.override.md = 14 bytes under max_bytes=96.
+    ws_a = tmp_path / "case-a"
+    nested_a = ws_a / "nested"
+    (ws_a / ".git").mkdir(parents=True)
+    nested_a.mkdir()
+    root_a = ("ROOT_A_RULE " * 20)[:222]
+    assert len(root_a.encode("utf-8")) == 222
+    (ws_a / "AGENTS.md").write_text(root_a, encoding="utf-8")
+    (nested_a / "AGENTS.override.md").write_text("NESTED_A_OVER!", encoding="utf-8")
+
+    res_a = await load_for(ws_a, nested_a, max_bytes=96)
+    assert res_a.text == root_a[:96]
+    assert "NESTED_A_OVER" not in res_a.text
+    assert len(res_a.warnings) == 2
+    assert "Loaded only 96 of 222 bytes" in res_a.warnings[0]
+    assert str(ws_a / "AGENTS.md") in res_a.warnings[0]
+    assert identity in res_a.warnings[0]
+    assert "96-byte" in res_a.warnings[0]
+    assert PROJECT_DOC_BUDGET_GUIDANCE in res_a.warnings[0]
+    assert "Skipped project instructions" in res_a.warnings[1]
+    assert str(nested_a / "AGENTS.override.md") in res_a.warnings[1]
+    assert identity in res_a.warnings[1]
+    assert "96-byte" in res_a.warnings[1]
+    assert PROJECT_DOC_BUDGET_GUIDANCE in res_a.warnings[1]
+
+    # Case C: root AGENTS.md = exact 96 bytes + nested AGENTS.override.md = 14 bytes under max_bytes=96.
+    ws_c = tmp_path / "case-c"
+    nested_c = ws_c / "nested"
+    (ws_c / ".git").mkdir(parents=True)
+    nested_c.mkdir()
+    root_c = ("ROOT_C_EXACT_" + "Z" * 96)[:96]
+    assert len(root_c.encode("utf-8")) == 96
+    (ws_c / "AGENTS.md").write_text(root_c, encoding="utf-8")
+    (nested_c / "AGENTS.override.md").write_text("NESTED_C_OVER!", encoding="utf-8")
+
+    res_c = await load_for(ws_c, nested_c, max_bytes=96)
+    assert res_c.text == root_c
+    assert "NESTED_C_OVER" not in res_c.text
+    assert len(res_c.warnings) == 1
+    assert "Loaded only" not in res_c.warnings[0]
+    assert "Skipped project instructions" in res_c.warnings[0]
+    assert str(nested_c / "AGENTS.override.md") in res_c.warnings[0]
+    assert PROJECT_DOC_BUDGET_GUIDANCE in res_c.warnings[0]
+
+    # Case B: root 10B + override-wins + ignored same-dir AGENTS.md + unrelated sibling directory -> 0 warnings.
+    ws_b = tmp_path / "case-b"
+    nested_b = ws_b / "nested"
+    sibling_b = ws_b / "sibling"
+    (ws_b / ".git").mkdir(parents=True)
+    nested_b.mkdir()
+    sibling_b.mkdir()
+    (ws_b / "AGENTS.md").write_text("ROOT_B_10_", encoding="utf-8")
+    (nested_b / "AGENTS.md").write_text("SHADOWED_B_MUST_NOT_WIN", encoding="utf-8")
+    (nested_b / "AGENTS.override.md").write_text("NESTED_B_OVER!", encoding="utf-8")
+    (sibling_b / "AGENTS.md").write_text("SIBLING_B_OUTSIDE_CWD", encoding="utf-8")
+
+    res_b = await load_for(ws_b, nested_b, max_bytes=96)
+    assert res_b.warnings == ()
+    assert res_b.text == "ROOT_B_10_\n\nNESTED_B_OVER!"
+    assert "SHADOWED_B_MUST_NOT_WIN" not in res_b.text
+    assert "SIBLING_B_OUTSIDE_CWD" not in res_b.text
+
+    # Case Zero: max_bytes=0 returns empty instructions with no warnings.
+    assert await load_for(ws_a, nested_a, max_bytes=0) == EnvironmentProjectInstructions("")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("executor_host", ["local"], indirect=True)
+async def test_session_emits_project_instruction_budget_warnings_across_turns_compaction_and_restore(
+    executor_host, tmp_path
+):
+    from backend.agent.environment_prompt import PROJECT_DOC_BUDGET_GUIDANCE
+    from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+    from backend.llm.base import ToolCallEvent
+    from backend.tools.read_file import ReadFileTool
+
+    host = executor_host
+    identity = host.environments.primary().selection.environment_id
+    stack = ConfigLayerStack(
+        layers=(
+            ConfigLayer(
+                source=ConfigLayerSource(kind="user", file=str(tmp_path / "user-config.toml")),
+                config={"project_doc_max_bytes": 96},
+            ),
+        )
+    )
+    config = replace(
+        host.snapshot.config,
+        agent=AgentSettings(code_mode_only=False, max_iterations=4),
+        config_layer_stack=stack,
+    )
+    runtime = AgentRuntime(metrics_file=tmp_path / "budget-runtime/metrics.jsonl", enable_lease_heartbeat=False)
+
+    class _ScriptedBudgetModel(LLMAdapter):
+        def __init__(self, *, use_tool_first: bool = False):
+            self.requests = []
+            self.use_tool_first = use_tool_first
+            self._used_tool_for_turn = False
+
+        def begin_turn(self, *, use_tool: bool = False) -> None:
+            self.use_tool_first = use_tool
+            self._used_tool_for_turn = False
+
+        async def simple_chat(self, messages, **kwargs):
+            raise AssertionError("No auxiliary model request expected")
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            self.requests.append(messages)
+            if self.use_tool_first and not self._used_tool_for_turn:
+                self._used_tool_for_turn = True
+                yield StreamEvent(
+                    type=StreamEventType.TOOL_CALL,
+                    tool_calls=[ToolCallEvent(id="read-ev", name="read_file", arguments={"file_path": "evidence.txt"})],
+                )
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls")
+                return
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Done.", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="stop")
+
+    async def collect_turn(session, prompt: str, *, conversation_id: str):
+        async with aclosing(session.query(prompt, metadata={"conversation_id": conversation_id})) as stream:
+            events = [event async for event in stream]
+        assert next(event for event in reversed(events) if event.type == "done").data["status"] == "completed", events
+        return events
+
+    def budget_notices(events):
+        return [
+            event
+            for event in events
+            if event.type == "system_notice"
+            and isinstance(event.data.get("data"), dict)
+            and event.data["data"].get("kind") == "project_instructions_budget_warning"
+        ]
+
+    # Fixture A (root 222B + nested override), C (root 96B + nested override), B (root 10B + valid override + sibling).
+    ws_a = tmp_path / "sess-a"
+    nested_a = ws_a / "nested"
+    (ws_a / ".git").mkdir(parents=True)
+    nested_a.mkdir()
+    root_a = ("SESSION_A_RULE " * 20)[:222]
+    (ws_a / "AGENTS.md").write_text(root_a, encoding="utf-8")
+    (nested_a / "AGENTS.override.md").write_text("NESTED_A_OVER!", encoding="utf-8")
+    (nested_a / "evidence.txt").write_text("EVIDENCE_IN_NESTED_A\n", encoding="utf-8")
+
+    ws_c = tmp_path / "sess-c"
+    nested_c = ws_c / "nested"
+    (ws_c / ".git").mkdir(parents=True)
+    nested_c.mkdir()
+    root_c = ("SESSION_C_EXACT_" + "C" * 96)[:96]
+    (ws_c / "AGENTS.md").write_text(root_c, encoding="utf-8")
+    (nested_c / "AGENTS.override.md").write_text("NESTED_C_OVER!", encoding="utf-8")
+
+    ws_b = tmp_path / "sess-b"
+    nested_b = ws_b / "nested"
+    sibling_b = ws_b / "sibling"
+    (ws_b / ".git").mkdir(parents=True)
+    nested_b.mkdir()
+    sibling_b.mkdir()
+    (ws_b / "AGENTS.md").write_text("ROOT_B_10_", encoding="utf-8")
+    (nested_b / "AGENTS.md").write_text("SHADOWED_B_AGENTS", encoding="utf-8")
+    (nested_b / "AGENTS.override.md").write_text("NESTED_B_OVER!", encoding="utf-8")
+    (sibling_b / "AGENTS.md").write_text("SIBLING_B_OUTSIDE", encoding="utf-8")
+
+    model_a = _ScriptedBudgetModel(use_tool_first=True)
+    model_restored = _ScriptedBudgetModel(use_tool_first=False)
+    model_c = _ScriptedBudgetModel(use_tool_first=False)
+    model_b = _ScriptedBudgetModel(use_tool_first=False)
+
+    req_a = TurnEnvironmentRequest(identity, nested_a.as_uri(), (ws_a.as_uri(),))
+    req_c = TurnEnvironmentRequest(identity, nested_c.as_uri(), (ws_c.as_uri(),))
+    req_b = TurnEnvironmentRequest(identity, nested_b.as_uri(), (ws_b.as_uri(),))
+
+    registry = create_tool_registry(ReadFileTool(host.context.artifact_store))
+    session_a = create_session(
+        session_id="session-a",
+        workspace_root=ws_a,
+        llm=model_a,
+        config=config,
+        tool_registry=registry,
+        artifact_store=host.context.artifact_store,
+        permission_context=host.context.permission,
+        run_context=RunContext(agent_runtime=runtime),
+        environment_manager=host.manager,
+        environment_requests=(req_a,),
+        metadata={"conversation_id": "session-a"},
+    )
+    session_a_restored = None
+    session_c = create_session(
+        session_id="session-c",
+        workspace_root=ws_c,
+        llm=model_c,
+        config=config,
+        tool_registry=create_tool_registry(),
+        artifact_store=host.context.artifact_store,
+        permission_context=host.context.permission,
+        run_context=RunContext(agent_runtime=runtime),
+        environment_manager=host.manager,
+        environment_requests=(req_c,),
+        metadata={"conversation_id": "session-c"},
+    )
+    session_b = create_session(
+        session_id="session-b",
+        workspace_root=ws_b,
+        llm=model_b,
+        config=config,
+        tool_registry=create_tool_registry(),
+        artifact_store=host.context.artifact_store,
+        permission_context=host.context.permission,
+        run_context=RunContext(agent_runtime=runtime),
+        environment_manager=host.manager,
+        environment_requests=(req_b,),
+        metadata={"conversation_id": "session-b"},
+    )
+
+    try:
+        # Session A turn 1 (multi-step tool iteration): emits 2 warnings once, keeps truncated root at user level.
+        events_a1 = await collect_turn(session_a, "Read evidence.txt", conversation_id="session-a")
+        notices_a1 = budget_notices(events_a1)
+        assert len(notices_a1) == 2
+        assert all(n.data["conversation_id"] == "session-a" and n.data["level"] == "warning" for n in notices_a1)
+        assert all(n.data["content"] == n.data["message"] and PROJECT_DOC_BUDGET_GUIDANCE in n.data["content"] for n in notices_a1)
+        assert str(ws_a / "AGENTS.md") in notices_a1[0].data["content"]
+        assert "Loaded only 96 of 222 bytes" in notices_a1[0].data["content"]
+        assert str(nested_a / "AGENTS.override.md") in notices_a1[1].data["content"]
+        assert "Skipped project instructions" in notices_a1[1].data["content"]
+        assert len(model_a.requests) == 2
+        assert all(
+            any(msg.role == "user" and root_a[:96] in msg.content and root_a[96:] not in msg.content and "NESTED_A_OVER" not in msg.content for msg in req)
+            for req in model_a.requests
+        )
+        assert any("EVIDENCE_IN_NESTED_A" in str(msg.content) for msg in model_a.requests[1])
+
+        # Session A turn 2 (warm unchanged turn): does not re-emit identical warnings.
+        model_a.begin_turn(use_tool=False)
+        events_a2 = await collect_turn(session_a, "Second turn without edits", conversation_id="session-a")
+        assert budget_notices(events_a2) == []
+
+        # Compaction window transition on A: next turn re-emits once, then stays silent again on unchanged follow-up.
+        session_a.context_builder.start_new_context_window(
+            AgentState(user_message="compact", conversation_id="session-a", workspace_root=ws_a)
+        )
+        events_a3 = await collect_turn(session_a, "Post compaction turn", conversation_id="session-a")
+        assert len(budget_notices(events_a3)) == 2
+        events_a4 = await collect_turn(session_a, "Post compaction unchanged turn", conversation_id="session-a")
+        assert budget_notices(events_a4) == []
+
+        # Cold restore on A via exported snapshot: re-emits once in fresh ContextBuilder/session.
+        saved_snapshot = session_a.context_builder.export_snapshot()
+        restored_ctx = ContextBuilder(llm=model_restored, workspace_root=ws_a)
+        restored_ctx.load_snapshot(saved_snapshot)
+        session_a_restored = create_session(
+            session_id="session-a",
+            workspace_root=ws_a,
+            llm=model_restored,
+            config=config,
+            context_builder=restored_ctx,
+            tool_registry=create_tool_registry(),
+            artifact_store=host.context.artifact_store,
+            permission_context=host.context.permission,
+            run_context=RunContext(agent_runtime=runtime),
+            environment_manager=host.manager,
+            environment_requests=(req_a,),
+            metadata={"conversation_id": "session-a"},
+        )
+        events_a_restored = await collect_turn(session_a_restored, "Cold restored turn", conversation_id="session-a")
+        assert len(budget_notices(events_a_restored)) == 2
+        assert all(str(ws_a / "AGENTS.md") in notices.data["content"] or str(nested_a / "AGENTS.override.md") in notices.data["content"] for notices in budget_notices(events_a_restored))
+
+        # Session C (exact 96B root + skipped nested override): emits exactly 1 skip warning under owner session-c.
+        events_c = await collect_turn(session_c, "Check C", conversation_id="session-c")
+        notices_c = budget_notices(events_c)
+        assert len(notices_c) == 1
+        assert notices_c[0].data["conversation_id"] == "session-c"
+        assert str(nested_c / "AGENTS.override.md") in notices_c[0].data["content"]
+        assert "Loaded only" not in notices_c[0].data["content"]
+        assert str(ws_a) not in notices_c[0].data["content"]
+
+        # Session B (under budget, override wins, sibling ignored): emits 0 warnings and isolates from A/C.
+        events_b = await collect_turn(session_b, "Check B", conversation_id="session-b")
+        assert budget_notices(events_b) == []
+        assert any(
+            msg.role == "user"
+            and "ROOT_B_10_" in msg.content
+            and "NESTED_B_OVER!" in msg.content
+            and msg.content.index("ROOT_B_10_") < msg.content.index("NESTED_B_OVER!")
+            and "SHADOWED_B_AGENTS" not in msg.content
+            and "SIBLING_B_OUTSIDE" not in msg.content
+            for msg in model_b.requests[0]
+        )
+    finally:
+        if session_a_restored is not None:
+            await session_a_restored.aclose()
+        await session_b.aclose()
+        await session_c.aclose()
+        await session_a.aclose()
+        runtime.close(release_lease=True)

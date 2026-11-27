@@ -5,6 +5,8 @@ import { pushToast } from "../overlays/ToastContainer";
 import { openWebTarget } from "./openWebTarget";
 import { returnToBrowserPage } from "./openWebInBrowser";
 import { revealPath } from "../desktop/runtime";
+import { openWebLinkFromClick, type WebLinkClickEvent } from "../lib/open-preferred-target";
+import { resolveWebLinkClickDisposition } from "../lib/shortcut-navigation";
 
 export function contextReferenceLabel(ref: MessageContextRef): string {
   if (ref.kind === "skill") return ref.displayName || ref.name;
@@ -14,13 +16,21 @@ export function contextReferenceLabel(ref: MessageContextRef): string {
   return `${ref.name}:${startLineNumber}${last === startLineNumber ? "" : `–${last}`}`;
 }
 
-export function openContextReference(ref: MessageContextRef, conversationId?: string): void {
+export function openContextReference(ref: MessageContextRef, conversationId?: string, event?: WebLinkClickEvent): void {
   const state = useAppStore.getState();
   if (ref.kind === "browser_annotation") {
-    if (ref.targetId) returnToBrowserPage({ conversationId: conversationId || state.conversationId || "", targetId: ref.targetId, url: ref.url });
-    else openWebTarget(ref.url);
+    if (event && resolveWebLinkClickDisposition(event)) {
+      openWebLinkFromClick(ref.url, event, conversationId);
+    } else if (ref.targetId) {
+      returnToBrowserPage({ conversationId: conversationId || state.conversationId || "", targetId: ref.targetId, url: ref.url });
+    } else if (event) {
+      openWebLinkFromClick(ref.url, event, conversationId);
+    } else {
+      openWebTarget(ref.url);
+    }
   } else if (ref.kind === "url") {
-    openWebTarget(ref.path);
+    if (event) openWebLinkFromClick(ref.path, event, conversationId);
+    else openWebTarget(ref.path);
   } else if (ref.kind === "folder") {
     void revealPath(ref.path)?.then(revealed => {
       if (!revealed) pushToast(`无法在文件管理器中显示 ${ref.name}。`, "error");

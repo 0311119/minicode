@@ -5,6 +5,7 @@ import { isDesktop } from "../../desktop/runtime";
 import { useI18n } from "../../i18n";
 import { OpenLink } from "../../lib/website-source-icons";
 import { openPreferredWebLink } from "../../lib/open-preferred-target";
+import { resolveWebLinkClickDisposition } from "../../lib/shortcut-navigation";
 import { openWebTarget } from "../openWebTarget";
 import "./website-link.css";
 
@@ -28,10 +29,8 @@ export function WebsiteLink({ conversationId, ...props }: AnchorHTMLAttributes<H
       };
       // Ot7V.h: the platform primary modifier and middle button open an
       // independent tab; Shift determines whether that tab is foregrounded.
-      const newTab = event.button === 1 || (/Mac/i.test(navigator.platform) ? event.metaKey : event.ctrlKey);
-      if (newTab) void openPreferredWebLink(props.href, conversationId, modifiers, {
-        disposition: event.shiftKey ? "new-tab" : "new-background-tab",
-      });
+      const disposition = resolveWebLinkClickDisposition(event);
+      if (disposition) void openPreferredWebLink(props.href, conversationId, modifiers, { disposition });
       else void openPreferredWebLink(props.href, conversationId, modifiers);
     } else if (openWebTarget(props.href)) event.preventDefault();
   };

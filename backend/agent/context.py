@@ -220,6 +220,9 @@ def clone_context_builder(builder: "ContextBuilder", *, copy_history: bool = Tru
     cloned._environment_project_doc_text = ""
     cloned._environment_project_guidelines = ""
     cloned._environment_project_directory = None
+    cloned._latest_project_instruction_warnings = ()
+    cloned._latest_project_instruction_warning_key = None
+    cloned._emitted_project_instruction_warning_key = None
     cloned._last_host_user_instructions = ""
     cloned._has_loaded_host_user_instructions = False
     cloned._request_usage_accepted = False
@@ -781,6 +784,9 @@ class ContextBuilder:
         self._environment_project_doc_text = ""
         self._environment_project_guidelines = ""
         self._environment_project_directory = None
+        self._latest_project_instruction_warnings: tuple[str, ...] = ()
+        self._latest_project_instruction_warning_key: tuple[Any, ...] | None = None
+        self._emitted_project_instruction_warning_key: tuple[Any, ...] | None = None
         self._last_host_user_instructions = ""
         self._has_loaded_host_user_instructions = False
         self._exec_policy_owner: Any | None = None
@@ -842,6 +848,8 @@ class ContextBuilder:
         self._environment_project_doc_text = ""
         self._environment_project_guidelines = ""
         self._environment_project_directory = None
+        self._latest_project_instruction_warnings = ()
+        self._latest_project_instruction_warning_key = None
 
     @property
     def skill_manager(self) -> Any | None:
@@ -1207,10 +1215,7 @@ class ContextBuilder:
         """
         if self._execution_environment_snapshot() is not None:
             return self._environment_project_guidelines
-        from backend.agent.instruction_discovery import (
-            clear_guideline_cache,
-            load_project_guidelines,
-        )
+        from backend.agent import instruction_discovery
 
         reason = "session_start"
         if consume_load_reason:
@@ -1221,9 +1226,20 @@ class ContextBuilder:
                 # compact reason. Token accounting runs between compaction and
                 # prompt assembly; clearing earlier lets that accounting load
                 # and cache the bundle under the wrong lifecycle reason.
-                clear_guideline_cache()
-        return load_project_guidelines(
-            workspace_root if workspace_root is not None else self._workspace_root,
+                instruction_discovery.clear_guideline_cache()
+        resolved_workspace = workspace_root if workspace_root is not None else self._workspace_root
+        if getattr(instruction_discovery.load_project_guidelines, "__module__", "") != instruction_discovery.__name__:
+            return instruction_discovery.load_project_guidelines(
+                resolved_workspace,
+                additional_directories=self._project_instruction_directories,
+                load_reason=reason,
+                project_root_markers=self._project_root_markers,
+                project_doc_fallback_filenames=self._project_doc_fallback_filenames,
+                project_doc_max_bytes=self._project_doc_max_bytes,
+                hook_manager=self._hook_manager,
+            )
+        bundle = instruction_discovery.load_project_guideline_bundle(
+            resolved_workspace,
             additional_directories=self._project_instruction_directories,
             load_reason=reason,
             project_root_markers=self._project_root_markers,
@@ -1231,6 +1247,16 @@ class ContextBuilder:
             project_doc_max_bytes=self._project_doc_max_bytes,
             hook_manager=self._hook_manager,
         )
+        if consume_load_reason:
+            warnings = tuple(getattr(bundle, "warnings", ()) or ())
+            max_bytes = instruction_discovery._normalize_project_doc_max_bytes(self._project_doc_max_bytes)
+            self._latest_project_instruction_warnings = warnings
+            self._latest_project_instruction_warning_key = (
+                (("host", str(resolved_workspace or "")), max_bytes, warnings)
+                if warnings
+                else None
+            )
+        return bundle.rendered_markdown
 
     def _consume_skill_injections(self, state: AgentState, *, invoked_paths: list[str] | None = None) -> list[str]:
         """Render explicit skills as contextual user fragments."""
@@ -2074,15 +2100,25 @@ class ContextBuilder:
 
         snapshot_changed = self._prepared_environment_snapshot is not snapshot
         if snapshot_changed:
+            max_bytes = self._project_doc_max_bytes if self._project_doc_max_bytes is not None else 32 * 1024
             project = await load_environment_project_instructions(
                 snapshot,
                 project_root_markers=self._project_root_markers,
                 fallback_filenames=self._project_doc_fallback_filenames,
-                max_bytes=self._project_doc_max_bytes if self._project_doc_max_bytes is not None else 32 * 1024,
+                max_bytes=max_bytes,
             )
             self._environment_project_doc_text = project.text
             self._environment_project_directory = project.directory
             self._prepared_environment_snapshot = snapshot
+            warnings = tuple(getattr(project, "warnings", ()) or ())
+            selection_key = tuple(
+                (item.selection.environment_id, item.selection.cwd)
+                for item in snapshot.turn_environments()
+            )
+            self._latest_project_instruction_warnings = warnings
+            self._latest_project_instruction_warning_key = (
+                (selection_key, max_bytes, warnings) if warnings else None
+            )
 
         previous_guidelines = self._environment_project_guidelines
         next_guidelines = "\n\n--- project-doc ---\n\n".join(
@@ -2092,6 +2128,18 @@ class ContextBuilder:
             self._environment_project_guidelines = next_guidelines
             self._prepared_prompt_parts = None
             self._prepared_prompt_state = None
+
+    def take_pending_instruction_warnings(self) -> tuple[str, ...]:
+        """Return unread project-instruction budget warnings for the active window."""
+        warnings = self._latest_project_instruction_warnings
+        key = self._latest_project_instruction_warning_key
+        if not warnings or key is None:
+            self._emitted_project_instruction_warning_key = None
+            return ()
+        if key == self._emitted_project_instruction_warning_key:
+            return ()
+        self._emitted_project_instruction_warning_key = key
+        return warnings
 
     async def _ensure_worktree_preference_context(self, workspace_root: Path | None) -> None:
         from backend.async_cleanup import to_thread_cancel_safe
@@ -4376,6 +4424,10 @@ class ContextBuilder:
         self._guideline_load_reason = "compact"
         self._compaction_count += 1
         self._consecutive_autocompact_failures = 0
+        self._prepared_environment_snapshot = None
+        self._latest_project_instruction_warnings = ()
+        self._latest_project_instruction_warning_key = None
+        self._emitted_project_instruction_warning_key = None
         clear_system_prompt_sections()
         # Source replaces active items with a new initial context. Skills are
         # still selected host context; user turns and tool evidence stay only
@@ -4498,6 +4550,10 @@ class ContextBuilder:
         self._guideline_load_reason = "compact"
         self._compaction_count += 1
         self._consecutive_autocompact_failures = 0
+        self._prepared_environment_snapshot = None
+        self._latest_project_instruction_warnings = ()
+        self._latest_project_instruction_warning_key = None
+        self._emitted_project_instruction_warning_key = None
         self._baseline_conditional_rules = None
         self._pending_turn_conditional_rules = ""
         self._history = history
@@ -4710,6 +4766,9 @@ class ContextBuilder:
         self._environment_project_doc_text = ""
         self._environment_project_guidelines = ""
         self._environment_project_directory = None
+        self._latest_project_instruction_warnings: tuple[str, ...] = ()
+        self._latest_project_instruction_warning_key: tuple[Any, ...] | None = None
+        self._emitted_project_instruction_warning_key: tuple[Any, ...] | None = None
         self._last_host_user_instructions = ""
         self._has_loaded_host_user_instructions = False
         self._turn_admissions.clear()

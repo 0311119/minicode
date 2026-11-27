@@ -1,7 +1,7 @@
 import { useI18n } from "../i18n";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { LoaderCircle } from "../lib/icons";
-import { MessageList } from "./MessageList";
+import { MessageList, type MessageListHandle } from "./MessageList";
 import { OrdinaryVisualizationSurface } from "./visualizations/OrdinaryVisualizationSurface";
 import { Composer } from "../composer/Composer";
 import { ChatSearch, type ChatSearchHandle } from "./ChatSearch";
@@ -65,6 +65,7 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
   panelVisibleRef.current = panelVisible;
   const searchComposingRef = useRef(false);
   const searchRef = useRef<ChatSearchHandle>(null);
+  const messageListRef = useRef<MessageListHandle>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [pane, setPane] = useState<HTMLDivElement | null>(null);
   const attachPane = useCallback((element: HTMLDivElement | null) => {
@@ -113,6 +114,7 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
   const switching = showLoading || Boolean(previewConversationId);
 
   const handleCloseSearch = useCallback(() => {
+    messageListRef.current?.captureSearchCloseAnchor();
     searchRef.current?.clearHighlights();
     setInitialSearchQuery("");
     setShowSearch(false);
@@ -264,7 +266,7 @@ export const ChatPane = memo(function ChatPane({ active = true }: { active?: boo
               <TranscriptSearchContext.Provider value={showSearch}>
               <OrdinaryVisualizationSurface id="main-chat" threadId={previewConversationId ?? conversationId}
                 active={active && !switching && !floating}>
-                <MessageList searchActive={showSearch} previewConversationId={previewConversationId} />
+                <MessageList ref={messageListRef} searchActive={showSearch} previewConversationId={previewConversationId} />
               </OrdinaryVisualizationSurface>
               </TranscriptSearchContext.Provider>
             </SafeBoundary>

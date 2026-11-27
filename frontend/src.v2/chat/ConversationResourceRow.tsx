@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { BrandIcon } from "../components/BrandIcon";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useI18n } from "../i18n";
@@ -15,7 +15,7 @@ import { useAppStore } from "../stores";
 import type { ConversationResourceItem } from "./conversationSources";
 import { openContextReference } from "./contextReferenceActions";
 import { openArtifactPreview, openAttachmentPreview, openWorkspaceFilePreview } from "./openAttachmentPreview";
-import { openWebTarget } from "./openWebTarget";
+import { openWebLinkFromClick } from "../lib/open-preferred-target";
 import { openMcpAppPanel, useMcpAppSurfaces } from "./mcp-apps/app-surfaces";
 
 function fileArtwork(item: ConversationResourceItem) {
@@ -62,10 +62,11 @@ export function ConversationResourceArtwork({ item }: { item: ConversationResour
   return fileArtwork(item);
 }
 
-function resourceOpen(item: ConversationResourceItem, registeredMcpApp: boolean): (() => void) | undefined {
+function resourceOpen(item: ConversationResourceItem, registeredMcpApp: boolean): ((event: ReactMouseEvent<HTMLButtonElement>) => void) | undefined {
   if (item.kind === "mcp") return registeredMcpApp && item.mcpAppId ? () => openMcpAppPanel(item.mcpAppId!) : undefined;
-  if (item.kind === "url" && item.url) return () => item.contextRef?.kind === "browser_annotation"
-    ? openContextReference(item.contextRef, item.conversationId) : openWebTarget(item.url!);
+  if (item.kind === "url" && item.url) return (event) => item.contextRef?.kind === "browser_annotation"
+    ? openContextReference(item.contextRef, item.conversationId, event)
+    : openWebLinkFromClick(item.url!, event, item.conversationId);
   if (item.kind === "folder") return item.contextRef?.kind === "folder" && isDesktop()
     ? () => openContextReference(item.contextRef!, item.conversationId) : undefined;
   if (item.source === "workspace" && item.path && item.workspaceRoot) return () => {
@@ -102,6 +103,7 @@ export function ConversationResourceRow({ item, output = false, details = false 
       <span>{label}</span>{details && meta && <small>{meta}</small>}
     </span></>;
   return onOpen ? <button type="button" className={className} data-tone={output ? "default" : "muted"}
-    aria-label={accessibleLabel} title={item.path || item.url || item.label} onClick={onOpen}>{contents}</button>
+    aria-label={accessibleLabel} title={item.path || item.url || item.label} onClick={onOpen}
+    onAuxClick={item.kind === "url" && item.url ? (event => { if (event.button === 1) onOpen(event); }) : undefined}>{contents}</button>
     : <div className={className} data-tone={output ? "default" : "muted"} title={item.path || item.detail || item.label}>{contents}</div>;
 }

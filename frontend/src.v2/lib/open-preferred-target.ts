@@ -1,12 +1,13 @@
 import { desktop, getDesktopPreferences, isDesktop, openExternal, type DesktopPreferences, type FileOpenTargetId, type OpenPreferredPathOptions } from "../desktop/runtime";
 import { openWebInBrowser, type BrowserOpenDisposition } from "../chat/openWebInBrowser";
+import { openWebTarget } from "../chat/openWebTarget";
 import { browserOwnerId } from "../stores/browser-workbench";
 import { openWorkspaceSourceFile } from "../workspace/openWorkspaceFolder";
 import { normalizeWorkspacePath, workspaceRootsEqual } from "./workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
 import { useAppStore } from "../stores";
 import nativeFileExtensions from "../../../desktop/native-open-file-extensions.json";
-import { matchesExternalBrowserClick, type LinkClickModifiers } from "./shortcut-navigation";
+import { matchesExternalBrowserClick, resolveWebLinkClickDisposition, type LinkClickModifiers } from "./shortcut-navigation";
 
 export function isNativeExternalFile(path: string) {
   const name = path.split(/[\\/]/).at(-1)!;
@@ -44,6 +45,28 @@ export async function openPreferredWorkspace(workspaceRoot: string, targetId: Fi
 export interface WebLinkOpenOptions {
   disposition?: BrowserOpenDisposition;
   openTarget?: "in-app-browser" | "external-browser";
+}
+
+export type WebLinkClickEvent = LinkClickModifiers & {
+  button?: number;
+  preventDefault?: () => void;
+};
+
+export function openWebLinkFromClick(url: string, event?: WebLinkClickEvent, conversationId?: string): boolean {
+  const disposition = event ? resolveWebLinkClickDisposition(event) : undefined;
+  if (isDesktop()) {
+    event?.preventDefault?.();
+    const modifiers = event
+      ? { ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, shiftKey: event.shiftKey }
+      : undefined;
+    void openPreferredWebLink(url, conversationId || undefined, modifiers, disposition ? { disposition } : undefined);
+    return true;
+  }
+  const opened = disposition
+    ? openWebTarget(url, { conversationId: conversationId || undefined, disposition })
+    : openWebTarget(url);
+  if (opened) event?.preventDefault?.();
+  return opened;
 }
 
 export async function openPreferredWebLink(url: string, conversationId?: string, click?: LinkClickModifiers, options?: WebLinkOpenOptions): Promise<boolean> {

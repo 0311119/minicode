@@ -3,7 +3,7 @@ import { useProcessDisclosure } from "../../agent-loop/components/useProcessDisc
 import { ConversationResourceRow } from "../../chat/ConversationResourceRow";
 import { conversationSourceCalls, conversationWebSearchDetails, viewedLinksForSources } from "../../chat/conversationSourceDetails";
 import type { ConversationResourceItem } from "../../chat/conversationSources";
-import { openWebTarget } from "../../chat/openWebTarget";
+import { openWebLinkFromClick } from "../../lib/open-preferred-target";
 import { useConversationResources } from "../../chat/useConversationResources";
 import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import { useI18n, type TranslationKey } from "../../i18n";
@@ -48,7 +48,9 @@ function McpSourceDetails({ item, messages, conversationId }: { item: Conversati
     </SourceDisclosure>
   </li>)}</ul>;
 }
-function WebSearchDetails({ item, messages, sources }: { item: ConversationResourceItem; messages: ChatMessage[]; sources: ConversationResourceItem[] }) {
+function WebSearchDetails({ item, messages, sources, conversationId }: {
+  item: ConversationResourceItem; messages: ChatMessage[]; sources: ConversationResourceItem[]; conversationId: string;
+}) {
   const { t: tr } = useI18n();
   const details = conversationWebSearchDetails(item, messages, sources);
   const viewedLinks = viewedLinksForSources(details, sources);
@@ -58,7 +60,9 @@ function WebSearchDetails({ item, messages, sources }: { item: ConversationResou
     </SourceDisclosure></li>}
     {viewedLinks.length > 0 && <li><SourceDisclosure summary={viewedLinks.length === 1 ? tr("打开了 1 个网页") : tr("打开了 {v0} 个网页", { v0: viewedLinks.length })}>
       <ul className="mc-conversation-source-web-links">{viewedLinks.map(link => <li key={link.url}>
-        <button type="button" title={link.url} className="mc-conversation-source-web-link" onClick={() => openWebTarget(link.url)}>
+        <button type="button" title={link.url} className="mc-conversation-source-web-link"
+          onClick={event => openWebLinkFromClick(link.url, event, conversationId)}
+          onAuxClick={event => { if (event.button === 1) openWebLinkFromClick(link.url, event, conversationId); }}>
           <ResourceProvidedLinkIcon size={14} aria-hidden="true" /><span>{link.label}</span>
         </button>
       </li>)}</ul>
@@ -75,7 +79,7 @@ export function SourcesTab({ conversationId, active = true }: { conversationId: 
         <ConversationResourceRow item={item} details />
         <div className="mc-conversation-source-detail-content">
           {item.kind === "mcp" ? <McpSourceDetails item={item} messages={messages} conversationId={conversationId} />
-            : item.kind === "web_search" ? <WebSearchDetails item={item} messages={messages} sources={sources} />
+            : item.kind === "web_search" ? <WebSearchDetails item={item} messages={messages} sources={sources} conversationId={conversationId} />
               : item.kind === "url" ? <ul className="mc-conversation-source-detail-list">{item.activities?.map(activity => <li key={activity}>{tr(activityLabels[activity])}</li>)}</ul>
                 : tr("附加到对话")}
         </div>

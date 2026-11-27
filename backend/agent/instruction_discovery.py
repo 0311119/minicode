@@ -66,6 +66,7 @@ class GuidelineBundle:
     blocks: tuple[GuidelineBlock, ...]
     rendered_markdown: str
     cache_signature: tuple[tuple[str, int, int], ...]
+    warnings: tuple[str, ...] = ()
     notified_hook_owners: list[ReferenceType[Any]] = field(default_factory=list, compare=False, repr=False)
 
     def to_dict(self) -> dict[str, object]:
@@ -166,6 +167,10 @@ def _get_managed_minicode_dir() -> Path:
 # Instructions are discovered from the project root down to the working
 # directory. Root-first rendering lets the closest scope override earlier text.
 INSTRUCTIONS_MAX_BYTES = 32 * 1024
+PROJECT_DOC_BUDGET_GUIDANCE = (
+    "Trim your project instructions to fit the budget. "
+    "If you need to keep them all, increase `project_doc_max_bytes`."
+)
 MAX_MEMORY_CHARACTER_COUNT = 40_000
 MAX_INCLUDE_DEPTH = 5
 TEXT_FILE_EXTENSIONS = frozenset(
@@ -605,13 +610,23 @@ def _read_blocks(
     project_doc_max_bytes: int = INSTRUCTIONS_MAX_BYTES,
     hook_manager: Any | None = None,
     include_conditional_rules: bool = False,
+    warnings_out: list[str] | None = None,
 ) -> tuple[GuidelineBlock, ...]:
     blocks: list[GuidelineBlock] = []
     project_instruction_bytes_used = 0
+    skipped_budget_warned = False
     for path, source_kind, label, priority, scope in specs:
         if source_kind == "project_instruction":
             remaining = project_doc_max_bytes - project_instruction_bytes_used
             if remaining <= 0:
+                if project_doc_max_bytes > 0 and not skipped_budget_warned and path.is_file():
+                    skipped_budget_warned = True
+                    warning_message = (
+                        f"Skipped project instructions starting at `{path}` because the "
+                        f"{project_doc_max_bytes}-byte budget was exhausted. {PROJECT_DOC_BUDGET_GUIDANCE}"
+                    )
+                    if warnings_out is not None:
+                        warnings_out.append(warning_message)
                 logger.debug("Project instruction budget exhausted; skipping %s", path)
                 continue
             try:
@@ -626,6 +641,13 @@ def _read_blocks(
             if not content.strip():
                 continue
             if len(raw_content) > remaining:
+                warning_message = (
+                    f"Loaded only {remaining} of {len(raw_content)} bytes from `{path}` "
+                    f"under the {project_doc_max_bytes}-byte project instruction budget. "
+                    f"{PROJECT_DOC_BUDGET_GUIDANCE}"
+                )
+                if warnings_out is not None:
+                    warnings_out.append(warning_message)
                 logger.warning(
                     "Project instructions exceed remaining byte budget; truncating %s to %s bytes",
                     path,
@@ -789,11 +811,13 @@ def load_project_guideline_bundle(
         _notify_guideline_bundle(cached, hook_manager, load_reason)
         return cached
 
+    warnings: list[str] = []
     blocks = _read_blocks(
         specs,
         load_reason=load_reason,
         project_doc_max_bytes=max_bytes,
         hook_manager=hook_manager,
+        warnings_out=warnings,
     )
     rendered_markdown = ""
     if blocks:
@@ -807,6 +831,7 @@ def load_project_guideline_bundle(
         blocks=blocks,
         rendered_markdown=rendered_markdown,
         cache_signature=signature,
+        warnings=tuple(warnings),
     )
 
     with _GUIDELINE_CACHE_LOCK:
