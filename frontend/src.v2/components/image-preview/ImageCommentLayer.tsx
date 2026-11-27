@@ -7,6 +7,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { useImagePreviewI18n } from "./image-preview-i18n";
+import { isImeComposingEvent } from "../../hooks/useFocusTrap";
 import { CloseIcon, TrashIcon } from "./image-preview-icons";
 import type { ImageCommentEntry } from "./image-preview-composer-bridge";
 
@@ -47,6 +48,7 @@ export function ImageCommentLayer({
   const { t: tr } = useImagePreviewI18n();
   const rootRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const isComposingRef = useRef(false);
 
   const [hoverPin, setHoverPin] = useState<DraftPin | null>(null);
   const [draftPin, setDraftPin] = useState<DraftPin | null>(null);
@@ -59,6 +61,7 @@ export function ImageCommentLayer({
 
   useEffect(() => {
     if (!active) {
+      isComposingRef.current = false;
       setHoverPin(null);
       setDraftPin(null);
       setEditingId(null);
@@ -118,6 +121,7 @@ export function ImageCommentLayer({
   if (!active && comments.length === 0) return null;
 
   const commitDraftOrEdit = () => {
+    isComposingRef.current = false;
     const trimmed = inputValue.trim();
     if (draftPin) {
       if (trimmed) {
@@ -144,6 +148,7 @@ export function ImageCommentLayer({
   };
 
   const cancelDraftOrEdit = () => {
+    isComposingRef.current = false;
     setDraftPin(null);
     setEditingId(null);
     setInputValue("");
@@ -180,13 +185,22 @@ export function ImageCommentLayer({
   };
 
   const handleInputKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-      event.preventDefault();
+    const composing = isComposingRef.current || isImeComposingEvent(event);
+    if (event.key === "Enter") {
       event.stopPropagation();
+      event.nativeEvent.stopPropagation();
+      if (composing) {
+        return;
+      }
+      event.preventDefault();
       commitDraftOrEdit();
     } else if (event.key === "Escape") {
-      event.preventDefault();
       event.stopPropagation();
+      event.nativeEvent.stopPropagation();
+      if (composing) {
+        return;
+      }
+      event.preventDefault();
       cancelDraftOrEdit();
     }
   };
@@ -259,6 +273,12 @@ export function ImageCommentLayer({
                   value={inputValue}
                   placeholder={tr("添加评论…")}
                   onChange={(event) => setInputValue(event.target.value)}
+                  onCompositionStart={() => {
+                    isComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    isComposingRef.current = false;
+                  }}
                   onKeyDown={handleInputKeyDown}
                 />
                 <div className="mc-image-comment-popover-actions">
@@ -321,6 +341,12 @@ export function ImageCommentLayer({
               value={inputValue}
               placeholder={tr("添加评论…")}
               onChange={(event) => setInputValue(event.target.value)}
+              onCompositionStart={() => {
+                isComposingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                isComposingRef.current = false;
+              }}
               onKeyDown={handleInputKeyDown}
             />
             <div className="mc-image-comment-popover-actions">

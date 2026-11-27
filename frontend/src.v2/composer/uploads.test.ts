@@ -572,4 +572,59 @@ describe("composer uploads", () => {
     useAppStore.getState().restoreWorkbenchState("cached-owner");
     expect(useAppStore.getState().attachments).toEqual([]);
   });
+
+  it("routes explicit captured owner uploads to the owner cache after chat switch and skips dead owners", async () => {
+    vi.stubGlobal("File", NativeFile);
+    useAppStore.setState({
+      conversationId: "conv-owner-a",
+      activeConversationDraftId: null,
+      workingDirectory: "/repo/owner-a",
+      composerDraftsReady: true,
+      draft: "A draft",
+      attachments: [],
+      conversations: [
+        { id: "conv-owner-a", title: "Owner A", updatedAt: "", workspaceRoot: "/repo/owner-a" },
+        { id: "conv-owner-b", title: "Owner B", updatedAt: "", workspaceRoot: "/repo/owner-b" },
+      ],
+    });
+    const ownerA = captureComposerOwner();
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({
+      conversationId: "conv-owner-b",
+      workingDirectory: "/repo/owner-b",
+      draft: "B draft",
+      attachments: [],
+    });
+
+    mocks.uploadAttachment.mockResolvedValueOnce({
+      conversation_id: "conv-owner-a",
+      file_name: "owner-a.txt",
+      artifact_id: "art-owner-a",
+      doc_id: "doc-owner-a",
+      attachment: { artifact_id: "art-owner-a", file_name: "owner-a.txt", kind: "document" },
+    });
+
+    uploadComposerFiles([new File(["hello A"], "owner-a.txt", { type: "text/plain" })], undefined, ownerA);
+    expect(useAppStore.getState().attachments).toEqual([]);
+    expect(useAppStore.getState().draft).toBe("B draft");
+
+    await waitFor(() => expect(useAppStore.getState().conversationWorkbenchStates["conv-owner-a"]?.attachments[0]?.status).toBe("ready"));
+    expect(mocks.uploadAttachment).toHaveBeenCalledWith(
+      "session-1",
+      "conv-owner-a",
+      expect.any(File),
+      expect.objectContaining({ workspaceRoot: "/repo/owner-a" }),
+    );
+    expect(useAppStore.getState().attachments).toEqual([]);
+
+    // Deleted/invalid owner stops cleanly without polluting B.
+    mocks.uploadAttachment.mockClear();
+    uploadComposerFiles(
+      [new File(["ghost"], "ghost.txt", { type: "text/plain" })],
+      undefined,
+      { conversationId: "deleted-conv", draftId: null, workspaceRoot: "/repo/deleted" },
+    );
+    expect(useAppStore.getState().attachments).toEqual([]);
+    expect(mocks.uploadAttachment).not.toHaveBeenCalled();
+  });
 });

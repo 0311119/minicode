@@ -73,6 +73,7 @@ export interface ImageEditingCapabilities {
 
 export interface ImagePreviewOverlaySnapshot {
   open: boolean;
+  generation: number;
   ownerId: string | null;
   items: ImagePreviewItem[];
   activeIndex: number;
@@ -84,11 +85,13 @@ export interface ImagePreviewOverlaySnapshot {
 
 const INITIAL_SNAPSHOT: ImagePreviewOverlaySnapshot = {
   open: false,
+  generation: 0,
   ownerId: null,
   items: [],
   activeIndex: 0,
 };
 
+let overlayGeneration = 0;
 let snapshot: ImagePreviewOverlaySnapshot = INITIAL_SNAPSHOT;
 const listeners = new Set<() => void>();
 
@@ -129,8 +132,10 @@ export function openImagePreviewOverlay(options: OpenImagePreviewOverlayOptions)
   const safeIndex = options.items.length
     ? Math.max(0, Math.min(options.initialIndex ?? 0, options.items.length - 1))
     : 0;
+  overlayGeneration += 1;
   snapshot = {
     open: options.items.length > 0,
+    generation: overlayGeneration,
     ownerId: options.ownerId ?? null,
     items: options.items,
     activeIndex: safeIndex,
@@ -162,7 +167,7 @@ function itemsEqual(a: ImagePreviewItem[], b: ImagePreviewItem[]): boolean {
 
 export function updateImagePreviewOverlay(
   ownerId: string,
-  patch: Partial<Omit<ImagePreviewOverlaySnapshot, "ownerId">>,
+  patch: Partial<Omit<ImagePreviewOverlaySnapshot, "ownerId" | "generation">>,
 ) {
   if (!snapshot.open || snapshot.ownerId !== ownerId) return;
   const items = patch.items ?? snapshot.items;
@@ -180,9 +185,20 @@ export function updateImagePreviewOverlay(
   ) {
     return;
   }
+  const prevActive = snapshot.items[snapshot.activeIndex];
+  const nextActive = items[nextIndex];
+  const activeChanged = (
+    nextIndex !== snapshot.activeIndex
+    || prevActive?.id !== nextActive?.id
+    || prevActive?.src !== nextActive?.src
+  );
+  if (activeChanged) {
+    overlayGeneration += 1;
+  }
   snapshot = {
     ...snapshot,
     ...patch,
+    generation: activeChanged ? overlayGeneration : snapshot.generation,
     items,
     activeIndex: nextIndex,
   };
@@ -193,15 +209,20 @@ export function setImagePreviewActiveIndex(index: number) {
   if (!snapshot.open || snapshot.items.length === 0) return;
   const clamped = Math.max(0, Math.min(index, snapshot.items.length - 1));
   if (clamped === snapshot.activeIndex) return;
-  snapshot = { ...snapshot, activeIndex: clamped };
+  overlayGeneration += 1;
+  snapshot = { ...snapshot, generation: overlayGeneration, activeIndex: clamped };
   snapshot.onActiveIndexChange?.(clamped);
   emit();
 }
 
-export function closeImagePreviewOverlay(options?: { restoreFocus?: boolean }) {
+export function closeImagePreviewOverlay(options?: { restoreFocus?: boolean; expectedGeneration?: number }) {
   if (!snapshot.open) return;
+  if (options?.expectedGeneration !== undefined && snapshot.generation !== options.expectedGeneration) {
+    return;
+  }
   const restore = options?.restoreFocus !== false ? snapshot.onCloseFocusReturn : undefined;
-  snapshot = INITIAL_SNAPSHOT;
+  overlayGeneration += 1;
+  snapshot = { ...INITIAL_SNAPSHOT, generation: overlayGeneration };
   emit();
   if (restore) {
     // Allow dialog unmount to restore overflow before returning focus synchronously/on frame.

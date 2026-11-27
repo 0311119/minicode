@@ -12,7 +12,15 @@ import { ImagePreviewHeader } from "./ImagePreviewHeader";
 import { ImagePreviewToolbar, TOOLBAR_POSITION_STORAGE_KEY } from "./ImagePreviewToolbar";
 import { ImageEraseLayer, buildEraseMaskPngBlob } from "./ImageEraseLayer";
 import { ImagePreviewWorkspace } from "./ImagePreviewWorkspace";
-import { downloadImageItem, submitImageCommentsToConversation } from "./image-preview-composer-bridge";
+import { ImagePreviewOverlay } from "./ImagePreviewOverlay";
+import { closeImagePreviewOverlay, openImagePreviewOverlay } from "./image-preview-state";
+import {
+  attachAnnotatedPngToComposer,
+  captureImagePreviewOwner,
+  downloadImageItem,
+  submitImageCommentsToConversation,
+} from "./image-preview-composer-bridge";
+import { emptyConversationWorkbenchState } from "../../stores/ui-slice";
 
 const {
   saveMock,
@@ -34,8 +42,7 @@ vi.mock("../../overlays/ToastContainer", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../overlays/ToastContainer")>()),
   pushToast: pushToastMock,
 }));
-vi.mock("../../hooks/useWebSocket", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../hooks/useWebSocket")>()),
+vi.mock("../../hooks/useWebSocket", () => ({
   getWebSocket: getWebSocketMock,
 }));
 vi.mock("../../protocol/api", async (importOriginal) => ({
@@ -584,5 +591,862 @@ describe("image preview batch 55 reliability fixes", () => {
     } finally {
       portalHost.remove();
     }
+  });
+});
+
+describe("image preview batch 83 reliability fixes", () => {
+  const originalResizeObserver = globalThis.ResizeObserver;
+
+  beforeEach(() => {
+    closeImagePreviewOverlay({ restoreFocus: false });
+    pushToastMock.mockReset();
+    getWebSocketMock.mockReset().mockReturnValue({ sessionId: "sess-1" });
+    fetchAttachmentOriginalMock.mockReset();
+    uploadAttachmentMock.mockReset();
+    sendChatMessageMock.mockReset();
+    window.localStorage.removeItem(TOOLBAR_POSITION_STORAGE_KEY);
+    globalThis.ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-preview");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.classList.contains("mc-image-preview-toolbar-stage")) return new DOMRect(0, 0, 1000, 600);
+      if (this.classList.contains("mc-image-preview-toolbar-pill")) return new DOMRect(300, 540, 400, 42);
+      return new DOMRect(0, 0, 1000, 600);
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-preview-toolbar-stage")) return new DOMRect(0, 0, 1000, 600);
+      if (this.classList.contains("mc-image-preview-toolbar-pill")) return new DOMRect(300, 540, 400, 42);
+      return new DOMRect(0, 0, 1000, 600);
+    });
+    useAppStore.setState({
+      isConnected: true,
+      composerDraftsReady: true,
+      conversationId: "conv-A",
+      activeConversationDraftId: null,
+      workingDirectory: "/repo/a",
+      conversations: [
+        { id: "conv-A", title: "Conversation A", updatedAt: "", workspaceRoot: "/repo/a" },
+        { id: "conv-B", title: "Conversation B", updatedAt: "", workspaceRoot: "/repo/b" },
+      ],
+      conversationWorkbenchStates: {},
+      workspaceComposerDrafts: {},
+      sideChats: {},
+      draft: "A initial draft",
+      attachments: [],
+    });
+  });
+
+  afterEach(() => {
+    closeImagePreviewOverlay({ restoreFocus: false });
+    globalThis.ResizeObserver = originalResizeObserver;
+  });
+
+  const dispatchPointer = (
+    target: Element,
+    type: string,
+    pointerId: number,
+    clientX: number,
+    clientY: number,
+  ) => {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, {
+      isPrimary: true,
+      button: 0,
+      pointerType: "mouse",
+      pointerId,
+      clientX,
+      clientY,
+    });
+    fireEvent(target, event);
+    return event;
+  };
+
+  const dispatchKey = (
+    target: EventTarget,
+    key: string,
+    opts: { keyCode?: number; isComposing?: boolean; metaKey?: boolean; ctrlKey?: boolean } = {},
+  ) => {
+    const event = new KeyboardEvent("keydown", {
+      key,
+      bubbles: true,
+      cancelable: true,
+      metaKey: Boolean(opts.metaKey),
+      ctrlKey: Boolean(opts.ctrlKey),
+      isComposing: Boolean(opts.isComposing),
+    });
+    if (opts.keyCode !== undefined) {
+      Object.defineProperty(event, "keyCode", { configurable: true, value: opts.keyCode });
+      Object.defineProperty(event, "which", { configurable: true, value: opts.keyCode });
+    }
+    if (opts.isComposing !== undefined) {
+      Object.defineProperty(event, "isComposing", { configurable: true, value: opts.isComposing });
+    }
+    fireEvent(target, event);
+    return event;
+  };
+
+  const markOverlayImageLoaded = (altText: string) => {
+    const img = screen.getByAltText(altText) as HTMLImageElement;
+    Object.defineProperties(img, {
+      complete: { configurable: true, value: true },
+      naturalWidth: { configurable: true, value: 1000 },
+      naturalHeight: { configurable: true, value: 600 },
+    });
+    fireEvent.load(img);
+    return img;
+  };
+
+  it("FE-IMAGE-COMMENT-IME-KEYS: protects IME composition Enter/Escape on new and edit comment inputs", async () => {
+    const item = {
+      id: "img-ime-comment",
+      conversationId: "conv-A",
+      alt: "ime.png",
+      src: "data:image/png;base64,iVBORw0KGgo=",
+    };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "gallery-1", items: [item] });
+    });
+
+    const findCommentLayer = () =>
+      waitFor(() => {
+        const node = document.querySelector(".mc-image-comment-layer") as HTMLDivElement | null;
+        expect(node).toBeTruthy();
+        return node as HTMLDivElement;
+      });
+
+    const addCommentBtn = await screen.findByRole("button", { name: "Add comment" });
+    fireEvent.click(addCommentBtn);
+    const layer = await findCommentLayer();
+    expect(layer).toBeTruthy();
+
+    // 1. New comment IME Enter (keyCode 229, isComposing=false) and IME Escape must preserve input/candidate/selection/focus.
+    fireEvent.click(layer, { clientX: 250, clientY: 180 });
+    const newInput = (await screen.findByPlaceholderText("Add a comment...")) as HTMLInputElement;
+    fireEvent.compositionStart(newInput);
+    fireEvent.change(newInput, { target: { value: "zhongwen" } });
+    newInput.setSelectionRange(2, 5);
+    newInput.focus();
+
+    dispatchKey(newInput, "Enter", { keyCode: 229, isComposing: false });
+    expect(screen.getByPlaceholderText("Add a comment...")).toBe(newInput);
+    expect(newInput.value).toBe("zhongwen");
+    expect([newInput.selectionStart, newInput.selectionEnd]).toEqual([2, 5]);
+    expect(document.activeElement).toBe(newInput);
+    expect(screen.queryByRole("button", { name: /Comment 1:/ })).toBeNull();
+
+    dispatchKey(newInput, "Escape", { isComposing: true });
+    expect(screen.getByPlaceholderText("Add a comment...")).toBe(newInput);
+    expect(newInput.value).toBe("zhongwen");
+    expect(document.activeElement).toBe(newInput);
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    dispatchKey(newInput, "Escape", { keyCode: 229, isComposing: false });
+    expect(screen.getByPlaceholderText("Add a comment...")).toBe(newInput);
+    expect(newInput.value).toBe("zhongwen");
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // 2. End composition -> ordinary Enter commits comment.
+    fireEvent.compositionEnd(newInput);
+    dispatchKey(newInput, "Enter");
+    const pin1 = await screen.findByRole("button", { name: "Comment 1: zhongwen" });
+    expect(pin1).toBeTruthy();
+
+    // 3. Edit existing comment with IME Enter(229) & Escape(isComposing/229) preserves candidate/selection/original.
+    fireEvent.click(pin1);
+    const editInput = (await screen.findByPlaceholderText("Add a comment...")) as HTMLInputElement;
+    fireEvent.compositionStart(editInput);
+    fireEvent.change(editInput, { target: { value: "xiugaihou" } });
+    editInput.setSelectionRange(1, 4);
+    editInput.focus();
+
+    dispatchKey(editInput, "Enter", { keyCode: 229, isComposing: false });
+    expect(screen.getByPlaceholderText("Add a comment...")).toBe(editInput);
+    expect(editInput.value).toBe("xiugaihou");
+    expect([editInput.selectionStart, editInput.selectionEnd]).toEqual([1, 4]);
+    expect(document.activeElement).toBe(editInput);
+
+    dispatchKey(editInput, "Escape", { isComposing: true });
+    dispatchKey(editInput, "Escape", { keyCode: 229, isComposing: false });
+    expect(screen.getByPlaceholderText("Add a comment...")).toBe(editInput);
+    expect(editInput.value).toBe("xiugaihou");
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // 4. Ordinary Escape on edit cancels edit cleanly without deleting original comment or closing overlay.
+    fireEvent.compositionEnd(editInput);
+    dispatchKey(editInput, "Escape");
+    expect(screen.queryByPlaceholderText("Add a comment...")).toBeNull();
+    expect(screen.getByRole("button", { name: "Comment 1: zhongwen" })).toBeTruthy();
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+  });
+
+  it("FE-IMAGE-PREVIEW-STALE-COMMENT-CLOSE: late A comment settle never closes or clears same-gallery second image or B preview", async () => {
+    let resolveFetchA1!: (response: Response) => void;
+    let resolveFetchA2!: (response: Response) => void;
+    const pngBlob = new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (String(url).includes("img-a1")) {
+          return new Promise<Response>((resolve) => {
+            resolveFetchA1 = resolve;
+          });
+        }
+        if (String(url).includes("img-a2-cross")) {
+          return new Promise<Response>((resolve) => {
+            resolveFetchA2 = resolve;
+          });
+        }
+        return Promise.resolve(new Response(pngBlob, { status: 200, headers: { "content-type": "image/png" } }));
+      }),
+    );
+
+    const itemA1 = { id: "img-a1", conversationId: "conv-A", alt: "a1.png", src: "http://img.test/img-a1.png" };
+    const itemA2 = { id: "img-a2", conversationId: "conv-A", alt: "a2.png", src: "http://img.test/img-a2.png" };
+    render(<ImagePreviewOverlay />);
+
+    // Scenario 1: Same gallery ownerId -> close A1 while pending -> open second image (A2) and add unsent comment.
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "same-gallery", items: [itemA1, itemA2], initialIndex: 0 });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    const layer1 = await waitFor(() => document.querySelector(".mc-image-comment-layer") as HTMLDivElement);
+    fireEvent.click(layer1, { clientX: 200, clientY: 150 });
+    fireEvent.change(await screen.findByPlaceholderText("Add a comment..."), { target: { value: "A1 comment" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Send" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));
+    expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull();
+
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "same-gallery", items: [itemA1, itemA2], initialIndex: 1 });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    const layer2 = await waitFor(() => document.querySelector(".mc-image-comment-layer") as HTMLDivElement);
+    fireEvent.click(layer2, { clientX: 300, clientY: 200 });
+    fireEvent.change(await screen.findByPlaceholderText("Add a comment..."), { target: { value: "A2 unsent" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    expect(await screen.findByRole("button", { name: "Comment 1: A2 unsent" })).toBeTruthy();
+
+    await act(async () => {
+      resolveFetchA1(new Response(pngBlob, { status: 200, headers: { "content-type": "image/png" } }));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Comment 1: A2 unsent" })).toBeTruthy();
+    expect(sendChatMessageMock).not.toHaveBeenCalled();
+
+    // Scenario 2: Cross conversation A -> B late completion keeps B preview and B comments intact.
+    fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));
+    const itemA = { id: "img-a2-cross", conversationId: "conv-A", alt: "a.png", src: "http://img.test/img-a2-cross.png" };
+    const itemB = { id: "img-b", conversationId: "conv-B", alt: "b.png", src: "http://img.test/img-b.png" };
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "owner-a", items: [itemA] });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    const layerA = await waitFor(() => document.querySelector(".mc-image-comment-layer") as HTMLDivElement);
+    fireEvent.click(layerA, { clientX: 150, clientY: 150 });
+    fireEvent.change(await screen.findByPlaceholderText("Add a comment..."), { target: { value: "Old A comment" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Send" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ conversationId: "conv-B", workingDirectory: "/repo/b", draft: "B draft", attachments: [] });
+
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "owner-b", items: [itemB] });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    const layerB = await waitFor(() => document.querySelector(".mc-image-comment-layer") as HTMLDivElement);
+    fireEvent.click(layerB, { clientX: 400, clientY: 250 });
+    fireEvent.change(await screen.findByPlaceholderText("Add a comment..."), { target: { value: "B fresh comment" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+    await act(async () => {
+      resolveFetchA2(new Response("not found", { status: 404 }));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Comment 1: B fresh comment" })).toBeTruthy();
+    expect(pushToastMock).not.toHaveBeenCalled();
+
+    // Scenario 3: Normal active send on B closes preview once.
+    uploadAttachmentMock.mockResolvedValueOnce({ attachment: { artifact_id: "art-b", mime_type: "image/png" } });
+    sendChatMessageMock.mockResolvedValueOnce(true);
+    fireEvent.click(await screen.findByRole("button", { name: "Send" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull());
+    expect(sendChatMessageMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("FE-IMAGE-COMMENT-FALLBACK-OWNER: cancels cleanly on preview Close and isolates uncancelled fallback to original A owner", async () => {
+    const pngBytes = new Uint8Array([137, 80, 78, 71]);
+    const pngBlob = new Blob([pngBytes], { type: "image/png" });
+    let resolveSlowFetch!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>((resolve) => {
+        resolveSlowFetch = resolve;
+      })),
+    );
+    getWebSocketMock.mockReturnValue(null);
+    useAppStore.setState({ isConnected: false, conversationId: "conv-A", draft: "A original draft", attachments: [] });
+
+    const itemA = {
+      id: "fallback-a",
+      conversationId: "conv-A",
+      workspaceRoot: "/repo/a",
+      alt: "a-source.png",
+      downloadFilename: "a-source.png",
+      src: "http://img.test/fallback-a.png",
+    };
+
+    // 1. Offline comment submit aborted when preview Close is clicked before original image arrives -> B and A stay untouched.
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "fallback-overlay", items: [itemA] });
+    });
+    fireEvent.click(await screen.findByRole("button", { name: "Add comment" }));
+    const layer = await waitFor(() => document.querySelector(".mc-image-comment-layer") as HTMLDivElement);
+    fireEvent.click(layer, { clientX: 250, clientY: 200 });
+    fireEvent.change(await screen.findByPlaceholderText("Add a comment..."), { target: { value: "Offline closed A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Send" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ isConnected: true, conversationId: "conv-B", workingDirectory: "/repo/b", draft: "B clean draft", attachments: [] });
+    getWebSocketMock.mockReturnValue({ sessionId: "sess-reconnected" });
+
+    await act(async () => {
+      resolveSlowFetch(new Response(pngBlob, { status: 200, headers: { "content-type": "image/png" } }));
+      await Promise.resolve();
+    });
+
+    expect(uploadAttachmentMock).not.toHaveBeenCalled();
+    expect(pushToastMock).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "conv-B", draft: "B clean draft", attachments: [] });
+    expect(useAppStore.getState().conversationWorkbenchStates["conv-A"]).toMatchObject({
+      draft: "A original draft",
+      attachments: [],
+    });
+
+    // 2. Uncancelled offline fallback captured while on A, then reconnected & switched to B -> routes A draft + A image to conv-A only.
+    let resolveSlowFetch2!: (res: Response) => void;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>((resolve) => {
+        resolveSlowFetch2 = resolve;
+      })),
+    );
+    useAppStore.setState({
+      isConnected: false,
+      conversationId: "conv-A",
+      workingDirectory: "/repo/a",
+      draft: "A existing draft",
+      attachments: [],
+      conversationWorkbenchStates: {},
+    });
+    getWebSocketMock.mockReturnValue(null);
+
+    const pendingFallback = submitImageCommentsToConversation(itemA, [
+      { id: "c-off-1", x: 0.25, y: 0.5, text: "Check A layout" },
+    ]);
+
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "conv-B",
+      workingDirectory: "/repo/b",
+      draft: "B stays untouched",
+      attachments: [],
+    });
+    getWebSocketMock.mockReturnValue({ sessionId: "sess-reconnected" });
+    uploadAttachmentMock.mockResolvedValueOnce({
+      conversation_id: "conv-A",
+      artifact_id: "art-fallback-a",
+      doc_id: "doc-fallback-a",
+      file_name: "a-source.png",
+      attachment: { artifact_id: "art-fallback-a", kind: "image", mime_type: "image/png" },
+    });
+
+    resolveSlowFetch2(new Response(pngBlob, { status: 200, headers: { "content-type": "image/png" } }));
+    const outcome = await pendingFallback;
+    expect(outcome).toEqual({ ok: true, sentImmediately: false });
+    await waitFor(() => expect(uploadAttachmentMock).toHaveBeenCalledTimes(1));
+    expect(uploadAttachmentMock).toHaveBeenCalledWith(
+      "sess-reconnected",
+      "conv-A",
+      expect.objectContaining({ name: "a-source.png" }),
+      expect.objectContaining({ workspaceRoot: "/repo/a" }),
+    );
+    expect(useAppStore.getState()).toMatchObject({
+      conversationId: "conv-B",
+      draft: "B stays untouched",
+      attachments: [],
+    });
+    expect(useAppStore.getState().conversationWorkbenchStates["conv-A"].draft).toContain("A existing draft");
+    expect(useAppStore.getState().conversationWorkbenchStates["conv-A"].draft).toContain("Check A layout");
+    await waitFor(() =>
+      expect(useAppStore.getState().conversationWorkbenchStates["conv-A"].attachments[0]?.status).toBe("ready"),
+    );
+  });
+
+  it("FE-IMAGE-MARKUP-IME-KEYS, FE-IMAGE-MARKUP-MULTILINE-TEXT & FE-IMAGE-MARKUP-ESCAPE-DISCARDS-TEXT", async () => {
+    const strokeCalls: Array<{ text: string; x: number; y: number }> = [];
+    const fillCalls: Array<{ text: string; x: number; y: number }> = [];
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      strokeText: vi.fn((text: string, x: number, y: number) => {
+        strokeCalls.push({ text, x, y });
+      }),
+      fillText: vi.fn((text: string, x: number, y: number) => {
+        fillCalls.push({ text, x, y });
+      }),
+      font: "",
+      textBaseline: "top",
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }));
+    });
+
+    const item = { id: "mk-text", conversationId: "conv-A", workspaceRoot: "/repo/a", alt: "text.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "mk-text-owner", items: [item] });
+    });
+    markOverlayImageLoaded("text.png");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Annotate" }));
+    const svg = (await screen.findByRole("application", { name: "Markup canvas" })) as unknown as SVGSVGElement;
+    fireEvent.click(await screen.findByRole("button", { name: "Text" }));
+
+    // 1. IME composition protects Enter (229) and Escape (isComposing / 229).
+    dispatchPointer(svg, "pointerdown", 1, 200, 300);
+    const textarea = (await screen.findByPlaceholderText("Enter text...")) as HTMLTextAreaElement;
+    expect(textarea.tagName).toBe("TEXTAREA");
+    expect(textarea.getAttribute("aria-multiline")).toBe("true");
+    expect(textarea.getAttribute("wrap")).toBe("soft");
+
+    fireEvent.compositionStart(textarea);
+    fireEvent.change(textarea, { target: { value: "houxuan" } });
+    textarea.setSelectionRange(1, 4);
+    textarea.focus();
+
+    dispatchKey(textarea, "Enter", { keyCode: 229, isComposing: false });
+    expect(screen.getByPlaceholderText("Enter text...")).toBe(textarea);
+    expect(document.querySelectorAll(".mc-image-markup-text-node")).toHaveLength(0);
+    expect((screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement).disabled).toBe(true);
+    expect([textarea.selectionStart, textarea.selectionEnd]).toEqual([1, 4]);
+
+    dispatchKey(textarea, "Escape", { isComposing: true });
+    dispatchKey(textarea, "Escape", { keyCode: 229, isComposing: false });
+    expect(screen.getByPlaceholderText("Enter text...")).toBe(textarea);
+    expect(textarea.value).toBe("houxuan");
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+    fireEvent.compositionEnd(textarea);
+
+    // 2. Ordinary non-composing Escape commits text onto canvas and focuses canvas without exporting/closing.
+    fireEvent.change(textarea, { target: { value: "Ordinary Escape text" } });
+    dispatchKey(textarea, "Escape");
+    expect(screen.queryByPlaceholderText("Enter text...")).toBeNull();
+    expect(document.querySelectorAll(".mc-image-markup-text-node")).toHaveLength(1);
+    expect(document.querySelector(".mc-image-markup-text-node")?.textContent).toBe("Ordinary Escape text");
+    expect((screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(document.activeElement).toBe(svg);
+    expect(uploadAttachmentMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // 3. Multiline LF & CRLF support: ordinary Enter keeps editing, Cmd/Ctrl+Enter commits, Done draws lines separately.
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    dispatchPointer(svg, "pointerdown", 2, 100, 300);
+    const multiTextarea = (await screen.findByPlaceholderText("Enter text...")) as HTMLTextAreaElement;
+    fireEvent.change(multiTextarea, { target: { value: "LineA\r\nLineB" } });
+    expect(multiTextarea.value).toBe("LineA\nLineB");
+    multiTextarea.focus();
+    const ordinaryEnterEvent = dispatchKey(multiTextarea, "Enter");
+    expect(ordinaryEnterEvent.defaultPrevented).toBe(false);
+    expect(screen.getByPlaceholderText("Enter text...")).toBe(multiTextarea);
+
+    dispatchKey(multiTextarea, "Enter", { ctrlKey: true });
+    expect(screen.queryByPlaceholderText("Enter text...")).toBeNull();
+    const nodes = document.querySelectorAll(".mc-image-markup-text-node");
+    expect(nodes).toHaveLength(2);
+    expect(nodes[1].textContent).toBe("LineA\nLineB");
+
+    // 4. Directly create another multiline text and click Done without blur first -> verifies rasterization & line spacing.
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    dispatchPointer(svg, "pointerdown", 3, 150, 320);
+    const pendingDoneTextarea = (await screen.findByPlaceholderText("Enter text...")) as HTMLTextAreaElement;
+    fireEvent.change(pendingDoneTextarea, { target: { value: "TopLine\nBottomLine" } });
+
+    strokeCalls.length = 0;
+    fillCalls.length = 0;
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(uploadAttachmentMock).toHaveBeenCalledTimes(1));
+
+    const drawnBottom = fillCalls.find((call) => call.text === "BottomLine");
+    const drawnTop = fillCalls.find((call) => call.text === "TopLine");
+    expect(drawnTop).toBeTruthy();
+    expect(drawnBottom).toBeTruthy();
+    expect(drawnBottom!.y).toBeGreaterThan(drawnTop!.y + 10);
+    expect(fillCalls.some((call) => call.text === "LineA")).toBe(true);
+    expect(fillCalls.some((call) => call.text === "LineB")).toBe(true);
+  });
+
+  it("FE-IMAGE-MARKUP-POINTERCANCEL-COMMIT: rolls back pen/shape/move/eraser on pointercancel and lostpointercapture while keeping completed work", async () => {
+    const item = { id: "mk-cancel", alt: "cancel.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewWorkspace item={item} presentation="overlay" />);
+    const img = screen.getByAltText("cancel.png") as HTMLImageElement;
+    Object.defineProperties(img, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 600 } });
+    fireEvent.load(img);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Annotate" }));
+    const svg = (await screen.findByRole("application", { name: "Markup canvas" })) as unknown as SVGSVGElement;
+    const undoBtn = () => screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement;
+    const redoBtn = () => screen.getByRole("button", { name: "Redo" }) as HTMLButtonElement;
+    const doneBtn = () => screen.getByRole("button", { name: "Done" }) as HTMLButtonElement;
+
+    // 1. Pen pointercancel -> no path committed, Undo & Done remain disabled.
+    dispatchPointer(svg, "pointerdown", 10, 100, 100);
+    dispatchPointer(svg, "pointermove", 10, 220, 180);
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+    dispatchPointer(svg, "pointercancel", 10, 220, 180);
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(0);
+    expect(undoBtn().disabled).toBe(true);
+    expect(doneBtn().disabled).toBe(true);
+
+    // 2. Foreign pointerId cancel ignored; completed pen stroke followed by lostpointercapture stays committed.
+    dispatchPointer(svg, "pointerdown", 11, 100, 100);
+    dispatchPointer(svg, "pointermove", 11, 200, 150);
+    dispatchPointer(svg, "pointercancel", 999, 200, 150);
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+    dispatchPointer(svg, "pointerup", 11, 200, 150);
+    dispatchPointer(svg, "lostpointercapture", 11, 200, 150);
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+    expect(undoBtn().disabled).toBe(false);
+
+    // 3. Shape pointercancel rolls back draft rect and preserves redo history.
+    fireEvent.click(screen.getByRole("button", { name: "Shape" }));
+    dispatchPointer(svg, "pointerdown", 12, 300, 200);
+    dispatchPointer(svg, "pointermove", 12, 500, 400);
+    expect(svg.querySelectorAll("rect")).toHaveLength(1);
+    dispatchPointer(svg, "pointercancel", 12, 500, 400);
+    expect(svg.querySelectorAll("rect")).toHaveLength(0);
+
+    // Commit a real rectangle, then undo+redo check:
+    dispatchPointer(svg, "pointerdown", 13, 300, 200);
+    dispatchPointer(svg, "pointermove", 13, 500, 400);
+    dispatchPointer(svg, "pointerup", 13, 500, 400);
+    expect(svg.querySelectorAll("rect")).toHaveLength(1);
+    const rectBeforeMove = svg.querySelector("rect")!.getAttribute("x");
+
+    // 4. Select/Move lostpointercapture mid-drag restores original coordinates and selection without adding undo.
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    dispatchPointer(svg, "pointerdown", 14, 350, 250);
+    dispatchPointer(svg, "pointermove", 14, 550, 350);
+    expect(svg.querySelector("rect")!.getAttribute("x")).not.toBe(rectBeforeMove);
+    dispatchPointer(svg, "lostpointercapture", 14, 550, 350);
+    expect(svg.querySelector("rect")!.getAttribute("x")).toBe(rectBeforeMove);
+    expect(redoBtn().disabled).toBe(true);
+
+    // 5. Eraser pointercancel mid-drag restores erased rectangle without touching history.
+    fireEvent.click(screen.getByRole("button", { name: "Eraser" }));
+    dispatchPointer(svg, "pointerdown", 15, 350, 250);
+    expect(svg.querySelectorAll("rect")).toHaveLength(0);
+    dispatchPointer(svg, "pointercancel", 15, 350, 250);
+    expect(svg.querySelectorAll("rect")).toHaveLength(1);
+  });
+
+  it("FE-IMAGE-ERASE-POINTERCANCEL-COMMIT: reverts active erase mask stroke on pointercancel and lostpointercapture", async () => {
+    const redrawOps: string[] = [];
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      clearRect: vi.fn(() => redrawOps.push("clear")),
+      fillRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(() => redrawOps.push("arc")),
+      fill: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(() => redrawOps.push("lineTo")),
+      stroke: vi.fn(() => redrawOps.push("stroke")),
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+
+    const portalHost = document.createElement("div");
+    document.body.appendChild(portalHost);
+    try {
+      render(
+        <ImageEraseLayer
+          item={{ id: "erase-cancel", alt: "erase.png", src: "https://example.test/erase.png", downloadFilename: "erase.png" }}
+          naturalSize={{ width: 1000, height: 600 }}
+          capabilities={{
+            localMarkup: true,
+            localComment: true,
+            localEraseMask: true,
+            serverRemoveBackground: false,
+            serverResize: false,
+            serverEraseInpaint: false,
+          }}
+          toolbarPortalTarget={portalHost}
+          onCancel={() => {}}
+        />,
+      );
+      const canvas = screen.getByLabelText("Erase mask canvas");
+      const undoBtn = screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement;
+      const redoBtn = screen.getByRole("button", { name: "Redo" }) as HTMLButtonElement;
+      const exportBtn = screen.getByRole("button", { name: "Export mask" }) as HTMLButtonElement;
+
+      // 1. Cancelled stroke when empty keeps Undo & Export disabled and clears preview.
+      dispatchPointer(canvas, "pointerdown", 1, 20, 20);
+      dispatchPointer(canvas, "pointermove", 1, 60, 60);
+      redrawOps.length = 0;
+      dispatchPointer(canvas, "pointercancel", 1, 60, 60);
+      expect(redrawOps).toEqual(["clear"]);
+      expect(undoBtn.disabled).toBe(true);
+      expect(exportBtn.disabled).toBe(true);
+
+      // 2. Committed stroke #1 & #2, Undo #2 (now redoStack has #2), then cancel new stroke #3 -> keeps #1 and preserves Redo!
+      dispatchPointer(canvas, "pointerdown", 2, 20, 20);
+      dispatchPointer(canvas, "pointermove", 2, 50, 50);
+      dispatchPointer(canvas, "pointercancel", 999, 50, 50); // unrelated pointerId ignored
+      dispatchPointer(canvas, "pointerup", 2, 50, 50);
+      dispatchPointer(canvas, "lostpointercapture", 2, 50, 50); // post-up lostpointercapture does not revert #1
+      expect(undoBtn.disabled).toBe(false);
+      expect(exportBtn.disabled).toBe(false);
+
+      dispatchPointer(canvas, "pointerdown", 3, 80, 80);
+      dispatchPointer(canvas, "pointerup", 3, 80, 80);
+      fireEvent.click(undoBtn);
+      expect(redoBtn.disabled).toBe(false);
+
+      dispatchPointer(canvas, "pointerdown", 4, 120, 120);
+      dispatchPointer(canvas, "pointermove", 4, 160, 160);
+      dispatchPointer(canvas, "lostpointercapture", 4, 160, 160);
+      expect(undoBtn.disabled).toBe(false);
+      expect(redoBtn.disabled).toBe(false);
+      expect(exportBtn.disabled).toBe(false);
+    } finally {
+      portalHost.remove();
+    }
+  });
+
+  it("FE-IMAGE-MARKUP-SAVE-OWNER: aborts export/upload on Close and routes uncancelled captured owner to A or sideChat only", async () => {
+    let resolveToBlob!: (blob: Blob | null) => void;
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      resolveToBlob = cb;
+    });
+
+    const itemA = { id: "mk-save-a", conversationId: "conv-A", workspaceRoot: "/repo/a", alt: "convA.png", downloadFilename: "convA.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    const itemB = { id: "mk-save-b", conversationId: "conv-B", workspaceRoot: "/repo/b", alt: "convB.png", downloadFilename: "convB.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "mk-owner-a", items: [itemA] });
+    });
+    markOverlayImageLoaded("convA.png");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Annotate" }));
+    const svg = (await screen.findByRole("application", { name: "Markup canvas" })) as unknown as SVGSVGElement;
+    dispatchPointer(svg, "pointerdown", 1, 100, 100);
+    dispatchPointer(svg, "pointermove", 1, 200, 200);
+    dispatchPointer(svg, "pointerup", 1, 200, 200);
+
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(resolveToBlob).toBeTypeOf("function"));
+
+    // Close preview while toBlob is pending, switch to B and open B preview.
+    fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ conversationId: "conv-B", workingDirectory: "/repo/b", draft: "B draft", attachments: [] });
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "mk-owner-b", items: [itemB] });
+    });
+
+    await act(async () => {
+      resolveToBlob(new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }));
+      await Promise.resolve();
+    });
+
+    expect(uploadAttachmentMock).not.toHaveBeenCalled();
+    expect(pushToastMock).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "conv-B", draft: "B draft", attachments: [] });
+    expect(useAppStore.getState().conversationWorkbenchStates["conv-A"].attachments).toEqual([]);
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // Direct owner-captured bridge save after switching to B still routes A's markup PNG strictly to conv-A (and sideChat to sideChat).
+    useAppStore.setState({ conversationId: "conv-A", workingDirectory: "/repo/a", draft: "A draft", attachments: [] });
+    const capturedA = captureImagePreviewOwner(itemA);
+    useAppStore.getState().snapshotWorkbenchState();
+    useAppStore.setState({ conversationId: "conv-B", workingDirectory: "/repo/b", draft: "B draft", attachments: [] });
+
+    uploadAttachmentMock.mockResolvedValueOnce({
+      conversation_id: "conv-A",
+      artifact_id: "art-mk-a",
+      doc_id: "doc-mk-a",
+      file_name: "convA-markup.png",
+      attachment: { artifact_id: "art-mk-a", kind: "image", mime_type: "image/png" },
+    });
+    expect(attachAnnotatedPngToComposer(new Blob(["png"], { type: "image/png" }), itemA, "", { owner: capturedA })).toBe(true);
+    await waitFor(() => expect(uploadAttachmentMock).toHaveBeenCalledTimes(1));
+    expect(uploadAttachmentMock).toHaveBeenCalledWith(
+      "sess-1",
+      "conv-A",
+      expect.objectContaining({ name: "convA-markup.png" }),
+      expect.objectContaining({ workspaceRoot: "/repo/a" }),
+    );
+    expect(useAppStore.getState().attachments).toEqual([]);
+    await waitFor(() =>
+      expect(useAppStore.getState().conversationWorkbenchStates["conv-A"].attachments[0]?.status).toBe("ready"),
+    );
+
+    // sideChat destination stays scoped to sideChat only.
+    useAppStore.setState({
+      sideChats: {
+        "side-1": { id: "side-1", workspaceRoot: "/repo/side", messages: [], isStreaming: false, draft: "", attachments: [] },
+      },
+    });
+    uploadAttachmentMock.mockResolvedValueOnce({
+      conversation_id: "side-1",
+      artifact_id: "art-side-mk",
+      doc_id: "doc-side-mk",
+      file_name: "side-markup.png",
+      attachment: { artifact_id: "art-side-mk", kind: "image", mime_type: "image/png" },
+    });
+    expect(attachAnnotatedPngToComposer(new Blob(["png"], { type: "image/png" }), {
+      id: "side-img",
+      conversationId: "side-1",
+      downloadFilename: "side.png",
+      alt: "side.png",
+      src: "data:image/png;base64,iVBORw0KGgo=",
+    })).toBe(true);
+    await waitFor(() => expect(useAppStore.getState().sideChats["side-1"].attachments?.[0]?.status).toBe("ready"));
+    expect(useAppStore.getState().attachments).toEqual([]);
+  });
+
+  it("FE-IMAGE-MARKUP-DISCARD-CONFIRM: shows Keep editing / Discard changes dialog when dirty and preserves clean Cancel & Done", async () => {
+    const item = { id: "mk-discard", alt: "discard.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "mk-discard-owner", items: [item] });
+    });
+    markOverlayImageLoaded("discard.png");
+
+    // 1. Clean Cancel returns to view without confirmation dialog.
+    fireEvent.click(await screen.findByRole("button", { name: "Annotate" }));
+    expect(await screen.findByRole("application", { name: "Markup canvas" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
+    expect(screen.queryByRole("application", { name: "Markup canvas" })).toBeNull();
+
+    // 2. Dirty stroke Cancel opens confirmation dialog with Keep editing default focus -> Keep editing preserves stroke.
+    fireEvent.click(await screen.findByRole("button", { name: "Annotate" }));
+    const svg = (await screen.findByRole("application", { name: "Markup canvas" })) as unknown as SVGSVGElement;
+    dispatchPointer(svg, "pointerdown", 1, 100, 100);
+    dispatchPointer(svg, "pointermove", 1, 250, 200);
+    dispatchPointer(svg, "pointerup", 1, 250, 200);
+    expect(svg.querySelectorAll(":scope > path")).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    const discardDialog = await screen.findByRole("dialog", { name: "Discard changes?" });
+    expect(screen.getByText("Your changes won't be saved")).toBeTruthy();
+    const keepBtn = screen.getByRole("button", { name: "Keep editing" });
+    expect(document.activeElement).toBe(keepBtn);
+
+    // Escape inside confirmation keeps editing without closing confirmation's parent preview.
+    dispatchKey(discardDialog, "Escape");
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
+    expect(screen.getByRole("application", { name: "Markup canvas" }).querySelectorAll(":scope > path")).toHaveLength(1);
+    expect((screen.getByRole("button", { name: "Undo" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // Clicking backdrop or Keep editing also preserves local edits & active pending text.
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
+    dispatchPointer(svg, "pointerdown", 2, 120, 240);
+    const pendingText = (await screen.findByPlaceholderText("Enter text...")) as HTMLTextAreaElement;
+    fireEvent.change(pendingText, { target: { value: "Keep this unsaved text" } });
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
+    expect((screen.getByPlaceholderText("Enter text...") as HTMLTextAreaElement).value).toBe("Keep this unsaved text");
+    expect(screen.getByRole("application", { name: "Markup canvas" }).querySelectorAll(":scope > path")).toHaveLength(1);
+
+    // Clicking Discard changes returns to view, clears local edits, zero uploads.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await screen.findByRole("dialog", { name: "Discard changes?" });
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
+    expect(screen.queryByRole("application", { name: "Markup canvas" })).toBeNull();
+    expect(uploadAttachmentMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+
+    // 3. Saving with Done never pops discard confirmation.
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      drawImage: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((cb) => {
+      cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }));
+    });
+    uploadAttachmentMock.mockResolvedValueOnce({ attachment: { artifact_id: "art-done-no-confirm", kind: "image", mime_type: "image/png" } });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Annotate" }));
+    const svg2 = (await screen.findByRole("application", { name: "Markup canvas" })) as unknown as SVGSVGElement;
+    dispatchPointer(svg2, "pointerdown", 3, 100, 100);
+    dispatchPointer(svg2, "pointermove", 3, 200, 200);
+    dispatchPointer(svg2, "pointerup", 3, 200, 200);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull());
+    expect(screen.queryByRole("dialog", { name: "Discard changes?" })).toBeNull();
   });
 });

@@ -225,7 +225,6 @@ export function ImageEraseLayer({
       points: [mapped.canvasPoint],
     };
     activeStrokeRef.current = stroke;
-    setRedoStack([]);
     redrawPreview([...strokes, stroke]);
   };
 
@@ -249,7 +248,19 @@ export function ImageEraseLayer({
     if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+    setRedoStack([]);
     setStrokes((prev) => [...prev, active]);
+  };
+
+  const cancelStroke = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    const active = activeStrokeRef.current;
+    if (!active || pointerIdRef.current !== event.pointerId) return;
+    pointerIdRef.current = null;
+    activeStrokeRef.current = null;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    redrawPreview(strokes);
   };
 
   const handleExportMask = async () => {
@@ -363,7 +374,8 @@ export function ImageEraseLayer({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={finishStroke}
-        onPointerCancel={finishStroke}
+        onPointerCancel={cancelStroke}
+        onLostPointerCapture={cancelStroke}
         onPointerLeave={() => setCursorCss(null)}
       />
       {cursorCss && (

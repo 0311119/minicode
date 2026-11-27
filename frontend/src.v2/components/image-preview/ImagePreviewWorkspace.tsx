@@ -23,6 +23,7 @@ import { useAppStore } from "../../stores";
 import { ImagePreviewHeader } from "./ImagePreviewHeader";
 import { ImagePreviewToolbar, type ImageEditingMode } from "./ImagePreviewToolbar";
 import {
+  captureImagePreviewOwner,
   submitImageCommentsToConversation,
   type ImageCommentEntry,
 } from "./image-preview-composer-bridge";
@@ -129,6 +130,9 @@ export function ImagePreviewWorkspace({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const lastMousePosRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const previewSessionRef = useRef(0);
+  const commentAbortRef = useRef<AbortController | null>(null);
+  const markupRequestCancelRef = useRef<(() => void) | null>(null);
   const activePointersRef = useRef(new Map<number, { clientX: number; clientY: number }>());
   const pinchSessionRef = useRef<{ startDistance: number; startZoom: number } | null>(null);
   const panSessionRef = useRef<{
@@ -140,6 +144,24 @@ export function ImagePreviewWorkspace({
     moved: boolean;
   } | null>(null);
   const suppressClickCloseRef = useRef(false);
+
+  const abortPendingCommentSubmit = useCallback(() => {
+    commentAbortRef.current?.abort();
+    commentAbortRef.current = null;
+  }, []);
+
+  const handleRequestClose = useMemo(
+    () => (
+      onClose
+        ? () => {
+            previewSessionRef.current += 1;
+            abortPendingCommentSubmit();
+            onClose();
+          }
+        : undefined
+    ),
+    [abortPendingCommentSubmit, onClose],
+  );
 
   const [loadedSizeEntry, setLoadedSizeEntry] = useState<{ src: string; width: number; height: number } | null>(null);
   const [viewportSize, setViewportSize] = useState<ImageDimensions | null>(null);
@@ -184,13 +206,19 @@ export function ImagePreviewWorkspace({
     [item.src],
   );
 
-  // Reset image-specific view state whenever the preview target changes.
+  // Reset image-specific view state and abort pending submissions whenever target changes or unmounts.
   useEffect(() => {
+    previewSessionRef.current += 1;
+    abortPendingCommentSubmit();
     setMode("view");
     setComments([]);
     setSubmittingComments(false);
     setEditingSurfaceRect(null);
-  }, [item.id, item.src]);
+    return () => {
+      previewSessionRef.current += 1;
+      abortPendingCommentSubmit();
+    };
+  }, [abortPendingCommentSubmit, item.id, item.src]);
 
   useEffect(() => {
     onEditingModeChange?.(mode);
@@ -200,14 +228,21 @@ export function ImagePreviewWorkspace({
     if (!registerEscapeCancel) return;
     registerEscapeCancel(() => {
       if (mode === "view") return false;
-      setMode("view");
+      if (mode === "markup" && markupRequestCancelRef.current) {
+        markupRequestCancelRef.current();
+        return true;
+      }
       if (mode === "comment") {
+        previewSessionRef.current += 1;
+        abortPendingCommentSubmit();
+        setSubmittingComments(false);
         setComments([]);
       }
+      setMode("view");
       return true;
     });
     return () => registerEscapeCancel(null);
-  }, [mode, registerEscapeCancel]);
+  }, [abortPendingCommentSubmit, mode, registerEscapeCancel]);
 
   const measureViewport = useCallback(() => {
     const dims = readElementDimensions(viewportRef.current);
@@ -571,7 +606,7 @@ export function ImagePreviewWorkspace({
       return;
     }
     if (event.target === viewportRef.current) {
-      onClose?.();
+      handleRequestClose?.();
     }
   };
 
@@ -610,18 +645,34 @@ export function ImagePreviewWorkspace({
 
   const handleSubmitComments = async () => {
     if (comments.length === 0 || submittingComments) return;
+    const sessionToken = previewSessionRef.current;
+    const controller = new AbortController();
+    commentAbortRef.current?.abort();
+    commentAbortRef.current = controller;
+    const owner = captureImagePreviewOwner(item);
     setSubmittingComments(true);
     try {
-      const result = await submitImageCommentsToConversation(item, comments);
+      const result = await submitImageCommentsToConversation(item, comments, {
+        signal: controller.signal,
+        owner,
+      });
+      if (controller.signal.aborted || previewSessionRef.current !== sessionToken) {
+        return;
+      }
       if (result.ok) {
         setComments([]);
         setMode("view");
         if (presentation === "overlay") {
-          onClose?.();
+          handleRequestClose?.();
         }
       }
     } finally {
-      setSubmittingComments(false);
+      if (commentAbortRef.current === controller) {
+        commentAbortRef.current = null;
+      }
+      if (previewSessionRef.current === sessionToken) {
+        setSubmittingComments(false);
+      }
     }
   };
 
@@ -665,7 +716,7 @@ export function ImagePreviewWorkspace({
         onSelectZoomToFit={() => applyZoomWithAnchor(null)}
         onOpenInSidePanel={onOpenInSidePanel}
         onOpenOverlay={onOpenOverlay}
-        onClose={onClose}
+        onClose={handleRequestClose}
         extraTrailing={extraTrailing}
       />
 
@@ -743,11 +794,14 @@ export function ImagePreviewWorkspace({
                       imageElement={imageRef.current}
                       naturalSize={naturalSize}
                       toolbarPortalTarget={toolbarPortalTarget}
+                      registerRequestCancel={(handler) => {
+                        markupRequestCancelRef.current = handler;
+                      }}
                       onCancel={() => setMode("view")}
                       onSaved={() => {
                         setMode("view");
                         if (presentation === "overlay") {
-                          onClose?.();
+                          handleRequestClose?.();
                         }
                       }}
                     />
@@ -769,6 +823,9 @@ export function ImagePreviewWorkspace({
             onStartComment={() => setMode("comment")}
             onSubmitComments={() => void handleSubmitComments()}
             onCancelComment={() => {
+              previewSessionRef.current += 1;
+              abortPendingCommentSubmit();
+              setSubmittingComments(false);
               setComments([]);
               setMode("view");
             }}

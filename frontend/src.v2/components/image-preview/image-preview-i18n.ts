@@ -86,6 +86,11 @@ const IMAGE_PREVIEW_MESSAGES = {
   "无法下载图片": "Could not download image",
   "无法获取原图，评论未发送，请重试。": "Could not load original image; comments were not sent. Please retry.",
   "导出擦除遮罩失败，请重试。": "Failed to export erase mask. Please try again.",
+  "标注画布": "Markup canvas",
+  "丢弃更改？": "Discard changes?",
+  "你的更改将不会被保存": "Your changes won't be saved",
+  "继续编辑": "Keep editing",
+  "丢弃更改": "Discard changes",
 } as const;
 
 export type ImagePreviewTranslationKey = keyof typeof IMAGE_PREVIEW_MESSAGES;

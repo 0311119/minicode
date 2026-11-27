@@ -9,6 +9,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { useImagePreviewI18n } from "./image-preview-i18n";
+import { isImeComposingEvent, useEscapeKey, useFocusTrap } from "../../hooks/useFocusTrap";
 import { pushToast } from "../../overlays/ToastContainer";
 import {
   ArrowShapeIcon,
@@ -25,7 +26,10 @@ import {
   TextToolIcon,
   UndoIcon,
 } from "./image-preview-icons";
-import { attachAnnotatedPngToComposer } from "./image-preview-composer-bridge";
+import {
+  attachAnnotatedPngToComposer,
+  captureImagePreviewOwner,
+} from "./image-preview-composer-bridge";
 import type { ImagePreviewItem } from "./image-preview-state";
 import type { ImageDimensions } from "./image-preview-zoom-core";
 
@@ -72,6 +76,7 @@ export interface ImageMarkupEditorProps {
   toolbarPortalTarget: HTMLDivElement | null;
   onCancel: () => void;
   onSaved: () => void;
+  registerRequestCancel?: (handler: (() => void) | null) => void;
 }
 
 const COLOR_PRESETS = [
@@ -87,6 +92,10 @@ const COLOR_PRESETS = [
 const STROKE_WIDTHS = [3, 6, 10] as const;
 const MAX_COMPOSITE_PIXELS = 2e7;
 const MAX_COMPOSITE_BYTES = 20 * 1024 * 1024;
+
+function normalizeMarkupText(value: string): string {
+  return value.replace(/\r\n?/g, "\n");
+}
 
 function clampUnit(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -121,13 +130,17 @@ function hitTestElement(el: MarkupElement, point: NormPoint): boolean {
     return false;
   }
   if (el.type === "text") {
-    const approxWidth = Math.max(0.08, Math.min(0.4, el.text.length * 0.018));
-    const approxHeight = 0.06;
+    const lines = normalizeMarkupText(el.text).split("\n");
+    const maxLineLength = Math.max(1, ...lines.map((line) => line.length));
+    const approxWidth = Math.max(0.08, Math.min(0.6, maxLineLength * 0.018));
+    const lineSpan = 0.045;
+    const topY = Math.max(0, el.y - lineSpan);
+    const bottomY = Math.min(1, topY + Math.max(1, lines.length) * lineSpan + 0.025);
     return (
       point.x >= el.x - 0.015
       && point.x <= el.x + approxWidth
-      && point.y >= el.y - approxHeight
-      && point.y <= el.y + 0.02
+      && point.y >= topY
+      && point.y <= bottomY
     );
   }
   if (el.type === "line" || el.type === "arrow") {
@@ -199,14 +212,26 @@ function drawElementOnCanvas(
   }
 
   if (el.type === "text") {
+    const lines = normalizeMarkupText(el.text).split("\n");
     const pxFontSize = Math.max(16, Math.round(el.fontSize * scaleFactor));
+    const lineHeight = Math.round(pxFontSize * 1.25);
     ctx.font = `600 ${pxFontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-    ctx.textBaseline = "bottom";
+    ctx.textBaseline = "top";
     ctx.lineWidth = Math.max(2, pxFontSize * 0.14);
     ctx.strokeStyle = el.color.toLowerCase() === "#111827" ? "rgba(255,255,255,0.8)" : "rgba(0,0,0,0.6)";
-    ctx.strokeText(el.text, el.x * width, el.y * height);
-    ctx.fillStyle = el.color;
-    ctx.fillText(el.text, el.x * width, el.y * height);
+    const startX = el.x * width;
+    const startY = Math.max(
+      0,
+      Math.min(Math.max(0, height - lines.length * lineHeight), el.y * height - pxFontSize),
+    );
+    for (let index = 0; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (!line) continue;
+      const lineY = startY + index * lineHeight;
+      ctx.strokeText(line, startX, lineY);
+      ctx.fillStyle = el.color;
+      ctx.fillText(line, startX, lineY);
+    }
     ctx.restore();
     return;
   }
@@ -283,12 +308,17 @@ export function ImageMarkupEditor({
   toolbarPortalTarget,
   onCancel,
   onSaved,
+  registerRequestCancel,
 }: ImageMarkupEditorProps) {
   const { t: tr } = useImagePreviewI18n();
   const svgRef = useRef<SVGSVGElement | null>(null);
-  const textInputRef = useRef<HTMLInputElement | null>(null);
+  const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const shapesBtnRef = useRef<HTMLButtonElement | null>(null);
   const shapesMenuRef = useRef<HTMLDivElement | null>(null);
+  const saveAbortRef = useRef<AbortController | null>(null);
+  const isTextComposingRef = useRef(false);
+  const committedTextDraftIdRef = useRef<string | null>(null);
+  const confirmingDiscardRef = useRef(false);
 
   const [tool, setTool] = useState<MarkupToolKind>("pen");
   const [shapeKind, setShapeKind] = useState<MarkupShapeKind>("rectangle");
@@ -301,57 +331,87 @@ export function ImageMarkupEditor({
   const [strokeWidth, setStrokeWidth] = useState<number>(STROKE_WIDTHS[1]);
 
   const [elements, setElements] = useState<MarkupElement[]>([]);
+  const elementsRef = useRef<MarkupElement[]>(elements);
+  elementsRef.current = elements;
   const [redoStack, setRedoStack] = useState<MarkupElement[][]>([]);
   const [undoHistory, setUndoHistory] = useState<MarkupElement[][]>([]);
   const [draftElement, setDraftElement] = useState<MarkupElement | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [textDraft, setTextDraft] = useState<{ x: number; y: number; value: string } | null>(null);
+  const [textDraft, setTextDraft] = useState<{ id: string; x: number; y: number; value: string } | null>(null);
+  const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+  confirmingDiscardRef.current = confirmingDiscard;
   const [saving, setSaving] = useState(false);
 
   const dragSessionRef = useRef<
     | { kind: "pen"; pointerId: number; element: Extract<MarkupElement, { type: "pen" }> }
     | { kind: "shape"; pointerId: number; element: Extract<MarkupElement, { type: MarkupShapeKind }> }
-    | { kind: "move"; pointerId: number; targetId: string; lastPoint: NormPoint; initialElements: MarkupElement[] }
-    | { kind: "erase"; pointerId: number; changed: boolean; initialElements: MarkupElement[] }
+    | {
+        kind: "move";
+        pointerId: number;
+        targetId: string;
+        lastPoint: NormPoint;
+        moved: boolean;
+        initialElements: MarkupElement[];
+        initialSelectedId: string | null;
+      }
+    | {
+        kind: "erase";
+        pointerId: number;
+        changed: boolean;
+        initialElements: MarkupElement[];
+        initialSelectedId: string | null;
+      }
     | null
   >(null);
 
+  useEffect(() => {
+    return () => {
+      saveAbortRef.current?.abort();
+      saveAbortRef.current = null;
+    };
+  }, [item.id, item.src]);
+
+  const commitElements = useCallback((nextElements: MarkupElement[]) => {
+    elementsRef.current = nextElements;
+    setElements(nextElements);
+  }, []);
+
   const pushCommit = useCallback(
     (nextElements: MarkupElement[], prevSnapshot?: MarkupElement[]) => {
-      setUndoHistory((hist) => [...hist, prevSnapshot ?? elements]);
+      setUndoHistory((hist) => [...hist, prevSnapshot ?? elementsRef.current]);
       setRedoStack([]);
-      setElements(nextElements);
+      commitElements(nextElements);
     },
-    [elements],
+    [commitElements],
   );
 
   const handleUndo = useCallback(() => {
     setUndoHistory((hist) => {
       if (hist.length === 0) return hist;
       const previous = hist[hist.length - 1];
-      setRedoStack((redoPrev) => [...redoPrev, elements]);
-      setElements(previous);
+      setRedoStack((redoPrev) => [...redoPrev, elementsRef.current]);
+      commitElements(previous);
       setSelectedId(null);
       return hist.slice(0, -1);
     });
-  }, [elements]);
+  }, [commitElements]);
 
   const handleRedo = useCallback(() => {
     setRedoStack((redoPrev) => {
       if (redoPrev.length === 0) return redoPrev;
       const restored = redoPrev[redoPrev.length - 1];
-      setUndoHistory((hist) => [...hist, elements]);
-      setElements(restored);
+      setUndoHistory((hist) => [...hist, elementsRef.current]);
+      commitElements(restored);
       setSelectedId(null);
       return redoPrev.slice(0, -1);
     });
-  }, [elements]);
+  }, [commitElements]);
 
   useEffect(() => {
-    if (textDraft) {
+    if (textDraft?.id) {
       queueMicrotask(() => textInputRef.current?.focus());
     }
-  }, [textDraft]);
+  }, [textDraft?.id]);
 
   useEffect(() => {
     if (!shapesOpen) return;
@@ -367,7 +427,7 @@ export function ImageMarkupEditor({
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (textDraft) return;
+      if (textDraft || confirmingDiscard || saving) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
         event.preventDefault();
         if (event.shiftKey) handleRedo();
@@ -383,13 +443,13 @@ export function ImageMarkupEditor({
         const target = event.target as HTMLElement | null;
         if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
         event.preventDefault();
-        pushCommit(elements.filter((itemEl) => itemEl.id !== selectedId));
+        pushCommit(elementsRef.current.filter((itemEl) => itemEl.id !== selectedId));
         setSelectedId(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [elements, handleRedo, handleUndo, pushCommit, selectedId, textDraft]);
+  }, [confirmingDiscard, handleRedo, handleUndo, pushCommit, saving, selectedId, textDraft]);
 
   const toNormPoint = (event: ReactPointerEvent<SVGSVGElement>): NormPoint | null => {
     const svg = svgRef.current;
@@ -402,27 +462,39 @@ export function ImageMarkupEditor({
     };
   };
 
-  const commitTextDraft = () => {
-    if (!textDraft) return;
-    const trimmed = textDraft.value.trim();
-    if (trimmed) {
-      const created: MarkupElement = {
-        id: nextId(),
-        type: "text",
-        x: textDraft.x,
-        y: textDraft.y,
-        text: trimmed,
-        color,
-        fontSize: 22 + strokeWidth * 2,
-      };
-      pushCommit([...elements, created]);
-      setSelectedId(created.id);
-    }
-    setTextDraft(null);
-  };
+  const commitTextDraft = useCallback(
+    (options?: { focusCanvas?: boolean }): MarkupElement | null => {
+      if (!textDraft || committedTextDraftIdRef.current === textDraft.id) {
+        return null;
+      }
+      committedTextDraftIdRef.current = textDraft.id;
+      isTextComposingRef.current = false;
+      const normalized = normalizeMarkupText(textDraft.value);
+      let created: MarkupElement | null = null;
+      if (normalized.trim().length > 0) {
+        created = {
+          id: nextId(),
+          type: "text",
+          x: textDraft.x,
+          y: textDraft.y,
+          text: normalized.trim(),
+          color,
+          fontSize: 22 + strokeWidth * 2,
+        };
+        pushCommit([...elementsRef.current, created]);
+        setSelectedId(created.id);
+      }
+      setTextDraft(null);
+      if (options?.focusCanvas) {
+        svgRef.current?.focus({ preventScroll: true });
+      }
+      return created;
+    },
+    [color, pushCommit, strokeWidth, textDraft],
+  );
 
   const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
-    if (!event.isPrimary || event.button !== 0 || saving) return;
+    if (!event.isPrimary || event.button !== 0 || saving || confirmingDiscard) return;
     event.preventDefault();
     event.stopPropagation();
 
@@ -435,16 +507,20 @@ export function ImageMarkupEditor({
     if (!pt) return;
 
     if (tool === "text") {
-      setTextDraft({ x: pt.x, y: pt.y, value: "" });
+      const draftId = nextId();
+      committedTextDraftIdRef.current = null;
+      isTextComposingRef.current = false;
+      setTextDraft({ id: draftId, x: pt.x, y: pt.y, value: "" });
       return;
     }
 
     if (tool === "select") {
-      const hit = [...elements].reverse().find((el) => hitTestElement(el, pt));
+      const hit = [...elementsRef.current].reverse().find((el) => hitTestElement(el, pt));
       if (!hit) {
         setSelectedId(null);
         return;
       }
+      const prevSelectedId = selectedId;
       setSelectedId(hit.id);
       event.currentTarget.setPointerCapture?.(event.pointerId);
       dragSessionRef.current = {
@@ -452,22 +528,26 @@ export function ImageMarkupEditor({
         pointerId: event.pointerId,
         targetId: hit.id,
         lastPoint: pt,
-        initialElements: elements,
+        moved: false,
+        initialElements: elementsRef.current,
+        initialSelectedId: prevSelectedId,
       };
       return;
     }
 
     if (tool === "eraser") {
       event.currentTarget.setPointerCapture?.(event.pointerId);
-      const filtered = elements.filter((el) => !hitTestElement(el, pt));
-      const changed = filtered.length !== elements.length;
+      const snapshot = elementsRef.current;
+      const filtered = snapshot.filter((el) => !hitTestElement(el, pt));
+      const changed = filtered.length !== snapshot.length;
       dragSessionRef.current = {
         kind: "erase",
         pointerId: event.pointerId,
         changed,
-        initialElements: elements,
+        initialElements: snapshot,
+        initialSelectedId: selectedId,
       };
-      if (changed) setElements(filtered);
+      if (changed) commitElements(filtered);
       return;
     }
 
@@ -522,13 +602,19 @@ export function ImageMarkupEditor({
       const dx = pt.x - active.lastPoint.x;
       const dy = pt.y - active.lastPoint.y;
       active.lastPoint = pt;
-      setElements((prev) =>
-        prev.map((el) => (el.id === active.targetId ? translateElement(el, dx, dy) : el)),
-      );
+      if (dx !== 0 || dy !== 0) {
+        active.moved = true;
+      }
+      setElements((prev) => {
+        const next = prev.map((el) => (el.id === active.targetId ? translateElement(el, dx, dy) : el));
+        elementsRef.current = next;
+        return next;
+      });
     } else if (active.kind === "erase") {
       setElements((prev) => {
         const next = prev.filter((el) => !hitTestElement(el, pt));
         if (next.length !== prev.length) active.changed = true;
+        elementsRef.current = next;
         return next;
       });
     }
@@ -544,17 +630,17 @@ export function ImageMarkupEditor({
 
     if (active.kind === "pen") {
       setDraftElement(null);
-      pushCommit([...elements, active.element]);
+      pushCommit([...elementsRef.current, active.element]);
       setSelectedId(null);
     } else if (active.kind === "shape") {
       setDraftElement(null);
       const moved = Math.hypot(active.element.x2 - active.element.x1, active.element.y2 - active.element.y1);
       if (moved > 0.004) {
-        pushCommit([...elements, active.element]);
+        pushCommit([...elementsRef.current, active.element]);
         setSelectedId(active.element.id);
       }
     } else if (active.kind === "move") {
-      if (elements !== active.initialElements) {
+      if (active.moved) {
         setUndoHistory((hist) => [...hist, active.initialElements]);
         setRedoStack([]);
       }
@@ -564,26 +650,103 @@ export function ImageMarkupEditor({
     }
   };
 
-  const handleTextKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-      event.preventDefault();
-      event.stopPropagation();
-      commitTextDraft();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      setTextDraft(null);
+  const handlePointerCancel = (event: ReactPointerEvent<SVGSVGElement>) => {
+    const active = dragSessionRef.current;
+    if (!active || active.pointerId !== event.pointerId) return;
+    dragSessionRef.current = null;
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    if (active.kind === "pen" || active.kind === "shape") {
+      setDraftElement(null);
+    } else if (active.kind === "move" || active.kind === "erase") {
+      commitElements(active.initialElements);
+      setSelectedId(active.initialSelectedId);
     }
   };
 
-  const handleSave = async () => {
-    if (saving) return;
-    if (textDraft?.value.trim()) {
-      commitTextDraft();
+  const handleTextKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+    const composing = isTextComposingRef.current || isImeComposingEvent(event);
+    if (event.key === "Enter") {
+      event.stopPropagation();
+      event.nativeEvent.stopPropagation();
+      if (composing) {
+        return;
+      }
+      if (event.metaKey || event.ctrlKey) {
+        event.preventDefault();
+        commitTextDraft({ focusCanvas: true });
+      }
+      return;
     }
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      event.nativeEvent.stopPropagation();
+      if (composing) {
+        return;
+      }
+      event.preventDefault();
+      commitTextDraft({ focusCanvas: true });
+    }
+  };
+
+  const isDirty = (
+    elements.length > 0
+    || Boolean(textDraft?.value.trim())
+    || Boolean(draftElement)
+    || Boolean(dragSessionRef.current)
+  );
+
+  const requestCancel = useCallback(() => {
+    if (saving || saveAbortRef.current) return;
+    if (shapesOpen) setShapesOpen(false);
+    if (!isDirty) {
+      onCancel();
+      return;
+    }
+    confirmingDiscardRef.current = true;
+    setConfirmingDiscard(true);
+  }, [isDirty, onCancel, saving, shapesOpen]);
+
+  useEffect(() => {
+    if (!registerRequestCancel) return;
+    registerRequestCancel(requestCancel);
+    return () => registerRequestCancel(null);
+  }, [registerRequestCancel, requestCancel]);
+
+  const handleKeepEditing = useCallback(() => {
+    confirmingDiscardRef.current = false;
+    setConfirmingDiscard(false);
+    if (textDraft) {
+      queueMicrotask(() => {
+        textInputRef.current?.focus({ preventScroll: true });
+      });
+    }
+  }, [textDraft]);
+
+  const handleConfirmDiscard = useCallback(() => {
+    confirmingDiscardRef.current = false;
+    setConfirmingDiscard(false);
+    onCancel();
+  }, [onCancel]);
+
+  const discardDialogRef = useFocusTrap(confirmingDiscard);
+  useEscapeKey(handleKeepEditing, confirmingDiscard, discardDialogRef);
+
+  const handleSave = async () => {
+    if (saving || saveAbortRef.current) return;
+    const committedPending = textDraft ? commitTextDraft() : null;
+    const baseElements = elementsRef.current;
+    const exportElements = committedPending && !baseElements.some((el) => el.id === committedPending.id)
+      ? [...baseElements, committedPending]
+      : baseElements;
+    const capturedOwner = captureImagePreviewOwner(item);
+    const controller = new AbortController();
+    saveAbortRef.current = controller;
     setSaving(true);
     try {
       const drawable = await loadDrawableSourceImage(item.src, imageElement);
+      if (controller.signal.aborted) return;
       const rawWidth = drawable?.naturalWidth || naturalSize?.width || 1024;
       const rawHeight = drawable?.naturalHeight || naturalSize?.height || 1024;
       const totalPixels = rawWidth * rawHeight;
@@ -600,7 +763,7 @@ export function ImageMarkupEditor({
       if (drawable) {
         ctx.drawImage(drawable, 0, 0, width, height);
       }
-      for (const el of elements) {
+      for (const el of exportElements) {
         drawElementOnCanvas(ctx, width, height, el);
       }
 
@@ -608,18 +771,30 @@ export function ImageMarkupEditor({
       if (blob && blob.size > MAX_COMPOSITE_BYTES) {
         blob = await canvasToBlob(canvas, "image/jpeg", 0.92);
       }
+      if (controller.signal.aborted) return;
       if (!blob) throw new Error("Unable to export annotated image");
 
-      attachAnnotatedPngToComposer(blob, item);
+      const attached = attachAnnotatedPngToComposer(blob, item, "", {
+        owner: capturedOwner,
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted || !attached) return;
       onSaved();
     } catch (error) {
-      pushToast(
-        error instanceof Error ? error.message : tr("导出标注图片失败。"),
-        "error",
-        3000,
-      );
+      if (!controller.signal.aborted) {
+        pushToast(
+          error instanceof Error ? error.message : tr("导出标注图片失败。"),
+          "error",
+          3000,
+        );
+      }
     } finally {
-      setSaving(false);
+      if (saveAbortRef.current === controller) {
+        saveAbortRef.current = null;
+      }
+      if (!controller.signal.aborted) {
+        setSaving(false);
+      }
     }
   };
 
@@ -708,6 +883,7 @@ export function ImageMarkupEditor({
           <button
             key={swatch}
             type="button"
+            data-markup-preserve-text-focus=""
             className={`mc-image-markup-swatch${color === swatch ? " is-selected" : ""}`}
             style={{ backgroundColor: swatch }}
             aria-label={swatch}
@@ -724,6 +900,7 @@ export function ImageMarkupEditor({
           <button
             key={w}
             type="button"
+            data-markup-preserve-text-focus=""
             className={`mc-image-markup-width-btn${strokeWidth === w ? " is-selected" : ""}`}
             aria-label={tr("线宽 {v0}", { v0: String(w) })}
             aria-pressed={strokeWidth === w}
@@ -770,10 +947,11 @@ export function ImageMarkupEditor({
 
       <button
         type="button"
+        data-markup-preserve-text-focus=""
         className="mc-image-preview-tool-btn mc-image-preview-tool-btn-icon"
         disabled={saving}
         aria-label={tr("取消")}
-        onClick={onCancel}
+        onClick={requestCancel}
       >
         <CloseIcon size={16} aria-hidden="true" />
       </button>
@@ -830,13 +1008,17 @@ export function ImageMarkupEditor({
     >
       <svg
         ref={svgRef}
+        tabIndex={-1}
+        role="application"
+        aria-label={tr("标注画布")}
         className="mc-image-markup-svg"
         viewBox="0 0 1000 1000"
         preserveAspectRatio="none"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onLostPointerCapture={handlePointerCancel}
       >
         <defs>
           {COLOR_PRESETS.map((c) => (
@@ -940,9 +1122,11 @@ export function ImageMarkupEditor({
       })}
 
       {textDraft && (
-        <input
+        <textarea
           ref={textInputRef}
-          type="text"
+          aria-multiline="true"
+          wrap="soft"
+          rows={Math.max(1, textDraft.value.split("\n").length)}
           className="mc-image-markup-text-input"
           style={{
             left: `${textDraft.x * 100}%`,
@@ -951,14 +1135,88 @@ export function ImageMarkupEditor({
           }}
           placeholder={tr("输入文字…")}
           value={textDraft.value}
-          onChange={(event) => setTextDraft({ ...textDraft, value: event.target.value })}
+          onChange={(event) => {
+            const nextValue = normalizeMarkupText(event.target.value);
+            setTextDraft((prev) => (prev ? { ...prev, value: nextValue } : prev));
+          }}
+          onCompositionStart={() => {
+            isTextComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isTextComposingRef.current = false;
+          }}
           onKeyDown={handleTextKeyDown}
-          onBlur={commitTextDraft}
+          onBlur={(event) => {
+            if (confirmingDiscardRef.current) return;
+            const nextFocus = event.relatedTarget as HTMLElement | null;
+            if (nextFocus?.closest?.("[data-markup-preserve-text-focus]")) return;
+            commitTextDraft();
+          }}
           onPointerDown={(event) => event.stopPropagation()}
         />
       )}
 
       {toolbarPortalTarget && createPortal(controls, toolbarPortalTarget)}
+
+      {confirmingDiscard && createPortal(
+        <div
+          className="mc-image-discard-backdrop"
+          data-theme="dark"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) {
+              event.stopPropagation();
+              handleKeepEditing();
+            }
+          }}
+          onPointerDown={(event) => event.stopPropagation()}
+        >
+          <div
+            ref={discardDialogRef}
+            className="mc-image-discard-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="mc-image-discard-title"
+            aria-describedby="mc-image-discard-desc"
+            tabIndex={-1}
+          >
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                handleKeepEditing();
+              }}
+            >
+              <header className="mc-image-discard-header">
+                <h2 id="mc-image-discard-title" className="mc-image-discard-title">
+                  {tr("丢弃更改？")}
+                </h2>
+              </header>
+              <div className="mc-image-discard-body">
+                <p id="mc-image-discard-desc" className="mc-image-discard-desc">
+                  {tr("你的更改将不会被保存")}
+                </p>
+                <div className="mc-image-discard-actions">
+                  <button
+                    type="submit"
+                    autoFocus
+                    className="mc-image-discard-btn is-primary"
+                  >
+                    {tr("继续编辑")}
+                  </button>
+                  <button
+                    type="button"
+                    className="mc-image-discard-btn is-danger"
+                    onClick={handleConfirmDiscard}
+                  >
+                    {tr("丢弃更改")}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body,
+      )}
     </div>
   );
 }

@@ -11,6 +11,7 @@ import { mediaTypeForPath } from "../lib/media-types";
 import { workspaceFilePathsEqual } from "../lib/workspace-path";
 import { inlineComposerReferences } from "./rich-composer-document";
 import { composerDraftAttachments, composerDraftOf, updateComposerDraftAttachment } from "../stores/composer-drafts";
+import { emptyConversationWorkbenchState } from "../stores/ui-slice";
 
 const activeUploads = new Map<string, AbortController>();
 const cancelledUploads = new Set<string>();
@@ -213,13 +214,52 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
     pushToast("正在恢复输入草稿，请等待完成后添加附件。", "warning");
     return () => {};
   }
-  if (!sideConversationId && !initialState.conversationId && !initialState.activeConversationDraftId) {
+  if (sideConversationId && !initialState.sideChats[sideConversationId]) {
+    return () => {};
+  }
+  const hasExplicitOwner = Boolean(owner);
+  const resolvedOwnerConversationId = sideConversationId
+    ?? (owner
+      ? owner.conversationId.trim() || (owner.draftId ? initialState.conversationDrafts[owner.draftId]?.conversationId?.trim() || "" : "")
+      : String(initialState.conversationId || "").trim());
+  const resolvedOwnerDraftId = sideConversationId
+    ? null
+    : owner
+      ? owner.draftId
+      : initialState.activeConversationDraftId;
+  const isOwnerLive = !hasExplicitOwner
+    || Boolean(resolvedOwnerConversationId && initialState.conversationId === resolvedOwnerConversationId)
+    || Boolean(resolvedOwnerDraftId && initialState.activeConversationDraftId === resolvedOwnerDraftId)
+    || (!resolvedOwnerConversationId && !resolvedOwnerDraftId && !initialState.conversationId && !initialState.activeConversationDraftId);
+
+  if (!sideConversationId && isOwnerLive && !initialState.conversationId && !initialState.activeConversationDraftId) {
     initialState.startConversationDraft({ bindWorkspace: Boolean(initialState.workingDirectory), appMode: initialState.appMode });
     initialState = useAppStore.getState();
   }
-  const initialConversationId = sideConversationId ?? owner?.conversationId ?? String(initialState.conversationId || "").trim();
-  const initialDraftId = sideConversationId ? null : owner?.draftId ?? initialState.activeConversationDraftId;
-  const initialWorkspaceRoot = sideConversationId ? initialState.sideChats[sideConversationId].workspaceRoot ?? "" : owner?.workspaceRoot ?? initialState.workingDirectory;
+  const initialConversationId = sideConversationId
+    ?? (owner ? resolvedOwnerConversationId : String(initialState.conversationId || "").trim());
+  const initialDraftId = sideConversationId
+    ? null
+    : owner
+      ? owner.draftId ?? (isOwnerLive ? initialState.activeConversationDraftId : null)
+      : initialState.activeConversationDraftId;
+  const initialWorkspaceRoot = sideConversationId
+    ? initialState.sideChats[sideConversationId].workspaceRoot ?? ""
+    : owner?.workspaceRoot ?? initialState.workingDirectory;
+
+  const canRouteToWorkbench = !sideConversationId && !isOwnerLive && Boolean(
+    initialConversationId && (
+      initialState.conversationWorkbenchStates[initialConversationId]
+      || initialState.conversations.some((item) => item.id === initialConversationId)
+    ),
+  );
+  const canRouteToWorkspaceDraft = !sideConversationId && !isOwnerLive && !canRouteToWorkbench && Boolean(
+    initialDraftId && initialState.workspaceComposerDrafts[initialDraftId],
+  );
+  if (!sideConversationId && !isOwnerLive && !canRouteToWorkbench && !canRouteToWorkspaceDraft) {
+    return () => {};
+  }
+
   const created: ComposerAttachment[] = inputs.map((input) => {
     const file = "file" in input ? input.file : undefined;
     const folder = "folder" in input ? input.folder : undefined;
@@ -249,10 +289,49 @@ const uploadComposerInputs = (inputs: ComposerUploadInput[], sideConversationId?
   for (const attachment of created) {
     cancelledUploads.delete(attachment.id);
     if (sideConversationId) {
-      useAppStore.setState((state) => ({ sideChats: { ...state.sideChats, [sideConversationId]: {
-        ...state.sideChats[sideConversationId], attachments: [...(state.sideChats[sideConversationId].attachments ?? []), attachment],
-      } } }));
-    } else useAppStore.getState().addAttachment(attachment);
+      useAppStore.setState((state) => {
+        const thread = state.sideChats[sideConversationId];
+        if (!thread) return state;
+        return {
+          sideChats: {
+            ...state.sideChats,
+            [sideConversationId]: {
+              ...thread,
+              attachments: [...(thread.attachments ?? []), attachment],
+            },
+          },
+        };
+      });
+    } else if (isOwnerLive) {
+      useAppStore.getState().addAttachment(attachment);
+    } else if (canRouteToWorkbench && initialConversationId) {
+      useAppStore.setState((state) => {
+        const existing = state.conversationWorkbenchStates[initialConversationId] ?? emptyConversationWorkbenchState();
+        return {
+          conversationWorkbenchStates: {
+            ...state.conversationWorkbenchStates,
+            [initialConversationId]: {
+              ...existing,
+              attachments: [...existing.attachments, attachment],
+            },
+          },
+        };
+      });
+    } else if (canRouteToWorkspaceDraft && initialDraftId) {
+      useAppStore.setState((state) => {
+        const existing = state.workspaceComposerDrafts[initialDraftId];
+        if (!existing) return state;
+        return {
+          workspaceComposerDrafts: {
+            ...state.workspaceComposerDrafts,
+            [initialDraftId]: {
+              ...existing,
+              attachments: [...existing.attachments, attachment],
+            },
+          },
+        };
+      });
+    }
     if (attachment.inputSource === "pasted_text" && attachment.sourceCharCount) {
       pushToast(
         `长文本（${attachment.sourceCharCount.toLocaleString()} 个字符）已作为 ${attachment.name} 附加，将作为消息内容处理。`,

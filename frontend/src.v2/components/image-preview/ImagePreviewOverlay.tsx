@@ -21,6 +21,7 @@ export function ImagePreviewOverlay() {
 
   const items = snapshot.items;
   const activeIndex = snapshot.activeIndex;
+  const currentGeneration = snapshot.generation;
   const activeItem = items[activeIndex] ?? null;
 
   const isVisible = Boolean(snapshot.open && activeItem && activeItem.src);
@@ -113,13 +114,13 @@ export function ImagePreviewOverlay() {
           registerEscapeCancel={(handler) => {
             escapeCancelRef.current = handler;
           }}
-          onClose={() => closeImagePreviewOverlay()}
+          onClose={() => closeImagePreviewOverlay({ expectedGeneration: currentGeneration })}
           onOpenInSidePanel={
             activeItem.canOpenInSidePanel === false
               ? undefined
               : () => {
                   if (openPreviewItemInSidePanel(activeItem)) {
-                    closeImagePreviewOverlay({ restoreFocus: false });
+                    closeImagePreviewOverlay({ restoreFocus: false, expectedGeneration: currentGeneration });
                   }
                 }
           }
