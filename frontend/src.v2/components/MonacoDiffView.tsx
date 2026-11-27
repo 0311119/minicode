@@ -1,7 +1,6 @@
 import { useI18n } from "../i18n";
 import { lazy, Suspense, useRef, useLayoutEffect, useEffect, useId, useMemo } from "react";
 import type * as Monaco from "monaco-editor/editor/editor.api.js";
-import EditorWorker from "monaco-editor/editor/editor.worker?worker";
 import { extractFilePathFromDiff, parseUnifiedDiffLines, type UnifiedDiffLine } from "../lib/unified-diff";
 import { useAppStore } from "../stores";
 import { defineMiniCodeMonacoTheme, miniCodeMonacoThemeName } from "../panels/monacoTheme";
@@ -10,14 +9,11 @@ import { useOwnedDiffModelCleanup } from "./useOwnedDiffModelCleanup";
 import { codeFontFamily, THEME_FONTS_READY } from "../lib/theme-fonts";
 
 const MonacoDiffEditor = lazy(async () => {
-  const scope = globalThis as typeof globalThis & { MonacoEnvironment?: { getWorker?: () => Worker } };
-  if (!scope.MonacoEnvironment?.getWorker) {
-    scope.MonacoEnvironment = { ...scope.MonacoEnvironment, getWorker: () => new EditorWorker() };
-  }
-  const [reactMonaco, monaco] = await Promise.all([
+  const monaco = await import("../panels/monacoRuntime");
+  const [reactMonaco, , { configureMiniCodeMonacoWorkers }] = await Promise.all([
     import("@monaco-editor/react"),
-    import("../panels/monacoRuntime"),
     loadMiniCodeEditorFeatures(),
+    import("../panels/monacoLanguageServices"),
     import("monaco-editor/languages/definitions/typescript/register.js"),
     import("monaco-editor/languages/definitions/javascript/register.js"),
     import("monaco-editor/languages/definitions/css/register.js"),
@@ -25,6 +21,7 @@ const MonacoDiffEditor = lazy(async () => {
     import("monaco-editor/languages/definitions/markdown/register.js"),
     import("monaco-editor/languages/definitions/python/register.js"),
   ]);
+  configureMiniCodeMonacoWorkers();
   reactMonaco.loader?.config?.({ monaco });
   return { default: reactMonaco.DiffEditor };
 });

@@ -179,4 +179,60 @@ describe("MiniCode Monaco language services", () => {
     const diagnostics = await worker.getSemanticDiagnostics(uri.toString());
     expect(diagnostics.some((diagnostic) => diagnostic.code === 2307)).toBe(true);
   });
+
+  it("FE-SEARCH-DIFF-FIRST-TYPESCRIPT-EDITOR-CRASH: initializes TS/JS workers even after rich language features were pre-requested and retries cleanly after a failed load", async () => {
+    vi.resetModules();
+    const freshRuntime = await import("./monacoRuntime");
+    await import("monaco-editor/languages/definitions/typescript/register.js");
+    const { StandaloneServices } = await import("monaco-editor/editor/standalone/browser/standaloneServices.js");
+    const { ILanguageService } = await import("monaco-editor/editor/common/languages/language.js");
+
+    // Simulate a DiffEditor preview rendering a TypeScript model before loadMiniCodeLanguageServices runs.
+    const diffModel = freshRuntime.editor.createModel("export const n: number = 1;", "typescript", freshRuntime.Uri.parse("file:///diff-first/code.ts"));
+    const languages = StandaloneServices.get<{ requestRichLanguageFeatures: (languageId: string) => void }>(ILanguageService);
+    languages.requestRichLanguageFeatures("typescript");
+    languages.requestRichLanguageFeatures("javascript");
+
+    const freshServices = await import("./monacoLanguageServices");
+    await expect(freshServices.loadMiniCodeLanguageServices()).resolves.toBeUndefined();
+
+    const tsFeature = await import("monaco-editor/languages/features/typescript/register.js");
+    const [tsWorker, jsWorker] = await Promise.all([tsFeature.getTypeScriptWorker(), tsFeature.getJavaScriptWorker()]);
+    expect(typeof tsWorker).toBe("function");
+    expect(typeof jsWorker).toBe("function");
+
+    // Repeated calls return cleanly without throwing or overwriting registered workers.
+    await expect(freshServices.loadMiniCodeLanguageServices()).resolves.toBeUndefined();
+    diffModel.dispose();
+
+    // A rejected initialization clears its cached promise so the next open attempt recovers cleanly.
+    vi.resetModules();
+    let failFirstLoad = true;
+    vi.doMock("./monacoEditorFeatures", async (importOriginal) => {
+      const actual = await importOriginal<typeof import("./monacoEditorFeatures")>();
+      return {
+        ...actual,
+        loadMiniCodeEditorFeatures: vi.fn(async () => {
+          if (failFirstLoad) {
+            failFirstLoad = false;
+            throw new Error("Transient feature chunk load failure");
+          }
+          return actual.loadMiniCodeEditorFeatures();
+        }),
+      };
+    });
+    try {
+      const failingServices = await import("./monacoLanguageServices");
+      const firstAttempt = failingServices.loadMiniCodeLanguageServices();
+      await expect(firstAttempt).rejects.toThrow("Transient feature chunk load failure");
+
+      const retryAttempt = failingServices.loadMiniCodeLanguageServices();
+      expect(retryAttempt).not.toBe(firstAttempt);
+      await expect(retryAttempt).resolves.toBeUndefined();
+      const recoveredTs = await import("monaco-editor/languages/features/typescript/register.js");
+      expect(typeof await recoveredTs.getTypeScriptWorker()).toBe("function");
+    } finally {
+      vi.doUnmock("./monacoEditorFeatures");
+    }
+  });
 });

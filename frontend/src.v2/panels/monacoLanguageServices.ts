@@ -11,6 +11,7 @@ import { loadMiniCodeEditorFeatures } from "./monacoEditorFeatures";
 import { registerEditorLanguageServices } from "./editorLanguageClient";
 import { registerEditorSnippets } from "./editorSnippets";
 import { registerInlinePrediction } from "./editorInlineCompletion";
+import { installStandaloneBulkEditSnippetSupport } from "./workspaceBulkEditUndo";
 
 export function configureMiniCodeMonacoWorkers(): void {
   globalThis.MonacoEnvironment = {
@@ -33,18 +34,30 @@ export function configureMiniCodeMonacoWorkers(): void {
 }
 
 let languageServicesPromise: Promise<void> | undefined;
+let editorExtensionsRegistered = false;
+const fallbackActivated = new Set<string>();
 let typescriptServices: typeof import("monaco-editor/languages/features/typescript/register.js");
 
 export function loadMiniCodeLanguageServices(): Promise<void> {
-  return languageServicesPromise ??= (async () => {
+  if (languageServicesPromise) return languageServicesPromise;
+  const pending = (async () => {
     const monaco = await import("./monacoRuntime");
-    const [typescript, , , , { StandaloneServices }, { ILanguageService }] = await Promise.all([
+    const [{ StandaloneServices }, { ILanguageService }] = await Promise.all([
+      import("monaco-editor/editor/standalone/browser/standaloneServices.js"),
+      import("monaco-editor/editor/common/languages/language.js"),
+    ]);
+    const languages = StandaloneServices.get<{
+      requestRichLanguageFeatures: (languageId: string) => void;
+      _requestedRichLanguages?: Set<string>;
+    }>(ILanguageService);
+    const preRequested = new Set<string>(languages._requestedRichLanguages ?? []);
+    for (const model of monaco.editor.getModels()) preRequested.add(model.getLanguageId());
+
+    const [typescript, css, html, json] = await Promise.all([
       import("monaco-editor/languages/features/typescript/register.js"),
       import("monaco-editor/languages/features/css/register.js"),
       import("monaco-editor/languages/features/html/register.js"),
       import("monaco-editor/languages/features/json/register.js"),
-      import("monaco-editor/editor/standalone/browser/standaloneServices.js"),
-      import("monaco-editor/editor/common/languages/language.js"),
       loadMiniCodeEditorFeatures(),
       import("monaco-editor/languages/definitions/cpp/register.js"),
     ]);
@@ -67,15 +80,112 @@ export function loadMiniCodeLanguageServices(): Promise<void> {
     // activation so later models do not register a second set of providers.
     // Load the mode's production chunks before firing Monaco's async listeners;
     // Vite's first preload otherwise races a concurrent worker getter.
-    await import("monaco-editor/languages/features/typescript/tsMode.js");
-    const languages = StandaloneServices.get<{ requestRichLanguageFeatures: (languageId: string) => void }>(ILanguageService);
+    const tsMode = await import("monaco-editor/languages/features/typescript/tsMode.js");
     languages.requestRichLanguageFeatures("typescript");
     languages.requestRichLanguageFeatures("javascript");
-    await Promise.all([typescript.getTypeScriptWorker(), typescript.getJavaScriptWorker()]);
-    registerEditorLanguageServices(monaco);
-    registerEditorSnippets(monaco);
-    registerInlinePrediction(monaco);
-  })();
+    const ensureTypeScriptWorker = async (
+      languageId: "typescript" | "javascript",
+      getWorker: () => Promise<unknown>,
+      setup: (defaults: unknown) => void,
+      defaults: unknown,
+    ) => {
+      try {
+        await getWorker();
+      } catch (error) {
+        if (!fallbackActivated.has(languageId)) {
+          fallbackActivated.add(languageId);
+          setup(defaults);
+          await getWorker();
+          return;
+        }
+        throw error;
+      }
+    };
+    await Promise.all([
+      ensureTypeScriptLanguageReady(ensureTypeScriptWorker, typescript, tsMode),
+      activatePreRequestedBuiltins(preRequested, css, html, json),
+    ]);
+    if (!editorExtensionsRegistered) {
+      editorExtensionsRegistered = true;
+      installStandaloneBulkEditSnippetSupport();
+      registerEditorLanguageServices(monaco);
+      registerEditorSnippets(monaco);
+      registerInlinePrediction(monaco);
+    }
+  })().catch((error) => {
+    if (languageServicesPromise === pending) languageServicesPromise = undefined;
+    throw error;
+  });
+  languageServicesPromise = pending;
+  return pending;
+}
+
+async function ensureTypeScriptLanguageReady(
+  ensure: (
+    languageId: "typescript" | "javascript",
+    getWorker: () => Promise<unknown>,
+    setup: (defaults: unknown) => void,
+    defaults: unknown,
+  ) => Promise<void>,
+  typescript: typeof import("monaco-editor/languages/features/typescript/register.js"),
+  tsMode: typeof import("monaco-editor/languages/features/typescript/tsMode.js"),
+): Promise<void> {
+  await Promise.all([
+    ensure("typescript", () => typescript.getTypeScriptWorker(), tsMode.setupTypeScript, typescript.typescriptDefaults),
+    ensure("javascript", () => typescript.getJavaScriptWorker(), tsMode.setupJavaScript, typescript.javascriptDefaults),
+  ]);
+}
+
+async function activatePreRequestedBuiltins(
+  preRequested: Set<string>,
+  css: typeof import("monaco-editor/languages/features/css/register.js"),
+  html: typeof import("monaco-editor/languages/features/html/register.js"),
+  json: typeof import("monaco-editor/languages/features/json/register.js"),
+): Promise<void> {
+  const tasks: Promise<void>[] = [];
+  if (preRequested.has("json") && !fallbackActivated.has("json")) {
+    tasks.push(
+      json.getWorker().then(() => undefined, async () => {
+        if (fallbackActivated.has("json")) return;
+        fallbackActivated.add("json");
+        const mode = await import("monaco-editor/languages/features/json/jsonMode.js");
+        mode.setupMode(json.jsonDefaults);
+      }),
+    );
+  }
+  const cssEntries = [
+    ["css", css.cssDefaults],
+    ["scss", css.scssDefaults],
+    ["less", css.lessDefaults],
+  ] as const;
+  const cssToActivate = cssEntries.filter(([id]) => preRequested.has(id) && !fallbackActivated.has(id));
+  if (cssToActivate.length > 0) {
+    tasks.push((async () => {
+      const mode = await import("monaco-editor/languages/features/css/cssMode.js");
+      for (const [id, defaults] of cssToActivate) {
+        if (fallbackActivated.has(id)) continue;
+        fallbackActivated.add(id);
+        mode.setupMode(defaults);
+      }
+    })());
+  }
+  const htmlEntries = [
+    ["html", html.htmlDefaults],
+    ["handlebars", html.handlebarDefaults],
+    ["razor", html.razorDefaults],
+  ] as const;
+  const htmlToActivate = htmlEntries.filter(([id]) => preRequested.has(id) && !fallbackActivated.has(id));
+  if (htmlToActivate.length > 0) {
+    tasks.push((async () => {
+      const mode = await import("monaco-editor/languages/features/html/htmlMode.js");
+      for (const [id, defaults] of htmlToActivate) {
+        if (fallbackActivated.has(id)) continue;
+        fallbackActivated.add(id);
+        mode.setupMode(defaults);
+      }
+    })());
+  }
+  if (tasks.length > 0) await Promise.all(tasks);
 }
 
 export function setWorkspaceTypeScriptFiles(metadata: WorkspaceTypeScriptMetadata, files: Array<{ filePath: string; content: string }>): void {

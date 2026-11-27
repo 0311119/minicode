@@ -1,9 +1,10 @@
 /* @vitest-environment jsdom */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as monaco from "monaco-editor/editor/editor.api.js";
-import { IBulkEditService, ResourceFileEdit, type BulkEditService } from "monaco-editor/editor/browser/services/bulkEditService.js";
+import { IBulkEditService, ResourceFileEdit, ResourceTextEdit, type BulkEditService } from "monaco-editor/editor/browser/services/bulkEditService.js";
+import { createCombinedWorkspaceEdit } from "monaco-editor/editor/contrib/dropOrPasteInto/browser/edit.js";
 import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices.js";
-import { installWorkspaceBulkEditUndo } from "./workspaceBulkEditUndo";
+import { installStandaloneBulkEditSnippetSupport, installWorkspaceBulkEditUndo } from "./workspaceBulkEditUndo";
 
 vi.hoisted(() => Object.defineProperty(window, "matchMedia", {
   configurable: true,
@@ -138,5 +139,59 @@ describe("workspace bulk-edit Undo/Redo", () => {
     await a.undo();
     expect(a.getValue()).toBe(typed[0]);
     expect(b.getValue()).toBe(typed[1].replace(/\bvalue\b/g, "renamed"));
+  });
+
+  it("FE-EDITOR-TEXT-DROP-LITERAL-SNIPPET-MARKER: decodes insertAsSnippet drop edits without trailing $0 while preserving literal $0, special characters, plain text edits, undo/redo, and stale-version guards", async () => {
+    installStandaloneBulkEditSnippetSupport();
+    const service = StandaloneServices.get<BulkEditService>(IBulkEditService);
+
+    const target = monaco.editor.createModel("line1\n", "plaintext", monaco.Uri.parse("file:///workspace/drop.txt"));
+    const atEnd = () => {
+      const lineCount = target.getLineCount();
+      const col = target.getLineMaxColumn(lineCount);
+      return new monaco.Range(lineCount, col, lineCount, col);
+    };
+
+    // 1. Plain text drop created by Monaco's createCombinedWorkspaceEdit inserts exact payload without $0.
+    const dropEdit = createCombinedWorkspaceEdit(target.uri, [atEnd()], { insertText: "OWNED_DROP_TEXT" });
+    expect((dropEdit.edits[0] as ResourceTextEdit).textEdit.text).toBe("OWNED_DROP_TEXT$0");
+    await expect(service.apply(dropEdit)).resolves.toMatchObject({ isApplied: true });
+    expect(target.getValue()).toBe("line1\nOWNED_DROP_TEXT");
+
+    await target.undo();
+    expect(target.getValue()).toBe("line1\n");
+    await target.redo();
+    expect(target.getValue()).toBe("line1\nOWNED_DROP_TEXT");
+
+    // 2. Literal "$0", escaped dollar signs, and backslashes survive intact when dropped.
+    for (const literalPayload of ["$0", "price is $100 \\\\ $0", "a\\b$1${2:x}"]) {
+      target.setValue("");
+      const literalDrop = createCombinedWorkspaceEdit(target.uri, [new monaco.Range(1, 1, 1, 1)], { insertText: literalPayload });
+      await service.apply(literalDrop);
+      expect(target.getValue()).toBe(literalPayload);
+    }
+
+    // 3. Ordinary non-snippet ResourceTextEdit with literal "$0" is never rewritten.
+    target.setValue("");
+    await service.apply([new ResourceTextEdit(target.uri, {
+      range: new monaco.Range(1, 1, 1, 1),
+      text: "const marker = '$0';",
+    })]);
+    expect(target.getValue()).toBe("const marker = '$0';");
+
+    // 4. Composing installWorkspaceBulkEditUndo preserves snippet decoding without double-unescaping, version validation, or edit-type checks.
+    const registration = installWorkspaceBulkEditUndo(monaco, (uri) => uri.scheme === "file" && uri.path.startsWith("/workspace/"));
+    registrations.push(registration);
+    target.setValue("");
+    const composedDrop = createCombinedWorkspaceEdit(target.uri, [new monaco.Range(1, 1, 1, 1)], { insertText: "a\\b\\$0" });
+    await service.apply(composedDrop);
+    expect(target.getValue()).toBe("a\\b\\$0");
+
+    const staleDrop = createCombinedWorkspaceEdit(target.uri, [new monaco.Range(1, 1, 1, 1)], { insertText: "STALE" });
+    (staleDrop.edits[0] as { versionId?: number }).versionId = target.getVersionId() - 1;
+    await expect(service.apply(staleDrop)).rejects.toThrow("model changed in the meantime");
+
+    const sibling = monaco.editor.createModel("x", "plaintext", monaco.Uri.parse("file:///workspace/other.txt"));
+    await expect(service.apply([new ResourceFileEdit(target.uri, sibling.uri)])).rejects.toThrow("only text edits are supported");
   });
 });

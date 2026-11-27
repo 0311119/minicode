@@ -2,7 +2,25 @@ declare module "monaco-editor/editor/common/languages/language.js" {
   export const ILanguageService: unknown;
 }
 
-declare module "monaco-editor/languages/features/typescript/tsMode.js";
+declare module "monaco-editor/languages/features/typescript/tsMode.js" {
+  export function setupTypeScript(defaults: unknown): void;
+  export function setupJavaScript(defaults: unknown): void;
+  export function getTypeScriptWorker(): Promise<(...uris: unknown[]) => Promise<unknown>>;
+  export function getJavaScriptWorker(): Promise<(...uris: unknown[]) => Promise<unknown>>;
+}
+
+declare module "monaco-editor/languages/features/css/cssMode.js" {
+  export function setupMode(defaults: unknown): unknown;
+}
+
+declare module "monaco-editor/languages/features/html/htmlMode.js" {
+  export function setupMode(defaults: unknown): unknown;
+}
+
+declare module "monaco-editor/languages/features/json/jsonMode.js" {
+  export function setupMode(defaults: unknown): unknown;
+  export function getWorker(): Promise<(...uris: unknown[]) => Promise<unknown>>;
+}
 
 declare module "monaco-editor/languages/features/typescript/tsWorker.js" {
   import type { Diagnostic, TypeScriptWorker as WorkerRpc } from "monaco-editor/languages/features/typescript/register.js";

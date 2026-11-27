@@ -60,9 +60,9 @@ const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => 
 
 const LazyMonacoEditor = lazy(async () => {
   configureMiniCodeMonacoWorkers();
-  const [reactMonaco, monaco] = await Promise.all([
+  const monaco = await import("./monacoRuntime");
+  const [reactMonaco] = await Promise.all([
     import("@monaco-editor/react"),
-    import("./monacoRuntime"),
     loadMiniCodeLanguageServices(),
     import("monaco-editor/languages/definitions/typescript/register.js"),
     import("monaco-editor/languages/definitions/javascript/register.js"),

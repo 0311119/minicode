@@ -20,7 +20,10 @@ import "./WorkspaceSearchPanel.css";
 
 const NativeDiff = lazy(async () => {
   configureMiniCodeMonacoWorkers();
-  const [reactMonaco, monaco] = await Promise.all([import("@monaco-editor/react"), import("monaco-editor/editor/editor.api.js"), loadMiniCodeEditorFeatures(),
+  const monaco = await import("./monacoRuntime");
+  const [reactMonaco] = await Promise.all([
+    import("@monaco-editor/react"),
+    loadMiniCodeEditorFeatures(),
     import("monaco-editor/languages/definitions/typescript/register.js"), import("monaco-editor/languages/definitions/javascript/register.js"),
     import("monaco-editor/languages/definitions/css/register.js"), import("monaco-editor/languages/definitions/scss/register.js"), import("monaco-editor/languages/definitions/less/register.js"),
     import("monaco-editor/languages/definitions/html/register.js"), import("monaco-editor/languages/definitions/python/register.js"),

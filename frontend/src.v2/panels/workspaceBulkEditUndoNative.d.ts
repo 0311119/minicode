@@ -2,12 +2,13 @@ declare module "monaco-editor/editor/browser/services/bulkEditService.js" {
   import type * as Monaco from "monaco-editor/editor/editor.api.js";
   export const IBulkEditService: unknown;
   export class ResourceEdit {}
+  export type SnippetTextEdit = Monaco.languages.TextEdit & { insertAsSnippet?: boolean };
   export class ResourceTextEdit extends ResourceEdit {
-    constructor(resource: Monaco.Uri, textEdit: Monaco.languages.TextEdit, versionId?: number, metadata?: unknown);
+    constructor(resource: Monaco.Uri, textEdit: SnippetTextEdit, versionId?: number, metadata?: unknown);
     readonly resource: Monaco.Uri;
-    readonly textEdit: Monaco.languages.TextEdit;
+    readonly textEdit: SnippetTextEdit;
     readonly versionId?: number;
-    static is(edit: unknown): edit is ResourceTextEdit | Monaco.languages.IWorkspaceTextEdit;
+    static is(edit: unknown): edit is ResourceTextEdit | (Monaco.languages.IWorkspaceTextEdit & { textEdit: SnippetTextEdit });
   }
   export class ResourceFileEdit extends ResourceEdit {
     constructor(oldResource?: Monaco.Uri, newResource?: Monaco.Uri, options?: unknown, metadata?: unknown);
@@ -15,6 +16,27 @@ declare module "monaco-editor/editor/browser/services/bulkEditService.js" {
   export interface BulkEditService {
     apply(edits: ResourceEdit[] | Monaco.languages.WorkspaceEdit, options?: unknown): Promise<{ ariaSummary: string; isApplied: boolean }>;
   }
+}
+
+declare module "monaco-editor/editor/contrib/snippet/browser/snippetParser.js" {
+  export class SnippetParser {
+    static escape(value: string): string;
+    parse(value: string, insertFinalTabstop?: boolean): {
+      toString(): string;
+      placeholders: Array<{ index: number }>;
+      offset(marker: unknown): number;
+    };
+  }
+}
+
+declare module "monaco-editor/editor/contrib/dropOrPasteInto/browser/edit.js" {
+  import type * as Monaco from "monaco-editor/editor/editor.api.js";
+  import type { ResourceTextEdit } from "monaco-editor/editor/browser/services/bulkEditService.js";
+  export function createCombinedWorkspaceEdit(
+    uri: Monaco.Uri,
+    ranges: Monaco.IRange[],
+    edit: { insertText: string | { snippet: string }; additionalEdit?: { edits?: unknown[] } },
+  ): { edits: Array<ResourceTextEdit | unknown> };
 }
 
 declare module "monaco-editor/editor/standalone/browser/standaloneServices.js" {
