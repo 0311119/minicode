@@ -177,7 +177,7 @@ const ArtifactView = () => {
       {warning && <ArtifactWarning message={warning} />}
       {previewArtifact.preview && previewArtifact.preview !== rawContent && <div style={artifactNoticeStyle}>{previewArtifact.preview}</div>}
       {previewArtifact.truncated && <div style={artifactNoticeStyle}>{tr("文件较大，仅显示前") + " "}{rawContent.length.toLocaleString()} {tr("个字符。")}</div>}
-      {richExtracted && !sourceView ? <div style={artifactRichContentStyle}><MarkdownRenderer content={content} conversationId={conversationId} workspaceRoot={previewArtifact.source === "workspace" ? previewArtifact.workspaceRoot ?? "" : ""} /></div> : <pre style={textContentStyle}>{content}</pre>}
+      {richExtracted && !sourceView ? <div className="md-prose mc-preview-panel-markdown" style={artifactRichContentStyle}><MarkdownRenderer content={content} conversationId={conversationId} workspaceRoot={previewArtifact.source === "workspace" ? previewArtifact.workspaceRoot ?? "" : ""} /></div> : <pre style={textContentStyle}>{content}</pre>}
     </ArtifactFrame>
   );
 };

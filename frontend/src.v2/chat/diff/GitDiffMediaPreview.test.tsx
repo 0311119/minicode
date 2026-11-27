@@ -156,3 +156,74 @@ it("FE-DIFF-MARKDOWN-PROSE-SCOPE: scopes real Git Markdown preview with .md-pros
     style.remove();
   }
 });
+
+it("FE-DIFF-MARKDOWN-LINK-DIRECTORY: resolves relative links from the diff file directory without escaping the workspace root", async () => {
+  const { fireEvent, within } = await import("@testing-library/react");
+  const { useAppStore } = await import("../../stores");
+
+  const openEditorFile = vi.fn();
+  const originalOpenEditorFile = useAppStore.getState().openEditorFile;
+  useAppStore.setState({
+    workingDirectory: "/repo",
+    openEditorFile,
+  });
+
+  rendererState.mocked = false;
+  try {
+    render(
+      <GitDiffMediaPreview
+        path="docs/README.md"
+        kind="markdown"
+        loading={false}
+        status="changed"
+        workspaceRoot="/repo"
+        conversationId="conv-rel"
+        results={[{
+          type: "success",
+          path: "docs/README.md",
+          side: "new",
+          source_kind: "disk",
+          lines: [[
+            "# Docs Preview",
+            "",
+            "[LOCAL_TARGET](./target.ts)",
+            "",
+            "[PARENT_TARGET](../root.ts)",
+            "",
+            "[LINE_TARGET](./target.ts#L12)",
+            "",
+            "[ESCAPE_TARGET](../../outside.ts)",
+          ].join("\n")],
+        }]}
+      />,
+    );
+
+    const openViaContextMenu = (linkText: string) => {
+      const target = screen.getByText(linkText).closest('[role="button"], button, a') as HTMLElement;
+      expect(target).toBeTruthy();
+      fireEvent.contextMenu(target);
+      const menu = screen.getByRole("menu");
+      fireEvent.click(within(menu).getByRole("menuitem", { name: "在编辑器中打开" }));
+    };
+
+    openViaContextMenu("LOCAL_TARGET");
+    expect(openEditorFile).toHaveBeenLastCalledWith("/repo/docs/target.ts", undefined, expect.objectContaining({ line: undefined }));
+
+    openViaContextMenu("PARENT_TARGET");
+    expect(openEditorFile).toHaveBeenLastCalledWith("/repo/root.ts", undefined, expect.objectContaining({ line: undefined }));
+
+    openViaContextMenu("LINE_TARGET");
+    expect(openEditorFile).toHaveBeenLastCalledWith("/repo/docs/target.ts", undefined, expect.objectContaining({ line: 12 }));
+
+    // Workspace escape target (../../outside.ts) must NOT open an out-of-root file.
+    const callsBeforeEscape = openEditorFile.mock.calls.length;
+    const escapeNode = screen.getByText("ESCAPE_TARGET").closest('[role="button"], button, a');
+    if (escapeNode) {
+      fireEvent.contextMenu(escapeNode);
+      expect(screen.queryByRole("menu")).toBeNull();
+    }
+    expect(openEditorFile).toHaveBeenCalledTimes(callsBeforeEscape);
+  } finally {
+    useAppStore.setState({ openEditorFile: originalOpenEditorFile });
+  }
+});

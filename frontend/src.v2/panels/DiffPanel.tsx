@@ -43,7 +43,7 @@ import { useDesktopPreferenceTargets } from "../hooks/useDesktopPreferenceTarget
 import { openPreferredFile, preferredFileTargetForWorkspace } from "../lib/open-preferred-target";
 import { runtime, type DesktopPreferences, type DesktopPreferenceTargets } from "../desktop/runtime";
 import { buildFullDiffContext, type FullDiffContext } from "../chat/diff/full-content-metadata";
-import { useGitDiffContents } from "../chat/diff/use-git-diff-contents";
+import { useGitDiffContents, type FileWorkspaceDiffContentSource } from "../chat/diff/use-git-diff-contents";
 import { diffPreviewKind, GitDiffMediaPreview } from "../chat/diff/GitDiffMediaPreview";
 import type { GitChangeFile, GitComparisonState, GitDiffSource, GitDiffSnapshot, GitReviewRequest, GitReviewSelection, WorkspaceFileOwner } from "../stores/types";
 import { filterImportOnlyDiffHunks, type DiffPresentationAnnotation } from "../chat/diff/file-diff-presentation";
@@ -137,7 +137,7 @@ interface ChangesNavigationState {
 }
 const ChangesNavigationContext = createContext<ChangesNavigationState | null>(null);
 const DiffOpenPreferencesContext = createContext<{ preferences: DesktopPreferences | null; targets: DesktopPreferenceTargets | null }>({ preferences: null, targets: null });
-const FileWorkspaceReviewContext = createContext<{ owner: WorkspaceFileOwner; root: string } | null>(null);
+const FileWorkspaceReviewContext = createContext<FileWorkspaceDiffContentSource | null>(null);
 const NO_CHANGE_FILES: GitChangeFile[] = [];
 const sourceLabels = {
   branch: "此分支", uncommitted: "未提交", unstaged: "未暂存", staged: "已暂存", commit: "提交",
@@ -453,7 +453,7 @@ const FileWorkspaceChanges = ({ owner, request, workbenchOwner, readerOwnerId }:
   const chooseSource = (source: GitDiffSource, commitSha?: string) => setSelection(current => ({ ...current, source, commitSha }), true);
   const selectedCommit = selection.source === "commit" ? options?.commits.find(commit => commit.sha === selection.commitSha) : undefined;
   return <DiffReaderOwnerContext.Provider value={readerId}><DiffOpenPreferencesContext.Provider value={{ preferences, targets }}>
-    <FileWorkspaceReviewContext.Provider value={{ owner, root: comparisonRoot }}>
+    <FileWorkspaceReviewContext.Provider value={{ owner, root: comparisonRoot, selection, revision: comparisonKey }}>
     <ChangesNavigationContext.Provider value={{ openPaths, setFileOpen: expansion.setFileOpen, jump, onActivate: expansion.setActivePath, visiblePath: singleFile ? activePath : undefined }}>
     <div ref={root} className="mc-diff-panel h-full flex flex-col min-h-0" data-diff-palette={palette ? "textmate" : "native"} style={diffPaletteStyle(palette, variant)}>
       <div className="mc-diff-toolbar flex items-center gap-2 px-2 shrink-0" style={diffToolbarStyle}>
@@ -1531,9 +1531,10 @@ const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions
   const conversationId = fileOwner ? fileOwner.conversationId : currentConversationId;
   const workspaceRoot = fileReview?.root ?? currentWorkspaceRoot;
   const owner = !fileOwner && snapshot?.conversationId === conversationId && workspaceRootsEqual(snapshot.workspaceRoot, workspaceRoot) ? snapshot : undefined;
+  const standaloneReview = owner || !fileReview ? undefined : fileReview;
   const [loadFullFiles] = useDiffViewPreference("loadFullFiles");
   const [richPreview] = useDiffViewPreference("richPreview");
-  const kind = owner ? diffPreviewKind(file.path, file.status === "D", richPreview, source) : "diff";
+  const kind = (owner || standaloneReview) ? diffPreviewKind(file.path, file.status === "D", richPreview, source) : "diff";
   const format = kind === "image" || kind === "pdf" ? "binary" : "text";
   const eligible = Boolean(file.patch && file.oldOid && !file.isBinary
     && file.status !== "A" && file.status !== "D" && file.oldMode !== "160000" && file.newMode !== "160000");
@@ -1541,9 +1542,9 @@ const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions
   const [cachedFull, setCachedFull] = useState<{ key: string; context: FullDiffContext }>();
   const cached = cachedFull?.key === fullKey ? cachedFull.context : undefined;
   const needsFull = eligible && loadFullFiles && !cached;
-  const contents = useGitDiffContents({ path: file.path, open, snapshot: owner,
-    enabled: Boolean(owner && (needsFull || kind === "image" || kind === "pdf")), format,
-    sides: needsFull || kind === "image" || kind === "pdf" ? "both" : "new",
+  const contents = useGitDiffContents({ path: file.path, open, snapshot: owner, fileReview: standaloneReview,
+    enabled: Boolean(owner && needsFull || (owner || standaloneReview) && (kind === "image" || kind === "pdf")), format,
+    sides: (file.status === "A" && !needsFull) ? "new" : (needsFull || kind === "image" || kind === "pdf") ? "both" : "new",
   });
   const full = useMemo(() => {
     if (!eligible || format !== "text") return null;
@@ -1557,7 +1558,7 @@ const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions
     const timer = window.setTimeout(() => setCachedFull(undefined), 60_000);
     return () => window.clearTimeout(timer);
   }, [loadFullFiles, fullKey]);
-  const preview = useGitDiffContents({ path: file.path, open, snapshot: owner, enabled: kind === "markdown", format: "markdown-preview", sides: "new" });
+  const preview = useGitDiffContents({ path: file.path, open, snapshot: owner, fileReview: standaloneReview, enabled: kind === "markdown", format: "markdown-preview", sides: "new" });
   const nextText = preview.results?.find(result => result.side === "new");
   const mediaContents = kind === "markdown" ? preview : contents;
   const loading = !mediaContents.results && !mediaContents.error;
@@ -1580,7 +1581,7 @@ const GitFileDiff = ({ file, source, snapshot, viewMode, open, onToggle, actions
         <span>{tr("完整文件内容加载失败")}</span><button type="button" onClick={contents.retry}>{tr("重试")}</button>
       </div>}
       {conflict && !hasDiffRows ? null : showPreview ? <GitDiffMediaPreview path={file.path} kind={kind} results={mediaContents.results} loading={loading}
-        status={file.status === "A" ? "new" : file.status === "D" ? "deleted" : "changed"} workspaceRoot={workspaceRoot} conversationId={conversationId!} />
+        status={file.status === "A" ? "new" : file.status === "D" ? "deleted" : "changed"} workspaceRoot={workspaceRoot} conversationId={conversationId ?? undefined} />
         : file.patch ? <DiffBody lines={lines} annotationSourceKey={`git:${source}:${file.path}`} viewMode={viewMode} rawPatch={file.patch} filePath={file.path}
           workspaceRoot={workspaceRoot} conversationId={conversationId} annotationMode={fileOwner ? undefined : "conversation"} commentsEnabled={!fileOwner}
           fullContext={loadFullFiles ? full ?? cached : undefined} hunkActions={hunkActions} inline />

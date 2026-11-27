@@ -39,9 +39,21 @@ function VersionImage({ url, loading, svg }: { url?: string; loading: boolean; s
   </div>;
 }
 
+function diffDocumentDirectory(workspaceRoot: string, path: string): string | undefined {
+  const normalized = path.replace(/\\/g, "/").replace(/^\.\/+/, "");
+  const lastSlash = normalized.lastIndexOf("/");
+  const relativeDir = lastSlash >= 0 ? normalized.slice(0, lastSlash) : "";
+  if (/^[A-Za-z]:\//.test(normalized) || normalized.startsWith("/")) {
+    return lastSlash > 0 ? normalized.slice(0, lastSlash) : lastSlash === 0 ? "/" : undefined;
+  }
+  if (!relativeDir) return workspaceRoot || undefined;
+  if (!workspaceRoot) return relativeDir;
+  return workspaceRoot === "/" ? `/${relativeDir}` : `${workspaceRoot.replace(/[/\\]+$/, "")}/${relativeDir}`;
+}
+
 export function GitDiffMediaPreview({ path, kind, results, loading, status, workspaceRoot, conversationId }: {
   path: string; kind: Exclude<DiffPreviewKind, "diff">; results?: GitDiffContentResult[]; loading: boolean;
-  status: "new" | "deleted" | "changed"; workspaceRoot: string; conversationId: string;
+  status: "new" | "deleted" | "changed"; workspaceRoot: string; conversationId?: string;
 }) {
   const old = results?.find(result => result.side === "old"), next = results?.find(result => result.side === "new");
   const oldUrl = useVersionUrl(old), newUrl = useVersionUrl(next);
@@ -50,7 +62,7 @@ export function GitDiffMediaPreview({ path, kind, results, loading, status, work
   if (kind === "markdown") return loading
     ? <div className="mc-diff-version-preview"><LoaderCircle size={16} className="animate-spin" aria-label="Loading preview" /></div>
     : <div className="md-prose mc-diff-version-preview"><MarkdownRenderer content={next?.type === "success" ? next.lines!.join("") : ""}
-        workspaceRoot={workspaceRoot} conversationId={conversationId} /></div>;
+        workspaceRoot={workspaceRoot} documentDirectory={diffDocumentDirectory(workspaceRoot, path)} conversationId={conversationId} /></div>;
   if (kind === "pdf") return <Suspense fallback={null}><PdfPreview oldUrl={oldUrl} newUrl={newUrl} status={status}
     oldLoading={pending(old, oldUrl)} newLoading={pending(next, newUrl)} /></Suspense>;
   const svg = path.toLowerCase().endsWith(".svg");

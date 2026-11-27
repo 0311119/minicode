@@ -343,3 +343,73 @@ it("renders declared local plugin information and follows its real website actio
     expect(within(info).queryByText("安装范围")).toBeNull();
   } finally { open.mockRestore(); }
 });
+
+it("FE-SKILL-PREVIEW-MARKDOWN-PROSE-SCOPE: scopes SkillDetailsDialog Markdown with skill-sized prose rules", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const sourceRoot = resolve(process.cwd(), "src.v2");
+  const cellsCss = readFileSync(resolve(sourceRoot, "chat/cells/cells.css"), "utf8");
+  const proseStart = cellsCss.indexOf(".md-prose {");
+  expect(proseStart).toBeGreaterThan(-1);
+  const style = document.createElement("style");
+  style.textContent = `${cellsCss.slice(proseStart)}\n${readFileSync(resolve(sourceRoot, "overlays/SkillDetailsDialog.css"), "utf8")}`
+    .replace(/@media\s*\(hover:\s*hover\)/g, "@media not all")
+    .replace(/:hover\b/g, "[data-css-hover]")
+    .replace(/[^\n]*:nth-(?:last-)?child\([^)]*\)[^\n]*\{[^}]*\}/g, "");
+  document.head.appendChild(style);
+
+  const skillMarkdown = [
+    "# Review notes",
+    "",
+    "## Skill Section",
+    "",
+    "Paragraph with `inlineSkillCode`.",
+    "",
+    "- First bullet",
+    "- Second bullet",
+    "",
+    "> Skill quote block",
+    "",
+    "| Left column | Right column |",
+    "| --- | --- |",
+    "| alpha | beta |",
+  ].join("\n");
+
+  const originalFetch = fetch;
+  vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+    new URL(String(input)).pathname === "/api/skills/detail"
+      ? Promise.resolve(response({ ...skill, content: skillMarkdown, raw_content: skillMarkdown }))
+      : originalFetch(input, init)));
+
+  try {
+    const dialog = await openSkill();
+    const h2 = await within(dialog).findByRole("heading", { name: "Skill Section" });
+    const bodyContainer = h2.closest(".skill-details-body") as HTMLElement | null;
+    expect(bodyContainer).toBeTruthy();
+    expect(bodyContainer!.classList.contains("md-prose")).toBe(true);
+
+    const ul = bodyContainer!.querySelector("ul.md-unordered-list")!;
+    const th = bodyContainer!.querySelector("th.md-table-header-cell")!;
+    const quote = bodyContainer!.querySelector("blockquote")!;
+    const code = bodyContainer!.querySelector("p code")!;
+    expect(ul).toBeTruthy();
+    expect(th).toBeTruthy();
+    expect(quote.textContent).toContain("Skill quote block");
+    expect(code.textContent).toBe("inlineSkillCode");
+
+    const h2Style = getComputedStyle(h2);
+    const ulStyle = getComputedStyle(ul);
+    const thStyle = getComputedStyle(th);
+    // Uses skill-specific small heading scale (text-sm / 12px top / 6px bottom), not 17.5px chat heading.
+    expect(h2Style.fontSize).toBe("var(--text-sm)");
+    expect(h2Style.fontWeight).toBe("var(--fw-semibold)");
+    expect(h2Style.marginTop).toBe("12px");
+    expect(h2Style.marginBottom).toBe("6px");
+    expect(ulStyle.listStyleType).toBe("disc");
+    expect(thStyle.fontWeight).toBe("var(--fw-semibold)");
+    expect(thStyle.color).toBe("var(--text-primary)");
+    expect(useAppStore.getState().draft).toBe("Keep draft");
+  } finally {
+    style.remove();
+  }
+});

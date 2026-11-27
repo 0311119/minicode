@@ -911,3 +911,87 @@ it.each([
     Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: originalInnerWidth });
   }
 });
+
+it("FE-FILE-VIEWER-FIND-OCCURRENCE-COUNT & FE-FILE-VIEWER-FIND-REFOCUS: counts every occurrence on a line, navigates offsets, and refocuses+selects on Cmd+F", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  const source = "first\nneedle needle\nmiddle needle\nfourth\nsame same\n";
+  mocks.preview.mockResolvedValue({ path: "search.txt", file_name: "search.txt", content: source, media_type: "text/plain", kind: "text", truncated: false });
+  useAppStore.setState({ draft: "keep-find-occurrence-draft" });
+  const id = useAppStore.getState().openWorkspaceFileTab(owner, "search.txt");
+  const view = render(<FileViewerPanel tabId={id} />);
+  await findFileText("first", view.container);
+
+  const panel = screen.getByRole("region", { name: "文件查看器：search.txt" });
+  const firstEl = within(fileBody(view.container)).getByText("first");
+  fireEvent.mouseDown(firstEl, { button: 0, composed: true });
+  expect(document.activeElement).toBe(panel);
+
+  // Open search and inspect same-line + multi-line occurrence navigation for "needle" (3 total).
+  openFind(panel);
+  const search = screen.getByRole("textbox", { name: "在文件中搜索" }) as HTMLInputElement;
+  expect(document.activeElement).toBe(search);
+  fireEvent.change(search, { target: { value: "needle" } });
+  expect(screen.getByText("1/3")).toBeTruthy();
+
+  const body = fileBody(view.container);
+  expect(body.querySelectorAll("mark")).toHaveLength(3);
+  const currentMarkInfo = () => {
+    const current = body.querySelector<HTMLElement>('mark[data-search-current="true"]');
+    return current ? {
+      row: current.closest<HTMLElement>("[data-file-row]")?.getAttribute("data-file-row"),
+      start: current.getAttribute("data-search-match-start"),
+      text: current.textContent,
+    } : null;
+  };
+  expect(currentMarkInfo()).toEqual({ row: "1", start: "0", text: "needle" });
+
+  // Second occurrence on line index 1 (offset 7).
+  fireEvent.click(screen.getByRole("button", { name: "下一个匹配项" }));
+  expect(screen.getByText("2/3")).toBeTruthy();
+  expect(currentMarkInfo()).toEqual({ row: "1", start: "7", text: "needle" });
+
+  // Third occurrence on line index 2 (offset 7).
+  fireEvent.click(screen.getByRole("button", { name: "下一个匹配项" }));
+  expect(screen.getByText("3/3")).toBeTruthy();
+  expect(currentMarkInfo()).toEqual({ row: "2", start: "7", text: "needle" });
+
+  // Wrap around forward -> 1/3, backward -> 3/3 -> 2/3.
+  fireEvent.click(screen.getByRole("button", { name: "下一个匹配项" }));
+  expect(screen.getByText("1/3")).toBeTruthy();
+  expect(currentMarkInfo()).toEqual({ row: "1", start: "0", text: "needle" });
+
+  fireEvent.click(screen.getByRole("button", { name: "上一个匹配项" }));
+  expect(screen.getByText("3/3")).toBeTruthy();
+  expect(currentMarkInfo()).toEqual({ row: "2", start: "7", text: "needle" });
+
+  fireEvent.keyDown(search, { key: "Enter", shiftKey: true });
+  expect(screen.getByText("2/3")).toBeTruthy();
+  expect(currentMarkInfo()).toEqual({ row: "1", start: "7", text: "needle" });
+
+  // Single-line multiple occurrences query ("same same") must show 1/2 -> 2/2 and update current offset.
+  fireEvent.change(search, { target: { value: "same" } });
+  expect(screen.getByText("1/2")).toBeTruthy();
+  expect(currentMarkInfo()).toEqual({ row: "4", start: "0", text: "same" });
+  fireEvent.keyDown(search, { key: "Enter" });
+  expect(screen.getByText("2/2")).toBeTruthy();
+  expect(currentMarkInfo()).toEqual({ row: "4", start: "5", text: "same" });
+
+  // FE-FILE-VIEWER-FIND-REFOCUS: click content body (moves focus to section), then press Cmd+F -> refocuses & selects query.
+  fireEvent.change(search, { target: { value: "CONTROL" } });
+  fireEvent.mouseDown(firstEl, { button: 0, composed: true });
+  expect(document.activeElement).toBe(panel);
+  fireEvent.keyDown(panel, { key: "f", metaKey: true });
+  expect(document.activeElement).toBe(search);
+  expect(search.value).toBe("CONTROL");
+  expect(search.selectionStart).toBe(0);
+  expect(search.selectionEnd).toBe("CONTROL".length);
+
+  // Typing replacement works without losing find bar or escaping focus; Escape closes and Cmd+F reopens cleanly.
+  fireEvent.change(search, { target: { value: "first" } });
+  expect(screen.getByText("1/1")).toBeTruthy();
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(screen.queryByRole("textbox", { name: "在文件中搜索" })).toBeNull();
+  openFind(panel);
+  expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "在文件中搜索" }));
+  expect(useAppStore.getState().draft).toBe("keep-find-occurrence-draft");
+});

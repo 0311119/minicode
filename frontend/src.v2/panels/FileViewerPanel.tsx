@@ -63,29 +63,36 @@ function fileViewerSourceChanges(rows: FileViewerRow[]) {
   return changes;
 }
 
-const FileViewerCode = memo(function FileViewerCode({ rows, syntax, query, selectedRow, revealRow, changes }: {
-  rows: FileViewerRow[]; syntax: string[] | null; query: string; selectedRow: number; revealRow: number;
+type FileViewerFindHit = { row: number; start: number; end: number; ordinal: number };
+
+const FileViewerCode = memo(function FileViewerCode({ rows, syntax, query, activeHit, revealRow, changes }: {
+  rows: FileViewerRow[]; syntax: string[] | null; query: string; activeHit: FileViewerFindHit | null; revealRow: number;
   changes: ReadonlyMap<number, FileViewerChange[]>;
 }) {
   const codeRoot = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (revealRow >= 0) codeRoot.current!.querySelector(`[data-file-row="${revealRow}"]`)!.scrollIntoView({ block: "center" });
-  }, [revealRow, rows, query]);
+  }, [revealRow, activeHit?.ordinal, rows, query]);
   const normalizedQuery = query.toLocaleLowerCase();
-  const highlight = (text: string) => {
+  const highlight = (rowIndex: number, text: string) => {
     const normalizedText = text.toLocaleLowerCase();
     const values: ReactNode[] = []; let from = 0, index = normalizedText.indexOf(normalizedQuery);
-    while (index >= 0) { values.push(text.slice(from, index), <mark key={index}>{text.slice(index, index + query.length)}</mark>); from = index + query.length; index = normalizedText.indexOf(normalizedQuery, from); }
+    while (index >= 0) {
+      const end = index + query.length;
+      const isCurrent = activeHit?.row === rowIndex && activeHit.start === index;
+      values.push(text.slice(from, index), <mark key={index} data-search-match-start={index} data-search-match-end={end} data-search-current={isCurrent ? "true" : undefined}>{text.slice(index, end)}</mark>);
+      from = end; index = normalizedText.indexOf(normalizedQuery, from);
+    }
     values.push(text.slice(from)); return values;
   };
   return <div ref={codeRoot} className="mc-file-viewer-code">{rows.map((row, index) => {
     const number = row.newLine!;
-    return <div key={index} data-file-row={index} className="mc-file-viewer-line" data-search-hit={selectedRow === index}>
+    return <div key={index} data-file-row={index} className="mc-file-viewer-line" data-search-hit={activeHit?.row === index}>
       <span className="mc-file-viewer-number">{changes.get(number)?.map((change, changeIndex) => <span key={changeIndex}
         className="mc-file-viewer-change" aria-hidden="true" data-file-change-kind={change.kind} data-file-change-placement={change.placement}
         data-file-change-run-start={change.placement === "line" && !changes.get(number - 1)?.some(value => value.kind === change.kind && value.placement === "line") ? "" : undefined}
         data-file-change-run-end={change.placement === "line" && !changes.get(number + 1)?.some(value => value.kind === change.kind && value.placement === "line") ? "" : undefined} />)}{number}</span>
-      {query ? <code>{highlight(row.text) || " "}</code> : syntax?.[index] ? <code dangerouslySetInnerHTML={{ __html: syntax[index] }} /> : <code>{row.text || " "}</code>}
+      {query ? <code>{highlight(index, row.text) || " "}</code> : syntax?.[index] ? <code dangerouslySetInnerHTML={{ __html: syntax[index] }} /> : <code>{row.text || " "}</code>}
     </div>;
   })}</div>;
 });
@@ -136,8 +143,13 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const changeTreeRoot = (path: string) => { setTreeRootSelected(true); setTreeRoot(path); };
   useEffect(() => { setTreeRoot(tab.workspaceRoot ?? tab.owner.browserRoot); setTreeRootSelected(Boolean(tab.workspaceRoot)); }, [tab.workspaceRoot, tab.owner.browserRoot]);
   const [find, setFind] = useState(false);
+  const [findFocusNonce, setFindFocusNonce] = useState(0);
   const [query, setQuery] = useState("");
   const [hit, setHit] = useState(0);
+  const openOrFocusFind = () => {
+    setFind(true);
+    setFindFocusNonce(value => value + 1);
+  };
   const [menu, setMenu] = useState<{ kind: "viewer" | "open"; anchor: HTMLButtonElement } | null>(null);
   useEffect(() => { setMenu(null); }, [fileKey]);
   const [mediaSource, setMediaUrl] = useState<{ key: string; url: string }>();
@@ -240,11 +252,33 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const sourceSyntax = active ? syntax : retainedSyntax.current?.rows === rows ? retainedSyntax.current.value : null;
   const sourceMonacoTokens = active ? monacoTokens : retainedSyntax.current?.rows === rows ? retainedSyntax.current.monacoTokens : false;
   const normalizedQuery = query.toLocaleLowerCase();
-  const hits = useMemo(() => normalizedQuery ? rows.flatMap((row, index) => row.text.toLocaleLowerCase().includes(normalizedQuery) ? [index] : []) : [], [rows, normalizedQuery]);
+  const hits = useMemo<FileViewerFindHit[]>(() => {
+    if (!normalizedQuery) return [];
+    const results: FileViewerFindHit[] = [];
+    rows.forEach((row, rowIndex) => {
+      const normalizedText = row.text.toLocaleLowerCase();
+      let from = 0;
+      let index = normalizedText.indexOf(normalizedQuery, from);
+      while (index >= 0) {
+        const end = index + query.length;
+        results.push({ row: rowIndex, start: index, end, ordinal: results.length });
+        from = end;
+        index = normalizedText.indexOf(normalizedQuery, from);
+      }
+    });
+    return results;
+  }, [rows, normalizedQuery, query.length]);
   useEffect(() => { setHit(0); }, [query]);
-  const revealRow = useMemo(() => !active ? -1 : hits.length ? hits[hit % hits.length]
-    : tab.line ? rows.findIndex(value => value.newLine === tab.line) : -1, [active, hit, hits, tab.line, rows]);
-  useEffect(() => { if (find) findInput.current?.focus(); }, [find]);
+  const activeHit = hits.length ? hits[hit % hits.length] : null;
+  const revealRow = useMemo(() => !active ? -1 : activeHit ? activeHit.row
+    : tab.line ? rows.findIndex(value => value.newLine === tab.line) : -1, [active, activeHit, tab.line, rows]);
+  useEffect(() => {
+    if (!find) return;
+    const input = findInput.current;
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    input.select();
+  }, [find, findFocusNonce]);
 
   const visibleTargets = desktop() && !runtime()?.remoteHost ? (openTargets?.fileOpenTargets ?? []).filter(target => !target.hidden && target.id !== "minicode") : [];
   const preferred = preferences ? preferredFileTargetForWorkspace(preferences, tab.owner.executionCwd) : undefined;
@@ -283,7 +317,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const compactMarkdown = Boolean(tab.isPreview) && media === "text/markdown" && !treeVisible;
 
   return <section className="mc-file-viewer" tabIndex={-1} data-compact-markdown={compactMarkdown || undefined} data-word-wrap={wordWrap || undefined} aria-label={t("文件查看器：{v0}", { v0: tab.title })} onKeyDown={event => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); setFind(true); }
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") { event.preventDefault(); event.stopPropagation(); openOrFocusFind(); }
   }}>
     <ConversationFilesTree key={`${treeOwner.executionCwd}:${treeRoot}`} owner={treeOwner} browserRoot={treeRoot} rootSelected={treeRootSelected} activeFilePath={absolutePath} connected={active && connected && treeVisible} version={treeVersion} onRootChange={changeTreeRoot}
       comparison={workspaceRootsEqual(treeRoot, comparisonRoot) ? branches ?? null : undefined}
@@ -368,7 +402,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
           : preview?.kind === "binary" ? <div className="mc-file-viewer-message">{t("不支持应用内预览。此文件是二进制文件，无法提取可显示文本。")}</div>
           : previewingMarkdown ? <div className="md-prose mc-file-viewer-markdown"><MarkdownRenderer content={preview?.content ?? ""} workspaceRoot={tab.owner.browserRoot} documentDirectory={absolutePath.replace(/[\\/][^\\/]*$/, "")} conversationId={tab.owner.conversationId ?? undefined} fileOwner={tab.owner} /></div>
           : <FileViewerRenderScope wordWrap={wordWrap} monacoTokens={sourceMonacoTokens}><FileViewerCode rows={rows} syntax={sourceSyntax} query={query}
-            selectedRow={hits.length ? hits[hit % hits.length] : -1} revealRow={revealRow} changes={sourceChanges} /></FileViewerRenderScope>}
+            activeHit={activeHit} revealRow={revealRow} changes={sourceChanges} /></FileViewerRenderScope>}
       </>}
     </div></FileBrowserFrame>} />
     {menu && (

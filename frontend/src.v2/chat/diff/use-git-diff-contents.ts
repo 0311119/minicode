@@ -1,16 +1,96 @@
 import { useEffect, useRef, useState } from "react";
+import { readFileWorkspaceComparisonOriginal, readFileWorkspaceComparisonPreview } from "../../protocol/file-workspace";
 import type { GitDiffContentResult } from "../../protocol/workspace-types";
-import type { GitDiffSnapshot } from "../../stores/types";
+import type { GitDiffSnapshot, GitReviewSelection, WorkspaceFileOwner } from "../../stores/types";
 import { readGitFileContents } from "./git-file-contents";
 
-export function useGitDiffContents({ path, open, snapshot, enabled, format, sides = "both" }: {
-  path: string; open: boolean; snapshot?: GitDiffSnapshot; enabled: boolean;
+export interface FileWorkspaceDiffContentSource {
+  owner: WorkspaceFileOwner;
+  root: string;
+  selection: GitReviewSelection;
+  revision: string;
+}
+
+function splitLinesPreservingEndings(content: string): string[] {
+  if (!content) return [];
+  return content.match(/[^\r\n]*(?:\r?\n|$)/g)?.filter(Boolean) ?? [];
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function readStandaloneDiffContents(
+  source: FileWorkspaceDiffContentSource,
+  path: string,
+  format: "text" | "binary" | "markdown-preview",
+  sides: "both" | "new",
+  signal: AbortSignal,
+): Promise<GitDiffContentResult[]> {
+  const targetSides = sides === "both" ? (["old", "new"] as const) : (["new"] as const);
+  const reviewSource = source.selection.source;
+  const sourceKindFor = (side: "old" | "new") =>
+    (reviewSource === "unstaged" || reviewSource === "uncommitted") && side === "new" ? "disk" : "object";
+  if (format === "binary") {
+    return Promise.all(targetSides.map(async (side) => {
+      try {
+        const blob = await readFileWorkspaceComparisonOriginal(source.owner, path, source.selection, side, signal, source.root);
+        return {
+          type: "success",
+          path,
+          side,
+          source_kind: sourceKindFor(side),
+          data_base64: await blobToBase64(blob),
+          media_type: blob.type || undefined,
+        } satisfies GitDiffContentResult;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        return {
+          type: "error",
+          path,
+          side,
+          error: { type: "unknown", message: error instanceof Error ? error.message : String(error) },
+        } satisfies GitDiffContentResult;
+      }
+    }));
+  }
+  return Promise.all(targetSides.map(async (side) => {
+    try {
+      const preview = await readFileWorkspaceComparisonPreview(source.owner, path, source.selection, side, signal, source.root);
+      return {
+        type: "success",
+        path,
+        side,
+        source_kind: sourceKindFor(side),
+        lines: splitLinesPreservingEndings(preview.content ?? ""),
+        media_type: preview.media_type,
+      } satisfies GitDiffContentResult;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      return {
+        type: "error",
+        path,
+        side,
+        error: { type: "unknown", message: error instanceof Error ? error.message : String(error) },
+      } satisfies GitDiffContentResult;
+    }
+  }));
+}
+
+export function useGitDiffContents({ path, open, snapshot, fileReview, enabled, format, sides = "both" }: {
+  path: string; open: boolean; snapshot?: GitDiffSnapshot; fileReview?: FileWorkspaceDiffContentSource; enabled: boolean;
   format: "text" | "binary" | "markdown-preview"; sides?: "both" | "new";
 }) {
   const element = useRef<HTMLDivElement>(null);
   const [visibleKey, setVisibleKey] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
-  const key = JSON.stringify([snapshot, path, format, sides, retryNonce]);
+  const key = JSON.stringify([snapshot ?? null, fileReview ?? null, path, format, sides, retryNonce]);
   const request = useRef<{ key: string; promise: Promise<GitDiffContentResult[]> }>();
   const [state, setState] = useState<{ key: string; results?: GitDiffContentResult[]; error?: Error }>();
 
@@ -28,16 +108,29 @@ export function useGitDiffContents({ path, open, snapshot, enabled, format, side
   }, [open, enabled, key]);
 
   useEffect(() => {
-    if (!open || !enabled || !snapshot || visibleKey !== key) return;
-    if (request.current?.key !== key) request.current = { key, promise: readGitFileContents(snapshot,
-      (sides === "both" ? ["old", "new"] as const : ["new"] as const).map(side => ({ path, side, format }))) };
+    if (!open || !enabled || (!snapshot && !fileReview) || visibleKey !== key) return;
+    if (snapshot) {
+      if (request.current?.key !== key) request.current = { key, promise: readGitFileContents(snapshot,
+        (sides === "both" ? ["old", "new"] as const : ["new"] as const).map(side => ({ path, side, format }))) };
+      let mounted = true;
+      request.current.promise.then(results => {
+        if (mounted) setState({ key, results });
+      }, error => {
+        if (mounted) setState({ key, error });
+      });
+      return () => { mounted = false; };
+    }
+    const controller = new AbortController();
     let mounted = true;
-    request.current.promise.then(results => {
-      if (mounted) setState({ key, results });
+    void readStandaloneDiffContents(fileReview!, path, format, sides, controller.signal).then(results => {
+      if (mounted && !controller.signal.aborted) setState({ key, results });
     }, error => {
-      if (mounted) setState({ key, error });
+      if (mounted && !controller.signal.aborted) setState({ key, error: error instanceof Error ? error : new Error(String(error)) });
     });
-    return () => { mounted = false; };
+    return () => {
+      mounted = false;
+      controller.abort();
+    };
   }, [open, enabled, key, visibleKey]);
 
   return { element, results: state?.key === key ? state.results : undefined,

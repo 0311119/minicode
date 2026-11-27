@@ -435,9 +435,9 @@ describe("image preview batch 55 reliability fixes", () => {
     expect(saved.y).toBeLessThan(1);
 
     fireEvent.keyDown(grip, { key: "ArrowUp", shiftKey: true });
-    expect(pill.style.transform).toBe("translate(-60px, -152px)");
+    expect(pill.style.transform).toBe("translate(-60px, -130px)");
     fireEvent.keyDown(grip, { key: "ArrowDown" });
-    expect(pill.style.transform).toBe("translate(-60px, -144px)");
+    expect(pill.style.transform).toBe("translate(-60px, -120px)");
 
     firstMount.unmount();
 
@@ -2394,5 +2394,197 @@ describe("image preview batch 83 reliability fixes", () => {
     expect(document.querySelector(".mc-image-erase-cursor")).toBeNull();
     dispatchPointer(canvas, "pointermove", 1, 230, 180);
     expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("129px");
+  });
+
+  it("FE-IMAGE-TOOLBAR-KEYBOARD-STEP: steps 10px in all four directions with or without Shift, clamps, resets on Home, and blocks gallery navigation", async () => {
+    let boundaryRect = new DOMRect(0, 0, 1000, 800);
+    const stageRect = new DOMRect(12, 14, 976, 772);
+    const pillRect = new DOMRect(300, 720, 400, 42);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.boundary === "1") return boundaryRect;
+      if (this.classList.contains("mc-image-preview-toolbar-stage")) return stageRect;
+      if (this.classList.contains("mc-image-preview-toolbar-pill")) return pillRect;
+      return new DOMRect(0, 0, 100, 40);
+    });
+
+    function StepHarness() {
+      const ref = React.useRef<HTMLDivElement | null>(null);
+      return (
+        <div ref={ref} data-boundary="1" style={{ width: 1000, height: 800 }}>
+          <ImagePreviewToolbar
+            mode="view"
+            capabilities={{
+              localMarkup: true,
+              localComment: true,
+              localEraseMask: true,
+              serverRemoveBackground: false,
+              serverResize: false,
+              serverEraseInpaint: false,
+            }}
+            dragBoundaryRef={ref}
+            commentCount={0}
+            onStartMarkup={() => {}}
+            onStartComment={() => {}}
+            onSubmitComments={() => {}}
+            onCancelComment={() => {}}
+            onStartErase={() => {}}
+            onSelectRemoveBackground={() => {}}
+            onSelectResizeRatio={() => {}}
+            portalTargetRef={() => {}}
+          />
+        </div>
+      );
+    }
+
+    const view = render(<StepHarness />);
+    const grip = screen.getByRole("button", { name: "Move toolbar" });
+    const pill = screen.getByRole("toolbar") as HTMLDivElement;
+    const primaryPointer = (target: Element, type: string, pointerId: number, clientX: number, clientY: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.assign(event, { isPrimary: true, button: 0, pointerType: "mouse", pointerId, clientX, clientY });
+      fireEvent(target, event);
+    };
+
+    // Move toolbar away from edges via pointer drag first: (-100, -130).
+    primaryPointer(grip, "pointerdown", 1, 500, 740);
+    primaryPointer(grip, "pointermove", 1, 400, 610);
+    primaryPointer(grip, "pointerup", 1, 400, 610);
+    expect(pill.style.transform).toBe("translate(-100px, -130px)");
+
+    // All 4 directions with and without Shift step strictly by 10px.
+    fireEvent.keyDown(grip, { key: "ArrowUp" });
+    expect(pill.style.transform).toBe("translate(-100px, -140px)");
+    fireEvent.keyDown(grip, { key: "ArrowRight", shiftKey: true });
+    expect(pill.style.transform).toBe("translate(-90px, -140px)");
+    fireEvent.keyDown(grip, { key: "ArrowDown", shiftKey: true });
+    expect(pill.style.transform).toBe("translate(-90px, -130px)");
+    fireEvent.keyDown(grip, { key: "ArrowLeft" });
+    expect(pill.style.transform).toBe("translate(-100px, -130px)");
+    fireEvent.keyDown(grip, { key: "ArrowUp", shiftKey: true });
+    expect(pill.style.transform).toBe("translate(-100px, -140px)");
+    fireEvent.keyDown(grip, { key: "ArrowRight" });
+    expect(pill.style.transform).toBe("translate(-90px, -140px)");
+    fireEvent.keyDown(grip, { key: "ArrowDown" });
+    expect(pill.style.transform).toBe("translate(-90px, -130px)");
+    fireEvent.keyDown(grip, { key: "ArrowLeft", shiftKey: true });
+    expect(pill.style.transform).toBe("translate(-100px, -130px)");
+
+    // Clamps to boundary minX (-288) instead of escaping and still steps cleanly inside.
+    primaryPointer(grip, "pointerdown", 1, 500, 740);
+    primaryPointer(grip, "pointermove", 1, 100, 740);
+    primaryPointer(grip, "pointerup", 1, 100, 740);
+    expect(pill.style.transform).toBe("translate(-288px, -130px)");
+    fireEvent.keyDown(grip, { key: "ArrowLeft", shiftKey: true });
+    expect(pill.style.transform).toBe("translate(-288px, -130px)");
+    fireEvent.keyDown(grip, { key: "ArrowRight", shiftKey: true });
+    expect(pill.style.transform).toBe("translate(-278px, -130px)");
+
+    // Unmount and remount preserves persisted position; Home clears storage and resets transform.
+    view.unmount();
+    const view2 = render(<StepHarness />);
+    expect((screen.getByRole("toolbar") as HTMLDivElement).style.transform).toBe("translate(-278px, -130px)");
+    fireEvent.keyDown(screen.getByRole("button", { name: "Move toolbar" }), { key: "Home" });
+    expect((screen.getByRole("toolbar") as HTMLDivElement).style.transform).toBe("translate(0px, 0px)");
+    expect(window.localStorage.getItem(TOOLBAR_POSITION_STORAGE_KEY)).toBeNull();
+    view2.unmount();
+
+    // Real ImagePreviewOverlay gallery check: stepping toolbar grip does not switch prev/next gallery images.
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({
+        ownerId: "step-gallery",
+        items: [
+          { id: "step-1", conversationId: "conv-A", alt: "step-one.png", src: "data:image/png;base64,iVBORw0KGgo=" },
+          { id: "step-2", conversationId: "conv-A", alt: "step-two.png", src: "data:image/png;base64,R0lGODlhAQAB" },
+        ],
+        initialIndex: 0,
+      });
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Image preview" });
+    const dialogGrip = screen.getByRole("button", { name: "Move toolbar" });
+    dialogGrip.focus();
+    dispatchKey(dialogGrip, "ArrowRight");
+    fireEvent.keyDown(dialogGrip, { key: "ArrowLeft", shiftKey: true });
+    expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("step-one.png");
+    dialog.focus();
+    dispatchKey(dialog, "ArrowRight");
+    expect((dialog.querySelector("img") as HTMLImageElement).alt).toBe("step-two.png");
+    dispatchKey(dialog, "Escape");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Image preview" })).toBeNull());
+  });
+
+  it("FE-IMAGE-HEADER-ZOOM-MENU-ANCHOR-RESIZE: keeps top zoom menu end-aligned across window resizes and clamps when narrow", async () => {
+    let winWidth = 1280;
+    let winHeight = 820;
+    let zoomBtnRect = new DOMRect(860, 12, 64, 30); // right = 924
+    Object.defineProperty(window, "innerWidth", { configurable: true, get: () => winWidth });
+    Object.defineProperty(window, "innerHeight", { configurable: true, get: () => winHeight });
+
+    const resizeCallbacks = new Set<ResizeObserverCallback>();
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) { resizeCallbacks.add(cb); }
+      observe() {}
+      disconnect() {}
+    };
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-preview-pill-zoom")) return zoomBtnRect;
+      return new DOMRect(0, 0, winWidth, winHeight);
+    });
+    const offsetWidthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute("role") === "menu" ? 196 : 0;
+    });
+    const offsetHeightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.getAttribute("role") === "menu" ? 220 : 0;
+    });
+
+    try {
+      const item = { id: "zoom-resize", alt: "zoom-resize.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+      render(<ImagePreviewOverlay />);
+      act(() => {
+        openImagePreviewOverlay({ ownerId: "zoom-resize-owner", items: [item] });
+      });
+
+      const img = screen.getByAltText("zoom-resize.png") as HTMLImageElement;
+      Object.defineProperties(img, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 600 } });
+      fireEvent.load(img);
+
+      const zoomBtn = await screen.findByRole("button", { name: "Zoom" });
+      fireEvent.click(zoomBtn);
+      const menu = await screen.findByRole("menu", { name: "Zoom options" });
+      // Menu right = window.innerWidth - style.right = 1280 - 356 = 924 === zoomBtnRect.right
+      expect(menu.style.right).toBe("356px");
+      expect(winWidth - Number.parseFloat(menu.style.right)).toBe(924);
+
+      // Widen window 1280 -> 1680: button right moves +400px to 1324; open menu tracks it.
+      winWidth = 1680;
+      zoomBtnRect = new DOMRect(1260, 12, 64, 30); // right = 1324
+      act(() => {
+        window.dispatchEvent(new Event("resize"));
+        for (const cb of resizeCallbacks) cb([], {} as ResizeObserver);
+      });
+      expect(menu.style.right).toBe("356px");
+      expect(winWidth - Number.parseFloat(menu.style.right)).toBe(1324);
+
+      // Shrink window so button right=120 (< menuWidth + 8): clamps right so left edge stays >= 8px on screen.
+      winWidth = 300;
+      zoomBtnRect = new DOMRect(56, 12, 64, 30);
+      act(() => {
+        window.dispatchEvent(new Event("resize"));
+      });
+      const narrowRight = Number.parseFloat(menu.style.right);
+      expect(winWidth - narrowRight - 196).toBe(8);
+
+      // Escape returns focus to zoom button; reopening and picking 100% updates zoom.
+      fireEvent.keyDown(menu, { key: "Escape" });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(zoomBtn);
+      fireEvent.click(zoomBtn);
+      fireEvent.click(screen.getByRole("menuitem", { name: "100%" }));
+      expect(zoomBtn.textContent).toBe("100%");
+    } finally {
+      offsetWidthSpy.mockRestore();
+      offsetHeightSpy.mockRestore();
+    }
   });
 });

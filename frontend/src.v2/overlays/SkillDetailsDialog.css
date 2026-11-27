@@ -21,6 +21,11 @@
 .skill-details-metadata dd { margin: 0; overflow-wrap: anywhere; }
 .skill-details-loading { color: var(--text-muted); }
 .skill-details-body { font-size: var(--mc-font-body); line-height: var(--leading-relaxed); }
+/* Align skill prose headings with Codex hobO small-prose contract (text-sm mt-3 mb-1.5 for h2, heading-base mt-4 mb-2 for h1). */
+.skill-details-body.md-prose { --markdown-font-size: var(--text-sm); font-size: var(--text-sm) !important; line-height: var(--leading-relaxed) !important; }
+.skill-details-body.md-prose h1 { margin: 16px 0 8px; font-size: 16px; font-weight: var(--fw-semibold); line-height: 24px; }
+.skill-details-body.md-prose h2 { margin: 12px 0 6px; font-size: var(--text-sm); font-weight: var(--fw-semibold); line-height: 20px; }
+.skill-details-body.md-prose h3 { margin: 12px 0 4px; font-size: var(--text-sm); font-weight: var(--fw-semibold); line-height: 20px; }
 .skill-details-scroll .settings-action-button { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 10px; border: 1px solid transparent; border-radius: 10px; background: color-mix(in oklab, var(--text-primary) 5%, transparent); color: var(--text-primary); font: inherit; font-size: var(--text-chrome); line-height: 18px; cursor: pointer; }
 .skill-details-scroll .settings-action-button > svg { width: 16px; height: 16px; }
 .skill-details-dialog > footer { display: flex; flex-shrink: 0; justify-content: flex-end; gap: 8px; padding: 20px; }

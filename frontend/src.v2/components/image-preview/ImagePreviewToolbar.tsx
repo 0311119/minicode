@@ -135,7 +135,7 @@ export function ImagePreviewToolbar({
     const pill = pillRef.current;
     if (!stage || !pill) return null;
     const stageRect = stage.getBoundingClientRect();
-    const boundaryNode = dragBoundaryRef.current;
+    const boundaryNode = dragBoundaryRef?.current;
     const boundary = boundaryNode?.getBoundingClientRect() ?? stageRect;
     const pillWidth = pill.offsetWidth || pill.getBoundingClientRect().width;
     const pillHeight = pill.offsetHeight || pill.getBoundingClientRect().height;
@@ -308,7 +308,7 @@ export function ImagePreviewToolbar({
   };
 
   const handleGripKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-    const step = event.shiftKey ? 32 : 8;
+    const step = 10;
     if (event.key === "Home") {
       event.preventDefault();
       event.stopPropagation();

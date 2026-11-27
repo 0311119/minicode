@@ -185,3 +185,47 @@ it.each(["zh-CN", "en-US"] as const)("keeps the native menu-font description wit
     expect(row.querySelector(".settings-row-control")).toBe(control);
   } finally { view.rerender(<LanguageProvider locale="zh-CN">{null}</LanguageProvider>); }
 });
+
+it("FE-APPEARANCE-CUSTOM-FONT-LABEL-OVERFLOW: truncates long manual font family names without squeezing out the chevron", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const colorsCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/AppearanceColors.css"), "utf8");
+  const style = document.createElement("style");
+  style.textContent = colorsCss.replace(/:hover\b/g, "[data-css-hover]");
+  document.head.appendChild(style);
+  native.families.mockResolvedValue(null);
+
+  const longFont = '"AuditCustomFamilyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", sans-serif';
+  try {
+    render(<Harness />);
+    const trigger = await screen.findByRole("button", { name: "浅色界面字体", exact: true });
+    fireEvent.click(trigger);
+    const input = screen.getByRole("textbox", { name: "浅色界面字体自定义值" });
+    fireEvent.change(input, { target: { value: longFont } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => expect(native.changed).toHaveBeenLastCalledWith(expect.objectContaining({ ui: longFont })));
+    const label = trigger.querySelector(".appearance-custom-font-label") as HTMLElement | null;
+    const chevron = trigger.querySelector(".appearance-custom-font-chevron") as SVGElement | null;
+    expect(label).toBeTruthy();
+    expect(chevron).toBeTruthy();
+    expect(label!.textContent).toBe("AuditCustomFamilyABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+
+    const triggerStyle = getComputedStyle(trigger);
+    const labelStyle = getComputedStyle(label!);
+    const chevronStyle = getComputedStyle(chevron!);
+    expect(triggerStyle.maxWidth).toBe("144px");
+    expect(triggerStyle.overflow).toBe("hidden");
+    expect(labelStyle.minWidth).toBe("0px");
+    expect(labelStyle.overflow).toBe("hidden");
+    expect(labelStyle.textOverflow).toBe("ellipsis");
+    expect(labelStyle.whiteSpace).toBe("nowrap");
+    expect(chevronStyle.flexShrink).toBe("0");
+
+    // Reopening the manual font menu preserves the full unclipped CSS family string.
+    fireEvent.click(trigger);
+    expect((screen.getByRole("textbox", { name: "浅色界面字体自定义值" }) as HTMLInputElement).value).toBe(longFont);
+  } finally {
+    style.remove();
+  }
+});

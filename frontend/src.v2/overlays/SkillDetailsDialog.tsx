@@ -71,7 +71,7 @@ export function SkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = f
           : <p className="skill-details-description">{skill.description}</p>}
         {loading && <p className="skill-details-loading" aria-live="polite">{t("正在读取技能…")}</p>}
         {error && <div role="alert"><p>{error}</p><button type="button" className="settings-action-button" onClick={() => setReload(value => value + 1)}>{t("重试")}</button></div>}
-        {detail && <div className="skill-details-body"><MarkdownRenderer content={detail.content.replace(/^# [^\r\n]*(?:\r?\n|$)/, "")} workspaceRoot={skill.path.replace(/[/\\][^/\\]+$/, "")} /></div>}
+        {detail && <div className="md-prose skill-details-body"><MarkdownRenderer content={detail.content.replace(/^# [^\r\n]*(?:\r?\n|$)/, "")} workspaceRoot={skill.path.replace(/[/\\][^/\\]+$/, "")} /></div>}
       </div>
       <footer>{!readOnly && onUninstall && <button type="button" className="skill-details-uninstall settings-action-button" disabled={pending} onClick={onUninstall}>{t("卸载")}</button>}
         {publicPreview ? <button type="button" className="plugin-primary-button" disabled={pending || publicPreview.installed} onClick={publicPreview.onInstall}>{publicPreview.installed ? t("已安装") : t("安装")}</button>

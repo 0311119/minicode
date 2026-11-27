@@ -89,10 +89,32 @@ export function ImagePreviewHeader({
   const openMenuId = useId();
 
   const [openMenu, setOpenMenu] = useState<OpenMenuKind>(null);
-  const [menuPosition, setMenuPosition] = useState<{ left: number; top: number; alignEnd?: boolean }>({
+  const [menuPosition, setMenuPosition] = useState<{ left: number; right: number; top: number; alignEnd: boolean }>({
     left: 0,
+    right: 8,
     top: 0,
+    alignEnd: false,
   });
+
+  const syncMenuPosition = useCallback((kind: Exclude<OpenMenuKind, null>, explicitAnchor?: HTMLElement | null) => {
+    const anchor = explicitAnchor
+      ?? (kind === "badge" ? badgeBtnRef.current : kind === "zoom" ? zoomBtnRef.current : openBtnRef.current);
+    if (!anchor) return;
+    const alignEnd = kind === "zoom" || kind === "open";
+    const rect = anchor.getBoundingClientRect();
+    const menuWidth = menuRef.current?.offsetWidth ?? 0;
+    const menuHeight = menuRef.current?.offsetHeight ?? 0;
+    const maxTop = menuHeight > 0 ? Math.max(8, window.innerHeight - menuHeight - 8) : Math.max(8, window.innerHeight - 8);
+    const nextTop = Math.max(8, Math.min(rect.bottom + 6, maxTop));
+    const maxOffset = menuWidth > 0 ? Math.max(8, window.innerWidth - menuWidth - 8) : Math.max(8, window.innerWidth - 8);
+    const nextLeft = Math.max(8, Math.min(rect.left, maxOffset));
+    const nextRight = Math.max(8, Math.min(window.innerWidth - rect.right, maxOffset));
+    setMenuPosition((prev) =>
+      prev.left === nextLeft && prev.right === nextRight && prev.top === nextTop && prev.alignEnd === alignEnd
+        ? prev
+        : { left: nextLeft, right: nextRight, top: nextTop, alignEnd },
+    );
+  }, []);
 
   const getEnabledMenuItems = useCallback(
     () =>
@@ -147,13 +169,35 @@ export function ImagePreviewHeader({
 
   useLayoutEffect(() => {
     if (!openMenu) return;
+    syncMenuPosition(openMenu);
     if (openMenuByKeyboardRef.current) {
       openMenuByKeyboardRef.current = false;
       getEnabledMenuItems()[0]?.focus({ preventScroll: true });
     } else {
       menuRef.current?.focus({ preventScroll: true });
     }
-  }, [getEnabledMenuItems, openMenu]);
+    const anchor = openMenu === "badge" ? badgeBtnRef.current : openMenu === "zoom" ? zoomBtnRef.current : openBtnRef.current;
+    const update = () => syncMenuPosition(openMenu);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(update) : null;
+    if (observer) {
+      if (menuRef.current) observer.observe(menuRef.current);
+      let current: HTMLElement | null = anchor;
+      while (current) {
+        observer.observe(current);
+        current = current.parentElement;
+      }
+    }
+    const onScroll = (event: Event) => {
+      if (!menuRef.current || !event.composedPath().includes(menuRef.current)) update();
+    };
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", onScroll, true);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", onScroll, true);
+    };
+  }, [getEnabledMenuItems, openMenu, syncMenuPosition]);
 
   useEffect(() => {
     if (!openMenu) {
@@ -243,17 +287,10 @@ export function ImagePreviewHeader({
   const openMenuWithAnchor = (
     kind: Exclude<OpenMenuKind, null>,
     anchor: HTMLElement | null,
-    alignEnd = false,
+    _alignEnd = false,
     byKeyboard = false,
   ) => {
-    if (anchor) {
-      const rect = anchor.getBoundingClientRect();
-      setMenuPosition({
-        left: alignEnd ? rect.right : rect.left,
-        top: rect.bottom + 6,
-        alignEnd,
-      });
-    }
+    syncMenuPosition(kind, anchor);
     openMenuByKeyboardRef.current = byKeyboard;
     setOpenMenu(kind);
   };
@@ -387,8 +424,8 @@ export function ImagePreviewHeader({
   const renderMenu = () => {
     if (!openMenu) return null;
     const style = menuPosition.alignEnd
-      ? { top: menuPosition.top, right: Math.max(8, window.innerWidth - menuPosition.left) }
-      : { top: menuPosition.top, left: Math.max(8, menuPosition.left) };
+      ? { top: menuPosition.top, right: menuPosition.right }
+      : { top: menuPosition.top, left: menuPosition.left };
 
     const menuElement = (
       <div

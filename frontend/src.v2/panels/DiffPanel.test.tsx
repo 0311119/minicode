@@ -15,7 +15,7 @@ import { setWordDiffsEnabled } from "../chat/diff/word-diff-preference";
 import { clearGitReviewSelection } from "../chat/diff/git-review-selection";
 import { readGitReviewOptions, type GitReviewOptions } from "../chat/diff/git-review-options";
 import { clearReviewExpansion } from "../chat/diff/review-expansion-state";
-import { readFileWorkspaceApplyPatch, readFileWorkspaceBranches, readFileWorkspaceChanges } from "../protocol/file-workspace";
+import { readFileWorkspaceApplyPatch, readFileWorkspaceBranches, readFileWorkspaceChanges, readFileWorkspaceComparisonOriginal, readFileWorkspaceComparisonPreview } from "../protocol/file-workspace";
 import * as clipboard from "../lib/clipboard";
 import { toggleChangesPanel } from "../lib/changes-panel";
 import * as reviewHistory from "../lib/review-history";
@@ -55,7 +55,8 @@ vi.mock("../protocol/ws-outbox", () => ({
 
 vi.mock("../chat/diff/git-review-options", () => ({ readGitReviewOptions: vi.fn() }));
 vi.mock("../protocol/file-workspace", async importOriginal => ({ ...await importOriginal<typeof import("../protocol/file-workspace")>(),
-  readFileWorkspaceApplyPatch: vi.fn(), readFileWorkspaceBranches: vi.fn(), readFileWorkspaceChanges: vi.fn() }));
+  readFileWorkspaceApplyPatch: vi.fn(), readFileWorkspaceBranches: vi.fn(), readFileWorkspaceChanges: vi.fn(),
+  readFileWorkspaceComparisonPreview: vi.fn(), readFileWorkspaceComparisonOriginal: vi.fn() }));
 vi.mock("../protocol/file-content-search", async importOriginal => ({ ...await importOriginal<typeof import("../protocol/file-content-search")>(),
   searchFileContent: vi.fn() }));
 
@@ -295,6 +296,21 @@ describe("project drafts use the standalone Changes producer", () => {
     vi.mocked(readFileWorkspaceBranches).mockReset().mockResolvedValue({ ...defaultOptions, branches: ["main", "feature", "origin/release"] });
     vi.mocked(readFileWorkspaceChanges).mockReset().mockImplementation(async (_owner, selection) => comparison(selection));
     vi.mocked(readFileWorkspaceApplyPatch).mockReset().mockResolvedValue("draft patch");
+    vi.mocked(readFileWorkspaceComparisonPreview).mockReset().mockResolvedValue({
+      file_name: "",
+      path: "",
+      media_type: "text/markdown",
+      kind: "markdown",
+      size_bytes: 0,
+      summary: "",
+      parse_error: null,
+      content: "",
+      content_chars: 0,
+      truncated: false,
+      has_native: false,
+    });
+    vi.mocked(readFileWorkspaceComparisonOriginal).mockReset().mockResolvedValue(new Blob([]));
+    window.localStorage.removeItem("diffRichPreview");
   });
 
   it("opens a selected project through the common shortcut and panel route without creating or querying a conversation", async () => {
@@ -417,6 +433,133 @@ describe("project drafts use the standalone Changes producer", () => {
     expect(useAppStore.getState()).toMatchObject({ conversationId: null, activeConversationDraftId: "changes-git-file-list", draft: "unsent changes-git-file-list" });
     expect(sendClientCommand).not.toHaveBeenCalled();
     expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+  });
+
+  it("FE-DIFF-STANDALONE-RICH-PREVIEW: renders standalone markdown previews with abort-safe project switching and staged/deleted/empty fallbacks", async () => {
+    window.localStorage.removeItem("diffRichPreview");
+    try {
+      const makePreviewResponse = (fileName: string, path: string, content: string) => ({
+        file_name: fileName,
+        path,
+        media_type: "text/markdown",
+        kind: "markdown",
+        size_bytes: content.length,
+        summary: "",
+        parse_error: null,
+        content,
+        content_chars: content.length,
+        truncated: false,
+        has_native: false,
+      });
+
+      vi.mocked(readFileWorkspaceChanges).mockImplementation(async (_owner, selection, _hideWs, _signal, root) => {
+        if (root === projectB) {
+          const files = [
+            { path: "docs/README.md", patch: "@@ -1 +1 @@\n-before_b\n+raw_b_diff_line", additions: 1, deletions: 1 },
+          ];
+          return { ...selection, loading: false, isGitRepo: true, status: "success" as const, files, diff: files[0].patch };
+        }
+        const docsAdded = selection.source === "staged" ? "staged_docs_raw" : "raw_docs_change";
+        const files = [
+          { path: "docs/README.md", patch: `@@ -1 +1 @@\n-before_docs\n+${docsAdded}`, additions: 1, deletions: 1 },
+          { path: "docs/deleted.md", status: "D" as const, patch: "@@ -1 +0,0 @@\n-deleted_doc_line", additions: 0, deletions: 1 },
+          { path: "docs/empty.md", patch: "@@ -1 +1 @@\n-before_empty\n+empty_raw_line", additions: 1, deletions: 1 },
+        ];
+        return { ...selection, loading: false, isGitRepo: true, status: "success" as const, files, diff: files.map(file => file.patch).join("\n") };
+      });
+
+      vi.mocked(readFileWorkspaceComparisonPreview).mockImplementation(async (_owner, path, _selection, _side, _signal, root) => {
+        if (root === projectB) {
+          return makePreviewResponse("README.md", path, "# Project B Preview\n");
+        }
+        if (path === "docs/README.md") {
+          return makePreviewResponse("README.md", path, "# Project A Heading\n\n| Col | Val |\n| --- | --- |\n| K | V |\n");
+        }
+        return makePreviewResponse(path.split("/").pop() ?? path, path, "");
+      });
+
+      selectDraft("changes-rich-preview-a", projectA);
+      render(<DiffPanel />);
+
+      // Before toggling "渲染预览", standalone diff stays raw and does not call preview RPC.
+      await screen.findByText("raw_docs_change");
+      expect(readFileWorkspaceComparisonPreview).not.toHaveBeenCalled();
+
+      // Enable "渲染预览" via "“变更”选项".
+      fireEvent.click(screen.getByRole("button", { name: "“变更”选项" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "渲染预览" }));
+
+      const headingA = await screen.findByRole("heading", { name: "Project A Heading" });
+      const proseA = headingA.closest(".md-prose") as HTMLElement | null;
+      expect(proseA).toBeTruthy();
+      expect(within(proseA!).getByRole("columnheader", { name: "Col" })).toBeTruthy();
+      expect(within(proseA!).getByRole("cell", { name: "V" })).toBeTruthy();
+      expect(screen.queryByText("raw_docs_change")).toBeNull();
+      expect(readFileWorkspaceComparisonPreview).toHaveBeenCalledWith(
+        expect.objectContaining({ conversationId: null, executionCwd: projectA }),
+        "docs/README.md",
+        { source: "unstaged", baseBranch: undefined, commitSha: undefined },
+        "new",
+        expect.any(AbortSignal),
+        projectA,
+      );
+      expect(sendClientCommand).not.toHaveBeenCalled();
+      expect(sendClientCommandAwaitResult).not.toHaveBeenCalled();
+      expect(useAppStore.getState()).toMatchObject({
+        conversationId: null,
+        activeConversationDraftId: "changes-rich-preview-a",
+        draft: "unsent changes-rich-preview-a",
+      });
+
+      // Empty markdown response falls back to raw diff without crashing.
+      await screen.findByText("empty_raw_line");
+
+      // Deleted markdown file starts collapsed; expanding it still shows raw diff without preview RPC.
+      fireEvent.click(gitFileTrigger("docs/deleted.md", "unstaged"));
+      await screen.findByText("deleted_doc_line");
+      expect(vi.mocked(readFileWorkspaceComparisonPreview).mock.calls.some(call => call[1] === "docs/deleted.md")).toBe(false);
+
+      // Switching to staged falls back to raw diff and skips markdown preview RPC.
+      vi.mocked(readFileWorkspaceComparisonPreview).mockClear();
+      chooseDiffSource("已暂存");
+      await screen.findByText("staged_docs_raw");
+      expect(readFileWorkspaceComparisonPreview).not.toHaveBeenCalled();
+
+      // Project switch race: pending projectA preview aborts cleanly when switching to projectB.
+      let pendingSignal: AbortSignal | undefined;
+      let resolvePendingA: ((value: Awaited<ReturnType<typeof readFileWorkspaceComparisonPreview>>) => void) | undefined;
+      vi.mocked(readFileWorkspaceComparisonPreview).mockImplementation((_owner, path, _selection, _side, signal, root) => {
+        if (root === projectA && path === "docs/README.md") {
+          pendingSignal = signal;
+          return new Promise(resolve => { resolvePendingA = resolve; });
+        }
+        if (root === projectB && path === "docs/README.md") {
+          return Promise.resolve(makePreviewResponse("README.md", path, "# Project B Preview\n"));
+        }
+        return Promise.resolve(makePreviewResponse(path.split("/").pop() ?? path, path, ""));
+      });
+
+      chooseDiffSource("未暂存");
+      await waitFor(() => expect(pendingSignal).toBeDefined());
+
+      act(() => selectDraft("changes-rich-preview-b", projectB));
+      await screen.findByRole("heading", { name: "Project B Preview" });
+      expect(pendingSignal!.aborted).toBe(true);
+
+      // Late resolution of aborted projectA preview never overwrites projectB.
+      resolvePendingA?.(makePreviewResponse("README.md", "docs/README.md", "# Stale A Preview\n"));
+      await act(async () => {});
+      expect(screen.queryByRole("heading", { name: "Stale A Preview" })).toBeNull();
+      expect(screen.getByRole("heading", { name: "Project B Preview" })).toBeTruthy();
+
+      // Turning off "渲染预览" restores raw diff.
+      fireEvent.click(screen.getByRole("button", { name: "“变更”选项" }));
+      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "渲染预览" }));
+      await screen.findByText("raw_b_diff_line");
+      expect(screen.queryByRole("heading", { name: "Project B Preview" })).toBeNull();
+    } finally {
+      window.localStorage.removeItem("diffRichPreview");
+    }
   });
 });
 

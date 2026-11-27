@@ -397,4 +397,60 @@ describe("PreviewPanel", () => {
     await waitFor(() => expect(downloadMocks.toast).toHaveBeenCalledWith("Original file unavailable", "error"));
     expect((screen.getByRole("button", { name: "下载原文件" }) as HTMLButtonElement).disabled).toBe(false);
   });
+
+  it("FE-SKILL-PREVIEW-MARKDOWN-PROSE-SCOPE: scopes PreviewPanel Markdown with .md-prose and retains content across source toggles", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const sourceRoot = resolve(process.cwd(), "src.v2");
+    const cellsCss = readFileSync(resolve(sourceRoot, "chat/cells/cells.css"), "utf8");
+    const proseStart = cellsCss.indexOf(".md-prose {");
+    expect(proseStart).toBeGreaterThan(-1);
+    const style = document.createElement("style");
+    style.textContent = cellsCss.slice(proseStart)
+      .replace(/@media\s*\(hover:\s*hover\)/g, "@media not all")
+      .replace(/:hover\b/g, "[data-css-hover]")
+      .replace(/[^\n]*:nth-(?:last-)?child\([^)]*\)[^\n]*\{[^}]*\}/g, "");
+    document.head.appendChild(style);
+
+    const content = [
+      "# Preview Title",
+      "",
+      "## Preview Heading",
+      "",
+      "- Preview bullet",
+      "",
+      "| Left | Right |",
+      "| --- | --- |",
+      "| one | two |",
+    ].join("\n");
+
+    try {
+      useAppStore.setState({
+        conversationId: "conv-skill-preview",
+        previewOwnerConversationId: "conv-skill-preview",
+        previewArtifact: { artifactId: "skill-preview", name: "SKILL.md", content, mediaType: "text/markdown", source: "skill", loadedAt: 1 },
+      });
+      const view = render(<PreviewPanel />);
+      const h1 = screen.getByRole("heading", { name: "Preview Title" });
+      const prose = h1.closest(".md-prose");
+      expect(prose).toBeTruthy();
+      const h2 = prose!.querySelector("h2")!;
+      const ul = prose!.querySelector("ul.md-unordered-list")!;
+      const th = prose!.querySelector("th.md-table-header-cell")!;
+
+      expect(getComputedStyle(h1).fontWeight).toBe("var(--fw-semibold)");
+      expect(getComputedStyle(h2).fontWeight).toBe("var(--fw-semibold)");
+      expect(getComputedStyle(ul).listStyleType).toBe("disc");
+      expect(getComputedStyle(th).fontWeight).toBe("var(--fw-semibold)");
+      expect(getComputedStyle(th).color).toBe("var(--text-primary)");
+
+      fireEvent.click(screen.getByRole("button", { name: "查看源代码" }));
+      expect(view.container.querySelector("pre")?.textContent).toBe(content);
+      fireEvent.click(screen.getByRole("button", { name: "查看预览" }));
+      expect(screen.getByRole("heading", { name: "Preview Title" }).closest(".md-prose")).toBeTruthy();
+      expect(useAppStore.getState().previewOwnerConversationId).toBe("conv-skill-preview");
+    } finally {
+      style.remove();
+    }
+  });
 });

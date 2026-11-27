@@ -72,7 +72,7 @@ function CustomFontFamily({ label, value, defaultLabel, onChange, active }: { la
   return <><button ref={trigger} type="button" className="appearance-custom-font-trigger" aria-label={label} aria-haspopup="menu" aria-expanded={open}
     disabled={!active} onClick={() => { if (open) close(); else openMenu(); }} onKeyDown={event => {
       if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); openMenu(); }
-    }}>{firstFontFamily(value) || defaultLabel}<ChevronDown size={13} /></button>
+    }}><span className="appearance-custom-font-label">{firstFontFamily(value) || defaultLabel}</span><ChevronDown className="appearance-custom-font-chevron" size={13} aria-hidden="true" /></button>
     {active && open && createPortal(<div ref={menu} className="appearance-custom-font-menu" role="menu" aria-label={label} style={position}
       onBlur={event => {
         if (activeRef.current && event.relatedTarget !== trigger.current && !event.currentTarget.contains(event.relatedTarget)) {
