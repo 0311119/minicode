@@ -304,3 +304,109 @@ def test_codex_directory_inheritance_per_file_error_and_git_owner_contract(tmp_p
         routes_local_environments.RecentProjectStore = orig_store_cls
     assert listing["projects"][0]["owner"] == "khalil-wu"
     assert listing["projects"][0]["git_repos"][0]["owner_repo"] == {"owner": "khalil-wu", "repo_name": "minicode-demo"}
+
+
+def test_put_selection_invalid_paths_return_422_without_mutating_selection(tmp_path, monkeypatch) -> None:
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from backend.api import routes_local_environments
+    from backend.api.routes_local_environments import EnvironmentSelection, put_selection
+    from backend.workspace.trust import trust_created_task_directory
+
+    root = repository(tmp_path / "repo")
+    saved = configure(root)
+    config_path = saved["config_path"]
+
+    # Seed an initial selection and capture exact file bytes before invalid requests.
+    res_ok = put_selection(EnvironmentSelection(workspace_root=str(root), config_path=config_path))
+    assert res_ok == {"selected_config_path": config_path}
+    selections_before = settings.SELECTIONS_FILE.read_bytes()
+
+    select_calls = 0
+    real_select = routes_local_environments.select_environment
+
+    def spy_select(*args, **kwargs):
+        nonlocal select_calls
+        select_calls += 1
+        return real_select(*args, **kwargs)
+
+    monkeypatch.setattr(routes_local_environments, "select_environment", spy_select)
+
+    app = FastAPI()
+    app.include_router(routes_local_environments.router)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        # 1. Embedded NUL in workspace_root -> HTTP 422, select_environment never called, file untouched.
+        bad_root = f"{root}\x00bad"
+        resp_root = client.put(
+            "/api/settings/local-environments/selection",
+            json={"workspace_root": bad_root, "config_path": config_path},
+        )
+        assert resp_root.status_code == 422
+        assert select_calls == 0
+        assert settings.SELECTIONS_FILE.read_bytes() == selections_before
+
+        with pytest.raises(HTTPException) as exc_root:
+            put_selection(EnvironmentSelection(workspace_root=bad_root, config_path=config_path))
+        assert exc_root.value.status_code == 422
+
+        # 2. Valid trusted workspace_root + embedded NUL in worktree_path -> HTTP 422, file untouched.
+        bad_worktree = f"{root / '.minicode' / 'worktrees'}\x00bad"
+        resp_wt = client.put(
+            "/api/settings/local-environments/selection",
+            json={"workspace_root": str(root), "config_path": config_path, "worktree_path": bad_worktree},
+        )
+        assert resp_wt.status_code == 422
+        assert select_calls == 0
+        assert settings.SELECTIONS_FILE.read_bytes() == selections_before
+
+        with pytest.raises(HTTPException) as exc_wt:
+            put_selection(EnvironmentSelection(workspace_root=str(root), config_path=config_path, worktree_path=bad_worktree))
+        assert exc_wt.value.status_code == 422
+
+        # 3. Preserve existing 409 missing dir, 403 untrusted dir, and 403 non-owned worktree errors.
+        resp_missing = client.put(
+            "/api/settings/local-environments/selection",
+            json={"workspace_root": str(tmp_path / "missing-dir"), "config_path": ""},
+        )
+        assert resp_missing.status_code == 409
+
+        untrusted = tmp_path / "untrusted"
+        untrusted.mkdir()
+        resp_untrusted = client.put(
+            "/api/settings/local-environments/selection",
+            json={"workspace_root": str(untrusted), "config_path": ""},
+        )
+        assert resp_untrusted.status_code == 403
+
+        foreign_wt = tmp_path / "foreign-worktree"
+        foreign_wt.mkdir()
+        trust_created_task_directory(foreign_wt)
+        resp_foreign_wt = client.put(
+            "/api/settings/local-environments/selection",
+            json={"workspace_root": str(root), "config_path": "", "worktree_path": str(foreign_wt)},
+        )
+        assert resp_foreign_wt.status_code == 403
+        assert select_calls == 0
+        assert settings.SELECTIONS_FILE.read_bytes() == selections_before
+
+        # 4. Normal selection for project & managed worktree still succeeds.
+        resp_good = client.put(
+            "/api/settings/local-environments/selection",
+            json={"workspace_root": str(root), "config_path": config_path},
+        )
+        assert resp_good.status_code == 200
+        assert resp_good.json() == {"selected_config_path": config_path}
+        assert select_calls == 1
+
+        target = root / ".minicode" / "worktrees" / "valid-selection"
+        manager = WorktreeManager(root, environment_runner=captured_runner([]))
+        assert manager.create_worktree(target, branch="env-select-valid", new_branch=True)
+        wt_copy = str((target / ".minicode" / "environments" / "environment.toml").resolve())
+        resp_good_wt = client.put(
+            "/api/settings/local-environments/selection",
+            json={"workspace_root": str(root), "config_path": wt_copy, "worktree_path": str(target)},
+        )
+        assert resp_good_wt.status_code == 200
+        assert resp_good_wt.json() == {"selected_config_path": wt_copy}
+        assert settings.selected_config(root, target) == Path(wt_copy)

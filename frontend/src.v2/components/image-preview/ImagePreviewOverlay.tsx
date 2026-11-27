@@ -55,7 +55,7 @@ export function ImagePreviewOverlay() {
         || event.shiftKey
         || event.isComposing
         || !imagePreviewAllowsKeyboardNavigation(event.target)
-        || (event.target instanceof Element && Boolean(event.target.closest('[role="toolbar"]')))
+        || (event.target instanceof Element && Boolean(event.target.closest('[role="toolbar"], [role="menu"]')))
       ) {
         return;
       }

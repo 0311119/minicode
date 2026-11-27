@@ -1883,4 +1883,127 @@ describe("image preview batch 83 reliability fixes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));
     expect(imagePreviewIsOpen()).toBe(false);
   });
+
+  it("FE-IMAGE-PREVIEW-ZOOM-MENU-KEYBOARD: supports keyboard entry, non-looping menu navigation, Tab consumption, and Escape focus restore", async () => {
+    vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+      if (this.classList.contains("mc-image-preview-viewport")) return new DOMRect(0, 0, 800, 500);
+      return new DOMRect(0, 0, 800, 500);
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-preview-viewport")) return new DOMRect(0, 0, 800, 500);
+      return new DOMRect(0, 0, 800, 500);
+    });
+    const items = [
+      { id: "zm-0", conversationId: "conv-A", alt: "first.png", src: "data:image/png;base64,iVBORw0KGgo=" },
+      { id: "zm-1", conversationId: "conv-A", alt: "middle.png", src: "data:image/png;base64,iVBORw0KGgo=" },
+      { id: "zm-2", conversationId: "conv-A", alt: "last.png", src: "data:image/png;base64,iVBORw0KGgo=" },
+    ];
+    useAppStore.setState({
+      conversationId: "conv-A",
+      draft: "Keep main draft",
+      attachments: [],
+    });
+
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "zoom-kbd-owner", items, initialIndex: 1 });
+    });
+
+    const img = markOverlayImageLoaded("middle.png");
+    const zoomBtn = () => screen.getByRole("button", { name: "Zoom" }) as HTMLButtonElement;
+    await waitFor(() => expect(zoomBtn().textContent).toBe("80%"));
+
+    // 1. ArrowUp on closed trigger must NOT open the menu.
+    zoomBtn().focus();
+    fireEvent.keyDown(zoomBtn(), { key: "ArrowUp" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(zoomBtn().getAttribute("aria-expanded")).toBe("false");
+
+    // 2. ArrowDown opens menu and focuses first item (25%); Escape closes and restores focus to Zoom button.
+    fireEvent.keyDown(zoomBtn(), { key: "ArrowDown" });
+    expect(await screen.findByRole("menu")).toBeTruthy();
+    expect(zoomBtn().getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "25%" }));
+
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(document.activeElement).toBe(zoomBtn());
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
+    expect(screen.getByAltText("middle.png")).toBeTruthy();
+
+    // 3. Space opens menu and focuses 25%; Escape closes and restores focus.
+    fireEvent.keyDown(zoomBtn(), { key: " " });
+    expect(await screen.findByRole("menu")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "25%" }));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(document.activeElement).toBe(zoomBtn());
+
+    // 4. Enter opens menu and focuses 25%.
+    fireEvent.keyDown(zoomBtn(), { key: "Enter" });
+    const menu = await screen.findByRole("menu");
+    const itemsInMenu = [
+      screen.getByRole("menuitem", { name: "25%" }),
+      screen.getByRole("menuitem", { name: "50%" }),
+      screen.getByRole("menuitem", { name: "100%" }),
+      screen.getByRole("menuitem", { name: "150%" }),
+      screen.getByRole("menuitem", { name: "200%" }),
+      screen.getByRole("menuitem", { name: "Zoom to fit" }),
+    ];
+    expect(document.activeElement).toBe(itemsInMenu[0]);
+
+    // 5. ArrowDown moves sequentially 25% -> 50% -> ... -> Zoom to fit without wrapping (loop=false).
+    for (let i = 1; i < itemsInMenu.length; i += 1) {
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(itemsInMenu[i]);
+    }
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(itemsInMenu[5]);
+
+    // 6. ArrowUp moves upward and clamps at 25% without wrapping.
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(itemsInMenu[4]);
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement).toBe(itemsInMenu[0]);
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(itemsInMenu[0]);
+
+    // 7. End jumps to Zoom to fit.
+    fireEvent.keyDown(document.activeElement!, { key: "End" });
+    expect(document.activeElement).toBe(itemsInMenu[5]);
+
+    // 8. ArrowLeft/ArrowRight inside menu must NOT switch preview images; Tab/Shift+Tab stays on current menuitem (50%).
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(itemsInMenu[1]);
+    fireEvent.keyDown(itemsInMenu[1], { key: "ArrowLeft" });
+    fireEvent.keyDown(itemsInMenu[1], { key: "ArrowRight" });
+    expect(screen.getByAltText("middle.png")).toBeTruthy();
+
+    const tabEvent = new KeyboardEvent("keydown", { key: "Tab", bubbles: true, cancelable: true });
+    itemsInMenu[1].dispatchEvent(tabEvent);
+    expect(tabEvent.defaultPrevented).toBe(true);
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(document.activeElement).toBe(itemsInMenu[1]);
+
+    const shiftTabEvent = new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true, cancelable: true });
+    itemsInMenu[1].dispatchEvent(shiftTabEvent);
+    expect(shiftTabEvent.defaultPrevented).toBe(true);
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(document.activeElement).toBe(itemsInMenu[1]);
+
+    // 9. Activating 100% and Zoom to fit zooms correctly and closes the menu while keeping owner/index/draft.
+    fireEvent.click(itemsInMenu[2]);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(zoomBtn().textContent).toBe("100%");
+    expect(img.style.width).toBe("1000px");
+
+    fireEvent.keyDown(zoomBtn(), { key: "ArrowDown" });
+    await screen.findByRole("menu");
+    fireEvent.click(screen.getByRole("menuitem", { name: "Zoom to fit" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(zoomBtn().textContent).toBe("80%");
+    expect(screen.getByAltText("middle.png")).toBeTruthy();
+    expect(useAppStore.getState().draft).toBe("Keep main draft");
+  });
 });

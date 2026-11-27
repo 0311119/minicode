@@ -185,6 +185,8 @@ it("recovers dialog focus and closes with Escape without dismissing outer settin
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
   try {
     records.passwords = [{ id: "existing", origin: "https://audit.invalid", username: "audit-fixture", password: "original-secret" }];
+    // Emulate a stale list snapshot / concurrent external write so Save exercises Electron IPC duplicate rejection recovery.
+    api.listPasswords.mockResolvedValueOnce({ available: true, passwordAutofillEnabled: true, contactAutofillEnabled: true, items: [] });
     let rejectSave!: (reason: Error) => void;
     api.savePassword.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectSave = reject; }));
     const onSettingsEscape = vi.fn();
@@ -1189,4 +1191,382 @@ it("keeps website immutable as a site link in Edit, focuses username, allows unc
     password: "secret-a2",
     note: "updated note",
   }));
+});
+
+it("FE-BROWSER-PASSWORD-SEARCH-ESCAPE: clears query, restores full list, blurs search input, and preserves outer settings on ordinary Escape", async () => {
+  records.passwords = [
+    { id: "p-alpha", origin: "https://alpha.example", username: "alpha-user", password: "secret-alpha" },
+    { id: "p-beta", origin: "https://beta.example", username: "beta-user", password: "secret-beta" },
+  ];
+  const onSettingsEscape = vi.fn();
+
+  const OuterSettings = ({ locale }: { locale: "zh-CN" | "en-US" }) => {
+    const pageRef = useRef<HTMLDivElement>(null);
+    useFocusTrap(true);
+    useEscapeKey(onSettingsEscape, true, pageRef);
+    return (
+      <LanguageProvider locale={locale}>
+        <div ref={pageRef} tabIndex={-1}>
+          <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+        </div>
+      </LanguageProvider>
+    );
+  };
+
+  const view = render(<OuterSettings locale="zh-CN" />);
+  const searchInput = await screen.findByRole("textbox", { name: "搜索 密码管理器" }) as HTMLInputElement;
+  fireEvent.change(searchInput, { target: { value: "alpha" } });
+  expect(screen.queryByRole("button", { name: "beta.example beta-user" })).toBeNull();
+  expect(screen.getByRole("button", { name: "alpha.example alpha-user" })).toBeTruthy();
+
+  searchInput.focus();
+  expect(document.activeElement).toBe(searchInput);
+
+  // Modified and composing Escape do not clear or blur the search input.
+  fireEvent.keyDown(searchInput, { key: "Escape", isComposing: true });
+  fireEvent.keyDown(searchInput, { key: "Escape", keyCode: 229 });
+  expect(searchInput.value).toBe("alpha");
+  expect(document.activeElement).toBe(searchInput);
+  expect(onSettingsEscape).not.toHaveBeenCalled();
+
+  fireEvent.keyDown(searchInput, { key: "Escape", ctrlKey: true });
+  expect(searchInput.value).toBe("alpha");
+  expect(document.activeElement).toBe(searchInput);
+  onSettingsEscape.mockClear();
+
+  // Ordinary Escape clears query, restores full list, blurs search input, and does not dismiss outer settings.
+  fireEvent.keyDown(searchInput, { key: "Escape" });
+  expect(searchInput.value).toBe("");
+  expect(document.activeElement).not.toBe(searchInput);
+  expect(onSettingsEscape).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "alpha.example alpha-user" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "beta.example beta-user" })).toBeTruthy();
+  expect(api.getPassword).not.toHaveBeenCalled();
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // Clear search button still retains its distinct refocus contract, and English Escape works identically.
+  view.rerender(<OuterSettings locale="en-US" />);
+  const enSearch = await screen.findByRole("textbox", { name: "Search Password manager" }) as HTMLInputElement;
+  fireEvent.change(enSearch, { target: { value: "beta" } });
+  enSearch.focus();
+  fireEvent.keyDown(enSearch, { key: "Escape" });
+  expect(enSearch.value).toBe("");
+  expect(document.activeElement).not.toBe(enSearch);
+  expect(onSettingsEscape).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "alpha.example alpha-user" })).toBeTruthy();
+
+  fireEvent.change(enSearch, { target: { value: "alpha" } });
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  expect(enSearch.value).toBe("");
+  expect(document.activeElement).toBe(enSearch);
+});
+
+it("FE-BROWSER-PASSWORD-SEARCH-ANNOUNCE: announces localized plural search result counts on count changes for non-empty queries only", async () => {
+  records.passwords = [
+    { id: "p1", origin: "https://alpha.example", username: "user-one", password: "s1" },
+    { id: "p2", origin: "https://beta-one.example", username: "user-beta-one", password: "s2" },
+    { id: "p3", origin: "https://beta-two.example", username: "user-two", password: "s3" },
+  ];
+
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  const zhSearch = await screen.findByRole("textbox", { name: "搜索 密码管理器" }) as HTMLInputElement;
+  expect(document.querySelector("[data-password-search-announcer]")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // 3 -> 2 results
+  fireEvent.change(zhSearch, { target: { value: "beta" } });
+  const zhMulti = await screen.findByRole("alert");
+  expect(zhMulti.getAttribute("aria-live")).toBe("polite");
+  expect(zhMulti.getAttribute("aria-relevant")).toBe("additions");
+  expect(zhMulti.textContent).toBe("找到 2 条结果");
+
+  // 2 -> 1 result
+  fireEvent.change(zhSearch, { target: { value: "two" } });
+  expect((await screen.findByRole("alert")).textContent).toBe("找到 1 条结果");
+
+  // 1 -> 0 results
+  fireEvent.change(zhSearch, { target: { value: "none-match" } });
+  expect((await screen.findByRole("alert")).textContent).toBe("未找到密码");
+
+  // Clearing search back to empty stops search announcement.
+  fireEvent.change(zhSearch, { target: { value: "" } });
+  await waitFor(() => expect(document.querySelector("[data-password-search-announcer]")).toBeNull());
+
+  // English pluralization 3 -> 2 -> 1 -> 0
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  const enSearch = await screen.findByRole("textbox", { name: "Search Password manager" }) as HTMLInputElement;
+  fireEvent.change(enSearch, { target: { value: "beta" } });
+  expect((await screen.findByRole("alert")).textContent).toBe("2 results found");
+  fireEvent.change(enSearch, { target: { value: "two" } });
+  expect((await screen.findByRole("alert")).textContent).toBe("1 result found");
+  fireEvent.change(enSearch, { target: { value: "none-match" } });
+  expect((await screen.findByRole("alert")).textContent).toBe("No passwords found");
+  expect(api.getPassword).not.toHaveBeenCalled();
+  expect(api.savePassword).not.toHaveBeenCalled();
+});
+
+it("FE-BROWSER-PASSWORD-ADD-DUPLICATE-USERNAME: blocks duplicate website+username during input and links to existing PasswordDetailsDialog", async () => {
+  records.passwords = [
+    { id: "pw-dup", origin: "https://dup.example", username: "alice", password: "stored-secret", note: "kept note" },
+  ];
+
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  fireEvent.click(await screen.findByRole("button", { name: "添加", exact: true }));
+  const addDialog = await screen.findByRole("dialog", { name: "添加密码" });
+  const siteInput = within(addDialog).getByLabelText("网站") as HTMLInputElement;
+  const userInput = within(addDialog).getByLabelText("用户名") as HTMLInputElement;
+  const pwInput = within(addDialog).getByLabelText("密码") as HTMLInputElement;
+  const saveBtn = within(addDialog).getByRole("button", { name: "保存", exact: true }) as HTMLButtonElement;
+
+  fireEvent.change(siteInput, { target: { value: "https://dup.example/login" } });
+  fireEvent.change(userInput, { target: { value: "bob" } });
+  fireEvent.change(pwInput, { target: { value: "candidate-secret" } });
+  expect(saveBtn.disabled).toBe(false);
+  expect(userInput.getAttribute("aria-invalid")).toBeNull();
+  expect(within(addDialog).queryByRole("link", { name: "查看已有密码" })).toBeNull();
+
+  // Typing existing username disables Save immediately, sets aria-invalid + aria-describedby, and exposes View Existing link.
+  fireEvent.change(userInput, { target: { value: "alice" } });
+  expect(saveBtn.disabled).toBe(true);
+  expect(userInput.getAttribute("aria-invalid")).toBe("true");
+  const dupAlert = await within(addDialog).findByRole("alert");
+  expect(dupAlert.textContent).toBe("该网站和用户名已保存过密码。");
+  expect(userInput.getAttribute("aria-describedby")).toBe(dupAlert.id);
+  const viewExistingLink = within(addDialog).getByRole("link", { name: "查看已有密码" });
+  expect(viewExistingLink.getAttribute("aria-description")).toContain("alice");
+  expect(viewExistingLink.getAttribute("aria-description")).toContain("dup.example");
+  expect(api.savePassword).not.toHaveBeenCalled();
+
+  // Changing back to unique username clears duplicate error and hides View Existing link.
+  fireEvent.change(userInput, { target: { value: "charlie" } });
+  expect(saveBtn.disabled).toBe(false);
+  expect(userInput.getAttribute("aria-invalid")).toBeNull();
+  expect(within(addDialog).queryByRole("link", { name: "查看已有密码" })).toBeNull();
+
+  // Switching to English and clicking View Existing closes Add and opens real PasswordDetailsDialog for pw-dup.
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  const enAdd = await screen.findByRole("dialog", { name: "Add password" });
+  const enUser = within(enAdd).getByLabelText("Username") as HTMLInputElement;
+  fireEvent.change(enUser, { target: { value: "alice" } });
+  expect((within(enAdd).getByRole("button", { name: "Save", exact: true }) as HTMLButtonElement).disabled).toBe(true);
+  const enLink = within(enAdd).getByRole("link", { name: "View existing password" });
+  expect(enLink.getAttribute("aria-description")).toContain("alice");
+  fireEvent.click(enLink);
+
+  await waitFor(() => expect(api.getPassword).toHaveBeenCalledWith({ id: "pw-dup" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add password" })).toBeNull());
+  const details = await screen.findByRole("dialog", { name: "Password details" });
+  expect(within(details).getByText("https://dup.example")).toBeTruthy();
+  expect(within(details).getByText("alice")).toBeTruthy();
+  expect(api.savePassword).not.toHaveBeenCalled();
+});
+
+it("FE-BROWSER-PASSWORD-ADD-EMPTY-INVALID: marks empty cleared password aria-invalid on blur without inventing extra error text", async () => {
+  records.passwords = [
+    { id: "keep-1", origin: "https://keep.example", username: "owner", password: "original-password" },
+  ];
+
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  for (const [locale, labels] of [
+    ["zh-CN", { add: "添加", dialog: "添加密码", site: "网站", user: "用户名", pw: "密码", save: "保存", cancel: "取消" }],
+    ["en-US", { add: "Add", dialog: "Add password", site: "Website", user: "Username", pw: "Password", save: "Save", cancel: "Cancel" }],
+  ] as const) {
+    view.rerender(
+      <LanguageProvider locale={locale}>
+        <BrowserPersonalDataSettings section="passwords" active breadcrumb={breadcrumb} />
+      </LanguageProvider>,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: labels.add, exact: true }));
+    const dialog = await screen.findByRole("dialog", { name: labels.dialog });
+    const siteInput = within(dialog).getByLabelText(labels.site) as HTMLInputElement;
+    const userInput = within(dialog).getByLabelText(labels.user) as HTMLInputElement;
+    const pwInput = within(dialog).getByLabelText(labels.pw) as HTMLInputElement;
+    const saveBtn = within(dialog).getByRole("button", { name: labels.save, exact: true }) as HTMLButtonElement;
+
+    // Untouched Add dialog keeps aria-invalid unset while required=true and Save is disabled.
+    expect(pwInput.required).toBe(true);
+    expect(pwInput.getAttribute("aria-invalid")).toBeNull();
+    expect(saveBtn.disabled).toBe(true);
+
+    fireEvent.change(siteInput, { target: { value: "https://fresh.example" } });
+    fireEvent.change(userInput, { target: { value: "new-user" } });
+    fireEvent.change(pwInput, { target: { value: "s3cr3t-value" } });
+    expect(pwInput.getAttribute("aria-invalid")).toBeNull();
+    expect(saveBtn.disabled).toBe(false);
+
+    // Clearing password and blurring triggers explicit aria-invalid="true" with no invented alert text.
+    fireEvent.change(pwInput, { target: { value: "" } });
+    fireEvent.blur(pwInput);
+    expect(pwInput.getAttribute("aria-invalid")).toBe("true");
+    expect(saveBtn.disabled).toBe(true);
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+
+    // Restoring non-empty password clears aria-invalid and re-enables Save; Cancel preserves saved records.
+    fireEvent.change(pwInput, { target: { value: "restored-secret" } });
+    expect(pwInput.getAttribute("aria-invalid")).toBeNull();
+    expect(saveBtn.disabled).toBe(false);
+    fireEvent.click(within(dialog).getByRole("button", { name: labels.cancel, exact: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  }
+  expect(api.savePassword).not.toHaveBeenCalled();
+  expect(records.passwords).toEqual([
+    { id: "keep-1", origin: "https://keep.example", username: "owner", password: "original-password" },
+  ]);
+});
+
+it("FE-BROWSER-CONTACT-COUNTRY-CONTROL: uses localized select with disabled divider, refreshes address format, and preserves existing values", async () => {
+  records.contacts = [
+    {
+      id: "c-us",
+      fullName: "Alice Legacy",
+      organization: "Acme",
+      addressLine1: "1 Main St",
+      addressLine2: "",
+      city: "Seattle",
+      region: "WA",
+      postalCode: "98101",
+      country: "CustomLegacyCountry",
+      email: "alice@example.test",
+      phone: "5550100",
+    },
+  ];
+
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  // 1. Add Address uses a real <select> with empty option, default CN option, and disabled SPACER divider.
+  fireEvent.click(await screen.findByRole("button", { name: "添加", exact: true }));
+  const addDialog = await screen.findByRole("dialog", { name: "添加地址" });
+  const countrySelect = within(addDialog).getByLabelText("国家或地区") as HTMLSelectElement;
+  expect(countrySelect.tagName).toBe("SELECT");
+  const options = Array.from(countrySelect.options);
+  expect(options[0].value).toBe("");
+  expect(options[1].value).toBe("CN");
+  const spacer = options.find(opt => opt.value === "SPACER");
+  expect(spacer?.disabled).toBe(true);
+  expect(spacer?.textContent).toBe("------");
+
+  // Switching country refreshes field layout/labels in both Chinese and English.
+  fireEvent.change(countrySelect, { target: { value: "US" } });
+  expect(countrySelect.value).toBe("US");
+  expect(addDialog.querySelector('[data-country-format="US"]')).toBeTruthy();
+  expect(within(addDialog).getByLabelText("州")).toBeTruthy();
+
+  fireEvent.change(countrySelect, { target: { value: "JP" } });
+  expect(countrySelect.value).toBe("JP");
+  expect(addDialog.querySelector('[data-country-format="JP"]')).toBeTruthy();
+  expect(within(addDialog).getByLabelText("都道府县")).toBeTruthy();
+
+  fireEvent.click(within(addDialog).getByRole("button", { name: "取消", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(api.saveContact).not.toHaveBeenCalled();
+
+  // 2. Edit preserves legacy free-text country value cleanly and allows switching + saving in en-US.
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: /^Alice Legacy / }));
+  const editDialog = await screen.findByRole("dialog", { name: "Edit address" });
+  const enSelect = within(editDialog).getByLabelText("Country or region") as HTMLSelectElement;
+  expect(enSelect.tagName).toBe("SELECT");
+  expect(enSelect.value).toBe("CustomLegacyCountry");
+  expect(Array.from(enSelect.options)[1].value).toBe("US");
+
+  fireEvent.change(enSelect, { target: { value: "GB" } });
+  expect(editDialog.querySelector('[data-country-format="GB"]')).toBeTruthy();
+  expect(within(editDialog).getByLabelText("County")).toBeTruthy();
+  expect(within(editDialog).getByLabelText("Postcode")).toBeTruthy();
+
+  fireEvent.click(within(editDialog).getByRole("button", { name: "Save", exact: true }));
+  await waitFor(() => expect(api.saveContact).toHaveBeenCalledWith({
+    ...records.contacts[0],
+    country: "GB",
+  }));
+});
+
+it("FE-BROWSER-CONTACT-PHONE-MAXLENGTH: enforces maxLength=1000 on phone inputs for both Add and Edit in both locales", async () => {
+  records.contacts = [
+    {
+      id: "c-phone",
+      fullName: "Phone Owner",
+      organization: "",
+      addressLine1: "",
+      addressLine2: "",
+      city: "",
+      region: "",
+      postalCode: "",
+      country: "US",
+      email: "",
+      phone: "123-456-7890",
+    },
+  ];
+
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} />
+    </LanguageProvider>,
+  );
+
+  for (const [locale, labels] of [
+    ["zh-CN", { add: "添加", addTitle: "添加地址", editTitle: "编辑地址", phone: "电话号码", cancel: "取消" }],
+    ["en-US", { add: "Add", addTitle: "Add address", editTitle: "Edit address", phone: "Phone number", cancel: "Cancel" }],
+  ] as const) {
+    view.rerender(
+      <LanguageProvider locale={locale}>
+        <BrowserPersonalDataSettings section="contacts" active breadcrumb={breadcrumb} />
+      </LanguageProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: labels.add, exact: true }));
+    const addDialog = await screen.findByRole("dialog", { name: labels.addTitle });
+    const addPhone = within(addDialog).getByLabelText(labels.phone) as HTMLInputElement;
+    expect(addPhone.type).toBe("tel");
+    expect(addPhone.maxLength).toBe(1000);
+    expect(addPhone.getAttribute("maxlength")).toBe("1000");
+    fireEvent.change(addPhone, { target: { value: "9".repeat(1000) } });
+    expect(addPhone.value).toHaveLength(1000);
+    fireEvent.click(within(addDialog).getByRole("button", { name: labels.cancel, exact: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    fireEvent.click(await screen.findByRole("button", { name: /^Phone Owner / }));
+    const editDialog = await screen.findByRole("dialog", { name: labels.editTitle });
+    const editPhone = within(editDialog).getByLabelText(labels.phone) as HTMLInputElement;
+    expect(editPhone.type).toBe("tel");
+    expect(editPhone.maxLength).toBe(1000);
+    expect(editPhone.getAttribute("maxlength")).toBe("1000");
+    expect(editPhone.value).toBe("123-456-7890");
+    fireEvent.click(within(editDialog).getByRole("button", { name: labels.cancel, exact: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  }
+
+  expect(api.saveContact).not.toHaveBeenCalled();
+  expect(records.contacts[0].phone).toBe("123-456-7890");
 });

@@ -1,13 +1,18 @@
 import {
+  useCallback,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import * as desktopRuntime from "../../desktop/runtime";
 import type { FileOpenTargetId } from "../../desktop/runtime";
+import { isImeComposingEvent } from "../../hooks/useFocusTrap";
 import { getWebSocket } from "../../hooks/useWebSocket";
 import { useDesktopPreferences } from "../../hooks/useDesktopPreferences";
 import { useDesktopPreferenceTargets } from "../../hooks/useDesktopPreferenceTargets";
@@ -77,12 +82,31 @@ export function ImagePreviewHeader({
   const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const copyAbortRef = useRef<AbortController | null>(null);
+  const openMenuByKeyboardRef = useRef(false);
+  const suppressTriggerSpaceKeyUpRef = useRef<Exclude<OpenMenuKind, null> | null>(null);
+  const badgeMenuId = useId();
+  const zoomMenuId = useId();
+  const openMenuId = useId();
 
   const [openMenu, setOpenMenu] = useState<OpenMenuKind>(null);
   const [menuPosition, setMenuPosition] = useState<{ left: number; top: number; alignEnd?: boolean }>({
     left: 0,
     top: 0,
   });
+
+  const getEnabledMenuItems = useCallback(
+    () =>
+      Array.from(
+        menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])') ?? [],
+      ),
+    [],
+  );
+
+  const focusTrigger = useCallback((kind: Exclude<OpenMenuKind, null>) => {
+    if (kind === "badge") badgeBtnRef.current?.focus({ preventScroll: true });
+    else if (kind === "zoom") zoomBtnRef.current?.focus({ preventScroll: true });
+    else if (kind === "open") openBtnRef.current?.focus({ preventScroll: true });
+  }, []);
 
   const { preferences } = useDesktopPreferences();
   const { targets: openTargets } = useDesktopPreferenceTargets();
@@ -121,8 +145,21 @@ export function ImagePreviewHeader({
     (target) => target.id === preferredId && target.kind !== "fileManager",
   ) ?? visibleTargets.find((target) => target.kind !== "fileManager");
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!openMenu) return;
+    if (openMenuByKeyboardRef.current) {
+      openMenuByKeyboardRef.current = false;
+      getEnabledMenuItems()[0]?.focus({ preventScroll: true });
+    } else {
+      menuRef.current?.focus({ preventScroll: true });
+    }
+  }, [getEnabledMenuItems, openMenu]);
+
+  useEffect(() => {
+    if (!openMenu) {
+      suppressTriggerSpaceKeyUpRef.current = null;
+      return;
+    }
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (!target) return;
@@ -132,35 +169,83 @@ export function ImagePreviewHeader({
       if (openBtnRef.current?.contains(target)) return;
       setOpenMenu(null);
     };
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === " " && suppressTriggerSpaceKeyUpRef.current) {
+        suppressTriggerSpaceKeyUpRef.current = null;
+        event.preventDefault();
+      }
+    };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposingEvent(event)) return;
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         const prev = openMenu;
         setOpenMenu(null);
-        if (prev === "badge") badgeBtnRef.current?.focus();
-        else if (prev === "zoom") zoomBtnRef.current?.focus();
-        else if (prev === "open") openBtnRef.current?.focus();
+        focusTrigger(prev);
+        return;
       }
+      if (!menuRef.current) return;
+      if (event.key === "Tab" && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      const isNavigationKey =
+        event.key === "ArrowDown"
+        || event.key === "ArrowUp"
+        || event.key === "Home"
+        || event.key === "End"
+        || event.key === "PageUp"
+        || event.key === "PageDown";
+      if (!isNavigationKey) return;
+
+      const items = getEnabledMenuItems();
+      if (items.length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const active = document.activeElement as HTMLButtonElement | null;
+      const currentIndex = active ? items.indexOf(active) : -1;
+      let targetIndex = 0;
+      if (event.key === "ArrowDown") {
+        targetIndex = currentIndex < 0 ? 0 : Math.min(items.length - 1, currentIndex + 1);
+      } else if (event.key === "ArrowUp") {
+        targetIndex = currentIndex < 0 ? items.length - 1 : Math.max(0, currentIndex - 1);
+      } else if (event.key === "Home" || event.key === "PageUp") {
+        targetIndex = 0;
+      } else if (event.key === "End" || event.key === "PageDown") {
+        targetIndex = items.length - 1;
+      }
+      items[targetIndex]?.focus({ preventScroll: true });
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
     return () => {
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
     };
-  }, [openMenu]);
+  }, [focusTrigger, getEnabledMenuItems, openMenu]);
 
   useEffect(() => () => {
     copyAbortRef.current?.abort();
     copyAbortRef.current = null;
   }, [item.id, item.src]);
 
-  const toggleMenu = (kind: Exclude<OpenMenuKind, null>, anchor: HTMLElement | null, alignEnd = false) => {
-    if (openMenu === kind) {
-      setOpenMenu(null);
-      return;
-    }
+  const openMenuWithAnchor = (
+    kind: Exclude<OpenMenuKind, null>,
+    anchor: HTMLElement | null,
+    alignEnd = false,
+    byKeyboard = false,
+  ) => {
     if (anchor) {
       const rect = anchor.getBoundingClientRect();
       setMenuPosition({
@@ -169,7 +254,58 @@ export function ImagePreviewHeader({
         alignEnd,
       });
     }
+    openMenuByKeyboardRef.current = byKeyboard;
     setOpenMenu(kind);
+  };
+
+  const toggleMenu = (
+    kind: Exclude<OpenMenuKind, null>,
+    anchor: HTMLElement | null,
+    alignEnd = false,
+    byKeyboard = false,
+  ) => {
+    if (openMenu === kind) {
+      openMenuByKeyboardRef.current = false;
+      setOpenMenu(null);
+      return;
+    }
+    openMenuWithAnchor(kind, anchor, alignEnd, byKeyboard);
+  };
+
+  const handleTriggerKeyDown = (
+    kind: Exclude<OpenMenuKind, null>,
+    anchor: HTMLElement | null,
+    alignEnd: boolean,
+    disabled = false,
+  ) => (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (disabled || isImeComposingEvent(event)) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (openMenu === kind) {
+        getEnabledMenuItems()[0]?.focus({ preventScroll: true });
+      } else {
+        openMenuWithAnchor(kind, anchor, alignEnd, true);
+      }
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === " ") {
+        suppressTriggerSpaceKeyUpRef.current = kind;
+      }
+      toggleMenu(kind, anchor, alignEnd, true);
+    }
+  };
+
+  const handleTriggerKeyUp = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === " " && suppressTriggerSpaceKeyUpRef.current) {
+      suppressTriggerSpaceKeyUpRef.current = null;
+      event.preventDefault();
+      event.stopPropagation();
+    }
   };
 
   const openInExternalTarget = async (targetId: FileOpenTargetId) => {
@@ -257,9 +393,12 @@ export function ImagePreviewHeader({
     const menuElement = (
       <div
         ref={menuRef}
+        id={openMenu === "zoom" ? zoomMenuId : openMenu === "open" ? openMenuId : badgeMenuId}
         className="mc-image-preview-menu"
         data-theme={isOverlay ? "dark" : undefined}
         role="menu"
+        aria-orientation="vertical"
+        tabIndex={-1}
         style={style}
         aria-label={
           openMenu === "zoom"
@@ -441,7 +580,10 @@ export function ImagePreviewHeader({
               aria-label={tr("{v0} 文件操作", { v0: displayTitle })}
               aria-haspopup="menu"
               aria-expanded={openMenu === "badge"}
+              aria-controls={openMenu === "badge" ? badgeMenuId : undefined}
               onClick={() => toggleMenu("badge", badgeBtnRef.current, false)}
+              onKeyDown={handleTriggerKeyDown("badge", badgeBtnRef.current, false)}
+              onKeyUp={handleTriggerKeyUp}
             >
               <ImageBadgeIcon size={16} aria-hidden="true" />
               <span>{tr("图像")}</span>
@@ -474,7 +616,10 @@ export function ImagePreviewHeader({
           aria-label={tr("缩放")}
           aria-haspopup="menu"
           aria-expanded={openMenu === "zoom"}
+          aria-controls={openMenu === "zoom" ? zoomMenuId : undefined}
           onClick={() => toggleMenu("zoom", zoomBtnRef.current, true)}
+          onKeyDown={handleTriggerKeyDown("zoom", zoomBtnRef.current, true, zoomPercent === null)}
+          onKeyUp={handleTriggerKeyUp}
         >
           <span className="tabular-nums">{zoomText}</span>
           <ChevronDownIcon size={14} aria-hidden="true" />
@@ -499,7 +644,10 @@ export function ImagePreviewHeader({
               aria-label={tr("打开选项菜单")}
               aria-haspopup="menu"
               aria-expanded={openMenu === "open"}
+              aria-controls={openMenu === "open" ? openMenuId : undefined}
               onClick={() => toggleMenu("open", openBtnRef.current, true)}
+              onKeyDown={handleTriggerKeyDown("open", openBtnRef.current, true)}
+              onKeyUp={handleTriggerKeyUp}
             >
               <ChevronDownIcon size={14} aria-hidden="true" />
             </button>

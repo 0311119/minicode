@@ -112,9 +112,9 @@ class EnvironmentSelection(BaseModel):
 
 @router.put("/api/settings/local-environments/selection")
 def put_selection(request: EnvironmentSelection) -> dict:
-    root = _root(request.workspace_root)
-    worktree = _worktree(root, request.worktree_path)
     try:
+        root = _root(request.workspace_root)
+        worktree = _worktree(root, request.worktree_path)
         document_root = _document_root(root, request.config_path, worktree) if request.config_path else root
         select_environment(document_root, request.config_path, worktree, source_workspace_root=root)
         return {"selected_config_path": request.config_path}

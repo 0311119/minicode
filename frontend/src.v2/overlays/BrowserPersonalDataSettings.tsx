@@ -8,6 +8,10 @@ import { isImeComposingEvent, useEscapeKey, useFocusTrap } from "../hooks/useFoc
 import { ContextMenu } from "../components/ContextMenu";
 import { registerActiveSurfaceUndoHandler } from "../composer/composer-edit-history";
 import { BrowserSiteSettings } from "./BrowserSiteSettings";
+import {
+  getContactAddressFormat,
+  getContactCountryOptions,
+} from "./browser-contact-countries";
 
 type ManagementSection = "passwords" | "contacts" | "sites";
 type PersonalDataErrorField = "origin" | "username" | "password" | "note" | "fullName" | "email" | null;
@@ -16,6 +20,7 @@ type PasswordOriginIssue = "invalid_url" | "unsupported_protocol" | "url_credent
 const PASSWORD_NOTE_WARNING_CHARACTER_COUNT = 900;
 const PASSWORD_NOTE_MAX_CHARACTER_COUNT = 1000;
 const PASSWORD_UNDO_TOAST_DURATION_MS = 5000;
+const CONTACT_PHONE_MAX_LENGTH = 1000;
 
 const EMPTY_CONTACT: BrowserContact = { id: "", fullName: "", organization: "", addressLine1: "", addressLine2: "", city: "", region: "", postalCode: "", country: "", email: "", phone: "" };
 const CONTACT_FIELDS = [
@@ -220,6 +225,8 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
   const undoTokensRef = useRef<Array<{ token?: string }>>([]);
   const toastTimerRef = useRef<number | null>(null);
   const undoSeqRef = useRef(0);
+  const prevRenderedPasswordCountRef = useRef<number | null>(null);
+  const searchAnnouncementSeqRef = useRef(0);
   const editorReturnFocusTargetRef = useMemo<RefObject<HTMLElement | null>>(() => ({
     get current() {
       const primary = editorReturnFocusRef.current;
@@ -242,6 +249,7 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
   const [menu, setMenu] = useState<{ position: { x: number; y: number }; id: string } | null>(null);
   const [hasUndoablePassword, setHasUndoablePassword] = useState(false);
   const [passwordUndoToast, setPasswordUndoToast] = useState<{ id: number; token?: string } | null>(null);
+  const [searchAnnouncement, setSearchAnnouncement] = useState<{ id: number; count: number } | null>(null);
 
   busyRef.current = busy;
 
@@ -484,6 +492,38 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
   const search = query.trim().toLocaleLowerCase();
   const passwords = status?.items.filter(item => `${item.origin} ${item.username}`.toLocaleLowerCase().includes(search)) ?? [];
   const matchingContacts = contacts.filter(item => Object.values(item).join(" ").toLocaleLowerCase().includes(search));
+  const canObservePasswordCount = active && section === "passwords" && !loading && Boolean(status?.available);
+  const renderedPasswordCount = passwords.length;
+  const trimmedPasswordQuery = query.trim();
+
+  useEffect(() => {
+    if (!canObservePasswordCount) {
+      prevRenderedPasswordCountRef.current = null;
+      setSearchAnnouncement(null);
+      return;
+    }
+    const previousCount = prevRenderedPasswordCountRef.current;
+    prevRenderedPasswordCountRef.current = renderedPasswordCount;
+    if (!trimmedPasswordQuery) {
+      setSearchAnnouncement(null);
+      return;
+    }
+    if (previousCount === null || previousCount !== renderedPasswordCount) {
+      setSearchAnnouncement({
+        id: ++searchAnnouncementSeqRef.current,
+        count: renderedPasswordCount,
+      });
+    }
+  }, [canObservePasswordCount, renderedPasswordCount, trimmedPasswordQuery]);
+
+  const searchAnnouncementText = searchAnnouncement
+    ? searchAnnouncement.count === 0
+      ? t("未找到密码")
+      : searchAnnouncement.count === 1
+        ? t("找到 1 条结果")
+        : t("找到 {count} 条结果", { count: searchAnnouncement.count })
+    : "";
+
   const actions = (event: MouseEvent<HTMLButtonElement>, id: string) => {
     menuTriggerRef.current = event.currentTarget;
     const rect = event.currentTarget.getBoundingClientRect();
@@ -491,8 +531,17 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
   };
 
   const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
-    if (section !== "passwords" || isImeComposingEvent(event)) return;
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.key !== "Enter") return;
+    if (section !== "passwords" || isImeComposingEvent(event) || event.currentTarget.disabled) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.nativeEvent.stopPropagation();
+      setQuery("");
+      event.currentTarget.blur();
+      return;
+    }
+    if (event.key !== "Enter") return;
     if (!query.trim() || passwords.length === 0) return;
     const target = firstPasswordButtonRef.current;
     if (!target || target.disabled) return;
@@ -587,6 +636,11 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
         existingPasswords={status?.items ?? []}
         fallbackFocusRef={editorReturnFocusTargetRef}
         onClose={() => setPasswordDraft(null)}
+        onViewExistingPassword={recordId => {
+          const returnFocusTarget = editorReturnFocusRef.current;
+          setPasswordDraft(null);
+          void openPasswordDetails(recordId, returnFocusTarget);
+        }}
         onSaved={saved => {
           setPasswordDraft(null);
           setPasswordDetails(current => (current && current.id === saved.id ? saved : current));
@@ -607,6 +661,25 @@ function BrowserPersonalDataManagement({ section, active, breadcrumb }: { sectio
         }}
       />
     )}
+    {active
+      && section === "passwords"
+      && searchAnnouncement
+      && !passwordDraft
+      && !passwordDetails
+      && !contactDraft
+      && !contactToDelete
+      && createPortal(
+        <div
+          className="settings-browser-sr-only"
+          role="alert"
+          aria-live="polite"
+          aria-relevant="additions"
+          data-password-search-announcer="true"
+        >
+          <div key={searchAnnouncement.id}>{searchAnnouncementText}</div>
+        </div>,
+        document.body,
+      )}
   </section>;
 }
 
@@ -944,6 +1017,7 @@ function PasswordEditor({
   existingPasswords = [],
   fallbackFocusRef,
   onClose,
+  onViewExistingPassword,
   onSaved,
 }: {
   active: boolean;
@@ -951,6 +1025,7 @@ function PasswordEditor({
   existingPasswords?: Array<{ id: string; origin: string; username: string }>;
   fallbackFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
+  onViewExistingPassword?: (id: string) => void;
   onSaved: (saved: BrowserSavedPassword) => void;
 }) {
   const { t } = useI18n();
@@ -958,6 +1033,7 @@ function PasswordEditor({
   const isEdit = Boolean(normalizedInitial.id);
   const [draft, setDraft] = useState<BrowserSavedPassword>(() => normalizedInitial);
   const [showPassword, setShowPassword] = useState(false);
+  const [isAddPasswordInvalid, setIsAddPasswordInvalid] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [errorField, setErrorField] = useState<PersonalDataErrorField>(null);
@@ -965,6 +1041,7 @@ function PasswordEditor({
   const [errorVersion, setErrorVersion] = useState(0);
   const errorId = useId();
   const websiteErrorId = useId();
+  const usernameInputId = useId();
   const usernameErrorId = useId();
   const noteHintId = useId();
   const passwordInputId = useId();
@@ -986,6 +1063,7 @@ function PasswordEditor({
   const showNoteCounter = noteText.length >= PASSWORD_NOTE_WARNING_CHARACTER_COUNT;
   const noteTooLong = noteText.length > PASSWORD_NOTE_MAX_CHARACTER_COUNT;
   const trimmedUsername = draft.username.trim();
+  const rawWebsite = draft.origin.trim();
   const normalizedInitialOrigin = useMemo(
     () => normalizeSavedPasswordOrigin(normalizedInitial.origin),
     [normalizedInitial.origin],
@@ -998,10 +1076,22 @@ function PasswordEditor({
         && normalizeSavedPasswordOrigin(item.origin) === normalizedInitialOrigin
         && item.username.trim() === trimmedUsername,
     );
+  const addOriginIssue = !isEdit && rawWebsite ? classifyPasswordOriginIssue(rawWebsite) : null;
+  const normalizedAddOrigin = !isEdit && rawWebsite && !addOriginIssue
+    ? normalizeSavedPasswordOrigin(rawWebsite)
+    : null;
+  const addDuplicateRecord = !isEdit && normalizedAddOrigin
+    ? existingPasswords.find(
+        item =>
+          normalizeSavedPasswordOrigin(item.origin) === normalizedAddOrigin
+          && item.username.trim() === trimmedUsername,
+      ) ?? null
+    : null;
+  const addUsernameConflict = Boolean(addDuplicateRecord);
+  const hasUsernameConflict = isEdit ? editUsernameConflict : addUsernameConflict;
 
   const handleWebsiteBlur = () => {
     if (isEdit) return;
-    const rawWebsite = draft.origin.trim();
     if (!rawWebsite) {
       setWebsiteBlurError(null);
       return;
@@ -1020,12 +1110,11 @@ function PasswordEditor({
 
   const canSave = isEdit
     ? Boolean(draft.password) && !noteTooLong && !editUsernameConflict
-    : Boolean(draft.origin.trim() && draft.password) && !noteTooLong && !websiteBlurError;
+    : Boolean(rawWebsite && draft.password) && !noteTooLong && !websiteBlurError && !addUsernameConflict;
 
   const save = async () => {
     if (busy) return;
     if (!isEdit) {
-      const rawWebsite = draft.origin.trim();
       const originIssue = classifyPasswordOriginIssue(rawWebsite);
       if (originIssue) {
         setWebsiteBlurError(null);
@@ -1038,6 +1127,12 @@ function PasswordEditor({
         setWebsiteBlurError(null);
         setErrorField("origin");
         setError(t("添加顶级域名，例如 {suggestion}", { suggestion: `${rawWebsite}.com` }));
+        setErrorVersion(version => version + 1);
+        return;
+      }
+      if (addUsernameConflict) {
+        setErrorField("username");
+        setError(t("该网站和用户名已保存过密码。"));
         setErrorVersion(version => version + 1);
         return;
       }
@@ -1102,7 +1197,7 @@ function PasswordEditor({
           : undefined;
 
   const showInlineWebsiteError = Boolean(!isEdit && websiteBlurError && !error);
-  const showInlineUsernameError = Boolean(isEdit && editUsernameConflict && !error);
+  const showInlineUsernameError = Boolean(hasUsernameConflict && !error);
   const editSiteHref = isEdit ? safePasswordSiteHref(normalizedInitial.origin) : undefined;
   const editSiteLabel = isEdit ? formatPasswordSiteLabel(normalizedInitial.origin) : "";
 
@@ -1163,13 +1258,14 @@ function PasswordEditor({
           )}
         </label>
       )}
-      <label>
-        {t("用户名")}
+      <div className="settings-browser-personal-field">
+        <label htmlFor={usernameInputId}>{t("用户名")}</label>
         <input
+          id={usernameInputId}
           ref={usernameRef}
           autoFocus={isEdit}
           autoComplete="off"
-          aria-invalid={editUsernameConflict || errorField === "username" ? true : undefined}
+          aria-invalid={hasUsernameConflict || errorField === "username" ? true : undefined}
           aria-describedby={[
             showInlineUsernameError ? usernameErrorId : "",
             error && (errorField === "username" || errorField === "origin") ? errorId : "",
@@ -1185,7 +1281,23 @@ function PasswordEditor({
             {t("该网站和用户名已保存过密码。")}
           </p>
         )}
-      </label>
+        {!isEdit && addDuplicateRecord && onViewExistingPassword && (
+          <a
+            href="#view-existing-password"
+            className="settings-browser-password-existing-link"
+            aria-description={t("查看 {site} 上用户名 {username} 的已有密码", {
+              username: trimmedUsername || t("无用户名"),
+              site: formatPasswordSiteLabel(addDuplicateRecord.origin),
+            })}
+            onClick={event => {
+              event.preventDefault();
+              onViewExistingPassword(addDuplicateRecord.id);
+            }}
+          >
+            {t("查看已有密码")}
+          </a>
+        )}
+      </div>
       <div className="settings-browser-personal-field">
         <label htmlFor={passwordInputId}>{t("密码")}</label>
         <div className="settings-browser-password-input-wrap">
@@ -1195,12 +1307,17 @@ function PasswordEditor({
             required
             type={showPassword ? "text" : "password"}
             autoComplete="new-password"
-            aria-invalid={errorField === "password" || (isEdit && !draft.password) ? true : undefined}
+            aria-invalid={errorField === "password" || (isEdit ? !draft.password : isAddPasswordInvalid) ? true : undefined}
             aria-describedby={error && errorField === "password" ? errorId : undefined}
             value={draft.password}
             onChange={event => {
               clearError();
-              setDraft(current => ({ ...current, password: event.target.value }));
+              const nextPassword = event.target.value;
+              if (!isEdit) setIsAddPasswordInvalid(nextPassword.length === 0);
+              setDraft(current => ({ ...current, password: nextPassword }));
+            }}
+            onBlur={() => {
+              if (!isEdit) setIsAddPasswordInvalid(draft.password.length === 0);
             }}
           />
           <button
@@ -1252,15 +1369,19 @@ function PasswordEditor({
 }
 
 function ContactEditor({ active, initial, fallbackFocusRef, onClose, onSaved }: { active: boolean; initial: BrowserContact; fallbackFocusRef?: RefObject<HTMLElement | null>; onClose: () => void; onSaved: () => void }) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [draft, setDraft] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [errorField, setErrorField] = useState<PersonalDataErrorField>(null);
   const [errorVersion, setErrorVersion] = useState(0);
   const errorId = useId();
+  const countrySelectId = useId();
+  const countryLabelId = useId();
   const firstFieldRef = useRef<HTMLInputElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
+  const countryOptions = useMemo(() => getContactCountryOptions(locale, initial.country), [initial.country, locale]);
+  const addressFormat = useMemo(() => getContactAddressFormat(draft.country, t), [draft.country, t]);
 
   const clearError = () => {
     if (error) setError("");
@@ -1309,27 +1430,55 @@ function ContactEditor({ active, initial, fallbackFocusRef, onClose, onSaved }: 
       onClose={onClose}
       onSave={() => void save()}
     >
-      {CONTACT_FIELDS.map(([field, label]) => {
-        const isEmail = field === "email";
-        const fieldInvalid = errorField === field;
-        return (
-          <label key={field}>
-            {t(label)}
-            <input
-              ref={field === "fullName" ? firstFieldRef : isEmail ? emailRef : undefined}
-              type={isEmail ? "email" : field === "phone" ? "tel" : "text"}
-              autoComplete="off"
-              aria-invalid={fieldInvalid ? true : undefined}
-              aria-describedby={fieldInvalid && error ? errorId : undefined}
-              value={draft[field]}
-              onChange={event => {
-                clearError();
-                setDraft(current => ({ ...current, [field]: event.target.value }));
-              }}
-            />
-          </label>
-        );
-      })}
+      <div className="settings-browser-personal-field">
+        <label id={countryLabelId} htmlFor={countrySelectId}>{t("国家或地区")}</label>
+        <select
+          id={countrySelectId}
+          aria-labelledby={countryLabelId}
+          value={draft.country}
+          onChange={event => {
+            clearError();
+            const nextCountry = event.target.value;
+            if (nextCountry === "SPACER") return;
+            setDraft(current => ({ ...current, country: nextCountry }));
+          }}
+        >
+          <option value=""></option>
+          {countryOptions.map((option, index) => (
+            <option
+              key={option.countryCode || `spacer-${index}`}
+              value={option.countryCode || "SPACER"}
+              disabled={option.disabled}
+            >
+              {option.name || "------"}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="settings-browser-personal-address-fields" data-country-format={addressFormat.countryCode}>
+        {addressFormat.fields.map(({ field, labelKey }) => {
+          const isEmail = field === "email";
+          const fieldInvalid = errorField === field;
+          return (
+            <label key={field}>
+              {t(labelKey)}
+              <input
+                ref={field === "fullName" ? firstFieldRef : isEmail ? emailRef : undefined}
+                type={isEmail ? "email" : field === "phone" ? "tel" : "text"}
+                autoComplete="off"
+                maxLength={field === "phone" ? CONTACT_PHONE_MAX_LENGTH : undefined}
+                aria-invalid={fieldInvalid ? true : undefined}
+                aria-describedby={fieldInvalid && error ? errorId : undefined}
+                value={draft[field]}
+                onChange={event => {
+                  clearError();
+                  setDraft(current => ({ ...current, [field]: event.target.value }));
+                }}
+              />
+            </label>
+          );
+        })}
+      </div>
     </PersonalDataDialog>
   );
 }

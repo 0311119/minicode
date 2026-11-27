@@ -2871,5 +2871,18 @@
   "备注不能超过 {max} 个字符。": "Notes must be {max} characters or fewer.",
   "备注必须是文本。": "Password note must be text.",
   "添加顶级域名，例如 {suggestion}": "Add a top-level domain, like {suggestion}",
-  "{count}/{max}": "{count}/{max}"
+  "{count}/{max}": "{count}/{max}",
+  "未找到密码": "No passwords found",
+  "找到 1 条结果": "1 result found",
+  "找到 {count} 条结果": "{count} results found",
+  "查看已有密码": "View existing password",
+  "查看 {site} 上用户名 {username} 的已有密码": "View existing password for {username} on {site}",
+  "州": "State",
+  "美国邮政编码": "ZIP code",
+  "省/自治区/直辖市": "Province",
+  "省": "Province",
+  "郡/地区": "County",
+  "英澳邮政编码": "Postcode",
+  "都道府县": "Prefecture",
+  "州/领地": "State"
 }

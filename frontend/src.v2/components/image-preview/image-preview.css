@@ -440,6 +440,7 @@
   min-width: 196px;
   max-width: 280px;
   padding: 5px;
+  outline: none;
   border-radius: 14px;
   border: 1px solid var(--border-subtle, rgba(0, 0, 0, 0.12));
   background: var(--surface-overlay, #ffffff);
@@ -515,8 +516,10 @@
 }
 
 .mc-image-preview-menu-item:hover:not(:disabled),
+.mc-image-preview-menu-item:focus-visible:not(:disabled),
 .mc-image-preview-menu-item.is-selected {
   background: rgba(128, 128, 128, 0.18);
+  outline: none;
 }
 
 .mc-image-preview-menu-item:disabled {

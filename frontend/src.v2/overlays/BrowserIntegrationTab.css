@@ -53,9 +53,11 @@
 .settings-browser-personal-dialog label { display: grid; gap: 7px; color: var(--text-secondary); }
 .settings-browser-personal-field { display: grid; gap: 7px; color: var(--text-secondary); }
 .settings-browser-personal-dialog input,
+.settings-browser-personal-dialog select,
 .settings-browser-personal-dialog textarea { box-sizing: border-box; width: 100%; min-height: 36px; padding: 7px 11px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md); background: var(--surface-input); color: var(--text-primary); font: inherit; }
 .settings-browser-personal-dialog textarea { min-height: 76px; resize: vertical; line-height: 1.45; }
 .settings-browser-personal-dialog input:focus,
+.settings-browser-personal-dialog select:focus,
 .settings-browser-personal-dialog textarea:focus { outline: 2px solid var(--accent-primary); outline-offset: 1px; }
 .settings-browser-password-input-wrap { position: relative; display: flex; align-items: center; }
 .settings-browser-password-input-wrap input { padding-inline-end: 38px; }
@@ -68,6 +70,11 @@
 .settings-browser-password-site-link { color: var(--accent-primary); text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: fit-content; max-width: 100%; }
 .settings-browser-password-site-link:hover { text-decoration: underline; }
 .settings-browser-password-site-link:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; border-radius: 4px; }
+.settings-browser-password-existing-link { color: var(--accent-primary); text-decoration: none; font-size: var(--mc-font-caption); line-height: 1.2; width: fit-content; }
+.settings-browser-password-existing-link:hover { text-decoration: underline; }
+.settings-browser-password-existing-link:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; border-radius: 4px; }
+.settings-browser-sr-only { position: fixed; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; border: 0; pointer-events: none; }
+.settings-browser-personal-address-fields { display: contents; }
 .settings-browser-personal-field-error { margin: 0; color: var(--state-danger); font-size: var(--mc-font-caption); }
 .settings-browser-password-details-list { display: grid; gap: 14px; }
 .settings-browser-password-detail-label { font-size: var(--mc-font-secondary); color: var(--text-secondary); }
