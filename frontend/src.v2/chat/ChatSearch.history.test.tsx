@@ -37,7 +37,11 @@ vi.mock("./components/ChatTurn", async () => {
               </details>
             ) : null,
           )}
-          {turn.finalAnswerCell?.markdownSource}
+          {turn.finalAnswerCell && (
+            <div className="assistant-cell-wrap" data-message-id={turn.id}>
+              {turn.finalAnswerCell.markdownSource}
+            </div>
+          )}
           {turn.activeCell?.partialMarkdown}
         </article>
       );
@@ -616,6 +620,168 @@ describe("loaded transcript search", () => {
       });
       expect(document.querySelector('[data-turn-id="a-0"]')).toBeNull();
       expect(useAppStore.getState().draft).toBe("UNSENT_CHAT_FIND_HISTORY");
+    } finally {
+      if (nativeClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", nativeClientHeight);
+      if (nativeScrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", nativeScrollHeight);
+    }
+  });
+
+  it("FE-CHAT-FIND-CLOSE-ANCHOR-ELEMENT-COLLISION: restores inner assistant container geometry when outer turn shares the same data-message-id", async () => {
+    const messages: ChatMessage[] = Array.from({ length: 45 }, (_, index) => {
+      const answer = index === 44 ? "RECENT_COLLISION_TARGET_44 answer paragraph" : `filler body ${index}`;
+      return [
+        { id: `u-${index}`, role: "user" as const, content: `prompt ${index}`, artifacts: [], timestamp: index + 1 },
+        {
+          id: `a-${index}`,
+          role: "assistant" as const,
+          content: answer,
+          artifacts: [],
+          timestamp: index + 1,
+          terminalStatus: "completed" as const,
+          isStreaming: false,
+          blocks: [{ type: "text", itemId: `ans-${index}`, source: "model_final", status: "completed", isStreaming: false, content: answer }],
+        },
+      ];
+    }).flat();
+
+    useAppStore.setState({
+      messages,
+      conversationId: "A",
+      conversations: [{ id: "A", title: "Collision 45", updatedAt: "2026-11-28" }],
+      draft: "KEEP_COLLISION_DRAFT",
+    });
+
+    const viewportHeight = 600;
+    const USER_AND_GAP_HEIGHT = 88.5;
+    const turnHeight = (idx: number) => (idx === 44 ? 220 : 320);
+    const turnTopOffset = (idx: number) => {
+      let top = 0;
+      for (let i = 0; i < idx; i += 1) top += turnHeight(i) + 10;
+      return top;
+    };
+    const turnIndexFromId = (turnId: string | undefined) => {
+      const idx = Number((turnId ?? "").replace(/^[au]-/, ""));
+      return Number.isFinite(idx) ? idx : 0;
+    };
+    let scrollElRef: HTMLElement | null = null;
+    const totalRenderedHeight = () => {
+      if (!scrollElRef) return viewportHeight;
+      const virtualEl = scrollElRef.querySelector<HTMLElement>('[data-testid="virtual-turn-list"]');
+      const turnsInDom = Array.from(scrollElRef.querySelectorAll<HTMLElement>("[data-turn-id]"));
+      if (virtualEl) {
+        const recentHeight = turnsInDom
+          .filter((el) => el.parentElement !== virtualEl)
+          .reduce((sum, el) => sum + turnHeight(turnIndexFromId(el.dataset.turnId)) + 10, 0);
+        const virtualHeight = Number.parseFloat(virtualEl.style.height || "0") || 0;
+        if (virtualHeight + recentHeight > 0) return Math.max(virtualHeight + recentHeight, viewportHeight);
+      }
+      return Math.max(turnsInDom.reduce((sum, el) => sum + turnHeight(turnIndexFromId(el.dataset.turnId)) + 10, 0), viewportHeight);
+    };
+
+    const nativeClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const nativeScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset?.testid === "message-list-scroll" ? 800 : 0;
+    });
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === "message-list-scroll") return viewportHeight;
+      if (this.hasAttribute("data-turn-id")) return turnHeight(turnIndexFromId(this.dataset.turnId));
+      return 0;
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).dataset?.testid === "message-list-scroll") return viewportHeight;
+        return nativeClientHeight?.get ? nativeClientHeight.get.call(this) : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).dataset?.testid === "message-list-scroll") return totalRenderedHeight();
+        return nativeScrollHeight?.get ? nativeScrollHeight.get.call(this) : 0;
+      },
+    });
+
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === "message-list-scroll") {
+        return { left: 0, top: 0, right: 800, bottom: viewportHeight, width: 800, height: viewportHeight, x: 0, y: 0, toJSON() {} } as DOMRect;
+      }
+      const scrollTop = scrollElRef?.scrollTop ?? 0;
+      const turnHost = this.closest<HTMLElement>("[data-turn-id]");
+      if (turnHost) {
+        const idx = turnIndexFromId(turnHost.dataset.turnId);
+        const height = turnHeight(idx);
+        const outerTop = turnTopOffset(idx) - scrollTop;
+        if (this.classList.contains("assistant-cell-wrap")) {
+          const innerTop = outerTop + USER_AND_GAP_HEIGHT;
+          return { left: 0, top: innerTop, right: 800, bottom: outerTop + height, width: 800, height: height - USER_AND_GAP_HEIGHT, x: 0, y: innerTop, toJSON() {} } as DOMRect;
+        }
+        if (this.matches?.("mark[data-search-match]")) {
+          const markTop = outerTop + USER_AND_GAP_HEIGHT + 31;
+          return { left: 20, top: markTop, right: 200, bottom: markTop + 20, width: 180, height: 20, x: 20, y: markTop, toJSON() {} } as DOMRect;
+        }
+        return { left: 0, top: outerTop, right: 800, bottom: outerTop + height, width: 800, height, x: 0, y: outerTop, toJSON() {} } as DOMRect;
+      }
+      return { left: 0, top: 0, right: 800, bottom: 20, width: 800, height: 20, x: 0, y: 0, toJSON() {} } as DOMRect;
+    });
+
+    vi.spyOn(HTMLElement.prototype, "scrollIntoView").mockImplementation(function (this: HTMLElement) {
+      if (!scrollElRef) return;
+      const rect = this.getBoundingClientRect();
+      scrollElRef.scrollTop = Math.max(0, scrollElRef.scrollTop + rect.top - 329.75);
+    });
+
+    try {
+      const containerRef = createRef<HTMLDivElement>();
+      const listRef = createRef<MessageListHandle>();
+      const Harness = ({ open }: { open: boolean }) => {
+        const close = () => {
+          listRef.current?.captureSearchCloseAnchor();
+          view.rerender(<Harness open={false} />);
+        };
+        return (
+          <>
+            {open && <ChatSearch containerRef={containerRef} onClose={close} />}
+            <main ref={containerRef}>
+              <TranscriptSearchContext.Provider value={open}>
+                <MessageList ref={listRef} searchActive={open} />
+              </TranscriptSearchContext.Provider>
+            </main>
+          </>
+        );
+      };
+      const view = render(<Harness open />);
+      scrollElRef = view.getByTestId("message-list-scroll");
+
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "RECENT_COLLISION_TARGET_44" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+
+      const preOuter = document.querySelector<HTMLElement>('[data-turn-id="a-44"] article[data-message-id="a-44"]')!;
+      const preInner = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap[data-message-id="a-44"]')!;
+      expect(preInner.getAttribute("data-cell-id")).toBeNull();
+      const preInnerTop = preInner.getBoundingClientRect().top;
+      expect(Math.round((preInnerTop - preOuter.getBoundingClientRect().top) * 10) / 10).toBe(USER_AND_GAP_HEIGHT);
+
+      // 1) Escape close keeps the inner container anchored rather than aligning outerTop to innerTop (+88.5px shift).
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      expect(document.querySelector('[data-testid="virtual-turn-list"]')).not.toBeNull();
+      expect(searchMarks(containerRef.current!).length).toBe(0);
+      const postEscapeInner = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap[data-message-id="a-44"]')!;
+      expect(Math.abs(postEscapeInner.getBoundingClientRect().top - preInnerTop)).toBeLessThanOrEqual(1);
+
+      // 2) Reopen and close via button also keeps inner container anchored.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "RECENT_COLLISION_TARGET_44" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preCloseInnerTop = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap[data-message-id="a-44"]')!.getBoundingClientRect().top;
+
+      fireEvent.click(view.getByRole("button", { name: "关闭搜索" }));
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      const postCloseInner = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap[data-message-id="a-44"]')!;
+      expect(Math.abs(postCloseInner.getBoundingClientRect().top - preCloseInnerTop)).toBeLessThanOrEqual(1);
+      expect(useAppStore.getState().draft).toBe("KEEP_COLLISION_DRAFT");
     } finally {
       if (nativeClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", nativeClientHeight);
       if (nativeScrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", nativeScrollHeight);

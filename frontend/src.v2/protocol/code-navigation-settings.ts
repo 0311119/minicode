@@ -13,6 +13,8 @@ export interface CodeNavigationSettingsChangeMeta {
   changed?: {
     enabled?: boolean;
     project?: boolean;
+    project_key?: string;
+    project_enabled?: boolean;
     language_id?: CodeNavigationLanguageId;
   };
 }
@@ -110,7 +112,9 @@ export async function updateCodeNavigationSettings(
       reason: "update",
       changed: {
         ...(payload.enabled !== undefined ? { enabled: payload.enabled } : {}),
-        ...(payload.project !== undefined ? { project: true } : {}),
+        ...(payload.project !== undefined
+          ? { project: true, project_key: payload.project.key, project_enabled: payload.project.enabled }
+          : {}),
         ...(payload.language !== undefined ? { language_id: payload.language.id } : {}),
       },
     });

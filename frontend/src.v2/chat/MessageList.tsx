@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { forwardRef, lazy, Suspense, useCallback, useDeferredValue, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { defaultRangeExtractor, useVirtualizer } from "@tanstack/react-virtual";
+import { defaultRangeExtractor, observeElementOffset, useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { useAppStore } from "../stores";
 import { programmaticScrollBehavior } from "../stores/shared-helpers";
 import {
@@ -57,10 +57,24 @@ export interface MessageListHandle {
   captureSearchCloseAnchor: () => void;
 }
 
+type SearchAnchorKind = "assistant" | "user" | "turn" | "other";
+
+type SearchAnchorTarget = {
+  messageId: string;
+  cellId: string | null;
+  zone: string | null;
+  kind: SearchAnchorKind;
+  isLeaf: boolean;
+  sameKindIndex: number;
+  sameIdIndex: number;
+};
+
 type SearchCloseAnchor = {
   conversationId: string | null;
   turnId: string;
   messageId: string | null;
+  messageTarget: SearchAnchorTarget | null;
+  markHeight: number;
   viewportOffset: number;
   offsetWithinTurn: number;
   offsetWithinMessage: number;
@@ -83,6 +97,86 @@ function findActiveSearchMark(root: HTMLElement | null): HTMLElement | null {
     for (const child of current.children) queue.push(child);
   }
   return null;
+}
+
+function classifyMessageAnchorKind(element: HTMLElement): SearchAnchorKind {
+  if (element.classList.contains("assistant-cell-wrap")) return "assistant";
+  if (element.classList.contains("user-cell-wrap")) return "user";
+  if (element.classList.contains("chat-turn") || element.classList.contains("agent-loop-turn")) return "turn";
+  return "other";
+}
+
+function messageAnchorZone(element: HTMLElement): string | null {
+  return element.closest<HTMLElement>("[data-zone]")?.dataset.zone ?? null;
+}
+
+function collectTurnMessageElements(turnEl: HTMLElement, messageId: string): HTMLElement[] {
+  const result: HTMLElement[] = [];
+  if (turnEl.dataset.messageId === messageId) result.push(turnEl);
+  for (const element of turnEl.querySelectorAll<HTMLElement>("[data-message-id]")) {
+    if (element.dataset.messageId === messageId) result.push(element);
+  }
+  return result;
+}
+
+function hasNestedSameMessageId(element: HTMLElement, messageId: string): boolean {
+  for (const descendant of element.querySelectorAll<HTMLElement>("[data-message-id]")) {
+    if (descendant.dataset.messageId === messageId) return true;
+  }
+  return false;
+}
+
+function describeMessageAnchorTarget(messageElement: HTMLElement, turnElement: HTMLElement): SearchAnchorTarget | null {
+  const messageId = messageElement.dataset.messageId;
+  if (!messageId) return null;
+  const cellId = messageElement.dataset.cellId ?? null;
+  const zone = messageAnchorZone(messageElement);
+  const kind = classifyMessageAnchorKind(messageElement);
+  const isLeaf = !hasNestedSameMessageId(messageElement, messageId);
+  const allSameId = collectTurnMessageElements(turnElement, messageId);
+  const sameKindAndZone = allSameId.filter(
+    (el) => classifyMessageAnchorKind(el) === kind && messageAnchorZone(el) === zone,
+  );
+  const sameKindCandidates = isLeaf
+    ? sameKindAndZone.filter((el) => !hasNestedSameMessageId(el, messageId))
+    : sameKindAndZone;
+  return {
+    messageId,
+    cellId,
+    zone,
+    kind,
+    isLeaf,
+    sameKindIndex: Math.max(0, sameKindCandidates.indexOf(messageElement)),
+    sameIdIndex: Math.max(0, allSameId.indexOf(messageElement)),
+  };
+}
+
+function resolveMessageAnchorElement(turnEl: HTMLElement, target: SearchAnchorTarget): HTMLElement | null {
+  const allSameId = collectTurnMessageElements(turnEl, target.messageId);
+  if (allSameId.length === 0) return null;
+  if (target.cellId) {
+    const exactCell = allSameId.find((el) => el.dataset.cellId === target.cellId);
+    if (exactCell) return exactCell;
+    if (target.zone === "work") return null;
+  }
+  const sameKindAndZone = allSameId.filter(
+    (el) => classifyMessageAnchorKind(el) === target.kind && messageAnchorZone(el) === target.zone,
+  );
+  if (sameKindAndZone.length > 0) {
+    const candidates = target.isLeaf
+      ? sameKindAndZone.filter((el) => !hasNestedSameMessageId(el, target.messageId))
+      : sameKindAndZone;
+    if (candidates.length > 0) {
+      return candidates[target.sameKindIndex] ?? candidates[candidates.length - 1] ?? null;
+    }
+  }
+  if (target.kind === "assistant" || target.kind === "user") return null;
+  if (target.isLeaf) {
+    const leafCandidates = allSameId.filter((el) => !hasNestedSameMessageId(el, target.messageId));
+    if (leafCandidates.length === 0) return null;
+    return leafCandidates[target.sameKindIndex] ?? leafCandidates[leafCandidates.length - 1] ?? null;
+  }
+  return allSameId[target.sameIdIndex] ?? allSameId[0] ?? null;
 }
 
 function findContainingTurnAndMessage(node: Node | null, stopAt: HTMLElement): {
@@ -154,6 +248,24 @@ function mergeVirtualIndexes(baseIndexes: number[], extraIndexes: number[], coun
   }
   if (!added) return baseIndexes;
   return Array.from(merged).sort((a, b) => a - b);
+}
+
+function observeMessageListOffset<T extends Element>(
+  instance: Virtualizer<T, Element>,
+  cb: (offset: number, isScrolling: boolean) => void,
+): (() => void) | undefined {
+  let active = true;
+  const unsub = observeElementOffset(instance, (offset, isScrolling) => {
+    if (active) cb(offset, isScrolling);
+  });
+  return () => {
+    active = false;
+    unsub?.();
+    // TanStack Virtual's cleanup() detaches listeners without clearing isScrolling;
+    // toggling virtualization within isScrollingResetDelay (150ms) would otherwise
+    // trigger maybeNotify() -> flushSync(rerender) synchronously inside useLayoutEffect.
+    instance.isScrolling = false;
+  };
 }
 
 export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolean; previewConversationId?: string }>(
@@ -569,6 +681,7 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
     enabled: shouldVirtualize,
     count: shouldVirtualize ? historicalTurns.length : 0,
     getScrollElement,
+    observeElementOffset: observeMessageListOffset,
     estimateSize: estimateHistoricalTurnHeight,
     getItemKey: getHistoricalTurnKey,
     rangeExtractor: historicalRangeExtractor,
@@ -610,6 +723,8 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
             conversationId: ownerId,
             turnId,
             messageId: messageElement?.dataset.messageId ?? null,
+            messageTarget: messageElement ? describeMessageAnchorTarget(messageElement, turnElement) : null,
+            markHeight: hasLayout && markRect.height > 0 ? markRect.height : 16,
             viewportOffset: hasLayout && markRect.height > 0
               ? Math.max(0, Math.min(Math.max(0, scrollRect.height - 24), markRect.top - scrollRect.top))
               : 0,
@@ -638,6 +753,8 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
         conversationId: ownerId,
         turnId: tid,
         messageId: null,
+        messageTarget: null,
+        markHeight: 16,
         viewportOffset: Math.max(0, Math.min(Math.max(0, scrollRect.height - 24), rect.top - scrollRect.top)),
         offsetWithinTurn: Math.max(0, scrollRect.top - rect.top),
         offsetWithinMessage: 0,
@@ -882,14 +999,29 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
       ? historicalTurns.findIndex((turn) => turn.id === pendingSearchAnchor.turnId)
       : -1;
     let cancelled = false;
+    const syncVirtualizerScrollOffset = () => {
+      if (!shouldVirtualize) return;
+      const currentScrollTop = scrollEl.scrollTop;
+      if (Math.abs((turnVirtualizer.scrollOffset ?? 0) - currentScrollTop) <= 1) return;
+      const maxVirtualOffset = Math.max(
+        0,
+        turnVirtualizer.getTotalSize() + (turnVirtualizer.options.scrollMargin ?? 0) - scrollEl.clientHeight,
+      );
+      if (currentScrollTop <= maxVirtualOffset) {
+        turnVirtualizer.scrollToOffset(currentScrollTop, { align: "start", behavior: "auto" });
+      } else {
+        const wasProgrammatic = programmaticScrollRef.current;
+        programmaticScrollRef.current = true;
+        scrollEl.dispatchEvent(new Event("scroll"));
+        programmaticScrollRef.current = wasProgrammatic;
+      }
+    };
     if (shouldVirtualize && measuredCloseAnchorRef.current !== pendingSearchAnchor) {
       measuredCloseAnchorRef.current = pendingSearchAnchor;
       queueMicrotask(() => {
         if (cancelled || pendingSearchAnchorRef.current !== pendingSearchAnchor) return;
         turnVirtualizer.measure();
-        if (Math.abs((turnVirtualizer.scrollOffset ?? 0) - scrollEl.scrollTop) > 1) {
-          turnVirtualizer.scrollToOffset(scrollEl.scrollTop, { align: "start", behavior: "auto" });
-        }
+        syncVirtualizerScrollOffset();
       });
     }
 
@@ -914,20 +1046,22 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
       const turnRect = turnEl.getBoundingClientRect();
       if (turnRect.height <= 0) return "adjust";
 
-      const msgEl = pendingSearchAnchor.messageId
-        ? Array.from(turnEl.querySelectorAll<HTMLElement>("[data-message-id]"))
-          .find((element) => element.dataset.messageId === pendingSearchAnchor.messageId)
-        : null;
+      const msgEl = pendingSearchAnchor.messageTarget
+        ? resolveMessageAnchorElement(turnEl, pendingSearchAnchor.messageTarget)
+        : pendingSearchAnchor.messageId
+          ? collectTurnMessageElements(turnEl, pendingSearchAnchor.messageId).at(-1) ?? null
+          : null;
       const msgRect = msgEl?.getBoundingClientRect();
+      const anchorPadding = Math.max(1, Math.min(24, pendingSearchAnchor.markHeight || 16));
 
       let currentTop: number;
       let desiredTop: number;
       if (pendingSearchAnchor.fromActiveMatch && msgRect && msgRect.height > 0) {
-        const clamped = Math.min(pendingSearchAnchor.offsetWithinMessage, Math.max(0, msgRect.height - 24));
+        const clamped = Math.min(pendingSearchAnchor.offsetWithinMessage, Math.max(0, msgRect.height - anchorPadding));
         desiredTop = pendingSearchAnchor.viewportOffset - clamped;
         currentTop = msgRect.top - scrollRect.top;
       } else {
-        const clamped = Math.min(pendingSearchAnchor.offsetWithinTurn, Math.max(0, turnRect.height - 24));
+        const clamped = Math.min(pendingSearchAnchor.offsetWithinTurn, Math.max(0, turnRect.height - anchorPadding));
         desiredTop = pendingSearchAnchor.viewportOffset - clamped;
         currentTop = turnRect.top - scrollRect.top;
       }
@@ -941,13 +1075,13 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
       return "settled";
     };
 
-    const finishAlignment = () => {
+    const finishAlignment = (inLayoutEffect = false) => {
       if (searchAlignRafRef.current !== null) {
         cancelAnimationFrame(searchAlignRafRef.current);
         searchAlignRafRef.current = null;
       }
-      if (shouldVirtualize && Math.abs((turnVirtualizer.scrollOffset ?? 0) - scrollEl.scrollTop) > 1) {
-        turnVirtualizer.scrollToOffset(scrollEl.scrollTop, { align: "start", behavior: "auto" });
+      if (!inLayoutEffect) {
+        syncVirtualizerScrollOffset();
       }
       const hasLayout = scrollEl.getBoundingClientRect().height > 0;
       if (hasLayout && pendingSearchAnchorRef.current === pendingSearchAnchor) {
@@ -966,7 +1100,7 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
     if (alignOnce(true) === "settled") {
       settledFrames = 1;
       if (scrollEl.getBoundingClientRect().height <= 0) {
-        finishAlignment();
+        finishAlignment(true);
         return () => {
           cancelled = true;
         };
@@ -976,9 +1110,7 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
       searchAlignRafRef.current = null;
       if (cancelled || pendingSearchAnchorRef.current !== pendingSearchAnchor) return;
       totalFrames += 1;
-      if (shouldVirtualize && Math.abs((turnVirtualizer.scrollOffset ?? 0) - scrollEl.scrollTop) > 1) {
-        turnVirtualizer.scrollToOffset(scrollEl.scrollTop, { align: "start", behavior: "auto" });
-      }
+      syncVirtualizerScrollOffset();
       if (alignOnce(false) === "settled") {
         settledFrames += 1;
         if (settledFrames >= 2) {

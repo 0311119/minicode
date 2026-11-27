@@ -3,7 +3,7 @@ import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import { CancellationError, isCancellationError } from "monaco-editor/base/common/errors.js";
 import { useAppStore } from "../stores";
 import { apiBase, authHeaders, fetchWithTimeout, errorMessageFromResponseText } from "../protocol/api";
-import { workspacePathWithin } from "../lib/workspace-path";
+import { workspacePathsEqual, workspacePathWithin } from "../lib/workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
 import {
   CODE_NAVIGATION_SETTINGS_CHANGED_EVENT,
@@ -42,8 +42,9 @@ type LanguageOwner = {
   clientId: string;
   revision: number;
   released: boolean;
-  stopGeneration: number;
+  languageStopGenerations: Map<string, number>;
   stoppedLanguages: Set<string>;
+  pendingStatusRefreshLanguages: Set<string>;
   models: WeakMap<Monaco.editor.ITextModel, OwnedModel>;
   liveModels: Set<OwnedModel>;
   pending: Set<{ controller: AbortController; models: OwnedModel[] }>;
@@ -52,6 +53,14 @@ type LanguageOwner = {
   unload: () => void;
 };
 const languageOwners = new WeakMap<typeof Monaco, LanguageOwner>();
+
+function currentLanguageStopGeneration(owner: LanguageOwner, languageId: string): number {
+  return owner.languageStopGenerations.get(languageId) ?? 0;
+}
+
+function bumpLanguageStopGeneration(owner: LanguageOwner, languageId: string): void {
+  owner.languageStopGenerations.set(languageId, currentLanguageStopGeneration(owner, languageId) + 1);
+}
 
 async function sendLifecycle(owner: LanguageOwner, action: "close" | "release", documentIds: string[] = []): Promise<void> {
   const response = await fetchWithTimeout(new URL("/api/workspace/language/lifecycle", apiBase()), {
@@ -103,7 +112,15 @@ function languageOwner(monaco: typeof Monaco): LanguageOwner {
       windowOwnerId: window.__MINICODE_RUNTIME__?.windowOwnerId ?? "primary",
       windowInstanceId: window.__MINICODE_RUNTIME__?.windowInstanceId ?? clientId, clientId,
       windowBindingToken: window.__MINICODE_RUNTIME__?.windowBindingToken ?? crypto.randomUUID(),
-      revision: 0, released: false, stopGeneration: 0, stoppedLanguages: new Set(), models: new WeakMap(), liveModels: new Set(), pending: new Set(), closes: new Set(),
+      revision: 0,
+      released: false,
+      languageStopGenerations: new Map(),
+      stoppedLanguages: new Set(),
+      pendingStatusRefreshLanguages: new Set(),
+      models: new WeakMap(),
+      liveModels: new Set(),
+      pending: new Set(),
+      closes: new Set(),
       unload: () => { void releaseOwner(created).catch((error) => pushToast(String(error), "error")); },
     };
     window.addEventListener("pagehide", created.unload);
@@ -173,7 +190,8 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
     // snapshot can use the discarded document's old language-server state.
     await flushClosedModels(owner);
     if (controller.signal.aborted || owner.released || records.some((record) => record.closed)) throw new CancellationError();
-    const requestStopGeneration = owner.stopGeneration;
+    const primaryLanguage = model.getLanguageId();
+    const requestStopGeneration = currentLanguageStopGeneration(owner, primaryLanguage);
     const url = new URL("/api/workspace/language", apiBase());
     url.searchParams.set("workspace_root", root);
   appendWorkspaceOwner(url);
@@ -192,10 +210,13 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
     if (controller.signal.aborted || records.some((record, index) => record.closed || record.model.getVersionId() !== snapshot[index].model_version)) throw new CancellationError();
     if (
       payload.disabled !== true
-      && owner.stopGeneration === requestStopGeneration
-      && owner.stoppedLanguages.delete(model.getLanguageId())
+      && currentLanguageStopGeneration(owner, primaryLanguage) === requestStopGeneration
     ) {
-      emitCodeNavigationStatusRefresh();
+      const wasStopped = owner.stoppedLanguages.delete(primaryLanguage);
+      const wasPendingRefresh = owner.pendingStatusRefreshLanguages.delete(primaryLanguage);
+      if (wasStopped || wasPendingRefresh) {
+        emitCodeNavigationStatusRefresh();
+      }
     }
     return payload.result;
   } finally {
@@ -334,14 +355,18 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
   };
   const onCodeNavigationChanged = (event: Event) => {
     const owner = languageOwners.get(monaco);
+    const effectiveOwner = owner ?? (modelControllers.size > 0 ? languageOwner(monaco) : undefined);
     const detail = event instanceof CustomEvent ? (event.detail as CodeNavigationSettingsChangedDetail | null | undefined) : null;
     if (detail?.reason === "stop") {
       const targets = new Set(
         detail.stopped_server_id ? SERVER_ID_LANGUAGES[detail.stopped_server_id] : serverLanguages,
       );
-      if (owner) {
-        owner.stopGeneration += 1;
-        targets.forEach((lang) => owner.stoppedLanguages.add(lang));
+      if (effectiveOwner) {
+        targets.forEach((lang) => {
+          bumpLanguageStopGeneration(effectiveOwner, lang);
+          effectiveOwner.stoppedLanguages.add(lang);
+          effectiveOwner.pendingStatusRefreshLanguages.add(lang);
+        });
       }
       modelControllers.forEach((ctrl, model) => {
         if (targets.has(model.getLanguageId())) ctrl.stop(true);
@@ -350,31 +375,133 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     }
     if (detail?.reason === "update") {
       const changed = detail.changed;
-      if (owner) {
-        if (changed?.enabled !== undefined || changed?.project) {
-          if (detail.enabled) owner.stoppedLanguages.clear();
-        } else if (changed?.language_id) {
-          const entry = detail.languages?.find((item) => item.id === changed.language_id);
-          if (entry && !entry.enabled) {
-            owner.stoppedLanguages.add(changed.language_id);
-          } else if (entry?.enabled) {
-            owner.stoppedLanguages.delete(changed.language_id);
+      const detailGlobalEnabled = detail.enabled !== undefined ? detail.enabled : (changed?.enabled ?? true);
+      const root = useAppStore.getState().workingDirectory;
+      const disabledLanguages = new Set<string>(
+        (detail.languages ?? []).filter((item) => !item.enabled).map((item) => item.id),
+      );
+      const languageEnabled = (langId: string) => detailGlobalEnabled && !disabledLanguages.has(langId);
+      const currentProject = detail.projects?.find((item) => item.is_current)
+        ?? (root
+          ? detail.projects?.find((item) => workspacePathsEqual(item.path, root))
+            ?? detail.projects?.find((item) => workspacePathWithin(root, item.path))
+          : undefined);
+      const currentProjectEnabled = currentProject ? currentProject.enabled : true;
+
+      if (changed?.language_id) {
+        const langId = changed.language_id;
+        const entry = detail.languages?.find((item) => item.id === langId);
+        const enabledNow = entry ? entry.enabled : detailGlobalEnabled;
+        if (!enabledNow) {
+          if (effectiveOwner) {
+            bumpLanguageStopGeneration(effectiveOwner, langId);
+            effectiveOwner.stoppedLanguages.add(langId);
+            effectiveOwner.pendingStatusRefreshLanguages.add(langId);
           }
-        }
-      }
-      modelControllers.forEach((ctrl, model) => {
-        const langId = model.getLanguageId();
-        if (changed?.language_id) {
-          if (langId !== changed.language_id) return;
-        } else if (!changed && owner?.stoppedLanguages.has(langId)) {
+          modelControllers.forEach((ctrl, model) => {
+            if (model.getLanguageId() === langId) ctrl.stop(true);
+          });
           return;
         }
+        effectiveOwner?.pendingStatusRefreshLanguages.add(langId);
+        if (detailGlobalEnabled && currentProjectEnabled) {
+          effectiveOwner?.stoppedLanguages.delete(langId);
+          modelControllers.forEach((ctrl, model) => {
+            if (model.getLanguageId() === langId) ctrl.scan();
+          });
+        }
+        return;
+      }
+
+      if (changed?.enabled !== undefined) {
+        if (!detailGlobalEnabled) {
+          if (effectiveOwner) {
+            serverLanguages.forEach((lang) => {
+              bumpLanguageStopGeneration(effectiveOwner, lang);
+              effectiveOwner.pendingStatusRefreshLanguages.add(lang);
+            });
+          }
+          modelControllers.forEach((ctrl) => ctrl.stop(true));
+          return;
+        }
+        if (effectiveOwner) {
+          serverLanguages.forEach((lang) => {
+            if (languageEnabled(lang)) {
+              effectiveOwner.pendingStatusRefreshLanguages.add(lang);
+              if (currentProjectEnabled) effectiveOwner.stoppedLanguages.delete(lang);
+            } else {
+              bumpLanguageStopGeneration(effectiveOwner, lang);
+              effectiveOwner.stoppedLanguages.add(lang);
+              effectiveOwner.pendingStatusRefreshLanguages.add(lang);
+            }
+          });
+        }
+        modelControllers.forEach((ctrl, model) => {
+          if (!languageEnabled(model.getLanguageId())) {
+            ctrl.stop(true);
+            return;
+          }
+          if (currentProjectEnabled) ctrl.scan();
+        });
+        return;
+      }
+
+      if (changed?.project) {
+        const toggledProject = changed.project_key
+          ? detail.projects?.find((item) => item.key === changed.project_key)
+          : undefined;
+        const affectsCurrentWorkspace = !toggledProject
+          || Boolean(toggledProject.is_current)
+          || Boolean(root && (workspacePathsEqual(toggledProject.path, root) || workspacePathWithin(root, toggledProject.path)));
+        if (!affectsCurrentWorkspace) return;
+        const effectiveProjectEnabled = currentProject ? currentProject.enabled : changed.project_enabled !== false;
+        if (!detailGlobalEnabled || !effectiveProjectEnabled) {
+          if (effectiveOwner) {
+            serverLanguages.forEach((lang) => {
+              bumpLanguageStopGeneration(effectiveOwner, lang);
+              effectiveOwner.pendingStatusRefreshLanguages.add(lang);
+            });
+          }
+          modelControllers.forEach((ctrl, model) => {
+            if (!root || workspacePathWithin(model.uri.fsPath, root)) ctrl.stop(true);
+          });
+          return;
+        }
+        if (effectiveOwner) {
+          serverLanguages.forEach((lang) => {
+            if (languageEnabled(lang)) {
+              effectiveOwner.stoppedLanguages.delete(lang);
+              effectiveOwner.pendingStatusRefreshLanguages.add(lang);
+            }
+          });
+        }
+        modelControllers.forEach((ctrl, model) => {
+          if (root && !workspacePathWithin(model.uri.fsPath, root)) return;
+          if (!languageEnabled(model.getLanguageId())) {
+            ctrl.stop(true);
+            return;
+          }
+          ctrl.scan();
+        });
+        return;
+      }
+
+      if (effectiveOwner) {
+        (detail.servers ?? []).forEach((server) => {
+          if (server.status === "running") return;
+          SERVER_ID_LANGUAGES[server.id]?.forEach((lang) => {
+            if (languageEnabled(lang)) effectiveOwner.pendingStatusRefreshLanguages.add(lang);
+          });
+        });
+      }
+      modelControllers.forEach((ctrl, model) => {
+        if (effectiveOwner?.stoppedLanguages.has(model.getLanguageId())) return;
         ctrl.scan();
       });
       return;
     }
     modelControllers.forEach((ctrl, model) => {
-      if (owner?.stoppedLanguages.has(model.getLanguageId())) return;
+      if (effectiveOwner?.stoppedLanguages.has(model.getLanguageId())) return;
       ctrl.scan();
     });
   };

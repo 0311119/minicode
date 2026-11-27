@@ -311,6 +311,7 @@ export const AssistantMarkdownCell = memo(function AssistantMarkdownCell({
     <div
       className="assistant-cell-wrap"
       data-message-id={cell.messageId || cell.id}
+      data-cell-id={cell.id}
       data-streaming={cell.isStreaming ? "true" : "false"}
       data-source={replySource}
     >

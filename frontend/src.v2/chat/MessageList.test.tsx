@@ -1,18 +1,42 @@
 /* @vitest-environment jsdom */
 
-import { Profiler, startTransition, useState } from "react";
+import { createRef, Profiler, startTransition, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import type { ChatMessage } from "../stores/types";
 import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
-import { MessageList } from "./MessageList";
+import { ChatSearch } from "./ChatSearch";
+import { TranscriptSearchContext } from "./TranscriptSearchContext";
+import { MessageList, type MessageListHandle } from "./MessageList";
 import { handleDiffEvent } from "./diffEvents";
 import { hydrateMessages } from "./transcriptHydration";
-import { projectMessagesToTurns } from "./chatSurfaceState";
+import { projectMessagesToTurns, projectRecentMessagesToTurns } from "./chatSurfaceState";
+import type { ChatTurnState } from "./cells/cellTypes";
 import { ChatTurn } from "./components/ChatTurn";
 import { releaseConversationReadingState } from "./transcriptReadingState";
 import { revealConversationMessage } from "./revealConversationMessage";
+
+const surfaceProjectionHook = vi.hoisted(() => ({
+  transformTurns: null as null | ((turns: ChatTurnState[]) => ChatTurnState[]),
+}));
+
+vi.mock("./chatSurfaceState", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./chatSurfaceState")>();
+  return {
+    ...actual,
+    projectMessagesToTurns: (...args: Parameters<typeof projectMessagesToTurns>) => {
+      const turns = actual.projectMessagesToTurns(...args);
+      return surfaceProjectionHook.transformTurns ? surfaceProjectionHook.transformTurns(turns) : turns;
+    },
+    projectRecentMessagesToTurns: (...args: Parameters<typeof projectRecentMessagesToTurns>) => {
+      const projected = actual.projectRecentMessagesToTurns(...args);
+      return surfaceProjectionHook.transformTurns
+        ? { ...projected, turns: surfaceProjectionHook.transformTurns(projected.turns) }
+        : projected;
+    },
+  };
+});
 
 vi.mock("../workspace/openWorkspaceFolder", () => ({
   openWorkspaceFolder: vi.fn(),
@@ -1549,6 +1573,403 @@ describe("MessageList cell UI", () => {
       }
       releaseConversationReadingState(convA);
       releaseConversationReadingState(convB);
+    }
+  });
+
+  function setupRealAnchorCollisionGeometry(turnCount: number, workTurnIndices: readonly number[] = [2]) {
+    const viewportHeight = 600;
+    const USER_ZONE_HEIGHT = 88.5;
+    const WORK_EXPANDED_HEIGHT = 120;
+    const WORK_COMMENTARY_HEIGHT = 80;
+    const turnIndexFromId = (turnId: string | undefined) => {
+      const idx = Number((turnId ?? "").replace(/^[au]-/, ""));
+      return Number.isFinite(idx) ? idx : 0;
+    };
+    let scrollElRef: HTMLElement | null = null;
+    const workTurnSet = new Set(workTurnIndices);
+    const workZoneCache = new Map<number, HTMLElement | null>();
+    const resolveWorkZoneForTurn = (idx: number, turnHost?: HTMLElement | null): HTMLElement | null => {
+      if (!workTurnSet.has(idx)) return null;
+      const cached = workZoneCache.get(idx);
+      if (cached && cached.isConnected) return cached;
+      const host = turnHost ?? scrollElRef?.querySelector<HTMLElement>(`[data-turn-id="a-${idx}"]`) ?? null;
+      const zone = host?.querySelector<HTMLElement>('[data-zone="work"]') ?? null;
+      if (zone && zone.isConnected) {
+        workZoneCache.set(idx, zone);
+      }
+      return zone;
+    };
+    const turnHasExpandedWork = (idx: number, turnHost?: HTMLElement | null) =>
+      resolveWorkZoneForTurn(idx, turnHost)?.dataset.collapsed === "false";
+    const baseTurnHeight = (idx: number) => (idx === turnCount - 1 ? 240 : 320);
+    const workExtraForIndex = (idx: number, turnHost?: HTMLElement | null) =>
+      turnHasExpandedWork(idx, turnHost) ? WORK_EXPANDED_HEIGHT : 0;
+    const turnTopOffset = (idx: number) => {
+      const clamped = Math.max(0, Math.min(idx, turnCount - 1));
+      let top = clamped * (320 + 10);
+      for (const workIdx of workTurnIndices) {
+        if (workIdx < clamped) top += workExtraForIndex(workIdx);
+      }
+      if (idx >= turnCount) {
+        top += 240 + workExtraForIndex(turnCount - 1) + 10;
+      }
+      return top;
+    };
+    const totalRenderedHeight = () => {
+      if (!scrollElRef) return viewportHeight;
+      const virtualEl = scrollElRef.querySelector<HTMLElement>('[data-testid="virtual-turn-list"]');
+      const turnsInDom = Array.from(scrollElRef.querySelectorAll<HTMLElement>("[data-turn-id]"));
+      if (virtualEl) {
+        const recentHeight = turnsInDom
+          .filter((el) => el.parentElement !== virtualEl)
+          .reduce((sum, el) => {
+            const idx = turnIndexFromId(el.dataset.turnId);
+            return sum + baseTurnHeight(idx) + workExtraForIndex(idx, el) + 10;
+          }, 0);
+        const virtualHeight = Number.parseFloat(virtualEl.style.height || "0") || 0;
+        if (virtualHeight + recentHeight > 0) return Math.max(virtualHeight + recentHeight, viewportHeight);
+      }
+      return Math.max(
+        turnsInDom.reduce((sum, el) => {
+          const idx = turnIndexFromId(el.dataset.turnId);
+          return sum + baseTurnHeight(idx) + workExtraForIndex(idx, el) + 10;
+        }, 0),
+        viewportHeight,
+      );
+    };
+
+    const nativeClientHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const nativeScrollHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    const nativeScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
+    const nativeScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
+
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    const widthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset?.testid === "message-list-scroll" ? 800 : 0;
+    });
+    const offsetHeightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === "message-list-scroll") return viewportHeight;
+      if (this.hasAttribute("data-turn-id")) {
+        const idx = turnIndexFromId(this.dataset.turnId);
+        return baseTurnHeight(idx) + workExtraForIndex(idx, this);
+      }
+      return 0;
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).dataset?.testid === "message-list-scroll") return viewportHeight;
+        return nativeClientHeight?.get ? nativeClientHeight.get.call(this) : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        if ((this as HTMLElement).dataset?.testid === "message-list-scroll") return totalRenderedHeight();
+        return nativeScrollHeight?.get ? nativeScrollHeight.get.call(this) : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollTo", {
+      configurable: true,
+      value: vi.fn(function (this: HTMLElement, options: ScrollToOptions | number, y?: number) {
+        if (typeof options === "number") this.scrollTop = y ?? 0;
+        else if (options?.top !== undefined) this.scrollTop = options.top;
+        queueMicrotask(() => {
+          if (this.isConnected) this.dispatchEvent(new Event("scroll"));
+        });
+      }),
+    });
+    const rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.dataset?.testid === "message-list-scroll") {
+        return { left: 0, top: 0, right: 800, bottom: viewportHeight, width: 800, height: viewportHeight, x: 0, y: 0, toJSON() {} } as DOMRect;
+      }
+      const scrollTop = scrollElRef?.scrollTop ?? 0;
+      if (this.dataset?.testid === "virtual-turn-list") {
+        const listHeight = Number.parseFloat(this.style.height || "0") || 0;
+        return { left: 0, top: -scrollTop, right: 800, bottom: listHeight - scrollTop, width: 800, height: listHeight, x: 0, y: -scrollTop, toJSON() {} } as DOMRect;
+      }
+      const turnHost = this.closest<HTMLElement>("[data-turn-id]");
+      if (turnHost) {
+        const idx = turnIndexFromId(turnHost.dataset.turnId);
+        const workExtra = workExtraForIndex(idx, turnHost);
+        const height = baseTurnHeight(idx) + workExtra;
+        const outerTop = turnTopOffset(idx) - scrollTop;
+        const cellWrap = this.classList.contains("assistant-cell-wrap")
+          ? this
+          : this.closest<HTMLElement>(".assistant-cell-wrap");
+        if (cellWrap) {
+          const inWorkZone = Boolean(cellWrap.closest('[data-zone="work"]'));
+          const cellTop = outerTop + USER_ZONE_HEIGHT + (inWorkZone ? 0 : workExtra);
+          const cellHeight = inWorkZone ? WORK_COMMENTARY_HEIGHT : height - USER_ZONE_HEIGHT - workExtra;
+          if (this === cellWrap) {
+            return { left: 0, top: cellTop, right: 800, bottom: cellTop + cellHeight, width: 800, height: cellHeight, x: 0, y: cellTop, toJSON() {} } as DOMRect;
+          }
+          if (this.matches?.("mark[data-search-match]")) {
+            const markTop = cellTop + 31;
+            return { left: 20, top: markTop, right: 200, bottom: markTop + 20, width: 180, height: 20, x: 20, y: markTop, toJSON() {} } as DOMRect;
+          }
+          return { left: 0, top: cellTop + 31, right: 800, bottom: cellTop + 55, width: 800, height: 24, x: 0, y: cellTop + 31, toJSON() {} } as DOMRect;
+        }
+        return { left: 0, top: outerTop, right: 800, bottom: outerTop + height, width: 800, height, x: 0, y: outerTop, toJSON() {} } as DOMRect;
+      }
+      return { left: 0, top: 0, right: 800, bottom: 20, width: 800, height: 20, x: 0, y: 0, toJSON() {} } as DOMRect;
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(function (this: HTMLElement) {
+        if (!scrollElRef) return;
+        const rect = this.getBoundingClientRect();
+        scrollElRef.scrollTop = Math.max(0, scrollElRef.scrollTop + rect.top - 329.75);
+        scrollElRef.dispatchEvent(new Event("scroll"));
+      }),
+    });
+
+    return {
+      viewportHeight,
+      setScrollEl(el: HTMLElement) { scrollElRef = el; },
+      restore() {
+        rectSpy.mockRestore();
+        widthSpy.mockRestore();
+        offsetHeightSpy.mockRestore();
+        if (nativeClientHeight) Object.defineProperty(HTMLElement.prototype, "clientHeight", nativeClientHeight);
+        if (nativeScrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", nativeScrollHeight);
+        if (nativeScrollTo) Object.defineProperty(HTMLElement.prototype, "scrollTo", nativeScrollTo);
+        else delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+        if (nativeScrollIntoView) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", nativeScrollIntoView);
+        else delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+        vi.unstubAllGlobals();
+      },
+    };
+  }
+
+  it("FE-CHAT-FIND-CLOSE-ANCHOR-ELEMENT-COLLISION: preserves exact inner answer viewport offset across full unmocked ChatTurn/AgentTurn/AssistantMarkdownCell DOM", async () => {
+    const convId = "conv-find-collision-real-dom";
+    releaseConversationReadingState(convId);
+    const messages: ChatMessage[] = Array.from({ length: 45 }, (_, index) => {
+      const answer = index === 2
+        ? "HISTORY_TARGET_02 earliest answer paragraph"
+        : index === 44
+          ? "HISTORY_TARGET_44 latest answer paragraph"
+          : `answer paragraph ${index}`;
+      return [
+        { id: `u-${index}`, role: "user" as const, content: `question ${index}`, artifacts: [], timestamp: index + 1 },
+        {
+          id: `a-${index}`,
+          role: "assistant" as const,
+          content: answer,
+          artifacts: [],
+          timestamp: index + 1,
+          terminalStatus: "completed" as const,
+          isStreaming: false,
+          blocks: [
+            ...(index === 2
+              ? [{
+                  type: "tool_call" as const,
+                  record: {
+                    id: "tool-2",
+                    name: "read_file",
+                    args: { file_path: "src/app.ts" },
+                    status: "success" as const,
+                    startedAt: 2,
+                    finishedAt: 3,
+                  },
+                }]
+              : []),
+            { type: "text", itemId: `ans-${index}`, source: "model_final", status: "completed", isStreaming: false, content: answer },
+          ],
+        },
+      ];
+    }).flat();
+
+    useAppStore.setState({
+      conversationId: convId,
+      conversations: [{ id: convId, title: "Real DOM anchor collision", updatedAt: "2026-11-28" }],
+      messages,
+      reducedMotion: true,
+      draft: "KEEP_REAL_DOM_FIND_DRAFT",
+    });
+
+    const geometry = setupRealAnchorCollisionGeometry(45);
+    const containerRef = createRef<HTMLDivElement>();
+    const listRef = createRef<MessageListHandle>();
+    const Harness = ({ open }: { open: boolean }) => {
+      const close = () => {
+        listRef.current?.captureSearchCloseAnchor();
+        view.rerender(<Harness open={false} />);
+      };
+      return (
+        <>
+          {open && <ChatSearch containerRef={containerRef} onClose={close} />}
+          <main ref={containerRef}>
+            <TranscriptSearchContext.Provider value={open}>
+              <MessageList ref={listRef} searchActive={open} />
+            </TranscriptSearchContext.Provider>
+          </main>
+        </>
+      );
+    };
+
+    const view = render(<Harness open />);
+    try {
+      await screen.findByText("HISTORY_TARGET_44 latest answer paragraph");
+      geometry.setScrollEl(view.getByTestId("message-list-scroll"));
+
+      // 1) Recent turn (a-44): outer .agent-loop-turn and inner .assistant-cell-wrap share data-message-id="a-44".
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_44" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+
+      const outer44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .chat-turn.agent-loop-turn')!;
+      const inner44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap')!;
+      expect(outer44.dataset.messageId).toBe("a-44");
+      expect(inner44.dataset.messageId).toBe("a-44");
+      expect(inner44.dataset.cellId).toBe("a-44-final");
+      const preInnerTop44 = inner44.getBoundingClientRect().top;
+      const preParaTop44 = inner44.querySelector("p")!.getBoundingClientRect().top;
+
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      expect(document.querySelector('[data-testid="virtual-turn-list"]')).not.toBeNull();
+      const postEscape44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap[data-cell-id="a-44-final"]')!;
+      expect(Math.abs(postEscape44.getBoundingClientRect().top - preInnerTop44)).toBeLessThanOrEqual(1);
+      expect(Math.abs(postEscape44.querySelector("p")!.getBoundingClientRect().top - preParaTop44)).toBeLessThanOrEqual(1);
+      expect(useAppStore.getState().messages).toHaveLength(90);
+      expect(useAppStore.getState().draft).toBe("KEEP_REAL_DOM_FIND_DRAFT");
+
+      // Close button preserves inner offset equally well.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_44" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preBtnTop44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+      fireEvent.click(view.getByRole("button", { name: "关闭搜索" }));
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      expect(Math.abs(document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap')!.getBoundingClientRect().top - preBtnTop44)).toBeLessThanOrEqual(1);
+
+      // 2) Earliest out-of-window turn (a-2) with collapsible process section above reply:
+      // process collapses by 120px on close, yet reply answer stays anchored.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_02" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const workZone02 = document.querySelector<HTMLElement>('[data-turn-id="a-2"] [data-zone="work"]')!;
+      expect(workZone02.dataset.collapsed).toBe("false");
+      const preReplyTop02 = document.querySelector<HTMLElement>('[data-turn-id="a-2"] [data-zone="reply"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      expect(document.querySelector('[data-testid="virtual-turn-list"]')).not.toBeNull();
+      const postWork02 = document.querySelector<HTMLElement>('[data-turn-id="a-2"] [data-zone="work"]')!;
+      const postReply02 = document.querySelector<HTMLElement>('[data-turn-id="a-2"] [data-zone="reply"] .assistant-cell-wrap')!;
+      expect(postWork02.dataset.collapsed).toBe("true");
+      expect(Math.abs(postReply02.getBoundingClientRect().top - preReplyTop02)).toBeLessThanOrEqual(1);
+    } finally {
+      view.unmount();
+      geometry.restore();
+      releaseConversationReadingState(convId);
+    }
+  });
+
+  it("FE-CHAT-FIND-CLOSE-ANCHOR-ELEMENT-COLLISION: distinguishes work-zone commentary vs reply-zone final AssistantMarkdownCell sharing the same data-message-id", async () => {
+    const convId = "conv-find-collision-work-vs-reply";
+    releaseConversationReadingState(convId);
+    const messages: ChatMessage[] = Array.from({ length: 14 }, (_, index) => {
+      const answer = index === 2 ? "HISTORY_TARGET_02 final answer paragraph" : `filler reply ${index}`;
+      return [
+        { id: `u-${index}`, role: "user" as const, content: `question ${index}`, artifacts: [], timestamp: index + 1 },
+        {
+          id: `a-${index}`,
+          role: "assistant" as const,
+          content: answer,
+          artifacts: [],
+          timestamp: index + 1,
+          terminalStatus: "completed" as const,
+          isStreaming: false,
+          blocks: [{ type: "text", itemId: `ans-${index}`, source: "model_final", status: "completed", isStreaming: false, content: answer }],
+        },
+      ];
+    }).flat();
+
+    surfaceProjectionHook.transformTurns = (turns) =>
+      turns.map((turn) => (turn.id === "a-2" ? {
+        ...turn,
+        committedCells: [
+          {
+            kind: "assistant_markdown" as const,
+            id: "a-2-work-commentary",
+            messageId: "a-2",
+            markdownSource: "WORK_COMMENTARY_NEEDLE_02",
+            phase: "final" as const,
+            copyable: true,
+            createdAt: 2,
+          },
+          ...turn.committedCells,
+        ],
+      } : turn));
+
+    useAppStore.setState({
+      conversationId: convId,
+      conversations: [{ id: convId, title: "Work vs Reply anchor", updatedAt: "2026-11-28" }],
+      messages,
+      reducedMotion: true,
+      draft: "KEEP_WORK_VS_REPLY_DRAFT",
+    });
+
+    const geometry = setupRealAnchorCollisionGeometry(14);
+    const containerRef = createRef<HTMLDivElement>();
+    const listRef = createRef<MessageListHandle>();
+    const Harness = ({ open }: { open: boolean }) => {
+      const close = () => {
+        listRef.current?.captureSearchCloseAnchor();
+        view.rerender(<Harness open={false} />);
+      };
+      return (
+        <>
+          {open && <ChatSearch containerRef={containerRef} onClose={close} />}
+          <main ref={containerRef}>
+            <TranscriptSearchContext.Provider value={open}>
+              <MessageList ref={listRef} searchActive={open} />
+            </TranscriptSearchContext.Provider>
+          </main>
+        </>
+      );
+    };
+
+    const view = render(<Harness open />);
+    try {
+      await screen.findByText("HISTORY_TARGET_02 final answer paragraph");
+      geometry.setScrollEl(view.getByTestId("message-list-scroll"));
+
+      // 1) Search reply text -> Escape -> anchors exact reply cell accurately.
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_02" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const replyBefore = document.querySelector<HTMLElement>('[data-turn-id="a-2"] [data-zone="reply"] .assistant-cell-wrap[data-cell-id="a-2-final"]')!;
+      const workBefore = document.querySelector<HTMLElement>('[data-turn-id="a-2"] [data-zone="work"] .assistant-cell-wrap[data-cell-id="a-2-work-commentary"]')!;
+      expect(replyBefore.dataset.messageId).toBe("a-2");
+      expect(workBefore.dataset.messageId).toBe("a-2");
+      const preReplyTop = replyBefore.getBoundingClientRect().top;
+
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      expect(document.querySelector('[data-testid="virtual-turn-list"]')).not.toBeNull();
+      const replyAfter = document.querySelector<HTMLElement>('[data-turn-id="a-2"] [data-zone="reply"] .assistant-cell-wrap[data-cell-id="a-2-final"]')!;
+      expect(Math.abs(replyAfter.getBoundingClientRect().top - preReplyTop)).toBeLessThanOrEqual(1);
+
+      // 2) Search work commentary text -> Escape folds work zone, unmounts commentary cleanly without misbinding to reply cell, turn remains visible.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "WORK_COMMENTARY_NEEDLE_02" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      expect(document.querySelector('[data-turn-id="a-2"] [data-zone="work"]')?.getAttribute("data-collapsed")).toBe("true");
+      expect(document.querySelector('[data-turn-id="a-2"] [data-cell-id="a-2-work-commentary"]')).toBeNull();
+      const postTurnRect = document.querySelector<HTMLElement>('[data-turn-id="a-2"]')!.getBoundingClientRect();
+      expect(postTurnRect.bottom).toBeGreaterThan(0);
+      expect(postTurnRect.top).toBeLessThan(geometry.viewportHeight);
+      expect(useAppStore.getState().draft).toBe("KEEP_WORK_VS_REPLY_DRAFT");
+    } finally {
+      surfaceProjectionHook.transformTurns = null;
+      view.unmount();
+      geometry.restore();
+      releaseConversationReadingState(convId);
     }
   });
 });

@@ -3787,4 +3787,202 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       desktopModeMock.mockReturnValue(false);
     }
   });
+
+  it("FE-CODE-NAV-REENABLE-STALE-RUNNING-STATUS: refreshes active CodeNavigationTab from installed to running with Stop button once real language diagnostics complete after re-enabling Python, project, or global navigation", async () => {
+    const queryCommandSupportedDesc = Object.getOwnPropertyDescriptor(document, "queryCommandSupported");
+    const cssDesc = Object.getOwnPropertyDescriptor(globalThis, "CSS");
+    const matchMediaDesc = Object.getOwnPropertyDescriptor(window, "matchMedia");
+    Object.defineProperty(document, "queryCommandSupported", { configurable: true, value: () => false });
+    Object.defineProperty(globalThis, "CSS", { configurable: true, value: { escape: (value: string) => value } });
+    Object.defineProperty(window, "matchMedia", {
+      configurable: true,
+      writable: true,
+      value: () => ({
+        matches: false,
+        media: "",
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      }),
+    });
+
+    const Monaco = await import("monaco-editor/editor/editor.api.js");
+    await import("monaco-editor/languages/definitions/python/register.js");
+    const { registerEditorLanguageServices, releaseEditorLanguageClient } = await import("../panels/editorLanguageClient");
+    const { editorModelUri } = await import("../panels/monacoLanguageServices");
+
+    const registration = registerEditorLanguageServices(Monaco);
+    const pyModel = Monaco.editor.createModel("x: int = 'bad'", "python", Monaco.Uri.parse(editorModelUri("code.py", "/workspace/alpha")));
+
+    let diagnosticsCalls = 0;
+    const state = {
+      enabled: true,
+      projectEnabled: true,
+      pyEnabled: true,
+      pyrightStatus: "running" as "running" | "installed",
+      pyrightCount: 1,
+    };
+    const buildSnapshot = (hostId = "local") => ({
+      host_id: hostId,
+      enabled: hostId === "remote" ? false : state.enabled,
+      projects: hostId === "remote"
+        ? [{ key: "ssh://remote/repo", label: "RemoteRepo", path: "ssh://remote/repo", enabled: false, is_current: true }]
+        : [{ key: "/workspace/alpha", label: "Alpha", path: "/workspace/alpha", enabled: state.projectEnabled, is_current: true }],
+      languages: [
+        { id: "python", label: "Python", server_id: "pyright", server_name: "Pyright", enabled: hostId === "remote" ? true : state.pyEnabled },
+      ],
+      servers: hostId === "remote"
+        ? []
+        : [{
+            id: "pyright",
+            name: "Pyright",
+            languages: ["Python"],
+            version: "1.1.414",
+            installed: true,
+            status: state.pyrightStatus,
+            running_count: state.pyrightCount,
+            path: "/lsp/pyright",
+            can_remove: false,
+          }],
+    });
+
+    const prevWorkingDir = useAppStore.getState().workingDirectory;
+    const prevHostState = useSettingsHostStore.getState();
+
+    settingsNativeOverride.api = {
+      listHosts: async () => [
+        { id: "local", displayName: "Local", kind: "local" },
+        { id: "remote", displayName: "Remote", kind: "ssh" },
+      ],
+      request: async (hostId, action, payload) => {
+        if (action === "read-code-navigation") return buildSnapshot(hostId || "local");
+        if (action === "update-code-navigation") {
+          const body = payload as { enabled?: boolean; project?: { key: string; enabled: boolean }; language?: { id: string; enabled: boolean } };
+          if (body.enabled !== undefined) {
+            state.enabled = body.enabled;
+            if (!body.enabled) { state.pyrightStatus = "installed"; state.pyrightCount = 0; }
+          }
+          if (body.project?.key === "/workspace/alpha") {
+            state.projectEnabled = body.project.enabled;
+            if (!body.project.enabled) { state.pyrightStatus = "installed"; state.pyrightCount = 0; }
+          }
+          if (body.language?.id === "python") {
+            state.pyEnabled = body.language.enabled;
+            if (!body.language.enabled) { state.pyrightStatus = "installed"; state.pyrightCount = 0; }
+          }
+          return buildSnapshot(hostId || "local");
+        }
+        if (action === "stop-code-navigation-server") {
+          state.pyrightStatus = "installed";
+          state.pyrightCount = 0;
+          return buildSnapshot(hostId || "local");
+        }
+        throw new Error(`Unexpected settings action: ${action}`);
+      },
+    };
+
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const pathname = new URL(String(input), "http://test.local").pathname;
+      if (pathname === "/api/plugins") return Response.json({ plugins: [] });
+      if (pathname === "/api/plugins/marketplaces") return Response.json({ marketplaces: [] });
+      if (pathname === "/api/settings/computer-use") return Response.json(null);
+      if (pathname === "/api/settings/agent-config") return Response.json(defaultAgentConfigSnapshot);
+      if (pathname === "/api/settings/import/detect") return Response.json({ detection_id: "empty", items: [], issues: [] });
+      if (pathname === "/api/settings/import") return Response.json({ providers: [], history: [], sync: { enabled: false, item_types: [] }, connected_provider_ids: [], item_types: [], running_import: null });
+      if (pathname === "/api/workspace/language/lifecycle") return Response.json({ ok: true });
+      if (pathname === "/api/workspace/language") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
+        if (body.method === "diagnostics") diagnosticsCalls += 1;
+        if (!state.enabled || !state.projectEnabled || !state.pyEnabled) {
+          return Response.json({ result: [], disabled: true });
+        }
+        state.pyrightStatus = "running";
+        state.pyrightCount = 1;
+        return Response.json({
+          result: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, message: "type error", severity: 1 }],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${pathname}`);
+    }));
+
+    try {
+      useSettingsHostStore.setState({
+        selectedHostId: "local",
+        hosts: [
+          { id: "local", displayName: "Local", kind: "local" },
+          { id: "remote", displayName: "Remote", kind: "ssh" },
+        ],
+        error: "",
+      });
+      useAppStore.setState({
+        settingsTab: "codeReview",
+        workingDirectory: "/workspace/alpha",
+        draft: "RETAIN_CODE_NAV_REENABLE_DRAFT",
+      });
+
+      render(<SettingsCenter />);
+      expect(await screen.findByText("Pyright@1.1.414")).toBeTruthy();
+      expect(await screen.findByText(/Python · 运行中（1）/)).toBeTruthy();
+      expect(screen.getByRole("button", { name: "停止 Pyright" })).toBeTruthy();
+
+      // 1) Disable Python -> shows installed & hides Stop; Re-enable Python -> stays installed until real diagnostics completes, then auto-refreshes without leaving tab.
+      fireEvent.click(screen.getByRole("switch", { name: "为 Python 启用代码导航" }));
+      await waitFor(() => {
+        expect(screen.getByRole("switch", { name: "为 Python 启用代码导航" }).getAttribute("aria-checked")).toBe("false");
+        expect(screen.getByText(/Python · 已安装/)).toBeTruthy();
+      });
+      expect(screen.queryByRole("button", { name: "停止 Pyright" })).toBeNull();
+      expect(Monaco.editor.getModelMarkers({ resource: pyModel.uri })).toHaveLength(0);
+
+      fireEvent.click(screen.getByRole("switch", { name: "为 Python 启用代码导航" }));
+      await waitFor(() => expect(screen.getByRole("switch", { name: "为 Python 启用代码导航" }).getAttribute("aria-checked")).toBe("true"));
+      expect(screen.getByText(/Python · 已安装/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "停止 Pyright" })).toBeNull();
+
+      expect(await screen.findByRole("button", { name: "停止 Pyright" }, { timeout: 3000 })).toBeTruthy();
+      expect(screen.getByText(/Python · 运行中（1）/)).toBeTruthy();
+
+      // 2) Current project disable -> re-enable auto-refreshes to running in place.
+      fireEvent.click(screen.getByRole("switch", { name: "为 Alpha 启用代码导航" }));
+      await waitFor(() => expect(screen.getByText(/Python · 已安装/)).toBeTruthy());
+      fireEvent.click(screen.getByRole("switch", { name: "为 Alpha 启用代码导航" }));
+      expect(await screen.findByRole("button", { name: "停止 Pyright" }, { timeout: 3000 })).toBeTruthy();
+      expect(screen.getByText(/Python · 运行中（1）/)).toBeTruthy();
+
+      // 3) Global disable -> re-enable auto-refreshes to running in place.
+      fireEvent.click(screen.getByRole("switch", { name: "启用代码导航" }));
+      await waitFor(() => expect(screen.getByText(/Python · 已安装/)).toBeTruthy());
+      fireEvent.click(screen.getByRole("switch", { name: "启用代码导航" }));
+      expect(await screen.findByRole("button", { name: "停止 Pyright" }, { timeout: 3000 })).toBeTruthy();
+      expect(screen.getByText(/Python · 运行中（1）/)).toBeTruthy();
+
+      // 4) Stop keeps server stopped without self-restart while idle, preserves host isolation & draft.
+      const callsBeforeStop = diagnosticsCalls;
+      fireEvent.click(screen.getByRole("button", { name: "停止 Pyright" }));
+      await waitFor(() => expect(screen.getByText(/Python · 已安装/)).toBeTruthy());
+      await new Promise((resolve) => setTimeout(resolve, 650));
+      expect(diagnosticsCalls).toBe(callsBeforeStop);
+      expect(screen.getByText(/Python · 已安装/)).toBeTruthy();
+      expect(useAppStore.getState().draft).toBe("RETAIN_CODE_NAV_REENABLE_DRAFT");
+
+      act(() => useSettingsHostStore.setState({ selectedHostId: "remote" }));
+      expect(await screen.findByText("RemoteRepo")).toBeTruthy();
+    } finally {
+      registration.dispose();
+      pyModel.dispose();
+      await releaseEditorLanguageClient(Monaco);
+      settingsNativeOverride.api = null;
+      runtimeHostOverride.value = undefined;
+      useAppStore.setState({ workingDirectory: prevWorkingDir });
+      useSettingsHostStore.setState(prevHostState);
+      if (queryCommandSupportedDesc) Object.defineProperty(document, "queryCommandSupported", queryCommandSupportedDesc);
+      else delete (document as { queryCommandSupported?: unknown }).queryCommandSupported;
+      if (cssDesc) Object.defineProperty(globalThis, "CSS", cssDesc);
+      else delete (globalThis as { CSS?: unknown }).CSS;
+      if (matchMediaDesc) Object.defineProperty(window, "matchMedia", matchMediaDesc);
+    }
+  });
 });
