@@ -293,9 +293,10 @@ export function ImageEraseLayer({
 
   const updateBrushSize = useCallback((next: number) => {
     const clamped = Math.max(MIN_BRUSH_SIZE, Math.min(MAX_BRUSH_SIZE, Math.round(next)));
+    if (clamped === brushSize) return;
     setCursorCss(null);
     setBrushSize(clamped);
-  }, []);
+  }, [brushSize]);
 
   const handleBrushKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.nativeEvent.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;

@@ -32,6 +32,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkDirective from "remark-directive";
 import "katex/dist/katex.min.css";
+import "../cells/cells.css";
 import { fileIcon } from "../../lib/file-icons";
 import { userAttachmentFileIcon } from "../components/user-attachment-icons";
 import { createSourceIconFactory } from "../../lib/source-icon";

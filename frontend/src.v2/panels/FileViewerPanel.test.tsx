@@ -45,6 +45,7 @@ import { defaultThemePreferences } from "../lib/appearance-themes";
 import { useFileBrowserShell } from "./file-browser-state";
 
 beforeEach(() => {
+  localStorage.clear();
   useFileBrowserShell.setState({ treeVisible: false, treeWidth: 250, animateTree: false });
   const BrowserURL = URL;
   vi.stubGlobal("URL", class extends BrowserURL { static createObjectURL = mocks.createUrl; static revokeObjectURL = mocks.revokeUrl; });
@@ -750,4 +751,163 @@ it("ignores IME composing Escape, Enter, and Shift+Enter in file search while pr
   fireEvent.keyDown(search, { key: "Escape" });
   expect(screen.queryByRole("textbox", { name: "在文件中搜索" })).toBeNull();
   expect(useAppStore.getState().draft).toBe("keep-file-find-draft");
+});
+
+it("FE-FILE-VIEWER-WRAP-PREFERENCE-SCOPE: shares and persists word wrap across files and remounts", async () => {
+  const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+  mocks.preview.mockImplementation(async (_owner, path) => ({
+    path,
+    file_name: path,
+    content: `${path === "a.txt" ? "alpha" : "beta"} ${"x".repeat(2800)}\n`,
+    media_type: "text/plain",
+    kind: "text",
+    truncated: false,
+  }));
+  useAppStore.setState({ draft: "keep-wrap-draft" });
+  const idA = useAppStore.getState().openWorkspaceFileTab(owner, "a.txt");
+  const idB = useAppStore.getState().openWorkspaceFileTab(owner, "b.txt");
+
+  const view = render(<FileViewerPanel tabId={idA} />);
+  await findFileText(`alpha ${"x".repeat(2800)}`, view.container);
+  expect(view.container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(false);
+
+  // Enable wrap in file A and confirm persisted shared preference.
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "启用自动换行" }));
+  expect(localStorage.getItem("wrapCodeDiff.2")).toBe("true");
+  expect(view.container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(true);
+  expect(view.container.querySelector(".mc-file-viewer-render-scope")?.hasAttribute("data-word-wrap")).toBe(true);
+
+  // Switch to file B: inherits wrap preference and shows Disable Word Wrap action.
+  view.rerender(<FileViewerPanel tabId={idB} />);
+  await findFileText(`beta ${"x".repeat(2800)}`, view.container);
+  expect(view.container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(true);
+  expect(view.container.querySelector(".mc-file-viewer-render-scope")?.hasAttribute("data-word-wrap")).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  expect(screen.getByRole("menuitem", { name: "禁用自动换行" })).toBeTruthy();
+
+  // Disable in B, verify switching back to A reflects disabled state.
+  fireEvent.click(screen.getByRole("menuitem", { name: "禁用自动换行" }));
+  expect(localStorage.getItem("wrapCodeDiff.2")).toBe("false");
+  expect(view.container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(false);
+  view.rerender(<FileViewerPanel tabId={idA} />);
+  expect(view.container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(false);
+
+  // Re-enable in A, unmount completely, and remount to verify reload persistence.
+  fireEvent.click(screen.getByRole("button", { name: "文件查看选项" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "启用自动换行" }));
+  view.unmount();
+
+  const remounted = render(<FileViewerPanel tabId={idB} />);
+  await findFileText(`beta ${"x".repeat(2800)}`, remounted.container);
+  expect(remounted.container.querySelector(".mc-file-viewer")?.hasAttribute("data-word-wrap")).toBe(true);
+  expect(remounted.container.querySelector(".mc-file-viewer-render-scope")?.hasAttribute("data-word-wrap")).toBe(true);
+  expect(useAppStore.getState().draft).toBe("keep-wrap-draft");
+});
+
+it.each([
+  { label: "文件查看选项", initialLeft: 1144, widenedLeft: 1544 },
+  { label: "打开选项菜单", initialLeft: 1176, widenedLeft: 1576 },
+])("FE-FILE-VIEWER-MENU-ANCHOR-TOGGLE: anchors $label on resize, toggles closed on second pointer sequence, and returns focus", async ({ label, initialLeft, widenedLeft }) => {
+  const resizeTriggers = new Set<() => void>();
+  class TrackingResizeObserver {
+    private readonly callback: ResizeObserverCallback;
+    private readonly targets: Element[] = [];
+    constructor(callback: ResizeObserverCallback) {
+      this.callback = callback;
+      resizeTriggers.add(() => {
+        if (!this.targets.length) return;
+        const entries = this.targets.map(target => ({
+          target,
+          contentRect: { width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600, x: 0, y: 0, toJSON: () => ({}) },
+        }) as unknown as ResizeObserverEntry);
+        this.callback(entries, this as unknown as ResizeObserver);
+      });
+    }
+    observe(target: Element) { this.targets.push(target); }
+    unobserve(target: Element) {
+      const idx = this.targets.indexOf(target);
+      if (idx >= 0) this.targets.splice(idx, 1);
+    }
+    disconnect() { this.targets.length = 0; }
+  }
+  vi.stubGlobal("ResizeObserver", TrackingResizeObserver);
+  const originalInnerWidth = window.innerWidth;
+  Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 1280 });
+  const offsetWidthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.getAttribute("role") === "menu" ? 180 : 0;
+  });
+  const offsetHeightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.getAttribute("role") === "menu" ? 140 : 0;
+  });
+
+  try {
+    const owner = { scopeId: "home:/project", conversationId: null, executionCwd: "/project", browserRoot: "/project" };
+    useAppStore.setState({ draft: "keep-menu-anchor-draft" });
+    const id = useAppStore.getState().openWorkspaceFileTab(owner, "note.txt");
+    let currentLeft = initialLeft;
+    const pointerClick = (target: HTMLElement) => {
+      fireEvent.pointerDown(target, { button: 0 });
+      fireEvent.mouseDown(target, { button: 0 });
+      fireEvent.pointerUp(target, { button: 0 });
+      fireEvent.mouseUp(target, { button: 0 });
+      fireEvent.click(target, { button: 0 });
+    };
+
+    const panel = (visible: boolean) => (
+      <PanelVisibilityContext.Provider value={visible}>
+        <FileViewerPanel tabId={id} />
+      </PanelVisibilityContext.Provider>
+    );
+    const view = render(panel(true));
+    await findFileText("saved note.txt", view.container);
+
+    const trigger = screen.getByRole("button", { name: label });
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => new DOMRect(currentLeft, 40, 28, 28));
+
+    pointerClick(trigger);
+    const menu = screen.getByRole("menu", { name: label });
+    expect(trigger.getAttribute("aria-expanded")).toBe("true");
+    expect(parseFloat(menu.style.left)).toBe(initialLeft + 28 - 180);
+
+    // Let ContextMenu's micro-delayed window mousedown listener attach.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+    // Widen window + shift button +400px: anchored menu must track button right-edge alignment.
+    currentLeft = widenedLeft;
+    window.innerWidth = 1680;
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+      for (const triggerResize of resizeTriggers) triggerResize();
+    });
+    expect(parseFloat(screen.getByRole("menu", { name: label }).style.left)).toBe(widenedLeft + 28 - 180);
+
+    // Real pointerdown -> mouseDown -> pointerUp -> mouseUp -> click on same button must toggle closed cleanly.
+    pointerClick(trigger);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    // Re-open, flush listener, then Escape closes and restores focus to trigger.
+    pointerClick(trigger);
+    expect(screen.getByRole("menu", { name: label })).toBeTruthy();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    fireEvent.keyDown(screen.getByRole("menu", { name: label }), { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // Re-open, hide panel -> closes; reveal panel -> remains closed and keeps file content & draft.
+    pointerClick(trigger);
+    expect(screen.getByRole("menu", { name: label })).toBeTruthy();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    view.rerender(panel(false));
+    expect(screen.queryByRole("menu")).toBeNull();
+    view.rerender(panel(true));
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(within(fileBody(view.container)).getByText("saved note.txt")).toBeTruthy();
+    expect(useAppStore.getState().draft).toBe("keep-menu-anchor-draft");
+  } finally {
+    offsetWidthSpy.mockRestore();
+    offsetHeightSpy.mockRestore();
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: originalInnerWidth });
+  }
 });

@@ -2298,4 +2298,101 @@ describe("image preview batch 83 reliability fixes", () => {
     dispatchPointer(canvas, "pointermove", 1, 240, 180);
     expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("5px");
   });
+
+  it("FE-IMAGE-ERASE-BRUSH-BOUNDARY-HOVER-CLEAR: keeps hover circle on no-op boundary keys while clearing on real changes", async () => {
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 1000, 600));
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => ({
+      clearRect: vi.fn(),
+      fillRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      fill: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineCap: "round",
+      lineJoin: "round",
+      lineWidth: 1,
+    }) as unknown as CanvasRenderingContext2D);
+
+    const item = { id: "erase-boundary", alt: "erase-boundary.png", src: "data:image/png;base64,iVBORw0KGgo=" };
+    render(<ImagePreviewOverlay />);
+    act(() => {
+      openImagePreviewOverlay({ ownerId: "erase-boundary-owner", items: [item] });
+    });
+
+    const img = screen.getByAltText("erase-boundary.png") as HTMLImageElement;
+    Object.defineProperties(img, { naturalWidth: { configurable: true, value: 1000 }, naturalHeight: { configurable: true, value: 600 } });
+    fireEvent.load(img);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Erase" }));
+    const canvas = await screen.findByLabelText("Erase mask canvas");
+    const slider = screen.getByRole("slider", { name: "Brush size" }) as HTMLInputElement;
+
+    slider.focus();
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider.value).toBe("5");
+
+    dispatchPointer(canvas, "pointermove", 1, 200, 150);
+    expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("5px");
+
+    const minNoOpKeys: Array<{ key: string; shiftKey?: boolean }> = [
+      { key: "Home" },
+      { key: "ArrowLeft" },
+      { key: "ArrowDown" },
+      { key: "PageDown" },
+      { key: "ArrowLeft", shiftKey: true },
+      { key: "ArrowDown", shiftKey: true },
+    ];
+    for (const init of minNoOpKeys) {
+      fireEvent.keyDown(slider, init);
+      expect(slider.value).toBe("5");
+      expect(document.activeElement).toBe(slider);
+      const circle = document.querySelector(".mc-image-erase-cursor") as HTMLElement | null;
+      expect(circle).toBeTruthy();
+      expect(circle!.style.width).toBe("5px");
+    }
+
+    // Real change 5 -> 6 must clear stale hover until next pointermove.
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider.value).toBe("6");
+    expect(document.querySelector(".mc-image-erase-cursor")).toBeNull();
+    dispatchPointer(canvas, "pointermove", 1, 210, 160);
+    expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("6px");
+
+    // Jump to max (130), re-establish hover, then verify all 6 upper-boundary no-op keys preserve hover.
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider.value).toBe("130");
+    expect(document.querySelector(".mc-image-erase-cursor")).toBeNull();
+    dispatchPointer(canvas, "pointermove", 1, 220, 170);
+    expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("130px");
+
+    const maxNoOpKeys: Array<{ key: string; shiftKey?: boolean }> = [
+      { key: "End" },
+      { key: "ArrowRight" },
+      { key: "ArrowUp" },
+      { key: "PageUp" },
+      { key: "ArrowRight", shiftKey: true },
+      { key: "ArrowUp", shiftKey: true },
+    ];
+    for (const init of maxNoOpKeys) {
+      fireEvent.keyDown(slider, init);
+      expect(slider.value).toBe("130");
+      expect(document.activeElement).toBe(slider);
+      const circle = document.querySelector(".mc-image-erase-cursor") as HTMLElement | null;
+      expect(circle).toBeTruthy();
+      expect(circle!.style.width).toBe("130px");
+    }
+
+    // Real change 130 -> 129 must clear stale hover until next pointermove.
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(slider.value).toBe("129");
+    expect(document.querySelector(".mc-image-erase-cursor")).toBeNull();
+    dispatchPointer(canvas, "pointermove", 1, 230, 180);
+    expect((document.querySelector(".mc-image-erase-cursor") as HTMLElement).style.width).toBe("129px");
+  });
 });

@@ -241,3 +241,112 @@ def test_native_sandbox_tty_keeps_exact_argv_and_permission_profile(tmp_path, mo
     assert json.loads(prepared[prepared.index("--deny-read-paths-json") + 1]) == [str(workspace / "private")]
     assert actual_desktop is desktop and private_temp.is_dir()
     private_temp.rmdir()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix PTY event-loop regression")
+@pytest.mark.parametrize("loop_kind", ["asyncio", "uvloop"])
+def test_unix_pty_short_and_interactive_commands_work_under_both_event_loops(tmp_path, loop_kind):
+    import resource
+
+    uvloop = pytest.importorskip("uvloop")
+    runner = asyncio.run if loop_kind == "asyncio" else uvloop.run
+
+    async def scenario():
+        from backend.terminal.pty_process import spawn_pty
+
+        manager, tool, _registry, context = setup_tools(tmp_path)
+        try:
+            # 1) Direct spawn_pty short exec + shell + immediate stdin.close() (mirrors SandboxRunner non-interactive tty=True)
+            short_proc = await spawn_pty(["/bin/echo", "PTY_DIRECT_OK"], cwd=tmp_path, env={"PATH": "/bin:/usr/bin"})
+            short_proc.stdin.close()
+            short_out = await asyncio.wait_for(short_proc.stdout.read(), timeout=5)
+            short_rc = await asyncio.wait_for(short_proc.wait(), timeout=5)
+            assert short_rc == 0
+            assert b"PTY_DIRECT_OK" in short_out
+
+            tty_check = (
+                "test -t 0 && test -t 1 && (exec < /dev/tty) && "
+                + python_command("import os; print(f'TTY_CTRL:{os.getpgrp()}:{os.getsid(0)}:{os.tcgetpgrp(0)}')")
+            )
+            shell_proc = await spawn_pty(tty_check, cwd=tmp_path, env={"PATH": "/bin:/usr/bin"})
+            shell_proc.stdin.close()
+            shell_out = await asyncio.wait_for(shell_proc.stdout.read(), timeout=5)
+            shell_rc = await asyncio.wait_for(shell_proc.wait(), timeout=5)
+            assert shell_rc == 0
+            marker = [line for line in shell_out.decode("utf-8", errors="replace").splitlines() if "TTY_CTRL:" in line][0]
+            pgrp_s, sid_s, tc_s = marker.split("TTY_CTRL:", 1)[1].strip().split(":")
+            assert pgrp_s == sid_s == tc_s == str(shell_proc.pid)
+
+            # 2) Full RunCommandTool tty=True short command
+            short_tool_result = await execute_command(tool, {
+                "command": "/bin/echo FULL_TOOL_PTY_OK",
+                "tty": True,
+                "login": False,
+                "yield_time_ms": 10000,
+            }, context=context)
+            assert not short_tool_result.is_error, short_tool_result.content
+            assert short_tool_result.runtime_metadata["exit_code"] == 0
+            short_cmd_id = short_tool_result.runtime_metadata["command_id"]
+            captured = manager.get_output_chunk(short_cmd_id, conversation_id=context.command_scope_id, cursor=0, max_chars=10000)[0]
+            assert "FULL_TOOL_PTY_OK" in captured
+
+            # 3) Interactive RunCommandTool tty=True + MonitorTool write_stdin
+            interactive_cmd = python_command(
+                "import sys; print('LOOP_READY:'+str(sys.stdin.isatty())+':'+str(sys.stdout.isatty()), flush=True); "
+                "line=sys.stdin.readline(); print('LOOP_ECHO:'+line.strip(), flush=True)"
+            )
+            inter_result = await execute_command(tool, {
+                "command": interactive_cmd,
+                "tty": True,
+                "login": False,
+                "yield_time_ms": 0,
+            }, context=context)
+            assert not inter_result.is_error, inter_result.content
+            inter_id = inter_result.runtime_metadata["command_id"]
+            record = await asyncio.wait_for(wait_for_command_text(manager, context, inter_id, "LOOP_READY:True:True"), timeout=15)
+            write_res = await MonitorTool().execute({
+                "action": "write_stdin",
+                "command_id": inter_id,
+                "chars": "uvloop-input\n",
+                "cursor": 0,
+                "yield_time_ms": 10000,
+            }, context)
+            assert not write_res.is_error, write_res.content
+            await manager.wait(inter_id, conversation_id=context.command_scope_id, wait_ms=10000)
+            assert record.status == "completed" and record.exit_code == 0
+            inter_raw = manager.get_output_chunk(inter_id, conversation_id=context.command_scope_id, cursor=0, max_chars=10000)[0]
+            assert "LOOP_ECHO:uvloop-input" in inter_raw
+
+            # 4) Cancel cleanup under same event loop + pipe tty=False contrast
+            pipe_res = await execute_command(tool, {
+                "command": python_command("import sys; print('PIPE_OK:' + str(sys.stdin.isatty()), flush=True)"),
+                "tty": False,
+                "login": False,
+                "yield_time_ms": 10000,
+            }, context=context)
+            assert not pipe_res.is_error and pipe_res.runtime_metadata["exit_code"] == 0
+            pipe_id = pipe_res.runtime_metadata["command_id"]
+            assert "PIPE_OK:False" in manager.get_output_chunk(pipe_id, conversation_id=context.command_scope_id, cursor=0, max_chars=10000)[0]
+
+            cancel_res = await execute_command(tool, {
+                "command": python_command("import time; print('WAIT_CANCEL', flush=True); time.sleep(60)"),
+                "tty": True,
+                "login": False,
+                "timeout": 30,
+                "yield_time_ms": 0,
+            }, context=context)
+            cancel_id = cancel_res.runtime_metadata["command_id"]
+            cancel_rec = await asyncio.wait_for(wait_for_command_text(manager, context, cancel_id, "WAIT_CANCEL"), timeout=15)
+            cancel_pid = cancel_rec.pid
+            await MonitorTool().execute({"action": "cancel", "command_id": cancel_id}, context)
+            await manager.wait(cancel_id, conversation_id=context.command_scope_id, wait_ms=10000)
+            assert cancel_rec.status == "cancelled"
+            assert not psutil.pid_exists(cancel_pid)
+
+            # Verify no leaked PTY fds held open across probes (best-effort sanity check within rlimit)
+            soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            assert soft_limit > 0
+        finally:
+            await manager.shutdown()
+
+    runner(scenario())

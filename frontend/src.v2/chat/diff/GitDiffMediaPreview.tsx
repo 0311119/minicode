@@ -49,7 +49,7 @@ export function GitDiffMediaPreview({ path, kind, results, loading, status, work
     || result?.type === "success" && result.source_kind !== "absent" && result.data_base64 !== undefined && !url;
   if (kind === "markdown") return loading
     ? <div className="mc-diff-version-preview"><LoaderCircle size={16} className="animate-spin" aria-label="Loading preview" /></div>
-    : <div className="mc-diff-version-preview"><MarkdownRenderer content={next?.type === "success" ? next.lines!.join("") : ""}
+    : <div className="md-prose mc-diff-version-preview"><MarkdownRenderer content={next?.type === "success" ? next.lines!.join("") : ""}
         workspaceRoot={workspaceRoot} conversationId={conversationId} /></div>;
   if (kind === "pdf") return <Suspense fallback={null}><PdfPreview oldUrl={oldUrl} newUrl={newUrl} status={status}
     oldLoading={pending(old, oldUrl)} newLoading={pending(next, newUrl)} /></Suspense>;

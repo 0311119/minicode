@@ -20,6 +20,7 @@ import { saveBlobFile } from "../lib/save-blob";
 import { copyText } from "../lib/clipboard";
 import { pushToast } from "../overlays/ToastContainer";
 import { MarkdownRenderer } from "../chat/messages/MarkdownRenderer";
+import { useDiffViewPreference } from "../chat/diff/diff-view-preferences";
 import { ConversationFilesTree } from "../shell/tabs/ConversationFilesTree";
 import { fileViewerRows, type FileViewerRow } from "./file-viewer-rows";
 import { FileViewerRenderScope } from "./FileViewerRenderScope";
@@ -128,7 +129,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const patch = patchState?.key === fileKey && patchState.base === base ? patchState.value : "";
   const [comparisonLoading, setComparisonLoading] = useState(false);
   const [comparisonFailure, setComparisonError] = useState<{ key: string; base: string; message: string }>();
-  const [wordWrap, setWordWrap] = useState(false);
+  const [wordWrap, setWordWrap] = useDiffViewPreference("wrap");
   const treeVisible = useFileBrowserShell(state => state.treeVisible);
   const [treeRoot, setTreeRoot] = useState(tab.workspaceRoot ?? tab.owner.browserRoot);
   const [treeRootSelected, setTreeRootSelected] = useState(Boolean(tab.workspaceRoot));
@@ -137,7 +138,7 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
   const [find, setFind] = useState(false);
   const [query, setQuery] = useState("");
   const [hit, setHit] = useState(0);
-  const [menu, setMenu] = useState<{ kind: "viewer" | "open"; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ kind: "viewer" | "open"; anchor: HTMLButtonElement } | null>(null);
   useEffect(() => { setMenu(null); }, [fileKey]);
   const [mediaSource, setMediaUrl] = useState<{ key: string; url: string }>();
   const mediaUrl = mediaSource?.key === refreshKey ? mediaSource.url : "";
@@ -273,10 +274,10 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
     { label: t("复制相对路径"), icon: <ClipboardCopy size={16} />, onClick: () => { void copyPath(true); } },
     ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t("复制文件内容"), icon: <ClipboardCopy size={16} />, onClick: () => { void copy(); } }] : []),
     ...(media === "text/markdown" ? [{ label: t(renderMarkdown ? "禁用富文本视图" : "启用富文本视图"), icon: renderMarkdown ? <DisableRichView size={16} /> : <EnableRichView size={16} />, onClick: () => setRenderMarkdown(value => !value) }] : []),
-    ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t(wordWrap ? "禁用自动换行" : "启用自动换行"), icon: wordWrap ? <DisableWordWrap size={16} /> : <EnableWordWrap size={16} />, onClick: () => setWordWrap(value => !value) }] : []),
+    ...(!nativeMedia && preview?.kind !== "binary" ? [{ label: t(wordWrap ? "禁用自动换行" : "启用自动换行"), icon: wordWrap ? <DisableWordWrap size={16} /> : <EnableWordWrap size={16} />, onClick: () => setWordWrap(!wordWrap) }] : []),
   ];
   const toggleMenu = (kind: "viewer" | "open", button: HTMLButtonElement) => {
-    const rect = button.getBoundingClientRect(); setMenu(value => value?.kind === kind ? null : { kind, x: rect.left, y: rect.bottom + 4 });
+    setMenu(value => (value?.kind === kind ? null : { kind, anchor: button }));
   };
   const action = (label: string, icon: ReactNode, onClick: () => void, pressed?: boolean) => <Tip content={label}><button type="button" aria-label={label} aria-pressed={pressed} onClick={onClick}>{icon}</button></Tip>;
   const compactMarkdown = Boolean(tab.isPreview) && media === "text/markdown" && !treeVisible;
@@ -370,6 +371,18 @@ function FileViewer({ tabId, active }: Required<FileViewerPanelProps>) {
             selectedRow={hits.length ? hits[hit % hits.length] : -1} revealRow={revealRow} changes={sourceChanges} /></FileViewerRenderScope>}
       </>}
     </div></FileBrowserFrame>} />
-    {menu && <ContextMenu position={menu} onClose={() => setMenu(null)} ariaLabel={t(menu.kind === "open" ? "打开选项菜单" : "文件查看选项")} items={menu.kind === "open" ? openItems : viewerItems} />}
+    {menu && (
+      <ContextMenu
+        key={menu.kind}
+        position={{ x: 0, y: 0 }}
+        anchor={menu.anchor}
+        returnFocusTo={menu.anchor}
+        side="bottom"
+        align="end"
+        onClose={() => setMenu(null)}
+        ariaLabel={t(menu.kind === "open" ? "打开选项菜单" : "文件查看选项")}
+        items={menu.kind === "open" ? openItems : viewerItems}
+      />
+    )}
   </section>;
 }

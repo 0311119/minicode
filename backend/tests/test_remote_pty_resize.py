@@ -194,3 +194,35 @@ async def test_remote_resize_uses_original_pty_after_detach_and_releases_only_it
             assert len((await _native(client, foreign, "pty:list", ["foreign-resize-conversation"])).json()) == 1
             record_testsuite_property("remote_native_pty_sizes", json.dumps({"wrapper_pid": original["pid"], "session_id": session,
                 "generation_preserved": True, "queries": [first, second, third], "owner_released": True, "foreign_owner_retained": True}))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix uvloop PTY resize regression")
+def test_unix_pty_resize_works_under_uvloop(tmp_path):
+    uvloop = pytest.importorskip("uvloop")
+    script, result = _size_probe(tmp_path)
+
+    async def scenario():
+        process = await spawn_pty([sys.executable, "-u", str(script)], cwd=tmp_path,
+            env={**os.environ, "PYTHONUTF8": "1"}, resizable=True)
+        try:
+            first = await _size(result, 1)
+            assert first["stdin_is_tty"] and first["stdout_is_tty"]
+            assert await process.resize(101, 31) is True
+            process.stdin.write(b"size\n")
+            await process.stdin.drain()
+            second = await _size(result, 2)
+            assert second == {**first, "cols": 101, "rows": 31, "query": 2}
+            assert await process.resize(132, 44) is True
+            process.stdin.write(b"size\n")
+            await process.stdin.drain()
+            third = await _size(result, 3)
+            assert third == {**first, "cols": 132, "rows": 44, "query": 3}
+            process.stdin.write(b"exit\n")
+            await process.stdin.drain()
+            await asyncio.wait_for(process.wait(), 15)
+            assert process.returncode == 0
+            assert not psutil.pid_exists(first["pid"])
+        finally:
+            assert await terminate_process_tree(process)
+
+    uvloop.run(scenario())

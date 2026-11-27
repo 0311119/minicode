@@ -1,11 +1,20 @@
 /* @vitest-environment jsdom */
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { diffPreviewKind, GitDiffMediaPreview } from "./GitDiffMediaPreview";
 import type { GitDiffContentResult } from "../../protocol/workspace-types";
 
-vi.mock("../messages/MarkdownRenderer", () => ({ MarkdownRenderer: ({ content }: { content: string }) => <article>{content}</article> }));
-afterEach(() => { cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+const rendererState = vi.hoisted(() => ({ mocked: true }));
+vi.mock("../messages/MarkdownRenderer", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../messages/MarkdownRenderer")>();
+  return {
+    ...actual,
+    MarkdownRenderer: (props: ComponentProps<typeof actual.MarkdownRenderer>) =>
+      rendererState.mocked ? <article>{props.content}</article> : <actual.MarkdownRenderer {...props} />,
+  };
+});
+afterEach(() => { rendererState.mocked = true; cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it("uses Source's actual kind gates in all five comparison scopes", () => {
   for (const source of ["branch", "commit", "uncommitted", "unstaged", "staged"] as const) {
@@ -39,4 +48,111 @@ it("uses the supplied current-path Markdown text without inventing a historical 
   render(<GitDiffMediaPreview path="README.md" kind="markdown" loading={false} status="changed" workspaceRoot="C:/owned" conversationId="original"
     results={[{ type: "success", path: "README.md", side: "new", source_kind: "disk", lines: ["current path\r\n", "text"] }]} />);
   expect(screen.getByRole("article").textContent).toBe("current path\r\ntext");
+});
+
+it("FE-DIFF-MARKDOWN-PROSE-SCOPE: scopes real Git Markdown preview with .md-prose and bundles cells.css prose rules", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const sourceRoot = resolve(process.cwd(), "src.v2");
+
+  // Cold-start entry check: MarkdownRenderer itself must import cells.css so Diff preview gets .md-prose styles before any chat turn mounts.
+  const rendererSource = readFileSync(resolve(sourceRoot, "chat/messages/MarkdownRenderer.tsx"), "utf8");
+  expect(rendererSource).toContain('import "../cells/cells.css";');
+
+  // Mount the real Markdown prose section of cells.css + DiffPanel.css without scanning unrelated chat rules in JSDOM.
+  const cellsCss = readFileSync(resolve(sourceRoot, "chat/cells/cells.css"), "utf8");
+  const proseStart = cellsCss.indexOf(".md-prose {");
+  expect(proseStart).toBeGreaterThan(-1);
+  const proseCss = cellsCss.slice(proseStart);
+  const style = document.createElement("style");
+  // Normalize :hover and strip JSDOM-slow CSS4 `:nth-child(... of ...)` rules (which stall JSDOM selector matching ~18s)
+  // while keeping all real .md-prose heading/list/table/code rules intact.
+  style.textContent = `${proseCss}\n${readFileSync(resolve(sourceRoot, "panels/DiffPanel.css"), "utf8")}`
+    .replace(/@media\s*\(hover:\s*hover\)/g, "@media not all")
+    .replace(/:hover\b/g, "[data-css-hover]")
+    .replace(/[^\n]*:nth-(?:last-)?child\([^)]*\)[^\n]*\{[^}]*\}/g, "");
+  document.head.appendChild(style);
+  try {
+    rendererState.mocked = false;
+    const fixture = [
+      "# MD_DIFF_TITLE",
+      "",
+      "## Section Heading",
+      "",
+      "Intro paragraph with `inlineCode`.",
+      "",
+      "- bullet one",
+      "- bullet two",
+      "",
+      "1. ordered one",
+      "2. ordered two",
+      "",
+      "> Quoted diff note",
+      "",
+      "| Column | Count |",
+      "| --- | ---: |",
+      "| alpha | 42 |",
+      "",
+      "```js",
+      "const diffPreview = 1;",
+      "```",
+    ].join("\n");
+
+    const view = render(
+      <GitDiffMediaPreview
+        path="README.md"
+        kind="markdown"
+        loading={false}
+        status="changed"
+        workspaceRoot="/project"
+        conversationId="conv-1"
+        results={[{ type: "success", path: "README.md", side: "new", source_kind: "disk", lines: [fixture] }]}
+      />,
+    );
+
+    const preview = view.container.querySelector(".mc-diff-version-preview");
+    expect(preview).toBeTruthy();
+    expect(preview!.classList.contains("md-prose")).toBe(true);
+
+    const h1 = preview!.querySelector("h1");
+    const h2 = preview!.querySelector("h2");
+    const ul = preview!.querySelector("ul.md-unordered-list");
+    const ol = preview!.querySelector("ol.md-ordered-list");
+    const quote = preview!.querySelector("blockquote");
+    const th = preview!.querySelector("th.md-table-header-cell");
+    const td = preview!.querySelector("td.md-table-cell");
+    const inlineCode = preview!.querySelector("p code");
+    const codeShell = preview!.querySelector(".code-block-wrapper");
+
+    expect(h1?.textContent).toBe("MD_DIFF_TITLE");
+    expect(h2?.textContent).toBe("Section Heading");
+    expect(ul).toBeTruthy();
+    expect(ol).toBeTruthy();
+    expect(quote?.textContent).toContain("Quoted diff note");
+    expect(th).toBeTruthy();
+    expect(td).toBeTruthy();
+    expect(inlineCode?.textContent).toBe("inlineCode");
+    expect(codeShell).toBeTruthy();
+
+    // Verify CSS rules scoped to .md-prose actually match the real Diff preview DOM.
+    expect(view.container.querySelectorAll(".md-prose h1")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".md-prose h2")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".md-prose .md-unordered-list")).toHaveLength(1);
+    expect(view.container.querySelectorAll(".md-prose .md-table-header-cell")).toHaveLength(2);
+    expect(proseCss).toContain(".md-prose .md-table-header-cell {\n  padding-block: calc(var(--markdown-space) * 2);\n  border-bottom: 1px solid var(--border-medium);");
+
+    const h1Style = getComputedStyle(h1!);
+    const h2Style = getComputedStyle(h2!);
+    const ulStyle = getComputedStyle(ul!);
+    const thStyle = getComputedStyle(th!);
+    expect(h1Style.fontWeight).toBe("var(--fw-semibold)");
+    expect(h2Style.fontWeight).toBe("var(--fw-semibold)");
+    expect(ulStyle.listStyleType).toBe("disc");
+    expect(thStyle.fontWeight).toBe("var(--fw-semibold)");
+    expect(thStyle.color).toBe("var(--text-primary)");
+    expect(thStyle.textAlign).toBe("start");
+    expect(thStyle.lineHeight).toBe("calc(var(--markdown-space) * 4)");
+  } finally {
+    style.remove();
+  }
 });
