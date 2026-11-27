@@ -1,4 +1,4 @@
-import { useI18n } from "../i18n";
+import { translateApp, useI18n, type TranslationKey, type TranslationValues } from "../i18n";
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type HTMLAttributes } from "react";
 import { createPortal } from "react-dom";
 import { TerminalTab, type TerminalTabSummary } from "./TerminalTab";
@@ -106,6 +106,14 @@ const portFromUrl = (url: string): number | null => {
   }
 };
 
+type TerminalNotice =
+  | { kind: "raw"; text: string }
+  | { kind: "key"; key: TranslationKey; values?: TranslationValues };
+
+const keyNotice = (key: TranslationKey, values?: TranslationValues): TerminalNotice => ({ kind: "key", key, values });
+const rawOrKeyNotice = (raw: string | undefined, fallbackKey: TranslationKey): TerminalNotice =>
+  raw ? { kind: "raw", text: raw } : { kind: "key", key: fallbackKey };
+
 export const terminalExitCodeLabel = (exitCode: unknown): string =>
   typeof exitCode === "number" && Number.isSafeInteger(exitCode)
     ? String(exitCode)
@@ -173,7 +181,11 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   visible = true, hostLocation, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
   onActivateTab, tabIdPrefix = "terminal-tab", panelId = "terminal-panel",
 }, ref) {
-  const { t: tr } = useI18n();
+  const { locale, t: tr } = useI18n();
+  const trRef = useRef(tr);
+  trRef.current = tr;
+  const prevLocaleRef = useRef(locale);
+  const fallbackIntroOnlyRef = useRef(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const tabListRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -190,7 +202,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const inputQueueRef = useRef<Record<string, string[]>>({});
   const webLineRef = useRef("");
   const mountedRef = useRef(true);
-  const refreshSessionsRef = useRef<() => Promise<void>>(async () => {});
+  const refreshSessionsRef = useRef<(options?: { preserveStatus?: boolean }) => Promise<void>>(async () => {});
   const terminalSessions = useAppStore(useShallow((s) => s.terminalSessions
     .filter((session) => session.conversationId === s.conversationId)));
   const activeTerminalSessionId = useAppStore((s) => s.activeTerminalSessionId);
@@ -208,9 +220,14 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const [autoCreating, setAutoCreating] = useState(false);
   const creatingRef = useRef(false);
   const [terminalReady, setTerminalReady] = useState(false);
-  const [statusMessage, setStatusMessage] = useState("");
+  const [statusNotice, setStatusNotice] = useState<TerminalNotice | null>(null);
+  const statusMessage = statusNotice
+    ? (statusNotice.kind === "raw" ? statusNotice.text : tr(statusNotice.key, statusNotice.values))
+    : "";
   const removalFeedback = useAppStore((s) => (s.conversationId ? s.terminalRemovalFeedbackByConversation[s.conversationId] ?? null : null));
-  const removalMessage = removalFeedback?.message ?? "";
+  const removalMessage = removalFeedback
+    ? (removalFeedback.messageKey ? tr(removalFeedback.messageKey, removalFeedback.messageValues) : removalFeedback.message)
+    : "";
   const terminatingTerminalSessions = useAppStore((s) => s.terminatingTerminalSessions);
   const autoCreateAttemptedRef = useRef(false);
   const pendingLoginCommandRef = useRef<string | null>(null);
@@ -259,7 +276,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         });
       })
       .catch((error) => {
-        setStatusMessage(`终端界面加载失败：${String(error)}`);
+        setStatusNotice(keyNotice("terminal.status.uiLoadFailed", { error: String(error) }));
       });
 
     return () => {
@@ -345,6 +362,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         if (useAppStore.getState().terminatingTerminalSessions[e.session_id]) return;
         appendOutput(e.session_id, e.data, e.start_cursor, e.end_cursor, eventOwner);
       } else if (e.type === "terminal.output" && e.output != null) {
+        fallbackIntroOnlyRef.current = false;
         appendOutput("web-fallback", `${e.output}\r\n[exit ${terminalExitCodeLabel(e.exit_code)}]\r\n$ `);
       } else if (e.type === "terminal.exit" && e.session_id) {
         if (useAppStore.getState().terminatingTerminalSessions[e.session_id]) return;
@@ -378,6 +396,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   useEffect(() => {
     autoCreateAttemptedRef.current = false;
     webLineRef.current = "";
+    fallbackIntroOnlyRef.current = false;
     delete outputBufferRef.current["web-fallback"];
     disposeTerminalView(`fallback:${conversationId || ""}`);
     // restoreWorkbenchState has already projected the target conversation's
@@ -401,10 +420,36 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   }, [activeTerminalSessionId, activeSession?.terminalMode, workingDirectory, conversationId]);
 
   useEffect(() => {
-    if (activeSession && statusMessage === "正在启动后端 Shell...") {
-      setStatusMessage("");
+    if (activeSession && statusNotice?.kind === "key" && statusNotice.key === "terminal.status.startingBackendShell") {
+      setStatusNotice(null);
     }
-  }, [activeSession, statusMessage]);
+  }, [activeSession, statusNotice]);
+
+  useEffect(() => {
+    if (prevLocaleRef.current === locale) return;
+    prevLocaleRef.current = locale;
+    if (!terminalReady || activeRef.current) return;
+    const state = useAppStore.getState();
+    const owner = state.conversationId || "";
+    const view = terminalViewsRef.current.get(`fallback:${owner}`);
+    if (!view) return;
+    if (fallbackIntroOnlyRef.current && outputBufferRef.current["web-fallback"] !== undefined && !webLineRef.current) {
+      const nextIntro = `${tr("terminal.runner.intro")}\r\n$ `;
+      outputBufferRef.current["web-fallback"] = nextIntro;
+      view.term.reset();
+      view.output = "";
+      writeViewOutput(view, nextIntro);
+      return;
+    }
+    if (outputBufferRef.current["web-fallback"] === undefined && state.conversationId && state.workingDirectory) {
+      view.term.reset();
+      view.term.writeln(
+        booting || autoCreating
+          ? tr("terminal.placeholder.starting")
+          : tr("terminal.placeholder.empty"),
+      );
+    }
+  }, [locale, terminalReady, booting, autoCreating, tr]);
 
   useEffect(() => {
     const onVisibilityFit = () => {
@@ -490,17 +535,17 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     void createSession();
   }, [visible, terminalReady, booting, autoCreating, loadedConversationId, conversationId, terminalSessions.length]);
 
-  const refreshSessions = async () => {
+  const refreshSessions = async (options?: { preserveStatus?: boolean }) => {
     const refreshEpoch = ++refreshEpochRef.current;
     const ownerConversationId = useAppStore.getState().conversationId || "";
     const isCurrent = () => isCurrentConversation(ownerConversationId) && refreshEpoch === refreshEpochRef.current;
     setBooting(true);
     setLoadedConversationId(null);
-    setStatusMessage("");
+    if (!options?.preserveStatus) setStatusNotice(null);
     try {
       if (!ownerConversationId) {
         useAppStore.getState().setTerminalSessions([]);
-        setStatusMessage("请先选择会话，再打开终端。");
+        setStatusNotice(keyNotice("terminal.status.selectConversationToOpen"));
         return;
       }
       if (isDesktop()) {
@@ -559,13 +604,13 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         );
         if (!isCurrent()) return;
         if (!commandResultSucceeded(result)) {
-          setStatusMessage(result.message || "刷新终端失败。");
+          setStatusNotice(rawOrKeyNotice(result.message, "terminal.status.refreshFailed"));
           return;
         }
       }
       setLoadedConversationId(ownerConversationId);
     } catch (error) {
-      if (isCurrent()) setStatusMessage(`刷新终端失败：${String(error)}`);
+      if (isCurrent()) setStatusNotice(keyNotice("terminal.status.refreshFailedWithError", { error: String(error) }));
     } finally {
       if (mountedRef.current && refreshEpoch === refreshEpochRef.current) setBooting(false);
     }
@@ -576,27 +621,28 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     if (creatingRef.current) return;
     const ownerConversationId = useAppStore.getState().conversationId || "";
     if (!ownerConversationId) {
-      setStatusMessage("请先选择会话，再打开终端。");
+      setStatusNotice(keyNotice("terminal.status.selectConversationToOpen"));
       return;
     }
     const cwd = useAppStore.getState().workingDirectory;
     if (!cwd) {
-      setStatusMessage("请先打开工作区，再启动终端或运行命令。");
+      setStatusNotice(keyNotice("terminal.status.openWorkspaceFirst"));
       return;
     }
     const isCurrent = () => isCurrentConversation(ownerConversationId)
       && useAppStore.getState().workingDirectory === cwd;
     creatingRef.current = true;
     setAutoCreating(true);
-    setStatusMessage("");
+    setStatusNotice(null);
     try {
       if (isDesktop()) {
         const session = await ptySpawn(cwd, ownerConversationId);
         if (!session) {
           if (!isCurrent()) return;
-          setStatusMessage("命令运行器已就绪。输入命令后按 Enter。");
+          setStatusNotice(keyNotice("terminal.status.runnerReady"));
           if (!outputBufferRef.current["web-fallback"]) {
-            outputBufferRef.current["web-fallback"] = "命令运行器。命令在当前工作区运行，不支持交互式操作。\r\n$ ";
+            outputBufferRef.current["web-fallback"] = `${trRef.current("terminal.runner.intro")}\r\n$ `;
+            fallbackIntroOnlyRef.current = true;
           }
           useAppStore.getState().setActiveTerminalSession(null);
           redrawActiveSession();
@@ -637,12 +683,13 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         );
         if (!isCurrent()) return;
         if (commandResultSucceeded(result)) {
-          setStatusMessage("正在启动后端 Shell...");
+          setStatusNotice(keyNotice("terminal.status.startingBackendShell"));
         } else {
-          setStatusMessage(result.message || "命令运行器已就绪。输入命令后按 Enter。");
+          setStatusNotice(rawOrKeyNotice(result.message, "terminal.status.runnerReady"));
           useAppStore.getState().setActiveTerminalSession(null);
           if (!outputBufferRef.current["web-fallback"]) {
-            outputBufferRef.current["web-fallback"] = "命令运行器。命令在当前工作区运行，不支持交互式操作。\r\n$ ";
+            outputBufferRef.current["web-fallback"] = `${trRef.current("terminal.runner.intro")}\r\n$ `;
+            fallbackIntroOnlyRef.current = true;
           }
           redrawActiveSession();
         }
@@ -653,7 +700,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       }
     } catch (error) {
       if (!isCurrent()) return;
-      setStatusMessage(`启动终端失败：${String(error)}`);
+      setStatusNotice(keyNotice("terminal.status.startFailedWithError", { error: String(error) }));
       useAppStore.getState().setActiveTerminalSession(null);
       redrawActiveSession();
     } finally {
@@ -666,12 +713,13 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const storeState = useAppStore.getState();
     if (storeState.terminatingTerminalSessions[sessionId]) return false;
     const owner = storeState.conversationId || "";
+    const translateLive = () => (mountedRef.current ? trRef.current : translateApp);
     storeState.setTerminalRemovalFeedback(owner, null);
     if (isDesktop()) {
       const session = storeState.terminalSessions.find((item) => item.id === sessionId);
       if (!session?.conversationId) return false;
       storeState.markTerminalSessionTerminating(sessionId, session.conversationId);
-      setStatusMessage("");
+      setStatusNotice(null);
       // Remove the tab immediately on the UI thread; keep xterm disposal and
       // backend mirror cleanup pending until the background process-group kill settles.
       if (useAppStore.getState().conversationId === owner) {
@@ -687,7 +735,8 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           if (!removed) {
             currentStore.restoreFailedTerminalSession(session.conversationId, session, {
               sessionId,
-              message: tr("未能确认终端已删除，请重试。"),
+              message: translateLive()("未能确认终端已删除，请重试。"),
+              messageKey: "未能确认终端已删除，请重试。",
               hostLocation,
             });
             if (mountedRef.current && useAppStore.getState().conversationId === session.conversationId) {
@@ -702,9 +751,12 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         } catch (error) {
           const currentStore = useAppStore.getState();
           currentStore.releaseTerminalSessionTerminating(sessionId);
+          const values = { error: String(error) };
           currentStore.restoreFailedTerminalSession(session.conversationId, session, {
             sessionId,
-            message: `停止终端失败：${String(error)}`,
+            message: translateLive()("terminal.status.stopFailedWithError", values),
+            messageKey: "terminal.status.stopFailedWithError",
+            messageValues: values,
             hostLocation,
           });
         }
@@ -726,18 +778,28 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           "terminal.kill",
         );
         if (!commandResultSucceeded(result)) {
-          useAppStore.getState().setTerminalRemovalFeedback(owner, {
-            sessionId,
-            message: result.message || "停止终端失败。",
-            hostLocation,
-          });
+          useAppStore.getState().setTerminalRemovalFeedback(owner, result.message
+            ? {
+              sessionId,
+              message: result.message,
+              hostLocation,
+            }
+            : {
+              sessionId,
+              message: translateLive()("terminal.status.stopFailed"),
+              messageKey: "terminal.status.stopFailed",
+              hostLocation,
+            });
           return false;
         }
         return true;
       } catch (error) {
+        const values = { error: String(error) };
         useAppStore.getState().setTerminalRemovalFeedback(owner, {
           sessionId,
-          message: `停止终端失败：${String(error)}`,
+          message: translateLive()("terminal.status.stopFailedWithError", values),
+          messageKey: "terminal.status.stopFailedWithError",
+          messageValues: values,
           hostLocation,
         });
         return false;
@@ -752,7 +814,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const session = state.terminalSessions.find((item) => item.id === sessionId);
     if (!session?.conversationId) return;
     const owner = session.conversationId;
-    setStatusMessage("");
+    setStatusNotice(null);
     try {
       if (!isDesktop()) {
         const result = await sendClientCommandAwaitResult(
@@ -765,7 +827,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           "terminal.restart",
         );
         if (!commandResultSucceeded(result)) {
-          if (isCurrentConversation(owner)) setStatusMessage(result.message || "重新启动终端失败。");
+          if (isCurrentConversation(owner)) setStatusNotice(rawOrKeyNotice(result.message, "terminal.status.restartFailed"));
           return;
         }
         delete outputBufferRef.current[sessionId];
@@ -775,7 +837,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       }
       const replacement = await ptyRestart(sessionId, owner);
       if (!replacement) {
-        if (isCurrentConversation(owner)) setStatusMessage("重新启动终端失败。请新建终端后继续。");
+        if (isCurrentConversation(owner)) setStatusNotice(keyNotice("terminal.status.restartFailedCreateNew"));
         return;
       }
       delete outputBufferRef.current[sessionId];
@@ -798,7 +860,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       store.upsertTerminalSession(terminalSession);
       store.setActiveTerminalSession(terminalSession.id);
     } catch (error) {
-      if (isCurrentConversation(owner)) setStatusMessage(`重新启动终端失败：${String(error)}`);
+      if (isCurrentConversation(owner)) setStatusNotice(keyNotice("terminal.status.restartFailedWithError", { error: String(error) }));
     }
   };
 
@@ -830,7 +892,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       if (missingOutput) {
         view.term.reset();
         view.output = "";
-        view.term.writeln("[断开期间的部分输出未保留]");
+        view.term.writeln(trRef.current("terminal.output.gapNotice"));
       }
       writeViewOutput(view, appendedData, endCursor);
     }
@@ -850,13 +912,14 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const runWebFallbackCommand = (command: string) => {
     const state = useAppStore.getState();
     if (!state.conversationId) {
-      setStatusMessage("请先选择会话，再运行命令。");
+      setStatusNotice(keyNotice("terminal.status.selectConversationToRun"));
       return;
     }
     if (!state.workingDirectory) {
-      setStatusMessage("请先打开工作区，再启动终端或运行命令。");
+      setStatusNotice(keyNotice("terminal.status.openWorkspaceFirst"));
       return;
     }
+    fallbackIntroOnlyRef.current = false;
     const trimmed = command.trim();
     if (!trimmed) {
       appendOutput("web-fallback", "\r\n$ ");
@@ -877,12 +940,14 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     if (!term) return;
     for (const char of input) {
       if (char === "\r" || char === "\n") {
+        fallbackIntroOnlyRef.current = false;
         const command = webLineRef.current;
         webLineRef.current = "";
         runWebFallbackCommand(command);
         continue;
       }
       if (char === "\u007f" || char === "\b") {
+        fallbackIntroOnlyRef.current = false;
         if (webLineRef.current.length > 0) {
           webLineRef.current = webLineRef.current.slice(0, -1);
           term.write("\b \b");
@@ -890,6 +955,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         continue;
       }
       if (char >= " ") {
+        fallbackIntroOnlyRef.current = false;
         webLineRef.current += char;
         term.write(char);
       }
@@ -928,7 +994,8 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         return;
       }
       const skipped = startCursor > view.cursor;
-      writeViewOutput(view, `${skipped ? "\r\n[断开期间的部分输出未保留]\r\n" : ""}${output.slice(Math.max(0, view.cursor - startCursor))}`, endCursor);
+      const gapPrefix = skipped ? `\r\n${trRef.current("terminal.output.gapNotice")}\r\n` : "";
+      writeViewOutput(view, `${gapPrefix}${output.slice(Math.max(0, view.cursor - startCursor))}`, endCursor);
     } else if (output.startsWith(view.output)) {
       writeViewOutput(view, output.slice(view.output.length), endCursor);
     }
@@ -995,7 +1062,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
               if (!isCurrentConversation(owner)) return;
               if (text.length > 0) term.paste(text);
             }).catch((error) => {
-              if (isCurrentConversation(owner)) setStatusMessage(`粘贴终端文本失败：${String(error)}`);
+              if (isCurrentConversation(owner)) {
+                setStatusNotice(keyNotice("terminal.status.pasteFailedWithError", { error: String(error) }));
+              }
             });
             return false;
           }
@@ -1033,7 +1102,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         view.term.reset();
       } else {
         view.term.reset();
-        view.term.writeln(statusMessage || (booting || autoCreating ? "正在启动终端..." : "暂无终端会话，点击 + 新建。"));
+        view.term.writeln(statusMessage || trRef.current(booting || autoCreating ? "terminal.placeholder.starting" : "terminal.placeholder.empty"));
       }
       view.hydrated = true;
       return;
@@ -1094,16 +1163,18 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const writeToSession = (sessionId: string, data: string) => {
     const session = useAppStore.getState().terminalSessions.find((item) => item.id === sessionId);
     if (!session || session.status === "exited") {
-      setStatusMessage("终端会话已停止，请重新启动或新建终端。");
+      setStatusNotice(keyNotice("terminal.status.sessionStopped"));
       return;
     }
     if (isDesktop()) {
       void Promise.resolve(ptyWrite(sessionId, data, session.conversationId)).then((written) => {
         if (written === false && isCurrentConversation(session.conversationId)) {
-          setStatusMessage("终端输入未写入，请刷新终端列表。");
+          setStatusNotice(keyNotice("terminal.status.inputNotWritten"));
         }
       }).catch((error) => {
-        if (isCurrentConversation(session.conversationId)) setStatusMessage(`终端输入失败：${String(error)}`);
+        if (isCurrentConversation(session.conversationId)) {
+          setStatusNotice(keyNotice("terminal.status.inputFailedWithError", { error: String(error) }));
+        }
       });
     }
     else sendClientCommand({
@@ -1124,7 +1195,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       const session = useAppStore.getState().terminalSessions.find((item) => item.id === sessionId);
       if (session?.conversationId) {
         void Promise.resolve(ptyResize(sessionId, cols, rows, session.conversationId)).catch((error) => {
-          if (isCurrentConversation(session.conversationId)) setStatusMessage(`终端尺寸更新失败：${String(error)}`);
+          if (isCurrentConversation(session.conversationId)) {
+            setStatusNotice(keyNotice("terminal.status.resizeFailedWithError", { error: String(error) }));
+          }
         });
       }
     } else {
@@ -1147,7 +1220,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     try {
       await navigator.clipboard.writeText(text);
     } catch (error) {
-      if (isCurrentConversation(owner)) setStatusMessage(`复制终端文本失败：${String(error)}`);
+      if (isCurrentConversation(owner)) {
+        setStatusNotice(keyNotice("terminal.status.copyFailedWithError", { error: String(error) }));
+      }
     }
   };
 
@@ -1157,6 +1232,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const session = state.terminalSessions.find((item) => item.id === sessionId);
     if (!sessionId || !session) {
       webLineRef.current = "";
+      fallbackIntroOnlyRef.current = false;
       termRef.current?.clear();
       if (outputBufferRef.current["web-fallback"] !== undefined) {
         outputBufferRef.current["web-fallback"] = "$ ";
@@ -1168,15 +1244,15 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       return;
     }
 
-    setStatusMessage("");
+    setStatusNotice(null);
     try {
       let clearCursor: number;
       if (isDesktop()) {
         const result = await ptyClear(session.id, session.conversationId);
         if (!result.cleared) {
           if (isCurrentConversation(session.conversationId)) {
-            setStatusMessage("无法清空终端，因为该会话已不属于当前对话。");
-            await refreshSessionsRef.current();
+            setStatusNotice(keyNotice("terminal.status.clearNotOwned"));
+            await refreshSessionsRef.current({ preserveStatus: true });
           }
           return;
         }
@@ -1203,7 +1279,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           "terminal.clear",
         );
         if (!commandResultSucceeded(result)) {
-          if (isCurrentConversation(session.conversationId)) setStatusMessage(result.message || "清空终端失败。");
+          if (isCurrentConversation(session.conversationId)) {
+            setStatusNotice(rawOrKeyNotice(result.message, "terminal.status.clearFailed"));
+          }
           return;
         }
         clearCursor = result.data?.output_cursor as number;
@@ -1249,7 +1327,9 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         if (visibleRef.current) termRef.current?.focus?.();
       }
     } catch (error) {
-      if (isCurrentConversation(session.conversationId)) setStatusMessage(`清空终端失败：${String(error)}`);
+      if (isCurrentConversation(session.conversationId)) {
+        setStatusNotice(keyNotice("terminal.status.clearFailedWithError", { error: String(error) }));
+      }
     }
   };
 
@@ -1265,7 +1345,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     return true;
   };
 
-  useImperativeHandle(ref, () => ({ create: createSession, close: closeSession, refresh: refreshSessions, clear: clearActiveTerminal }));
+  useImperativeHandle(ref, () => ({ create: createSession, close: closeSession, refresh: () => refreshSessions(), clear: clearActiveTerminal }));
 
   useEffect(() => {
     onTabsChanged?.(terminalSessions.map((session, index) => ({

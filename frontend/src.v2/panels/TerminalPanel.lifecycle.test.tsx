@@ -8,6 +8,7 @@ import { useAppStore } from "../stores";
 import { BottomDock } from "../shell/BottomDock";
 import { SidebarRight } from "../shell/SidebarRight";
 import { TerminalPanel, type TerminalPanelHandle } from "./TerminalPanel";
+import { LanguageProvider } from "../i18n";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { emptyAppearanceColors, applyAppearanceColors } from "../lib/appearance-colors";
 import { defaultThemePreferences, emptyAppearanceThemes } from "../lib/appearance-themes";
@@ -171,6 +172,9 @@ describe("terminal lifecycle", () => {
 
   afterEach(() => {
     cleanup();
+    render(<LanguageProvider locale="zh-CN"><span /></LanguageProvider>);
+    cleanup();
+    document.documentElement.lang = "";
     if (clipboardDescriptor) Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
     else Reflect.deleteProperty(navigator, "clipboard");
     removeThemeTokens();
@@ -1228,6 +1232,205 @@ describe("terminal lifecycle", () => {
     expect(useAppStore.getState().terminalSessions.map((item) => item.id)).toEqual(["term-fresh"]);
     expect(useAppStore.getState().activeTerminalSessionId).toBe("term-fresh");
     expect(mocks.instances.find((item) => item.host?.dataset.terminalSession === "term-fresh")?.disposed).toBe(false);
+    view.unmount();
+  });
+
+  it("localizes no-conversation and missing-workspace status guidance without spawning or altering owner draft", async () => {
+    useAppStore.setState({ conversationId: null, workingDirectory: "", draft: "keep-terminal-draft" });
+    const view = render(<LanguageProvider locale="en-US"><TerminalPanel visible={false} /></LanguageProvider>);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Select a conversation before opening a terminal."));
+    expect(screen.getByRole("button", { name: "New terminal" })).toBeTruthy();
+    expect(mocks.list).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    view.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel visible={false} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toBe("请先选择会话，再打开终端。");
+    expect(screen.getByRole("button", { name: "新建终端" })).toBeTruthy();
+    expect(mocks.list).not.toHaveBeenCalled();
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    expect(useAppStore.getState().draft).toBe("keep-terminal-draft");
+
+    view.unmount();
+    useAppStore.setState({ conversationId: "conv-a", workingDirectory: "" });
+    const workspaceView = render(<LanguageProvider locale="en-US"><TerminalPanel /></LanguageProvider>);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Open a workspace before starting a terminal or running commands."));
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    workspaceView.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toBe("请先打开工作区，再启动终端或运行命令。");
+    workspaceView.unmount();
+  });
+
+  it("localizes inventory and startup failure prefixes live while preserving raw backend errors and API call counts", async () => {
+    useAppStore.setState({ draft: "keep-error-draft" });
+    mocks.list.mockRejectedValueOnce(new Error("Original owned PTY inventory error")).mockResolvedValue([]);
+    const listView = render(<LanguageProvider locale="en-US"><TerminalPanel visible={false} /></LanguageProvider>);
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain("Failed to refresh terminals: Error: Original owned PTY inventory error");
+    });
+
+    listView.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel visible={false} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toContain("刷新终端失败：Error: Original owned PTY inventory error");
+    expect(mocks.list).toHaveBeenCalledTimes(1);
+    expect(mocks.spawn).not.toHaveBeenCalled();
+
+    listView.rerender(<LanguageProvider locale="en-US"><TerminalPanel visible={false} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toContain("Failed to refresh terminals: Error: Original owned PTY inventory error");
+
+    fireEvent.click(screen.getByRole("button", { name: "Refresh terminals" }));
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+    expect(mocks.spawn).not.toHaveBeenCalled();
+    listView.unmount();
+
+    mocks.list.mockResolvedValue([]);
+    mocks.spawn.mockRejectedValueOnce(new Error("Original owned PTY startup error"));
+    const spawnView = render(<LanguageProvider locale="en-US"><TerminalPanel visible={false} /></LanguageProvider>);
+    await waitFor(() => expect(mocks.list).toHaveBeenCalledTimes(3));
+    fireEvent.click(screen.getByRole("button", { name: "New terminal" }));
+    await waitFor(() => {
+      expect(screen.getByRole("status").textContent).toContain("Failed to start terminal: Error: Original owned PTY startup error");
+    });
+    const spawnCalls = mocks.spawn.mock.calls.length;
+    spawnView.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel visible={false} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toContain("启动终端失败：Error: Original owned PTY startup error");
+    spawnView.rerender(<LanguageProvider locale="en-US"><TerminalPanel visible={false} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toContain("Failed to start terminal: Error: Original owned PTY startup error");
+    expect(mocks.list).toHaveBeenCalledTimes(3);
+    expect(mocks.spawn).toHaveBeenCalledTimes(spawnCalls);
+    expect(useAppStore.getState().draft).toBe("keep-error-draft");
+  });
+
+  it("localizes fallback runner status and banner live without refetches and preserves typed input once user types", async () => {
+    mocks.spawn.mockResolvedValueOnce(null);
+    useAppStore.setState({ draft: "runner-draft" });
+    const view = render(<LanguageProvider locale="en-US"><TerminalPanel /></LanguageProvider>);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Command runner is ready. Type a command and press Enter."));
+    await waitFor(() => expect(mocks.instances.some((term) => term.content.includes("Command runner. Commands run in the current workspace and do not support interactive input."))).toBe(true));
+
+    const listCalls = mocks.list.mock.calls.length;
+    const spawnCalls = mocks.spawn.mock.calls.length;
+    const fallback = mocks.instances.find((term) => term.host?.dataset.terminalSession === "fallback:conv-a")!;
+
+    view.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toBe("命令运行器已就绪。输入命令后按 Enter。");
+    expect(screen.getByRole("button", { name: "新建终端" })).toBeTruthy();
+    expect(fallback.content).toContain("命令运行器。命令在当前工作区运行，不支持交互式操作。");
+
+    view.rerender(<LanguageProvider locale="en-US"><TerminalPanel /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toBe("Command runner is ready. Type a command and press Enter.");
+    expect(fallback.content).toContain("Command runner. Commands run in the current workspace and do not support interactive input.");
+    expect(mocks.list).toHaveBeenCalledTimes(listCalls);
+    expect(mocks.spawn).toHaveBeenCalledTimes(spawnCalls);
+
+    act(() => mocks.input!("echo typed-draft"));
+    view.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel /></LanguageProvider>);
+    expect(fallback.content).toContain("echo typed-draft");
+    expect(useAppStore.getState().draft).toBe("runner-draft");
+  });
+
+  it("localizes kill, restart, input, clipboard, clear, and gap notices for real PTY sessions without recreating or resetting them", async () => {
+    mocks.platform = "win32";
+    let reportedAlive = true;
+    mocks.list.mockImplementation(async () => [pty("conv-a", "term-a", reportedAlive)]);
+    mocks.snapshot.mockImplementation(async () => pty("conv-a", "term-a", reportedAlive));
+    mocks.ackExit.mockResolvedValueOnce(false);
+    mocks.kill.mockRejectedValueOnce(new Error("Kill channel error"));
+    mocks.restart.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("Restart timeout"));
+    mocks.write.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error("Write EPIPE"));
+    mocks.clipboardWrite.mockRejectedValueOnce(new Error("Clipboard copy denied"));
+    mocks.clipboardRead.mockRejectedValueOnce(new Error("Clipboard paste denied"));
+    mocks.clearPty.mockResolvedValueOnce({ cleared: false, outputCursor: 20 }).mockRejectedValueOnce(new Error("Clear transport error"));
+
+    const terminalRef = createRef<TerminalPanelHandle>();
+    useAppStore.setState({ draft: "real-pty-draft" });
+    const view = render(<LanguageProvider locale="en-US"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+    const term = await terminalFor("term-a");
+    act(() => mocks.output!({ sessionId: "term-a", conversationId: "conv-a", data: "KEEP_REAL_OUTPUT\r\n", startCursor: 20, endCursor: 38 }));
+    term.buffer.active.viewportY = 42;
+    const savedSelection = { start: { x: 1, y: 0 }, end: { x: 7, y: 0 } };
+    term.selection = savedSelection;
+    term.selectionText = "KEEP_RE";
+
+    // Gap notice in en-US and live state preservation across locale toggle
+    act(() => mocks.output!({ sessionId: "term-a", conversationId: "conv-a", data: "AFTER_GAP", startCursor: 50, endCursor: 59 }));
+    expect(term.content).toContain("[Some output was not retained while disconnected]");
+    expect(term.content).toContain("AFTER_GAP");
+
+    const resetCountBeforeToggle = mocks.resetScreen.mock.calls.length;
+    const listCountBeforeToggle = mocks.list.mock.calls.length;
+    view.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+    expect(term.disposed).toBe(false);
+    expect(mocks.resetScreen).toHaveBeenCalledTimes(resetCountBeforeToggle);
+    expect(mocks.list).toHaveBeenCalledTimes(listCountBeforeToggle);
+    expect(useAppStore.getState().draft).toBe("real-pty-draft");
+    expect(useAppStore.getState().conversationId).toBe("conv-a");
+
+    // Gap notice in zh-CN on new cursor skip
+    act(() => mocks.output!({ sessionId: "term-a", conversationId: "conv-a", data: "ZH_GAP", startCursor: 80, endCursor: 86 }));
+    expect(term.content).toContain("[断开期间的部分输出未保留]");
+
+    view.rerender(<LanguageProvider locale="en-US"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+
+    // Write false / write throw
+    act(() => term.input!("one"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Terminal input was not written. Refresh the terminal list."));
+    act(() => term.input!("two"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Terminal input failed: Error: Write EPIPE"));
+
+    // Clipboard copy / paste failure
+    term.selection = savedSelection;
+    term.selectionText = "selected";
+    terminalKey(term, { key: "c", ctrlKey: true });
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Failed to copy terminal text: Error: Clipboard copy denied"));
+    terminalKey(term, { key: "v", ctrlKey: true });
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Failed to paste terminal text: Error: Clipboard paste denied"));
+
+    // Clear unowned / clear throw
+    await act(async () => terminalRef.current!.clear());
+    await waitFor(() => expect(screen.getByRole("status").textContent).toBe("Cannot clear terminal because this session no longer belongs to the current conversation."));
+    await act(async () => terminalRef.current!.clear());
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Failed to clear terminal: Error: Clear transport error"));
+
+    // Restart null / throw + exited input warning
+    await act(async () => useAppStore.getState().upsertTerminalSession({ ...pty("conv-a", "term-a", false), id: "term-a", status: "exited" }));
+    act(() => term.input!("when-exited"));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Terminal session has stopped. Restart or create a new terminal."));
+    fireEvent.click(screen.getByRole("button", { name: "Restart terminal" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Failed to restart terminal. Create a new terminal to continue."));
+    fireEvent.click(screen.getByRole("button", { name: "Restart terminal" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Failed to restart terminal: Error: Restart timeout"));
+
+    // Live switch back to zh-CN updates active restart error without resetting PTY or calling APIs
+    const callsSnapshot = {
+      list: mocks.list.mock.calls.length,
+      spawn: mocks.spawn.mock.calls.length,
+      kill: mocks.kill.mock.calls.length,
+      restart: mocks.restart.mock.calls.length,
+    };
+    view.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toContain("重新启动终端失败：Error: Restart timeout");
+    expect(mocks.list).toHaveBeenCalledTimes(callsSnapshot.list);
+    expect(mocks.spawn).toHaveBeenCalledTimes(callsSnapshot.spawn);
+    expect(mocks.kill).toHaveBeenCalledTimes(callsSnapshot.kill);
+    expect(mocks.restart).toHaveBeenCalledTimes(callsSnapshot.restart);
+    expect(term.disposed).toBe(false);
+
+    // Kill unconfirmed / throw in en-US and live switch
+    view.rerender(<LanguageProvider locale="en-US"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+    fireEvent.click(screen.getByRole("button", { name: "Delete terminal conv-a" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Terminal removal could not be confirmed. Try again."));
+    view.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toContain("未能确认终端已删除，请重试。");
+
+    view.rerender(<LanguageProvider locale="en-US"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+    reportedAlive = true;
+    await act(async () => useAppStore.getState().upsertTerminalSession({ ...pty("conv-a", "term-a", true), id: "term-a", status: "running" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete terminal conv-a" }));
+    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("Failed to stop terminal: Error: Kill channel error"));
+    view.rerender(<LanguageProvider locale="zh-CN"><TerminalPanel ref={terminalRef} /></LanguageProvider>);
+    expect(screen.getByRole("status").textContent).toContain("停止终端失败：Error: Kill channel error");
+    expect(useAppStore.getState().draft).toBe("real-pty-draft");
+    expect(term.disposed).toBe(false);
     view.unmount();
   });
 });

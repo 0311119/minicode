@@ -14,6 +14,7 @@ import type { AppearanceColorRole, AppearanceColors, AppearanceVariant } from ".
 import type { AppearanceThemes, AppearanceThemeSelection } from "../lib/appearance-themes";
 import type { CodeThemeId } from "../lib/code-themes";
 import type { CodeThemeAppearance } from "../lib/theme-sharing";
+import type { TranslationKey, TranslationValues } from "../i18n";
 import type {
   PreviewLaunchConfigInfo,
   PreviewLaunchProcessInfo,
@@ -684,6 +685,8 @@ export interface TerminalSessionInfo {
 export interface TerminalRemovalFeedback {
   sessionId: string;
   message: string;
+  messageKey?: TranslationKey;
+  messageValues?: TranslationValues;
   hostLocation?: "bottom" | "right";
 }
 

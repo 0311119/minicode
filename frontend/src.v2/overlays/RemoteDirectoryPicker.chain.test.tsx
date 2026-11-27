@@ -212,4 +212,83 @@ describe("RemoteDirectoryPicker IME composition guard", () => {
     expect(trust).toHaveBeenCalledExactlyOnceWith(unicodeDraft);
     trigger.remove();
   });
+
+  it.each([
+    ["zh-CN", "linux", "/audit", "/audit/中文", "已选文件夹路径", "使用文件夹"],
+    ["en-US", "linux", "/audit", "/audit/中文", "Selected folder path", "Use folder"],
+    ["zh-CN", "win32", "C:\\audit", "C:\\audit\\中文", "已选文件夹路径", "使用文件夹"],
+    ["en-US", "win32", "C:\\audit", "C:\\audit\\中文", "Selected folder path", "Use folder"],
+  ] as const)("does not navigate or accept active suggestions on keyCode 229 or isComposing arrows/Enter in %s (%s)", async (
+    locale,
+    platform,
+    parentDir,
+    draftPath,
+    inputLabel,
+    confirmLabel,
+  ) => {
+    const firstSuggestion = platform === "win32" ? `${parentDir}\\中文候选项目` : `${parentDir}/中文候选项目`;
+    const secondSuggestion = platform === "win32" ? `${parentDir}\\中文次选项目` : `${parentDir}/中文次选项目`;
+    const entries = [folder(firstSuggestion, "中文候选项目"), folder(secondSuggestion, "中文次选项目")];
+    const list = vi.fn().mockImplementation(async (path: string | null) => ({
+      directoryPath: path ?? parentDir,
+      parentPath: null,
+      entries: path === parentDir || !path ? entries : [],
+    }));
+    const onResult = vi.fn();
+
+    render(
+      <LanguageProvider locale={locale}>
+        <RemoteDirectoryPicker platform={platform} initialDirectoryPath={parentDir} listDirectory={list} onResult={onResult} />
+      </LanguageProvider>,
+    );
+
+    const input = await screen.findByRole("combobox", { name: inputLabel }) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: draftPath } });
+    const firstOption = await screen.findByRole("option", { name: "中文候选项目" });
+    const secondOption = await screen.findByRole("option", { name: "中文次选项目" });
+    input.focus();
+
+    // Before any suggestion is active, composing arrows must not select one.
+    for (const flags of [{ keyCode: 229, isComposing: false }, { isComposing: true }]) {
+      expect(fireEvent.keyDown(input, { key: "ArrowDown", ...flags })).toBe(true);
+      expect(input.getAttribute("aria-activedescendant")).toBeNull();
+      expect(fireEvent.keyDown(input, { key: "ArrowUp", ...flags })).toBe(true);
+      expect(input.getAttribute("aria-activedescendant")).toBeNull();
+    }
+
+    // Activate the first suggestion with a normal ArrowDown.
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    const firstOptionId = firstOption.getAttribute("id");
+    expect(firstOptionId).toBeTruthy();
+    expect(input.getAttribute("aria-activedescendant")).toBe(firstOptionId);
+    expect(input.value).toBe(draftPath);
+    expect(firstOption.getAttribute("aria-selected")).toBe("false");
+
+    // Once active suggestion exists, keyCode 229 / isComposing ArrowDown, ArrowUp, Enter must preserve everything.
+    for (const flags of [{ keyCode: 229, isComposing: false }, { isComposing: true }]) {
+      for (const key of ["ArrowDown", "ArrowUp", "Enter"] as const) {
+        expect(fireEvent.keyDown(input, { key, ...flags })).toBe(true);
+        expect(input.value).toBe(draftPath);
+        expect(input.getAttribute("aria-activedescendant")).toBe(firstOptionId);
+        expect(firstOption.getAttribute("aria-selected")).toBe("false");
+        expect(secondOption.getAttribute("aria-selected")).toBe("false");
+        expect(document.activeElement).toBe(input);
+        expect(onResult).not.toHaveBeenCalled();
+      }
+    }
+
+    // Plain navigation and Enter work after composition ends; explicit confirm submits selected path.
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input.getAttribute("aria-activedescendant")).toBe(secondOption.getAttribute("id"));
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input.getAttribute("aria-activedescendant")).toBe(firstOptionId);
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(input.value).toBe(firstSuggestion));
+    expect(firstOption.getAttribute("aria-selected")).toBe("true");
+    expect(onResult).not.toHaveBeenCalled();
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: confirmLabel })); });
+    expect(onResult).toHaveBeenCalledExactlyOnceWith(firstSuggestion);
+  });
 });
