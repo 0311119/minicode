@@ -337,6 +337,7 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
             ? (event.shiftKey ? buttons.length - 1 : 0)
             : (current + delta + buttons.length) % buttons.length;
           buttons[next].focus();
+          buttons[next].scrollIntoView?.({ block: "nearest" });
         }
       }
       return;
@@ -375,7 +376,13 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
           : button.textContent || button.getAttribute("aria-label") || "";
         return label.toLocaleLowerCase().startsWith(query);
       });
-      if (match) { clearDisplacementShield(); event.preventDefault(); event.stopPropagation(); match.focus(); }
+      if (match) {
+        clearDisplacementShield();
+        event.preventDefault();
+        event.stopPropagation();
+        match.focus();
+        match.scrollIntoView?.({ block: "nearest" });
+      }
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -387,6 +394,7 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
       : current < 0 ? (event.key === "ArrowDown" ? 0 : buttons.length - 1)
       : Math.max(0, Math.min(buttons.length - 1, current + (event.key === "ArrowDown" ? 1 : -1)));
     buttons[next]?.focus();
+    buttons[next]?.scrollIntoView?.({ block: "nearest" });
   };
 
   // Adjust position to stay within viewport
@@ -430,11 +438,23 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
   }, [position, anchor, trigger, side, align, alignOffset, surfaces, alignToParentBottom]);
 
   // Focus the menu so keyboard events work
+  const initialFocusApplied = useRef(false);
   useEffect(() => {
     const surface = ref.current!;
-    if (focusFirst && (document.activeElement === surface || !surface.contains(document.activeElement))) {
-      (interactiveButtons(surface)[0] ?? surface).focus({ preventScroll: true });
-    } else if (!anchor && !focusFirst) surface.focus({ preventScroll: true });
+    if (focusFirst) {
+      if (initialFocusApplied.current) return;
+      const firstButton = interactiveButtons(surface)[0];
+      if (firstButton) {
+        initialFocusApplied.current = true;
+        if (document.activeElement === surface || !surface.contains(document.activeElement)) {
+          firstButton.focus({ preventScroll: true });
+        }
+      } else if (document.activeElement === surface || !surface.contains(document.activeElement)) {
+        surface.focus({ preventScroll: true });
+      }
+    } else if (!anchor) {
+      surface.focus({ preventScroll: true });
+    }
   }, [anchor, focusFirst, loopTab, focusFirst ? items : null]);
 
   return <>

@@ -5,6 +5,7 @@ import { useAppStore } from "../stores";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { showConfirm } from "./DialogService";
 import { isImeComposingEvent } from "../hooks/useFocusTrap";
+import { ContextMenu } from "../components/ContextMenu";
 import { SelectMenu } from "../components/SelectMenu";
 import { Tip } from "../components/Tooltip";
 import { pushToast } from "./ToastContainer";
@@ -70,11 +71,10 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
   const [repositoriesExpanded, setRepositoriesExpanded] = useState(false);
   const repositoryListId = useId();
   const inventorySectionId = useId();
+  const chatMenuId = useId();
   const [trees, setTrees] = useState<ManagedWorktree[]>([]);
   const [collapsedRepoGroups, setCollapsedRepoGroups] = useState<Set<string>>(() => new Set());
-  const [openChatMenuPath, setOpenChatMenuPath] = useState<string | null>(null);
-  const chatMenuRootRef = useRef<HTMLDivElement | null>(null);
-  const chatMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [chatMenu, setChatMenu] = useState<{ path: string; anchor: HTMLButtonElement; position: { x: number; y: number } } | null>(null);
   const [root, setRoot] = useState<string | null>(null);
   const [count, setCount] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -91,7 +91,7 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
   useEffect(() => {
     setRemoving(false);
     setConfirmingAutoCleanupDisable(false);
-    setOpenChatMenuPath(null);
+    setChatMenu(null);
     pendingFocusRef.current = null;
     return () => {
       removalOperation.current = undefined;
@@ -99,33 +99,12 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     };
   }, [active]);
   useEffect(() => {
-    if (!openChatMenuPath) return;
-    const closeMenu = (restoreTriggerFocus: boolean) => {
-      const trigger = chatMenuTriggerRef.current;
-      setOpenChatMenuPath(null);
-      if (restoreTriggerFocus && trigger?.isConnected) {
-        queueMicrotask(() => {
-          if (trigger.isConnected) trigger.focus({ preventScroll: true });
-        });
-      }
-    };
-    const handlePointerDown = (event: PointerEvent) => {
-      if (chatMenuRootRef.current?.contains(event.target as Node)) return;
-      closeMenu(false);
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      closeMenu(true);
-    };
-    document.addEventListener("pointerdown", handlePointerDown);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [openChatMenuPath]);
+    if (!chatMenu) return;
+    const match = trees.find(item => item.path === chatMenu.path);
+    if (!match || match.conversation_ids.length <= 1 || !chatMenu.anchor.isConnected) {
+      setChatMenu(null);
+    }
+  }, [chatMenu, trees]);
   useEffect(() => {
     if (!active) return;
     const controller = readOperation.current = new AbortController(); setError("");
@@ -321,8 +300,13 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     [conversations],
   );
 
+  const openChatMenu = (path: string, anchor: HTMLButtonElement) => {
+    const rect = anchor.getBoundingClientRect();
+    setChatMenu({ path, anchor, position: { x: rect.left, y: rect.bottom + 4 } });
+  };
+
   const openLinkedChat = (conversationId: string) => {
-    setOpenChatMenuPath(null);
+    setChatMenu(null);
     const state = useAppStore.getState();
     state.requestConversationSwitch(conversationId);
     state.toggleSettings();
@@ -393,7 +377,7 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
                 });
                 const primaryChat = linkedChats.find(chat => chat.isPinned) ?? linkedChats[0] ?? null;
                 const extraChats = primaryChat ? linkedChats.filter(chat => chat.id !== primaryChat.id) : [];
-                const menuOpen = openChatMenuPath === tree.path;
+                const menuOpen = active && chatMenu?.path === tree.path && extraChats.length > 0;
                 const isProtected = !tree.can_remove;
                 return <div
                   key={tree.path}
@@ -416,35 +400,54 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
                         >
                           <span className="settings-worktrees-chat-link-label" title={primaryChat.title}>{primaryChat.title}</span>
                         </button>
-                        {extraChats.length > 0 && <div ref={menuOpen ? chatMenuRootRef : undefined} className="settings-worktrees-more-chats">
+                        {extraChats.length > 0 && <div className="settings-worktrees-more-chats">
                           <button
-                            ref={menuOpen ? chatMenuTriggerRef : undefined}
                             type="button"
                             className="settings-worktrees-more-button"
                             aria-label={t("另有 {count} 个聊天", { count: extraChats.length })}
                             title={t("另有 {count} 个聊天", { count: extraChats.length })}
                             aria-haspopup="menu"
                             aria-expanded={menuOpen}
+                            aria-controls={menuOpen ? chatMenuId : undefined}
                             onClick={event => {
-                              chatMenuTriggerRef.current = event.currentTarget;
-                              setOpenChatMenuPath(current => current === tree.path ? null : tree.path);
+                              if (menuOpen) setChatMenu(null);
+                              else openChatMenu(tree.path, event.currentTarget);
+                            }}
+                            onKeyDown={event => {
+                              if (isImeComposingEvent(event) || event.repeat) return;
+                              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                openChatMenu(tree.path, event.currentTarget);
+                              } else if (event.key === "Enter" || event.key === " ") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                if (menuOpen) setChatMenu(null);
+                                else openChatMenu(tree.path, event.currentTarget);
+                              }
                             }}
                           >
                             <span>{t("另有 {count} 个聊天", { count: extraChats.length })}</span>
                             <ChevronDown size={13} aria-hidden="true" />
                           </button>
-                          {menuOpen && <div role="menu" className="settings-worktrees-chat-menu" aria-label={t("已知聊天")}>
-                            {extraChats.map(chat => <button
-                              key={chat.id}
-                              type="button"
-                              role="menuitem"
-                              className="settings-worktrees-chat-menu-item"
-                              onClick={() => openLinkedChat(chat.id)}
-                            >
-                              <span className="settings-worktrees-chat-menu-title">{chat.title}</span>
-                              {chat.isPinned && <span className="settings-worktrees-chat-menu-badge">{t("已置顶")}</span>}
-                            </button>)}
-                          </div>}
+                          {menuOpen && chatMenu && <ContextMenu
+                            id={chatMenuId}
+                            ariaLabel={t("已知聊天")}
+                            className="settings-worktrees-chat-menu"
+                            anchor={chatMenu.anchor}
+                            returnFocusTo={chatMenu.anchor}
+                            position={chatMenu.position}
+                            side="bottom"
+                            align="start"
+                            focusFirst
+                            items={extraChats.map(chat => ({
+                              id: chat.id,
+                              label: chat.title,
+                              shortcut: chat.isPinned ? t("已置顶") : undefined,
+                              onClick: () => openLinkedChat(chat.id),
+                            }))}
+                            onClose={() => setChatMenu(null)}
+                          />}
                         </div>}
                       </> : <span className="settings-worktrees-branch-label" aria-describedby={pinnedHint ? pinnedHintId : undefined}>
                         {tree.branch || pathBasename(tree.path)}

@@ -488,3 +488,143 @@ it("FE-WORKTREE-DELETE-DIALOG-FOCUS-LOST: restores focus on confirm cancel/Escap
   await waitFor(() => expect(screen.queryByRole("group", { name: "/managed/t1" })).toBeNull());
   await waitFor(() => expect(document.activeElement).toBe(document.querySelector("[data-worktree-inventory-heading]")));
 });
+
+it("FE-WORKTREE-LINKED-CHAT-MENU-KEYBOARD: focuses first item on open, supports Arrow/Home/End roving focus + scrollIntoView, activates once via Enter/Space, restores trigger focus on Escape, and never steals focus late on deactivate/unmount", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const scrollIntoView = vi.fn();
+  const originalScrollIntoView = Element.prototype.scrollIntoView;
+  Object.defineProperty(Element.prototype, "scrollIntoView", {
+    configurable: true,
+    value: scrollIntoView,
+  });
+
+  const sendMock = vi.spyOn(wsOutbox, "sendClientCommand").mockReturnValue(true);
+  const toggleSettings = vi.fn();
+  useAppStore.setState({
+    conversationId: "conv-main",
+    pendingConversationSwitchId: null,
+    isConnected: true,
+    settingsOpen: true,
+    toggleSettings,
+    conversations: [
+      { id: "conv-main", title: "Main chat", updatedAt: "", workspaceRoot: "/projects/alpha", executionCwd: "/projects/alpha" },
+      { id: "conv-1", title: "Primary worktree chat", updatedAt: "", workspaceRoot: "/managed/multi", executionCwd: "/managed/multi" },
+      { id: "conv-2", title: "Second linked chat", updatedAt: "", workspaceRoot: "/managed/multi", executionCwd: "/managed/multi" },
+      { id: "conv-3", title: "Third linked chat", updatedAt: "", workspaceRoot: "/managed/multi", executionCwd: "/managed/multi" },
+      { id: "conv-4", title: "Fourth linked chat", updatedAt: "", workspaceRoot: "/managed/multi", executionCwd: "/managed/multi" },
+    ],
+  });
+  const managed = [
+    { path: "/managed/multi", repo_root: "/projects/alpha", branch: "codex/multi", pinned: false, conversation_ids: ["conv-1", "conv-2", "conv-3", "conv-4"], can_remove: true, protection_reason: "" },
+  ];
+  mocks.fetch.mockImplementation(async url => url.pathname.endsWith("/managed") ? response({ worktrees: managed }) : snapshot(url));
+
+  try {
+    const view = render(<WorktreesTab active />); await ready();
+    const row = screen.getByRole("group", { name: "/managed/multi" });
+    const moreButton = () => within(row).getByRole("button", { name: "另有 3 个聊天" });
+
+    // 1. Open via Enter/Space/ArrowDown -> focuses first menuitem immediately
+    for (const openKey of ["Enter", " ", "ArrowDown"] as const) {
+      moreButton().focus();
+      expect(document.activeElement).toBe(moreButton());
+      fireEvent.keyDown(moreButton(), { key: openKey });
+      const menu = screen.getByRole("menu", { name: "已知聊天" });
+      expect(moreButton().getAttribute("aria-expanded")).toBe("true");
+      expect(moreButton().getAttribute("aria-controls")).toBe(menu.id);
+      const items = within(menu).getAllByRole("menuitem");
+      expect(items.map(el => el.textContent)).toEqual([
+        "Second linked chat",
+        "Third linked chat",
+        "Fourth linked chat",
+      ]);
+      expect(document.activeElement).toBe(items[0]);
+
+      // Close via Escape -> restores focus to original trigger button
+      fireEvent.keyDown(menu, { key: "Escape" });
+      expect(screen.queryByRole("menu", { name: "已知聊天" })).toBeNull();
+      expect(moreButton().getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(moreButton());
+    }
+
+    // 2. Roving focus with ArrowDown, End, Home, ArrowUp + scrollIntoView({ block: "nearest" })
+    moreButton().focus();
+    fireEvent.keyDown(moreButton(), { key: "ArrowDown" });
+    const menu = screen.getByRole("menu", { name: "已知聊天" });
+    const items = within(menu).getAllByRole("menuitem");
+    expect(document.activeElement).toBe(items[0]);
+
+    scrollIntoView.mockClear();
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "nearest" });
+
+    fireEvent.keyDown(menu, { key: "End" });
+    expect(document.activeElement).toBe(items[2]);
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "nearest" });
+
+    fireEvent.keyDown(menu, { key: "Home" });
+    expect(document.activeElement).toBe(items[0]);
+    expect(scrollIntoView).toHaveBeenLastCalledWith({ block: "nearest" });
+
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(items[0]);
+
+    // Move to second item and activate once with Enter (keyDown + native synthesized click)
+    fireEvent.keyDown(menu, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(items[1]);
+    sendMock.mockClear();
+    fireEvent.keyDown(items[1], { key: "Enter" });
+    fireEvent.click(items[1]);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.switch", conversation_id: "conv-3" }));
+    expect(useAppStore.getState().conversationId).toBe("conv-main");
+    expect(useAppStore.getState().pendingConversationSwitchId).toBe("conv-3");
+    expect(screen.queryByRole("menu", { name: "已知聊天" })).toBeNull();
+
+    // 3. Mouse open + keyboard continuation + Space single activation
+    fireEvent.click(moreButton());
+    const mouseMenu = screen.getByRole("menu", { name: "已知聊天" });
+    const mouseItems = within(mouseMenu).getAllByRole("menuitem");
+    expect(document.activeElement).toBe(mouseItems[0]);
+    fireEvent.keyDown(mouseMenu, { key: "End" });
+    expect(document.activeElement).toBe(mouseItems[2]);
+    sendMock.mockClear();
+    fireEvent.keyDown(mouseItems[2], { key: " " });
+    fireEvent.click(mouseItems[2]);
+    expect(sendMock).toHaveBeenCalledTimes(1);
+    expect(sendMock).toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.switch", conversation_id: "conv-4" }));
+    expect(screen.queryByRole("menu", { name: "已知聊天" })).toBeNull();
+
+    // 4. Deactivating or unmounting while menu is open closes cleanly without stealing focus late
+    const outsideInput = document.createElement("input");
+    document.body.appendChild(outsideInput);
+    fireEvent.click(moreButton());
+    expect(screen.getByRole("menu", { name: "已知聊天" })).toBeTruthy();
+    outsideInput.focus();
+    view.rerender(<WorktreesTab active={false} />);
+    await waitFor(() => expect(screen.queryByRole("menu", { name: "已知聊天" })).toBeNull());
+    expect(document.activeElement).toBe(outsideInput);
+
+    view.rerender(<WorktreesTab active />); await ready();
+    const reopenedRow = screen.getByRole("group", { name: "/managed/multi" });
+    const reopenedButton = within(reopenedRow).getByRole("button", { name: "另有 3 个聊天" });
+    fireEvent.click(reopenedButton);
+    expect(screen.getByRole("menu", { name: "已知聊天" })).toBeTruthy();
+    outsideInput.focus();
+    view.unmount();
+    expect(screen.queryByRole("menu", { name: "已知聊天" })).toBeNull();
+    expect(document.activeElement).toBe(outsideInput);
+    outsideInput.remove();
+  } finally {
+    if (originalScrollIntoView) {
+      Object.defineProperty(Element.prototype, "scrollIntoView", {
+        configurable: true,
+        value: originalScrollIntoView,
+      });
+    } else {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+    vi.unstubAllGlobals();
+  }
+});
