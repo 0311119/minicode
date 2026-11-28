@@ -1,20 +1,33 @@
 import { useI18n } from "../i18n";
 import { Search, X } from "../lib/icons";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { isImeComposingEvent, useFocusTrap } from "../hooks/useFocusTrap";
 import { formatShortcut, isCodeShortcut, SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import "./KeyboardShortcutsHelp.css";
 
 export const KeyboardShortcutsHelp = () => {
   const { t: tr } = useI18n();
   const [query, setQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const shortcutsHelpOpen = useAppStore((s) => s.shortcutsHelpOpen);
   const toggleShortcutsHelp = useAppStore((s) => s.toggleShortcutsHelp);
   const shortcutBindings = useAppStore((s) => s.shortcutBindings);
   const appMode = useAppStore((s) => s.appMode);
   const sendShortcut = useAppStore((s) => s.sendShortcut);
   const dialogRef = useFocusTrap(shortcutsHelpOpen);
+
+  useEffect(() => {
+    if (!shortcutsHelpOpen) {
+      setQuery("");
+      return;
+    }
+    const input = searchInputRef.current;
+    if (input && document.activeElement !== input) {
+      input.focus({ preventScroll: true });
+    }
+  }, [shortcutsHelpOpen]);
+
   const shortcuts = [
     ...SHORTCUT_DEFINITIONS
       .filter((definition) => shortcutBindings[definition.id].length > 0 && (appMode === "code" || !isCodeShortcut(definition.id)))
@@ -33,6 +46,11 @@ export const KeyboardShortcutsHelp = () => {
 
   if (!shortcutsHelpOpen) return null;
 
+  const trimmedQuery = query.trim().toLowerCase();
+  const filteredShortcuts = shortcuts.filter((shortcut) =>
+    `${shortcut.label} ${shortcut.keys}`.toLowerCase().includes(trimmedQuery),
+  );
+
   return (
     <div
       className="overlay-backdrop mc-shortcuts-help-backdrop"
@@ -47,6 +65,7 @@ export const KeyboardShortcutsHelp = () => {
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(event) => {
+          if (event.defaultPrevented || isImeComposingEvent(event)) return;
           if (event.key === "Escape") {
             event.preventDefault();
             event.stopPropagation();
@@ -65,14 +84,38 @@ export const KeyboardShortcutsHelp = () => {
             <X size={18} />
           </button>
         </div>
-        <label className="settings-shortcut-search mc-shortcuts-help-search"><Search size={15} aria-hidden="true" /><input value={query} onChange={event => setQuery(event.currentTarget.value)} aria-label={tr("搜索快捷键")} placeholder={tr("搜索快捷键")} /></label>
+        <label className="settings-shortcut-search mc-shortcuts-help-search">
+          <Search size={15} aria-hidden="true" />
+          <input
+            ref={searchInputRef}
+            autoFocus
+            value={query}
+            onChange={(event) => setQuery(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.defaultPrevented || isImeComposingEvent(event)) return;
+              if (event.key === "Escape" && query !== "") {
+                event.preventDefault();
+                event.stopPropagation();
+                setQuery("");
+              }
+            }}
+            aria-label={tr("搜索快捷键")}
+            placeholder={tr("搜索快捷键")}
+          />
+        </label>
         <div className="mc-shortcuts-help-list">
-          {shortcuts.filter(shortcut => `${shortcut.label} ${shortcut.keys}`.toLowerCase().includes(query.trim().toLowerCase())).map(shortcut => (
-            <div key={`${shortcut.keys}:${shortcut.label}`} className="mc-shortcuts-help-row">
-              <span className="mc-shortcuts-help-label">{shortcut.label}</span>
-              <span className="mc-shortcuts-help-keys">{(typeof shortcut.keys === "string" ? [shortcut.keys] : shortcut.keys).map(chord => <kbd key={chord} className="mc-kbd">{chord}</kbd>)}</span>
+          {filteredShortcuts.length === 0 ? (
+            <div className="mc-shortcuts-help-empty" role="status">
+              {trimmedQuery.length === 0 ? tr("无活动快捷键") : tr("无匹配快捷键")}
             </div>
-          ))}
+          ) : (
+            filteredShortcuts.map((shortcut) => (
+              <div key={`${shortcut.keys}:${shortcut.label}`} className="mc-shortcuts-help-row">
+                <span className="mc-shortcuts-help-label">{shortcut.label}</span>
+                <span className="mc-shortcuts-help-keys">{(typeof shortcut.keys === "string" ? [shortcut.keys] : shortcut.keys).map((chord) => <kbd key={chord} className="mc-kbd">{chord}</kbd>)}</span>
+              </div>
+            ))
+          )}
         </div>
       </div>
     </div>

@@ -14,6 +14,7 @@ import { AppearanceTab } from "./AppearanceTab";
 import { ShortcutsTab } from "./ShortcutsTab";
 import { KeyboardShortcutsHelp } from "./KeyboardShortcutsHelp";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
+import { LanguageProvider } from "../i18n";
 
 let removeThemeTokens: () => void;
 
@@ -192,4 +193,223 @@ it("shows current bindings and send behavior in the actual help dialog", () => {
   expect(within(dialog).getByText("Ctrl/Cmd + Enter").classList.contains("mc-kbd")).toBe(true);
   fireEvent.keyDown(dialog, { key: "Escape" });
   expect(useAppStore.getState().shortcutsHelpOpen).toBe(false);
+});
+
+const modSlashInit = () => {
+  const isMac = navigator.platform.startsWith("Mac");
+  return { key: "/", code: "Slash", ...(isMac ? { metaKey: true } : { ctrlKey: true }) };
+};
+
+const flushAnimationFrame = () =>
+  act(async () => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+  });
+
+function ConditionalHelpHost() {
+  const shortcutsHelpOpen = useAppStore((s) => s.shortcutsHelpOpen);
+  return shortcutsHelpOpen ? <KeyboardShortcutsHelp /> : null;
+}
+
+it("FE-SHORTCUT-HELP-SEARCH-INITIAL-FOCUS: focuses search input after keyboard open and focus trap rAF, traps Tab, and restores trigger focus", async () => {
+  useAppStore.setState({
+    settingsOpen: false,
+    shortcutsHelpOpen: false,
+    appMode: "code",
+    conversationId: "preserved-owner",
+    draft: "preserved draft",
+    shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
+  });
+  render(
+    <>
+      <RuntimeShortcuts />
+      <button type="button">打开前触发器</button>
+      <ConditionalHelpHost />
+    </>,
+  );
+  const trigger = screen.getByRole("button", { name: "打开前触发器" });
+  trigger.focus();
+  expect(document.activeElement).toBe(trigger);
+
+  fireEvent.keyDown(trigger, modSlashInit());
+  await flushAnimationFrame();
+
+  const dialog = screen.getByRole("dialog", { name: "快捷键" });
+  const helpSearch = within(dialog).getByRole("textbox", { name: "搜索快捷键" }) as HTMLInputElement;
+  const closeButton = within(dialog).getByRole("button", { name: "关闭快捷键" });
+  expect(document.activeElement).toBe(helpSearch);
+  expect(document.activeElement).not.toBe(closeButton);
+
+  fireEvent.change(helpSearch, { target: { value: "浏览器" } });
+  expect(helpSearch.value).toBe("浏览器");
+  expect(dialog.querySelectorAll(".mc-shortcuts-help-row")).toHaveLength(5);
+
+  fireEvent.keyDown(helpSearch, { key: "Tab" });
+  expect(document.activeElement).toBe(closeButton);
+  fireEvent.keyDown(closeButton, { key: "Tab", shiftKey: true });
+  expect(document.activeElement).toBe(helpSearch);
+
+  fireEvent.keyDown(helpSearch, { key: "Escape" });
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(true);
+  fireEvent.keyDown(helpSearch, { key: "Escape" });
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(false);
+  expect(document.activeElement).toBe(trigger);
+  expect(useAppStore.getState()).toMatchObject({
+    conversationId: "preserved-owner",
+    draft: "preserved draft",
+    shortcutBindings: DEFAULT_SHORTCUT_BINDINGS,
+  });
+});
+
+it("FE-SHORTCUT-HELP-SEARCH-ESCAPE-CLOSES: clears non-empty query before closing on Escape, respects IME composition, and closes on empty Escape, X, and backdrop", async () => {
+  useAppStore.setState({
+    settingsOpen: false,
+    shortcutsHelpOpen: false,
+    appMode: "code",
+    conversationId: "preserved-owner",
+    draft: "preserved draft",
+    shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
+  });
+  render(
+    <>
+      <RuntimeShortcuts />
+      <button type="button">触发按钮</button>
+      <ConditionalHelpHost />
+    </>,
+  );
+  const trigger = screen.getByRole("button", { name: "触发按钮" });
+  trigger.focus();
+
+  fireEvent.keyDown(trigger, modSlashInit());
+  await flushAnimationFrame();
+  let dialog = screen.getByRole("dialog", { name: "快捷键" });
+  let helpSearch = within(dialog).getByRole("textbox", { name: "搜索快捷键" }) as HTMLInputElement;
+  const totalRows = dialog.querySelectorAll(".mc-shortcuts-help-row").length;
+  expect(totalRows).toBeGreaterThan(5);
+
+  // Non-empty query + IME composing Escape must neither clear query nor close dialog
+  fireEvent.change(helpSearch, { target: { value: "浏览器" } });
+  expect(dialog.querySelectorAll(".mc-shortcuts-help-row")).toHaveLength(5);
+  fireEvent.keyDown(helpSearch, { key: "Escape", keyCode: 229 });
+  const composingNonEmpty = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(composingNonEmpty, "isComposing", { value: true });
+  fireEvent(helpSearch, composingNonEmpty);
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(true);
+  expect(helpSearch.value).toBe("浏览器");
+
+  // Non-empty query + ordinary Escape clears query only and keeps dialog & search focus
+  fireEvent.keyDown(helpSearch, { key: "Escape" });
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(true);
+  expect(screen.getByRole("dialog", { name: "快捷键" })).toBe(dialog);
+  expect(helpSearch.value).toBe("");
+  expect(document.activeElement).toBe(helpSearch);
+  expect(dialog.querySelectorAll(".mc-shortcuts-help-row")).toHaveLength(totalRows);
+
+  // Whitespace query also clears first on Escape rather than closing dialog immediately
+  fireEvent.change(helpSearch, { target: { value: "   " } });
+  fireEvent.keyDown(helpSearch, { key: "Escape" });
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(true);
+  expect(helpSearch.value).toBe("");
+  expect(document.activeElement).toBe(helpSearch);
+
+  // Empty query + IME composing Escape must still not close dialog
+  fireEvent.keyDown(helpSearch, { key: "Escape", keyCode: 229 });
+  const composingEmpty = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(composingEmpty, "isComposing", { value: true });
+  fireEvent(helpSearch, composingEmpty);
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(true);
+
+  // Empty query + ordinary Escape closes dialog and restores focus to trigger
+  fireEvent.keyDown(helpSearch, { key: "Escape" });
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(false);
+  expect(document.activeElement).toBe(trigger);
+
+  // Reopen via keyboard -> X button closes and restores trigger focus
+  fireEvent.keyDown(trigger, modSlashInit());
+  await flushAnimationFrame();
+  dialog = screen.getByRole("dialog", { name: "快捷键" });
+  helpSearch = within(dialog).getByRole("textbox", { name: "搜索快捷键" }) as HTMLInputElement;
+  expect(helpSearch.value).toBe("");
+  expect(document.activeElement).toBe(helpSearch);
+  fireEvent.click(within(dialog).getByRole("button", { name: "关闭快捷键" }));
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(false);
+  expect(document.activeElement).toBe(trigger);
+
+  // Reopen, enter query, backdrop click closes; reopen starts clean
+  fireEvent.keyDown(trigger, modSlashInit());
+  await flushAnimationFrame();
+  dialog = screen.getByRole("dialog", { name: "快捷键" });
+  helpSearch = within(dialog).getByRole("textbox", { name: "搜索快捷键" }) as HTMLInputElement;
+  fireEvent.change(helpSearch, { target: { value: "浏览器" } });
+  fireEvent.click(dialog.parentElement!);
+  expect(useAppStore.getState().shortcutsHelpOpen).toBe(false);
+
+  fireEvent.keyDown(trigger, modSlashInit());
+  await flushAnimationFrame();
+  dialog = screen.getByRole("dialog", { name: "快捷键" });
+  helpSearch = within(dialog).getByRole("textbox", { name: "搜索快捷键" }) as HTMLInputElement;
+  expect(helpSearch.value).toBe("");
+  expect(dialog.querySelectorAll(".mc-shortcuts-help-row")).toHaveLength(totalRows);
+  expect(useAppStore.getState()).toMatchObject({
+    conversationId: "preserved-owner",
+    draft: "preserved draft",
+    shortcutBindings: DEFAULT_SHORTCUT_BINDINGS,
+  });
+});
+
+it("FE-SHORTCUT-HELP-SEARCH-EMPTY-STATE: renders localized empty state for zero matches in zh-CN and en-US while keeping query and focus", async () => {
+  useAppStore.setState({
+    settingsOpen: false,
+    shortcutsHelpOpen: true,
+    appMode: "code",
+    conversationId: "preserved-owner",
+    draft: "preserved draft",
+    shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
+  });
+  const view = render(
+    <LanguageProvider locale="zh-CN">
+      <KeyboardShortcutsHelp />
+    </LanguageProvider>,
+  );
+  await flushAnimationFrame();
+  const zhDialog = screen.getByRole("dialog", { name: "快捷键" });
+  const zhSearch = within(zhDialog).getByRole("textbox", { name: "搜索快捷键" }) as HTMLInputElement;
+  expect(document.activeElement).toBe(zhSearch);
+
+  fireEvent.change(zhSearch, { target: { value: "浏览器" } });
+  expect(zhDialog.querySelectorAll(".mc-shortcuts-help-row").length).toBeGreaterThan(0);
+  expect(within(zhDialog).queryByRole("status")).toBeNull();
+
+  fireEvent.change(zhSearch, { target: { value: "OWNED_SHORTCUT_NO_MATCH_559A" } });
+  expect(zhDialog.querySelectorAll(".mc-shortcuts-help-row")).toHaveLength(0);
+  const zhEmpty = within(zhDialog).getByRole("status");
+  expect(zhEmpty.classList.contains("mc-shortcuts-help-empty")).toBe(true);
+  expect(zhEmpty.textContent).toBe("无匹配快捷键");
+  expect(zhSearch.value).toBe("OWNED_SHORTCUT_NO_MATCH_559A");
+  expect(document.activeElement).toBe(zhSearch);
+
+  fireEvent.keyDown(zhSearch, { key: "Escape" });
+  expect(zhSearch.value).toBe("");
+  expect(within(zhDialog).queryByRole("status")).toBeNull();
+  expect(zhDialog.querySelectorAll(".mc-shortcuts-help-row").length).toBeGreaterThan(5);
+  expect(document.activeElement).toBe(zhSearch);
+
+  view.rerender(
+    <LanguageProvider locale="en-US">
+      <KeyboardShortcutsHelp />
+    </LanguageProvider>,
+  );
+  const enDialog = screen.getByRole("dialog", { name: "Shortcuts" });
+  const enSearch = within(enDialog).getByRole("textbox", { name: "Search shortcuts" }) as HTMLInputElement;
+  expect(document.activeElement).toBe(enSearch);
+  fireEvent.change(enSearch, { target: { value: "OWNED_SHORTCUT_NO_MATCH_559A" } });
+  expect(enDialog.querySelectorAll(".mc-shortcuts-help-row")).toHaveLength(0);
+  const enEmpty = within(enDialog).getByRole("status");
+  expect(enEmpty.classList.contains("mc-shortcuts-help-empty")).toBe(true);
+  expect(enEmpty.textContent).toBe("No matching shortcuts");
+  expect(enSearch.value).toBe("OWNED_SHORTCUT_NO_MATCH_559A");
+  expect(document.activeElement).toBe(enSearch);
+  expect(useAppStore.getState()).toMatchObject({
+    conversationId: "preserved-owner",
+    draft: "preserved draft",
+  });
 });
