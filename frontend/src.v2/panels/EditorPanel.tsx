@@ -475,6 +475,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const statusOverflowBtnRef = useRef<HTMLButtonElement>(null);
   const [statusBarWidth, setStatusBarWidth] = useState(0);
   const [statusOverflowOpen, setStatusOverflowOpen] = useState(false);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [toolbarWidth, setToolbarWidth] = useState(0);
   const compactStatus = statusBarWidth > 0 && statusBarWidth < 460;
   useEffect(() => {
     if (!compactStatus) setStatusOverflowOpen(false);
@@ -638,6 +640,28 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   }, [canRenderMarkdown, editorEpoch, activeTabPath, supportedActionsKey]);
   const askSelectionShortcut = formatShortcutForDisplay("Mod+K");
   const outlineShortcut = formatShortcutForDisplay("Mod+Shift+O");
+  useEffect(() => {
+    const el = toolbarRef.current;
+    if (!el) return;
+    const measure = () => setToolbarWidth(el.clientWidth || Math.round(el.getBoundingClientRect().width));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [showEditorToolbar, editorExplorerOpen, activeTabPath]);
+  const compactToolbar = toolbarWidth > 0 && toolbarWidth < (hasActiveSelection ? 430 : 360);
+  const veryCompactToolbar = toolbarWidth > 0 && toolbarWidth < (hasActiveSelection ? 300 : 250);
+  const toolbarOverflowItems: ContextMenuItem[] = [
+    ...(veryCompactToolbar ? [
+      { label: tr("返回上一位置"), icon: <ArrowLeft size={14} />, shortcut: "Alt+←", disabled: navigation.index <= 0, onClick: () => navigateHistory(-1) },
+      { label: tr("前进到下一位置"), icon: <ArrowRight size={14} />, shortcut: "Alt+→", disabled: navigation.index >= navigation.entries.length - 1, onClick: () => navigateHistory(1) },
+    ] : []),
+    ...(compactToolbar && !canRenderMarkdown ? [
+      { label: tr("文件大纲"), icon: <Braces size={15} />, shortcut: outlineShortcut || undefined, onClick: () => setSymbolMode("file") },
+      { label: tr("项目符号"), icon: <Braces size={15} />, shortcut: formatShortcutForDisplay("Mod+T") || undefined, onClick: () => setSymbolMode("project") },
+    ] : []),
+  ];
   useEffect(() => {
     if (selectionAskWidgetButtonRef.current) {
       selectionAskWidgetButtonRef.current.textContent = `${tr("提问")} · ${askSelectionShortcut}`;
@@ -1506,11 +1530,13 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       )}
         </div>
       {showEditorToolbar && (
-        <div className="mc-editor-toolbar">
-          <div className="mc-editor-actions" role="toolbar" aria-label={tr("代码导航")}>
-            <button type="button" aria-label={tr("返回上一位置")} title={tr("返回 · Alt+←")} disabled={navigation.index <= 0} onClick={() => navigateHistory(-1)}><ArrowLeft size={14} /></button>
-            <button type="button" aria-label={tr("前进到下一位置")} title={tr("前进 · Alt+→")} disabled={navigation.index >= navigation.entries.length - 1} onClick={() => navigateHistory(1)}><ArrowRight size={14} /></button>
-          </div>
+        <div ref={toolbarRef} className="mc-editor-toolbar" data-compact={compactToolbar ? (veryCompactToolbar ? "tight" : "true") : undefined}>
+          {!veryCompactToolbar && (
+            <div className="mc-editor-actions" role="toolbar" aria-label={tr("代码导航")}>
+              <button type="button" aria-label={tr("返回上一位置")} title={tr("返回 · Alt+←")} disabled={navigation.index <= 0} onClick={() => navigateHistory(-1)}><ArrowLeft size={14} /></button>
+              <button type="button" aria-label={tr("前进到下一位置")} title={tr("前进 · Alt+→")} disabled={navigation.index >= navigation.entries.length - 1} onClick={() => navigateHistory(1)}><ArrowRight size={14} /></button>
+            </div>
+          )}
           <nav aria-label={tr("文件路径")} title={activeDisplayPath} className="mc-editor-breadcrumbs">
             <div className="mc-editor-breadcrumb-capsule">
               <div className="mc-editor-breadcrumb-content">
@@ -1533,7 +1559,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
               className="mc-editor-selection-action"
             >
               <MessageSquare size={14} />
-              {`${tr("提问")} · ${askSelectionShortcut}`}</button>
+              {compactToolbar ? tr("提问") : `${tr("提问")} · ${askSelectionShortcut}`}</button>
           )}
           <EditorActions
             onAction={runEditorAction}
@@ -1547,8 +1573,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             onToggleMinimap={() => setMinimap((value) => !value)}
             showMinimap={!canRenderMarkdown}
             readOnly={Boolean(activeTab?.readOnly)}
+            compact={compactToolbar}
+            overflowItems={toolbarOverflowItems}
           />
-          {!canRenderMarkdown && <button type="button" className="mc-editor-symbol-button" aria-label={tr("文件大纲")} title={tr("文件大纲 · {v0}（Shift 点击：项目符号）", { v0: outlineShortcut })} onClick={(event) => setSymbolMode(event.shiftKey ? "project" : "file")}><Braces size={15} /></button>}
+          {!canRenderMarkdown && !compactToolbar && <button type="button" className="mc-editor-symbol-button" aria-label={tr("文件大纲")} title={tr("文件大纲 · {v0}（Shift 点击：项目符号）", { v0: outlineShortcut })} onClick={(event) => setSymbolMode(event.shiftKey ? "project" : "file")}><Braces size={15} /></button>}
         </div>
       )}
 

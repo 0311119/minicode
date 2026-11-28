@@ -217,4 +217,59 @@ describe("editor Save All action", () => {
     );
     expect(screen.getByRole("button", { name: "查找" }).getAttribute("title")).toBe("查找");
   });
+
+  it("folds secondary inline buttons and prepends toolbar overflow items when compact is enabled", () => {
+    const onAction = vi.fn();
+    const onToggleWordWrap = vi.fn();
+    const onSaveAll = vi.fn();
+    const onBack = vi.fn();
+    const onForward = vi.fn();
+    const onOutline = vi.fn();
+    render(
+      <EditorActions
+        {...props}
+        compact
+        wordWrap
+        supportedActions={["find", "gotoLine", "format"]}
+        onAction={onAction}
+        onToggleWordWrap={onToggleWordWrap}
+        onSaveAll={onSaveAll}
+        dirtyCount={2}
+        overflowItems={[
+          { label: "返回上一位置", shortcut: "Alt+←", disabled: true, onClick: onBack },
+          { label: "前进到下一位置", shortcut: "Alt+→", disabled: false, onClick: onForward },
+          { label: "文件大纲", shortcut: "⇧⌘O", onClick: onOutline },
+        ]}
+      />,
+    );
+
+    const toolbar = screen.getByRole("toolbar", { name: "编辑器操作" });
+    expect(toolbar.querySelectorAll("button")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "查找" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "跳转到行" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "自动换行" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    const backItem = screen.getByRole("menuitem", { name: /返回上一位置/ }) as HTMLButtonElement;
+    expect(backItem.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("menuitem", { name: /前进到下一位置/ }));
+    expect(onForward).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /文件大纲/ }));
+    expect(onOutline).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /跳转到行/ }));
+    expect(onAction).toHaveBeenCalledWith("gotoLine");
+
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    const wrapItem = screen.getByRole("menuitemcheckbox", { name: /自动换行/ });
+    expect(wrapItem.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(wrapItem);
+    expect(onToggleWordWrap).toHaveBeenCalledOnce();
+
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    expect(screen.getByRole("menuitem", { name: /保存全部（2）/ })).toBeTruthy();
+  });
 });

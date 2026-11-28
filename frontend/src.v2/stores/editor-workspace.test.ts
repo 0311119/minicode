@@ -2,7 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "./index";
 import { cachedEditorWorkspaceIndex, flushEditorDrafts } from "./editor-drafts";
-import { clearEditorWorkspaceBufferCacheForTests, loadInitialLayout } from "./shared-helpers";
+import { clearEditorWorkspaceBufferCacheForTests, loadInitialLayout, RIGHT_SIDEBAR_DEFAULT_WIDTH } from "./shared-helpers";
 
 vi.mock("../protocol/ws-outbox", () => ({
   sendClientCommand: vi.fn(),
@@ -468,5 +468,41 @@ describe("editor workspace isolation", () => {
       rightStackTab: "tasks",
       rightStackTabLocked: true,
     });
+  });
+
+  it("leaves rightSidebarWidthRatio unset on fresh profiles instead of freezing ratio=1 at 1114x752", () => {
+    const originalWidth = Object.getOwnPropertyDescriptor(window, "innerWidth");
+    const originalHeight = Object.getOwnPropertyDescriptor(window, "innerHeight");
+    try {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 1114, writable: true });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 752, writable: true });
+
+      expect(loadInitialLayout()).toMatchObject({
+        rightSidebarWidth: RIGHT_SIDEBAR_DEFAULT_WIDTH,
+        rightSidebarWidthRatio: null,
+      });
+
+      storage.set("minicode.layout.right-width", "370");
+      expect(loadInitialLayout()).toMatchObject({
+        rightSidebarWidth: 370,
+        rightSidebarWidthRatio: (370 - 320) / (1114 - 340 - 352 - 320),
+      });
+
+      storage.set("minicode.layout.right-width-ratio:v3", "0.25");
+      expect(loadInitialLayout()).toMatchObject({
+        rightSidebarWidth: 370,
+        rightSidebarWidthRatio: 0.25,
+      });
+
+      storage.set("minicode.layout.right-width", "0");
+      storage.set("minicode.layout.right-width-ratio:v3", "   ");
+      expect(loadInitialLayout()).toMatchObject({
+        rightSidebarWidth: RIGHT_SIDEBAR_DEFAULT_WIDTH,
+        rightSidebarWidthRatio: null,
+      });
+    } finally {
+      if (originalWidth) Object.defineProperty(window, "innerWidth", originalWidth);
+      if (originalHeight) Object.defineProperty(window, "innerHeight", originalHeight);
+    }
   });
 });

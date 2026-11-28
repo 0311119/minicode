@@ -25,7 +25,7 @@ import { parseLocalFileUrl } from "../lib/network-target";
 import { browserOwnerId } from "../stores/browser-workbench";
 import { draftWindowOwnerId } from "../stores/draft-window-owner";
 import { RIGHT_SIDEBAR_DEFAULT_WIDTH } from "../stores/shared-helpers";
-import { rightPanelDefaultWidth, rightPanelMaximumWidth, rightPanelWidthFromRatio } from "./right-panel-width";
+import { codeRightPanelDefaultWidth, rightPanelDefaultWidth, rightPanelMaximumWidth, rightPanelWidthFromRatio } from "./right-panel-width";
 import type { RightStackTab } from "../stores/types";
 import { currentFileWorkspaceOwner, fileWorkspaceScope } from "../protocol/file-workspace";
 import { fileIcon } from "../lib/file-icons";
@@ -217,6 +217,14 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const rightSidebarWidth = useAppStore((s) => s.rightSidebarWidth);
   const rightSidebarWidthRatio = useAppStore((s) => s.rightSidebarWidthRatio);
   const leftSidebarWidth = useAppStore((s) => s.leftSidebarWidth);
+  const codeChatSplitShare = useAppStore((s) => {
+    if (s.appMode !== "code") return null;
+    const chat = s.panelSlots.find((slot) => slot.kind === "chat");
+    const auxiliary = s.panelSlots.find((slot) => slot.kind === "editor") ?? s.panelSlots.find((slot) => slot.kind === "file");
+    const chatWeight = Math.max(chat?.size ?? 1, 0.45);
+    const auxiliaryWeight = Math.max(auxiliary?.size ?? 1.4, 0.45);
+    return chatWeight / (chatWeight + auxiliaryWeight);
+  });
   const setRightSidebarWidth = useAppStore((s) => s.setRightSidebarWidth);
   const setRightStackTab = useAppStore((s) => s.setRightStackTab);
   const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
@@ -268,6 +276,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   useLayoutEffect(() => {
     const stage = sidebarRef.current!.closest<HTMLElement>(".workbench-stage");
     if (!stage) return;
+    if (stage.clientWidth > 0) setMeasuredMainContentWidth(stage.clientWidth);
     const observer = new ResizeObserver(([entry]) => {
       if (entry.contentRect.width > 0) setMeasuredMainContentWidth(entry.contentRect.width);
     });
@@ -759,7 +768,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const minSidebarWidth = embedded ? 0 : 320;
   const effectiveResizeMin = minSidebarWidth;
   const effectiveResizeMax = rightPanelMaximumWidth(mainContentWidth);
-  const defaultSidebarWidth = rightPanelDefaultWidth(mainContentWidth, viewport.height);
+  const defaultSidebarWidth = !embedded && initialTab === undefined && codeChatSplitShare !== null
+    ? codeRightPanelDefaultWidth(mainContentWidth, codeChatSplitShare)
+    : rightPanelDefaultWidth(mainContentWidth, viewport.height);
   const boundWidth = (width: number) => Math.min(effectiveResizeMax, Math.max(effectiveResizeMin, width));
   const sidebarWidth = boundWidth(rightSidebarWidthRatio === null
     ? rightSidebarWidth === RIGHT_SIDEBAR_DEFAULT_WIDTH ? defaultSidebarWidth : rightSidebarWidth

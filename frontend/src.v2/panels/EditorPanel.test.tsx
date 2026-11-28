@@ -3191,4 +3191,117 @@ describe("EditorPanel", () => {
       else Reflect.deleteProperty(navigator, "platform");
     }
   });
+
+  it("FE-CODE-SIDECHAT-DEFAULT-WIDTH-CLIPS-EDITOR-ACTIONS: folds secondary toolbar controls into 更多编辑器操作 at narrow widths and restores inline at 495px", async () => {
+    const originalResizeObserver = globalThis.ResizeObserver;
+    const previousPreferences = useAppStore.getState().workbenchPreferences;
+    let currentToolbarWidth = 495;
+    const observedToolbars: Array<{ element: HTMLElement; callback: ResizeObserverCallback }> = [];
+    class ToolbarResizeObserver {
+      private callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) {
+        this.callback = callback;
+      }
+      observe(target: Element) {
+        if (target instanceof HTMLElement && target.classList.contains("mc-editor-toolbar")) {
+          Object.defineProperty(target, "clientWidth", {
+            configurable: true,
+            get: () => currentToolbarWidth,
+          });
+          observedToolbars.push({ element: target, callback: this.callback });
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", ToolbarResizeObserver);
+
+    try {
+      const code = "const firstLine = 1;\nconst secondLine = 2;\n";
+      useAppStore.setState({
+        editorExplorerOpen: true,
+        workbenchPreferences: { ...previousPreferences, wordWrap: true },
+        editorTabs: [{
+          id: "narrow-toolbar-tab",
+          path: "src/narrow.ts",
+          content: code,
+          original: code,
+          loading: false,
+        }],
+        activeTabPath: "src/narrow.ts",
+      });
+
+      const { container } = render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      act(() => editor.focus());
+      fireEvent.select(editor, { target: { selectionStart: 6, selectionEnd: 15 } });
+
+      const toolbar = container.querySelector(".mc-editor-toolbar") as HTMLElement;
+      expect(toolbar).toBeTruthy();
+
+      const emitToolbarWidth = (width: number) => {
+        currentToolbarWidth = width;
+        for (const entry of observedToolbars) {
+          if (entry.element.isConnected) {
+            entry.callback([{ target: entry.element } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+          }
+        }
+      };
+
+      // Wide toolbar: all actions remain inline.
+      act(() => emitToolbarWidth(495));
+      expect(toolbar.hasAttribute("data-compact")).toBe(false);
+      expect(within(toolbar).getByRole("button", { name: "提问 · Ctrl+K" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "返回上一位置" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "跳转到行" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "自动换行" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "文件大纲" })).toBeTruthy();
+
+      // Compact toolbar (340px with active selection): secondary actions move into 更多编辑器操作.
+      act(() => emitToolbarWidth(340));
+      await waitFor(() => expect(toolbar.getAttribute("data-compact")).toBe("true"));
+      expect(within(toolbar).getByRole("button", { name: "返回上一位置" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "提问" }).getAttribute("title")).toBe("将当前所选代码带入侧边对话 · Ctrl+K");
+      expect(within(toolbar).getByRole("button", { name: "查找" })).toBeTruthy();
+      expect(within(toolbar).queryByRole("button", { name: "跳转到行" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "自动换行" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "文件大纲" })).toBeNull();
+
+      fireEvent.click(within(toolbar).getByRole("button", { name: "更多编辑器操作" }));
+      expect(screen.getByRole("menuitem", { name: /文件大纲/ })).toBeTruthy();
+      expect(screen.getByRole("menuitem", { name: /项目符号/ })).toBeTruthy();
+      expect(screen.getByRole("menuitem", { name: /跳转到行/ })).toBeTruthy();
+      const wrapMenuItem = screen.getByRole("menuitemcheckbox", { name: /自动换行/ });
+      expect(wrapMenuItem.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(wrapMenuItem);
+      expect(useAppStore.getState().workbenchPreferences.wordWrap).toBe(false);
+
+      // Tight toolbar (183px): history navigation also folds into 更多编辑器操作.
+      act(() => emitToolbarWidth(183));
+      await waitFor(() => expect(toolbar.getAttribute("data-compact")).toBe("tight"));
+      expect(within(toolbar).queryByRole("button", { name: "返回上一位置" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "前进到下一位置" })).toBeNull();
+      expect(within(toolbar).getByRole("button", { name: "提问" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "查找" })).toBeTruthy();
+
+      fireEvent.click(within(toolbar).getByRole("button", { name: "更多编辑器操作" }));
+      expect((screen.getByRole("menuitem", { name: /返回上一位置/ }) as HTMLButtonElement).disabled).toBe(true);
+      expect((screen.getByRole("menuitem", { name: /前进到下一位置/ }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByRole("menuitem", { name: /文件大纲/ })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: /文件大纲/ }));
+      expect(await screen.findByRole("dialog", { name: "文件大纲" })).toBeTruthy();
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "文件大纲" }), { key: "Escape" });
+
+      // Restoring width brings back the full inline toolbar.
+      act(() => emitToolbarWidth(495));
+      await waitFor(() => expect(toolbar.hasAttribute("data-compact")).toBe(false));
+      expect(within(toolbar).getByRole("button", { name: "提问 · Ctrl+K" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "跳转到行" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "自动换行" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "文件大纲" })).toBeTruthy();
+    } finally {
+      globalThis.ResizeObserver = originalResizeObserver;
+      useAppStore.setState({ workbenchPreferences: previousPreferences });
+    }
+  });
 });

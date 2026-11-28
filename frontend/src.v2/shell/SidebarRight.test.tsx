@@ -2788,4 +2788,71 @@ describe("SidebarRight diagnostics", () => {
       view.unmount();
     }
   });
+
+  it("FE-CODE-SIDECHAT-DEFAULT-WIDTH-CLIPS-EDITOR-ACTIONS: inherits Code split chat share on fresh sidechat open and preserves manual sidebar width", async () => {
+    const originalInnerHeight = window.innerHeight;
+    resetSidebarState();
+    const stage = document.createElement("div");
+    stage.className = "workbench-stage";
+    Object.defineProperty(stage, "clientWidth", { configurable: true, get: () => 1058 });
+    document.body.appendChild(stage);
+    try {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: 1114, writable: true });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: 752, writable: true });
+      useAppStore.setState({
+        isConnected: true,
+        appMode: "code",
+        workbenchLayout: "split",
+        conversationId: "conv-code-sidechat-width",
+        workingDirectory: "/workspace/code-sidechat-width",
+        draft: "Keep code draft across sidechat",
+        leftSidebarWidth: 0,
+        rightPanelOpen: true,
+        rightPanelExpanded: false,
+        rightStackTab: "sidechat",
+        sideChatOpen: true,
+        rightSidebarWidth: 600,
+        rightSidebarWidthRatio: null,
+        panelSlots: [
+          { id: "main-chat", kind: "chat", label: "Chat", focused: false, size: 0.84 },
+          { id: "main-editor", kind: "editor", label: "File", focused: true, size: 1.56 },
+        ],
+      });
+
+      const view = render(<SidebarRight />, { container: stage });
+      const aside = stage.querySelector("aside");
+      expect(aside?.style.width).toBe("370px");
+      expect(screen.getByRole("separator", { name: "调整右侧栏宽度" }).getAttribute("aria-valuenow")).toBe("370");
+
+      fireEvent.click(screen.getByRole("button", { name: "返回主聊天" }));
+      expect(useAppStore.getState()).toMatchObject({
+        rightPanelOpen: false,
+        workbenchLayout: "split",
+        draft: "Keep code draft across sidechat",
+      });
+      expect(useAppStore.getState().panelSlots.find((s) => s.kind === "chat")?.size).toBe(0.84);
+      expect(useAppStore.getState().panelSlots.find((s) => s.kind === "editor")?.size).toBe(1.56);
+
+      act(() => useAppStore.setState({ rightPanelOpen: true, rightStackTab: "sidechat", sideChatOpen: true }));
+      const handle = screen.getByRole("separator", { name: "调整右侧栏宽度" });
+      fireEvent.pointerDown(handle, { pointerId: 12, button: 0, clientX: 900 });
+      fireEvent.pointerMove(window, { pointerId: 12, clientX: 850 });
+      await waitFor(() => expect(useAppStore.getState().rightSidebarWidth).toBe(420));
+      fireEvent.pointerUp(window, { pointerId: 12, clientX: 850 });
+      expect(stage.querySelector("aside")?.style.width).toBe("420px");
+      expect(useAppStore.getState().rightSidebarWidthRatio).not.toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "返回主聊天" }));
+      expect(useAppStore.getState().panelSlots.find((s) => s.kind === "chat")?.size).toBe(0.84);
+
+      act(() => useAppStore.setState({ rightPanelOpen: true, rightStackTab: "sidechat", sideChatOpen: true }));
+      expect(stage.querySelector("aside")?.style.width).toBe("420px");
+      view.unmount();
+    } finally {
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: originalInnerHeight, writable: true });
+      stage.remove();
+      useAppStore.setState({ appMode: "cowork", workbenchLayout: "split" });
+      resetSidebarState();
+    }
+  });
 });

@@ -18,7 +18,7 @@ import { desktop } from "../desktop/runtime";
 import { applyAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
 import { emptyAppearanceThemes } from "../lib/appearance-themes";
 import { APPEARANCE_STORAGE_KEYS, readAppearanceStorage } from "../lib/appearance-storage";
-import { rightPanelDefaultWidth, rightPanelWidthRatio } from "../shell/right-panel-width";
+import { rightPanelWidthRatio } from "../shell/right-panel-width";
 import { clampTextScale } from "../lib/text-scale";
 import { safeJsonParse } from "../lib/safe-parse";
 import { pushToast } from "../overlays/ToastContainer";
@@ -349,15 +349,23 @@ export const loadInitialLayout = () => {
       : clamp(LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH, left)
     : LEFT_SIDEBAR_DEFAULT_WIDTH;
   const mainContentWidth = window.innerWidth - leftSidebarWidth;
-  const rightSidebarWidth = Number.isFinite(right) ? right : rightPanelDefaultWidth(mainContentWidth, window.innerHeight);
-  const storedRightRatio = readLS(LS.layout.rightWidthRatio);
+  const hasStoredRight = Number.isFinite(right) && right > 0;
+  const rightSidebarWidth = hasStoredRight ? right : RIGHT_SIDEBAR_DEFAULT_WIDTH;
+  const storedRightRatioRaw = readLS(LS.layout.rightWidthRatio);
+  const parsedRightRatio = storedRightRatioRaw !== null && storedRightRatioRaw.trim() !== ""
+    ? Number(storedRightRatioRaw)
+    : NaN;
+  const rightSidebarWidthRatio = Number.isFinite(parsedRightRatio)
+    ? clamp(0, 1, parsedRightRatio)
+    : hasStoredRight
+      ? rightPanelWidthRatio(rightSidebarWidth, mainContentWidth)
+      : null;
   return {
     leftSidebarWidth,
     leftSidebarExpandedWidth: leftSidebarWidth || clamp(LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_MAX_WIDTH,
       Number(readLS(LS.layout.leftExpandedWidth)) || LEFT_SIDEBAR_DEFAULT_WIDTH),
     rightSidebarWidth,
-    rightSidebarWidthRatio: storedRightRatio === null
-      ? rightPanelWidthRatio(rightSidebarWidth, mainContentWidth) : Number(storedRightRatio),
+    rightSidebarWidthRatio,
     rightPanelOpen: rightOpen,
     dockHeight: clamp(180, 520, Number.isFinite(dock) ? dock : 240),
     dockCollapsed: collapsed,

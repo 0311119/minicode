@@ -1,7 +1,7 @@
 import { useI18n } from "../i18n";
 import { useState } from "react";
 import { Check, FoldVertical, ListOrdered, MoreHorizontal, SaveAll, Search, UnfoldVertical, WrapText } from "../lib/icons";
-import { ContextMenu } from "../components/ContextMenu";
+import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { useAppStore } from "../stores";
 import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import "./EditorActions.css";
@@ -15,7 +15,7 @@ const configuredShortcut = (bindings: readonly string[] | undefined): string => 
 
 const withShortcut = (label: string, shortcut: string): string => (shortcut ? `${label} · ${shortcut}` : label);
 
-export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, readOnly, onSaveAll, dirtyCount }: {
+export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
   onAction: (action: EditorAction) => void;
   supportedActions: EditorAction[];
   actionShortcuts?: Partial<Record<EditorAction, string>>;
@@ -27,6 +27,8 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
   readOnly: boolean;
   onSaveAll: () => void;
   dirtyCount: number;
+  compact?: boolean;
+  overflowItems?: ContextMenuItem[];
 }) {
   const { t: tr } = useI18n();
   const shortcutBindings = useAppStore((s) => s.shortcutBindings);
@@ -44,15 +46,25 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
   const referencesShortcut = actionShortcuts?.references ?? formatShortcutForDisplay("Shift+F12");
   const renameShortcut = actionShortcuts?.rename ?? formatShortcutForDisplay("F2");
   const formatShortcut = actionShortcuts?.format ?? formatShortcutForDisplay(isLinux ? "Mod+Shift+I" : "Shift+Alt+F");
+  const compactOverflowItems: ContextMenuItem[] = [
+    ...overflowItems,
+    ...(compact && supports("gotoLine")
+      ? [{ label: tr("跳转到行"), icon: <ListOrdered size={15} />, shortcut: gotoLineShortcut || undefined, onClick: () => onAction("gotoLine") }]
+      : []),
+    ...(compact
+      ? [{ label: tr("自动换行"), icon: <WrapText size={15} />, shortcut: wordWrapShortcut || undefined, checked: wordWrap, checkType: "checkbox" as const, onClick: onToggleWordWrap }]
+      : []),
+  ];
   return <div className="mc-editor-actions" role="toolbar" aria-label={tr("编辑器操作")}>
     {supports("find") && <button type="button" aria-label={tr("查找")} title={withShortcut(tr("查找"), findShortcut)} onClick={() => onAction("find")}><Search size={15} /></button>}
-    {supports("gotoLine") && <button type="button" aria-label={tr("跳转到行")} title={withShortcut(tr("跳转到行"), gotoLineShortcut)} onClick={() => onAction("gotoLine")}><ListOrdered size={15} /></button>}
-    <button type="button" aria-label={tr("自动换行")} title={withShortcut(tr("自动换行"), wordWrapShortcut)} aria-pressed={wordWrap} onClick={onToggleWordWrap}><WrapText size={15} /></button>
+    {!compact && supports("gotoLine") && <button type="button" aria-label={tr("跳转到行")} title={withShortcut(tr("跳转到行"), gotoLineShortcut)} onClick={() => onAction("gotoLine")}><ListOrdered size={15} /></button>}
+    {!compact && <button type="button" aria-label={tr("自动换行")} title={withShortcut(tr("自动换行"), wordWrapShortcut)} aria-pressed={wordWrap} onClick={onToggleWordWrap}><WrapText size={15} /></button>}
     <button type="button" aria-label={tr("更多编辑器操作")} title={tr("更多编辑器操作")} aria-haspopup="menu" aria-expanded={Boolean(menuAnchor)} onClick={(event) => {
       const target = event.currentTarget;
       setMenuAnchor((current) => (current ? null : target));
     }}><MoreHorizontal size={15} /></button>
     {menuAnchor && <ContextMenu position={{ x: 0, y: 0 }} anchor={menuAnchor} returnFocusTo={menuAnchor} side="bottom" align="end" onClose={() => setMenuAnchor(null)} items={[
+      ...(compactOverflowItems.length > 0 ? [...compactOverflowItems, { label: "", separator: true }] : []),
       { label: tr("保存全部（{v0}）", { v0: dirtyCount }), icon: <SaveAll size={15} />, shortcut: saveAllShortcut || undefined, disabled: dirtyCount === 0, onClick: onSaveAll },
       ...(supports("definition") ? [{ label: tr("转到定义"), shortcut: definitionShortcut || undefined, onClick: () => onAction("definition") }] : []),
       ...(supports("references") ? [{ label: tr("查找所有引用"), shortcut: referencesShortcut || undefined, onClick: () => onAction("references") }] : []),
