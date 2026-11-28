@@ -430,3 +430,74 @@ it("does not keep an earlier unterminated quote fence open after outside prose a
   expect(view.container.querySelector("blockquote [data-code-block-preview] .katex-display")).not.toBeNull();
   expect(view.getByText("Outside the quote.")).not.toBeNull();
 });
+
+it("FE-MARKDOWN-BLOCK-AUTO-DIRECTION: applies dir=\"auto\" to Markdown root and ordinary blocks while keeping li inheriting and code blocks ltr", () => {
+  const mixed = `## العنوان المختلط
+
+English introduction with \`rtl_code\`.
+
+- العربية: بند أول.
+
+  3. עברית: שלב ראשון.
+     - العربية: بند متداخل.
+
+> العربية: اقتباس أول.
+>
+> English quote continuation.
+
+- [x] العربية: مهمة مكتملة.
+- [ ] עברית: משימה פתוחה.
+
+\`\`\`ts
+const keep = "ltr";
+\`\`\`
+
+English ending.`;
+
+  const view = render(<MarkdownRenderer content={mixed} allowWideBlocks />);
+  const root = view.container.querySelector(".md-body") as HTMLElement;
+  expect(root.getAttribute("dir")).toBe("auto");
+
+  const headings = [...view.container.querySelectorAll("h2")];
+  const paragraphs = [...view.container.querySelectorAll("p")];
+  const uls = [...view.container.querySelectorAll("ul")];
+  const ols = [...view.container.querySelectorAll("ol")];
+  const blockquotes = [...view.container.querySelectorAll("blockquote")];
+  const lis = [...view.container.querySelectorAll("li")];
+
+  expect(headings.length).toBe(1);
+  expect(paragraphs.length).toBeGreaterThanOrEqual(4);
+  expect(uls.length).toBe(3);
+  expect(ols.length).toBe(1);
+  expect(blockquotes.length).toBe(1);
+  expect(lis.length).toBe(5);
+
+  for (const el of [...headings, ...paragraphs, ...uls, ...ols, ...blockquotes]) {
+    expect(el.getAttribute("dir")).toBe("auto");
+  }
+  for (const li of lis) {
+    expect(li.getAttribute("dir")).toBeNull();
+  }
+
+  expect(ols[0].getAttribute("start")).toBe("3");
+  expect(ols[0].className).toContain("md-ordered-list");
+  expect(uls[0].className).toContain("md-unordered-list");
+  expect(uls[1].className).toContain("md-unordered-list");
+  expect(uls[2].className).toContain("md-task-list");
+
+  const checkboxes = [...view.container.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')];
+  expect(checkboxes).toHaveLength(2);
+  expect(checkboxes.map((cb) => [cb.disabled, cb.getAttribute("aria-checked")])).toEqual([
+    [true, "true"],
+    [true, "false"],
+  ]);
+
+  expect(view.container.querySelector(".md-inline-code")?.getAttribute("dir")).toBe("ltr");
+  expect(view.container.querySelector("[data-code-block-source] pre")?.getAttribute("dir")).toBe("ltr");
+
+  // Explicit direction prop overrides root and block defaults consistently
+  view.rerender(<MarkdownRenderer content={mixed} direction="ltr" allowWideBlocks />);
+  expect((view.container.querySelector(".md-body") as HTMLElement).getAttribute("dir")).toBe("ltr");
+  expect((view.container.querySelector("p") as HTMLElement).getAttribute("dir")).toBe("ltr");
+  expect((view.container.querySelector("ol") as HTMLElement).getAttribute("dir")).toBe("ltr");
+});

@@ -110,6 +110,7 @@ interface Props {
   openFileLinksInSidePanel?: boolean;
   allowWideBlocks?: boolean;
   allowBracketMath?: boolean;
+  direction?: "auto" | "ltr" | "rtl";
 }
 
 type MarkdownNode = {
@@ -3029,6 +3030,7 @@ const MarkdownRenderContext = createContext<{
   streamingTail: boolean;
   source: string;
   allowWideBlocks: boolean;
+  direction: "auto" | "ltr" | "rtl";
 } | null>(null);
 
 type MarkdownContainerPrefix = { quote: true } | { indentation: number };
@@ -3220,12 +3222,12 @@ function MarkdownTable({ node, ...props }: MarkdownElementProps<React.HTMLAttrib
 // Render context can change without replacing the reader's DOM or selection.
 
 const heading = (level: 1 | 2 | 3 | 4 | 5 | 6) => ({ node, ...props }: MarkdownPositionedProps<React.HTMLAttributes<HTMLHeadingElement>>) => {
-    const { headingId } = useContext(MarkdownRenderContext)!;
+    const { headingId, direction } = useContext(MarkdownRenderContext)!;
     const base = markdownHeadingSlug(textFromReactNode(props.children));
     const id = props.id?.endsWith("-footnote-label") ? props.id : headingId(base, node?.position?.start?.line);
     const Tag = `h${level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
     const className = `md-heading${props.className ? ` ${props.className}` : ""}`;
-    return <Tag {...props} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
+    return <Tag {...props} dir={props.dir ?? direction} id={id} data-markdown-heading={base} tabIndex={-1} className={className} style={{ scrollMarginTop: 16, ...props.style }} />;
   };
 const MarkdownDetails = ({ node: _node, children, open, "data-md-summary": summary, ...props }:
   MarkdownElementProps<React.DetailsHTMLAttributes<HTMLDetailsElement>> & { "data-md-summary"?: string }) => {
@@ -3365,17 +3367,20 @@ const markdownComponents: MarkdownComponents = {
       </button>
     </div>
   ) : <input {...props} type={type} checked={checked} />,
-  p: ({ node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLParagraphElement>>) => (
-    <p {...props} className="md-paragraph" />
-  ),
-  ul: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLUListElement>>) => (
-    <ul {...props} className={`md-list ${className?.includes("contains-task-list") ? "md-task-list" : "md-unordered-list"}${className ? ` ${className}` : ""}`} />
-  ),
+  p: ({ node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLParagraphElement>>) => {
+    const direction = useContext(MarkdownRenderContext)?.direction ?? "auto";
+    return <p {...props} dir={props.dir ?? direction} className="md-paragraph" />;
+  },
+  ul: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLUListElement>>) => {
+    const direction = useContext(MarkdownRenderContext)?.direction ?? "auto";
+    return <ul {...props} dir={props.dir ?? direction} className={`md-list ${className?.includes("contains-task-list") ? "md-task-list" : "md-unordered-list"}${className ? ` ${className}` : ""}`} />;
+  },
   ol: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLOListElement>>) => {
+    const direction = useContext(MarkdownRenderContext)?.direction ?? "auto";
     const items = Children.toArray(props.children).filter(isValidElement);
     const allTasks = className?.includes("contains-task-list") && items.length > 0
       && items.every((item) => (item.props as { className?: string }).className?.includes("task-list-item"));
-    return <ol {...props} className={`md-list ${allTasks ? "md-task-list" : "md-ordered-list"}${className ? ` ${className}` : ""}`} />;
+    return <ol {...props} dir={props.dir ?? direction} className={`md-list ${allTasks ? "md-task-list" : "md-ordered-list"}${className ? ` ${className}` : ""}`} />;
   },
   li: ({ className, node: _node, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLLIElement>>) => (
     <li {...props} className={`md-list-item${className ? ` ${className}` : ""}`} />
@@ -3392,9 +3397,10 @@ const markdownComponents: MarkdownComponents = {
     <td {...props} dir="auto" align={props.style?.textAlign as "left" | "center" | "right" | undefined}
       className={`md-table-cell${/^\d+$/.test(textFromReactNode(props.children)) ? " md-table-numeric" : ""}${Children.count(props.children) === 1 ? " md-table-single-child" : ""}`} />
   ),
-  blockquote: ({ node: _node, ...props }: MarkdownElementProps<React.BlockquoteHTMLAttributes<HTMLQuoteElement>>) => (
-    <blockquote {...props} className="md-blockquote" />
-  ),
+  blockquote: ({ node: _node, ...props }: MarkdownElementProps<React.BlockquoteHTMLAttributes<HTMLQuoteElement>>) => {
+    const direction = useContext(MarkdownRenderContext)?.direction ?? "auto";
+    return <blockquote {...props} dir={props.dir ?? direction} className="md-blockquote" />;
+  },
   hr: () => <hr className="md-horizontal-rule" />,
 
   h1: heading(1),
@@ -3616,9 +3622,9 @@ StableMarkdown.displayName = "StableMarkdown";
 export const MarkdownRenderer = memo(StreamingMarkdownView);
 
 const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, streamingTail = false,
-  renderInlineVisualizations, allowVisualizationInteractions = false, allowWideBlocks = false }: {
+  renderInlineVisualizations, allowVisualizationInteractions = false, allowWideBlocks = false, direction = "auto" }: {
   part: MarkdownPart; scopeId: string; resolved: ResolvedTheme; plugins: MarkdownRemarkPlugins; openFence?: number; streamingTail?: boolean;
-  renderInlineVisualizations?: OrdinaryVisualizationRenderer; allowVisualizationInteractions?: boolean; allowWideBlocks?: boolean;
+  renderInlineVisualizations?: OrdinaryVisualizationRenderer; allowVisualizationInteractions?: boolean; allowWideBlocks?: boolean; direction?: "auto" | "ltr" | "rtl";
 }) => {
   const resources = useContext(MarkdownResourceContext);
   const headingId = useMemo(() => createMarkdownHeadingIdAssigner(`${scopeId}-p${part.start}`), [scopeId, part.start]);
@@ -3642,7 +3648,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
       isStreaming: streamingTail, partStart: part.start,
     }), [part.content, part.start, fence, renderInlineVisualizations, streamingTail]);
   const renderContext = useMemo(() => ({ resolvedTheme: resolved, scopeId, headingId, streamingTail,
-    source: visualization.content, allowWideBlocks }), [resolved, scopeId, headingId, streamingTail, visualization.content, allowWideBlocks]);
+    source: visualization.content, allowWideBlocks, direction }), [resolved, scopeId, headingId, streamingTail, visualization.content, allowWideBlocks, direction]);
   const piecePlugins = useMemo<MarkdownRemarkPlugins>(() => visualization.references.size
     ? [...plugins, [remarkOrdinaryVisualizations, visualization.references]] : plugins,
   [plugins, visualization.references]);
@@ -3662,7 +3668,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
 });
 
 function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId,
-  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false, allowBracketMath = true }: Props) {
+  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false, allowBracketMath = true, direction = "auto" }: Props) {
   content = withoutCodeCommentDirectives(content);
   const resolved = useResolvedTheme();
   const rawId = useId();
@@ -3693,13 +3699,13 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   // a finished block under another component remounted its measured DOM.
   const committed = useMemo(() => view.wholeDocument ? [] : view.parts.map(part =>
     <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins}
-      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />),
-  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks]);
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} />),
+  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks, direction]);
   const galleryOwnerKey = resources.conversationId ?? resources.sourceThreadId ?? "";
-  return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider ownerKey={galleryOwnerKey}><div key={galleryOwnerKey} id={scopeId} className="md-body">
+  return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider ownerKey={galleryOwnerKey}><div key={galleryOwnerKey} id={scopeId} dir={direction} className="md-body">
     {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
       streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins}
-      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />]}
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} />]}
   </div></MarkdownImageGalleryProvider></MarkdownResourceContext.Provider>;
 }
 
