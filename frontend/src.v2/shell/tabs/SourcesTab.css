@@ -185,7 +185,7 @@ button.mc-conversation-source-detail-heading { cursor: pointer; border-radius: c
   width: 520px; max-width: 92vw; overflow: hidden; outline: none;
   border-radius: calc(1.25rem * var(--corner-radius-scale));
   background: color-mix(in oklab, var(--codex-surface-elevated-secondary) 90%, transparent);
-  backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
   box-shadow: 0 0 0 .5px var(--border-soft), 0 4px 8px -2px #0000001a;
   color: var(--text-primary); font-family: var(--font-ui); font-size: var(--text-base); line-height: 1.5;
 }

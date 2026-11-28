@@ -400,4 +400,54 @@ describe("QuickOpen", () => {
     expect(css).toContain("border-radius: 16px");
     expect(css).toContain("backdrop-filter: blur(24px)");
   });
+
+  it("keeps standard backdrop-filter: blur(24px) and 65% surface after LightningCSS production minification", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { createRequire } = await import("node:module");
+    const { resolve } = await import("node:path");
+    const require = createRequire(import.meta.url);
+    const { transform } = require("lightningcss") as typeof import("lightningcss");
+    const css = readFileSync(resolve(process.cwd(), "src.v2/overlays/UnifiedSearchDialog.css"), "utf8");
+    const minified = transform({
+      filename: "UnifiedSearchDialog.css",
+      code: Buffer.from(css),
+      minify: true,
+    }).code.toString();
+    expect(minified).toMatch(/(?<!-)backdrop-filter:\s*blur\(24px\)/);
+    expect(minified).toContain("65%");
+  });
+
+  it("never places standard backdrop-filter before -webkit-backdrop-filter in src.v2 CSS blocks", async () => {
+    const { readdirSync, readFileSync } = await import("node:fs");
+    const { join, relative, resolve } = await import("node:path");
+    const rootDir = resolve(process.cwd(), "src.v2");
+    const cssFiles: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".css")) cssFiles.push(full);
+      }
+    };
+    walk(rootDir);
+
+    const violations: string[] = [];
+    for (const file of cssFiles) {
+      const content = readFileSync(file, "utf8");
+      for (const block of content.split("}")) {
+        const body = block.split("{").pop() ?? "";
+        const propNames = body
+          .split(";")
+          .map((decl) => decl.trim())
+          .filter(Boolean)
+          .map((decl) => decl.split(":")[0].trim());
+        const standardIdx = propNames.indexOf("backdrop-filter");
+        const webkitIdx = propNames.indexOf("-webkit-backdrop-filter");
+        if (standardIdx !== -1 && webkitIdx !== -1 && standardIdx < webkitIdx) {
+          violations.push(relative(rootDir, file));
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

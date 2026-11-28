@@ -31,7 +31,6 @@
   border: 1px solid var(--codex-border-default);
   background: color-mix(in oklab, var(--surface-base) 65%, transparent);
   backdrop-filter: blur(24px);
-  -webkit-backdrop-filter: blur(24px);
   box-shadow: 0px 16px 32px -8px rgba(0, 0, 0, 0.19);
   padding-bottom: 0;
 }
