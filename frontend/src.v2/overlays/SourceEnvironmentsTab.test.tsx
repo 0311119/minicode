@@ -79,8 +79,9 @@ it("keeps the form draft across hidden Settings and an authoritative file confli
   expect(screen.getByRole("textbox", { name: "设置脚本 · default" })).toHaveProperty("value", "unsaved setup contents");
   saveFailure = true;
   fireEvent.click(screen.getByRole("button", { name: "保存" }));
-  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Error: File changed outside MiniCode. Draft kept.");
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "此环境文件已在外部被修改。继续重新读取将放弃当前未保存的编辑。");
   expect(screen.getByRole("textbox", { name: "设置脚本 · default" })).toHaveProperty("value", "unsaved setup contents");
+  expect(screen.getByRole("button", { name: "放弃编辑并重新读取" })).toBeTruthy();
   expect(fetchSettings.mock.calls.some(([url, init]) => new URL(url).pathname.endsWith("/selection") && init?.method === "PUT")).toBe(false);
 });
 
@@ -236,4 +237,124 @@ it("keeps a pending save locked through hiding and reopening the editor", async 
   await screen.findByRole("button", { name: "编辑环境 App" });
   expect(fetchSettings.mock.calls.filter(([input, init]) => init?.method === "PUT" && !new URL(input).pathname.endsWith("/selection"))).toHaveLength(1);
   expect(useAppStore.getState().draft).toBe("untouched conversation draft");
+});
+
+it("FE-LOCAL-ENVIRONMENT-NO-CHANGES-SAVE disables Save for unchanged saved environments and re-enables on edits", async () => {
+  saved = {
+    config_path: path,
+    revision: "rev-1",
+    environment: { version: 1, name: "Existing Env", setup: { script: "npm ci" }, cleanup: { script: "echo clean" }, actions: [] },
+  };
+  render(<SourceEnvironmentsTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "查看环境 Existing Env" }));
+  fireEvent.click(await screen.findByRole("button", { name: "编辑环境 Existing Env" }));
+  const saveButton = await screen.findByRole("button", { name: "保存" }) as HTMLButtonElement;
+  expect(saveButton.disabled).toBe(true);
+  expect(saveButton.title).toBe("没有可保存更改");
+  expect(screen.getByRole("status").textContent).toBe("没有可保存更改");
+
+  const nameInput = screen.getByRole("textbox", { name: "环境名称" }) as HTMLInputElement;
+  fireEvent.change(nameInput, { target: { value: "Existing Env Modified" } });
+  expect(saveButton.disabled).toBe(false);
+  expect(screen.queryByText("没有可保存更改")).toBeNull();
+
+  // Switching script tabs and reverting to original value disables Save again
+  fireEvent.click(within(screen.getByRole("tablist", { name: "设置脚本" })).getByRole("tab", { name: "Linux" }));
+  fireEvent.change(nameInput, { target: { value: "Existing Env" } });
+  expect(saveButton.disabled).toBe(true);
+  expect(screen.getByRole("status").textContent).toBe("没有可保存更改");
+});
+
+it("FE-LOCAL-ENVIRONMENT-UNSAVED-NAVIGATION confirms before leaving dirty edits on both breadcrumbs and discards cleanly", async () => {
+  saved = {
+    config_path: path,
+    revision: "rev-1",
+    environment: { version: 1, name: "Saved Env", setup: { script: "echo saved setup" }, cleanup: { script: "" }, actions: [] },
+  };
+  const view = render(<SourceEnvironmentsTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "查看环境 Saved Env" }));
+  fireEvent.click(await screen.findByRole("button", { name: "编辑环境 Saved Env" }));
+  await screen.findByRole("heading", { name: "编辑本地环境" });
+
+  // Unchanged navigation leaves immediately without dialog
+  fireEvent.click(within(screen.getByRole("navigation", { name: "设置导航" })).getByRole("button", { name: "App" }));
+  await screen.findByRole("button", { name: "编辑环境 Saved Env" });
+
+  // Edit name and setup script, then click project breadcrumb -> keep editing retains draft
+  fireEvent.click(screen.getByRole("button", { name: "编辑环境 Saved Env" }));
+  await screen.findByRole("heading", { name: "编辑本地环境" });
+  fireEvent.change(screen.getByRole("textbox", { name: "环境名称" }), { target: { value: "Unsaved Env" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "设置脚本 · default" }), { target: { value: "echo unsaved" } });
+  fireEvent.click(within(screen.getByRole("navigation", { name: "设置导航" })).getByRole("button", { name: "App" }));
+  const confirmKeep = await screen.findByRole("dialog", { name: "放弃更改？" });
+  fireEvent.click(within(confirmKeep).getByRole("button", { name: "继续编辑" }));
+  expect(screen.queryByRole("dialog", { name: "放弃更改？" })).toBeNull();
+  expect((screen.getByRole("textbox", { name: "环境名称" }) as HTMLInputElement).value).toBe("Unsaved Env");
+  expect((screen.getByRole("textbox", { name: "设置脚本 · default" }) as HTMLTextAreaElement).value).toBe("echo unsaved");
+
+  // Click root "环境" breadcrumb -> Escape closes confirm and keeps editor open
+  fireEvent.click(within(screen.getByRole("navigation", { name: "设置导航" })).getByRole("button", { name: "环境" }));
+  const confirmEsc = await screen.findByRole("dialog", { name: "放弃更改？" });
+  fireEvent.keyDown(confirmEsc, { key: "Escape" });
+  expect(screen.queryByRole("dialog", { name: "放弃更改？" })).toBeNull();
+  expect((screen.getByRole("textbox", { name: "环境名称" }) as HTMLInputElement).value).toBe("Unsaved Env");
+
+  // Confirm discard -> returns to projects list, and reopening reloads persisted disk values
+  fireEvent.click(within(screen.getByRole("navigation", { name: "设置导航" })).getByRole("button", { name: "环境" }));
+  const confirmDiscard = await screen.findByRole("dialog", { name: "放弃更改？" });
+  fireEvent.click(within(confirmDiscard).getByRole("button", { name: "放弃更改" }));
+  await screen.findByRole("button", { name: "查看环境 Saved Env" });
+  view.rerender(<SourceEnvironmentsTab active />);
+  fireEvent.click(await screen.findByRole("button", { name: "查看环境 Saved Env" }));
+  fireEvent.click(await screen.findByRole("button", { name: "编辑环境 Saved Env" }));
+  expect((await screen.findByRole("textbox", { name: "环境名称" }) as HTMLInputElement).value).toBe("Saved Env");
+  expect((screen.getByRole("textbox", { name: "设置脚本 · default" }) as HTMLTextAreaElement).value).toBe("echo saved setup");
+});
+
+it("FE-LOCAL-ENVIRONMENT-CONFLICT-RECOVERY exposes reload action on 409 conflict and submits new revision afterwards", async () => {
+  saved = {
+    config_path: path,
+    revision: "rev-initial",
+    environment: { version: 1, name: "Env Disk", setup: { script: "echo v1" }, cleanup: { script: "" }, actions: [] },
+  };
+  const view = render(<SourceEnvironmentsTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "查看环境 Env Disk" }));
+  fireEvent.click(await screen.findByRole("button", { name: "编辑环境 Env Disk" }));
+  const nameInput = await screen.findByRole("textbox", { name: "环境名称" }) as HTMLInputElement;
+  fireEvent.change(nameInput, { target: { value: "Env Local Conflict Draft" } });
+
+  // External disk modification happens before Save
+  saved = {
+    config_path: path,
+    revision: "rev-external-2",
+    environment: { version: 1, name: "Env External Disk", setup: { script: "echo external" }, cleanup: { script: "" }, actions: [] },
+  };
+  saveFailure = true;
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  expect((await screen.findByRole("alert")).textContent).toBe("此环境文件已在外部被修改。继续重新读取将放弃当前未保存的编辑。");
+  expect(nameInput.value).toBe("Env Local Conflict Draft");
+  const reloadBtn = screen.getByRole("button", { name: "放弃编辑并重新读取" });
+  expect(screen.queryByRole("button", { name: "保存" })).toBeNull();
+
+  // Conflict state and draft persist across hiding/reopening Settings
+  view.rerender(<SourceEnvironmentsTab active={false} />);
+  view.rerender(<SourceEnvironmentsTab active />);
+  expect((screen.getByRole("textbox", { name: "环境名称" }) as HTMLInputElement).value).toBe("Env Local Conflict Draft");
+  expect(screen.getByRole("button", { name: "放弃编辑并重新读取" })).toBeTruthy();
+
+  // Explicit discard/reload fetches new disk document + revision without leaving editor
+  saveFailure = false;
+  fireEvent.click(screen.getByRole("button", { name: "放弃编辑并重新读取" }));
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "环境名称" }) as HTMLInputElement).value).toBe("Env External Disk"));
+  expect((screen.getByRole("textbox", { name: "设置脚本 · default" }) as HTMLTextAreaElement).value).toBe("echo external");
+  const saveAfterReload = screen.getByRole("button", { name: "保存" }) as HTMLButtonElement;
+  expect(saveAfterReload.disabled).toBe(true);
+
+  fireEvent.change(screen.getByRole("textbox", { name: "环境名称" }), { target: { value: "Env Merged V3" } });
+  expect(saveAfterReload.disabled).toBe(false);
+  fireEvent.click(saveAfterReload);
+  await screen.findByRole("heading", { name: "Env Merged V3" });
+  const puts = fetchSettings.mock.calls.filter(([input, init]) => init?.method === "PUT" && !new URL(input).pathname.endsWith("/selection"));
+  expect(puts).toHaveLength(2);
+  expect(JSON.parse(puts[1][1].body)).toMatchObject({ expected_revision: "rev-external-2", environment: { name: "Env Merged V3" } });
 });

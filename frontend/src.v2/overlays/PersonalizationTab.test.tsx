@@ -201,7 +201,7 @@ it("keeps a failed instruction draft across hidden settings and task changes unt
   fireEvent.click(screen.getByRole("button", { name: "编辑 MiniCode 自定义指令" }));
   fireEvent.change(await screen.findByRole("textbox", { name: "自定义指令" }), { target: { value: "keep unsaved instruction" } });
   fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
-  expect(await screen.findByRole("alert")).toHaveProperty("textContent", expect.stringContaining("read-only"));
+  expect(await screen.findByRole("alert")).toHaveProperty("textContent", "无法保存自定义指令");
   view.rerender(<PersonalizationTab active={false} />); act(() => useAppStore.setState({ conversationId: "another-task" })); view.rerender(<PersonalizationTab active />);
   expect(screen.getByRole("textbox", { name: "自定义指令" })).toHaveProperty("value", "keep unsaved instruction");
   mocks.confirm.mockResolvedValueOnce(false);
@@ -307,4 +307,51 @@ it("ignores IME Ctrl+Enter and Meta+S composition events without saving or closi
   expect(fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true, isComposing: false })).toBe(false);
   await waitFor(() => expect(mocks.request).toHaveBeenCalledWith("local", "update-instructions", { instructions: draft }));
   expect(mocks.request.mock.calls.filter(([, action]) => action === "update-instructions")).toHaveLength(1);
+});
+
+it("FE-PERSONALIZATION-SAVE-ERROR-PRESENTATION hides raw IPC and path details from alerts/toasts while preserving draft and retry", async () => {
+  const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const authored = "保持自定义指令内容\n恢复文件障碍后直接重试";
+  try {
+    mocks.request.mockImplementation(async (_host, action, payload) => {
+      if (action === "read-memory") return memory();
+      if (action === "read-instructions") return instructions("original instruction");
+      if (action === "update-instructions") {
+        throw new Error("Error invoking remote method 'minicode:settings:request': Error: 无法保存自定义指令：[Errno 21] Is a directory: '/audit/profile/config/AGENTS.md'");
+      }
+      return payload;
+    });
+
+    const view = render(<PersonalizationTab />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" }));
+    const editor = await screen.findByRole("textbox", { name: "自定义指令" }) as HTMLTextAreaElement;
+    await waitFor(() => expect(editor.value).toBe("original instruction"));
+    fireEvent.change(editor, { target: { value: authored } });
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe("无法保存自定义指令");
+    expect(alert.textContent).not.toMatch(/Error invoking remote method|Errno|AGENTS\.md|Is a directory/);
+    expect(mocks.toast).toHaveBeenCalledWith("无法保存自定义指令", "error");
+    expect(mocks.toast.mock.calls[0][0]).not.toMatch(/Error invoking remote method|Errno|AGENTS\.md/);
+    expect(errSpy).toHaveBeenCalled();
+
+    // Hiding and returning retains draft and localized error
+    view.rerender(<PersonalizationTab active={false} />);
+    view.rerender(<PersonalizationTab active />);
+    expect((screen.getByRole("textbox", { name: "自定义指令" }) as HTMLTextAreaElement).value).toBe(authored);
+    expect(screen.getByRole("alert").textContent).toBe("无法保存自定义指令");
+
+    // Remove filesystem obstacle and retry directly: succeeds, writes authored instructions, restores edit button focus
+    mocks.request.mockImplementation(async (_host, action, payload) =>
+      action === "read-memory" ? memory()
+        : action === "read-instructions" ? instructions("original instruction")
+        : action === "update-instructions" ? instructions(payload.instructions) : {});
+    fireEvent.click(screen.getByRole("button", { name: "保存", exact: true }));
+    const editBtn = await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" });
+    expect(mocks.toast).toHaveBeenCalledWith("自定义指令已保存", "success");
+    expect(document.activeElement).toBe(editBtn);
+  } finally {
+    errSpy.mockRestore();
+  }
 });

@@ -45,8 +45,10 @@
 .source-environment-action > .source-environment-section-heading > div { display: grid; gap: 8px; }
 .source-environment-action > .source-environment-section-heading > div > span { color: var(--text-muted); font-size: var(--mc-font-caption); }
 .source-environment-empty { padding: 16px; color: var(--text-muted); font-size: var(--text-xs); line-height: 16px; text-align: center; }
-.source-environment-save { display: flex; justify-content: flex-end; }
+.source-environment-save { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
 .source-environment-save > button { background: var(--text-primary); color: var(--surface-base); }
+.source-environment-save > button:disabled { opacity: 0.45; cursor: not-allowed; }
+.source-environment-save-hint { color: var(--text-muted); font-size: var(--text-xs); line-height: 16px; }
 .source-environment-breadcrumb { display: flex; align-items: center; gap: 12px; color: var(--text-muted); font-size: var(--mc-font-secondary); }
 .source-environment-breadcrumb > button { padding: 0; background: transparent; border: 0; color: inherit; cursor: pointer; font: inherit; }
 .source-environment-breadcrumb > span { color: var(--text-primary); }

@@ -3,7 +3,8 @@ import { ChevronRight, Pencil, Plus, Bug, FlaskConical, Play, Settings2, Trash2 
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { ContextMenu } from "../components/ContextMenu";
-import { environmentRequest, type EnvironmentDocument, type EnvironmentScript, type LocalEnvironment, type LocalEnvironmentAction, type ProjectEnvironments } from "../protocol/local-environments";
+import { showConfirm } from "./DialogService";
+import { environmentRequest, isEnvironmentConflictError, type EnvironmentDocument, type EnvironmentScript, type LocalEnvironment, type LocalEnvironmentAction, type ProjectEnvironments } from "../protocol/local-environments";
 import { openPreferredWebLink } from "../lib/open-preferred-target";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./SourceEnvironmentsTab.css";
@@ -23,10 +24,39 @@ type ProjectEnvironmentsWithDiscovery = ProjectEnvironments & {
   project_environments?: ProjectEnvironmentEntry[];
   inherited_environments?: ProjectEnvironmentEntry[];
 };
-type Draft = EnvironmentDocument & { environment: LocalEnvironment; selectionWorktree: string };
+type Draft = EnvironmentDocument & {
+  environment: LocalEnvironment;
+  baseline: LocalEnvironment | null;
+  initial: LocalEnvironment;
+  selectionWorktree: string;
+  conflict?: boolean;
+};
 const platforms = ["default", "darwin", "linux", "win32"] as const;
 const actionIcons = { tool: Settings2, run: Play, debug: Bug, test: FlaskConical };
 const blankEnvironment = (name: string): LocalEnvironment => ({ version: 1, name, setup: { script: "" }, cleanup: { script: "" }, actions: [] });
+
+const normalizeScript = (value?: EnvironmentScript) => ({
+  script: value?.script ?? "",
+  darwin: value?.darwin?.script ?? "",
+  linux: value?.linux?.script ?? "",
+  win32: value?.win32?.script ?? "",
+});
+
+const normalizeEnvironment = (value: LocalEnvironment) => ({
+  version: value.version,
+  name: value.name,
+  setup: normalizeScript(value.setup),
+  cleanup: normalizeScript(value.cleanup),
+  actions: value.actions.map(action => ({
+    name: action.name,
+    command: action.command,
+    icon: action.icon || "tool",
+    platform: action.platform ?? null,
+  })),
+});
+
+const areEnvironmentsEqual = (left: LocalEnvironment, right: LocalEnvironment): boolean =>
+  JSON.stringify(normalizeEnvironment(left)) === JSON.stringify(normalizeEnvironment(right));
 
 export function SourceEnvironmentsTab({ active = true, hideIntroDescription = false }: { active?: boolean; hideIntroDescription?: boolean }) {
   const { t } = useI18n();
@@ -44,9 +74,11 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [revision, setRevision] = useState(0);
+  const [editorInstanceKey, setEditorInstanceKey] = useState(0);
   const [createOnLoad, setCreateOnLoad] = useState(false);
   const readOperation = useRef<AbortController | null>(null);
   const writePending = useRef(false);
+  const saveHintId = useId();
   const draft = editPath ? drafts[editPath] : null;
   useEffect(() => {
     if (!active) return;
@@ -72,45 +104,108 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
   useEffect(() => {
     if (info && createOnLoad) { setCreateOnLoad(false); createEnvironment(); }
   }, [info, createOnLoad]);
-  const openEditor = async (configPath: string) => {
+  const openEditor = async (configPath: string, { forceReload = false } = {}) => {
     setError("");
-    if (drafts[configPath]) { setEditPath(configPath); return; }
+    if (!forceReload && drafts[configPath]) { setEditPath(configPath); return; }
     readOperation.current?.abort();
     const controller = readOperation.current = new AbortController();
+    const worktreePath = info?.worktree_path ?? drafts[configPath]?.selectionWorktree ?? "";
     setBusy(true);
     try {
-      const document = await environmentRequest<EnvironmentDocument>({ workspace_root: project!.path, config_path: configPath, execution_root: info!.worktree_path }, undefined, "", controller.signal);
+      const document = await environmentRequest<EnvironmentDocument>({ workspace_root: project!.path, config_path: configPath, execution_root: worktreePath }, undefined, "", controller.signal);
       if (controller.signal.aborted || readOperation.current !== controller) return;
-      setDrafts(current => ({ ...current, [configPath]: { ...document, environment: document.environment || blankEnvironment(project!.name), selectionWorktree: info!.worktree_path } }));
+      const initial = document.environment || blankEnvironment(project!.name);
+      setDrafts(current => ({
+        ...current,
+        [configPath]: {
+          ...document,
+          environment: initial,
+          baseline: document.environment,
+          initial,
+          selectionWorktree: worktreePath,
+          conflict: false,
+        },
+      }));
       setEditPath(configPath);
+      if (forceReload) setEditorInstanceKey(value => value + 1);
     } catch (reason) { if (!controller.signal.aborted) setError(String(reason)); }
     finally { if (!controller.signal.aborted) setBusy(false); }
   };
   const updateDraft = (environment: LocalEnvironment) => setDrafts(current => ({ ...current, [editPath!]: { ...current[editPath!], environment } }));
-  const select = async (configPath: string, worktreePath = info!.worktree_path) => {
+  const clearDraft = (configPath: string) => setDrafts(current => {
+    if (!(configPath in current)) return current;
+    const next = { ...current };
+    delete next[configPath];
+    return next;
+  });
+  const select = async (configPath: string, worktreePath = info?.worktree_path ?? "") => {
     await environmentRequest({}, { workspace_root: project!.path, config_path: configPath, worktree_path: worktreePath }, "/selection");
     window.dispatchEvent(new Event("local-environments:changed"));
     setRevision(value => value + 1);
   };
   const save = async () => {
-    if (writePending.current) return;
+    if (writePending.current || !draft || draft.conflict) return;
     writePending.current = true;
-    const submitted = draft!;
+    const submitted = draft;
     const submittedProject = project!;
     setBusy(true); setError("");
     try {
       const environment = { ...submitted.environment, actions: submitted.environment.actions.filter(action => action.name.trim() || action.command.trim()) };
       const saved = await environmentRequest<EnvironmentDocument>({}, { workspace_root: submittedProject.path, config_path: submitted.config_path, expected_revision: submitted.revision, environment, worktree_path: submitted.selectionWorktree });
-      setDrafts(current => ({ ...current, [submitted.config_path]: { ...saved, environment: saved.environment!, selectionWorktree: submitted.selectionWorktree } }));
+      clearDraft(submitted.config_path);
       await select(saved.config_path, submitted.selectionWorktree);
       setSummaryPath(saved.config_path);
       setEditPath(null);
-    } catch (reason) { setError(String(reason)); }
+    } catch (reason) {
+      if (isEnvironmentConflictError(reason)) {
+        setDrafts(current => current[submitted.config_path]
+          ? { ...current, [submitted.config_path]: { ...current[submitted.config_path], conflict: true } }
+          : current);
+        setError(t("此环境文件已在外部被修改。继续重新读取将放弃当前未保存的编辑。"));
+      } else {
+        setError(String(reason));
+      }
+    }
     finally { writePending.current = false; setBusy(false); }
+  };
+  const discardConflictAndReload = async () => {
+    if (busy || writePending.current || !editPath) return;
+    await openEditor(editPath, { forceReload: true });
+    setRevision(value => value + 1);
   };
   const createEnvironment = () => {
     const path = info!.configs.length ? info!.default_config_path.replace(/environment\.toml$/, `environment-${crypto.randomUUID()}.toml`) : info!.default_config_path;
     void openEditor(path);
+  };
+  const isDirty = Boolean(draft && !areEnvironmentsEqual(draft.environment, draft.initial));
+  const hasSaveableChanges = Boolean(draft && (draft.baseline === null || !areEnvironmentsEqual(draft.environment, draft.baseline)));
+  const hasIncompleteAction = Boolean(draft && draft.environment.actions.some(action => Boolean(action.name.trim()) !== Boolean(action.command.trim())));
+  const saveDisabledReason = !draft || busy || draft.conflict ? ""
+    : !draft.environment.name.trim() ? t("请输入环境名称")
+    : hasIncompleteAction ? t("请填写完整操作名称和脚本")
+    : !hasSaveableChanges ? t("没有可保存更改") : "";
+  const showNoChangesHint = Boolean(draft && !draft.conflict && !busy && draft.environment.name.trim() && !hasIncompleteAction && !hasSaveableChanges);
+  const navigateFromEditor = async (target: "root" | "project") => {
+    if (busy || writePending.current) return;
+    if (draft && isDirty) {
+      const confirmed = await showConfirm({
+        title: t("放弃更改？"),
+        message: t("放弃对本地环境的未保存更改？"),
+        confirmLabel: t("放弃更改"),
+        cancelLabel: t("继续编辑"),
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    if (editPath) clearDraft(editPath);
+    setError("");
+    setEditPath(null);
+    if (target === "root") {
+      setProject(null);
+      setInfo(null);
+    } else {
+      setRevision(value => value + 1);
+    }
   };
   const entries: ProjectEnvironmentEntry[] = info ? [...(info.project_environments || info.configs), ...(info.inherited_environments || [])] : [];
   const document = entries.find(entry => entry.config_path === summaryPath) || (summaryPath ? null : entries[0]);
@@ -118,10 +213,13 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
     readOperation.current?.abort();
     setInfo(discovery); setProject(item); setSummaryPath(configPath); setEditPath(null); setCreateOnLoad(create);
   };
+  const displayedError = draft?.conflict
+    ? t("此环境文件已在外部被修改。继续重新读取将放弃当前未保存的编辑。")
+    : error;
 
   return <section className={`source-environments${project ? " source-environment-detail" : ""}${draft ? " source-environment-editor" : ""}`} aria-label={t("本地环境")}>
-    {project && <nav className="source-environment-breadcrumb" aria-label={t("设置导航")}><button type="button" disabled={busy} onClick={() => { setEditPath(null); setProject(null); setInfo(null); }}>{t("环境")}</button><ChevronRight size={14} /><button type="button" disabled={busy} onClick={() => setEditPath(null)}>{project.name}</button>{draft && <><ChevronRight size={14} /><span>{t("编辑")}</span></>}</nav>}
-    {error && <p className="source-environment-error" role="alert">{error}</p>}
+    {project && <nav className="source-environment-breadcrumb" aria-label={t("设置导航")}><button type="button" disabled={busy} onClick={() => { if (draft) { void navigateFromEditor("root"); } else { setEditPath(null); setProject(null); setInfo(null); } }}>{t("环境")}</button><ChevronRight size={14} /><button type="button" disabled={busy} onClick={() => { if (draft) { void navigateFromEditor("project"); } else { setEditPath(null); } }}>{project.name}</button>{draft && <><ChevronRight size={14} /><span>{t("编辑")}</span></>}</nav>}
+    {displayedError && <p className="source-environment-error" role="alert">{displayedError}</p>}
     {!project ? <>
       {!hideIntroDescription && <p className="settings-section-description">{t("本地环境用于配置项目工作树的设置脚本和操作。")} <button type="button" className="source-environment-learn" onClick={() => void openPreferredWebLink("https://developers.openai.com/codex/app/local-environments")}>{t("了解更多")}</button></p>}
       <div className="source-environment-section-heading"><h3>{t("选择项目")}</h3><button type="button" className="settings-action-button" onClick={() => useAppStore.setState({ projectEditTarget: "create" })}>{t("添加项目")}</button></div>
@@ -129,7 +227,7 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
         : projectsStatus === "error" ? <div className="settings-card source-environment-project-state"><div role="alert"><span>{t("无法加载项目")}</span><p>{projectsError}</p></div><button type="button" className="settings-action-button" onClick={() => setProjectsRevision(value => value + 1)}>{t("重试")}</button></div>
         : projects.length === 0 ? <div className="settings-card source-environment-project-state source-environment-project-empty"><p>{t("尚无项目。添加项目以配置本地环境。")}</p><button type="button" className="settings-action-button" data-primary="true" onClick={() => useAppStore.setState({ projectEditTarget: "create" })}>{t("添加项目")}</button></div>
         : <div className="source-environment-projects" role="list" aria-label={t("可用项目")}>{projects.map(item => <ProjectEnvironmentGroup key={item.path} project={item} active={active} executionRoot={currentRoot} onOpen={(discovery, configPath, create) => navigate(item, discovery, configPath, create)} />)}</div>}
-    </> : draft ? <>
+    </> : draft ? <div key={`${draft.config_path}:${editorInstanceKey}`}>
       <header className="settings-page-heading"><h2>{t("编辑本地环境")}</h2></header>
       <div className="settings-card source-environment-name"><label>{t("名称")}<input aria-label={t("环境名称")} value={draft.environment.name} disabled={busy} onChange={event => updateDraft({ ...draft.environment, name: event.target.value })} /></label></div>
       <ScriptEditor kind="setup" value={draft.environment.setup} disabled={busy} onChange={setup => updateDraft({ ...draft.environment, setup })} />
@@ -137,8 +235,12 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
       <div className="source-environment-section-heading"><h3>{t("操作")}</h3><button type="button" className="settings-action-button" disabled={busy} onClick={() => updateDraft({ ...draft.environment, actions: [...draft.environment.actions, { name: "", command: "", icon: "tool" }] })}>{t("添加操作")}</button></div>
       <p className="settings-section-description">{t("这些操作可以运行任意命令，并显示在任务标题栏中。")}</p>
       <div className="source-environment-actions">{draft.environment.actions.length ? draft.environment.actions.map((action, index) => <ActionEditor key={index} action={action} index={index} disabled={busy} onChange={next => updateDraft({ ...draft.environment, actions: draft.environment.actions.map((item, at) => at === index ? next : item) })} onRemove={() => updateDraft({ ...draft.environment, actions: draft.environment.actions.filter((_, at) => at !== index) })} />) : <div className="settings-card source-environment-empty">{t("添加操作以从本地工具栏运行命令")}</div>}</div>
-      <div className="source-environment-save"><button type="button" className="settings-action-button" disabled={busy || !draft.environment.name.trim() || draft.environment.actions.some(action => Boolean(action.name.trim()) !== Boolean(action.command.trim()))} onClick={() => void save()}>{busy ? t("正在保存…") : t("保存")}</button></div>
-    </> : info ? <>
+      <div className="source-environment-save">
+        {showNoChangesHint && <span id={saveHintId} className="source-environment-save-hint" role="status">{t("没有可保存更改")}</span>}
+        {draft.conflict ? <button type="button" className="settings-action-button" disabled={busy} onClick={() => void discardConflictAndReload()}>{t("放弃编辑并重新读取")}</button>
+          : <button type="button" className="settings-action-button" disabled={busy || Boolean(saveDisabledReason)} title={saveDisabledReason || undefined} aria-describedby={showNoChangesHint ? saveHintId : undefined} onClick={() => void save()}>{busy ? t("正在保存…") : t("保存")}</button>}
+      </div>
+    </div> : info ? <>
       <header className="source-environment-section-heading source-environment-summary-heading"><h2>{document?.environment?.name || project.name}</h2><button type="button" className="settings-action-button" disabled={busy} aria-label={document?.environment ? t("编辑环境 {name}", { name: document.environment.name }) : undefined} onClick={() => document ? void openEditor(document.config_path) : createEnvironment()}>{document?.environment ? <><Pencil size={14} />{t("编辑")}</> : t("创建本地环境")}</button></header>
       {document?.error ? <div className="settings-card source-environment-project-state source-environment-project-error" role="alert"><span>{document.file_name || document.config_path}</span><p>{document.error.message || document.error.code}</p><code>{document.config_path}</code></div> : document?.environment ? <div className="source-environment-summary" key={document.config_path}>
         <ScriptSummary kind="setup" value={document.environment.setup} />

@@ -89,9 +89,10 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
       patchInstructions(owner, { payload, draft: undefined });
       if (currentHost.current === owner) { restoreEditFocusRef.current = true; setEditingInstructions(false); pushToast(tr("自定义指令已保存"), "success"); }
     } catch (error) {
-      const message = errorMessage(error);
-      patchInstructions(owner, { saveError: message });
-      if (currentHost.current === owner) pushToast(tr("自定义指令保存失败：{v0}", { v0: message }), "error");
+      console.error("[personalization] instructions_save_failed", { hostId: owner, error });
+      const localizedError = tr("无法保存自定义指令");
+      patchInstructions(owner, { saveError: localizedError });
+      if (currentHost.current === owner) pushToast(localizedError, "error");
     } finally { patchInstructions(owner, { saving: false }); }
   };
   const onEditorKeyDown = (event: KeyboardEvent<HTMLElement>) => {
@@ -136,7 +137,7 @@ export const PersonalizationTab = ({ active = true }: { active?: boolean }) => {
     {editor.loadError && <div className="personalization-editor-error" role="alert"><span>{tr("自定义指令暂时不可用")}：{editor.loadError}</span><button type="button" className="settings-action-button" onClick={() => void loadInstructions(hostId)} disabled={editor.loading || editor.saving}>{tr("重试")}</button></div>}
     {editor.loading && !editor.payload ? <div className="personalization-loading" role="status"><LoaderCircle className="settings-spin" aria-hidden="true" />{tr("正在读取指令…")}</div>
       : editor.payload && <textarea className="personalization-instructions-input" aria-label={tr("自定义指令")} value={contents} onChange={event => patchInstructions(hostId, { draft: event.target.value, saveError: "" })} rows={13} spellCheck={false} disabled={editor.saving} placeholder={tr("添加自定义指令…")} autoFocus />}
-    {editor.saveError && <p className="personalization-inline-error" role="alert">{tr("自定义指令保存失败：{v0}", { v0: editor.saveError })}</p>}
+    {editor.saveError && <p className="personalization-inline-error" role="alert">{editor.saveError}</p>}
   </section>;
 
   const payload = memory.payload;

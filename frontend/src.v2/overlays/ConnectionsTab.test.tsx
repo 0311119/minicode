@@ -151,7 +151,8 @@ describe("desktop remote connection controls", () => {
     await waitFor(() => expect((screen.getByLabelText("主机名") as HTMLInputElement).value).toBe("alice@server"));
     expect((screen.getByLabelText("显示名称") as HTMLInputElement).value).toBe("My server");
     expect((screen.getByLabelText("SSH 端口") as HTMLInputElement).value).toBe("2222");
-    await waitFor(() => expect(screen.getByRole("dialog", { name: "添加 SSH 连接" }).textContent).toContain("Configuration cannot be written"));
+    await waitFor(() => expect(screen.getByRole("dialog", { name: "添加 SSH 连接" }).textContent).toContain("无法保存远程连接"));
+    expect(screen.getByRole("dialog", { name: "添加 SSH 连接" }).textContent).not.toContain("Configuration cannot be written");
   });
 
   it("opens discovery only after success, sorts aliases and excludes already saved alias identities", async () => {
@@ -299,7 +300,7 @@ describe("desktop remote connection controls", () => {
     const dialog = await screen.findByRole("dialog", { name: "添加 SSH 连接" });
     fireEvent.click(within(dialog).getByRole("checkbox", { name: "选择 build" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "添加" }));
-    expect((await within(dialog).findByRole("alert")).textContent).toBe("Cannot save SSH connection");
+    expect((await within(dialog).findByRole("alert")).textContent).toBe("无法保存远程连接");
     expect((within(dialog).getByRole("checkbox", { name: "选择 build" }) as HTMLInputElement).checked).toBe(true);
     expect(api.connect).not.toHaveBeenCalled();
     expect(api.save).not.toHaveBeenCalled();
@@ -636,5 +637,91 @@ describe("desktop remote connection controls", () => {
     expect(editName.value).toBe("编辑中文草稿");
     expect(hostInput.disabled).toBe(true);
     expect(onSettingsClose).not.toHaveBeenCalled();
+  });
+
+  it("FE-CONNECTION-IDENTITY-WHITESPACE-FALLBACK rejects whitespace-only identity path in add and edit modes without falling back to default auth", async () => {
+    const addView = render(<ConnectionsTab active />);
+    await screen.findByText("Build server");
+
+    // 1. Add mode: select "身份文件" and enter spaces only -> blocked client-side, stays in identity mode
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(await screen.findByRole("button", { name: "手动添加" }));
+    const addDialog = await screen.findByRole("dialog", { name: "添加 SSH 连接" });
+    fireEvent.change(within(addDialog).getByLabelText("显示名称"), { target: { value: "Audit Space Box" } });
+    fireEvent.change(within(addDialog).getByLabelText("主机名"), { target: { value: "owned-audit@127.0.0.1" } });
+    fireEvent.change(within(addDialog).getByLabelText("SSH 端口"), { target: { value: "65099" } });
+    fireEvent.click(within(addDialog).getByRole("button", { name: "身份文件" }));
+    fireEvent.change(within(addDialog).getByLabelText("身份文件路径"), { target: { value: "   " } });
+    fireEvent.click(within(addDialog).getByRole("button", { name: "保存" }));
+
+    expect((await within(addDialog).findByRole("alert")).textContent).toBe("必须填写身份文件路径");
+    expect(within(addDialog).getByRole("button", { name: "身份文件" }).getAttribute("aria-pressed")).toBe("true");
+    expect((within(addDialog).getByLabelText("身份文件路径") as HTMLInputElement).value).toBe("   ");
+    expect(api.save).not.toHaveBeenCalled();
+    expect(api.connect).not.toHaveBeenCalled();
+
+    // Fill valid path with padding -> saves trimmed identity cleanly
+    fireEvent.change(within(addDialog).getByLabelText("身份文件路径"), { target: { value: "  /keys/owned_id  " } });
+    fireEvent.click(within(addDialog).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(api.save).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      displayName: "Audit Space Box", sshHost: "owned-audit@127.0.0.1", sshPort: 65099, identity: "/keys/owned_id",
+    })));
+    await waitFor(() => expect(api.connect).toHaveBeenCalledOnce());
+    addView.unmount();
+
+    // 2. Edit mode: existing entry with identity file keeps auth=identity if cleared to whitespace
+    vi.clearAllMocks();
+    api.list.mockResolvedValue([{ id: "edit-owned", kind: "ssh", source: "manual", sshHost: "owned@127.0.0.1", sshPort: 2222, identity: "/keys/existing_id", displayName: "Editable Box", status: "disconnected" }]);
+    render(<ConnectionsTab active />);
+    await screen.findByText("Editable Box");
+    fireEvent.click(screen.getByRole("button", { name: "Editable Box的连接操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "详情" }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑连接" }));
+    const editDialog = await screen.findByRole("dialog", { name: "编辑连接" });
+    fireEvent.change(within(editDialog).getByLabelText("身份文件路径"), { target: { value: "  " } });
+    fireEvent.click(within(editDialog).getByRole("button", { name: "保存" }));
+    expect((await within(editDialog).findByRole("alert")).textContent).toBe("必须填写身份文件路径");
+    expect(within(editDialog).getByRole("button", { name: "身份文件" }).getAttribute("aria-pressed")).toBe("true");
+    expect(api.save).not.toHaveBeenCalled();
+  });
+
+  it("FE-CONNECTION-ERROR-PRESENTATION localizes validation/disk save failures and separates saved-but-connect-failed state", async () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      // 1. Duplicate displayName error is localized and retains draft
+      api.save.mockRejectedValueOnce(new Error("Error invoking remote method 'minicode:connections:save': Error: A connection with this display name already exists"));
+      render(<ConnectionsTab active />);
+      await screen.findByText("Build server");
+      fireEvent.click(screen.getByRole("button", { name: "添加" }));
+      fireEvent.click(await screen.findByRole("button", { name: "手动添加" }));
+      const addDialog = await screen.findByRole("dialog", { name: "添加 SSH 连接" });
+      fireEvent.change(within(addDialog).getByLabelText("显示名称"), { target: { value: "Build server" } });
+      fireEvent.change(within(addDialog).getByLabelText("主机名"), { target: { value: "dup@host" } });
+      fireEvent.click(within(addDialog).getByRole("button", { name: "保存" }));
+      expect((await within(addDialog).findByRole("alert")).textContent).toBe("已存在同名的连接");
+      expect((within(addDialog).getByLabelText("主机名") as HTMLInputElement).value).toBe("dup@host");
+      expect(api.connect).not.toHaveBeenCalled();
+
+      // 2. Filesystem atomic rename EISDIR error does not leak EISDIR / paths into the form
+      api.save.mockRejectedValueOnce(new Error("Error invoking remote method 'minicode:connections:save': Error: EISDIR: illegal operation on a directory, rename '/audit/profile/remote-hosts.json.tmp' -> '/audit/profile/remote-hosts.json'"));
+      fireEvent.change(within(addDialog).getByLabelText("显示名称"), { target: { value: "Saved Box" } });
+      fireEvent.click(within(addDialog).getByRole("button", { name: "保存" }));
+      const diskAlert = await within(addDialog).findByRole("alert");
+      expect(diskAlert.textContent).toBe("无法保存远程连接");
+      expect(diskAlert.textContent).not.toMatch(/EISDIR|rename|remote-hosts\.json|Error invoking remote method/);
+      expect(api.connect).not.toHaveBeenCalled();
+      expect(errSpy).toHaveBeenCalled();
+
+      // 3. Save succeeds but post-save connect fails -> closes editor cleanly and shows "Saved {name}, but couldn't connect over SSH"
+      api.save.mockResolvedValueOnce({ id: "saved-box", kind: "ssh", source: "manual", displayName: "Saved Box", sshHost: "dup@host", sshPort: null, identity: null, status: "disconnected" });
+      api.connect.mockRejectedValueOnce(new Error("ssh: connect to host dup@host port 22: Connection refused"));
+      fireEvent.click(within(addDialog).getByRole("button", { name: "保存" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加 SSH 连接" })).toBeNull());
+      const pageAlert = await screen.findByRole("alert");
+      expect(pageAlert.textContent).toBe("已保存 Saved Box，但无法通过 SSH 连接");
+      expect(pageAlert.textContent).not.toContain("Connection refused");
+    } finally {
+      errSpy.mockRestore();
+    }
   });
 });

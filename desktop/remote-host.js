@@ -484,11 +484,17 @@ class RemoteHosts {
       if (!["ssh", "wsl"].includes(connection.kind)) throw new Error("Desktop connections use SSH or WSL");
       if (connection.color != null && !["black", "red", "orange", "yellow", "green", "blue", "purple", "pink"].includes(connection.color)) throw new Error("Invalid desktop connection color");
       const alias = connection.kind === "ssh" && connection.source === "discovered" ? connection.alias.trim() : null;
+      let identity = null;
+      if (connection.kind === "ssh" && alias === null && connection.identity != null) {
+        if (typeof connection.identity !== "string") throw new Error("Identity file path is required");
+        identity = connection.identity.trim();
+        if (!identity) throw new Error("Identity file path is required");
+      }
       const entry = { id: connection.id || crypto.randomUUID(), kind: connection.kind, displayName: connection.displayName.trim(),
         ...(connection.color != null ? { color: connection.color } : {}),
         ...(connection.kind === "ssh" ? alias !== null
           ? { source: "discovered", alias, sshHost: alias, sshPort: null, identity: null }
-          : { sshHost: connection.sshHost.trim(), sshPort: connection.sshPort ?? null, identity: connection.identity || null }
+          : { sshHost: connection.sshHost.trim(), sshPort: connection.sshPort ?? null, identity }
           : { distribution: connection.distribution.trim() }) };
       if (!/^[A-Za-z0-9_-]{1,96}$/.test(entry.id)) throw new Error("Invalid desktop connection identity");
       if (!entry.displayName || !(entry.kind === "ssh" ? entry.sshHost : entry.distribution)) throw new Error("A connection name and target are required");

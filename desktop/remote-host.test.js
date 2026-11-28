@@ -627,3 +627,28 @@ test("real MiniCode daemon multiplexes HTTP and reverse window binding, then rea
     await resumed.native(record, "minicode:window:release", [], { lifecycle: true });
     t.diagnostic(`same generation ${generation}; actual task completed while proxy detached; same live PTY pid ${terminal.pid}; exact preview bytes ${payload.length}; actual CLI, HTTP, reverse bridge and lifecycle secret`);
 });
+
+test("FE-CONNECTION-IDENTITY-WHITESPACE-FALLBACK rejects empty or whitespace identity strings without falling back to default auth", t => {
+  const { hosts, userData } = discoveryFixture(t, {});
+  const configPath = path.join(userData, "remote-hosts.json");
+  const initial = hosts.save({ id: "manual-keep", kind: "ssh", displayName: "Manual", sshHost: "alice@example.test", identity: "/keys/original" });
+  const beforeDisk = fs.readFileSync(configPath, "utf8");
+
+  for (const invalidIdentity of ["", "   ", "\t\n"]) {
+    assert.throws(
+      () => hosts.save({ id: "rejected-entry", kind: "ssh", displayName: "Whitespace identity", sshHost: "bob@example.test", identity: invalidIdentity }),
+      /Identity file path is required/,
+    );
+    assert.throws(
+      () => hosts.save({ ...initial, identity: invalidIdentity }),
+      /Identity file path is required/,
+    );
+  }
+  assert.equal(fs.readFileSync(configPath, "utf8"), beforeDisk);
+
+  const trimmed = hosts.save({ ...initial, identity: "  /keys/trimmed_id  " });
+  assert.equal(trimmed.identity, "/keys/trimmed_id");
+
+  const defaultAuth = hosts.save({ id: "default-auth", kind: "ssh", displayName: "Default", sshHost: "carol@example.test", identity: null });
+  assert.equal(defaultAuth.identity, null);
+});

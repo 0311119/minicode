@@ -12,6 +12,33 @@ import { showConfirm } from "./DialogService";
 import { pushToast } from "./ToastContainer";
 import "./ConnectionsTab.css";
 
+const stripIpcErrorPrefix = (message: string): string =>
+  message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, "").trim();
+
+const CONNECTION_VALIDATION_MESSAGES = {
+  "A connection with this display name already exists": "已存在同名的连接",
+  "Identity file path is required": "必须填写身份文件路径",
+  "A connection name and target are required": "请填写连接名称和目标地址",
+  "SSH hostname cannot start with a dash": "SSH 主机名不能以短横线开头",
+  "SSH port must be between 1 and 65535": "SSH 端口必须在 1 到 65535 之间",
+  "Invalid desktop connection color": "连接颜色无效",
+  "Desktop connections use SSH or WSL": "仅支持 SSH 或 WSL 连接",
+  "Only disconnected connections can be removed": "只能移除未连接的远程连接",
+} as const;
+
+type ConnectionErrorKey =
+  | (typeof CONNECTION_VALIDATION_MESSAGES)[keyof typeof CONNECTION_VALIDATION_MESSAGES]
+  | "无法保存远程连接";
+
+const formatConnectionSaveError = (reason: unknown, tr: ReturnType<typeof useI18n>["t"]): string => {
+  const raw = reason instanceof Error ? reason.message : String(reason || "");
+  const normalized = stripIpcErrorPrefix(raw);
+  const mappedKey: ConnectionErrorKey = Object.hasOwn(CONNECTION_VALIDATION_MESSAGES, normalized)
+    ? CONNECTION_VALIDATION_MESSAGES[normalized as keyof typeof CONNECTION_VALIDATION_MESSAGES]
+    : "无法保存远程连接";
+  return tr(mappedKey);
+};
+
 const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
   Boolean(
     event.nativeEvent.isComposing
@@ -113,14 +140,49 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
   const saveDiscovered = async () => {
     if (!activeRef.current || savingAliases) return;
     setSavingAliases(true); setError("");
+    let saved: RemoteDesktopConnection[];
     try {
-      const saved = await api.saveMany(availableSsh.filter(alias => selectedAliases.includes(alias)).map(alias => ({
+      saved = await api.saveMany(availableSsh.filter(alias => selectedAliases.includes(alias)).map(alias => ({
         id: crypto.randomUUID(), displayName: alias, kind: "ssh", source: "discovered", alias, sshHost: alias, sshPort: null, identity: null,
       })));
       setSelectedAliases([]); setDiscoveryOpen(false);
+    } catch (reason) {
+      console.error("[connections] save_many_failed", reason);
+      setError(formatConnectionSaveError(reason, tr));
+      setSavingAliases(false);
+      return;
+    }
+    try {
       await Promise.all(saved.map(connection => api.connect(connection.id)));
-    } catch (reason) { setError((reason as Error).message); }
-    finally { setSavingAliases(false); }
+    } catch (reason) {
+      console.error("[connections] post_save_connect_many_failed", reason);
+      const firstName = saved[0]?.displayName || "";
+      setError(firstName ? tr("已保存 {name}，但无法通过 SSH 连接", { name: firstName }) : tr("无法保存远程连接"));
+    } finally {
+      setSavingAliases(false);
+    }
+  };
+  const saveConnection = async (connection: RemoteDesktopConnection, mode: "add" | "edit") => {
+    setBusy(connection.id); setError("");
+    let saved: RemoteDesktopConnection | null | undefined;
+    try {
+      saved = await api.save(connection);
+      setEditor(null);
+    } catch (reason) {
+      console.error("[connections] save_failed", reason);
+      setError(formatConnectionSaveError(reason, tr));
+      setBusy(null);
+      return;
+    }
+    if (mode === "add" && saved) {
+      try {
+        await api.connect(saved.id);
+      } catch (reason) {
+        console.error("[connections] post_save_connect_failed", { id: saved.id, reason });
+        setError(tr("已保存 {name}，但无法通过 SSH 连接", { name: saved.displayName || connection.displayName }));
+      }
+    }
+    setBusy(null);
   };
   return <>
     {desktop()?.platformInfo.platform === "win32" && <nav className="settings-integration-tabs" aria-label={tr("连接类型")}>
@@ -156,13 +218,12 @@ export const ConnectionsTab = ({ active }: { active: boolean }) => {
       setDetailsId(null); setError(""); setEditor({ mode: "edit", draft: { ...details } });
     }} />}
     {discoveryOpen && <SshDiscovery active={active} aliases={availableSsh} selectedAliases={selectedAliases} refreshing={discovering} saving={savingAliases} error={error}
-      onClose={() => setDiscoveryOpen(false)} onRefresh={() => void discoverSsh()} onAddManually={addManually}
+      onClose={() => { setError(""); setDiscoveryOpen(false); }} onRefresh={() => void discoverSsh()} onAddManually={addManually}
       onToggle={alias => setSelectedAliases(selected => selected.includes(alias) ? selected.filter(item => item !== alias) : [...selected, alias])}
       onSave={() => void saveDiscovered()} />}
-    {editor && <ConnectionEditor active={active} mode={editor.mode} draft={editor.draft} saving={busy === editor.draft.id} error={error} onClose={() => setEditor(null)} onSave={connection => void operate(connection.id, async () => {
-      const saved = await api.save(connection); setEditor(null);
-      if (editor.mode === "add" && saved) await api.connect(saved.id);
-    })} />}
+    {editor && <ConnectionEditor active={active} mode={editor.mode} draft={editor.draft} saving={busy === editor.draft.id} error={error}
+      onClearError={() => setError("")} onClose={() => { setError(""); setEditor(null); }}
+      onSave={connection => void saveConnection(connection, editor.mode)} />}
   </>;
 };
 
@@ -257,34 +318,86 @@ function ConnectionColorPicker({ color, disabled, onChange }: { color?: RemoteCo
   </>;
 }
 
-function ConnectionEditor({ active = true, mode, draft, saving, error, onClose, onSave }: { active?: boolean; mode: "add" | "edit"; draft: RemoteDesktopConnection; saving: boolean; error: string; onClose(): void; onSave(value: RemoteDesktopConnection): void }) {
+function ConnectionEditor({ active = true, mode, draft, saving, error, onClearError, onClose, onSave }: {
+  active?: boolean; mode: "add" | "edit"; draft: RemoteDesktopConnection; saving: boolean; error: string;
+  onClearError(): void; onClose(): void; onSave(value: RemoteDesktopConnection): void;
+}) {
   const { t: tr } = useI18n();
   const discovered = draft.source === "discovered";
   const [name, setName] = useState(draft.displayName), [host, setHost] = useState((discovered ? draft.alias : draft.sshHost) || ""), [port, setPort] = useState(draft.sshPort?.toString() || "");
   const [identity, setIdentity] = useState(draft.identity || ""), [auth, setAuth] = useState(draft.identity ? "identity" : "default");
   const [color, setColor] = useState(draft.color);
+  const [validationError, setValidationError] = useState("");
   const focus = useFocusTrap(active);
   useEscapeKey(() => { if (!saving) onClose(); }, active, focus);
   if (!active) return null;
+  const clearErrors = () => {
+    if (validationError) setValidationError("");
+    if (error) onClearError();
+  };
+  const submit = () => {
+    if (!active || saving) return;
+    const trimmedName = name.trim();
+    if (!trimmedName) {
+      setValidationError(tr("请输入显示名称"));
+      return;
+    }
+    if (!discovered) {
+      const trimmedHost = host.trim();
+      if (!trimmedHost) {
+        setValidationError(tr("请输入主机名"));
+        return;
+      }
+      if (trimmedHost.startsWith("-")) {
+        setValidationError(tr("SSH 主机名不能以短横线开头"));
+        return;
+      }
+      const trimmedPort = port.trim();
+      if (trimmedPort) {
+        const numericPort = Number(trimmedPort);
+        if (!Number.isInteger(numericPort) || numericPort < 1 || numericPort > 65535) {
+          setValidationError(tr("SSH 端口必须在 1 到 65535 之间"));
+          return;
+        }
+      }
+      if (auth === "identity" && !identity.trim()) {
+        setValidationError(tr("必须填写身份文件路径"));
+        return;
+      }
+      setValidationError("");
+      onSave({
+        ...draft,
+        source: "manual",
+        alias: undefined,
+        displayName: trimmedName,
+        color,
+        sshHost: trimmedHost,
+        sshPort: trimmedPort ? Number(trimmedPort) : null,
+        identity: auth === "identity" ? identity.trim() : null,
+      });
+      return;
+    }
+    setValidationError("");
+    onSave({ ...draft, displayName: trimmedName, color });
+  };
+  const activeError = validationError || error;
   return createPortal(<div ref={focus} className="mc-dialog-backdrop remote-connection-backdrop" data-dialog-variant="default" onMouseDown={event => { if (event.target === event.currentTarget && !saving) onClose(); }}>
-    <form className="mc-dialog-panel remote-connection-dialog remote-connection-editor" data-mode={mode} role="dialog" aria-modal="true" aria-label={tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")} onKeyDown={event => {
+    <form noValidate className="mc-dialog-panel remote-connection-dialog remote-connection-editor" data-mode={mode} role="dialog" aria-modal="true" aria-label={tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")} onKeyDown={event => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       if (isImeComposing(event)) { event.stopPropagation(); return; }
       event.preventDefault();
       event.stopPropagation();
       if (!saving) onClose();
-    }} onSubmit={event => {
-      event.preventDefault(); if (!active || saving) return; onSave(discovered ? { ...draft, displayName: name.trim(), color } : { ...draft, source: "manual", alias: undefined, displayName: name.trim(), color, sshHost: host.trim(), sshPort: port ? Number(port) : null, identity: auth === "identity" ? identity.trim() : null });
-    }}>
+    }} onSubmit={event => { event.preventDefault(); submit(); }}>
       <header><h3>{tr(mode === "add" ? "添加 SSH 连接" : "编辑连接")}</h3><button type="button" className="mc-icon-btn" aria-label={tr("关闭")} disabled={saving} onClick={onClose}><X size={16} /></button></header>
       <div className="remote-connection-editor-fields">
-        <div className="remote-connection-name-field"><label className={mode === "edit" ? "sr-only" : undefined} htmlFor="remote-connection-display-name">{tr("显示名称")}</label><div className="remote-connection-name-input"><ConnectionColorPicker color={color} disabled={saving} onChange={setColor} /><input id="remote-connection-display-name" required autoFocus={mode === "add"} disabled={saving} value={name} onChange={event => setName(event.target.value)} /></div></div>
-        <label><span>{tr(discovered ? "SSH 别名" : "主机名")}</span><input required disabled={saving || discovered} value={host} onChange={event => setHost(event.target.value)} placeholder={discovered ? undefined : "host.com or user@host.com"} /></label>
-        {!discovered && <label><span>{tr("SSH 端口")} <span className="remote-connection-field-optional">{tr("（可选）")}</span></span><input aria-label={tr("SSH 端口")} type="number" min={1} max={65535} disabled={saving} value={port} onChange={event => setPort(event.target.value)} /></label>}
-        {!discovered && <div className="remote-connection-auth-method" role="group" aria-label={tr("SSH 身份验证方式")}><button type="button" aria-pressed={auth === "default"} disabled={saving} onClick={() => setAuth("default")}>{tr("无需认证")}</button><button type="button" aria-pressed={auth === "identity"} disabled={saving} onClick={() => setAuth("identity")}>{tr("身份文件")}</button></div>}
-        {!discovered && auth === "identity" && <label><span>{tr("身份文件路径")}</span><input required disabled={saving} value={identity} onChange={event => setIdentity(event.target.value)} /></label>}
+        <div className="remote-connection-name-field"><label className={mode === "edit" ? "sr-only" : undefined} htmlFor="remote-connection-display-name">{tr("显示名称")}</label><div className="remote-connection-name-input"><ConnectionColorPicker color={color} disabled={saving} onChange={setColor} /><input id="remote-connection-display-name" required autoFocus={mode === "add"} disabled={saving} value={name} onChange={event => { setName(event.target.value); clearErrors(); }} /></div></div>
+        <label><span>{tr(discovered ? "SSH 别名" : "主机名")}</span><input required disabled={saving || discovered} value={host} onChange={event => { setHost(event.target.value); clearErrors(); }} placeholder={discovered ? undefined : "host.com or user@host.com"} /></label>
+        {!discovered && <label><span>{tr("SSH 端口")} <span className="remote-connection-field-optional">{tr("（可选）")}</span></span><input aria-label={tr("SSH 端口")} type="number" min={1} max={65535} disabled={saving} value={port} onChange={event => { setPort(event.target.value); clearErrors(); }} /></label>}
+        {!discovered && <div className="remote-connection-auth-method" role="group" aria-label={tr("SSH 身份验证方式")}><button type="button" aria-pressed={auth === "default"} disabled={saving} onClick={() => { setAuth("default"); clearErrors(); }}>{tr("无需认证")}</button><button type="button" aria-pressed={auth === "identity"} disabled={saving} onClick={() => { setAuth("identity"); clearErrors(); }}>{tr("身份文件")}</button></div>}
+        {!discovered && auth === "identity" && <label><span>{tr("身份文件路径")}</span><input required disabled={saving} value={identity} onChange={event => { setIdentity(event.target.value); clearErrors(); }} /></label>}
       </div>
-      {error && <p className="settings-note" role="alert">{error}</p>}
+      {activeError && <p className="settings-note" role="alert">{activeError}</p>}
       <footer><button type="button" className="settings-action-button" disabled={saving} onClick={onClose}>{tr("取消")}</button><button type="submit" className="settings-action-button" data-primary="true" disabled={saving}>{saving ? tr("正在保存…") : tr("保存")}</button></footer>
     </form>
   </div>, document.body);
