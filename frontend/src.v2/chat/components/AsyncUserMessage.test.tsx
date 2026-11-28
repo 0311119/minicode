@@ -1,10 +1,10 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../../stores";
 import { loadPromptDrafts, promptDraftKey } from "../../stores/prompt-drafts";
 import type { TextContentBlock } from "../../stores/types";
-import { AsyncUserMessage } from "./AsyncUserMessage";
+import { AsyncUserMessage, formatAsyncQuestionReply } from "./AsyncUserMessage";
 import { sendChatMessage } from "../sendChatMessage";
 
 vi.mock("../sendChatMessage", () => ({ sendChatMessage: vi.fn(async () => false) }));
@@ -81,7 +81,11 @@ it("confirms a single-question option after 180ms and steers only its original o
     expectedTurnId: "question-original-turn",
     awaitAdmission: true,
     displayContent: "Choice\nKeep original",
-    backendContent: "Choice\nKeep original",
+    backendContent: formatAsyncQuestionReply([{
+      questionItemId: JSON.stringify(["request_user_input_async", "original-question", 0]),
+      question: "Choice",
+      answer: "Keep original",
+    }]),
   });
   expect(callArg.active?.()).toBe(true);
 });
@@ -145,7 +149,11 @@ it("advances step-by-step after 180ms on multi-question forms and submits once o
     asyncRequestId: "multi-step-question",
     expectedTurnId: "question-original-turn",
     displayContent: "Step one\nAlpha\n\nStep two\nDelta\n\nStep three\nEpsilon",
-    backendContent: "Step one\nAlpha\n\nStep two\nDelta\n\nStep three\nEpsilon",
+    backendContent: formatAsyncQuestionReply([
+      { questionItemId: JSON.stringify(["request_user_input_async", "multi-step-question", 0]), question: "Step one", answer: "Alpha" },
+      { questionItemId: JSON.stringify(["request_user_input_async", "multi-step-question", 1]), question: "Step two", answer: "Delta" },
+      { questionItemId: JSON.stringify(["request_user_input_async", "multi-step-question", 2]), question: "Step three", answer: "Epsilon" },
+    ]),
   }));
 });
 
@@ -200,7 +208,11 @@ it("does not auto-send on Other freeform input and preserves freeform text when 
   expect(sendChatMessage).toHaveBeenCalledTimes(1);
   expect(sendChatMessage).toHaveBeenCalledWith(expect.objectContaining({
     displayContent: "Choice\nA retained custom answer",
-    backendContent: "Choice\nA retained custom answer",
+    backendContent: formatAsyncQuestionReply([{
+      questionItemId: JSON.stringify(["request_user_input_async", "draft-question", 0]),
+      question: "Choice",
+      answer: "A retained custom answer",
+    }]),
     expectedTurnId: "question-original-turn",
   }));
 });
@@ -334,4 +346,112 @@ it("keeps an unadmitted answer pending and restores the draft after rejection", 
       : item),
   })));
   await waitFor(() => expect((screen.getByRole("button", { name: "已回答" }) as HTMLButtonElement).disabled).toBe(true));
+});
+
+it("BE-ASYNC-ANSWER-QUESTION-IDENTITY-LOST: preserves per-question identity in backendContent for identical-title async forms and keeps sibling draft isolation", async () => {
+  vi.useFakeTimers();
+  vi.mocked(sendChatMessage).mockImplementation(async () => true);
+  useAppStore.setState({
+    conversationId: "dual-conv",
+    messages: [
+      { id: "turn-streaming", turnId: "dual-turn", role: "assistant", content: "working", artifacts: [], timestamp: 1, isStreaming: true },
+    ],
+  });
+  const formA: TextContentBlock = {
+    type: "text",
+    itemId: "async:call_A",
+    content: "是否今天发布？",
+    delivery: "async",
+    questions: [{ title: "是否今天发布？", options: ["是", "否"] }],
+  };
+  const formB: TextContentBlock = {
+    type: "text",
+    itemId: "async:call_B",
+    content: "是否今天发布？",
+    delivery: "async",
+    questions: [{ title: "是否今天发布？", options: ["是", "否"] }],
+  };
+
+  render(
+    <>
+      <div data-testid="form-a">
+        <AsyncUserMessage conversationId="dual-conv" turnId="dual-turn" readOnly={false} message={formA} />
+      </div>
+      <div data-testid="form-b">
+        <AsyncUserMessage conversationId="dual-conv" turnId="dual-turn" readOnly={false} message={formB} />
+      </div>
+    </>,
+  );
+
+  // Put an uncommitted freeform draft in form A before answering form B
+  const containerA = screen.getByTestId("form-a");
+  const containerB = screen.getByTestId("form-b");
+  fireEvent.click(within(containerA).getByRole("radio", { name: "其他" }));
+  fireEvent.change(within(containerA).getByRole("textbox", { name: "是否今天发布？" }), { target: { value: "暂缓到明晚" } });
+
+  // Answer only form B by selecting "是" (auto-submits after 180ms confirm window)
+  fireEvent.click(within(containerB).getByRole("radio", { name: "是" }));
+  await act(async () => {
+    vi.advanceTimersByTime(180);
+    await Promise.resolve();
+  });
+
+  expect(sendChatMessage).toHaveBeenCalledTimes(1);
+  const bCall = vi.mocked(sendChatMessage).mock.calls[0][0];
+  expect(bCall.asyncRequestId).toBe("async:call_B");
+  expect(bCall.displayContent).toBe("是否今天发布？\n是");
+  expect(bCall.backendContent).toBe(
+    '<send_user_message_question_reply>\n[{"answer":"是","question":"是否今天发布？","questionItemId":"[\\"request_user_input_async\\",\\"async:call_B\\",0]"}]\n</send_user_message_question_reply>',
+  );
+  expect(bCall.backendContent).not.toContain("async:call_A");
+
+  // Form A keeps its draft and stays interactive after form B is admitted
+  const ownerKeyA = promptDraftKey({
+    requestId: "async:call_A",
+    conversationId: "dual-conv",
+    inputOwner: { turnId: "dual-turn", messageId: "async:call_A" },
+  });
+  expect(useAppStore.getState().promptDrafts[ownerKeyA]?.userInputDraft?.answers[
+    JSON.stringify(["request_user_input_async", "async:call_A", 0])
+  ]?.freeformText).toBe("暂缓到明晚");
+
+  act(() => {
+    useAppStore.setState(state => ({
+      messages: [
+        ...state.messages,
+        { id: "msg-b", role: "user", asyncRequestId: "async:call_B", content: "是否今天发布？\n是", artifacts: [], timestamp: 2, deliveryStatus: "sent" },
+      ],
+    }));
+  });
+  expect((within(containerB).getByRole("button", { name: "已回答" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((within(containerA).getByRole("button", { name: "发送回答" }) as HTMLButtonElement).disabled).toBe(false);
+
+  // Submit form A separately -> carries call_A identity distinct from call_B
+  fireEvent.click(within(containerA).getByRole("button", { name: "发送回答" }));
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(sendChatMessage).toHaveBeenCalledTimes(2);
+  const aCall = vi.mocked(sendChatMessage).mock.calls[1][0];
+  expect(aCall.asyncRequestId).toBe("async:call_A");
+  expect(aCall.displayContent).toBe("是否今天发布？\n暂缓到明晚");
+  expect(aCall.backendContent).toContain('\\"async:call_A\\"');
+  expect(aCall.backendContent).not.toContain("async:call_B");
+
+  // Codex Rust boundary checks: newline sanitization, 512-byte multi-byte truncation, and oversized ID fallback
+  const longUnicode = "测".repeat(200);
+  const truncated = formatAsyncQuestionReply([{
+    questionItemId: JSON.stringify(["request_user_input_async", "async:short", 0]),
+    question: `${longUnicode}\r\n第二行`,
+    answer: "确认",
+  }]);
+  expect(truncated).toContain('"question":"' + "测".repeat(170) + '"');
+  expect(truncated).not.toContain("\r");
+
+  const fallback = formatAsyncQuestionReply([{
+    questionItemId: "x".repeat(513),
+    question: "Line1\nLine2",
+    answer: "Fallback answer",
+  }]);
+  expect(fallback).toBe("> Line1 Line2\n\nFallback answer");
 });

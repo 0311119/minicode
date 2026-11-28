@@ -17,11 +17,62 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
+import json
 from threading import RLock
 from time import time
 from typing import Any, Literal
 
 from backend.agent.message import UserCommand
+
+_ASYNC_QUESTION_REPLY_OPEN = "<send_user_message_question_reply>"
+_ASYNC_QUESTION_REPLY_CLOSE = "</send_user_message_question_reply>"
+_MAX_ASYNC_QUESTION_BYTES = 512
+
+
+def _truncate_utf8_bytes(value: str, max_bytes: int) -> str:
+    if len(value.encode("utf-8")) <= max_bytes:
+        return value
+    chunks: list[str] = []
+    byte_count = 0
+    for ch in value:
+        encoded_len = len(ch.encode("utf-8"))
+        if byte_count + encoded_len > max_bytes:
+            break
+        chunks.append(ch)
+        byte_count += encoded_len
+    return "".join(chunks)
+
+
+def format_async_question_reply_content(content: str, async_request_id: str) -> str:
+    """Preserve or attach stable async question identity for raw WS plain-text submissions."""
+    request_id = async_request_id.strip()
+    if not request_id or not content:
+        return content
+    if _ASYNC_QUESTION_REPLY_OPEN in content and _ASYNC_QUESTION_REPLY_CLOSE in content:
+        return content
+    if "\n" in content:
+        raw_question, raw_answer = content.split("\n", 1)
+    else:
+        raw_question, raw_answer = "", content
+    question = _truncate_utf8_bytes(raw_question, _MAX_ASYNC_QUESTION_BYTES).replace("\r", " ").replace("\n", " ")
+    answer = raw_answer.strip() or raw_answer
+    question_item_id = json.dumps(
+        ["request_user_input_async", request_id, 0],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    if len(question_item_id.encode("utf-8")) > _MAX_ASYNC_QUESTION_BYTES:
+        return f"> {question}\n\n{answer}" if question else answer
+    payload = json.dumps(
+        [{
+            "answer": answer,
+            "question": question,
+            "questionItemId": question_item_id,
+        }],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"{_ASYNC_QUESTION_REPLY_OPEN}\n{payload}\n{_ASYNC_QUESTION_REPLY_CLOSE}"
 
 
 TurnInputMode = Literal["steer"]
@@ -113,9 +164,11 @@ class TurnInput:
                 or str(item.get("path") or "").strip().startswith("plugin://")
             )
         )
+        raw_content = str(data.get("content") or "")
+        async_request_id = str(data.get("async_request_id") or "").strip()
         return cls(
             mode=mode,
-            content=str(data.get("content") or ""),
+            content=format_async_question_reply_content(raw_content, async_request_id),
             message_id=str(data.get("assistant_message_id") or "").strip(),
             user_message_id=str(data.get("user_message_id") or "").strip(),
             attachments=attachments,

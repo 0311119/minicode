@@ -127,7 +127,7 @@ class FixtureTool(BaseTool):
             self.finished.set()
 
 
-async def run_model(tmp_path, model, tools=(), *, mode="bypass", approval=None, limit=0, observe=None, cancel=None, context=None, session=None, code_mode_only=False, model_info=None, emit_event=None, goal_accounting=None):
+async def run_model(tmp_path, model, tools=(), *, mode="bypass", approval=None, limit=0, observe=None, cancel=None, context=None, session=None, code_mode_only=False, model_info=None, emit_event=None, goal_accounting=None, turn_input_queue=None):
     conversation_id = goal_accounting.conversation_id if goal_accounting is not None else "code-conv"
     registry = ToolRegistry()
     for tool in [ToolExecTool(), ToolWaitTool(), *tools]: registry.register(tool)
@@ -146,7 +146,8 @@ async def run_model(tmp_path, model, tools=(), *, mode="bypass", approval=None, 
     admitted_model = (ModelExecutionSnapshot(config=AppConfig(llm=model._settings, agent=settings, token_budget=budget),
         llm=model, provider=model_info.provider, model=model_info.id, model_info=model_info) if model_info is not None else None)
     run_context = RunContext(agent_runtime=runtime, execution_journal=journal, model_execution=admitted_model,
-        goal_accounting=goal_accounting, conversation_repository=goal_accounting.repository if goal_accounting is not None else None)
+        goal_accounting=goal_accounting, conversation_repository=goal_accounting.repository if goal_accounting is not None else None,
+        turn_input_queue=turn_input_queue)
     state = AgentState(user_message="Complete the fixture", conversation_id=conversation_id, workspace_root=tmp_path)
     if isinstance(model, ScriptModel):
         model.receipt_state = state
@@ -781,3 +782,131 @@ def test_nested_source_survives_the_backend_public_transcript_projection():
     assert record["callSource"] == source
     turn.record_tool_result({"id": "nested", "status": "success", "summary": "read", "call_source": source})
     assert turn.finalize(terminal_status="completed").blocks[0]["record"]["callSource"] == source
+
+
+def test_async_question_reply_preserves_question_item_id_in_model_user_message(tmp_path):
+    from backend.agent.message import UserCommand
+    from backend.agent.turn_input import TurnInputQueue, format_async_question_reply_content
+    from backend.tools.agent_user_tools import RequestUserInputAsyncTool
+
+    async def scenario():
+        queue = TurnInputQueue()
+        work_tool = FixtureTool("rows", count=1)
+
+        def on_work_start():
+            # Exercise TurnInput.from_command backend fallback when raw plain-text content arrives with async_request_id
+            assert queue.enqueue_command(
+                UserCommand(
+                    type="user_message",
+                    data={
+                        "content": "是否今天发布？\n否",
+                        "async_request_id": "async:call_A",
+                    },
+                )
+            ) is not None
+
+        work_tool.on_start = on_work_start
+
+        class DualAsyncIdentityModel(LLMAdapter):
+            def __init__(self):
+                self._settings = LLMSettings(api_key="fixture", model="gpt-6.1-sol")
+                self.inputs = []
+                self.calls = 0
+
+            async def simple_chat(self, messages, *, max_tokens=None):
+                raise AssertionError("No auxiliary model request is expected in this fixture")
+
+            async def stream_chat(self, messages, tools=None, metadata=None):
+                self.calls += 1
+                self.inputs.append(list(messages))
+                if self.calls == 1:
+                    call = ToolCallEvent(
+                        id="call_A",
+                        name="request_user_input_async",
+                        arguments={"questions": [{"title": "是否今天发布？", "options": ["是", "否"]}]},
+                    )
+                    yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[call], tool_calls_committed=True)
+                    yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls")
+                    return
+                if self.calls == 2:
+                    call = ToolCallEvent(
+                        id="call_B",
+                        name="request_user_input_async",
+                        arguments={"questions": [{"title": "是否今天发布？", "options": ["是", "否"]}]},
+                    )
+                    yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[call], tool_calls_committed=True)
+                    yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls")
+                    return
+                if self.calls == 3:
+                    call = ToolCallEvent(id="work_after_b", name="rows", arguments={})
+                    yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[call], tool_calls_committed=True)
+                    yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls")
+                    return
+                yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Confirmed B then A.", phase="final_answer")
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="stop")
+
+        async def emit_ui(event_type, data):
+            if event_type == "item.completed" and data.get("item", {}).get("id") == "async:call_B":
+                wrapped_b = (
+                    '<send_user_message_question_reply>\n'
+                    '[{"answer":"是","question":"是否今天发布？","questionItemId":"[\\"request_user_input_async\\",\\"async:call_B\\",0]"}]\n'
+                    "</send_user_message_question_reply>"
+                )
+                assert queue.enqueue_command(
+                    UserCommand(
+                        type="user_message",
+                        data={
+                            "content": wrapped_b,
+                            "display_content": "是否今天发布？\n是",
+                            "async_request_id": "async:call_B",
+                        },
+                    )
+                ) is not None
+
+        model = DualAsyncIdentityModel()
+        info = ModelDefinition(
+            provider="custom",
+            id="gpt-6.1-sol",
+            name="Source async fixture",
+            api="openai-responses",
+            base_url="",
+            extra={"experimental_supported_tools": ["request_user_input_async"]},
+        )
+        state, _, _, _, _ = await run_model(
+            tmp_path,
+            model,
+            [RequestUserInputAsyncTool(), work_tool],
+            mode="confirm",
+            model_info=info,
+            emit_event=emit_ui,
+            turn_input_queue=queue,
+        )
+        assert state.terminal_status == "completed"
+        assert len(model.inputs) == 4
+
+        user_msgs_call2 = [m.content for m in model.inputs[1] if m.role == "user"]
+        user_msgs_call3 = [m.content for m in model.inputs[2] if m.role == "user"]
+        user_msgs_call4 = [m.content for m in model.inputs[3] if m.role == "user"]
+
+        assert len(user_msgs_call3) == len(user_msgs_call2) + 1
+        expected_b = (
+            '<send_user_message_question_reply>\n'
+            '[{"answer":"是","question":"是否今天发布？","questionItemId":"[\\"request_user_input_async\\",\\"async:call_B\\",0]"}]\n'
+            "</send_user_message_question_reply>"
+        )
+        assert user_msgs_call3[-1].endswith(expected_b)
+        assert "async:call_A" not in user_msgs_call3[-1]
+
+        assert len(user_msgs_call4) == len(user_msgs_call3) + 1
+        expected_a = (
+            '<send_user_message_question_reply>\n'
+            '[{"answer":"否","question":"是否今天发布？","questionItemId":"[\\"request_user_input_async\\",\\"async:call_A\\",0]"}]\n'
+            "</send_user_message_question_reply>"
+        )
+        assert user_msgs_call4[-1].endswith(expected_a)
+        assert "async:call_B" not in user_msgs_call4[-1]
+
+        oversized = format_async_question_reply_content("是否今天发布？\n是", "x" * 600)
+        assert oversized == "> 是否今天发布？\n\n是"
+
+    asyncio.run(scenario())

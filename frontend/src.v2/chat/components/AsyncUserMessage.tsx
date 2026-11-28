@@ -8,6 +8,49 @@ import { useI18n } from "../../i18n";
 import "./AsyncUserMessage.css";
 
 const CHOICE_CONFIRM_DELAY_MS = 180;
+const ASYNC_QUESTION_REPLY_OPEN = "<send_user_message_question_reply>";
+const ASYNC_QUESTION_REPLY_CLOSE = "</send_user_message_question_reply>";
+const MAX_ASYNC_QUESTION_BYTES = 512;
+const utf8Encoder = new TextEncoder();
+
+export interface AsyncQuestionReplyEntry {
+  questionItemId: string;
+  question: string;
+  answer: string;
+}
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).length;
+}
+
+function truncateUtf8Bytes(value: string, maxBytes: number): string {
+  if (utf8ByteLength(value) <= maxBytes) return value;
+  let bytes = 0;
+  let result = "";
+  for (const ch of value) {
+    const chBytes = utf8Encoder.encode(ch).length;
+    if (bytes + chBytes > maxBytes) break;
+    result += ch;
+    bytes += chBytes;
+  }
+  return result;
+}
+
+/** Match Codex desktop/Rust async reply framing (`AnsweredQuestion`) while preserving per-question IDs. */
+export function formatAsyncQuestionReply(replies: AsyncQuestionReplyEntry[]): string {
+  const normalized = replies.map(item => ({
+    answer: item.answer,
+    question: truncateUtf8Bytes(item.question, MAX_ASYNC_QUESTION_BYTES).replace(/[\r\n]/g, " "),
+    questionItemId: item.questionItemId,
+  }));
+  const hasInvalidId = normalized.some(
+    item => !item.questionItemId || utf8ByteLength(item.questionItemId) > MAX_ASYNC_QUESTION_BYTES,
+  );
+  if (hasInvalidId) {
+    return normalized.map(item => `> ${item.question}\n\n${item.answer}`).join("\n\n");
+  }
+  return `${ASYNC_QUESTION_REPLY_OPEN}\n${JSON.stringify(normalized)}\n${ASYNC_QUESTION_REPLY_CLOSE}`;
+}
 
 type QuestionAnswerEntry = UserInputQuestionDraft["answers"][string];
 
@@ -172,23 +215,26 @@ export function AsyncUserMessage({
       item => item.role === "user" && item.asyncRequestId === itemId && item.deliveryStatus === "sending",
     );
     if (!canContinueSubmission(capturedOwnerKey) || submittingOwnerRef.current !== null || alreadySending) return;
-    const content = questions
-      .map((question, index) => {
-        const entry = answersToSubmit[questionIds[index]] ?? defaultQuestionDraft(question);
-        const answer = questionAnswerValue(entry);
-        return answer ? `${question.title}\n${answer}` : "";
-      })
-      .filter(Boolean)
-      .join("\n\n");
-    if (!content) return;
+    const answeredEntries = questions.flatMap((question, index) => {
+      const entry = answersToSubmit[questionIds[index]] ?? defaultQuestionDraft(question);
+      const answer = questionAnswerValue(entry);
+      return answer ? [{
+        questionItemId: questionIds[index],
+        question: question.title,
+        answer,
+      }] : [];
+    });
+    if (!answeredEntries.length) return;
+    const displayContent = answeredEntries.map(entry => `${entry.question}\n${entry.answer}`).join("\n\n");
+    const backendContent = formatAsyncQuestionReply(answeredEntries);
 
     submittingOwnerRef.current = capturedOwnerKey;
     setSubmittingOwner(capturedOwnerKey);
     try {
       await sendChatMessage({
         conversationId,
-        displayContent: content,
-        backendContent: content,
+        displayContent,
+        backendContent,
         asyncRequestId: itemId,
         allowWhileStreaming: true,
         busyBehavior: "steer",
