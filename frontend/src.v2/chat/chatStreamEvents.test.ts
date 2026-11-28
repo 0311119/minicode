@@ -1840,4 +1840,72 @@ describe("handleChatStreamEvent typed lifecycle", () => {
     else expect(pushToast).toHaveBeenCalledWith(expect.stringContaining("1 个资源尚未回收"), "warning", 6000);
   });
 
+  it("FE-DONE-UNREPORTED-USAGE-PROTOCOL-REJECT: accepts normalized empty usage done frames without resetting prior usage or bumping turns", () => {
+    useAppStore.setState({
+      lastUsage: { input: 42, output: 3, cacheRead: 0, cacheWrite: 0, ordinaryInput: 42, promptCacheTotal: 42 },
+      usageTotals: { input: 42, output: 3, cacheRead: 0, cacheWrite: 0, promptCacheTotal: 42, reasoning: 0, turns: 1 },
+    });
+
+    const liveNormalized = normalizeInboundServerEvent({
+      type: "done",
+      conversation_id: "conv-stream",
+      message_id: "assistant-stream",
+      turn_id: "turn-unreported",
+      status: "cancelled",
+      reason: "user_interrupted",
+      seq: 199,
+      previous_replay_seq: 198,
+      usage: {},
+    });
+    expect(liveNormalized).not.toBeNull();
+    expect(handle(liveNormalized!)).toBe(true);
+
+    const stateAfterUnreported = useAppStore.getState();
+    expect(stateAfterUnreported.isStreaming).toBe(false);
+    expect(stateAfterUnreported.messages[0]?.terminalStatus).toBe("interrupted");
+    expect(stateAfterUnreported.lastUsage).toMatchObject({ input: 42, output: 3 });
+    expect(stateAfterUnreported.usageTotals).toMatchObject({ input: 42, output: 3, turns: 1 });
+
+    // Replayed empty-usage done and a subsequent reported 42/3 turn behave cleanly.
+    const replayedNormalized = normalizeInboundServerEvent({
+      type: "done",
+      conversation_id: "conv-stream",
+      message_id: "assistant-stream",
+      status: "cancelled",
+      reason: "user_interrupted",
+      replayed: true,
+      usage: {},
+    });
+    expect(replayedNormalized).not.toBeNull();
+    expect(handle(replayedNormalized!)).toBe(true);
+    expect(useAppStore.getState().usageTotals).toMatchObject({ input: 42, output: 3, turns: 1 });
+
+    useAppStore.setState((s) => ({
+      isStreaming: true,
+      messages: [
+        ...s.messages,
+        { id: "assistant-next", turnId: "turn-next", role: "assistant", content: "", blocks: [], artifacts: [], timestamp: 2, isStreaming: true },
+      ],
+    }));
+    const nextDone = normalizeInboundServerEvent({
+      type: "done",
+      conversation_id: "conv-stream",
+      message_id: "assistant-next",
+      turn_id: "turn-next",
+      status: "completed",
+      usage: {
+        input_tokens: 42,
+        output_tokens: 3,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        input_includes_cache_read: false,
+        ordinary_input_tokens: 42,
+        prompt_cache_total_tokens: 42,
+      },
+    });
+    expect(nextDone).not.toBeNull();
+    expect(handle(nextDone!)).toBe(true);
+    expect(useAppStore.getState().usageTotals).toMatchObject({ input: 84, output: 6, turns: 2 });
+  });
+
 });

@@ -2092,3 +2092,144 @@ it("validates optional authoritative_empty boolean flag on conversation.switched
   expect(normalizeInboundServerEvent({ ...validSwitched, authoritative_empty: "true" })).toBeNull();
   warn.mockRestore();
 });
+
+it("FE-DONE-UNREPORTED-USAGE-PROTOCOL-REJECT: accepts empty unreported usage on live and replayed done events while rejecting malformed usage", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+  const unreportedCancelled = normalizeInboundServerEvent({
+    type: "done",
+    conversation_id: "conv-unreported",
+    message_id: "owned-unreported_stop-answer",
+    status: "cancelled",
+    reason: "user_interrupted",
+    seq: 199,
+    previous_replay_seq: 198,
+    usage: {},
+  });
+  expect(unreportedCancelled).toMatchObject({
+    type: "done",
+    status: "cancelled",
+    reason: "user_interrupted",
+    seq: 199,
+    usage: {},
+  });
+
+  const reportedDone = normalizeInboundServerEvent({
+    type: "done",
+    conversation_id: "conv-reported",
+    message_id: "owned-reported-answer",
+    status: "cancelled",
+    reason: "user_interrupted",
+    usage: {
+      input_tokens: 42,
+      output_tokens: 3,
+      cache_creation_input_tokens: 0,
+      cache_read_input_tokens: 0,
+      input_includes_cache_read: false,
+      ordinary_input_tokens: 42,
+      prompt_cache_total_tokens: 42,
+    },
+  });
+  expect(reportedDone).toMatchObject({
+    type: "done",
+    status: "cancelled",
+    usage: { input_tokens: 42, output_tokens: 3 },
+  });
+
+  const replayEnvelope = normalizeInboundServerEvent({
+    type: "session.replay",
+    last_seq: 198,
+    current_seq: 199,
+    replayed_events: 1,
+    events: [
+      {
+        type: "done",
+        conversation_id: "conv-unreported",
+        message_id: "owned-unreported_stop-answer",
+        status: "cancelled",
+        reason: "user_interrupted",
+        seq: 199,
+        previous_replay_seq: 198,
+        usage: {},
+      },
+    ],
+  });
+  expect(replayEnvelope).toMatchObject({
+    type: "session.replay",
+    events: [
+      {
+        type: "done",
+        status: "cancelled",
+        usage: {},
+      },
+    ],
+  });
+  expect(warn).not.toHaveBeenCalled();
+
+  const invalidCases = [
+    {
+      type: "done",
+      conversation_id: "conv-bad",
+      message_id: "m-bad-neg",
+      status: "cancelled",
+      usage: {
+        input_tokens: -1,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        input_includes_cache_read: false,
+      },
+    },
+    {
+      type: "done",
+      conversation_id: "conv-bad",
+      message_id: "m-bad-nan",
+      status: "completed",
+      usage: {
+        input_tokens: Number.NaN,
+        output_tokens: 1,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        input_includes_cache_read: false,
+      },
+    },
+    {
+      type: "done",
+      conversation_id: "conv-bad",
+      message_id: "m-bad-str",
+      status: "completed",
+      usage: {
+        input_tokens: "42",
+        output_tokens: 3,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        input_includes_cache_read: false,
+      },
+    },
+    {
+      type: "done",
+      conversation_id: "conv-bad",
+      message_id: "m-bad-partial",
+      status: "cancelled",
+      usage: { input_tokens: 42 },
+    },
+    {
+      type: "done",
+      conversation_id: "conv-bad",
+      message_id: "m-bad-null",
+      status: "cancelled",
+      usage: null,
+    },
+    {
+      type: "done",
+      conversation_id: "conv-bad",
+      message_id: "m-bad-array",
+      status: "cancelled",
+      usage: [],
+    },
+  ];
+  for (const bad of invalidCases) {
+    expect(normalizeInboundServerEvent(bad)).toBeNull();
+  }
+  warn.mockRestore();
+});

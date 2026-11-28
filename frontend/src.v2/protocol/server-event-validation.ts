@@ -1639,10 +1639,8 @@ const hasValidSemanticPayload = (
   if (type === "done") {
     const usage = value.usage;
     const status = String(value.status);
-    valid = isBoundedString(value.conversation_id, 1_024)
-      && isBoundedString(value.message_id, 1_024)
-      && DONE_STATUSES.has(status)
-      && isRecord(usage)
+    const hasEmptyUsage = isRecord(usage) && Object.keys(usage).length === 0;
+    const hasValidReportedUsage = isRecord(usage)
       && [
         "input_tokens",
         "output_tokens",
@@ -1668,7 +1666,11 @@ const hasValidSemanticPayload = (
         typeof usage.cost_usd === "number"
         && Number.isFinite(usage.cost_usd)
         && usage.cost_usd >= 0
-      ))
+      ));
+    valid = isBoundedString(value.conversation_id, 1_024)
+      && isBoundedString(value.message_id, 1_024)
+      && DONE_STATUSES.has(status)
+      && (hasEmptyUsage || hasValidReportedUsage)
       && (!("reason" in value) || isBoundedString(value.reason, 16_384))
       && (!("duration_ms" in value) || isNonNegativeSafeInteger(value.duration_ms))
       && (!("failure_recoverable" in value) || (
