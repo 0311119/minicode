@@ -85,6 +85,7 @@
   "从会话菜单归档的聊天会显示在这里。": "Chats archived from the conversation menu appear here.",
   "MiniCode 存储空间": "MiniCode storage",
   "已释放聊天存储空间：{size}": "Chat storage freed: {size}",
+  "已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。已释放聊天存储空间：{size}。": "Chats deleted: {deleted}. Changed chats skipped: {skipped}. Incomplete deletions: {failed}. Chat storage freed: {size}.",
   "工作空间文件夹": "Workspace folder",
   "根据聊天创建记忆，并使用这些记忆为今后的聊天提供个性化体验。": "Create memories from chats and use them to personalize future chats.",
   "删除所选主机上的全部 MiniCode 记忆": "Delete all MiniCode memories on the selected host",

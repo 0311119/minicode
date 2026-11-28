@@ -661,3 +661,210 @@ async def test_registered_editor_file_uses_the_captured_executor_without_widenin
     finally:
         await service.aclose()
         await close_tool_execution_environment(captured)
+
+
+@pytest.mark.asyncio
+async def test_launch_config_compare_write_uses_narrow_sandbox_in_workspace_write_without_widening_agent_or_metadata(editor_server, monkeypatch, tmp_path):
+    from backend.preview.launcher import load_preview_launch_configs
+    from backend.tools.write_file import WriteFileTool
+
+    server = editor_server
+    conversation = server.session.conversation_repo.create_conversation(
+        conversation_id="launch-workspace-write-chat",
+        title="Launch workspace write",
+        workspace_root=str(server.view),
+        execution_cwd=str(server.view),
+        permission_mode="confirm",
+    )
+    server.session.active_conversation_id = conversation.id
+    runtime = server.manager.execution_contexts.thread_runtime(
+        server.session.conversation_repo.store_instance_id(), conversation.id,
+    )
+    runtime.thread_environments = server.host.owner
+    params = {**server.params, "conversation_id": conversation.id}
+    workspace = server.host.workspace
+    launch_disk = workspace / ".minicode" / "launch.json"
+    assert not (workspace / ".minicode").exists()
+
+    # 1. Missing .minicode/launch.json: GET -> 404, compare-write create -> 200 (default workspace-write), GET -> 200 read_only=False
+    missing = await server.client.get("/api/workspace/file", params={**params, "path": ".minicode/launch.json"})
+    assert missing.status_code == 404, missing.text
+    created_payload = json.dumps(
+        {"configurations": [{"name": "web", "command": "python3 -m http.server 4173", "cwd": ".", "port": 4173}]},
+        indent=2,
+    ) + "\n"
+    created = await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=params,
+        json={"path": ".minicode/launch.json", "expected_hash": "", "content": created_payload},
+    )
+    assert created.status_code == 200, created.text
+    created_json = created.json()
+    assert created_json["read_only"] is False
+    assert created_json["content"] == created_payload == launch_disk.read_text(encoding="utf-8")
+    loaded = await server.client.get("/api/workspace/file", params={**params, "path": ".minicode/launch.json"})
+    assert loaded.status_code == 200, loaded.text
+    assert loaded.json()["read_only"] is False and loaded.json()["content_hash"] == created_json["content_hash"]
+    parsed_configs = load_preview_launch_configs(workspace)
+    assert len(parsed_configs) == 1 and parsed_configs[0].name == "web" and parsed_configs[0].port == 4173
+
+    # 2. Existing launch.json: stale hash -> 409 conflict without mutating disk; fresh hash -> 200 update
+    stale = await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=params,
+        json={"path": ".minicode/launch.json", "expected_hash": "stale-hash", "content": "{}"},
+    )
+    assert stale.status_code == 409, stale.text
+    assert launch_disk.read_text(encoding="utf-8") == created_payload
+    updated_payload = json.dumps(
+        {"configurations": [{"name": "web-v2", "command": "python3 -m http.server 4174", "cwd": ".", "port": 4174}]},
+        indent=2,
+    ) + "\n"
+    updated = await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=params,
+        json={"path": ".minicode/launch.json", "expected_hash": created_json["content_hash"], "content": updated_payload},
+    )
+    assert updated.status_code == 200, updated.text
+    assert launch_disk.read_text(encoding="utf-8") == updated_payload
+
+    # 3. Normal workspace file control succeeds under the same owner
+    normal_file = workspace / "owned_service.py"
+    normal_file.write_text("print('before')\n", encoding="utf-8")
+    normal_read = await server.client.get("/api/workspace/file", params={**params, "path": "owned_service.py"})
+    assert normal_read.status_code == 200, normal_read.text
+    normal_saved = await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=params,
+        json={"path": "owned_service.py", "expected_hash": normal_read.json()["content_hash"], "content": "print('after')\n"},
+    )
+    assert normal_saved.status_code == 200 and normal_file.read_text(encoding="utf-8") == "print('after')\n"
+
+    # 4. Protected metadata siblings and non-compare-write endpoints stay denied (403)
+    for blocked in (".minicode/config.toml", ".minicode/AGENTS.md", ".mcp.json", "settings.json", "sub/.minicode/launch.json"):
+        res = await server.client.put(
+            "/api/workspace/file/compare-write",
+            params=params,
+            json={"path": blocked, "expected_hash": "", "content": "nope"},
+        )
+        assert res.status_code == 403, f"expected 403 for {blocked}, got {res.status_code}: {res.text}"
+        assert not (workspace / blocked).exists()
+    (workspace / ".git").mkdir()
+    (workspace / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+    git_read = await server.client.get("/api/workspace/file", params={**params, "path": ".git/config"})
+    assert git_read.status_code == 403
+    assert (await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=params,
+        json={"path": ".git/config", "expected_hash": "", "content": "nope"},
+    )).status_code == 403
+    assert (await server.client.put("/api/workspace/file", params=params, json={"path": ".minicode/launch.json", "content": "nope"})).status_code == 403
+    assert (await server.client.post("/api/workspace/directory", params=params, json={"path": ".minicode/sub"})).status_code == 403
+    assert (await server.client.post("/api/workspace/rename", params=params, json={"path": ".minicode/launch.json", "new_path": "renamed.json"})).status_code == 403
+    assert (await server.client.delete("/api/workspace/path", params={**params, "path": ".minicode/launch.json"})).status_code == 403
+
+    # 5. Agent WriteFileTool in the exact same captured workspace-write context stays denied for .minicode/launch.json
+    async with capture_workspace_execution(server.session, conversation.id, environment_id=params["environment_id"]) as captured:
+        original_scope = captured.permission.environment_scope
+        assert original_scope.resolve_access(str(launch_disk)).can_read is True
+        assert original_scope.resolve_access(str(launch_disk)).can_write is False
+        agent_result = await WriteFileTool().execute({"file_path": str(launch_disk), "content": "agent must not write"}, captured)
+        assert agent_result.is_error, f"agent write unexpectedly succeeded: {agent_result}"
+        assert launch_disk.read_text(encoding="utf-8") == updated_payload
+
+    # 6. Explicit DENY rule and read-only mode stay rejected
+    server.session._base_permission_constraints = {"denylist": [".minicode/launch.json"]}
+    assert (await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=params,
+        json={"path": ".minicode/launch.json", "expected_hash": updated.json()["content_hash"], "content": "denied"},
+    )).status_code == 403
+    server.session._base_permission_constraints = {}
+
+    readonly_conv = server.session.conversation_repo.create_conversation(
+        conversation_id="launch-readonly-chat",
+        title="Launch read-only",
+        workspace_root=str(server.view),
+        execution_cwd=str(server.view),
+        permission_mode="plan",
+    )
+    server.session.active_conversation_id = readonly_conv.id
+    readonly_rt = server.manager.execution_contexts.thread_runtime(
+        server.session.conversation_repo.store_instance_id(), readonly_conv.id,
+    )
+    readonly_rt.thread_environments = server.host.owner
+    ro_params = {**server.params, "conversation_id": readonly_conv.id}
+    ro_get = await server.client.get("/api/workspace/file", params={**ro_params, "path": ".minicode/launch.json"})
+    assert ro_get.status_code == 200 and ro_get.json()["read_only"] is True
+    assert (await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=ro_params,
+        json={"path": ".minicode/launch.json", "expected_hash": ro_get.json()["content_hash"], "content": "ro"},
+    )).status_code == 403
+
+    # 7. Stale conversation owner & untrusted workspace stay rejected
+    assert (await server.client.put(
+        "/api/workspace/file/compare-write",
+        params=params,
+        json={"path": ".minicode/launch.json", "expected_hash": updated.json()["content_hash"], "content": "stale owner"},
+    )).status_code == 409
+
+    server.session.active_conversation_id = conversation.id
+    with monkeypatch.context() as mp:
+        mp.setattr("backend.workspace.trust.is_workspace_trusted", lambda _root: False)
+        assert (await server.client.put(
+            "/api/workspace/file/compare-write",
+            params=params,
+            json={"path": ".minicode/launch.json", "expected_hash": updated.json()["content_hash"], "content": "untrusted"},
+        )).status_code == 403
+
+    # 8. Symlink escape protection (existing outside target, internal sibling dir, outside target, dangling outside target)
+    if server.host.kind == "local":
+        outside_dir = tmp_path / "outside-launch-dir"
+        outside_dir.mkdir()
+        outside_existing = tmp_path / "outside-existing.json"
+        outside_existing.write_text('{"secret": true}\n', encoding="utf-8")
+        dangling_outside = tmp_path / "dangling-outside.json"
+        sibling_dir = workspace / "real-subdir"
+        sibling_dir.mkdir()
+
+        # Case 8a: .minicode/launch.json symlink -> existing outside file (400)
+        launch_disk.unlink()
+        launch_disk.symlink_to(outside_existing)
+        assert (await server.client.put(
+            "/api/workspace/file/compare-write",
+            params=params,
+            json={"path": ".minicode/launch.json", "expected_hash": "", "content": "escape"},
+        )).status_code == 400
+        assert outside_existing.read_text(encoding="utf-8") == '{"secret": true}\n'
+
+        # Case 8b: .minicode/launch.json dangling symlink -> nonexistent outside file (403, target not created)
+        launch_disk.unlink()
+        launch_disk.symlink_to(dangling_outside)
+        assert (await server.client.put(
+            "/api/workspace/file/compare-write",
+            params=params,
+            json={"path": ".minicode/launch.json", "expected_hash": "", "content": "escape"},
+        )).status_code == 403
+        assert not dangling_outside.exists()
+
+        # Case 8c: .minicode symlink -> internal sibling dir (403)
+        launch_disk.unlink()
+        (workspace / ".minicode").rmdir()
+        (workspace / ".minicode").symlink_to(sibling_dir)
+        assert (await server.client.put(
+            "/api/workspace/file/compare-write",
+            params=params,
+            json={"path": ".minicode/launch.json", "expected_hash": "", "content": "escape"},
+        )).status_code == 403
+        assert not (sibling_dir / "launch.json").exists()
+
+        # Case 8d: .minicode symlink -> outside dir (400)
+        (workspace / ".minicode").unlink()
+        (workspace / ".minicode").symlink_to(outside_dir)
+        assert (await server.client.put(
+            "/api/workspace/file/compare-write",
+            params=params,
+            json={"path": ".minicode/launch.json", "expected_hash": "", "content": "escape"},
+        )).status_code == 400
+        assert not (outside_dir / "launch.json").exists()

@@ -155,15 +155,21 @@ export function StorageTab({ active = true }: { active?: boolean }) {
           else failed += 1;
         } catch { failed += 1; }
       }
-      let freedMessage = "";
-      if (deleted > 0 && failed === 0 && skipped === 0 && beforeCleanup !== null) {
+      let reduction: number | null = null;
+      if (deleted > 0 && beforeCleanup !== null) {
         const afterCleanup = await measureCleanupBytes(sessionId, targetIds, beforeCleanup.agentIds);
         if (afterCleanup !== null) {
-          const freed = Math.max(0, beforeCleanup.bytes - afterCleanup.bytes);
-          freedMessage = t("已释放聊天存储空间：{size}", { size: bytes(freed, locale) });
+          reduction = Math.max(0, beforeCleanup.bytes - afterCleanup.bytes);
         }
       }
-      const resultMessage = freedMessage || t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。", { deleted, skipped, failed });
+      const resultMessage = reduction !== null
+        ? t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。已释放聊天存储空间：{size}。", {
+            deleted,
+            skipped,
+            failed,
+            size: bytes(reduction, locale),
+          })
+        : t("已删除：{deleted}。已变化并跳过：{skipped}。未完成：{failed}。", { deleted, skipped, failed });
       const resultType = failed ? "error" : "success";
       if (pendingToast) {
         pushToast(resultMessage, resultType, undefined, undefined, { id: pendingToast });

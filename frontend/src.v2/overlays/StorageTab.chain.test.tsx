@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { LanguageProvider } from "../i18n";
 import { useAppStore } from "../stores";
 import { StorageTab } from "./StorageTab";
 
@@ -292,7 +293,7 @@ it("measures cleanup freed bytes strictly from selected conversations and agents
   let dialog = await readyReview();
   fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
-  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(1234)}`, "success", undefined, undefined, { id: "storage-pending-toast" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已删除：1。已变化并跳过：0。未完成：0。已释放聊天存储空间：${formatKb(1234)}。`, "success", undefined, undefined, { id: "storage-pending-toast" }));
   expect(measureBodies).toHaveLength(2);
   expect(measureBodies[0]).toEqual({ session_id: session.id, conversation_ids: ["Archived parent"] });
   expect(measureBodies[1]).toEqual({ session_id: session.id, conversation_ids: ["Archived parent"], agent_ids: ["run-archived", "sub-archived"] });
@@ -307,7 +308,7 @@ it("measures cleanup freed bytes strictly from selected conversations and agents
   dialog = await readyReview();
   fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
-  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已释放聊天存储空间：${formatKb(2048)}`, "success", undefined, undefined, { id: "storage-pending-toast" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(`已删除：1。已变化并跳过：0。未完成：0。已释放聊天存储空间：${formatKb(2048)}。`, "success", undefined, undefined, { id: "storage-pending-toast" }));
 
   totalMode = "measure-fail";
   deletedPhase = false;
@@ -432,4 +433,105 @@ it("FE-STORAGE-CLEANUP-PENDING-NOTICE: keeps non-dismissible loading toast alive
   });
   await waitFor(() => expect(screen.getByRole("button", { name: "查看" })).toHaveProperty("disabled", false));
   expect(useAppStore.getState().draft).toBe("Keep this unsent draft");
+});
+
+it("FE-STORAGE-CLEANUP-SUCCESS-OMITS-COUNTS: includes real deleted, skipped, and failed counts alongside measured freed space in both locales and falls back when measure fails", async () => {
+  const formatKb = (size: number, targetLocale: string) => new Intl.NumberFormat(targetLocale, {
+    style: "unit", unit: "kilobyte", unitDisplay: "short", maximumFractionDigits: 1,
+  }).format(size / 1024);
+  const twoArchivedReview = () => {
+    const oldTs = new Date(Date.now() - 200 * 86_400_000).toISOString();
+    const chats = [
+      { id: "chat-delete", title: "Delete Me", archived: true, bytes: 19882, subagent_count: 1, updated_at: oldTs, snapshot: { revision: 3 } },
+      { id: "chat-keep", title: "Keep Me", archived: true, bytes: 4096, subagent_count: 0, updated_at: oldTs, snapshot: { revision: 4 } },
+    ];
+    return { cutoff: new Date(Date.now() - 90 * 86_400_000).toISOString(), days: 90, archived_only: true, chats, inventory: chats };
+  };
+
+  let afterMeasure: Response | null = null;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/settings/storage") return Response.json(usage);
+    if (path === "/api/settings/storage/review") return Response.json(twoArchivedReview());
+    if (path === "/api/settings/storage/measure") {
+      const body = JSON.parse(String(init?.body || "{}")) as { agent_ids?: string[] };
+      if (!body.agent_ids) {
+        return Response.json({ bytes: 19882, agent_ids: ["sub-delete"] });
+      }
+      return afterMeasure ?? Response.json({ bytes: 234, agent_ids: ["sub-delete"] });
+    }
+    throw new Error(`Unexpected storage fixture request: ${input}`);
+  }));
+
+  command.mockResolvedValue({ type: "command.result", level: "success", data: { deleted: true } });
+
+  // 1. 中文：2 条中取消勾选保留项，只删 1 条，前后测得 19882 -> 234（释放 19648 -> 19.2 kB）
+  const zhView = render(<StorageTab />);
+  let dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "Keep Me" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(
+    `已删除：1。已变化并跳过：0。未完成：0。已释放聊天存储空间：${formatKb(19648, "zh-CN")}。`,
+    "success", undefined, undefined, { id: "storage-pending-toast" },
+  ));
+  expect(command).toHaveBeenCalledTimes(1);
+  expect(command.mock.calls[0][0]).toMatchObject({ type: "conversation.delete", conversation_id: "chat-delete" });
+  zhView.unmount();
+
+  // 2. 英文 locale：19882 -> 234（19.2 kB）同时保留 1/0/0 与释放空间
+  vi.clearAllMocks();
+  const enView = render(<LanguageProvider locale="en-US"><StorageTab /></LanguageProvider>);
+  const enViewBtn = screen.getByRole("button", { name: "View" });
+  await waitFor(() => expect(enViewBtn).toHaveProperty("disabled", false));
+  fireEvent.click(enViewBtn);
+  dialog = await screen.findByRole("dialog", { name: "Review old chats" });
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "Keep Me" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "Delete selected" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Delete selected chats?" })).getByRole("button", { name: "Delete" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(
+    `Chats deleted: 1. Changed chats skipped: 0. Incomplete deletions: 0. Chat storage freed: ${formatKb(19648, "en-US")}.`,
+    "success", undefined, undefined, { id: "storage-pending-toast" },
+  ));
+  enView.unmount();
+
+  // 3. 部分跳过（选中 2 条：1 条删除 + 1 条跳过 -> 1/1/0，不把选择数 2 冒充删除数）与部分失败（1/0/1 -> error）
+  vi.clearAllMocks();
+  command
+    .mockResolvedValueOnce({ type: "command.result", level: "success", data: { deleted: true } })
+    .mockResolvedValueOnce({ type: "command.result", level: "warning", data: { deleted: false, reason: "storage_review_changed" } });
+  const partialView = render(<StorageTab />);
+  dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(
+    `已删除：1。已变化并跳过：1。未完成：0。已释放聊天存储空间：${formatKb(19648, "zh-CN")}。`,
+    "success", undefined, undefined, { id: "storage-pending-toast" },
+  ));
+
+  vi.clearAllMocks();
+  command
+    .mockResolvedValueOnce({ type: "command.result", level: "success", data: { deleted: true } })
+    .mockResolvedValueOnce({ type: "command.result", level: "error", message: "failed" });
+  dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(
+    `已删除：1。已变化并跳过：0。未完成：1。已释放聊天存储空间：${formatKb(19648, "zh-CN")}。`,
+    "error", undefined, undefined, { id: "storage-pending-toast" },
+  ));
+
+  // 4. 测量失败回退仅显示三项真实计数
+  vi.clearAllMocks();
+  afterMeasure = new Response("Measure unavailable", { status: 500 });
+  command.mockResolvedValue({ type: "command.result", level: "success", data: { deleted: true } });
+  dialog = await readyReview();
+  fireEvent.click(within(dialog).getByRole("checkbox", { name: "Keep Me" }));
+  fireEvent.click(within(dialog).getByRole("button", { name: "删除所选" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "删除选中的聊天？" })).getByRole("button", { name: "删除" }));
+  await waitFor(() => expect(toast.push).toHaveBeenCalledWith(
+    "已删除：1。已变化并跳过：0。未完成：0。",
+    "success", undefined, undefined, { id: "storage-pending-toast" },
+  ));
+  partialView.unmount();
 });

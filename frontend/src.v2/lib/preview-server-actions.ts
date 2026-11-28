@@ -77,7 +77,10 @@ export const openPreviewLaunchConfiguration = async (scope: PreviewServiceScope,
     current.markTabLoaded(path, "", null, "");
     current.updateTabContent(path, content);
   } else {
-    current.markTabLoaded(path, file!.content, null, file!.content_hash, { sizeBytes: file!.size_bytes ?? file!.size });
+    current.markTabLoaded(path, file!.content, null, file!.content_hash, {
+      sizeBytes: file!.size_bytes ?? file!.size,
+      readOnly: Boolean(file!.read_only),
+    });
   }
   current.openEditorFile(path, "launch.json", { exact: true });
   return missing;

@@ -4,9 +4,12 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import aclosing
+from dataclasses import replace
+import errno
 import os
 from pathlib import Path, PurePosixPath
 import re
+import sys
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -16,11 +19,15 @@ from starlette.background import BackgroundTask
 from .file_preview import workspace_file_preview_payload
 from backend.media_types import media_type_for_path
 from backend.security.sensitive_files import _is_dangerous_path
-from backend.sandbox.policy import AdditionalPermissionProfile, FileSystemAccessMode, FileSystemPath, FileSystemPermissions, FileSystemSandboxEntry
-from backend.workspace.executor_service import ExecutorWorkspaceService
+from backend.sandbox.policy import (
+    AdditionalPermissionProfile, FileSystemAccessMode, FileSystemPath, FileSystemPermissions,
+    FileSystemSandboxEntry, FileSystemSandboxKind, FileSystemSandboxPolicy, FileSystemSpecialPath,
+    PermissionProfile, SandboxEnforcement,
+)
+from backend.workspace.executor_service import ExecutorWorkspaceService, not_found
 from backend.workspace.executor_paths import ExecutorPath
 from backend.workspace.executor_local_fs import LocalExecutorFileSystem
-from backend.environments.errors import ExecutorError
+from backend.environments.errors import ExecutorError, ExecutorRpcError
 from backend.workspace.executor_tool_io import executor_candidate_files
 from backend.workspace.models import (WorkspaceFileResponse, WorkspaceTreeEntry, WorkspaceTreeResponse,
     WorkspacePathResponse, WorkspaceDeleteResponse, WorkspaceProjectIndexResponse, WorkspaceProjectIndexFile, WorkspaceProjectIndexIssue)
@@ -84,8 +91,119 @@ class ExecutorEditorService(ExecutorWorkspaceService):
             raise HTTPException(400, "Path is outside workspace root.")
         return path
 
-    async def allowed(self, value, *, write=False, inventory=False):
-        path, _metadata = await self._allowed_path(value, write=write, inventory=inventory)
+    def _launch_config_path(self) -> ExecutorPath:
+        return self.cwd.joinpath(".minicode/launch.json")
+
+    def _scope_without_default_minicode_readonly(self):
+        profile = self.scope.permission_profile
+        if profile.enforcement is not SandboxEnforcement.MANAGED or profile.file_system.kind is not FileSystemSandboxKind.RESTRICTED:
+            return self.scope
+        entries = tuple(
+            entry for entry in profile.file_system.entries
+            if not (
+                entry.access is FileSystemAccessMode.READ
+                and entry.path.kind == "special"
+                and entry.path.value is FileSystemSpecialPath.PROJECT_ROOTS
+                and entry.path.subpath == ".minicode"
+            )
+        )
+        return replace(
+            self.scope,
+            permission_profile=PermissionProfile.managed(
+                FileSystemSandboxPolicy.restricted(
+                    entries,
+                    glob_scan_max_depth=profile.file_system.glob_scan_max_depth,
+                ),
+                network=profile.network,
+            ),
+        )
+
+    def _is_editable_launch_config(self, path: ExecutorPath) -> bool:
+        """Mirror GUI launch.json write admission without widening agent or directory access."""
+        if path != self._launch_config_path():
+            return False
+        if not self.scope.resolve_access(self.cwd).can_write:
+            return False
+        without_default = self._scope_without_default_minicode_readonly()
+        return (
+            without_default.resolve_access(path).can_write
+            and without_default.resolve_access(path.parent).can_write
+        )
+
+    def _can_write_editor_path(self, path: ExecutorPath) -> bool:
+        return self.scope.resolve_access(path).can_write or self._is_editable_launch_config(path)
+
+    def _scoped_launch_write_sandbox(self, path: ExecutorPath, *, create_dir: bool = False, target_exists: bool = False) -> dict:
+        scope = self._scope_without_default_minicode_readonly()
+        profile = scope.permission_profile
+        if profile.enforcement is not SandboxEnforcement.MANAGED or profile.file_system.kind is not FileSystemSandboxKind.RESTRICTED:
+            return self.sandbox
+        platform = (self.scope.platform_os or sys.platform).lower()
+        if create_dir:
+            grant_path = path if platform == "darwin" else path.parent
+        elif platform == "darwin" or target_exists:
+            grant_path = path
+        else:
+            grant_path = path.parent
+        entries = tuple(entry for entry in profile.file_system.entries if not entry.access.can_write) + (
+            FileSystemSandboxEntry(FileSystemPath("path", grant_path.uri), FileSystemAccessMode.WRITE),
+        )
+        narrowed = PermissionProfile.managed(
+            FileSystemSandboxPolicy.restricted(
+                entries,
+                glob_scan_max_depth=profile.file_system.glob_scan_max_depth,
+            ),
+            network=profile.network,
+        )
+        return scope.sandbox_context(permission_profile=narrowed)
+
+    @staticmethod
+    def _is_symlink_error(error: BaseException) -> bool:
+        if isinstance(error, OSError) and getattr(error, "errno", None) == errno.ELOOP:
+            return True
+        message = str(error).lower()
+        return "symbolic link" in message or "reparse point" in message
+
+    async def _reject_launch_symlinks(self, target: ExecutorPath) -> None:
+        for candidate, require_dir in ((target.parent, True), (target, False)):
+            try:
+                meta = await self.filesystem.get_metadata(candidate.uri, sandbox=self.sandbox, follow_symlinks=False)
+            except (OSError, ExecutorRpcError) as error:
+                if not_found(error):
+                    continue
+                if self._is_symlink_error(error):
+                    raise HTTPException(403, "Refusing to access protected path.") from error
+                raise
+            if require_dir and meta is not None and not meta.get("isDirectory"):
+                raise HTTPException(400, "Cannot write content into a non-directory path.")
+
+    async def _write_launch_config_bytes(self, target: ExecutorPath, contents: bytes, *, exists: bool) -> None:
+        if await self.metadata(target.parent) is None:
+            dir_sandbox = self._scoped_launch_write_sandbox(target.parent, create_dir=True)
+            try:
+                await self.filesystem.create_directory(
+                    target.parent.uri, sandbox=dir_sandbox, recursive=False, follow_symlinks=False,
+                )
+            except FileExistsError:
+                parent_meta = await self.filesystem.get_metadata(target.parent.uri, sandbox=self.sandbox, follow_symlinks=False)
+                if not parent_meta.get("isDirectory"):
+                    raise HTTPException(400, "Cannot write content into a non-directory path.")
+            except (OSError, ExecutorRpcError) as error:
+                if self._is_symlink_error(error):
+                    raise HTTPException(403, "Refusing to access protected path.") from error
+                raise
+        file_sandbox = self._scoped_launch_write_sandbox(target, create_dir=False, target_exists=exists)
+        try:
+            await self.filesystem.write_file(target.uri, contents, sandbox=file_sandbox, follow_symlinks=False)
+        except (OSError, ExecutorRpcError) as error:
+            if self._is_symlink_error(error):
+                raise HTTPException(403, "Refusing to access protected path.") from error
+            raise
+
+    async def allowed(self, value, *, write=False, inventory=False, allow_launch_config=False):
+        path, _metadata = await self._allowed_path(
+            value, write=write, inventory=inventory, allow_launch_config=allow_launch_config,
+        )
         return path
 
     async def select_git_read_root(self, value):
@@ -95,8 +213,8 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         await self.allowed(self.cwd)
         return self.cwd
 
-    async def _allowed_path(self, value, *, write=False, inventory=False):
-        lexical = self._admit_lexical_path(value, write=write)
+    async def _allowed_path(self, value, *, write=False, inventory=False, allow_launch_config=False):
+        lexical = self._admit_lexical_path(value, write=write, allow_launch_config=allow_launch_config)
         path = lexical
         metadata = await self.metadata(path)
         existing = metadata
@@ -107,10 +225,14 @@ class ExecutorEditorService(ExecutorWorkspaceService):
             self.resolve(await self.filesystem.canonicalize(path.uri, sandbox=self.sandbox)), inventory=inventory)
         return lexical, metadata
 
-    def _admit_lexical_path(self, value, *, write=False):
+    def _admit_lexical_path(self, value, *, write=False, allow_launch_config=False):
         path = self.resolve_workspace_path(value)
         access = self.scope.resolve_access(path)
-        if not (access.can_write if write else access.can_read):
+        if write:
+            admitted = access.can_write or (allow_launch_config and self._is_editable_launch_config(path))
+        else:
+            admitted = access.can_read
+        if not admitted:
             raise HTTPException(403, f"Executor {'write' if write else 'read'} permission denied: {path.uri}")
         return path
 
@@ -216,7 +338,7 @@ class ExecutorEditorService(ExecutorWorkspaceService):
         return WorkspaceFileResponse(workspace_root=self.workspace_root_value, path=self.display(path), name=path.name,
             content=content, content_hash=WorkspaceService.content_hash(content), size_bytes=len(content.encode("utf-8")),
             modified_at=WorkspaceService.iso_timestamp(info["modifiedAtMs"] / 1000),
-            language_hint=WorkspaceService.infer_language_hint(path), read_only=not self.scope.resolve_access(path).can_write,
+            language_hint=WorkspaceService.infer_language_hint(path), read_only=not self._can_write_editor_path(path),
             **self.identity(path))
 
     async def write_file(self, path, content):
@@ -228,8 +350,11 @@ class ExecutorEditorService(ExecutorWorkspaceService):
             return self.file_payload(target, content, await self.metadata(target))
 
     async def compare_and_write_file(self, path, expected_hash, content):
-        target = await self.allowed(path, write=True)
+        target = await self.allowed(path, write=True, allow_launch_config=True)
+        launch_write = not self.scope.resolve_access(target).can_write
         async with self.mutate([target]):
+            if launch_write:
+                await self._reject_launch_symlinks(target)
             info = await self.metadata(target)
             if info is not None and not info["isFile"]:
                 raise HTTPException(400, "Cannot write content into a directory path.")
@@ -238,7 +363,11 @@ class ExecutorEditorService(ExecutorWorkspaceService):
             if actual != expected_hash.strip().lower():
                 raise HTTPException(409, {"message": "File has changed on disk.", "path": self.display(target),
                     "expected_hash": expected_hash, "actual_hash": actual, **self.identity(target)})
-            await self.write_bytes(target, content.encode("utf-8"))
+            encoded = content.encode("utf-8")
+            if launch_write:
+                await self._write_launch_config_bytes(target, encoded, exists=info is not None)
+            else:
+                await self.write_bytes(target, encoded)
             return self.file_payload(target, content, await self.metadata(target))
 
     async def path_payload(self, path):
@@ -645,7 +774,7 @@ class ExecutorEditorService(ExecutorWorkspaceService):
                     count += 1
                 if matches:
                     content_hash = buffer.content_hash if buffer is not None else WorkspaceService.content_hash(content)
-                    read_only = buffer.read_only if buffer is not None else not self.scope.resolve_access(path).can_write
+                    read_only = buffer.read_only if buffer is not None else not self._can_write_editor_path(path)
                     files.append({"path": relative, "content": content, "original": original, "content_hash": content_hash,
                         "size_bytes": len(content.encode("utf-8")), "read_only": read_only, "from_buffer": buffer is not None, "matches": matches, **self.identity(path)})
                 if truncated:

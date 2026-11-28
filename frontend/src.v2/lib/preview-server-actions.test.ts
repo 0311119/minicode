@@ -91,4 +91,19 @@ describe("preview service actions", () => {
     const file = await readWorkspaceFile(".minicode/launch.json", scope.workspace_root);
     expect(JSON.parse(file.content).configurations[0]).toMatchObject({ name: "web", command: "node server.js" });
   });
+  it("propagates backend read_only metadata when opening an existing launch.json", async () => {
+    const existing = JSON.stringify({ configurations: [{ name: "web", command: "node server.js", cwd: ".", port: 4173 }] });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      path: ".minicode/launch.json", content: existing, content_hash: "h-existing", size_bytes: existing.length, read_only: true,
+    }))));
+    expect(await openPreviewLaunchConfiguration(scope, [])).toBe(false);
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ path: ".minicode/launch.json", readOnly: true, contentHash: "h-existing" });
+
+    useAppStore.setState({ editorTabs: [], activeTabPath: null });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      path: ".minicode/launch.json", content: existing, content_hash: "h-rw", size_bytes: existing.length, read_only: false,
+    }))));
+    expect(await openPreviewLaunchConfiguration(scope, [])).toBe(false);
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ path: ".minicode/launch.json", readOnly: false, contentHash: "h-rw" });
+  });
 });

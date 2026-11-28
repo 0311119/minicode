@@ -5,7 +5,16 @@ import re
 from html.parser import HTMLParser
 
 _NOISE_ELEMENTS = {"script", "style", "svg", "canvas", "noscript", "template", "header", "nav", "footer", "aside"}
-_BLOCK_ELEMENTS = {"p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "article", "section", "pre", "blockquote"}
+_BLOCK_NOISE_ELEMENTS = {"header", "nav", "footer", "aside"}
+_BLOCK_ELEMENTS = {
+    "title", "head", "body", "main",
+    "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+    "ul", "ol", "dl", "dt", "dd",
+    "table", "thead", "tbody", "tfoot", "tr", "caption",
+    "article", "section", "pre", "blockquote",
+    "figure", "figcaption", "details", "summary", "address",
+    "form", "fieldset", "legend", "hr",
+}
 
 
 class _ReadableHTMLParser(HTMLParser):
@@ -18,25 +27,28 @@ class _ReadableHTMLParser(HTMLParser):
         self.has_body_text = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "title":
-            self._in_title = True
         if tag in _NOISE_ELEMENTS:
+            if not self._ignored_depth and tag in _BLOCK_NOISE_ELEMENTS:
+                self.parts.append("\n")
             self._ignored_depth += 1
+            return
         if self._ignored_depth:
             return
-        if tag == "br":
+        if tag == "title":
+            self._in_title = True
+        if tag == "br" or tag in _BLOCK_ELEMENTS:
             self.parts.append("\n")
         elif tag == "a":
             self._links.append(dict(attrs).get("href") or "")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "title":
-            self._in_title = False
         if tag in _NOISE_ELEMENTS and self._ignored_depth:
             self._ignored_depth -= 1
             return
         if self._ignored_depth:
             return
+        if tag == "title":
+            self._in_title = False
         if tag == "a" and self._links:
             href = self._links.pop()
             if href:

@@ -144,6 +144,34 @@ def test_html_parser_drops_nested_noise_without_hiding_following_content():
     assert assess_extraction("", 5) == "failed"
 
 
+def test_html_parser_separates_title_and_block_boundaries_without_breaking_inline_words():
+    from backend.tools.html_sanitizer import sanitize_html_with_status
+
+    example_html = (
+        '<!doctype html><html lang=en><head><meta charset=utf-8>'
+        '<title>Example Domain</title><style>body{margin:0}</style></head>'
+        '<body><p>This domain is for use in documentation examples without needing permission.</p></body></html>'
+    )
+    cleaned, status, _limitation, has_body = sanitize_html_with_status(example_html)
+    assert "DomainThis" not in cleaned
+    assert cleaned == "Example Domain\nThis domain is for use in documentation examples without needing permission."
+    assert has_body is True and status == "ok"
+
+    assert sanitize_html("<p>docu<em>mentation</em></p><p>Next</p>") == "documentation\nNext"
+    assert sanitize_html("<div>Intro<p>Body</p></div>") == "Intro\nBody"
+    assert sanitize_html("<ul><li>One<li>Two</ul>") == "One\nTwo"
+    assert sanitize_html("<p>First<hr/>Second</p>") == "First\nSecond"
+    assert sanitize_html("Before<nav>Menu</nav>After") == "Before\nAfter"
+
+    title_only, title_status, _title_lim, title_body = sanitize_html_with_status(
+        "<title>Only Title</title></head><body><script>boot()</script></body>"
+    )
+    assert title_only == "Only Title" and title_body is False and title_status == "partial"
+
+    svg_cleaned, svg_status, _svg_lim, svg_body = sanitize_html_with_status("<svg><title>Icon</title></svg><p>Real</p>")
+    assert svg_cleaned == "Real" and svg_body is True and svg_status == "ok"
+
+
 def test_untrusted_preview_does_not_escape_host_wrapper_or_duplicate_in_context():
     from pathlib import Path
     from backend.agent.context import ContextBuilder

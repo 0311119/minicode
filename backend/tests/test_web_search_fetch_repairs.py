@@ -175,3 +175,38 @@ def test_fetch_without_extraction_model_reports_facts_and_preserves_source(tmp_p
     assert result.artifact_id and store.get(result.artifact_id) == source
     assert result.content == f"网页已抓取；当前会话没有可用模型执行提取。原始清洗内容保存在 artifact {result.artifact_id}。"
     assert result.limitation == "网页抓取成功；当前会话没有可用模型，原始清洗内容已保存为 artifact"
+
+
+def test_web_fetch_separates_title_from_body_across_model_preview_and_artifact(tmp_path):
+    store = ArtifactStore(storage_dir=tmp_path / "artifacts")
+    tool = WebFetchTool(store)
+    html = (
+        '<!doctype html><html lang=en><head><meta charset=utf-8><link rel=icon href=data:,>'
+        '<meta name=viewport content="width=device-width,initial-scale=1">'
+        '<title>Example Domain</title>'
+        '<style>html{color-scheme:light dark}body{font:16px/1.6 system-ui}</style>'
+        '</head><body><p>This domain is for use in documentation examples without needing permission.</p></body></html>'
+    )
+    tool._unrestricted_client = _FakeStreamClient(
+        _FakeStreamResponse(html.encode("utf-8"), headers={"content-type": "text/html; charset=utf-8"})
+    )
+    captured_inputs: list[str] = []
+
+    async def side_query(messages, **_kwargs):
+        captured_inputs.append(messages[0].content)
+        return "Summary of Example Domain."
+
+    llm = SimpleNamespace(side_query=AsyncMock(side_effect=side_query), configured_small_fast_model_id=lambda: "")
+    result = asyncio.run(
+        tool.execute(
+            {"url": "https://example.com/", "prompt": "Summarize the page"},
+            ToolExecutionContext(permission=PermissionContext(mode="bypass"), llm=llm),
+        )
+    )
+    expected = "Example Domain\nThis domain is for use in documentation examples without needing permission."
+    assert result.status == "success"
+    assert len(captured_inputs) == 1
+    assert expected in captured_inputs[0] and "DomainThis" not in captured_inputs[0]
+    assert result.content_preview == expected and "DomainThis" not in result.content_preview
+    stored = store.get(result.artifact_id)
+    assert stored == expected and "DomainThis" not in stored
