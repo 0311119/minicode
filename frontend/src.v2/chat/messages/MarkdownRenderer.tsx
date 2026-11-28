@@ -2725,14 +2725,27 @@ const sortConnectedGalleryImages = (
     return (left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 ? -1 : 1;
   });
 
-const MarkdownImageGalleryProvider = ({ children }: { children: React.ReactNode }) => {
+const MarkdownImageGalleryProvider = ({ children, ownerKey = "" }: { children: React.ReactNode; ownerKey?: string }) => {
   const imagesRef = useRef(new Map<HTMLImageElement, MarkdownGalleryImageEntry>());
+  const storeConversationId = useAppStore((s) => s.conversationId);
+  const ownerKeyRef = useRef(ownerKey);
+  ownerKeyRef.current = ownerKey;
   const [activeGallery, setActiveGallery] = useState<{
     items: Array<MarkdownGalleryImageEntry & { key: string }>;
     index: number;
+    openingTriggerRef: React.RefObject<HTMLButtonElement | null>;
+    openingOwnerKey: string;
+    openingStoreConversationId: string | null;
   } | null>(null);
   const activeGalleryRef = useRef(activeGallery);
   activeGalleryRef.current = activeGallery;
+
+  useEffect(() => {
+    const current = activeGalleryRef.current;
+    if (current && (current.openingOwnerKey !== ownerKey || current.openingStoreConversationId !== storeConversationId)) {
+      setActiveGallery(null);
+    }
+  }, [ownerKey, storeConversationId]);
 
   const controller = useMemo<MarkdownImageGalleryController>(() => ({
     register: (element, entry) => {
@@ -2746,22 +2759,41 @@ const MarkdownImageGalleryProvider = ({ children }: { children: React.ReactNode 
       const selectedIndex = selectedElement ? ordered.findIndex(([element]) => element === selectedElement) : -1;
       const items = selectedIndex >= 0 ? ordered.map(([, entry]) => entry) : [fallback];
       const index = selectedIndex >= 0 ? selectedIndex : 0;
+      const openingTriggerRef = items[index]?.triggerRef ?? fallback.triggerRef;
       setActiveGallery({
         items: items.map((item, position) => ({ ...item, key: `${position}:${item.src}` })),
         index,
+        openingTriggerRef,
+        openingOwnerKey: ownerKeyRef.current,
+        openingStoreConversationId: useAppStore.getState().conversationId,
       });
     },
   }), []);
 
-  const activeItem = activeGallery?.items[activeGallery.index] ?? null;
+  const sameOwner = Boolean(
+    activeGallery
+    && activeGallery.openingOwnerKey === ownerKey
+    && activeGallery.openingStoreConversationId === storeConversationId,
+  );
+  const activeItem = sameOwner && activeGallery ? activeGallery.items[activeGallery.index] ?? null : null;
 
   const closePreview = useCallback(() => {
     const current = activeGalleryRef.current;
-    const target = current?.items[current.index]?.triggerRef.current ?? null;
+    const target = current?.openingTriggerRef.current ?? null;
+    const isSameOwner = Boolean(current)
+      && current!.openingOwnerKey === ownerKeyRef.current
+      && current!.openingStoreConversationId === useAppStore.getState().conversationId;
     setActiveGallery(null);
-    if (target?.isConnected) {
+    if (isSameOwner && target?.isConnected) {
       queueMicrotask(() => {
-        if (target.isConnected) target.focus({ preventScroll: true });
+        if (
+          target.isConnected
+          && current!.openingOwnerKey === ownerKeyRef.current
+          && current!.openingStoreConversationId === useAppStore.getState().conversationId
+          && (!document.activeElement || document.activeElement === document.body || document.activeElement === document.documentElement)
+        ) {
+          target.focus({ preventScroll: true });
+        }
       });
     }
   }, []);
@@ -2776,12 +2808,13 @@ const MarkdownImageGalleryProvider = ({ children }: { children: React.ReactNode 
   return (
     <MarkdownImageGalleryContext.Provider value={controller}>
       {children}
-      {activeGallery && activeItem && (
+      {sameOwner && activeGallery && activeItem && (
         <ImageViewDialog
           occurrenceKey={activeItem.key}
           src={activeItem.src}
           alt={activeItem.alt}
           downloadFileName={activeItem.downloadFileName}
+          returnFocusRef={activeGallery.openingTriggerRef}
           onClose={closePreview}
           onImageError={handleActiveImageError}
           onPreviousImage={activeGallery.index > 0
@@ -3662,7 +3695,8 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
     <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins}
       renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />),
   [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks]);
-  return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider><div id={scopeId} className="md-body">
+  const galleryOwnerKey = resources.conversationId ?? resources.sourceThreadId ?? "";
+  return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider ownerKey={galleryOwnerKey}><div key={galleryOwnerKey} id={scopeId} className="md-body">
     {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
       streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins}
       renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />]}

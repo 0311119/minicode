@@ -3266,6 +3266,20 @@ class ContextBuilder:
                 f"</function_call_result>"
             )
 
+        content_metadata: dict[str, Any] = {}
+        if post_output is None and (
+            tool_name in {"web_search", "web_fetch"}
+            or result.result_kind in {"web", "search"}
+            or result.evidence_type == "fetched"
+        ):
+            content_metadata["external_web_result"] = True
+            if result.result_kind in {"web", "search"}:
+                content_metadata["result_kind"] = result.result_kind
+            if result.source_url:
+                content_metadata["source_url"] = result.source_url
+            if result.evidence_type:
+                content_metadata["evidence_type"] = result.evidence_type
+
         self._history_store.append(
             LLMMessage(
                 role="tool",
@@ -3273,6 +3287,7 @@ class ContextBuilder:
                 name=tool_name,
                 tool_call_id=tool_call_id,
                 is_error=bool(result.is_error),
+                content_metadata=content_metadata,
                 mcp_output=mcp_output,
                 code_mode_output=code_mode_output,
                 history_notes_output=history_notes_output,
@@ -3788,7 +3803,11 @@ class ContextBuilder:
         for idx in tool_indices:
             message = self._history[idx]
             tool_name = str(message.name or "").strip()
-            if tool_name not in {"web_search", "web_fetch"}:
+            is_external_web = (
+                tool_name in {"web_search", "web_fetch"}
+                or bool((message.content_metadata or {}).get("external_web_result"))
+            )
+            if not is_external_web:
                 continue
             if marker in str(message.content or ""):
                 continue

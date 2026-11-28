@@ -310,10 +310,33 @@ class ReadArtifactTool(BaseTool):
                     audios=[{"media_type": meta.media_type, "data": content}] if context is not None and context.result_sink is not None else [])
 
         sliced, window = self._slice_lines(content, args)
+        result_kind, evidence_type, source_url = (
+            self._web_artifact_provenance(meta) if payload is None else (None, None, None)
+        )
         return ToolResult(
             content=sliced,
             display_summary=f"Read artifact {artifact_id}{window}",
+            result_kind=result_kind,
+            evidence_type=evidence_type,
+            source_url=source_url,
         )
+
+    @staticmethod
+    def _web_artifact_provenance(meta: Any) -> tuple[str | None, str | None, str | None]:
+        """Preserve external web provenance when reading a web artifact back."""
+        if meta is None:
+            return None, None, None
+        source = str(getattr(meta, "source", "") or "").strip()
+        artifact_type = str(getattr(meta, "type", "") or "").strip()
+        if source.startswith("web_fetch(") and source.endswith(")"):
+            inner = source[len("web_fetch("):-1].strip()
+            source_url = inner if inner.startswith(("http://", "https://")) else None
+            return "web", "fetched", source_url
+        if source.startswith("web_search(") and source.endswith(")"):
+            return "search", "candidate", None
+        if artifact_type == "web_content":
+            return "web", "fetched", None
+        return None, None, None
 
     @staticmethod
     def _slice_lines(content: str, args: dict[str, Any]) -> tuple[str, str]:

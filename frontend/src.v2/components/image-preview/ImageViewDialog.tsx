@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent, type RefObject } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { Tip } from "../Tooltip";
 import { useFocusTrap, useEscapeKey } from "../../hooks/useFocusTrap";
@@ -36,6 +36,7 @@ export interface ImageViewDialogProps {
   src: string;
   alt: string;
   downloadFileName: string;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onImageError: () => void;
   onPreviousImage?: () => void;
@@ -48,11 +49,11 @@ function unitRatio(value: number) {
 
 /** GL6x image-view uses JwGC.C's classic, view-only branch. */
 export function ImageViewDialog({
-  occurrenceKey, src, alt, downloadFileName, onClose, onImageError, onPreviousImage, onNextImage,
+  occurrenceKey, src, alt, downloadFileName, returnFocusRef, onClose, onImageError, onPreviousImage, onNextImage,
 }: ImageViewDialogProps) {
   const { locale, t } = useI18n();
   const windowLayout = useImageViewWindowLayout();
-  const dialogRef = useFocusTrap(true);
+  const dialogRef = useFocusTrap(true, returnFocusRef);
   const imageRef = useRef<HTMLImageElement | null>(null);
   const [viewport, setViewport] = useState<HTMLDivElement | null>(null);
   const [viewportSize, setViewportSize] = useState<ImageDimensions | null>(null);

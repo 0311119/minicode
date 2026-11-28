@@ -2746,4 +2746,87 @@ describe("MarkdownRenderer", () => {
     expect(screen.queryByRole("link", { name: "中央气象台" })).toBeNull();
     expect(document.querySelector(".assistant-inline-source-chip")).toBeNull();
   });
+
+  it("FE-MARKDOWN-GALLERY-CLOSE-RETURNS-ACTIVE-IMAGE: returns focus to the opening image trigger after navigating the gallery, and prevents focus theft across owner switches", async () => {
+    useAppStore.setState({
+      conversationId: "conv-gallery",
+      draft: "KEEP_GALLERY_DRAFT",
+      remoteImagePolicy: "allow",
+      rightPanelOpen: false,
+      rightStackTab: "files",
+    });
+    const content = "![first](https://assets.example/first.png)\n\n![second](https://assets.example/second.png)";
+    const focusinTargets: EventTarget[] = [];
+    const recordFocusin = (event: FocusEvent) => {
+      if (event.target) focusinTargets.push(event.target);
+    };
+    document.addEventListener("focusin", recordFocusin);
+
+    try {
+      const view = render(<MarkdownRenderer content={content} conversationId="conv-gallery" />);
+      const buttonA = screen.getByRole("button", { name: "在预览中打开 first" });
+      const buttonB = screen.getByRole("button", { name: "在预览中打开 second" });
+      fireEvent.load(within(buttonA).getByRole("img", { name: "first" }));
+      fireEvent.load(within(buttonB).getByRole("img", { name: "second" }));
+
+      // 1. Forward: A -> ArrowLeft boundary -> ArrowRight -> B -> ArrowRight boundary -> Escape returns focus to A
+      fireEvent.click(buttonA);
+      let dialog = screen.getByRole("dialog", { name: "图片预览" });
+      focusinTargets.length = 0;
+
+      fireEvent.keyDown(dialog, { key: "ArrowLeft" });
+      expect(within(dialog).getByRole("img", { name: "first" })).toBeTruthy();
+
+      fireEvent.keyDown(dialog, { key: "ArrowRight" });
+      expect(within(dialog).getByRole("img", { name: "second" }).getAttribute("src")).toBe("https://assets.example/second.png");
+
+      fireEvent.keyDown(dialog, { key: "ArrowRight" });
+      expect(within(dialog).getByRole("img", { name: "second" })).toBeTruthy();
+
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      await act(async () => { await Promise.resolve(); });
+      expect(document.activeElement).toBe(buttonA);
+      expect(focusinTargets).not.toContain(buttonB);
+      expect(useAppStore.getState().draft).toBe("KEEP_GALLERY_DRAFT");
+      expect(useAppStore.getState().conversationId).toBe("conv-gallery");
+
+      // 2. Close button: A -> ArrowRight -> B -> close button returns focus to A
+      fireEvent.click(buttonA);
+      dialog = screen.getByRole("dialog", { name: "图片预览" });
+      focusinTargets.length = 0;
+      fireEvent.keyDown(dialog, { key: "ArrowRight" });
+      expect(within(dialog).getByRole("img", { name: "second" })).toBeTruthy();
+      fireEvent.click(within(dialog).getByRole("button", { name: "关闭图片预览" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      await act(async () => { await Promise.resolve(); });
+      expect(document.activeElement).toBe(buttonA);
+      expect(focusinTargets).not.toContain(buttonB);
+
+      // 3. Reverse: B -> ArrowLeft -> A -> Escape returns focus to B
+      fireEvent.click(buttonB);
+      dialog = screen.getByRole("dialog", { name: "图片预览" });
+      focusinTargets.length = 0;
+      fireEvent.keyDown(dialog, { key: "ArrowLeft" });
+      expect(within(dialog).getByRole("img", { name: "first" }).getAttribute("src")).toBe("https://assets.example/first.png");
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      await act(async () => { await Promise.resolve(); });
+      expect(document.activeElement).toBe(buttonB);
+      expect(focusinTargets).not.toContain(buttonA);
+
+      // 4. Owner switch / detached trigger guard: switching conversation closes gallery without returning focus to old buttonA
+      fireEvent.click(buttonA);
+      expect(screen.getByRole("dialog", { name: "图片预览" })).toBeTruthy();
+      focusinTargets.length = 0;
+      view.rerender(<MarkdownRenderer content={content} conversationId="conv-other" />);
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      await act(async () => { await Promise.resolve(); });
+      expect(document.activeElement).not.toBe(buttonA);
+      expect(focusinTargets).not.toContain(buttonA);
+    } finally {
+      document.removeEventListener("focusin", recordFocusin);
+      useAppStore.setState({ rightPanelOpen: false, rightStackTab: "files", draft: "" });
+    }
+  });
 });
