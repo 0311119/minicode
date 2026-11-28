@@ -43,7 +43,7 @@ def host_settings(monkeypatch, tmp_path):
     app = FastAPI()
     app.include_router(routes_llm.router)
     with TestClient(app) as client:
-        yield SimpleNamespace(client=client, user=user, hook=hook, home=home)
+        yield SimpleNamespace(client=client, user=user, hook=hook, home=home, managed=managed)
 
 
 def test_host_master_saves_three_fields_without_changing_threads_memories_or_instructions(host_settings, tmp_path, monkeypatch):
@@ -233,3 +233,165 @@ def test_each_managed_file_normalizes_before_dropin_precedence(host_settings, tm
     config = load_config(cwd=None, resolve_credentials=False)
     assert config.feature_flags.enabled("memories") is expected
     assert config.config_layer_stack.origins()["features.memories"].source.kind == "policy"
+
+
+@pytest.mark.parametrize(
+    "case_name,user_memories,policy_memories",
+    [
+        ("legacy_policy_only", {"version": "v2"}, {"no_memories_if_mcp_or_web_search": True}),
+        ("legacy_policy_user_canonical_false", {"version": "v2", "disable_on_external_context": False}, {"no_memories_if_mcp_or_web_search": True}),
+        ("canonical_policy_user_false", {"version": "v2", "disable_on_external_context": False}, {"disable_on_external_context": True}),
+        ("canonical_policy_user_legacy_false", {"version": "v2", "no_memories_if_mcp_or_web_search": False}, {"disable_on_external_context": True}),
+    ],
+)
+def test_managed_external_context_alias_precedence_and_fork_state(case_name, user_memories, policy_memories):
+    from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+    from backend.memory.pollution import fork_memory_state
+    from backend.memory.settings import memory_settings_from_config
+
+    stack = ConfigLayerStack(
+        (
+            ConfigLayer(ConfigLayerSource("user"), {"memories": user_memories}),
+            ConfigLayer(ConfigLayerSource("policy"), {"memories": policy_memories}),
+        )
+    )
+    merged = stack.effective_config()
+    settings = memory_settings_from_config(merged, enabled=True)
+    origins = stack.origins()
+
+    assert "no_memories_if_mcp_or_web_search" not in merged["memories"], case_name
+    assert merged["memories"]["disable_on_external_context"] is True, case_name
+    assert settings.disable_on_external_context is True, case_name
+    assert origins["memories.disable_on_external_context"].source.kind == "policy", case_name
+    assert "memories.no_memories_if_mcp_or_web_search" not in origins, case_name
+    assert fork_memory_state(
+        "enabled",
+        [{"role": "assistant", "tool_calls": [{"name": "web_search", "status": "success"}]}],
+        memory_settings=settings,
+    ) == ("polluted", True, ["web_search"])
+
+
+@pytest.mark.parametrize(
+    "base_key,dropin_key,expected",
+    [
+        ("no_memories_if_mcp_or_web_search", "disable_on_external_context", True),
+        ("disable_on_external_context", "no_memories_if_mcp_or_web_search", False),
+    ],
+)
+def test_each_managed_file_normalizes_memory_alias_before_dropin_precedence(host_settings, base_key, dropin_key, expected):
+    (host_settings.managed / "managed-settings.json").write_text(
+        json.dumps({"memories": {base_key: not expected}}),
+        encoding="utf-8",
+    )
+    dropins = host_settings.managed / "managed-settings.d"
+    dropins.mkdir()
+    (dropins / "10-memory.json").write_text(
+        json.dumps({"memories": {dropin_key: expected}}),
+        encoding="utf-8",
+    )
+
+    config = load_config(cwd=None, resolve_credentials=False)
+    assert config.memories.disable_on_external_context is expected
+    assert "no_memories_if_mcp_or_web_search" not in config.config_layer_stack.effective_config()["memories"]
+    assert config.config_layer_stack.origins()["memories.disable_on_external_context"].source.kind == "policy"
+
+
+def test_managed_legacy_alias_locks_api_and_blocks_external_context_pollution_on_turn(host_settings, tmp_path, monkeypatch):
+    from backend.agent.message import AgentEvent
+    from backend.agent.query_engine import QueryEngine
+    from backend.agent.runtime import default_runtime
+    from backend.tests.test_agent_runner_done_fallback import _NoopLLM, _Session, _run_session_scenario
+
+    initial = json.loads(host_settings.user.read_text(encoding="utf-8"))
+    initial["features"] = {"memories": True}
+    initial["memories"] = {"version": "v2", "disable_on_external_context": False}
+    host_settings.user.write_text(json.dumps(initial), encoding="utf-8")
+
+    managed_file = host_settings.managed / "managed-settings.json"
+    managed_file.write_text(json.dumps({"memories": {"no_memories_if_mcp_or_web_search": True}}), encoding="utf-8")
+
+    get_before = host_settings.client.get("/api/settings/memory")
+    assert get_before.status_code == 200, get_before.text
+    assert get_before.json()["memories"]["disable_on_external_context"] is True
+    assert get_before.json()["locked_fields"] == ["disable_on_external_context"]
+
+    before_bytes = host_settings.user.read_bytes()
+    put_locked = host_settings.client.put("/api/settings/memory", json={"disable_on_external_context": False})
+    assert put_locked.status_code == 409
+    assert host_settings.user.read_bytes() == before_bytes
+    host_settings.hook.assert_not_called()
+
+    # Cold load_config & public turn capture managed isolation and transition to polluted on web_search
+    loaded_config = load_config(cwd=None, resolve_credentials=False)
+    assert loaded_config.memories.disable_on_external_context is True
+    turn_config = replace(
+        loaded_config,
+        llm=LLMSettings(api_key="fixture", provider="openai", base_url="https://unused.invalid/v1", model="gpt-test"),
+    )
+
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", tmp_path / "memory-turn")
+    monkeypatch.setattr("backend.memory.file_memory.DATA_ROOT", tmp_path / "state-turn")
+    workspace = tmp_path / "workspace-turn"
+    workspace.mkdir()
+    memory = FileMemory.for_workspace(workspace)
+    (memory.memory_dir / "memory_summary.md").write_text("v1\nExisting memory summary", encoding="utf-8")
+
+    observations = []
+    events = [
+        AgentEvent.tool_call("search", "web_search", {"query": "fixture"}),
+        AgentEvent.tool_result("search", "External fixture", status="success", result_kind="search"),
+        AgentEvent.agent_message_completed("Done", source="model_final"),
+    ]
+    session = _Session(
+        workspace,
+        [{"id": "prior-user", "role": "user", "content": "Accepted prior turn history", "timestamp": "2026-11-28T00:00:00Z"}],
+        runner_events=events,
+    )
+    session.conversation_repo.update_memory_mode("conv_runnerdone", "enabled")
+    session._model_runtime_for_conversation = lambda _owner: None
+    original = session._runner
+
+    async def runner(**kwargs):
+        observations.append(dict(kwargs["metadata"]["memory_settings"]))
+        async for event in original(**kwargs):
+            yield event
+
+    session.query_engine = QueryEngine(runner=runner)
+    monkeypatch.setattr("backend.ws.agent_runner.load_config", lambda **_kwargs: turn_config)
+    monkeypatch.setattr("backend.ws.agent_runner.get_llm_provider", lambda: "openai")
+    monkeypatch.setattr("backend.ws.agent_runner.get_available_models", lambda _provider="openai": ["gpt-test"])
+    monkeypatch.setattr("backend.ws.agent_runner._get_or_create_session_llm", lambda _session, **_kwargs: _NoopLLM())
+    monkeypatch.setattr("backend.memory.generation.schedule_memory_startup", lambda **kwargs: None)
+    monkeypatch.setattr("backend.memory.generation.schedule_memory_forgetting", lambda **kwargs: None)
+
+    async def run_turn():
+        await session._run_agent_locked(
+            "Search something external",
+            conversation_id="conv_runnerdone",
+            metadata={
+                "agent_runtime": default_runtime(),
+                "assistant_message_id": "managed-alias-assistant",
+                "user_message_id": "managed-alias-user",
+            },
+        )
+
+    _run_session_scenario(session, run_turn())
+    assert observations[0]["disable_on_external_context"] is True
+    conv = session.conversation_repo.get_conversation("conv_runnerdone")
+    assert conv.memory_mode == "polluted"
+    assert conv.memory_polluted is True
+    transcript = session.conversation_repo.get_conversation_view("conv_runnerdone")["transcript"]
+    assert len(transcript) >= 2
+    assert any(m.get("role") == "user" and m.get("content") == "Search something external" for m in transcript)
+    assert (memory.memory_dir / "memory_summary.md").read_text(encoding="utf-8") == "v1\nExisting memory summary"
+
+    # Removing managed policy restores user's canonical setting and unlocks API edits
+    managed_file.unlink()
+    get_unlocked = host_settings.client.get("/api/settings/memory")
+    assert get_unlocked.status_code == 200
+    assert get_unlocked.json()["memories"]["disable_on_external_context"] is False
+    assert get_unlocked.json()["locked_fields"] == []
+
+    put_unlocked = host_settings.client.put("/api/settings/memory", json={"disable_on_external_context": True})
+    assert put_unlocked.status_code == 200
+    assert put_unlocked.json()["memories"]["disable_on_external_context"] is True

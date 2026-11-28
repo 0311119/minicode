@@ -20,6 +20,7 @@ from backend.config_requirements import (
 from backend.runtime_env import ShellEnvironmentPolicy, ShellEnvironmentPolicyError
 from backend.workspace.path_filters import is_local_filename
 from backend.feature_flags import normalize_feature_config
+from backend.memory.settings import normalize_memory_config
 
 
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -141,6 +142,7 @@ class ConfigLayer:
             raise ConfigLayerError(f"{self.source.display()} must contain a table/object")
         copied = copy.deepcopy(dict(self.config))
         normalize_feature_config(copied)
+        normalize_memory_config(copied)
         if self.disabled_reason is None:
             _normalize_project_document_config(copied, self.source.display())
         shell_environment_policy = copied.get("shell_environment_policy")
@@ -608,6 +610,7 @@ def _default_trust_resolver(path: Path) -> bool:
 
 def _sanitize_project_config(config: dict[str, Any]) -> list[str]:
     normalize_feature_config(config)
+    normalize_memory_config(config)
     ignored: list[str] = []
     for key in sorted(_PROJECT_LOCAL_CONFIG_DENYLIST):
         if key in config:

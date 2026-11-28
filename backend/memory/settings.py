@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from enum import StrEnum
-from typing import Any, Mapping
+from typing import Any, Mapping, MutableMapping
 
 
 class MemoryVersion(StrEnum):
@@ -21,6 +21,18 @@ class MemorySettings:
 
     def generation_versions(self) -> tuple[MemoryVersion, ...]:
         return (MemoryVersion.V1, MemoryVersion.V2) if self.dual_write and self.version is MemoryVersion.V1 else (self.version,)
+
+
+def normalize_memory_config(config: MutableMapping[str, Any]) -> None:
+    """Resolve the external-context memory alias within one layer before precedence merging."""
+    memories = config.get("memories")
+    if not isinstance(memories, Mapping) or "no_memories_if_mcp_or_web_search" not in memories:
+        return
+    normalized = dict(memories)
+    legacy_value = normalized.pop("no_memories_if_mcp_or_web_search")
+    if "disable_on_external_context" not in normalized:
+        normalized["disable_on_external_context"] = legacy_value
+    config["memories"] = normalized
 
 
 def memory_settings_from_config(settings: Mapping[str, Any], *, enabled: bool = False) -> MemorySettings:

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 from backend.feature_flags import normalize_feature_config
+from backend.memory.settings import normalize_memory_config
 
 
 logger = logging.getLogger(__name__)
@@ -183,6 +184,7 @@ def load_minicode_managed_file_settings(directory: Path) -> ManagedSettingsResul
         if payload is None or not payload:
             continue
         normalize_feature_config(payload)
+        normalize_memory_config(payload)
         _merge_settings(merged, payload)
     return ManagedSettingsResult(
         settings=merged,
