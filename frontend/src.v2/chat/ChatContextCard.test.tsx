@@ -4,7 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
-import { ChatContextCard } from "./ChatContextCard";
+import { ChatContextCard, resetSummaryAutoCollapseStateForTests } from "./ChatContextCard";
 import { collectConversationResourceProvenance } from "./conversationSources";
 import * as attachmentPreview from "./openAttachmentPreview";
 import { hydrateMessages } from "./transcriptHydration";
@@ -69,6 +69,7 @@ describe("ChatContextCard", () => {
     expect(activate).toHaveBeenCalledWith("conv-new", "native-new");
   });
   beforeEach(() => {
+    resetSummaryAutoCollapseStateForTests();
     localStorage.removeItem("minicode.thread-summary-panel-section-expanded-outputs");
     localStorage.removeItem("minicode.thread-summary-panel-section-expanded-sources");
     localStorage.removeItem("minicode.thread-summary-panel-section-expanded-background-subagents");
@@ -1029,18 +1030,14 @@ describe("ChatContextCard", () => {
     expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
     expect(subagentsSection().querySelector(".mc-chat-context-section-content")).not.toBeNull();
 
-    // 3. Re-mount -> auto-collapses -> clicking heading once expands and persists "true" while staying canceled
+    // 3. Re-mount preserves owner's "canceled" state; another owner still auto-collapses and clicking heading once expands and persists "true"
     view.unmount();
     const view2 = render(<ChatContextCard displayMode="overlay" />);
     act(() => { vi.advanceTimersByTime(30_000); });
-    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(subagentsHeader());
     expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
-    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-subagents")).toBe("true");
-    act(() => { vi.advanceTimersByTime(35_000); });
-    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+    expect(subagentsSection().querySelector(".mc-chat-context-section-content")).not.toBeNull();
 
-    // 4. Switching conversationId resets owner auto-collapse state and clears previous owner's timer; unmount clears active timers
+    // 4. Switching to owner B starts pending and clears previous owner's timer; auto-collapsing B preserves A's "canceled" across roundtrip
     act(() => {
       useAppStore.setState({
         conversationId: "other-auto-owner",
@@ -1051,6 +1048,23 @@ describe("ChatContextCard", () => {
     expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
     act(() => { vi.advanceTimersByTime(2); });
     expect(subagentsHeader().getAttribute("aria-expanded")).toBe("false");
+
+    // Clicking heading once on collapsed owner B expands in a single click and persists "true"
+    fireEvent.click(subagentsHeader());
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-subagents")).toBe("true");
+    act(() => { vi.advanceTimersByTime(35_000); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+
+    // Returning to owner A still keeps A's canceled state without auto-collapsing again
+    act(() => {
+      useAppStore.setState({
+        conversationId: "owned-auto-owner",
+        subagents: [{ ...legacyAgent, status: "done", completedAt: Date.now() }],
+      });
+    });
+    act(() => { vi.advanceTimersByTime(35_000); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
 
     view2.unmount();
     expect(vi.getTimerCount()).toBe(0);
@@ -1075,6 +1089,79 @@ describe("ChatContextCard", () => {
       expect(ctrlSection.querySelector(".mc-chat-context-section-content")).not.toBeNull();
       ctrlView.unmount();
     }
+  });
+
+  it("FE-SUMMARY-AUTOCOLLAPSE-CANCEL-LOST-ON-OWNER-ROUNDTRIP: retains canceled auto-collapse across A->B->A roundtrips and enforces 20-owner LRU eviction", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date("2026-11-28T12:00:00Z"));
+
+    const makeDoneAgent = (id: string) => ({
+      id,
+      role: "reviewer",
+      status: "done" as const,
+      displayName: `Agent ${id}`,
+      sourceSpawnVersion: "v1" as const,
+      background: true,
+      completedAt: Date.now(),
+    });
+    const setOwner = (ownerId: string) => {
+      act(() => {
+        useAppStore.setState({
+          conversationId: ownerId,
+          conversations: [{ id: ownerId, title: ownerId, updatedAt: "", workspaceRoot: "/lru", executionCwd: "/lru" }],
+          conversationHistoryPages: {},
+          workingDirectory: "/lru",
+          contextCardCollapsed: false,
+          contextCardPinned: false,
+          reducedMotion: true,
+          appMode: "cowork",
+          compactPanel: null,
+          messages: [],
+          workspaceGit: null,
+          turnDiffs: {},
+          gitChanges: { workingTree: [], staged: [], untracked: [], loading: false },
+          subagents: [makeDoneAgent(`agent-${ownerId}`)],
+          backgroundTasks: [],
+          rightPanelOpen: false,
+          isConnected: false,
+        });
+      });
+    };
+
+    setOwner("conv-lru-0");
+    render(<ChatContextCard displayMode="overlay" />);
+    const subagentsHeader = () => screen.getByRole("region", { name: "子智能体摘要" })
+      .querySelector("button.mc-chat-context-section-title") as HTMLButtonElement;
+
+    // Cancel conv-lru-0 before 30s
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Agent agent-conv-lru-0" }));
+    act(() => { useAppStore.getState().setContextCardCollapsed(false); });
+
+    // Visit conv-lru-1..19 (total 20 owners) — conv-lru-0 remains inside capacity 20
+    for (let i = 1; i < 20; i += 1) {
+      setOwner(`conv-lru-${i}`);
+      act(() => { vi.advanceTimersByTime(30_001); });
+    }
+    setOwner("conv-lru-0");
+    act(() => { vi.advanceTimersByTime(30_001); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+
+    // Seed conv-lru-evict-seed then visit 20 newer owners (conv-lru-100..119) to evict it from the 20-owner LRU
+    setOwner("conv-lru-evict-seed");
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Agent agent-conv-lru-evict-seed" }));
+    act(() => { useAppStore.getState().setContextCardCollapsed(false); });
+    for (let i = 100; i < 120; i += 1) {
+      setOwner(`conv-lru-${i}`);
+      fireEvent.click(screen.getByRole("button", { name: `打开子智能体：Agent agent-conv-lru-${i}` }));
+      act(() => { useAppStore.getState().setContextCardCollapsed(false); });
+    }
+    setOwner("conv-lru-100");
+    act(() => { vi.advanceTimersByTime(30_001); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+
+    setOwner("conv-lru-evict-seed");
+    act(() => { vi.advanceTimersByTime(30_001); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("false");
   });
 
 });

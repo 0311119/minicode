@@ -7,7 +7,7 @@ import {
   SquarePlus,
   SquareTerminal,
 } from "../lib/icons";
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { BrandIcon } from "../components/BrandIcon";
@@ -94,7 +94,54 @@ const backgroundTaskStatusLabel = (tr: ReturnType<typeof useI18n>["t"], task: Ba
 };
 
 const LEGACY_SUBAGENTS_AUTO_COLLAPSE_MS = 30_000;
+const SUMMARY_AUTO_COLLAPSE_MAX_OWNERS = 20;
 type AutoCollapseState = "pending" | "collapsed" | "canceled";
+
+// Retain per-conversation auto-collapse decisions (notably manual "canceled")
+// across owner roundtrips and summary unmounts with a bounded LRU cache.
+const summaryAutoCollapseByOwner = new Map<string, AutoCollapseState>();
+const summaryAutoCollapseListeners = new Set<() => void>();
+
+function summaryAutoCollapseOwnerKey(conversationId: string | null): string {
+  return conversationId ?? "__draft__";
+}
+
+function subscribeSummaryAutoCollapse(listener: () => void): () => void {
+  summaryAutoCollapseListeners.add(listener);
+  return () => {
+    summaryAutoCollapseListeners.delete(listener);
+  };
+}
+
+function readSummaryAutoCollapseState(ownerKey: string): AutoCollapseState {
+  return summaryAutoCollapseByOwner.get(ownerKey) ?? "pending";
+}
+
+function touchSummaryAutoCollapseOwner(ownerKey: string): void {
+  const existing = summaryAutoCollapseByOwner.get(ownerKey);
+  if (existing === undefined) return;
+  summaryAutoCollapseByOwner.delete(ownerKey);
+  summaryAutoCollapseByOwner.set(ownerKey, existing);
+}
+
+function writeSummaryAutoCollapseState(ownerKey: string, state: AutoCollapseState): void {
+  const prev = summaryAutoCollapseByOwner.get(ownerKey);
+  summaryAutoCollapseByOwner.delete(ownerKey);
+  summaryAutoCollapseByOwner.set(ownerKey, state);
+  while (summaryAutoCollapseByOwner.size > SUMMARY_AUTO_COLLAPSE_MAX_OWNERS) {
+    const oldestKey = summaryAutoCollapseByOwner.keys().next().value;
+    if (oldestKey === undefined) break;
+    summaryAutoCollapseByOwner.delete(oldestKey);
+  }
+  if (prev !== state) {
+    summaryAutoCollapseListeners.forEach((listener) => listener());
+  }
+}
+
+export function resetSummaryAutoCollapseStateForTests(): void {
+  summaryAutoCollapseByOwner.clear();
+  summaryAutoCollapseListeners.forEach((listener) => listener());
+}
 
 function shouldAutoCollapseLegacySubagents(subagents: SubagentState[]): boolean {
   const visible = subagents.filter((agent) => agent.role !== "message" && agent.role !== "workflow");
@@ -175,17 +222,17 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const addBackgroundTask = useAppStore((state) => state.addBackgroundTask);
   const [subagentsPersistedExpanded, setSubagentsExpanded] = useSectionExpanded("background-subagents");
   const [backgroundTasksExpanded, setBackgroundTasksExpanded] = useSectionExpanded("background-tasks");
-  const [autoCollapseRecord, setAutoCollapseRecord] = useState<{ owner: string | null; state: AutoCollapseState }>({
-    owner: conversationId,
-    state: "pending",
-  });
-  const subagentsAutoCollapseState: AutoCollapseState = autoCollapseRecord.owner === conversationId
-    ? autoCollapseRecord.state
-    : "pending";
-  const setSubagentsAutoCollapseState = (state: AutoCollapseState) => setAutoCollapseRecord({
-    owner: conversationId,
-    state,
-  });
+  const subagentsOwnerKey = summaryAutoCollapseOwnerKey(conversationId);
+  const subagentsAutoCollapseState = useSyncExternalStore(
+    subscribeSummaryAutoCollapse,
+    () => readSummaryAutoCollapseState(subagentsOwnerKey),
+  );
+  const setSubagentsAutoCollapseState = (state: AutoCollapseState) => {
+    writeSummaryAutoCollapseState(subagentsOwnerKey, state);
+  };
+  useEffect(() => {
+    touchSummaryAutoCollapseOwner(subagentsOwnerKey);
+  }, [subagentsOwnerKey]);
   const subagentsAutoCollapseEligible = shouldAutoCollapseLegacySubagents(subagents);
   const subagentsAutoCollapseEnabled = subagentsAutoCollapseState !== "canceled";
   const effectiveSubagentsExpanded = !(subagentsAutoCollapseEligible && subagentsAutoCollapseState === "collapsed")
@@ -194,16 +241,19 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
     if (!subagentsAutoCollapseEnabled) return;
     if (!subagentsAutoCollapseEligible) {
       if (subagentsAutoCollapseState === "collapsed") {
-        setAutoCollapseRecord({ owner: conversationId, state: "pending" });
+        writeSummaryAutoCollapseState(subagentsOwnerKey, "pending");
       }
       return;
     }
     if (subagentsAutoCollapseState !== "pending") return;
+    const targetOwnerKey = subagentsOwnerKey;
     const timer = window.setTimeout(() => {
-      setAutoCollapseRecord({ owner: conversationId, state: "collapsed" });
+      if (readSummaryAutoCollapseState(targetOwnerKey) === "pending") {
+        writeSummaryAutoCollapseState(targetOwnerKey, "collapsed");
+      }
     }, LEGACY_SUBAGENTS_AUTO_COLLAPSE_MS);
     return () => window.clearTimeout(timer);
-  }, [subagentsAutoCollapseEnabled, subagentsAutoCollapseEligible, subagentsAutoCollapseState, conversationId]);
+  }, [subagentsAutoCollapseEnabled, subagentsAutoCollapseEligible, subagentsAutoCollapseState, subagentsOwnerKey]);
   const [browserTargets, setBrowserTargets] = useState<EmbeddedBrowserState[]>([]);
   const [stoppingConversationId, setStoppingConversationId] = useState<string | null>(null);
   const stopRequestTokenRef = useRef(0);
