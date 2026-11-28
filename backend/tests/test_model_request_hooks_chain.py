@@ -279,3 +279,124 @@ async def test_memory_consolidation_runs_policy_observers_and_stop_but_not_user_
     assert [item["hook_event_name"] for item in inputs(tmp_path)] == ["PreModelRequest", "PostModelRequest"]
     assert (tmp_path / "managed-stop").read_text().splitlines() == ["called"]
     assert any(event.type == "error" and "rejected by a Stop hook" in event.data["message"] for event in events)
+
+
+@pytest.mark.asyncio
+async def test_sync_model_request_hook_failures_emit_feedback_without_blocking_or_leaking_context(tmp_path):
+    script = tmp_path / "failing_observer.py"
+    script.write_text(
+        "import json, pathlib, sys\n"
+        "root = pathlib.Path(__file__).parent\n"
+        "item = json.load(sys.stdin)\n"
+        "seq_file = root / 'seq.txt'\n"
+        "count = int(seq_file.read_text(encoding='utf-8')) if seq_file.exists() else 0\n"
+        "count += 1\n"
+        "seq_file.write_text(str(count), encoding='utf-8')\n"
+        "marker = f\"{item['hook_event_name']}-STDERR-{count}\"\n"
+        "if count <= 2:\n"
+        "    print(json.dumps({'continue': False, 'systemMessage': 'observer-must-not-control', 'additionalContext': 'must-not-inject'}))\n"
+        "    sys.stderr.write(marker + '\\n')\n"
+        "    sys.exit(1)\n"
+        "print('{}')\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        command, shell = f"& {quote(sys.executable)} {quote(script)}", "powershell"
+    else:
+        command, shell = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}", "bash"
+
+    sync_hook = {"type": "command", "command": command, "shell": shell}
+    hooks = HookManager.from_settings({"hooks": {
+        "PreModelRequest": [{"matcher": "", "hooks": [sync_hook]}],
+        "PostModelRequest": [{"matcher": "", "hooks": [sync_hook]}],
+    }}, workspace_root=tmp_path)
+
+    tool = WorkTool("sync_observe_tool")
+    seen_messages: list[str] = []
+
+    class Provider(LLMAdapter):
+        calls = 0
+
+        async def stream_chat(self, messages, tools=None):
+            self.calls += 1
+            seen_messages.append(str(messages))
+            assert "observer-must-not-control" not in str(messages)
+            assert "must-not-inject" not in str(messages)
+            if self.calls == 1:
+                yield committed(tool.name, "call-1")
+                await asyncio.sleep(.05)
+                assert not tool.started.is_set()
+                yield StreamEvent(type=StreamEventType.TOOL_CALL,
+                                  tool_calls=[ToolCallEvent(id="call-1", name=tool.name, arguments={})])
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls")
+            else:
+                yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Final answer", phase="final_answer")
+                yield StreamEvent(type=StreamEventType.DONE)
+
+        async def simple_chat(self, messages):
+            return ""
+
+    provider = Provider()
+    state, _, events = await run_case(tmp_path, provider, [tool], hooks=hooks)
+    await hooks.drain_async_hooks()
+
+    assert provider.calls == 2
+    assert state.terminal_status == "completed"
+    assert tool.executions == 1
+    assert len(seen_messages) == 2
+
+    hook_items = [
+        event.data for event in events
+        if event.type == "agent.item" and event.data.get("kind") == "hook_response"
+    ]
+    assert len(hook_items) == 2
+    assert [item.get("status") for item in hook_items] == ["failed", "failed"]
+    assert all(item.get("default_collapsed") is False for item in hook_items)
+    assert "PreModelRequest-STDERR-1" in hook_items[0]["content"]
+    assert "PostModelRequest-STDERR-2" in hook_items[1]["content"]
+    # Order check: Pre failure before Post failure, and Post failure before tool completion result.
+    idx_post = events.index(next(ev for ev in events if ev.type == "agent.item" and "PostModelRequest-STDERR-2" in str(ev.data.get("content"))))
+    idx_tool = events.index(next(ev for ev in events if ev.type == "tool_result" and ev.data.get("id") == "call-1"))
+    assert idx_post < idx_tool
+
+
+@pytest.mark.asyncio
+async def test_async_post_model_request_hook_does_not_emit_duplicate_sync_feedback(tmp_path):
+    script = tmp_path / "async_failing_post.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "(pathlib.Path(__file__).parent / 'async-ran').touch()\n"
+        "sys.stderr.write('async-post-stderr-only\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        command, shell = f"& {quote(sys.executable)} {quote(script)}", "powershell"
+    else:
+        command, shell = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}", "bash"
+
+    hooks = HookManager.from_settings({"hooks": {
+        "PostModelRequest": [{"matcher": "", "hooks": [{"type": "command", "command": command, "shell": shell, "async": True}]}],
+    }}, workspace_root=tmp_path)
+
+    class Provider(LLMAdapter):
+        async def stream_chat(self, messages, tools=None):
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Done", phase="final_answer")
+            yield StreamEvent(type=StreamEventType.DONE)
+
+        async def simple_chat(self, messages):
+            return ""
+
+    state, _, events = await run_case(tmp_path, Provider(), [], hooks=hooks)
+    await wait_path(tmp_path / "async-ran")
+    await hooks.drain_async_hooks()
+
+    assert state.terminal_status == "completed"
+    sync_hook_items = [
+        event.data for event in events
+        if event.type == "agent.item" and event.data.get("kind") == "hook_response"
+    ]
+    assert sync_hook_items == []

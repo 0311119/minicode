@@ -338,8 +338,11 @@ async def run_stream_exception_branch(
     degrade_and_finish: Any,
 ) -> AsyncIterator[Any]:
     """Settle a cancelled or failed attempt and report how the caller continues."""
-    await model_hooks.settle_exception(exc, completed=request_completed, usage=usage,
-                                       reported=provider_attempt is not None and provider_attempt.usage_reported)
+    for hook_event in await model_hooks.settle_exception(
+        exc, completed=request_completed, usage=usage,
+        reported=provider_attempt is not None and provider_attempt.usage_reported,
+    ):
+        yield hook_event
     if isinstance(exc, asyncio.CancelledError):
         if tool_stream is not None:
             await tool_stream.abort_deferred()

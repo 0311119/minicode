@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+from backend.agent.loop_hook_projection import hook_feedback_events
 from backend.hooks.models import HookEvent
 
 
@@ -24,11 +25,12 @@ class ModelRequestHooks:
             manager = manager.for_memory_consolidation()
         return cls(manager, cancel_event=tool_context.cancel_event)
 
-    async def begin(self) -> None:
+    async def begin(self) -> list[Any]:
         if self.manager is None:
-            return
+            return []
         self.pending = True
-        await self.manager.run_pre_model_request()
+        result = await self.manager.run_pre_model_request()
+        return hook_feedback_events((result,), default_event_name="PreModelRequest")
 
     def _schedule(self, status: str, error: str | None, usage: Any | None) -> asyncio.Task[Any] | None:
         if not self.pending:
@@ -45,34 +47,42 @@ class ModelRequestHooks:
         return self.manager.schedule_post_model_request(status=status, error=error, token_usage=token_usage)
 
     async def finish(self, status: str, *, error: str | None = None, usage: Any | None = None,
-                     wait: bool = True) -> None:
+                     wait: bool = True) -> list[Any]:
         task = self._schedule(status, error, usage)
         if task is None or not self.defer_tool_dispatch or not wait:
-            return
+            return []
         cancel_waiter = asyncio.create_task(self.cancel_event.wait()) if self.cancel_event is not None else None
         try:
             await asyncio.wait({task, cancel_waiter} if cancel_waiter is not None else {task},
                                return_when=asyncio.FIRST_COMPLETED)
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise asyncio.CancelledError
+            if task.done() and not task.cancelled():
+                try:
+                    result = task.result()
+                except Exception:
+                    return []
+                return hook_feedback_events((result,), default_event_name="PostModelRequest")
+            return []
         finally:
             if cancel_waiter is not None:
                 cancel_waiter.cancel()
                 await asyncio.gather(cancel_waiter, return_exceptions=True)
 
     async def settle(self, status: str, *, error: str | None = None, usage: Any | None = None,
-                     reported: bool = True, tool_stream: Any | None = None, wait: bool = True) -> None:
+                     reported: bool = True, tool_stream: Any | None = None, wait: bool = True) -> list[Any]:
         """Finish the observer for this attempt and release any tool dispatch it deferred."""
-        await self.finish(status, error=error, usage=usage if reported else None, wait=wait)
+        events = await self.finish(status, error=error, usage=usage if reported else None, wait=wait)
         if tool_stream is not None:
             tool_stream.release_deferred()
+        return events
 
     async def settle_exception(self, exc: BaseException, *, completed: bool, usage: Any | None = None,
-                               reported: bool = True) -> None:
+                               reported: bool = True) -> list[Any]:
         cancelled = isinstance(exc, asyncio.CancelledError)
-        await self.finish("completed" if completed else "cancelled" if cancelled else "failed",
-                          error=None if completed or cancelled else str(exc),
-                          usage=usage if reported else None, wait=not cancelled)
+        return await self.finish("completed" if completed else "cancelled" if cancelled else "failed",
+                                 error=None if completed or cancelled else str(exc),
+                                 usage=usage if reported else None, wait=not cancelled)
 
     def abandon(self, *, completed: bool, usage: Any | None, reported: bool = True) -> None:
         # A consumer can close the generator without resuming its exception

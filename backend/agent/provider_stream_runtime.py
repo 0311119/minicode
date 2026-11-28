@@ -154,7 +154,8 @@ async def stream_provider_response(
                 progress_id=provider_progress_key,
             )
             trace.mark("attempt.ready")
-            await model_hooks.begin()
+            for hook_event in await model_hooks.begin():
+                yield hook_event
             trace.mark("hooks.begin")
             request_metadata = build_provider_attempt_metadata(
                 llm_request_metadata, context_builder=context_builder, run_context=tool_context.run_context,
@@ -196,8 +197,11 @@ async def stream_provider_response(
                 except (asyncio.TimeoutError, ProviderStreamFailure) as failure:
                     settle_attempt_usage()
                     cause = failure.cause if isinstance(failure, ProviderStreamFailure) else failure
-                    await model_hooks.settle("failed", error=str(cause) or "Provider request timed out",
-                                             usage=usage, reported=provider_attempt.usage_reported, tool_stream=tool_stream)
+                    for hook_event in await model_hooks.settle(
+                        "failed", error=str(cause) or "Provider request timed out",
+                        usage=usage, reported=provider_attempt.usage_reported, tool_stream=tool_stream,
+                    ):
+                        yield hook_event
                     if stream_state.committed_tool_ids:
                         from backend.llm.errors import llm_error_raw
                         recovery_error = StreamEvent(type=StreamEventType.ERROR,
@@ -243,8 +247,11 @@ async def stream_provider_response(
                 if wait_result.response_phase:
                     provider_response_phase = wait_result.response_phase
                 if wait_result.action == "finish":
-                    await model_hooks.settle("failed", error="Provider stream ended before its terminal event",
-                                             usage=usage, reported=provider_attempt.usage_reported, tool_stream=tool_stream)
+                    for hook_event in await model_hooks.settle(
+                        "failed", error="Provider stream ended before its terminal event",
+                        usage=usage, reported=provider_attempt.usage_reported, tool_stream=tool_stream,
+                    ):
+                        yield hook_event
                     async for projected in finish_provider_text_item(
                         stream_state=stream_state, stream_text=stream_text, visible_text_sanitizer=visible_text_sanitizer,
                         live_text_streaming=settings.live_text_streaming, awaiting_trailing_done=awaiting_trailing_tool_done,
@@ -284,9 +291,12 @@ async def stream_provider_response(
                 if dispatch_result is None:
                     raise RuntimeError("provider event dispatcher returned without a result")
                 if event.type in {StreamEventType.DONE, StreamEventType.ERROR}:
-                    await model_hooks.settle("completed" if event.type == StreamEventType.DONE else "failed",
-                                             error=None if event.type == StreamEventType.DONE else str(event.content or "Provider request failed"),
-                                             usage=usage, reported=provider_attempt.usage_reported, tool_stream=tool_stream)
+                    for hook_event in await model_hooks.settle(
+                        "completed" if event.type == StreamEventType.DONE else "failed",
+                        error=None if event.type == StreamEventType.DONE else str(event.content or "Provider request failed"),
+                        usage=usage, reported=provider_attempt.usage_reported, tool_stream=tool_stream,
+                    ):
+                        yield hook_event
                 if tool_stream is not None:
                     await tool_stream.submit_event(event, stream_state, stream_text, tool_tracker,
                                                    defer_dispatch=model_hooks.defer_tool_dispatch)
@@ -300,7 +310,8 @@ async def stream_provider_response(
                     provider_stream_steered = True
                 if dispatch_result.action == "break":
                     if provider_stream_steered:
-                        await model_hooks.settle("cancelled", usage=usage, reported=provider_attempt.usage_reported)
+                        for hook_event in await model_hooks.settle("cancelled", usage=usage, reported=provider_attempt.usage_reported):
+                            yield hook_event
                     break
                 if dispatch_result.action == "error":
                     if stream_state.committed_tool_ids:
