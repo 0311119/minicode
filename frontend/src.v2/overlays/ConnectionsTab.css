@@ -80,3 +80,13 @@
 .remote-connection-editor footer { padding-top: 8px; gap: 8px; }
 .remote-connection-editor footer .settings-action-button { font-size: var(--text-sm); }
 .remote-connection-editor footer .settings-action-button:not([data-primary]) { border-color: transparent; background: transparent; }
+.remote-connection-dialog .settings-action-button[data-primary="true"] {
+  border-color: var(--codex-border-default);
+  background: var(--text-primary);
+  color: var(--surface-page);
+}
+.remote-connection-dialog .settings-action-button[data-primary="true"]:hover:not(:disabled) {
+  border-color: var(--codex-border-default);
+  background: var(--codex-background-primary-solid-hover);
+  color: var(--surface-page);
+}

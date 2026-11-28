@@ -63,15 +63,21 @@
   stroke-width: var(--mc-icon-stroke);
 }
 
-.settings-action-button:hover:not(:disabled) {
+.settings-action-button:not([data-primary="true"]):not([data-danger="true"]):hover:not(:disabled) {
   background: color-mix(in oklab, var(--text-primary) 10%, transparent);
   color: var(--text-primary);
 }
 
-.settings-action-button[data-primary="true"] {
-  border-color: var(--accent-primary);
-  background: var(--accent-primary);
-  color: var(--text-on-accent);
+:where(.settings-action-button[data-primary="true"]) {
+  border-color: var(--codex-border-default);
+  background: var(--text-primary);
+  color: var(--surface-page);
+}
+
+:where(.settings-action-button[data-primary="true"]):hover:not(:disabled) {
+  border-color: var(--codex-border-default);
+  background: var(--codex-background-primary-solid-hover);
+  color: var(--surface-page);
 }
 
 .settings-action-button[data-danger="true"] {

@@ -724,4 +724,65 @@ describe("desktop remote connection controls", () => {
       errSpy.mockRestore();
     }
   });
+
+  it("aligns SSH add/edit Save primary surface and hover tokens across themes without altering sibling primary consumers", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const sharedCss = readFileSync(resolve(process.cwd(), "src.v2/styles/shared-controls.css"), "utf8");
+    const connectionsCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/ConnectionsTab.css"), "utf8");
+    const projectCss = readFileSync(resolve(process.cwd(), "src.v2/overlays/ProjectDialog.css"), "utf8");
+    const tokensCss = readFileSync(resolve(process.cwd(), "src.v2/styles/tokens.css"), "utf8");
+
+    expect(sharedCss).not.toMatch(/^\.settings-action-button:hover:not\(:disabled\)\s*\{/m);
+    expect(sharedCss).toMatch(/\.settings-action-button:not\(\[data-primary="true"\]\):not\(\[data-danger="true"\]\):hover:not\(:disabled\)\s*\{/);
+    expect(sharedCss).toMatch(/:where\(\.settings-action-button\[data-primary="true"\]\)\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--text-primary\);[^}]*color:\s*var\(--surface-page\);/s);
+    expect(sharedCss).toMatch(/:where\(\.settings-action-button\[data-primary="true"\]\):hover:not\(:disabled\)\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--codex-background-primary-solid-hover\);[^}]*color:\s*var\(--surface-page\);/s);
+
+    expect(connectionsCss).toMatch(/\.remote-connection-dialog \.settings-action-button\[data-primary="true"\]\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--text-primary\);[^}]*color:\s*var\(--surface-page\);/s);
+    expect(connectionsCss).toMatch(/\.remote-connection-dialog \.settings-action-button\[data-primary="true"\]:hover:not\(:disabled\)\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--codex-background-primary-solid-hover\);[^}]*color:\s*var\(--surface-page\);/s);
+
+    expect(connectionsCss).toContain('#root .remote-connections-empty .settings-action-button[data-primary="true"]');
+    expect(projectCss).toContain('.mc-project-dialog footer button[data-primary="true"] { border-color: var(--text-primary); background: var(--text-primary); color: var(--surface-raised); }');
+    expect(tokensCss).toMatch(/:root\s*\{[^}]*--codex-background-primary-solid-hover:\s*#ededed;/s);
+    expect(tokensCss).toMatch(/\[data-theme="light"\]\s*\{[^}]*--codex-background-primary-solid-hover:\s*#303030;/s);
+
+    let resolveSave!: (value: unknown) => void;
+    api.save.mockImplementationOnce(() => new Promise(resolveSaveFn => { resolveSave = resolveSaveFn; }));
+
+    render(<ConnectionsTab active />);
+    await screen.findByText("Build server");
+
+    // Manual Add dialog primary Save button & saving disabled state
+    fireEvent.click(screen.getByRole("button", { name: "添加" }));
+    fireEvent.click(await screen.findByRole("button", { name: "手动添加" }));
+    const addDialog = await screen.findByRole("dialog", { name: "添加 SSH 连接" });
+    const addSave = within(addDialog).getByRole("button", { name: "保存" });
+    expect(addSave.className).toContain("settings-action-button");
+    expect(addSave.getAttribute("data-primary")).toBe("true");
+    expect(addSave.hasAttribute("disabled")).toBe(false);
+
+    fireEvent.change(within(addDialog).getByLabelText("显示名称"), { target: { value: "Primary Host" } });
+    fireEvent.change(within(addDialog).getByLabelText("主机名"), { target: { value: "ops@primary.internal" } });
+    fireEvent.click(addSave);
+    const savingButton = within(addDialog).getByRole("button", { name: "正在保存…" });
+    expect(savingButton.getAttribute("data-primary")).toBe("true");
+    expect(savingButton.hasAttribute("disabled")).toBe(true);
+
+    resolveSave({ id: "primary-host", kind: "ssh", source: "manual", displayName: "Primary Host", sshHost: "ops@primary.internal", sshPort: null, identity: null, status: "disconnected" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加 SSH 连接" })).toBeNull());
+
+    // Edit dialog primary Save button & Cancel contract preserved
+    fireEvent.click(screen.getByRole("button", { name: "Build server的连接操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "详情" }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑连接" }));
+    const editDialog = await screen.findByRole("dialog", { name: "编辑连接" });
+    const editSave = within(editDialog).getByRole("button", { name: "保存" });
+    expect(editSave.className).toContain("settings-action-button");
+    expect(editSave.getAttribute("data-primary")).toBe("true");
+    fireEvent.change(within(editDialog).getByLabelText("显示名称"), { target: { value: "Edited unsaved" } });
+    fireEvent.click(within(editDialog).getByRole("button", { name: "取消", exact: true }));
+    expect(screen.queryByRole("dialog", { name: "编辑连接" })).toBeNull();
+    expect(api.save).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Build server")).toBeTruthy();
+  });
 });
