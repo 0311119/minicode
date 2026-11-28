@@ -34,7 +34,6 @@ import {
 } from "../protocol/api";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { fetchJsonWithStartupRetry, formatSettingsLoadError } from "./settingsLoad";
-import { showConfirm } from "./DialogService";
 import "./PluginsTab.css";
 import { openSettings } from "../lib/settings-navigation";
 import { normalizeWorkspaceRoot, workspaceRootsEqual } from "../lib/workspace-path";
@@ -479,16 +478,6 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   const removePlugin = async (plugin: PluginEntry) => {
     if (!plugin.managed || plugin.policy_managed) return;
     if (!beginOperation("remove")) return;
-    const confirmed = await showConfirm({
-      title: t("卸载插件"),
-      message: t("确定卸载插件“{name}”？插件文件及其托管能力会被移除。", { name: plugin.displayName || plugin.name }),
-      confirmLabel: t("卸载"),
-      danger: true,
-    });
-    if (!confirmed) {
-      endOperation("remove");
-      return;
-    }
     const owner = captureExtensionSettingsOwner();
     const pluginKey = plugin.id || plugin.name;
     setSavingName(pluginKey);
@@ -512,6 +501,7 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
       sendClientCommand({ type: "skills.list" }, { silent: true });
       sendClientCommand({ type: "mcp.list" }, { silent: true });
       await applyMutationPayload(payload, owner);
+      setDetail((current) => (current?.id === pluginKey ? null : current));
       if (runtimeReady) pushToast(t("已卸载插件：{name}", { name: plugin.name }), "success");
     } catch (error) {
       pushToast(t(committed ? "插件已卸载，但状态刷新失败：{message}" : "插件卸载失败：{message}", { message: operationError(error) }), committed ? "warning" : "error");

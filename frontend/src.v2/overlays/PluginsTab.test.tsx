@@ -213,7 +213,6 @@ describe("PluginsTab loading", () => {
     fireEvent.click(entry);
     if (operation !== "install") {
       fireEvent.click(await screen.findByRole("button", { name: operation === "state" ? "启用插件" : "卸载插件", exact: true }));
-      if (operation === "remove") fireEvent.click(within(await screen.findByRole("dialog", { name: "卸载插件" })).getByRole("button", { name: "卸载", exact: true }));
     }
     await waitFor(() => expect(writes).toBe(1));
     if (order === "return-c") {
@@ -257,7 +256,7 @@ describe("PluginsTab loading", () => {
     expect(writes).toBe(1);
   });
 
-  it("confirms a real uninstall, retains its committed outcome on read failure, and retries without deleting twice", async () => {
+  it("uninstalls directly without extra confirmation, retains its committed outcome on read failure, and retries without deleting twice", async () => {
     const plugin = { id: "review@team", name: "review", path: "/plugins/review", enabled: true, managed: true };
     let removed = false, failInventory = true;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -273,9 +272,7 @@ describe("PluginsTab loading", () => {
     const remove = await screen.findByRole("button", { name: "卸载插件", exact: true });
     await waitFor(() => expect(remove).toHaveProperty("disabled", false));
     fireEvent.click(remove);
-    const dialog = await screen.findByRole("dialog", { name: "卸载插件" });
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(0);
-    fireEvent.click(within(dialog).getByRole("button", { name: "卸载", exact: true }));
+    expect(screen.queryByRole("dialog", { name: "卸载插件" })).toBeNull();
     await waitFor(() => expect(pushToast).toHaveBeenCalledWith("插件已卸载，但状态刷新失败：inventory refresh failed", "warning"));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(sendClientCommand).toHaveBeenCalledWith({ type: "mcp.list" }, { silent: true });
@@ -896,5 +893,60 @@ describe("PluginsTab loading", () => {
     expect(screen.queryByRole("dialog", { name: "添加插件市场" })).toBeNull();
     expect(onUnderlyingClose).not.toHaveBeenCalled();
     expect(screen.getByRole("main", { name: "设置底层" })).toBeTruthy();
+  });
+
+  it("FE-LOCAL-PLUGIN-UNINSTALL-EXTRA-CONFIRMATION: submits local plugin DELETE directly on single click, prevents duplicate calls while pending, returns to list, allows retry on failure, and hides uninstall for policy_managed", async () => {
+    const localPlugin = { id: "local-skill@team", name: "local-skill", path: "/plugins/local-skill", enabled: true, managed: true, policy_managed: false, source_kind: "directory", skill_count: 1 };
+    const managedPolicyPlugin = { id: "policy@corp", name: "policy", path: "/plugins/policy", enabled: true, managed: true, policy_managed: true };
+    let resolveDelete!: (res: Response) => void;
+    let removed = false;
+    let failFirstDelete = true;
+    useAppStore.setState({ workingDirectory: "/workspace/local-plugin", draft: "KEEP_PLUGIN_DRAFT" });
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/marketplaces")) return Promise.resolve(Response.json({ marketplaces: [] }));
+      if (init?.method === "DELETE") {
+        if (failFirstDelete) {
+          failFirstDelete = false;
+          return Promise.resolve(new Response("temporary uninstall error", { status: 500 }));
+        }
+        return new Promise<Response>((resolve) => {
+          resolveDelete = (res) => { removed = true; resolve(res); };
+        });
+      }
+      return Promise.resolve(Response.json({
+        plugins: removed ? [managedPolicyPlugin] : [localPlugin, managedPolicyPlugin],
+      }));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<PluginsTab />);
+    // policy_managed hides uninstall button
+    fireEvent.click(await screen.findByRole("button", { name: `查看插件详情 ${managedPolicyPlugin.id}` }));
+    expect(screen.queryByRole("button", { name: "卸载插件", exact: true })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "返回插件列表" }));
+
+    // Open local plugin details and click uninstall once -> immediate DELETE, fails cleanly, remains retryable
+    fireEvent.click(await screen.findByRole("button", { name: `查看插件详情 ${localPlugin.id}` }));
+    const uninstallBtn = await screen.findByRole("button", { name: "卸载插件", exact: true });
+    fireEvent.click(uninstallBtn);
+    expect(screen.queryByRole("dialog", { name: "卸载插件" })).toBeNull();
+    await waitFor(() => expect(pushToast).toHaveBeenCalledWith(expect.stringContaining("temporary uninstall error"), "error"));
+    expect(uninstallBtn).toHaveProperty("disabled", false);
+
+    // Retry once -> enters pending immediately (disabled against double click), single DELETE submitted
+    fireEvent.click(uninstallBtn);
+    fireEvent.click(uninstallBtn);
+    expect(uninstallBtn).toHaveProperty("disabled", true);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(2);
+
+    await act(async () => {
+      resolveDelete(Response.json({ plugins: [managedPolicyPlugin], runtime_refresh: { ok: true } }));
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: `查看插件详情 ${managedPolicyPlugin.id}` })).toBeTruthy());
+    expect(screen.queryByRole("button", { name: `查看插件详情 ${localPlugin.id}` })).toBeNull();
+    expect(useAppStore.getState().draft).toBe("KEEP_PLUGIN_DRAFT");
   });
 });
