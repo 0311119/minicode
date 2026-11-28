@@ -494,3 +494,65 @@ it("FE-WORKTREE-KNOWN-CHAT-SWITCH-BYPASSES-SERVER: clicking a recent chat on Pro
   expect(useAppStore.getState().conversationId).toBe("conv-current");
   expect(useAppStore.getState().pendingConversationSwitchId).toBe("conv-recent");
 });
+
+it("FE-PROJECTS-PAGE-SHRINKS-NAMES-TO-ZERO: stretches ProjectsPage to fill horizontal workbench-stage, protects project names in narrow containers, and opens projects & recent chats inside the stage host", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const css = readFileSync(resolve(__dirname, "./ProjectsPage.css"), "utf8");
+  expect(css).toMatch(/\.mc-projects-page\s*\{[^}]*flex:\s*1\s+1\s+0%/);
+  expect(css).toMatch(/\.mc-projects-page\s*\{[^}]*width:\s*100%/);
+  expect(css).toMatch(/\.mc-projects-page\s*\{[^}]*min-width:\s*0/);
+  expect(css).toMatch(/\.mc-projects-page\s*\{[^}]*container-type:\s*inline-size/);
+  expect(css).toMatch(/\.mc-project-name\s*\{[^}]*flex:\s*1\s+1\s+0%/);
+  expect(css).toMatch(/\.mc-project-name\s*\{[^}]*min-width:\s*0/);
+  expect(css).toMatch(/\.mc-project-icon\s*\{[^}]*flex:\s*none/);
+  expect(css).toMatch(/@container\s*\(max-width:\s*620px\)/);
+  expect(css).toMatch(/@media\s*\(max-width:\s*760px\)/);
+
+  useAppStore.setState({
+    projectsOpen: true,
+    conversationId: "conv-active",
+    pendingConversationSwitchId: null,
+    isConnected: true,
+    draft: "keep unsaved",
+    conversations: [
+      { id: "conv-active", title: "Active chat", updatedAt: "", workspaceRoot: "/work/main", executionCwd: "/work/main" },
+      { id: "conv-target-chat", title: "Target recent chat", updatedAt: "2026-11-28T11:00:00Z", workspaceRoot: "/work/target", executionCwd: "/work/target" },
+    ],
+    recentWorkspaces: [
+      { path: "/work/main", name: "main", projectType: "project", lastOpened: 20, sourceFolders: ["/work/main"], pinned: true, named: true },
+      { path: "/work/target", name: "target", projectType: "project", lastOpened: 10, sourceFolders: ["/work/target"], pinned: false, named: true },
+    ],
+  });
+  mocks.activate.mockResolvedValue("/work/target");
+  mocks.sendRecent.mockReturnValue(true);
+
+  render(
+    <div className="workbench-stage" style={{ position: "relative", flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
+      <ProjectsPage />
+    </div>,
+  );
+
+  const mainButton = screen.getByRole("button", { name: "main", exact: true });
+  const targetButton = screen.getByRole("button", { name: "target", exact: true });
+  expect(mainButton.classList.contains("mc-project-name")).toBe(true);
+  expect(targetButton.classList.contains("mc-project-name")).toBe(true);
+
+  const targetRow = targetButton.closest(".mc-project-row") as HTMLElement;
+  fireEvent.click(within(targetRow).getByRole("button", { name: "展开/折叠项目" }));
+  fireEvent.click(within(targetRow).getByRole("button", { name: "Target recent chat" }));
+  expect(mocks.sendRecent).toHaveBeenCalledWith(expect.objectContaining({
+    type: "conversation.switch",
+    conversation_id: "conv-target-chat",
+  }));
+  expect(useAppStore.getState().conversationId).toBe("conv-active");
+  expect(useAppStore.getState().pendingConversationSwitchId).toBe("conv-target-chat");
+  expect(useAppStore.getState().draft).toBe("keep unsaved");
+  expect(useAppStore.getState().projectsOpen).toBe(false);
+
+  act(() => useAppStore.setState({ projectsOpen: true }));
+  fireEvent.click(screen.getByRole("button", { name: "target", exact: true }));
+  await waitFor(() => expect(mocks.activate).toHaveBeenCalledWith("/work/target", "cowork"));
+  await waitFor(() => expect(useAppStore.getState().projectsOpen).toBe(false));
+  expect(useAppStore.getState().draft).toBe("keep unsaved");
+});
