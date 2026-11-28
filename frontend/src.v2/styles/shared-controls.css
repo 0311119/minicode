@@ -111,3 +111,11 @@
 html[data-reduced-motion="true"] .settings-spin {
   animation: none !important;
 }
+
+.settings-unsaved {
+  display: inline-block;
+  margin-left: 9px;
+  color: var(--text-muted);
+  font-size: var(--mc-font-caption);
+  font-weight: var(--fw-regular);
+}

@@ -14,6 +14,7 @@ import { openAutomations, subscribeSchedulerChanges, useAutomationSettingsIntent
 import type { ScheduledTaskEntry, ScheduledTaskRunEntry } from "../stores/types";
 import { ThreadAutomationPanel } from "./ThreadAutomationPanel";
 import { formatScheduledTimestamp, parseAutomationRRule } from "../lib/automation-schedule";
+import "../styles/shared-controls.css";
 import "./SettingsCenter.css";
 
 type SchedulePreset = "hourly" | "daily" | "weekdays" | "custom";

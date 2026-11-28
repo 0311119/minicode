@@ -11,6 +11,7 @@ import {
 import { pushToast } from "./ToastContainer";
 import { showConfirm } from "./DialogService";
 import { SelectMenu } from "../components/SelectMenu";
+import "../styles/shared-controls.css";
 
 // Agent editor — CRUD over user-defined subagent roles (backed by
 // /api/agents). Each agent is a markdown file (frontmatter + system-prompt

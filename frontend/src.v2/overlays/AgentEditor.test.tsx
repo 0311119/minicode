@@ -386,4 +386,32 @@ describe("AgentEditor MiniCode source contract", () => {
       expect(JSON.parse(String(saved?.[1]?.body))).toMatchObject({ model: "legacy-provider/custom-model", effort: expected });
     });
   });
+
+  it("FE-AGENT-EDITOR-UNSAVED-BADGE-COLD-CSS: loads shared .settings-unsaved style directly without SettingsCenter and preserves unsaved contract", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const mainSource = readFileSync(resolve(__dirname, "../main.tsx"), "utf8");
+    const agentSource = readFileSync(resolve(__dirname, "./AgentEditor.tsx"), "utf8");
+    const schedulerSource = readFileSync(resolve(__dirname, "./SchedulerTab.tsx"), "utf8");
+    const sharedCss = readFileSync(resolve(__dirname, "../styles/shared-controls.css"), "utf8");
+    const settingsCss = readFileSync(resolve(__dirname, "./SettingsCenter.css"), "utf8");
+
+    expect(mainSource).toContain('import "./styles/shared-controls.css"');
+    expect(agentSource).toContain('import "../styles/shared-controls.css"');
+    expect(schedulerSource).toContain('import "../styles/shared-controls.css"');
+    expect(sharedCss).toMatch(/\.settings-unsaved\s*\{[^}]*display:\s*inline-block;[^}]*margin-left:\s*9px;[^}]*color:\s*var\(--text-muted\);[^}]*font-size:\s*var\(--mc-font-caption\);[^}]*font-weight:\s*var\(--fw-regular\);/s);
+    expect(settingsCss).not.toContain(".settings-unsaved");
+
+    agentsPayload = { agents: [], model_catalog: [] };
+    render(<AgentEditor />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith("http://test.local/api/agents", expect.anything()));
+    expect(document.querySelector(".settings-unsaved")).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "p131-role" } });
+    fireEvent.change(screen.getByLabelText("说明"), { target: { value: "P131 unsaved role" } });
+
+    const unsavedBadge = document.querySelector(".settings-unsaved");
+    expect(unsavedBadge?.textContent).toBe("未保存");
+    expect(fetchMock.mock.calls.filter(([, init]) => ["POST", "PUT", "DELETE"].includes(String(init?.method || "").toUpperCase()))).toHaveLength(0);
+  });
 });

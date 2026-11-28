@@ -57,7 +57,6 @@
 .settings-search-result-detailed .settings-center-tab-icon { height: 24px; align-self: flex-start; }
 .settings-search-result-panel { overflow: hidden; color: var(--text-muted); font-size: var(--text-xs); line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
 .settings-search-highlight { outline: 2px solid color-mix(in oklch, var(--accent-primary) 55%, transparent); outline-offset: 5px; border-radius: var(--radius-sm); }
-.settings-unsaved { display: inline-block; margin-left: 9px; color: var(--text-muted); font-size: var(--mc-font-caption); font-weight: var(--fw-regular); }
 .scheduler-task-title { border: 0; padding: 0; background: transparent; color: var(--text-primary); font-weight: var(--fw-medium); font-size: var(--mc-font-body); text-align: left; }
 .scheduler-task-title:hover { color: var(--accent-primary); }
 .scheduler-task-next, .scheduler-run-date { display: block; color: var(--text-muted); font-size: var(--mc-font-caption); padding-top: 3px; }
