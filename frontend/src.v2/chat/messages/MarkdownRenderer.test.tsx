@@ -2829,4 +2829,90 @@ describe("MarkdownRenderer", () => {
       useAppStore.setState({ rightPanelOpen: false, rightStackTab: "files", draft: "" });
     }
   });
+
+  it("FE-MARKDOWN-GALLERY-SOURCE-SNAPSHOT-STALE: closes open gallery when registered image snapshot changes, while preserving state on text-only updates and unapproved placeholders", async () => {
+    const first = "https://assets.example/snap-a.png";
+    const second = "https://assets.example/snap-b.png";
+    const third = "https://assets.example/snap-c.png";
+    const unapproved = "https://untrusted.example/snap-pending.png";
+    const twoImages = `![snap-a](${first})\n\n![snap-b](${second})`;
+
+    useAppStore.setState({
+      conversationId: "conv-snapshot",
+      remoteImagePolicy: "ask",
+      allowedRemoteImageDomains: ["assets.example"],
+    });
+
+    const approveAndLoad = (alt: string) => {
+      const btn = screen.getByRole("button", { name: `在预览中打开 ${alt}` });
+      fireEvent.load(within(btn).getByRole("img", { name: alt }));
+      return btn;
+    };
+
+    const view = render(<MarkdownRenderer content={twoImages} conversationId="conv-snapshot" isStreaming />);
+    const btnA = approveAndLoad("snap-a");
+    const btnB = approveAndLoad("snap-b");
+
+    // 1. Open from A, navigate to B, zoom in, then perform text-only update + streaming finalization -> gallery stays open at B with zoom intact
+    fireEvent.click(btnA);
+    let dialog = screen.getByRole("dialog", { name: "图片预览" });
+    fireEvent.keyDown(dialog, { key: "ArrowRight" });
+    const dialogImg = within(dialog).getByRole("img", { name: "snap-b" }) as HTMLImageElement;
+    const viewport = within(dialog).getByTestId("image-preview-dismiss-area") as HTMLElement;
+    viewport.getBoundingClientRect = () => ({
+      width: 800, height: 600, top: 0, left: 0, right: 800, bottom: 600, x: 0, y: 0, toJSON: () => ({}),
+    });
+    Object.defineProperties(dialogImg, {
+      naturalWidth: { configurable: true, value: 800 },
+      naturalHeight: { configurable: true, value: 600 },
+    });
+    fireEvent.load(dialogImg);
+    fireEvent.click(within(dialog).getByRole("button", { name: "放大图片" }));
+    const zoomedText = dialog.querySelector(".mc-image-view-dialog-zoom-value")?.textContent;
+    expect(zoomedText).toBeTruthy();
+
+    view.rerender(<MarkdownRenderer content={`${twoImages}\n\nAppended text paragraph`} conversationId="conv-snapshot" isStreaming={false} />);
+    await act(async () => { await Promise.resolve(); });
+    dialog = screen.getByRole("dialog", { name: "图片预览" });
+    expect(within(dialog).getByRole("img", { name: "snap-b" })).toBeTruthy();
+    expect(dialog.querySelector(".mc-image-view-dialog-zoom-value")?.textContent).toBe(zoomedText);
+
+    // 2. Adding an unapproved remote image (ask policy placeholder, no <img> registered) keeps the gallery open
+    view.rerender(<MarkdownRenderer content={`${twoImages}\n\n![pending-c](${unapproved})`} conversationId="conv-snapshot" />);
+    await act(async () => { await Promise.resolve(); });
+    expect(screen.getByRole("dialog", { name: "图片预览" })).toBeTruthy();
+    expect(screen.getByText("未验证的图片")).toBeTruthy();
+
+    // 3. Removing currently viewed B (opening trigger A still connected) invalidates & closes gallery and restores focus to A
+    view.rerender(<MarkdownRenderer content={`![snap-a](${first})`} conversationId="conv-snapshot" />);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+    await act(async () => { await Promise.resolve(); });
+    expect(document.activeElement).toBe(btnA);
+
+    // 4. Removing the opening trigger itself closes gallery cleanly without focusing detached node
+    view.rerender(<MarkdownRenderer content={twoImages} conversationId="conv-snapshot" />);
+    const reopenedB = approveAndLoad("snap-b");
+    fireEvent.click(reopenedB);
+    expect(screen.getByRole("dialog", { name: "图片预览" })).toBeTruthy();
+    view.rerender(<MarkdownRenderer content={`![snap-a](${first})`} conversationId="conv-snapshot" />);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+    expect(reopenedB.isConnected).toBe(false);
+    expect(document.activeElement).not.toBe(reopenedB);
+
+    // 5. Reordering [A, B] -> [B, A] invalidates & closes open gallery
+    view.rerender(<MarkdownRenderer content={twoImages} conversationId="conv-snapshot" />);
+    const orderedA = approveAndLoad("snap-a");
+    approveAndLoad("snap-b");
+    fireEvent.click(orderedA);
+    expect(screen.getByRole("dialog", { name: "图片预览" })).toBeTruthy();
+    view.rerender(<MarkdownRenderer content={`![snap-b](${second})\n\n![snap-a](${first})`} conversationId="conv-snapshot" />);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+
+    // 6. Appending a newly allowed image [A, B] -> [A, B, C] invalidates & closes open gallery
+    view.rerender(<MarkdownRenderer content={twoImages} conversationId="conv-snapshot" />);
+    fireEvent.click(approveAndLoad("snap-a"));
+    expect(screen.getByRole("dialog", { name: "图片预览" })).toBeTruthy();
+    view.rerender(<MarkdownRenderer content={`${twoImages}\n\n![snap-c](${third})`} conversationId="conv-snapshot" />);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+  });
 });

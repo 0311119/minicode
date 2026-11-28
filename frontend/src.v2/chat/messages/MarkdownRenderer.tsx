@@ -2704,6 +2704,29 @@ interface MarkdownImageGalleryController {
   open: (selectedElement: HTMLImageElement | null, fallback: MarkdownGalleryImageEntry) => void;
 }
 
+interface GallerySnapshotEntry {
+  element: HTMLImageElement;
+  entrySrc: string;
+  resolvedSrc: string;
+}
+
+const resolvedGalleryImageSrc = (element: HTMLImageElement, entrySrc: string): string =>
+  element.currentSrc || element.src || entrySrc;
+
+const sortConnectedGalleryImages = (
+  entries: Iterable<[HTMLImageElement, MarkdownGalleryImageEntry]>,
+): Array<{ element: HTMLImageElement; entry: MarkdownGalleryImageEntry; resolvedSrc: string }> => Array.from(entries)
+  .filter(([element]) => element.isConnected)
+  .sort(([left], [right]) => {
+    if (left === right) return 0;
+    return (left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 ? -1 : 1;
+  })
+  .map(([element, entry]) => ({
+    element,
+    entry,
+    resolvedSrc: resolvedGalleryImageSrc(element, entry.src),
+  }));
+
 const MarkdownImageGalleryContext = createContext<MarkdownImageGalleryController | null>(null);
 
 const downloadFileNameFromImageSrc = (src: string, alt: string): string => {
@@ -2717,22 +2740,16 @@ const downloadFileNameFromImageSrc = (src: string, alt: string): string => {
   return alt.trim() || "image";
 };
 
-const sortConnectedGalleryImages = (
-  entries: Iterable<[HTMLImageElement, MarkdownGalleryImageEntry]>,
-): Array<[HTMLImageElement, MarkdownGalleryImageEntry]> => Array.from(entries)
-  .filter(([element]) => element.isConnected)
-  .sort(([left], [right]) => {
-    if (left === right) return 0;
-    return (left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 ? -1 : 1;
-  });
-
 const MarkdownImageGalleryProvider = ({ children, ownerKey = "" }: { children: React.ReactNode; ownerKey?: string }) => {
   const imagesRef = useRef(new Map<HTMLImageElement, MarkdownGalleryImageEntry>());
   const storeConversationId = useAppStore((s) => s.conversationId);
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
+  const mountedRef = useRef(true);
+  const syncScheduledRef = useRef(false);
   const [activeGallery, setActiveGallery] = useState<{
     items: Array<MarkdownGalleryImageEntry & { key: string }>;
+    snapshot: GallerySnapshotEntry[] | null;
     index: number;
     openingTriggerRef: React.RefObject<HTMLButtonElement | null>;
     openingOwnerKey: string;
@@ -2742,34 +2759,98 @@ const MarkdownImageGalleryProvider = ({ children, ownerKey = "" }: { children: R
   activeGalleryRef.current = activeGallery;
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const syncOpenGallery = useCallback(() => {
+    const ordered = sortConnectedGalleryImages(imagesRef.current.entries());
+    setActiveGallery((current) => {
+      if (!current) return current;
+      if (current.openingOwnerKey !== ownerKeyRef.current
+        || current.openingStoreConversationId !== useAppStore.getState().conversationId) {
+        return null;
+      }
+      if (!current.snapshot) return current;
+      if (ordered.length !== current.snapshot.length) return null;
+      for (let i = 0; i < ordered.length; i += 1) {
+        const next = ordered[i];
+        const prev = current.snapshot[i];
+        if (next.element !== prev.element
+          || next.entry.src !== prev.entrySrc
+          || next.resolvedSrc !== prev.resolvedSrc) {
+          return null;
+        }
+      }
+      let metadataChanged = false;
+      const nextItems = current.items.map((item, position) => {
+        const latest = ordered[position].entry;
+        if (item.alt === latest.alt
+          && item.downloadFileName === latest.downloadFileName
+          && item.triggerRef === latest.triggerRef
+          && item.onImageError === latest.onImageError) {
+          return item;
+        }
+        metadataChanged = true;
+        return { ...latest, key: item.key };
+      });
+      return metadataChanged ? { ...current, items: nextItems } : current;
+    });
+  }, []);
+
+  const scheduleGallerySync = useCallback(() => {
+    if (syncScheduledRef.current) return;
+    syncScheduledRef.current = true;
+    queueMicrotask(() => {
+      syncScheduledRef.current = false;
+      if (mountedRef.current && activeGalleryRef.current) {
+        syncOpenGallery();
+      }
+    });
+  }, [syncOpenGallery]);
+
+  useEffect(() => {
     const current = activeGalleryRef.current;
-    if (current && (current.openingOwnerKey !== ownerKey || current.openingStoreConversationId !== storeConversationId)) {
+    if (!current) return;
+    if (current.openingOwnerKey !== ownerKey || current.openingStoreConversationId !== storeConversationId) {
       setActiveGallery(null);
+      return;
     }
-  }, [ownerKey, storeConversationId]);
+    syncOpenGallery();
+  });
 
   const controller = useMemo<MarkdownImageGalleryController>(() => ({
     register: (element, entry) => {
       imagesRef.current.set(element, entry);
+      if (activeGalleryRef.current) scheduleGallerySync();
       return () => {
-        if (imagesRef.current.get(element) === entry) imagesRef.current.delete(element);
+        if (imagesRef.current.get(element) === entry) {
+          imagesRef.current.delete(element);
+          if (activeGalleryRef.current) scheduleGallerySync();
+        }
       };
     },
     open: (selectedElement, fallback) => {
       const ordered = sortConnectedGalleryImages(imagesRef.current.entries());
-      const selectedIndex = selectedElement ? ordered.findIndex(([element]) => element === selectedElement) : -1;
-      const items = selectedIndex >= 0 ? ordered.map(([, entry]) => entry) : [fallback];
+      const selectedIndex = selectedElement ? ordered.findIndex(({ element }) => element === selectedElement) : -1;
+      const items = selectedIndex >= 0 ? ordered.map(({ entry }) => entry) : [fallback];
+      const snapshot = selectedIndex >= 0
+        ? ordered.map(({ element, entry, resolvedSrc }) => ({ element, entrySrc: entry.src, resolvedSrc }))
+        : null;
       const index = selectedIndex >= 0 ? selectedIndex : 0;
       const openingTriggerRef = items[index]?.triggerRef ?? fallback.triggerRef;
       setActiveGallery({
         items: items.map((item, position) => ({ ...item, key: `${position}:${item.src}` })),
+        snapshot,
         index,
         openingTriggerRef,
         openingOwnerKey: ownerKeyRef.current,
         openingStoreConversationId: useAppStore.getState().conversationId,
       });
     },
-  }), []);
+  }), [scheduleGallerySync]);
 
   const sameOwner = Boolean(
     activeGallery
