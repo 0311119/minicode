@@ -34,7 +34,7 @@ import shlex
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from backend.hooks.models import CODEX_HOOK_EVENTS, HookContext, HookEvent
 from backend.hooks.value_utils import coerce_bool as _coerce_hook_bool
@@ -1349,14 +1349,27 @@ class HookManager:
 
     def schedule_post_model_request(
         self, *, status: str, error: str | None, token_usage: dict[str, int] | None,
+        on_complete: Callable[[HookResult], Awaitable[None]] | None = None,
     ) -> asyncio.Task[Any] | None:
         if not self.has_hooks(HookEvent.POST_MODEL_REQUEST):
             return None
-        task = asyncio.create_task(self._run_event(
-            HookEvent.POST_MODEL_REQUEST, match_target="", runtime=self._teardown_runtime(),
-            env_extras={"MODEL_REQUEST_STATUS": status, "MODEL_REQUEST_ERROR": error or "",
-                        "MODEL_REQUEST_USAGE": json.dumps(token_usage)},
-        ), name="hook:post_model_request")
+
+        runtime = self._teardown_runtime()
+        env_extras = {
+            "MODEL_REQUEST_STATUS": status,
+            "MODEL_REQUEST_ERROR": error or "",
+            "MODEL_REQUEST_USAGE": json.dumps(token_usage),
+        }
+
+        async def _run_post() -> HookResult:
+            result = await self._run_event(
+                HookEvent.POST_MODEL_REQUEST, match_target="", runtime=runtime, env_extras=env_extras,
+            )
+            if on_complete is not None:
+                await on_complete(result)
+            return result
+
+        task = asyncio.create_task(_run_post(), name="hook:post_model_request")
         self._track_async_task(task, HookEvent.POST_MODEL_REQUEST)
         return task
 

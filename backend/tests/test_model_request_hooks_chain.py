@@ -400,3 +400,222 @@ async def test_async_post_model_request_hook_does_not_emit_duplicate_sync_feedba
         if event.type == "agent.item" and event.data.get("kind") == "hook_response"
     ]
     assert sync_hook_items == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_sync_post_delivers_late_failure_feedback_once_via_emit_event(tmp_path):
+    script = tmp_path / "stop_post_observer.py"
+    script.write_text(
+        "import json, pathlib, sys, time\n"
+        "root = pathlib.Path(__file__).parent\n"
+        "item = json.load(sys.stdin)\n"
+        "with (root / 'hook-inputs.jsonl').open('a', encoding='utf-8') as log:\n"
+        "    log.write(json.dumps(item) + '\\n')\n"
+        "event = item['hook_event_name']\n"
+        "if event == 'PostModelRequest':\n"
+        "    (root / 'post-started').touch()\n"
+        "    while not (root / 'release-post').exists():\n"
+        "        time.sleep(0.01)\n"
+        "print(json.dumps({'continue': False, 'systemMessage': 'observer-must-not-control'}))\n"
+        "sys.stderr.write(f'LATE-STDERR-{event}\\n')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        quote = lambda value: "'" + str(value).replace("'", "''") + "'"
+        command, shell = f"& {quote(sys.executable)} {quote(script)}", "powershell"
+    else:
+        command, shell = f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}", "bash"
+
+    sync_hook = {"type": "command", "command": command, "shell": shell}
+    hooks = HookManager.from_settings({"hooks": {
+        "PreModelRequest": [{"matcher": "", "hooks": [sync_hook]}],
+        "PostModelRequest": [{"matcher": "", "hooks": [sync_hook]}],
+    }}, workspace_root=tmp_path)
+
+    from backend.agent.execution_journal import ExecutionJournal as Journal
+    from backend.agent.loop_session import AgentLoopSessionContext
+    from backend.agent.query_engine import AgentSession, QueryEngine, QuerySubmission
+    from backend.agent.run_context import RunContext
+    from backend.agent.runtime import AgentRuntime
+    from backend.agent.state import AgentState
+    from backend.artifact.store import ArtifactStore
+    from backend.config import AgentSettings, TokenBudget, permission_settings_from_config
+    from backend.permissions.checker import PermissionChecker
+    from backend.tools.registry import ToolRegistry
+
+    tool = WorkTool("deferred_after_stop")
+    cancel = asyncio.Event()
+    late_emitted: list[tuple[str, dict]] = []
+
+    async def capture_emit(event_type: str, data: dict) -> None:
+        late_emitted.append((event_type, dict(data)))
+
+    class Provider(LLMAdapter):
+        async def stream_chat(self, messages, tools=None):
+            call = ToolCallEvent(id="cancel-post-call", name=tool.name, arguments={})
+            yield committed(tool.name, "cancel-post-call")
+            yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[call])
+            yield StreamEvent(
+                type=StreamEventType.DONE,
+                finish_reason="tool_calls",
+                usage=UsageInfo(input_tokens=45),
+            )
+
+        async def simple_chat(self, messages):
+            return ""
+
+    async def _run_with_emit():
+        registry = ToolRegistry()
+        registry.register(tool)
+        budget = TokenBudget(total=32768, response_reserve=4096)
+        ctx = ContextBuilder(token_budget=budget, llm=Provider(), conversation_id="conv_stop_post", workspace_root=tmp_path)
+        settings = AgentSettings(max_iterations=4, max_turn_seconds=15, stream_max_attempts=1, turn_error_budget=2)
+        checker = PermissionChecker(permission_settings_from_config({}), tmp_path)
+        session = AgentSession(
+            llm=Provider(),
+            tool_registry=registry,
+            artifact_store=ArtifactStore(storage_dir=str(tmp_path / "artifacts")),
+            permission_checker=checker,
+            agent_settings=settings,
+            token_budget=budget,
+            context_builder=ctx,
+        )
+        runtime = AgentRuntime(enable_lease_heartbeat=False)
+        state = AgentState(user_message="Run deferred tool", conversation_id="conv_stop_post", workspace_root=tmp_path)
+        events = []
+        try:
+            async with asyncio.timeout(10):
+                async for event in QueryEngine().submit(QuerySubmission(
+                    user_message=state.user_message,
+                    session=session,
+                    state=state,
+                    runtime=AgentLoopSessionContext(
+                        workspace_root=tmp_path,
+                        session_id="stop-post-test",
+                        permission_context=checker.build_context(mode="bypass"),
+                        cancel_event=cancel,
+                        emit_event=capture_emit,
+                        run_context=RunContext(
+                            agent_runtime=runtime,
+                            hook_manager=hooks,
+                            execution_journal=Journal("stop-post-test", base_dir=tmp_path / "journals"),
+                        ),
+                    ),
+                )):
+                    events.append(event)
+        except asyncio.CancelledError:
+            if not cancel.is_set():
+                raise
+        finally:
+            runtime.close(release_lease=True)
+        return state, events
+
+    running = asyncio.create_task(_run_with_emit())
+    await wait_path(tmp_path / "post-started")
+    cancel.set()
+    state, events = await running
+
+    assert state.terminal_status == "cancelled"
+    assert tool.executions == 0
+    assert hooks.pending_async_hooks == 1
+    assert inputs(tmp_path)[1]["status"] == "completed"
+    assert inputs(tmp_path)[1]["token_usage"]["total_tokens"] == 45
+    assert any(
+        ev.type == "agent.item" and ev.data.get("kind") == "hook_response" and "LATE-STDERR-PreModelRequest" in ev.data.get("content", "")
+        for ev in events
+    )
+    assert not any(
+        ev.type == "agent.item" and "LATE-STDERR-PostModelRequest" in str(ev.data)
+        for ev in events
+    )
+
+    (tmp_path / "release-post").touch()
+    await hooks.drain_async_hooks()
+    assert hooks.pending_async_hooks == 0
+
+    late_hooks = [
+        payload for event_type, payload in late_emitted
+        if event_type == "agent.item" and payload.get("kind") == "hook_response"
+    ]
+    assert len(late_hooks) == 1
+    assert late_hooks[0]["status"] == "failed"
+    assert late_hooks[0]["default_collapsed"] is False
+    assert late_hooks[0]["source"] == "hook"
+    assert late_hooks[0]["role"] == "runtime"
+    assert "LATE-STDERR-PostModelRequest" in late_hooks[0]["content"]
+
+
+def test_append_process_block_persists_late_hook_feedback_idempotently_to_original_message(tmp_path):
+    from backend.agent.turn_state import AgentTurnState
+    from backend.conversations.repository import ConversationRepository
+
+    repo_dir = tmp_path / "conversations"
+    repo = ConversationRepository(base_dir=repo_dir)
+    turn_state = AgentTurnState(now_ms=lambda: 1_700_000_000_000)
+    pre_block = turn_state.record_process_item({
+        "id": "hook_sync_pre_1",
+        "kind": "hook_response",
+        "content": "pre-stderr",
+        "role": "runtime",
+        "source": "hook",
+        "status": "failed",
+        "title": "PreModelRequest hook",
+        "summary": "Hook exited 1",
+        "visibility": "timeline",
+        "default_collapsed": False,
+    })
+    assert pre_block is not None
+
+    repo.create_conversation(
+        conversation_id="conv_late_persist",
+        transcript=[
+            {"id": "user-2", "role": "user", "content": "trigger stop"},
+            {
+                "id": "assistant-2",
+                "turn_id": "run-2",
+                "role": "assistant",
+                "content": "",
+                "terminal_status": "cancelled",
+                "tool_calls": [{"id": "call-2", "name": "read_file", "status": "cancelled", "arguments": {"path": "a.txt"}}],
+                "blocks": [
+                    pre_block,
+                    {"type": "tool_call", "record": {"id": "call-2", "name": "read_file", "status": "cancelled", "arguments": {"path": "a.txt"}}},
+                ],
+            },
+            {"id": "user-3", "role": "user", "content": "follow-up"},
+            {"id": "assistant-3", "turn_id": "run-3", "role": "assistant", "content": "Follow-up ok", "terminal_status": "completed"},
+        ],
+    )
+
+    late_block = turn_state.record_process_item({
+        "id": "hook_sync_post_2",
+        "kind": "hook_response",
+        "content": "OWNED_HOOK_DIAGNOSTIC_stop_post_PostModelRequest",
+        "role": "runtime",
+        "source": "hook",
+        "status": "failed",
+        "title": "PostModelRequest hook",
+        "summary": "Hook exited 1",
+        "visibility": "timeline",
+        "default_collapsed": False,
+    })
+    assert late_block is not None
+
+    assert repo.append_process_block("conv_late_persist", message_id="assistant-2", process_block=late_block) is True
+    assert repo.append_process_block("conv_late_persist", message_id="assistant-2", process_block=late_block) is True
+    assert repo.append_process_block("conv_late_persist", message_id="missing-msg", process_block=late_block) is False
+
+    reloaded = ConversationRepository(base_dir=repo_dir).get_conversation("conv_late_persist")
+    assert reloaded is not None
+    assistant_2 = next(msg for msg in reloaded.transcript if msg["id"] == "assistant-2")
+    assistant_3 = next(msg for msg in reloaded.transcript if msg["id"] == "assistant-3")
+    hook_blocks = [b for b in assistant_2.get("blocks", []) if b.get("itemKind") == "hook_response"]
+    assert [b["id"] for b in hook_blocks] == ["hook_sync_pre_1", "hook_sync_post_2"]
+    assert hook_blocks[1]["status"] == "failed"
+    assert hook_blocks[1]["defaultCollapsed"] is False
+    assert "OWNED_HOOK_DIAGNOSTIC_stop_post_PostModelRequest" in hook_blocks[1]["content"]
+    assert assistant_2["terminal_status"] == "cancelled"
+    assert assistant_2["tool_calls"][0]["status"] == "cancelled"
+    assert assistant_3["terminal_status"] == "completed"
+    assert "hook_response" not in str(assistant_3)

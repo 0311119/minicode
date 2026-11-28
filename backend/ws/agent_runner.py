@@ -5915,8 +5915,29 @@ class SessionAgentRunnerMixin:
         async def _emit_runtime_event(event_type: str, data: dict[str, Any]) -> None:
             accepts_parent_projection = _accepts_projection_events()
             child_lifecycle = event_type in {"subagent.start", "subagent.progress", "subagent.done"}
+            late_hook_item = event_type == "agent.item" and str(data.get("kind") or "").strip() == "hook_response"
             cell = _owned_code_fact(event_type, data)
             if not accepts_parent_projection and not child_lifecycle and cell is None:
+                if not late_hook_item:
+                    return
+                payload = dict(data)
+                payload["conversation_id"] = conversation.id
+                payload["message_id"] = assistant_message_id
+                canonical_turn_id = str(stream_state.get("turn_id") or run_metadata.get("run_id") or "").strip()
+                if canonical_turn_id:
+                    payload["turn_id"] = canonical_turn_id
+                payload["task_id"] = run_task_id
+                persisted = False
+                async with self._conversation_projection_lock(conversation.id):
+                    if self.conversation_repo is receiving_repository:
+                        process_block = turn_state.record_process_item(payload)
+                        if process_block is not None:
+                            persisted = await to_thread_cancel_safe(
+                                self.conversation_repo.append_process_block,
+                                conversation.id, message_id=assistant_message_id, process_block=process_block,
+                            )
+                if persisted:
+                    await self.send_event(AgentEvent(type=event_type, data=payload))
                 return
             payload = dict(data)
             if cell is not None:
@@ -6005,6 +6026,8 @@ class SessionAgentRunnerMixin:
                 ):
                     active_runtime_spans.pop(span_id, None)
             _project_agent_message_event(turn_state, event_type, payload)
+            if event_type == "agent.item":
+                turn_state.record_process_item(payload)
             if event_type == "guardian_assessment":
                 turn_state.record_guardian_assessment(payload)
                 await _write_partial_turn(force=True)

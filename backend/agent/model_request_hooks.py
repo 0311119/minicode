@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from backend.agent.loop_hook_projection import hook_feedback_events
 from backend.hooks.models import HookEvent
 
+logger = logging.getLogger(__name__)
+
 
 class ModelRequestHooks:
-    def __init__(self, manager: Any, *, cancel_event: asyncio.Event | None) -> None:
+    def __init__(self, manager: Any, *, cancel_event: asyncio.Event | None, emit_event: Any | None = None) -> None:
         self.manager = manager if manager and (
             manager.has_hooks(HookEvent.PRE_MODEL_REQUEST) or manager.has_hooks(HookEvent.POST_MODEL_REQUEST)
         ) else None
         self.cancel_event = cancel_event
+        self.emit_event = emit_event
         self.pending = False
         self.defer_tool_dispatch = bool(self.manager and self.manager.has_synchronous_post_model_request())
 
@@ -23,7 +27,8 @@ class ModelRequestHooks:
         manager = getattr(context_builder, "hook_manager", None)
         if manager is not None and tool_context.metadata.get("internal_session_source") == "memory_consolidation":
             manager = manager.for_memory_consolidation()
-        return cls(manager, cancel_event=tool_context.cancel_event)
+        return cls(manager, cancel_event=tool_context.cancel_event,
+                   emit_event=getattr(tool_context, "emit_event", None))
 
     async def begin(self) -> list[Any]:
         if self.manager is None:
@@ -32,7 +37,18 @@ class ModelRequestHooks:
         result = await self.manager.run_pre_model_request()
         return hook_feedback_events((result,), default_event_name="PreModelRequest")
 
-    def _schedule(self, status: str, error: str | None, usage: Any | None) -> asyncio.Task[Any] | None:
+    async def _emit_feedback(self, result: Any) -> None:
+        if not callable(self.emit_event):
+            return
+        for event in hook_feedback_events((result,), default_event_name="PostModelRequest"):
+            try:
+                await self.emit_event(event.type, dict(event.data))
+            except Exception as exc:
+                logger.debug("Late PostModelRequest feedback emit failed: %s", exc)
+
+    def _schedule(
+        self, status: str, error: str | None, usage: Any | None, *, detached: bool = False,
+    ) -> tuple[asyncio.Task[Any], dict[str, bool]] | None:
         if not self.pending:
             return None
         self.pending = False
@@ -44,26 +60,56 @@ class ModelRequestHooks:
             "reasoning_output_tokens": usage.reasoning_output_tokens,
             "total_tokens": usage.total_tokens,
         }
-        return self.manager.schedule_post_model_request(status=status, error=error, token_usage=token_usage)
+        handoff = {"detached": detached, "claimed": False}
+        on_complete = None
+        if self.defer_tool_dispatch and callable(self.emit_event):
+            async def _on_complete(result: Any) -> None:
+                if handoff["detached"] and not handoff["claimed"]:
+                    handoff["claimed"] = True
+                    await self._emit_feedback(result)
+            on_complete = _on_complete
+        task = self.manager.schedule_post_model_request(
+            status=status, error=error, token_usage=token_usage, on_complete=on_complete,
+        )
+        if task is None:
+            return None
+        return task, handoff
+
+    def _detach_after_cancel(self, task: asyncio.Task[Any], handoff: dict[str, bool]) -> None:
+        handoff["detached"] = True
+        if task.done() and not task.cancelled() and not handoff["claimed"] and callable(self.emit_event):
+            handoff["claimed"] = True
+            try:
+                result = task.result()
+            except Exception:
+                return
+            delivery = asyncio.create_task(self._emit_feedback(result), name="hook:post_model_request_feedback")
+            self.manager._track_async_task(delivery, HookEvent.POST_MODEL_REQUEST)
 
     async def finish(self, status: str, *, error: str | None = None, usage: Any | None = None,
                      wait: bool = True) -> list[Any]:
-        task = self._schedule(status, error, usage)
-        if task is None or not self.defer_tool_dispatch or not wait:
+        scheduled = self._schedule(status, error, usage, detached=not self.defer_tool_dispatch or not wait)
+        if scheduled is None or not self.defer_tool_dispatch or not wait:
             return []
+        task, handoff = scheduled
         cancel_waiter = asyncio.create_task(self.cancel_event.wait()) if self.cancel_event is not None else None
         try:
             await asyncio.wait({task, cancel_waiter} if cancel_waiter is not None else {task},
                                return_when=asyncio.FIRST_COMPLETED)
             if self.cancel_event is not None and self.cancel_event.is_set():
+                self._detach_after_cancel(task, handoff)
                 raise asyncio.CancelledError
-            if task.done() and not task.cancelled():
+            if task.done() and not task.cancelled() and not handoff["claimed"]:
+                handoff["claimed"] = True
                 try:
                     result = task.result()
                 except Exception:
                     return []
                 return hook_feedback_events((result,), default_event_name="PostModelRequest")
             return []
+        except asyncio.CancelledError:
+            self._detach_after_cancel(task, handoff)
+            raise
         finally:
             if cancel_waiter is not None:
                 cancel_waiter.cancel()
@@ -87,4 +133,4 @@ class ModelRequestHooks:
     def abandon(self, *, completed: bool, usage: Any | None, reported: bool = True) -> None:
         # A consumer can close the generator without resuming its exception
         # handler. The session still owns the request observer.
-        self._schedule("completed" if completed else "cancelled", None, usage if reported else None)
+        self._schedule("completed" if completed else "cancelled", None, usage if reported else None, detached=True)

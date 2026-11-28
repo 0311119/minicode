@@ -50,6 +50,7 @@ from .models import (
     utc_now_iso,
 )
 from .public_projection import (
+    project_public_content_block,
     project_public_conversation,
     project_public_transcript,
     project_public_transcript_message,
@@ -1427,6 +1428,31 @@ class ConversationRepository:
                     changed = True
             if not changed:
                 return False
+            record.updated_at = utc_now_iso()
+            self._commit_record(record, normalized_prefix=message_index)
+            self._cache_record(record)
+            return True
+
+    def append_process_block(self, conversation_id: str, *, message_id: str, process_block: dict[str, Any]) -> bool:
+        """Persist one late process block onto its original assistant message."""
+        projected = project_public_content_block(copy.deepcopy(process_block))
+        if projected is None or projected.get("type") != "process" or not str(projected.get("id") or "").strip():
+            return False
+        with self._store_lock(conversation_id):
+            record = self._load_record_for_mutation(conversation_id)
+            if record is None:
+                return False
+            message_index = next((index for index, item in enumerate(record.transcript) if item.get("id") == message_id), None)
+            if message_index is None:
+                return False
+            message = record.transcript[message_index]
+            blocks = message.setdefault("blocks", [])
+            for index, block in enumerate(blocks):
+                if block.get("type") == "process" and block.get("id") == projected["id"]:
+                    blocks[index] = projected
+                    break
+            else:
+                blocks.append(projected)
             record.updated_at = utc_now_iso()
             self._commit_record(record, normalized_prefix=message_index)
             self._cache_record(record)

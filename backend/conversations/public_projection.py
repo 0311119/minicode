@@ -1344,7 +1344,11 @@ def project_public_conversation_summary(value: Any) -> dict[str, Any]:
     return project_public_conversation(value, include_transcript=False)
 
 
+project_public_content_block = _project_block
+
+
 __all__ = [
+    "project_public_content_block",
     "project_public_conversation",
     "project_public_conversation_summary",
     "project_public_tool_call",
