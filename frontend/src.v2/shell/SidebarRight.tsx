@@ -21,6 +21,8 @@ import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, u
 import { createPortal } from "react-dom";
 import { useAppStore } from "../stores";
 import { openLocalFileInBrowser, openNewBrowserTab, openWebInBrowser } from "../chat/openWebInBrowser";
+import { getWebSocket } from "../hooks/useWebSocket";
+import { artifactResourceUrl } from "../lib/artifact-resource";
 import { parseLocalFileUrl } from "../lib/network-target";
 import { browserOwnerId } from "../stores/browser-workbench";
 import { draftWindowOwnerId } from "../stores/draft-window-owner";
@@ -793,15 +795,36 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     { id: "browser", title: tr("浏览器"), isDefaultShortcut: false, icon: <Globe2 {...sidebarIconProps} /> },
     { id: "bottom-terminal", title: tr("打开底部终端"), menuOnly: true, keyboardShortcut: formatShortcutForDisplay(shortcutBindings.bottomPanel), icon: <TerminalSquare {...sidebarIconProps} /> },
   ];
+  const isConnected = useAppStore((s) => s.isConnected);
+  const wsSessionId = getWebSocket()?.sessionId;
   const chatMessages = useAppStore(s => s.messages);
   // Codex "在聊天中创建": files and images produced in this chat, newest first.
   const newTabArtifacts = useMemo<NewTabArtifact[]>(() => {
+    const activeOwner = !pendingConversationSwitchId ? (conversationId || undefined) : undefined;
     const seen = new Set<string>();
     return chatMessages.flatMap(message => message.artifacts ?? []).reverse()
       .filter(artifact => (artifact.kind === "image" || artifact.kind === "file") && !seen.has(artifact.artifactId) && Boolean(seen.add(artifact.artifactId)))
-      .slice(0, 6).map(artifact => ({ artifactId: artifact.artifactId, title: artifact.summary || artifact.artifactId, kind: artifact.kind,
-        mediaType: artifact.mediaType, url: artifact.url, generated: artifact.source === "image_generation" }));
-  }, [chatMessages]);
+      .slice(0, 6).map(artifact => {
+        const resolvedUrl = artifact.kind === "image"
+          ? artifactResourceUrl({
+              artifactId: artifact.artifactId,
+              conversationId: activeOwner,
+              sessionId: wsSessionId,
+              source: "artifact",
+              originalUrl: artifact.url,
+              isConnected: isConnected && !pendingConversationSwitchId,
+            })
+          : undefined;
+        return {
+          artifactId: artifact.artifactId,
+          title: artifact.summary || artifact.artifactId,
+          kind: artifact.kind,
+          mediaType: artifact.mediaType,
+          url: resolvedUrl || undefined,
+          generated: artifact.source === "image_generation",
+        };
+      });
+  }, [chatMessages, conversationId, isConnected, pendingConversationSwitchId, wsSessionId]);
   const openNewTabArtifact = (artifact: NewTabArtifact) => {
     if (!openArtifactPreview({ artifactId: artifact.artifactId, name: artifact.title, kind: artifact.kind, mediaType: artifact.mediaType,
       conversationId: conversationId || undefined })) return;

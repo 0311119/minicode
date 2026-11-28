@@ -53,10 +53,11 @@
 /* Codex "在聊天中创建": 2 → 3 column artifact cards with an aspect-7/5 preview. */
 .mc-new-tab-artifacts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 8px; row-gap: 24px; }
 @container (min-width: 384px) { .mc-new-tab-artifacts { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
-.mc-new-tab-artifact { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.mc-new-tab-artifact { display: flex; flex-direction: column; align-items: center; gap: 0.75rem; width: 100%; min-width: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: center; cursor: pointer; }
 .mc-new-tab-artifact:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 2px; border-radius: 24px; }
 .mc-new-tab-artifact-preview { position: relative; display: flex; align-items: center; justify-content: center; width: 100%; aspect-ratio: 7 / 5; overflow: hidden; padding: 16px; border-radius: 24px; background: var(--codex-background-secondary-soft-alpha); color: var(--text-secondary); }
 .mc-new-tab-artifact:hover .mc-new-tab-artifact-preview { background: var(--surface-hover); }
 .mc-new-tab-artifact-preview > img { max-width: 100%; max-height: 100%; border-radius: 8px; object-fit: contain; }
-.mc-new-tab-artifact-title { overflow: hidden; color: var(--text-primary); font-size: var(--mc-font-secondary, 13px); text-overflow: ellipsis; white-space: nowrap; }
-.mc-new-tab-artifact-type { color: var(--text-secondary); font-size: var(--mc-font-caption, 12px); }
+.mc-new-tab-artifact-caption { display: flex; flex-direction: column; gap: 0.125rem; width: 100%; min-width: 0; }
+.mc-new-tab-artifact-title { display: block; max-width: 100%; overflow: hidden; color: var(--text-primary); font-size: var(--mc-font-secondary, 13px); text-overflow: ellipsis; white-space: nowrap; }
+.mc-new-tab-artifact-type { display: block; max-width: 100%; overflow: hidden; color: var(--text-tertiary); font-size: var(--mc-font-caption, 12px); text-overflow: ellipsis; white-space: nowrap; }

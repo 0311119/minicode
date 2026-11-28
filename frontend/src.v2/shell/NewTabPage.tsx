@@ -1,10 +1,12 @@
-import { useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, arrayMove, rectSortingStrategy, sortableKeyboardCoordinates, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { useI18n } from "../i18n";
 import { readLS, writeLS } from "../stores/shared-helpers";
+import { isImeComposingEvent } from "../hooks/useFocusTrap";
+import { isInlineImageResourceUrl, withPreviewCacheBust } from "../lib/artifact-resource";
 import { ContextMenu } from "../components/ContextMenu";
 import { MoreHorizontal, ShortcutChecked, ShortcutUnchecked, Sliders } from "../lib/codex-source-icons";
 import { GripVertical } from "../lib/icons";
@@ -98,6 +100,39 @@ function SortableShortcutCard({ action, pinned, onToggle, moveLabel }: {
   </div>;
 }
 
+function NewTabArtifactPreview({ artifact }: { artifact: NewTabArtifact }) {
+  const [retryAttempt, setRetryAttempt] = useState(0);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+
+  useEffect(() => {
+    setRetryAttempt(0);
+    setFailedSrc(null);
+  }, [artifact.artifactId, artifact.url]);
+
+  const resolvedSrc = artifact.kind === "image" && artifact.url
+    ? withPreviewCacheBust(artifact.url, retryAttempt)
+    : "";
+
+  if (!resolvedSrc || failedSrc === resolvedSrc) {
+    return <FileTreeIcon name={artifact.title} size={20} />;
+  }
+
+  return (
+    <img
+      src={resolvedSrc}
+      alt=""
+      onLoad={() => setFailedSrc(null)}
+      onError={() => {
+        if (retryAttempt < 1 && !isInlineImageResourceUrl(artifact.url)) {
+          setRetryAttempt((attempt) => attempt + 1);
+          return;
+        }
+        setFailedSrc(resolvedSrc);
+      }}
+    />
+  );
+}
+
 export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, active = true, onOpenFile, onOpenUrl }: {
   actions: NewTabAction[]; onSelect: (id: string) => void; artifacts?: NewTabArtifact[]; onOpenArtifact?: (artifact: NewTabArtifact) => void;
   active?: boolean; onOpenFile?: (file: NewTabSearchFile) => void; onOpenUrl?: (url: string) => void;
@@ -108,9 +143,22 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
   const [customizing, setCustomizing] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
+  const draggingRef = useRef(false);
+  const restoreTriggerFocusRef = useRef(false);
   const orderedActions = newTabOrderedActions(actions, now, prefs);
   const shortcuts = newTabShortcuts(actions, now, prefs);
   const pinned = new Set(prefs?.pins ?? shortcuts.map(action => action.id));
+  const exitCustomizing = (restoreFocus: boolean) => {
+    draggingRef.current = false;
+    restoreTriggerFocusRef.current = restoreFocus;
+    setCustomizing(false);
+  };
+  useLayoutEffect(() => {
+    if (!customizing && restoreTriggerFocusRef.current) {
+      restoreTriggerFocusRef.current = false;
+      trigger.current?.focus();
+    }
+  }, [customizing]);
   const savePrefs = (next: NewTabShortcutPrefs | null) => {
     if (next) writeLS(PREFS_KEY, JSON.stringify(next)); else localStorage.removeItem(PREFS_KEY);
     setPrefs(next);
@@ -133,6 +181,7 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const onDragEnd = (event: DragEndEvent) => {
+    draggingRef.current = false;
     const { active, over } = event;
     if (!over || active.id === over.id) return;
     const ids = orderedActions.map(action => action.id);
@@ -144,11 +193,22 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
   return <div className="mc-new-tab-page" data-new-tab-scroll-root>
     <div className="mc-new-tab-content">
       {onOpenFile && onOpenUrl && <NewTabSearch active={active} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} />}
-      <section className="mc-new-tab-section" aria-labelledby="mc-new-tab-open" role={customizing ? "dialog" : undefined}>
+      <section
+        className="mc-new-tab-section"
+        aria-labelledby="mc-new-tab-open"
+        role={customizing ? "dialog" : undefined}
+        onKeyDown={(event) => {
+          if (!customizing || event.defaultPrevented || isImeComposingEvent(event) || event.key !== "Escape") return;
+          if (draggingRef.current || (event.target instanceof Element && event.target.closest('[aria-pressed="true"]'))) return;
+          event.preventDefault();
+          event.stopPropagation();
+          exitCustomizing(true);
+        }}
+      >
         <div className="mc-new-tab-section-header">
           <h3 id="mc-new-tab-open" className="mc-new-tab-heading">{customizing ? t("自定义") : t("打开")}</h3>
           {customizing
-            ? <button type="button" className="btn-ghost mc-new-tab-done" onClick={() => setCustomizing(false)}>{t("完成")}</button>
+            ? <button type="button" className="btn-ghost mc-new-tab-done" onClick={() => exitCustomizing(true)}>{t("完成")}</button>
             : <button ref={trigger} type="button" className="btn-ghost mc-icon-button" aria-label={optionsLabel} title={optionsLabel}
               aria-haspopup="menu" aria-expanded={Boolean(menu)} onClick={() => {
                 const bounds = trigger.current!.getBoundingClientRect();
@@ -156,7 +216,13 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
               }}><MoreHorizontal size={16} aria-hidden="true" /></button>}
         </div>
         {customizing ? (
-          <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCenter}
+            onDragStart={() => { draggingRef.current = true; }}
+            onDragCancel={() => { draggingRef.current = false; }}
+            onDragEnd={onDragEnd}
+          >
             <SortableContext items={orderedActions.map(action => action.id)} strategy={rectSortingStrategy}>
               <div className="mc-new-tab-grid">
                 {orderedActions.map(action => <SortableShortcutCard key={action.id} action={action}
@@ -183,12 +249,12 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
           {artifacts.map(artifact => <button key={artifact.artifactId} type="button" className="mc-new-tab-artifact" title={artifact.title}
             onClick={() => onOpenArtifact?.(artifact)}>
             <span className="mc-new-tab-artifact-preview" aria-hidden="true">
-              {artifact.kind === "image" && artifact.url
-                ? <img src={artifact.url} alt="" onError={event => { event.currentTarget.hidden = true; }} />
-                : <FileTreeIcon name={artifact.title} size={20} />}
+              <NewTabArtifactPreview artifact={artifact} />
             </span>
-            <span className="mc-new-tab-artifact-title">{artifact.title}</span>
-            <span className="mc-new-tab-artifact-type">{artifact.generated ? t("生成的图像") : artifact.kind === "image" ? t("图像") : t("文件")}</span>
+            <span className="mc-new-tab-artifact-caption">
+              <span className="mc-new-tab-artifact-title">{artifact.title}</span>
+              <span className="mc-new-tab-artifact-type">{artifact.generated ? t("生成的图像") : artifact.kind === "image" ? t("图像") : t("文件")}</span>
+            </span>
           </button>)}
         </div>
       </section>}

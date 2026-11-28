@@ -1,6 +1,8 @@
 /* @vitest-environment jsdom */
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import path from "node:path";
 import { LanguageProvider } from "../i18n";
 import { NewTabPage, newTabShortcuts, type NewTabAction } from "./NewTabPage";
 
@@ -134,4 +136,155 @@ it("lets keyboard users reach every tool and pin button via Tab/Shift+Tab/Arrows
   fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
   expect(screen.queryByRole("menu")).toBeNull();
   expect(document.activeElement).toBe(trigger);
+});
+
+it("FE-NEWTAB-ARTIFACT-CAPTION-LAYOUT: groups artifact title and type in a centered caption with distinct gaps, ellipsis truncation, and tertiary type color", () => {
+  const css = fs.readFileSync(path.join(process.cwd(), "src.v2/shell/NewTabPage.css"), "utf8");
+  const style = document.createElement("style");
+  style.textContent = css;
+  document.head.appendChild(style);
+  try {
+    render(
+      <NewTabPage
+        actions={actions(false)}
+        onSelect={vi.fn()}
+        artifacts={[
+          { artifactId: "img-1", title: "生成的图像", kind: "image", generated: true, url: "data:image/png;base64,iVBORw0KGgo=" },
+          { artifactId: "file-1", title: "very-long-artifact-file-name-that-should-truncate-without-expanding-grid.md", kind: "file" },
+        ]}
+      />,
+    );
+
+    const cards = Array.from(document.querySelectorAll<HTMLButtonElement>(".mc-new-tab-artifact"));
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card.children).toHaveLength(2);
+      const preview = card.children[0] as HTMLElement;
+      const caption = card.children[1] as HTMLElement;
+      expect(preview.classList.contains("mc-new-tab-artifact-preview")).toBe(true);
+      expect(caption.classList.contains("mc-new-tab-artifact-caption")).toBe(true);
+      expect(caption.children).toHaveLength(2);
+      const titleEl = caption.children[0] as HTMLElement;
+      const typeEl = caption.children[1] as HTMLElement;
+      expect(titleEl.classList.contains("mc-new-tab-artifact-title")).toBe(true);
+      expect(typeEl.classList.contains("mc-new-tab-artifact-type")).toBe(true);
+
+      const cardStyle = getComputedStyle(card);
+      const captionStyle = getComputedStyle(caption);
+      const titleStyle = getComputedStyle(titleEl);
+      const typeStyle = getComputedStyle(typeEl);
+      expect(cardStyle.flexDirection).toBe("column");
+      expect(cardStyle.alignItems).toBe("center");
+      expect(cardStyle.textAlign).toBe("center");
+      expect(cardStyle.gap).toBe("0.75rem");
+      expect(captionStyle.flexDirection).toBe("column");
+      expect(captionStyle.gap).toBe("0.125rem");
+      expect(captionStyle.minWidth).toBe("0px");
+      expect(titleStyle.textOverflow).toBe("ellipsis");
+      expect(titleStyle.whiteSpace).toBe("nowrap");
+      expect(typeStyle.textOverflow).toBe("ellipsis");
+      expect(typeStyle.whiteSpace).toBe("nowrap");
+      expect(typeStyle.color).toBe("var(--text-tertiary)");
+    }
+    expect(cards[0].querySelector("img")).toBeTruthy();
+    expect(cards[0].querySelector(".mc-new-tab-artifact-type")?.textContent).toBe("生成的图像");
+    expect(cards[1].querySelector("img")).toBeNull();
+    expect(cards[1].querySelector(".mc-new-tab-artifact-type")?.textContent).toBe("文件");
+  } finally {
+    style.remove();
+  }
+});
+
+it("FE-NEWTAB-CUSTOMIZE-ESCAPE-NO-EXIT: exits customize mode and restores options trigger focus on ordinary Escape while preserving active drag cancel", async () => {
+  const windowEscapes = vi.fn();
+  const onWindowKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape" && !event.defaultPrevented) windowEscapes();
+  };
+  window.addEventListener("keydown", onWindowKeyDown);
+  try {
+    for (const locale of ["zh-CN", "en-US"] as const) {
+      localStorage.removeItem("minicode.newTab.pins");
+      const optionsName = locale === "zh-CN" ? "更多工具和快捷方式选项" : "More tools and shortcut options";
+      const customMenuName = locale === "zh-CN" ? "自定义" : "Custom";
+      const doneName = locale === "zh-CN" ? "完成" : "Done";
+      const pinCardName = locale === "zh-CN" ? "变更" : "变更";
+      const moveName = locale === "zh-CN" ? "移动 聊天" : "Move 聊天";
+
+      const view = render(
+        <LanguageProvider locale={locale}>
+          <NewTabPage actions={actions(false)} onSelect={vi.fn()} />
+        </LanguageProvider>,
+      );
+      const enterCustomize = () => {
+        const trigger = screen.getByRole("button", { name: optionsName });
+        trigger.focus();
+        fireEvent.click(trigger);
+        fireEvent.click(screen.getByRole("menuitem", { name: customMenuName }));
+        expect(screen.getByRole("dialog")).toBeTruthy();
+      };
+
+      // 1. Escape while focused on Done button exits customize, keeps pin changes, avoids window interrupt, and focuses options trigger
+      enterCustomize();
+      const diffCheck = screen.getByRole("checkbox", { name: pinCardName });
+      fireEvent.click(diffCheck);
+      expect(diffCheck.getAttribute("aria-checked")).toBe("true");
+      const doneButton = screen.getByRole("button", { name: doneName });
+      doneButton.focus();
+      windowEscapes.mockClear();
+      fireEvent.keyDown(doneButton, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: optionsName }));
+      expect(windowEscapes).not.toHaveBeenCalled();
+      expect(JSON.parse(localStorage.getItem("minicode.newTab.pins")!).pins).toContain("diff");
+
+      // 2. Escape while focused on a checkbox card exits customize and focuses options trigger
+      enterCustomize();
+      const cardCheckbox = screen.getByRole("checkbox", { name: pinCardName });
+      cardCheckbox.focus();
+      windowEscapes.mockClear();
+      fireEvent.keyDown(cardCheckbox, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: optionsName }));
+      expect(windowEscapes).not.toHaveBeenCalled();
+
+      // 3. Escape while focused on an idle move handle exits customize and focuses options trigger
+      enterCustomize();
+      const moveHandle = screen.getByRole("button", { name: moveName });
+      moveHandle.focus();
+      windowEscapes.mockClear();
+      fireEvent.keyDown(moveHandle, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: optionsName }));
+      expect(windowEscapes).not.toHaveBeenCalled();
+
+      // 4. Active keyboard drag: first Escape cancels drag only (remains in customize dialog); second Escape exits
+      enterCustomize();
+      const activeHandle = screen.getByRole("button", { name: moveName });
+      activeHandle.focus();
+      fireEvent.keyDown(activeHandle, { key: " ", code: "Space" });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(activeHandle.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.keyDown(activeHandle, { key: "Escape", code: "Escape" });
+      expect(screen.getByRole("dialog")).toBeTruthy();
+      expect(activeHandle.getAttribute("aria-pressed")).toBeNull();
+      fireEvent.keyDown(activeHandle, { key: "Escape", code: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: optionsName }));
+
+      // 5. Explicit Done button control and menu Escape control keep working
+      enterCustomize();
+      fireEvent.click(screen.getByRole("button", { name: doneName }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: optionsName }));
+      fireEvent.click(screen.getByRole("button", { name: optionsName }));
+      fireEvent.keyDown(screen.getByRole("menu", { name: optionsName }), { key: "Escape" });
+      expect(screen.queryByRole("menu")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: optionsName }));
+
+      view.unmount();
+      cleanup();
+    }
+  } finally {
+    window.removeEventListener("keydown", onWindowKeyDown);
+  }
 });

@@ -58,13 +58,21 @@ vi.mock("../desktop/runtime", async load => ({
   revealPath: vi.fn(),
 }));
 
+let mockWsSessionId = "session-sidebar-test";
+
 vi.mock("../protocol/api", () => ({
   apiBase: () => "http://api.test",
   authHeaders: () => ({ Authorization: "Bearer test" }),
   fetchWithTimeout: (url: string, init?: RequestInit) => fetch(url, init),
   errorMessageFromResponseText: (text: string, fallback: string) => text || fallback,
+  artifactRawResourceUrlWithToken: (artifactId: string, sessionId: string, conversationId: string) => (
+    `http://api.test/api/artifacts/raw?artifact_id=${artifactId}&session_id=${sessionId}&conversation_id=${conversationId}`
+  ),
   attachmentRawResourceUrlWithToken: (artifactId: string, sessionId: string, conversationId: string) => (
     `http://api.test/api/attachments/raw?artifact_id=${artifactId}&session_id=${sessionId}&conversation_id=${conversationId}`
+  ),
+  workspaceRawResourceUrlWithToken: (filePath: string, workspaceRoot: string, _revision?: string, scope?: { session_id?: string; conversation_id?: string }) => (
+    `http://api.test/api/workspace/raw?path=${encodeURIComponent(filePath)}&workspace_root=${encodeURIComponent(workspaceRoot)}&session_id=${scope?.session_id ?? ""}&conversation_id=${scope?.conversation_id ?? ""}`
   ),
   fetchAttachmentPreview: fetchAttachmentPreviewMock,
 }));
@@ -131,7 +139,7 @@ vi.mock("../panels/TerminalPanel", () => ({
 vi.mock("../panels/FilesPanel", () => ({ FilesPanel: () => <div>Files panel</div> }));
 
 vi.mock("../hooks/useWebSocket", () => ({
-  getWebSocket: () => ({ send: sendMock, sessionId: "session-sidebar-test" }),
+  getWebSocket: () => ({ send: sendMock, sessionId: mockWsSessionId }),
 }));
 
 vi.mock("../protocol/ws-outbox", () => ({
@@ -153,6 +161,7 @@ import { PanelVisibilityContext } from "./panelVisibility";
 import { ActivityTab } from "./tabs/ActivityTab";
 import { ArtifactsTab } from "./tabs/ArtifactsTab";
 import { InspectorTab } from "./tabs/InspectorTab";
+import { handleArtifactEvent } from "../chat/artifactEvents";
 
 const chatMessage = (patch: Partial<ChatMessage> & Pick<ChatMessage, "id" | "role">): ChatMessage => ({
   content: "",
@@ -162,6 +171,7 @@ const chatMessage = (patch: Partial<ChatMessage> & Pick<ChatMessage, "id" | "rol
 });
 
 const resetSidebarState = () => {
+  mockWsSessionId = "session-sidebar-test";
   browserFixtureCount = 1;
   browserFixtureMounts = 0;
   terminalFixtureCount = 0;
@@ -2854,5 +2864,110 @@ describe("SidebarRight diagnostics", () => {
       useAppStore.setState({ appMode: "cowork", workbenchLayout: "split" });
       resetSidebarState();
     }
+  });
+
+  it("FE-NEWTAB-GENERATED-IMAGE-THUMBNAIL-MISSING: resolves generated image artifact thumbnails across live events, reconnects, transient errors, and owner switches", async () => {
+    resetSidebarState();
+    mockWsSessionId = "session-gen-1";
+    useAppStore.setState({
+      isConnected: true,
+      conversationId: "conv-gen-a",
+      conversations: [
+        { id: "conv-gen-a", title: "Gen A", updatedAt: "" },
+        { id: "conv-gen-b", title: "Gen B", updatedAt: "" },
+      ],
+      rightPanelOpen: true,
+      rightStackTab: "tasks",
+      draft: "keep gen draft A",
+      messages: [chatMessage({ id: "assistant-gen-1", role: "assistant", content: "done" })],
+    });
+
+    // Deliver production-shaped generated image event without pre-supplied URL + ordinary file artifact
+    act(() => {
+      handleArtifactEvent(
+        {
+          type: "artifact.preview",
+          conversation_id: "conv-gen-a",
+          message_id: "assistant-gen-1",
+          artifact_id: "art-gen-file-1",
+          kind: "file",
+          summary: "notes.md",
+          media_type: "text/markdown",
+          source: "tool",
+        } as never,
+        "conv-gen-a",
+      );
+      handleArtifactEvent(
+        {
+          type: "artifact.preview",
+          conversation_id: "conv-gen-a",
+          message_id: "assistant-gen-1",
+          artifact_id: "art-gen-img-1",
+          kind: "image",
+          summary: "生成的图像",
+          media_type: "image/png",
+          source: "image_generation",
+        } as never,
+        "conv-gen-a",
+      );
+    });
+
+    const view = render(<SidebarRight />);
+    fireEvent.click(screen.getByRole("button", { name: "新建标签页" }));
+
+    const createdSection = screen.getByRole("heading", { name: "在聊天中创建" }).closest("section")!;
+    const genCard = within(createdSection).getByRole("button", { name: /生成的图像/ });
+    const fileCard = within(createdSection).getByRole("button", { name: /notes\.md/ });
+
+    const initialImg = genCard.querySelector("img") as HTMLImageElement;
+    expect(initialImg).toBeTruthy();
+    expect(initialImg.getAttribute("src")).toBe(
+      "http://api.test/api/artifacts/raw?artifact_id=art-gen-img-1&session_id=session-gen-1&conversation_id=conv-gen-a",
+    );
+    Object.defineProperty(initialImg, "naturalWidth", { configurable: true, value: 192 });
+    fireEvent.load(initialImg);
+    expect(initialImg.naturalWidth).toBe(192);
+    expect(fileCard.querySelector("img")).toBeNull();
+    expect(fileCard.querySelector("svg")).toBeTruthy();
+
+    // Transient error retries once with preview_retry=1, then falls back cleanly without hiding forever
+    fireEvent.error(initialImg);
+    expect((genCard.querySelector("img") as HTMLImageElement).getAttribute("src")).toBe(
+      "http://api.test/api/artifacts/raw?artifact_id=art-gen-img-1&session_id=session-gen-1&conversation_id=conv-gen-a&preview_retry=1",
+    );
+    fireEvent.error(genCard.querySelector("img")!);
+    expect(genCard.querySelector("img")).toBeNull();
+    expect(genCard.querySelector("svg")).toBeTruthy();
+
+    // Offline clears session-scoped raw URL cleanly; reconnect with fresh session recovers thumbnail
+    act(() => useAppStore.setState({ isConnected: false }));
+    expect(genCard.querySelector("img")).toBeNull();
+
+    mockWsSessionId = "session-gen-2";
+    act(() => useAppStore.setState({ isConnected: true }));
+    const reconnectedImg = genCard.querySelector("img") as HTMLImageElement;
+    expect(reconnectedImg).toBeTruthy();
+    expect(reconnectedImg.getAttribute("src")).toBe(
+      "http://api.test/api/artifacts/raw?artifact_id=art-gen-img-1&session_id=session-gen-2&conversation_id=conv-gen-a",
+    );
+    fireEvent.load(reconnectedImg);
+
+    // Owner switch isolation: switching to conv-gen-b never requests or shows conv-gen-a's image, returning restores it
+    act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-gen-b" }));
+    expect(screen.queryByRole("heading", { name: "在聊天中创建" })).toBeNull();
+
+    act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-gen-a" }));
+    const restoredSection = screen.getByRole("heading", { name: "在聊天中创建" }).closest("section")!;
+    const restoredCard = within(restoredSection).getByRole("button", { name: /生成的图像/ });
+    expect(restoredCard.querySelector("img")?.getAttribute("src")).toBe(
+      "http://api.test/api/artifacts/raw?artifact_id=art-gen-img-1&session_id=session-gen-2&conversation_id=conv-gen-a",
+    );
+
+    // Clicking card opens preview surface and replaces newtab
+    fireEvent.click(restoredCard);
+    expect(useAppStore.getState().previewArtifact).toMatchObject({ artifactId: "art-gen-img-1" });
+    expect(screen.queryByRole("heading", { name: "在聊天中创建" })).toBeNull();
+    view.unmount();
+    resetSidebarState();
   });
 });
