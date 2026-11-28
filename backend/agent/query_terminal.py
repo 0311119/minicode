@@ -11,6 +11,7 @@ from backend.async_cleanup import to_thread_cancel_safe
 from backend.atomic_io import await_task_despite_cancellation
 
 from backend.agent.message import AgentEvent
+from backend.agent.terminal_projection import terminal_done_event
 from backend.agent.query_journal import (
     QueryJournalRecorder,
     terminal_commit_failed,
@@ -114,7 +115,7 @@ class QueryTerminalTransaction:
             if reason in {None, "completed"}
             else "failed"
         )
-        return AgentEvent.done(status=status, reason=str(reason or ""))
+        return terminal_done_event(self.turn_ctx, status=status, reason=str(reason or ""))
 
     async def suspend(self, *, reason: str) -> None:
         if self.finalized:
@@ -274,7 +275,7 @@ class QueryTerminalTransaction:
             reason = "terminal_commit_failed"
             self.turn_ctx.state.terminal_status = status
             self.turn_ctx.state.stopped_reason = reason
-            terminal_event = AgentEvent.done(status=status, reason=reason)
+            terminal_event = terminal_done_event(self.turn_ctx, status=status, reason=reason)
 
         if self.turn_ctx.turn_kernel is not None:
             checkpoint_error = self.turn_ctx.turn_kernel.checkpoint_failure_event()

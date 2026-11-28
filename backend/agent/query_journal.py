@@ -274,6 +274,7 @@ class QueryJournalRecorder:
                 AgentEvent.done(
                     status=str(data.get("status") or "completed"),
                     reason=str(data.get("reason") or ""),
+                    usage_reported=False,
                 )
             )
             return

@@ -185,14 +185,13 @@ const toUsage = (value: unknown): MessageUsage | undefined => {
   const promptCacheHitRate = Number(usage.promptCacheHitRate ?? usage.prompt_cache_hit_rate);
   const reasoning = Number(usage.reasoning ?? usage.reasoning_output_tokens ?? 0);
   if (
-    !input
-    && !output
-    && !Number.isFinite(ordinaryInput)
-    && !cacheRead
-    && !cacheWrite
-    && !reasoning
-    && !Number.isFinite(promptCacheTotal)
-    && !Number.isFinite(promptCacheHitRate)
+    !(input > 0)
+    && !(output > 0)
+    && !(Number.isFinite(ordinaryInput) && ordinaryInput > 0)
+    && !(cacheRead > 0)
+    && !(cacheWrite > 0)
+    && !(reasoning > 0)
+    && !(Number.isFinite(promptCacheTotal) && promptCacheTotal > 0)
   ) return undefined;
   const normalized: MessageUsage = {
     input,

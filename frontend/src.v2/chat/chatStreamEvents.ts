@@ -615,8 +615,19 @@ const outputPreviewUpdates = (
 };
 
 const usageFromDoneEvent = (e: ServerEvent): NonNullable<ChatSlice["lastUsage"]> | undefined => {
-  const usage = (e as unknown as { usage?: { input_tokens?: number; ordinary_input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; cache_deleted_input_tokens?: number; prompt_cache_total_tokens?: number; prompt_cache_hit_rate?: number; reasoning_output_tokens?: number; input_includes_cache_read?: boolean; input_includes_cache_write?: boolean } }).usage;
+  const usage = (e as unknown as { usage?: { input_tokens?: number; ordinary_input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; cache_deleted_input_tokens?: number; prompt_cache_total_tokens?: number; prompt_cache_hit_rate?: number; reasoning_output_tokens?: number; cost_usd?: number; input_includes_cache_read?: boolean; input_includes_cache_write?: boolean } }).usage;
   if (!usage) return undefined;
+  const hasReportedTokens =
+    Number(usage.input_tokens ?? 0) > 0
+    || Number(usage.ordinary_input_tokens ?? 0) > 0
+    || Number(usage.output_tokens ?? 0) > 0
+    || Number(usage.cache_read_input_tokens ?? 0) > 0
+    || Number(usage.cache_creation_input_tokens ?? 0) > 0
+    || Number(usage.cache_deleted_input_tokens ?? 0) > 0
+    || Number(usage.prompt_cache_total_tokens ?? 0) > 0
+    || Number(usage.reasoning_output_tokens ?? 0) > 0
+    || Number(usage.cost_usd ?? 0) > 0;
+  if (!hasReportedTokens) return undefined;
   const result: NonNullable<ChatSlice["lastUsage"]> = {
     input: usage.input_tokens ?? 0,
     ordinaryInput: usage.ordinary_input_tokens,

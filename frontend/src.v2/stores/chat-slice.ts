@@ -928,6 +928,7 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       if (restoredDiff?.threadId === id) nextTurnDiffs[id] = restoredDiff;
       else delete nextTurnDiffs[id];
       const nextStreaming = options?.isStreaming ?? guardedMessages.some((message) => message.isStreaming);
+      const restoredUsage = [...guardedMessages].reverse().find((message) => message.role === "assistant" && message.usage)?.usage;
       const cachedCurrent = activate
         ? cacheMessagesForConversation(s, s.conversationId)
         : {
@@ -936,7 +937,8 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
           };
       return {
         ...(activate ? { conversationId: id, messages: guardedMessages, isStreaming: nextStreaming, toolCallCount: computeToolCallCount(guardedMessages),
-          usageTotals: usageTotalsFromMessages(guardedMessages) } : {}),
+          usageTotals: usageTotalsFromMessages(guardedMessages),
+          lastUsage: restoredUsage ? { ...restoredUsage, cacheRead: restoredUsage.cacheRead ?? 0, cacheWrite: restoredUsage.cacheWrite ?? 0 } : null } : {}),
         ...(options?.historyPage ? { conversationHistoryPages: { ...s.conversationHistoryPages, [id]: options.historyPage } } : {}),
         turnDiffs: nextTurnDiffs,
         conversationMessages: {

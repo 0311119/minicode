@@ -35,6 +35,7 @@ from backend.atomic_io import await_task_despite_cancellation
 from backend.agent.query_recovery import prepare_query_recovery
 from backend.agent.query_terminal import QueryTerminalTransaction
 from backend.agent.state import AgentState
+from backend.agent.terminal_projection import terminal_done_event
 from backend.agent.turn_budget import TurnBudgetController, TurnDeadlineController
 from backend.agent.loop_preflight import PhaseDeadlineExceeded, await_preflight
 from backend.agent.turn_input import TurnInputQueue
@@ -514,7 +515,8 @@ class QueryEngine:
                     terminal,
                     lifecycle,
                     envelope,
-                    AgentEvent.done(
+                    terminal_done_event(
+                        turn_ctx,
                         status="cancelled",
                         reason="startup_cancelled",
                     ),
@@ -525,7 +527,7 @@ class QueryEngine:
             except PhaseDeadlineExceeded:
                 async for event in self._terminal_events(
                     terminal, lifecycle, envelope,
-                    AgentEvent.done(status="partial", reason="max_turn_seconds"),
+                    terminal_done_event(turn_ctx, status="partial", reason="max_turn_seconds"),
                     validate=False,
                 ):
                     yield event
@@ -536,7 +538,7 @@ class QueryEngine:
                     terminal,
                     lifecycle,
                     envelope,
-                    AgentEvent.done(status="failed", reason="startup_failed"),
+                    terminal_done_event(turn_ctx, status="failed", reason="startup_failed"),
                     leading_events=(
                         AgentEvent.error(
                             "MiniCode could not initialize the agent turn.",
@@ -599,7 +601,8 @@ class QueryEngine:
                     terminal,
                     lifecycle,
                     envelope,
-                    AgentEvent.done(
+                    terminal_done_event(
+                        turn_ctx,
                         status="cancelled",
                         reason="user_interrupted",
                     ),
@@ -611,7 +614,7 @@ class QueryEngine:
                 logger.warning("Required Skill admission failed: %s", error)
                 async for event in self._terminal_events(
                     terminal, lifecycle, envelope,
-                    AgentEvent.done(status="failed", reason="required_skill_unavailable"),
+                    terminal_done_event(turn_ctx, status="failed", reason="required_skill_unavailable"),
                     leading_events=(AgentEvent.error(str(error), recoverable=False, error_type="required_skill_unavailable"),),
                     validate=False,
                 ):
@@ -623,7 +626,7 @@ class QueryEngine:
                     terminal,
                     lifecycle,
                     envelope,
-                    AgentEvent.done(status="failed", reason="runtime_error"),
+                    terminal_done_event(turn_ctx, status="failed", reason="runtime_error"),
                     leading_events=(
                         AgentEvent.error(
                             "MiniCode internal runtime processing failed. The turn "
@@ -661,7 +664,8 @@ class QueryEngine:
                         )
                     else:
                         closed = await terminal.commit(
-                            AgentEvent.done(
+                            terminal_done_event(
+                                turn_ctx,
                                 status="cancelled",
                                 reason="consumer_closed",
                             ),
@@ -698,6 +702,7 @@ class QueryEngine:
         terminal = AgentEvent.done(
             status="failed",
             reason="terminal_commit_failed" if commit_failed else "startup_failed",
+            usage_reported=False,
         )
         if completion is not None and completion.type == "agent.run.completed":
             duration_ms = completion.data.get("duration_ms")

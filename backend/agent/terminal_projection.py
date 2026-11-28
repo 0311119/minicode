@@ -86,6 +86,42 @@ class TurnTerminalProjection:
         return event
 
 
+def terminal_done_event(
+    turn_ctx: Any,
+    *,
+    status: str,
+    reason: str = "",
+) -> AgentEvent:
+    """Build a terminal done event that preserves settled usage or marks it unreported."""
+    turn_usage = getattr(
+        getattr(getattr(turn_ctx, "run_context", None), "llm_turn_context", None),
+        "usage",
+        None,
+    )
+    has_settled_usage = turn_usage is not None and (
+        turn_usage.input_tokens > 0
+        or turn_usage.output_tokens > 0
+        or turn_usage.cache_read_input_tokens > 0
+        or turn_usage.cache_creation_input_tokens > 0
+        or turn_usage.cache_deleted_input_tokens > 0
+        or turn_usage.reasoning_output_tokens > 0
+        or getattr(turn_usage, "normalized_ordinary_input_tokens", 0) > 0
+        or getattr(turn_usage, "normalized_prompt_cache_total_tokens", 0) > 0
+        or turn_usage.cost_usd is not None
+    )
+    if has_settled_usage:
+        return TurnTerminalProjection.from_usage(
+            turn_usage,
+            status=status,
+            reason=reason,
+        ).to_event(status=status, reason=reason)
+    return AgentEvent.done(
+        status=status,
+        reason=reason,
+        usage_reported=False,
+    )
+
+
 def terminal_failure_event(exc: Exception) -> tuple[str, AgentEvent]:
     """Project an execution failure without changing its terminal authority."""
     recoverable = isinstance(exc, (PermissionContextRefreshError, SandboxUnavailableError, NativeContextCompatibilityError))

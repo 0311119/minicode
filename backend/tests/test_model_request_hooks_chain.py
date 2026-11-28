@@ -619,3 +619,157 @@ def test_append_process_block_persists_late_hook_feedback_idempotently_to_origin
     assert assistant_2["tool_calls"][0]["status"] == "cancelled"
     assert assistant_3["terminal_status"] == "completed"
     assert "hook_response" not in str(assistant_3)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_sync_post_preserves_settled_usage_and_unreported_cancel_omits_zero(tmp_path):
+    from backend.agent.execution_journal import ExecutionJournal as Journal
+    from backend.agent.loop_session import AgentLoopSessionContext
+    from backend.agent.query_engine import AgentSession, QueryEngine, QuerySubmission
+    from backend.agent.run_context import RunContext
+    from backend.agent.runtime import AgentRuntime
+    from backend.agent.state import AgentState
+    from backend.agent.turn_state import AgentTurnState
+    from backend.artifact.store import ArtifactStore
+    from backend.config import AgentSettings, TokenBudget, permission_settings_from_config
+    from backend.permissions.checker import PermissionChecker
+    from backend.tools.registry import ToolRegistry
+
+    async def _run_turn(provider: LLMAdapter, *, hooks: HookManager | None, cancel: asyncio.Event, tools: list[WorkTool], run_dir: Path):
+        registry = ToolRegistry()
+        for tool in tools:
+            registry.register(tool)
+        budget = TokenBudget(total=32768, response_reserve=4096)
+        ctx = ContextBuilder(token_budget=budget, llm=provider, conversation_id="conv_cancel_usage", workspace_root=run_dir)
+        settings = AgentSettings(max_iterations=4, max_turn_seconds=15, stream_max_attempts=1, turn_error_budget=2)
+        checker = PermissionChecker(permission_settings_from_config({}), run_dir)
+        session = AgentSession(
+            llm=provider,
+            tool_registry=registry,
+            artifact_store=ArtifactStore(storage_dir=str(run_dir / "artifacts")),
+            permission_checker=checker,
+            agent_settings=settings,
+            token_budget=budget,
+            context_builder=ctx,
+        )
+        runtime = AgentRuntime(enable_lease_heartbeat=False)
+        state = AgentState(user_message="run turn", conversation_id="conv_cancel_usage", workspace_root=run_dir)
+        events = []
+        turn_state = AgentTurnState(now_ms=lambda: 1000)
+        try:
+            async with asyncio.timeout(10):
+                async for event in QueryEngine().submit(QuerySubmission(
+                    user_message=state.user_message,
+                    session=session,
+                    state=state,
+                    runtime=AgentLoopSessionContext(
+                        workspace_root=run_dir,
+                        session_id=f"usage-{run_dir.name}",
+                        permission_context=checker.build_context(mode="bypass"),
+                        cancel_event=cancel,
+                        run_context=RunContext(
+                            agent_runtime=runtime,
+                            hook_manager=hooks,
+                            execution_journal=Journal(f"usage-{run_dir.name}", base_dir=run_dir / "journals"),
+                        ),
+                    ),
+                )):
+                    events.append(event)
+                    if event.type == "done":
+                        turn_state.record_done(event.data)
+        except asyncio.CancelledError:
+            if not cancel.is_set():
+                raise
+        finally:
+            runtime.close(release_lease=True)
+        done_events = [event for event in events if event.type == "done"]
+        assert len(done_events) == 1
+        snapshot = turn_state.finalize(terminal_status=state.terminal_status or "completed")
+        return state, done_events[0], snapshot
+
+    # 1. Normal turn (42 / 3)
+    class NormalProvider(LLMAdapter):
+        async def stream_chat(self, messages, tools=None):
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="normal ok", phase="final_answer")
+            yield StreamEvent(
+                type=StreamEventType.DONE,
+                finish_reason="stop",
+                usage=UsageInfo(input_tokens=42, output_tokens=3),
+            )
+
+        async def simple_chat(self, messages):
+            return ""
+
+    normal_dir = tmp_path / "normal"
+    normal_dir.mkdir()
+    normal_state, normal_done, normal_snapshot = await _run_turn(
+        NormalProvider(), hooks=None, cancel=asyncio.Event(), tools=[], run_dir=normal_dir,
+    )
+    assert normal_state.terminal_status == "completed"
+    assert normal_done.data["usage"]["input_tokens"] == 42
+    assert normal_done.data["usage"]["output_tokens"] == 3
+    assert normal_snapshot.usage["input_tokens"] == 42
+    assert normal_snapshot.usage["output_tokens"] == 3
+
+    # 2. Second turn cancelled during sync PostModelRequest after 42 / 3 was received & settled
+    post_dir = tmp_path / "post_cancel"
+    post_dir.mkdir()
+    post_hooks = make_hooks(post_dir, hold_post=True)
+    post_tool = WorkTool("post_usage_tool")
+    post_cancel = asyncio.Event()
+
+    class SettledBeforePostProvider(LLMAdapter):
+        async def stream_chat(self, messages, tools=None):
+            call = ToolCallEvent(id="post-usage-call", name=post_tool.name, arguments={})
+            yield committed(post_tool.name, "post-usage-call")
+            yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=[call])
+            yield StreamEvent(
+                type=StreamEventType.DONE,
+                finish_reason="tool_calls",
+                usage=UsageInfo(input_tokens=42, output_tokens=3),
+            )
+
+        async def simple_chat(self, messages):
+            return ""
+
+    post_task = asyncio.create_task(_run_turn(
+        SettledBeforePostProvider(), hooks=post_hooks, cancel=post_cancel, tools=[post_tool], run_dir=post_dir,
+    ))
+    await wait_path(post_dir / "post-started")
+    post_cancel.set()
+    try:
+        cancel_state, cancel_done, cancel_snapshot = await post_task
+    finally:
+        (post_dir / "release-post").touch()
+
+    assert cancel_state.terminal_status == "cancelled"
+    assert cancel_done.data["status"] == "cancelled"
+    assert cancel_done.data["usage"]["input_tokens"] == 42
+    assert cancel_done.data["usage"]["output_tokens"] == 3
+    assert cancel_snapshot.usage["input_tokens"] == 42
+    assert cancel_snapshot.usage["output_tokens"] == 3
+
+    # 3. Cancelled before provider reports any usage -> usage is empty dict (never synthetic zeros)
+    unreported_dir = tmp_path / "unreported_cancel"
+    unreported_dir.mkdir()
+    started = asyncio.Event()
+    unreported_cancel = asyncio.Event()
+
+    class UnreportedProvider(LLMAdapter):
+        async def stream_chat(self, messages, tools=None):
+            started.set()
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="partial without usage")
+            await asyncio.sleep(5)
+
+        async def simple_chat(self, messages):
+            return ""
+
+    unreported_task = asyncio.create_task(_run_turn(
+        UnreportedProvider(), hooks=None, cancel=unreported_cancel, tools=[], run_dir=unreported_dir,
+    ))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    unreported_cancel.set()
+    unreported_state, unreported_done, unreported_snapshot = await unreported_task
+    assert unreported_state.terminal_status == "cancelled"
+    assert unreported_done.data["usage"] == {}
+    assert unreported_snapshot.usage == {}

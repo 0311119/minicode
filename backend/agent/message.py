@@ -1388,6 +1388,7 @@ class AgentEvent:
         status: str = "completed",
         reason: str = "",
         duration_ms: int | None = None,
+        usage_reported: bool = True,
     ) -> AgentEvent:
         normalized_status = _required_event_text(
             status,
@@ -1405,55 +1406,58 @@ class AgentEvent:
             raise ValueError("input_includes_cache_read must be a boolean")
         if not isinstance(input_includes_cache_write, bool):
             raise ValueError("input_includes_cache_write must be a boolean")
-        usage = {
-            "input_tokens": _non_negative_event_int(
-                input_tokens,
-                field_name="input_tokens",
-            ),
-            "output_tokens": _non_negative_event_int(
-                output_tokens,
-                field_name="output_tokens",
-            ),
-            "cache_creation_input_tokens": _non_negative_event_int(
-                cache_creation_input_tokens,
-                field_name="cache_creation_input_tokens",
-            ),
-            "cache_read_input_tokens": _non_negative_event_int(
-                cache_read_input_tokens,
-                field_name="cache_read_input_tokens",
-            ),
-            "input_includes_cache_read": input_includes_cache_read,
-            "input_includes_cache_write": input_includes_cache_write,
-            "ordinary_input_tokens": _non_negative_event_int(
-                ordinary_input_tokens,
-                field_name="ordinary_input_tokens",
-            ),
-            "prompt_cache_total_tokens": _non_negative_event_int(
-                prompt_cache_total_tokens,
-                field_name="prompt_cache_total_tokens",
-            ),
-        }
-        clean_cache_deleted = _non_negative_event_int(
-            cache_deleted_input_tokens,
-            field_name="cache_deleted_input_tokens",
-        )
-        clean_reasoning_output = _non_negative_event_int(
-            reasoning_output_tokens,
-            field_name="reasoning_output_tokens",
-        )
-        clean_cost = (
-            _non_negative_event_number(cost_usd, field_name="cost_usd")
-            if cost_usd is not None
-            else None
-        )
-        if clean_cache_deleted:
-            usage["cache_deleted_input_tokens"] = clean_cache_deleted
-        if clean_reasoning_output:
-            usage["reasoning_output_tokens"] = clean_reasoning_output
-        if clean_cost is not None:
-            usage["cost_usd"] = clean_cost
-        if cache_read_input_tokens or cache_creation_input_tokens:
-            usage.update(prompt_cache_usage_stats(usage, provider_raw))
+        if not usage_reported:
+            usage: dict[str, Any] = {}
+        else:
+            usage = {
+                "input_tokens": _non_negative_event_int(
+                    input_tokens,
+                    field_name="input_tokens",
+                ),
+                "output_tokens": _non_negative_event_int(
+                    output_tokens,
+                    field_name="output_tokens",
+                ),
+                "cache_creation_input_tokens": _non_negative_event_int(
+                    cache_creation_input_tokens,
+                    field_name="cache_creation_input_tokens",
+                ),
+                "cache_read_input_tokens": _non_negative_event_int(
+                    cache_read_input_tokens,
+                    field_name="cache_read_input_tokens",
+                ),
+                "input_includes_cache_read": input_includes_cache_read,
+                "input_includes_cache_write": input_includes_cache_write,
+                "ordinary_input_tokens": _non_negative_event_int(
+                    ordinary_input_tokens,
+                    field_name="ordinary_input_tokens",
+                ),
+                "prompt_cache_total_tokens": _non_negative_event_int(
+                    prompt_cache_total_tokens,
+                    field_name="prompt_cache_total_tokens",
+                ),
+            }
+            clean_cache_deleted = _non_negative_event_int(
+                cache_deleted_input_tokens,
+                field_name="cache_deleted_input_tokens",
+            )
+            clean_reasoning_output = _non_negative_event_int(
+                reasoning_output_tokens,
+                field_name="reasoning_output_tokens",
+            )
+            clean_cost = (
+                _non_negative_event_number(cost_usd, field_name="cost_usd")
+                if cost_usd is not None
+                else None
+            )
+            if clean_cache_deleted:
+                usage["cache_deleted_input_tokens"] = clean_cache_deleted
+            if clean_reasoning_output:
+                usage["reasoning_output_tokens"] = clean_reasoning_output
+            if clean_cost is not None:
+                usage["cost_usd"] = clean_cost
+            if cache_read_input_tokens or cache_creation_input_tokens:
+                usage.update(prompt_cache_usage_stats(usage, provider_raw))
         data: dict[str, Any] = {"usage": usage, "status": normalized_status}
         if clean_reason:
             data["reason"] = clean_reason
