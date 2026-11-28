@@ -2239,7 +2239,7 @@ const hasValidSemanticPayload = (
       && isBoundedString(value.workspace_root, 32_768)
       && (!("request_id" in value) || isBoundedString(value.request_id, 1_024))
       && (!("url" in value) || isSafeHttpUrl(value.url))
-      && (!("path" in value) || isWorkspaceRelativePath(value.path));
+      && (!("path" in value) || value.path === "." || isWorkspaceRelativePath(value.path));
   }
   if (type === "terminal.output") {
     const streamShape = isBoundedString(value.session_id, 1_024)

@@ -961,6 +961,8 @@ def project_public_transcript_message(value: Any, *, defer_turn_diff: bool = Fal
     timestamp = source.get("timestamp")
     if role == "user" and isinstance(source.get("display_content"), str):
         projected["display_content"] = public_text(source["display_content"], max_chars=4_194_304)
+    if role == "user" and source.get("user_message_format") in {"plain", "markdown"}:
+        projected["user_message_format"] = source["user_message_format"]
     if role == "user" and isinstance(source.get("submitted_content"), str):
         projected["submitted_content"] = public_text(source["submitted_content"], max_chars=4_194_304)
     if isinstance(timestamp, str):

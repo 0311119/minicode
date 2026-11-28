@@ -262,7 +262,14 @@ async def run_official_conversation(host, *, conversation_id, binding, prompt, m
             await asyncio.gather(driver_task, return_exceptions=True)
 
     try:
-        user = {"id": user_id, "role": "user", "content": prompt, "timestamp": timestamp}
+        user = {
+            "id": user_id,
+            "role": "user",
+            "content": prompt,
+            "timestamp": timestamp,
+            **({"display_content": metadata["display_content"]} if isinstance(metadata.get("display_content"), str) else {}),
+            **({"user_message_format": metadata["user_message_format"]} if metadata.get("user_message_format") in {"plain", "markdown"} else {}),
+        }
         async with host._conversation_projection_lock(conversation_id):
             latest = await to_thread_cancel_safe(repo.get_conversation, conversation_id)
             if latest is None:

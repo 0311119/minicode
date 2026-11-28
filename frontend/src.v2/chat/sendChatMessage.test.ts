@@ -2097,4 +2097,29 @@ describe("sendChatMessage attachment feedback", () => {
     }));
   });
 
+  it("includes user_message_format on the outgoing user_message command for markdown and plain inputs", async () => {
+    expect(await sendChatMessage({
+      displayContent: "AUDIT_LITERAL \\[Owned page A\\](http://127.0.0.1:9/page/a)",
+      backendContent: "AUDIT_LITERAL \\[Owned page A\\](http://127.0.0.1:9/page/a)",
+      userMessageFormat: "markdown",
+    })).toBe(true);
+    expect(sent.at(-1)).toMatchObject({
+      type: "user_message",
+      display_content: "AUDIT_LITERAL \\[Owned page A\\](http://127.0.0.1:9/page/a)",
+      user_message_format: "markdown",
+    });
+
+    useAppStore.setState({ isStreaming: false });
+    expect(await sendChatMessage({
+      displayContent: "C:\\Users\\demo\\[raw\\]",
+      backendContent: "C:\\Users\\demo\\[raw\\]",
+      userMessageFormat: "plain",
+    })).toBe(true);
+    expect(sent.at(-1)).toMatchObject({
+      type: "user_message",
+      display_content: "C:\\Users\\demo\\[raw\\]",
+      user_message_format: "plain",
+    });
+  });
+
 });

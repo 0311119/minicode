@@ -1190,6 +1190,13 @@ describe("normalizeInboundServerEvent", () => {
       workspace_root: "C:\\workspace",
     })).toMatchObject({ type: "preview.refreshed" });
     expect(normalizeInboundServerEvent({
+      type: "preview.refreshed",
+      conversation_id: "conversation-1",
+      workspace_root: "C:\\workspace",
+      path: ".",
+      url: "http://localhost:5173/",
+    })).toMatchObject({ type: "preview.refreshed", path: "." });
+    expect(normalizeInboundServerEvent({
       type: "terminal.output",
       conversation_id: "conversation-1",
       session_id: "terminal-1",
@@ -1221,6 +1228,54 @@ describe("normalizeInboundServerEvent", () => {
         conversation_id: "conversation-1",
         workspace_root: "C:\\workspace",
         path: "C:\\workspace\\src\\app.ts",
+      },
+      {
+        type: "preview.refreshed",
+        conversation_id: "conversation-1",
+        workspace_root: "C:\\workspace",
+        path: "",
+      },
+      {
+        type: "preview.refreshed",
+        conversation_id: "conversation-1",
+        workspace_root: "C:\\workspace",
+        path: "./index.html",
+      },
+      {
+        type: "preview.refreshed",
+        conversation_id: "conversation-1",
+        workspace_root: "C:\\workspace",
+        path: "src/./index.html",
+      },
+      {
+        type: "preview.refreshed",
+        conversation_id: "conversation-1",
+        workspace_root: "C:\\workspace",
+        path: "../escape",
+      },
+      {
+        type: "preview.refreshed",
+        conversation_id: "conversation-1",
+        workspace_root: "C:\\workspace",
+        path: "/etc/passwd",
+      },
+      {
+        type: "preview.refreshed",
+        conversation_id: "conversation-1",
+        workspace_root: "C:\\workspace",
+        url: "javascript:alert(1)",
+      },
+      {
+        type: "tool_checkpoint",
+        id: "cp-1",
+        conversation_id: "conversation-1",
+        session_id: "session-1",
+        tool_call_id: "call-1",
+        tool_name: "write_file",
+        workspace_root: "C:\\workspace",
+        created_at: "2026-11-28T00:00:00Z",
+        paths: ["."],
+        metadata: {},
       },
       {
         type: "terminal.output",

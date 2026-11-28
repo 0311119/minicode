@@ -21,7 +21,7 @@ from backend.permissions.patterns import normalize_tool_patterns as normalize_to
 # ── Constants ──────────────────────────────────────────────
 
 CONVERSATION_SUMMARY_MAX_CHARS = 320
-USER_INPUT_METADATA_KEYS = ("display_content", "context_refs", "quoted_message", "code_review", "async_request_id")
+USER_INPUT_METADATA_KEYS = ("display_content", "user_message_format", "context_refs", "quoted_message", "code_review", "async_request_id")
 
 
 def project_public_user_input(data: dict[str, Any]) -> dict[str, Any]:
@@ -46,6 +46,8 @@ def normalize_user_input_metadata(data: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Code review input requires its visible request in display_content.")
     if "display_content" in result and not isinstance(result["display_content"], str):
         raise ValueError("display_content must be a string")
+    if "user_message_format" in result and result["user_message_format"] not in {"plain", "markdown"}:
+        raise ValueError("user_message_format must be 'plain' or 'markdown'")
     if "context_refs" in result:
         refs = result["context_refs"]
         if not isinstance(refs, list):

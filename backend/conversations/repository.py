@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from filelock import FileLock, Timeout as FileLockTimeout
+from markdown_it import MarkdownIt
 
 from backend.agent.turn_state import content_from_blocks
 from backend.atomic_io import atomic_write_text, canonical_file_path_key, file_mutation_locks
@@ -1187,7 +1188,10 @@ class ConversationRepository:
                 record.transcript.append(next_message)
             record.message_count = len(record.transcript)
             if record.title == "New chat" and next_message.get("role") == "user":
-                record.title = _derive_title(str(next_message.get("content", "")))
+                record.title = _derive_title(
+                    str(next_message.get("display_content", next_message.get("content", ""))),
+                    message_format=next_message.get("user_message_format") or message.get("user_message_format"),
+                )
             record.updated_at = utc_now_iso()
             self._commit_record(record, normalized_prefix=replace_index if replace_index >= 0 else len(record.transcript) - 1)
             self._cache_record(record)
@@ -1228,7 +1232,10 @@ class ConversationRepository:
                 record.transcript.append(next_message)
             record.message_count = len(record.transcript)
             if record.title == "New chat" and next_message.get("role") == "user":
-                record.title = _derive_title(str(next_message.get("content", "")))
+                record.title = _derive_title(
+                    str(next_message.get("display_content", next_message.get("content", ""))),
+                    message_format=next_message.get("user_message_format") or message.get("user_message_format"),
+                )
             record.updated_at = utc_now_iso()
             # Partial turn snapshots are committed only at meaningful
             # lifecycle boundaries, never for every streamed token.
@@ -1537,7 +1544,10 @@ class ConversationRepository:
                     record.workspace_binding_revision += 1
             record.message_count = len(record.transcript)
             if record.title == "New chat":
-                record.title = _derive_title(str(next_message.get("display_content", next_message.get("content", ""))))
+                record.title = _derive_title(
+                    str(next_message.get("display_content", next_message.get("content", ""))),
+                    message_format=next_message.get("user_message_format") or user_message.get("user_message_format"),
+                )
             record.updated_at = utc_now_iso()
             committed_projection = self._commit_record(record, normalized_prefix=None if rewind_projection is not None else normalized_prefix, admission=True,
                 read_receipt_update=rewind_receipt if rewind_projection is not None else None)
@@ -3885,8 +3895,39 @@ def _is_legacy_raw_provider_reasoning_block(block: Any) -> bool:
     return source in {"provider", "reasoning"}
 
 
-def _derive_title(content: str) -> str:
-    cleaned = " ".join(content.strip().split())
+_TITLE_MARKDOWN_PARSER = MarkdownIt("commonmark").enable("strikethrough")
+
+
+def _markdown_to_plain_title_text(content: str) -> str:
+    parts: list[str] = []
+
+    def _walk(tokens: list[Any]) -> None:
+        for token in tokens:
+            token_type = token.type
+            if token.children:
+                _walk(token.children)
+            elif token_type in ("text", "code_inline", "html_inline", "html_block"):
+                parts.append(token.content)
+            elif token_type in ("fence", "code_block"):
+                parts.append(token.content)
+                parts.append(" ")
+            elif token_type in (
+                "softbreak",
+                "hardbreak",
+                "paragraph_close",
+                "heading_close",
+                "list_item_close",
+                "blockquote_close",
+            ):
+                parts.append(" ")
+
+    _walk(_TITLE_MARKDOWN_PARSER.parse(content))
+    return " ".join("".join(parts).strip().split())
+
+
+def _derive_title(content: str, *, message_format: str | None = None) -> str:
+    source = _markdown_to_plain_title_text(content) if message_format == "markdown" else content
+    cleaned = " ".join(source.strip().split())
     if not cleaned:
         return "New chat"
     return cleaned[:48]

@@ -485,6 +485,7 @@ export interface UserMessageCommand {
   type: "user_message";
   content: string;
   display_content?: string;
+  user_message_format?: "plain" | "markdown";
   context_refs?: MessageContextRef[];
   quoted_message?: ComposerQuote | null;
   conversation_id?: string;

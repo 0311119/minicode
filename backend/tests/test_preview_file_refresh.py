@@ -112,3 +112,42 @@ def test_file_change_without_an_active_preview_still_reaches_the_editor(register
         "type": "file.changed", "path": "index.html", "event": "deleted",
         "conversation_id": "conversation", "workspace_root": str(tmp_path.resolve()),
     }]
+
+
+def test_workspace_root_directory_event_emits_dot_for_file_changed_and_preview_refreshed(register_preview, tmp_path: Path):
+    from watchdog.events import DirModifiedEvent
+    from backend.workspace.file_watcher import WorkspaceFileWatcher
+
+    web = register_preview("web", 43141)
+    events = []
+
+    async def capture(payload, **kwargs):
+        events.append(payload)
+
+    async def exercise():
+        lifecycle = SessionLifecycle(SimpleNamespace(
+            session_id="session", active_conversation_id="conversation", send_payload=capture,
+        ))
+        pending_tasks = []
+        watcher = WorkspaceFileWatcher(
+            tmp_path,
+            lambda changed_path, event_type: pending_tasks.append(
+                asyncio.create_task(lifecycle.on_file_changed(
+                    changed_path, event_type, workspace_root=tmp_path, conversation_id="conversation",
+                ))
+            ),
+            stability_threshold=0,
+        )
+        handler = watcher._create_handler()
+        handler.on_any_event(DirModifiedEvent(str(tmp_path)))
+        await asyncio.sleep(0.03)
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks)
+
+    asyncio.run(exercise())
+
+    scope = {"conversation_id": "conversation", "workspace_root": str(tmp_path.resolve())}
+    assert events == [
+        {"type": "file.changed", "path": ".", "event": "modified", **scope},
+        {"type": "preview.refreshed", "path": ".", "url": web.effective_url, **scope},
+    ]

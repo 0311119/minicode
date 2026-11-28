@@ -407,7 +407,7 @@ const sendConfirmedChatMessage = (options: SendChatMessageOptions): boolean | Pr
     await saveLocalUserMessageFormat(hostId, userMessageId, format);
     options.signal?.throwIfAborted();
     if (options.active?.() === false) return false;
-    return dispatchChatMessage({ ...options, userMessageId });
+    return dispatchChatMessage({ ...options, userMessageId, userMessageFormat: format ?? undefined });
   })();
 };
 
@@ -434,6 +434,7 @@ const dispatchChatMessage = ({
   skipLocalAppend = false,
   assistantMessageId: requestedAssistantMessageId,
   userMessageId: requestedUserMessageId,
+  userMessageFormat,
   retryFromMessageId,
   turnTrigger,
   awaitAdmission = false,
@@ -521,6 +522,7 @@ const dispatchChatMessage = ({
     client_command_id: uniqueMessageId("cmd"),
     content: contentForBackend,
     display_content: contentForDisplay,
+    ...(userMessageFormat ? { user_message_format: userMessageFormat } : {}),
     context_refs: contextRefs.map((ref) => ({ ...ref })),
     quoted_message: quotedMessage ? { ...quotedMessage } : null,
     ...(asyncRequestId ? { async_request_id: asyncRequestId } : {}),

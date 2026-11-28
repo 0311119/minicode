@@ -1534,7 +1534,7 @@ class SessionLifecycle:
             if not owner_conversation_id:
                 return
             try:
-                relative_path = str(path.relative_to(owner_workspace_root))
+                relative_path = path.relative_to(owner_workspace_root).as_posix()
             except ValueError:
                 relative_path = path.name
             await self._session.send_payload(

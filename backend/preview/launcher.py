@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import contextvars
 import hashlib
 import json
 import logging
@@ -671,7 +672,10 @@ async def _start_preview_config(
             _exit_event=exit_event,
         )
         _RUNNING[preview_id] = launched
-        launched._monitor_task = asyncio.create_task(_monitor_process(launched, broadcast))
+        launched._monitor_task = asyncio.create_task(
+            _monitor_process(launched, broadcast),
+            context=contextvars.Context(),
+        )
         return launched
 
 

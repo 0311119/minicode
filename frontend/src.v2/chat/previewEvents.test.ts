@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerEvent } from "../protocol/events";
+import { normalizeInboundServerEvent } from "../protocol/server-event-validation";
 import { useAppStore } from "../stores";
 import { selectPreviewForConversation } from "../lib/preview-projection";
 import { buildActivitySidebarState } from "../shell/activitySidebarState";
@@ -265,11 +266,34 @@ describe("handlePreviewEvent owner projection", () => {
         path: "src/old.ts",
         replayed: true,
       } as unknown as ServerEvent)).toBe(true);
+      const normalizedRootRefresh = normalizeInboundServerEvent({
+        type: "preview.refreshed",
+        conversation_id: "conv-active",
+        workspace_root: "C:/active",
+        path: ".",
+        url: "http://localhost:5173/app",
+      });
+      expect(normalizedRootRefresh).toMatchObject({ type: "preview.refreshed", path: "." });
+      expect(handlePreviewEvent(normalizedRootRefresh as ServerEvent)).toBe(true);
+      expect(handlePreviewEvent({
+        type: "preview.refreshed",
+        conversation_id: "conv-other",
+        workspace_root: "C:/other",
+        path: ".",
+        url: "http://localhost:5173/other",
+      } as ServerEvent)).toBe(true);
 
-      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledTimes(2);
       expect(listener.mock.calls[0][0]).toEqual({
         kind: "refresh",
         id: 1,
+        conversationId: "conv-active",
+        workspaceRoot: "c:/active",
+        url: "http://localhost:5173/app",
+      });
+      expect(listener.mock.calls[1][0]).toEqual({
+        kind: "refresh",
+        id: 2,
         conversationId: "conv-active",
         workspaceRoot: "c:/active",
         url: "http://localhost:5173/app",

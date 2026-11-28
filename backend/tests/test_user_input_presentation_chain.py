@@ -159,6 +159,7 @@ async def test_real_ws_turn_persists_original_input_without_changing_provider_co
 @pytest.mark.parametrize("invalid", [
     {"display_content": None}, {"context_refs": {}}, {"context_refs": [{"kind": [], "name": "bad"}]},
     {"quoted_message": {"id": "quote", "role": "assistant", "content": 4}},
+    {"user_message_format": "html"},
 ])
 async def test_malformed_input_presentation_is_rejected_before_start(tmp_path, monkeypatch, invalid):
     session, conversation, _ = session_for(tmp_path, monkeypatch)
@@ -233,4 +234,92 @@ async def test_consumed_steer_admission_uses_its_original_presentation(tmp_path,
             run.cancel()
             await asyncio.gather(run, return_exceptions=True)
         session.run_manager.run_tasks.clear()
+        await session.session_lifecycle.shutdown(reason="input_audit")
+
+
+@pytest.mark.asyncio
+async def test_first_message_title_unescapes_rich_markdown_without_corrupting_payloads_or_plain_backslashes(tmp_path, monkeypatch):
+    session, _initial, _adapter = session_for(tmp_path, monkeypatch)
+    repo = ConversationRepository(tmp_path / "conversations")
+    session.conversation_repo = repo
+
+    async def admit_case(
+        *,
+        case_id: str,
+        display_text: str,
+        message_format: str,
+        backend_text: str | None = None,
+        manual_title: str | None = None,
+    ):
+        conv = repo.create_conversation(execution_cwd=str(tmp_path / "workspace"))
+        if manual_title is not None:
+            repo.rename_conversation(conv.id, manual_title)
+        packet = {
+            "content": backend_text if backend_text is not None else display_text,
+            "display_content": display_text,
+            "user_message_format": message_format,
+            "user_message_id": f"user-{case_id}",
+            "assistant_message_id": f"assistant-{case_id}",
+        }
+        await asyncio.wait_for(
+            session._run_agent(
+                packet["content"],
+                conversation_id=conv.id,
+                metadata={
+                    **normalize_user_input_metadata(packet),
+                    "user_message_id": packet["user_message_id"],
+                    "assistant_message_id": packet["assistant_message_id"],
+                },
+            ),
+            25,
+        )
+        return ConversationRepository(tmp_path / "conversations").get_conversation(conv.id), packet
+
+    try:
+        rich_literal = (
+            "AUDIT_LITERAL \\[Owned page A\\](http://127.0.0.1:9/page/a) "
+            "\\[Owned page B\\](http://127.0.0.1:9/page/b) \\[ordinary words\\]"
+        )
+        rich_conv, rich_packet = await admit_case(
+            case_id="rich-literal",
+            display_text=rich_literal,
+            message_format="markdown",
+        )
+        assert rich_conv.title == "AUDIT_LITERAL [Owned page A](http://127.0.0.1:9/"
+        assert rich_conv.transcript[0]["display_content"] == rich_literal
+        assert rich_conv.transcript[0]["content"] == rich_packet["content"]
+        assert rich_conv.transcript[0]["user_message_format"] == "markdown"
+
+        explicit_backslash = r"\\\[keep\\\] and C:\\Users\\demo\\a.txt"
+        escaped_conv, _ = await admit_case(
+            case_id="explicit-backslash",
+            display_text=explicit_backslash,
+            message_format="markdown",
+        )
+        assert escaped_conv.title == r"\[keep\] and C:\Users\demo\a.txt"
+
+        linked_conv, _ = await admit_case(
+            case_id="markdown-links",
+            display_text="查看 [文档链接](https://example.com/docs) 与 **中文加粗**",
+            message_format="markdown",
+        )
+        assert linked_conv.title == "查看 文档链接 与 中文加粗"
+
+        plain_text = r"C:\Users\demo\[raw]\notes"
+        plain_conv, _ = await admit_case(
+            case_id="plain-text",
+            display_text=plain_text,
+            message_format="plain",
+        )
+        assert plain_conv.title == plain_text
+        assert plain_conv.transcript[0]["user_message_format"] == "plain"
+
+        renamed_conv, _ = await admit_case(
+            case_id="renamed",
+            display_text="应该被忽略的自动标题",
+            message_format="markdown",
+            manual_title="用户自定义标题",
+        )
+        assert renamed_conv.title == "用户自定义标题"
+    finally:
         await session.session_lifecycle.shutdown(reason="input_audit")

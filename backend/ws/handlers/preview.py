@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import replace
 from typing import Any, TYPE_CHECKING, cast
 
@@ -113,12 +114,17 @@ async def handle_preview_launch_start(session: "WebSocketSession", data: dict[st
         event_type = str(event.get("type", ""))
         if not is_server_event(event_type):
             return
-        await session.send_event(
-            _scope_event(AgentEvent(
-                type=cast(ServerEventType, event_type),
-                data={k: v for k, v in event.items() if k != "type"},
-            ), scope)
-        )
+        outbox = getattr(session, "event_outbox", None)
+        with (
+            outbox.bind_connection_generation(None) if outbox is not None else nullcontext(),
+            outbox.bind_client_command("", "") if outbox is not None else nullcontext(),
+        ):
+            await session.send_event(
+                _scope_event(AgentEvent(
+                    type=cast(ServerEventType, event_type),
+                    data={k: v for k, v in event.items() if k != "type"},
+                ), scope)
+            )
 
     try:
         process = await start_preview_launch(
