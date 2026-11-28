@@ -575,3 +575,66 @@ it("FE-PROJECTS-CREATE-BUTTON-MISSING-COLD-CSS: loads shared .settings-action-bu
   const createBtn = screen.getByRole("button", { name: "创建" });
   expect(createBtn.className).toContain("settings-action-button");
 });
+
+it("FE-PROJECTS-HEADER-SCROLLS-AWAY: keeps title, search, create action, and column headers inside a sticky header above scrolling rows without losing scroll or draft state", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const css = readFileSync(resolve(__dirname, "./ProjectsPage.css"), "utf8");
+  expect(css).toMatch(/\.mc-projects-header\s*\{[^}]*position:\s*sticky;[^}]*top:\s*0;[^}]*z-index:\s*2;[^}]*background:\s*var\(--surface-base\);/s);
+  expect(css).toMatch(/\.mc-projects-toolbar\s*\{[^}]*flex-wrap:\s*wrap;/s);
+  expect(css).toMatch(/@container\s*\(max-width:\s*620px\)[\s\S]*?\.mc-projects-header\s*\{\s*padding-top:\s*24px;\s*\}/);
+
+  const manyWorkspaces = Array.from({ length: 35 }, (_, idx) => ({
+    path: `/work/proj-${String(idx + 1).padStart(2, "0")}`,
+    name: idx === 28 ? "target-sticky-project" : `Project ${String(idx + 1).padStart(2, "0")}`,
+    projectType: "project" as const,
+    lastOpened: 100 - idx,
+    sourceFolders: [`/work/proj-${String(idx + 1).padStart(2, "0")}`],
+    pinned: idx === 0,
+    named: true,
+  }));
+
+  useAppStore.setState({
+    projectsOpen: true,
+    isConnected: true,
+    recentWorkspacesStatus: "loaded",
+    draft: "keep sticky draft",
+    recentWorkspaces: manyWorkspaces,
+    conversations: [
+      { id: "conv-sticky-1", title: "Sticky project chat", updatedAt: "2026-11-28T12:00:00Z", workspaceRoot: "/work/proj-29", executionCwd: "/work/proj-29" },
+    ],
+  });
+
+  render(<ProjectsPage />);
+  const page = document.querySelector("main.mc-projects-page") as HTMLElement;
+  const stickyHeader = page.querySelector("header.mc-projects-header[data-sticky='true']") as HTMLElement;
+  const listEl = page.querySelector(".mc-projects-list") as HTMLElement;
+  expect(stickyHeader).toBeTruthy();
+  expect(listEl).toBeTruthy();
+  expect(stickyHeader.nextElementSibling).toBe(listEl);
+
+  const heading = within(stickyHeader).getByRole("heading", { name: "项目" });
+  const searchInput = within(stickyHeader).getByRole("textbox", { name: "搜索项目" }) as HTMLInputElement;
+  const createBtn = within(stickyHeader).getByRole("button", { name: "创建" });
+  const sortNameBtn = within(stickyHeader).getByRole("button", { name: "名称" });
+  expect(heading.id).toBe("projects-title");
+  expect(createBtn.className).toContain("settings-action-button");
+
+  // Simulate scrolling the long list without resetting user scrollTop.
+  page.scrollTop = 900;
+  fireEvent.scroll(page);
+  expect(page.scrollTop).toBe(900);
+
+  // Header controls remain directly inside the sticky header and filter/sort/expand cleanly.
+  fireEvent.change(searchInput, { target: { value: "target-sticky-project" } });
+  expect(document.querySelectorAll(".mc-project-row")).toHaveLength(1);
+  const targetRow = screen.getByRole("button", { name: "target-sticky-project", exact: true }).closest(".mc-project-row") as HTMLElement;
+  fireEvent.click(within(targetRow).getByRole("button", { name: "展开/折叠项目" }));
+  expect(within(targetRow).getByRole("button", { name: "Sticky project chat" })).toBeTruthy();
+
+  fireEvent.change(searchInput, { target: { value: "" } });
+  expect(document.querySelectorAll(".mc-project-row")).toHaveLength(35);
+  fireEvent.click(sortNameBtn);
+  expect(sortNameBtn.getAttribute("aria-pressed")).toBe("true");
+  expect(useAppStore.getState().draft).toBe("keep sticky draft");
+});

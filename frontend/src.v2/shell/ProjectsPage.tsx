@@ -160,15 +160,17 @@ export function ProjectsPage() {
 
   return <main className="mc-projects-page" aria-labelledby="projects-title">
     <div className="mc-projects-content">
-      <h1 id="projects-title">{t("项目")}</h1>
-      <div className="mc-projects-toolbar">
-        <label className="mc-projects-search"><Search size={16} /><input aria-label={t("搜索项目")} placeholder={t("搜索项目")} value={query} onChange={event => setQuery(event.target.value)} /></label>
-        <button className="settings-action-button" type="button" onClick={() => setEditor({})}><Plus size={15} />{t("创建")}</button>
-      </div>
-      <div className="mc-projects-columns">
-        <SortColumnHeader label={t("名称")} active={sort === "name"} direction={sortDirection} directionLabel={directionLabel} onClick={() => toggleSort("name")} />
-        <SortColumnHeader label={t("已更新")} active={sort === "updated"} direction={sortDirection} directionLabel={directionLabel} onClick={() => toggleSort("updated")} />
-      </div>
+      <header className="mc-projects-header" data-sticky="true">
+        <h1 id="projects-title">{t("项目")}</h1>
+        <div className="mc-projects-toolbar">
+          <label className="mc-projects-search"><Search size={16} /><input aria-label={t("搜索项目")} placeholder={t("搜索项目")} value={query} onChange={event => setQuery(event.target.value)} /></label>
+          <button className="settings-action-button" type="button" onClick={() => setEditor({})}><Plus size={15} />{t("创建")}</button>
+        </div>
+        <div className="mc-projects-columns">
+          <SortColumnHeader label={t("名称")} active={sort === "name"} direction={sortDirection} directionLabel={directionLabel} onClick={() => toggleSort("name")} />
+          <SortColumnHeader label={t("已更新")} active={sort === "updated"} direction={sortDirection} directionLabel={directionLabel} onClick={() => toggleSort("updated")} />
+        </div>
+      </header>
       <div className="mc-projects-list">
         {listStateBranch === "error" && (
           <div className="mc-projects-state is-error" role="alert">
