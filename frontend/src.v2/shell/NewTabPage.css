@@ -5,7 +5,7 @@
 .mc-new-tab-heading { margin: 0; color: var(--text-secondary); font-size: var(--mc-font-secondary, 13px); font-weight: var(--fw-medium, 500); }
 .mc-new-tab-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 @container (min-width: 448px) { .mc-new-tab-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
-.mc-new-tab-shortcut { min-width: 0; padding: 0; border: 0; border-radius: 16px; background: none; color: inherit; font: inherit; cursor: pointer; }
+.mc-new-tab-shortcut { display: block; width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 16px; background: none; color: inherit; font: inherit; cursor: pointer; touch-action: manipulation; }
 .mc-new-tab-shortcut:focus-visible { outline: 2px solid var(--accent-primary); outline-offset: 0; }
 .mc-new-tab-card { display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 12px; min-width: 0; min-height: 88px; padding-inline: 16px; border-radius: 16px; background: var(--codex-background-secondary-soft-alpha); text-align: start; }
 .mc-new-tab-shortcut:hover .mc-new-tab-card { background: var(--surface-hover); }

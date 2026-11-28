@@ -80,14 +80,31 @@ export function newTabShortcuts(actions: NewTabAction[], now: number, prefs: New
   return autoRanked(actions, now).slice(0, SHORTCUT_COUNT);
 }
 
+function nextRecentClickExpiry(now: number, prefs: NewTabShortcutPrefs | null): number {
+  if (prefs !== null) return Infinity;
+  let nextExpiry = Infinity;
+  for (const click of recentClicks(now)) {
+    const expiry = click.at + WEEK_MS;
+    if (expiry > now && expiry < nextExpiry) nextExpiry = expiry;
+  }
+  return nextExpiry;
+}
+
 function SortableShortcutCard({ action, pinned, onToggle, moveLabel }: {
   action: NewTabAction; pinned: boolean; onToggle: (id: string) => void; moveLabel: string;
 }) {
   const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: action.id });
   return <div ref={setNodeRef} className="mc-new-tab-sortable" data-dragging={isDragging || undefined}
     style={{ transform: CSS.Translate.toString(transform), transition }}>
-    <button type="button" role="checkbox" aria-checked={pinned} aria-label={action.title} className="mc-new-tab-shortcut"
-      onClick={() => onToggle(action.id)}>
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={pinned}
+      aria-label={action.title}
+      className="mc-new-tab-shortcut"
+      onPointerDown={(event) => { listeners?.onPointerDown?.(event); }}
+      onClick={() => onToggle(action.id)}
+    >
       <span className="mc-new-tab-card">
         <span className="mc-new-tab-card-check" data-checked={pinned || undefined} aria-hidden="true">
           {pinned ? <ShortcutChecked size={16} /> : <ShortcutUnchecked size={16} />}
@@ -138,16 +155,42 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
   active?: boolean; onOpenFile?: (file: NewTabSearchFile) => void; onOpenUrl?: (url: string) => void;
 }) {
   const { t } = useI18n();
-  const [now] = useState(Date.now);
+  const [now, setNow] = useState(Date.now);
   const [prefs, setPrefs] = useState(readPrefs);
   const [customizing, setCustomizing] = useState(false);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const draggingRef = useRef(false);
+  const suppressNextClickRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
   const restoreTriggerFocusRef = useRef(false);
+  const nextExpiry = nextRecentClickExpiry(now, prefs);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const delay = Math.max(0, nextExpiry - Date.now());
+    const timer = window.setTimeout(() => setNow(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [nextExpiry, now]);
+  useEffect(() => () => {
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+  }, []);
   const orderedActions = newTabOrderedActions(actions, now, prefs);
   const shortcuts = newTabShortcuts(actions, now, prefs);
   const pinned = new Set(prefs?.pins ?? shortcuts.map(action => action.id));
+  const finishDrag = (suppressClick: boolean) => {
+    if (suppressClick) {
+      suppressNextClickRef.current = true;
+      if (suppressClickTimerRef.current !== null) window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = window.setTimeout(() => {
+        suppressNextClickRef.current = false;
+        suppressClickTimerRef.current = null;
+      }, 0);
+    }
+    draggingRef.current = false;
+  };
   const exitCustomizing = (restoreFocus: boolean) => {
     draggingRef.current = false;
     restoreTriggerFocusRef.current = restoreFocus;
@@ -169,10 +212,20 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
     const order = orderedActions.map(action => action.id);
     savePrefs({ order, pins: order.filter(value => next.has(value)) });
   };
+  const toggleCardPin = (id: string) => {
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
+    togglePin(id);
+  };
   const reorder = (order: string[]) => savePrefs({ order, pins: order.filter(value => pinned.has(value)) });
   const select = (action: NewTabAction) => {
     const at = Date.now();
-    if (!action.menuOnly) writeLS(CLICKS_KEY, JSON.stringify([...recentClicks(at), { id: action.id, at }]));
+    if (!action.menuOnly) {
+      writeLS(CLICKS_KEY, JSON.stringify([...recentClicks(at), { id: action.id, at }]));
+      setNow(at);
+    }
     setMenu(null);
     onSelect(action.id);
   };
@@ -181,7 +234,7 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const onDragEnd = (event: DragEndEvent) => {
-    draggingRef.current = false;
+    finishDrag(draggingRef.current);
     const { active, over } = event;
     if (!over || active.id === over.id) return;
     const ids = orderedActions.map(action => action.id);
@@ -220,13 +273,13 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
             sensors={sensors}
             collisionDetection={closestCenter}
             onDragStart={() => { draggingRef.current = true; }}
-            onDragCancel={() => { draggingRef.current = false; }}
+            onDragCancel={() => { finishDrag(draggingRef.current); }}
             onDragEnd={onDragEnd}
           >
             <SortableContext items={orderedActions.map(action => action.id)} strategy={rectSortingStrategy}>
               <div className="mc-new-tab-grid">
                 {orderedActions.map(action => <SortableShortcutCard key={action.id} action={action}
-                  pinned={pinned.has(action.id)} onToggle={togglePin}
+                  pinned={pinned.has(action.id)} onToggle={toggleCardPin}
                   moveLabel={t("移动 {shortcut}", { shortcut: action.title })} />)}
               </div>
             </SortableContext>
@@ -272,8 +325,8 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
         </span> })),
         { label: "", separator: true },
         { label: t("自定义"), icon: <Sliders size={16} />, onClick: () => { setMenu(null); setCustomizing(true); } },
-        { label: t("恢复默认"), disabled: prefs === null && recentClicks(Date.now()).length === 0,
-          onClick: () => { localStorage.removeItem(CLICKS_KEY); savePrefs(null); setMenu(null); } },
+        { label: t("恢复默认"), disabled: prefs === null && recentClicks(now).length === 0,
+          onClick: () => { localStorage.removeItem(CLICKS_KEY); savePrefs(null); setMenu(null); setNow(Date.now()); } },
       ]} />}
   </div>;
 }

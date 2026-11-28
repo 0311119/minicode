@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,7 +13,7 @@ const actions = (changes: boolean): NewTabAction[] => [
   { id: "files", title: "文件", icon: null },
   { id: "browser", title: "浏览器", icon: null },
 ];
-afterEach(() => { cleanup(); localStorage.removeItem("minicode.newTab.clicks"); localStorage.removeItem("minicode.newTab.pins"); });
+afterEach(() => { vi.useRealTimers(); cleanup(); localStorage.removeItem("minicode.newTab.clicks"); localStorage.removeItem("minicode.newTab.pins"); });
 
 it("shows the Codex default four shortcuts and drops review without changes", () => {
   expect(newTabShortcuts(actions(true), Date.now()).map(action => action.id)).toEqual(["sidechat", "diff", "terminal", "files"]);
@@ -287,4 +287,148 @@ it("FE-NEWTAB-CUSTOMIZE-ESCAPE-NO-EXIT: exits customize mode and restores option
   } finally {
     window.removeEventListener("keydown", onWindowKeyDown);
   }
+});
+
+it("FE-NEWTAB-CUSTOMIZE-CARD-WIDTH-COLLAPSES: keeps customize checkbox cards block/full-width with handle inside wrapper", () => {
+  const css = fs.readFileSync(path.join(process.cwd(), "src.v2/shell/NewTabPage.css"), "utf8");
+  const style = document.createElement("style");
+  style.textContent = css;
+  document.head.appendChild(style);
+  try {
+    render(<NewTabPage actions={actions(false)} onSelect={vi.fn()} />);
+
+    const normalCards = Array.from(document.querySelectorAll<HTMLButtonElement>(".mc-new-tab-grid > button.mc-new-tab-shortcut"));
+    expect(normalCards.length).toBeGreaterThan(0);
+    for (const btn of normalCards) {
+      expect(getComputedStyle(btn).display).toBe("block");
+      expect(getComputedStyle(btn).width).toBe("100%");
+    }
+
+    fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "自定义" }));
+
+    const wrappers = Array.from(document.querySelectorAll<HTMLElement>(".mc-new-tab-sortable"));
+    expect(wrappers).toHaveLength(actions(false).length);
+    for (const wrapper of wrappers) {
+      expect(getComputedStyle(wrapper).position).toBe("relative");
+      const checkbox = wrapper.querySelector<HTMLButtonElement>('button[role="checkbox"].mc-new-tab-shortcut')!;
+      const handle = wrapper.querySelector<HTMLButtonElement>("button.mc-new-tab-move")!;
+      expect(checkbox).toBeTruthy();
+      expect(handle).toBeTruthy();
+      const checkboxStyle = getComputedStyle(checkbox);
+      expect(checkboxStyle.display).toBe("block");
+      expect(checkboxStyle.width).toBe("100%");
+      expect(checkboxStyle.touchAction).toBe("manipulation");
+      expect(getComputedStyle(handle).position).toBe("absolute");
+    }
+
+    // Clicking the card still toggles pin cleanly
+    const diffCard = screen.getByRole("checkbox", { name: "变更" });
+    expect(diffCard.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(diffCard);
+    expect(diffCard.getAttribute("aria-checked")).toBe("true");
+  } finally {
+    style.remove();
+  }
+});
+
+it("FE-NEWTAB-CUSTOMIZE-CARD-BODY-NOT-DRAGGABLE: starts pointer drag from shortcut card body without mis-toggling pin on release", async () => {
+  localStorage.removeItem("minicode.newTab.pins");
+  render(<NewTabPage actions={actions(false)} onSelect={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  fireEvent.click(screen.getByRole("menuitem", { name: "自定义" }));
+
+  const chatCard = screen.getByRole("checkbox", { name: "聊天" });
+  const chatWrapper = chatCard.closest(".mc-new-tab-sortable") as HTMLElement;
+  expect(chatCard.getAttribute("aria-checked")).toBe("true");
+
+  // Drag from card body past 6px activation constraint
+  fireEvent.pointerDown(chatCard, { button: 0, isPrimary: true, pointerId: 1, clientX: 10, clientY: 10 });
+  fireEvent.pointerMove(document, { pointerId: 1, clientX: 60, clientY: 10 });
+  expect(chatWrapper.getAttribute("data-dragging")).toBe("true");
+
+  // Releasing drag + trailing click must NOT toggle pin
+  fireEvent.pointerUp(document, { pointerId: 1, clientX: 60, clientY: 10 });
+  fireEvent.click(chatCard);
+  expect(chatWrapper.getAttribute("data-dragging")).toBeNull();
+  expect(chatCard.getAttribute("aria-checked")).toBe("true");
+
+  // Wait past @dnd-kit PointerSensor 50ms document click-capture cleanup and NewTabPage suppression reset
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 70));
+  });
+
+  // After click suppression clears, an ordinary short click toggles pin cleanly
+  fireEvent.click(chatCard);
+  expect(chatCard.getAttribute("aria-checked")).toBe("false");
+  expect(JSON.parse(localStorage.getItem("minicode.newTab.pins")!).pins).not.toContain("sidechat");
+
+  // Dragging from the dedicated move handle also continues working
+  const termHandle = screen.getByRole("button", { name: "移动 终端" });
+  const termWrapper = termHandle.closest(".mc-new-tab-sortable") as HTMLElement;
+  fireEvent.pointerDown(termHandle, { button: 0, isPrimary: true, pointerId: 2, clientX: 10, clientY: 10 });
+  fireEvent.pointerMove(document, { pointerId: 2, clientX: 60, clientY: 10 });
+  expect(termWrapper.getAttribute("data-dragging")).toBe("true");
+  fireEvent.pointerUp(document, { pointerId: 2, clientX: 60, clientY: 10 });
+  expect(termWrapper.getAttribute("data-dragging")).toBeNull();
+
+  // Wait for @dnd-kit PointerSensor 50ms document capture click-blocker cleanup before next test
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 60));
+  });
+});
+
+it("FE-NEWTAB-RECENT-CLICK-EXPIRY-NOT-REFRESHED: schedules expiration refresh at 7-day click boundaries while preserving manual prefs", () => {
+  vi.useFakeTimers();
+  const base = new Date("2026-11-28T00:00:00.000Z").getTime();
+  vi.setSystemTime(base);
+
+  const tiles = () => Array.from(document.querySelectorAll(".mc-new-tab-grid > button")).map((btn) => btn.textContent);
+
+  // Record a click on "浏览器" at t = 0 and a second click on "文件" at t = +5000ms
+  const seed = render(<NewTabPage actions={actions(false)} onSelect={vi.fn()} />);
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  fireEvent.click(within(screen.getByRole("menu")).getByRole("button", { name: "浏览器" }));
+  vi.setSystemTime(base + 5000);
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  fireEvent.click(within(screen.getByRole("menu")).getByRole("button", { name: "文件" }));
+  expect(JSON.parse(localStorage.getItem("minicode.newTab.clicks")!)).toEqual([
+    { id: "browser", at: base },
+    { id: "files", at: base + 5000 },
+  ]);
+  seed.unmount();
+
+  // Advance to 1000ms before the first 7-day expiry and mount NewTabPage
+  const weekMs = 7 * 24 * 60 * 60 * 1000;
+  vi.setSystemTime(base + weekMs - 1000);
+  const view = render(<NewTabPage actions={actions(false)} onSelect={vi.fn()} />);
+  expect(tiles()[0]).toBe("文件");
+  expect(tiles()[1]).toBe("浏览器");
+
+  // Cross first expiry while remaining mounted: "浏览器" drops back behind defaults; "文件" still ahead until base + weekMs + 5000
+  act(() => {
+    vi.advanceTimersByTime(1000);
+  });
+  expect(tiles()).toEqual(["文件", "聊天", "终端", "浏览器"]);
+
+  // Cross second expiry (+5000ms) while remaining mounted: default order fully restored
+  act(() => {
+    vi.advanceTimersByTime(5000);
+  });
+  expect(tiles()).toEqual(["聊天", "终端", "文件", "浏览器"]);
+
+  // Manual prefs must not be overridden when clicks expire
+  vi.setSystemTime(base);
+  localStorage.setItem("minicode.newTab.clicks", JSON.stringify([{ id: "browser", at: base }]));
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  fireEvent.click(screen.getByRole("button", { name: "取消固定 浏览器" }));
+  expect(tiles()).toEqual(["聊天", "终端", "文件"]);
+  act(() => {
+    vi.advanceTimersByTime(weekMs + 1000);
+  });
+  expect(tiles()).toEqual(["聊天", "终端", "文件"]);
+
+  // Cleanup clears active expiry timers
+  view.unmount();
+  expect(vi.getTimerCount()).toBe(0);
 });
