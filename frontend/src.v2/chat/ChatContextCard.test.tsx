@@ -1164,4 +1164,125 @@ describe("ChatContextCard", () => {
     expect(subagentsHeader().getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("FE-BACKGROUND-DETAIL-STOP-STALE-COMMAND: keeps command B clean and stoppable while A stop is in flight or settles late", async () => {
+    vi.spyOn(desktopRuntime, "isDesktop").mockReturnValue(false);
+    const makeDetail = (id: string, command: string, output: string, status: conversationResources.BackgroundCommandDetail["status"] = "running") => ({
+      command_id: id,
+      command,
+      description: "",
+      cwd: "/project",
+      status,
+      exit_code: status === "cancelled" ? -1 : null,
+      started_at: 10,
+      completed_at: status === "cancelled" ? 12 : null,
+      conversation_id: "conv-active",
+      cleanup_pending: false,
+      cleanup_reason: "",
+      cleanup_error: {},
+      managed: true,
+      output,
+      next_cursor: output.length,
+      has_more: false,
+    });
+
+    const readSpy = vi.spyOn(conversationResources, "fetchBackgroundCommand").mockImplementation(async (_convId, commandId) => {
+      if (commandId === "bg-a") return makeDetail("bg-a", "sleep 60 && echo A", "LOG-A");
+      return makeDetail("bg-b", "sleep 60 && echo B", "LOG-B");
+    });
+
+    const deferredStops = new Map<string, Array<{ resolve: (v: conversationResources.BackgroundCommandDetail) => void; reject: (err: unknown) => void }>>();
+    const stopSpy = vi.spyOn(conversationResources, "stopBackgroundCommand").mockImplementation((_convId, commandId) => (
+      new Promise((resolve, reject) => {
+        const list = deferredStops.get(commandId) ?? [];
+        list.push({ resolve, reject });
+        deferredStops.set(commandId, list);
+      })
+    ));
+
+    useAppStore.setState({
+      conversationId: "conv-active",
+      isConnected: true,
+      rightPanelOpen: true,
+      compactPanel: "right",
+      rightStackTab: "tasks",
+      focusedBackgroundCommand: null,
+      draft: "KEEP-OWNED-DRAFT",
+      conversations: [{ id: "conv-active", title: "Active", createdAt: "", updatedAt: "", archived: false }],
+      backgroundTasks: [
+        { id: "bg-a", command: "cmd A", status: "running", timestamp: 1, conversationId: "conv-active" },
+        { id: "bg-b", command: "cmd B", status: "running", timestamp: 2, conversationId: "conv-active" },
+      ],
+    });
+    useAppStore.getState().setContextCardCollapsed(false);
+
+    render(<><ChatContextCard displayMode="overlay" /><ActivityTab /></>);
+
+    // 1. Click A from summary -> wait for B fetch? no, A fetch -> click Stop A (kept pending)
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：cmd A" }));
+    await waitFor(() => expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-A"));
+    fireEvent.click(screen.getByRole("button", { name: "停止进程" }));
+    expect(stopSpy).toHaveBeenCalledExactlyOnceWith("conv-active", "bg-a");
+    expect((screen.getByRole("button", { name: "正在停止…" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // 2. Click B directly from summary -> B is active, enabled ("停止进程"), no B stop call yet
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：cmd B" }));
+    await waitFor(() => expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-B"));
+    const stopB = screen.getByRole("button", { name: "停止进程" }) as HTMLButtonElement;
+    expect(stopB.disabled).toBe(false);
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Late failure of A does NOT leak error into B; B output & stoppability stay intact
+    await act(async () => {
+      deferredStops.get("bg-a")!.shift()!.reject(new Error("A_STOP_FAILED_OWNED"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-B");
+    expect((screen.getByRole("button", { name: "停止进程" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // 4. Re-open A, start stop again (kept pending), switch to B, settle A as succeeded:
+    //    B must NOT clear to loading state or trigger a cursor=0 refetch
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：cmd A" }));
+    await waitFor(() => expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-A"));
+    fireEvent.click(screen.getByRole("button", { name: "停止进程" }));
+    expect(stopSpy).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：cmd B" }));
+    await waitFor(() => expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-B"));
+    const readCountBeforeLateASuccess = readSpy.mock.calls.filter(([, id]) => id === "bg-b").length;
+
+    await act(async () => {
+      deferredStops.get("bg-a")!.shift()!.resolve(makeDetail("bg-a", "sleep 60 && echo A", "LOG-A", "cancelled"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("正在读取后台进程…")).toBeNull();
+    expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-B");
+    expect(readSpy.mock.calls.filter(([, id]) => id === "bg-b")).toHaveLength(readCountBeforeLateASuccess);
+    expect((screen.getByRole("button", { name: "停止进程" }) as HTMLButtonElement).disabled).toBe(false);
+
+    // 5. Fast A -> B -> A while A stop is still in flight retains stopping state and does not duplicate POST
+    readSpy.mockImplementation(async (_convId, commandId) => (
+      commandId === "bg-a" ? makeDetail("bg-a", "sleep 60 && echo A", "LOG-A") : makeDetail("bg-b", "sleep 60 && echo B", "LOG-B")
+    ));
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：cmd A" }));
+    await waitFor(() => expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-A"));
+    fireEvent.click(screen.getByRole("button", { name: "停止进程" }));
+    expect(stopSpy).toHaveBeenCalledTimes(3);
+
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：cmd B" }));
+    await waitFor(() => expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-B"));
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：cmd A" }));
+    await waitFor(() => expect(screen.getByLabelText("后台进程日志").textContent).toBe("LOG-A"));
+    expect((screen.getByRole("button", { name: "正在停止…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(stopSpy).toHaveBeenCalledTimes(3);
+
+    readSpy.mockResolvedValueOnce(makeDetail("bg-a", "sleep 60 && echo A", "LOG-A", "cancelled"));
+    await act(async () => {
+      deferredStops.get("bg-a")!.shift()!.resolve(makeDetail("bg-a", "sleep 60 && echo A", "LOG-A", "cancelled"));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.getAllByText("已停止").length).toBeGreaterThan(0));
+    expect(useAppStore.getState().draft).toBe("KEEP-OWNED-DRAFT");
+  });
+
 });

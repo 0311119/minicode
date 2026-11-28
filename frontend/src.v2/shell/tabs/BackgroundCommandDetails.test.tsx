@@ -136,4 +136,87 @@ describe('background command details', () => {
     expect((screen.getByRole('button', { name: 'Refresh background command' }) as HTMLButtonElement).disabled).toBe(true)
     expect(read).not.toHaveBeenCalled()
   })
+
+  it('isolates in-flight stop requests across unmount/back, conversation switch, and disconnect without dropping cleanup', async () => {
+    let rejectStopA!: (err: Error) => void
+    let resolveStopConv1!: (value: typeof detail) => void
+    let resolveStopDisconnect!: (value: typeof detail) => void
+    const detailA = { ...detail, command_id: 'cmd-a', command: 'cmd A', output: 'LOG-A', next_cursor: 5, status: 'running' as const, exit_code: null, completed_at: null, has_more: false }
+    const detailB = { ...detail, command_id: 'cmd-b', command: 'cmd B', output: 'LOG-B', next_cursor: 5, status: 'running' as const, exit_code: null, completed_at: null, has_more: false }
+    const detailOther = { ...detail, conversation_id: 'owner-2', command_id: 'cmd-a', command: 'other cmd A', output: 'LOG-OTHER', next_cursor: 9, status: 'running' as const, exit_code: null, completed_at: null, has_more: false }
+
+    read.mockImplementation(async (convId, cmdId) => (
+      convId === 'owner-2' ? detailOther : cmdId === 'cmd-a' ? detailA : detailB
+    ))
+    stop
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectStopA = reject }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStopConv1 = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStopDisconnect = resolve }))
+
+    useAppStore.setState({
+      conversationId: 'owner',
+      draft: 'KEEP-DRAFT-ISOLATION',
+      backgroundTasks: [
+        { id: 'cmd-a', conversationId: 'owner', command: 'cmd A', status: 'running', timestamp: 1 },
+        { id: 'cmd-b', conversationId: 'owner', command: 'cmd B', status: 'running', timestamp: 2 },
+        { id: 'cmd-a', conversationId: 'owner-2', command: 'other cmd A', status: 'running', timestamp: 3 },
+      ],
+    })
+
+    const view = render(<ActivityTab />)
+    fireEvent.click(screen.getByText('cmd A'))
+    await waitFor(() => expect(screen.getByLabelText('后台进程日志').textContent).toBe('LOG-A'))
+    fireEvent.click(screen.getByRole('button', { name: '停止进程' }))
+    expect((screen.getByRole('button', { name: '正在停止…' }) as HTMLButtonElement).disabled).toBe(true)
+
+    // Return to list (unmounts A) and open B -> B stays stoppable, late A rejection stays isolated
+    fireEvent.click(screen.getByRole('button', { name: '返回上下文' }))
+    fireEvent.click(screen.getByText('cmd B'))
+    await waitFor(() => expect(screen.getByLabelText('后台进程日志').textContent).toBe('LOG-B'))
+    expect((screen.getByRole('button', { name: '停止进程' }) as HTMLButtonElement).disabled).toBe(false)
+
+    await act(async () => {
+      rejectStopA(new Error('late unmount failure'))
+      await Promise.resolve()
+    })
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // Switch conversation to owner-2 (same commandId 'cmd-a'!) while owner's cmd-a stop is pending
+    fireEvent.click(screen.getByRole('button', { name: '返回上下文' }))
+    fireEvent.click(screen.getByText('cmd A'))
+    await waitFor(() => expect(screen.getByLabelText('后台进程日志').textContent).toBe('LOG-A'))
+    fireEvent.click(screen.getByRole('button', { name: '停止进程' }))
+
+    act(() => {
+      useAppStore.setState({
+        conversationId: 'owner-2',
+        conversations: [
+          { id: 'owner', title: 'Task', createdAt: '', updatedAt: '', archived: false },
+          { id: 'owner-2', title: 'Task 2', createdAt: '', updatedAt: '', archived: false },
+        ],
+      })
+    })
+    fireEvent.click(await screen.findByText('other cmd A'))
+    await waitFor(() => expect(screen.getByLabelText('后台进程日志').textContent).toBe('LOG-OTHER'))
+    expect((screen.getByRole('button', { name: '停止进程' }) as HTMLButtonElement).disabled).toBe(false)
+
+    await act(async () => {
+      resolveStopConv1({ ...detailA, status: 'cancelled', exit_code: -1 })
+      await Promise.resolve()
+    })
+    expect(screen.getByLabelText('后台进程日志').textContent).toBe('LOG-OTHER')
+
+    // Disconnect ignores late completion while disconnected
+    fireEvent.click(screen.getByRole('button', { name: '停止进程' }))
+    expect((screen.getByRole('button', { name: '正在停止…' }) as HTMLButtonElement).disabled).toBe(true)
+    act(() => useAppStore.setState({ isConnected: false }))
+    expect(screen.getByRole('status').textContent).toBe('连接已中断，恢复后将读取进程实际状态。')
+    await act(async () => {
+      resolveStopDisconnect({ ...detailOther, status: 'cancelled', exit_code: -1 })
+      await Promise.resolve()
+    })
+    expect(screen.getAllByText('运行中').length).toBeGreaterThan(0)
+    expect(useAppStore.getState().draft).toBe('KEEP-DRAFT-ISOLATION')
+    view.unmount()
+  })
 })

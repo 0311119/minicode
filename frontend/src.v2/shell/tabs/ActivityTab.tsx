@@ -143,7 +143,10 @@ export const ActivityTab = () => {
   ])
 
   if (activeBackgroundDetail && activeBackgroundDetail.conversationId === conversationId) {
-    return <BackgroundCommandDetails conversationId={activeBackgroundDetail.conversationId} commandId={activeBackgroundDetail.commandId}
+    return <BackgroundCommandDetails
+      key={`${activeBackgroundDetail.conversationId}:${activeBackgroundDetail.commandId}`}
+      conversationId={activeBackgroundDetail.conversationId}
+      commandId={activeBackgroundDetail.commandId}
       onBack={() => { setBackgroundDetail(null); clearFocusedBackgroundCommand() }} />
   }
 

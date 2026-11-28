@@ -1,19 +1,83 @@
 import { ArrowLeft, RefreshCw, Square } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useI18n } from '../../i18n'
 import { fetchBackgroundCommand, stopBackgroundCommand, type BackgroundCommandDetail } from '../../protocol/conversation-resources'
 import { useAppStore } from '../../stores'
 import { InfoCard, InfoRow, PanelHeader } from '../SidebarShared'
 
+type StopLifecycleEvent =
+  | { type: 'started' }
+  | { type: 'succeeded'; detail: BackgroundCommandDetail }
+  | { type: 'failed'; message: string }
+
+const inFlightStops = new Map<string, Promise<BackgroundCommandDetail>>()
+const stopListeners = new Map<string, Set<(event: StopLifecycleEvent) => void>>()
+
+const commandScopeKey = (conversationId: string, commandId: string) => `${conversationId}\0${commandId}`
+
+const notifyStopListeners = (key: string, event: StopLifecycleEvent) => {
+  const listeners = stopListeners.get(key)
+  if (!listeners) return
+  for (const listener of Array.from(listeners)) {
+    listener(event)
+  }
+}
+
 export const BackgroundCommandDetails = ({ conversationId, commandId, onBack }: { conversationId: string; commandId: string; onBack: () => void }) => {
   const { t, locale } = useI18n()
   const isConnected = useAppStore((state) => state.isConnected)
+  const commandKey = commandScopeKey(conversationId, commandId)
   const [detail, setDetail] = useState<BackgroundCommandDetail | null>(null)
   const [error, setError] = useState('')
-  const [stopping, setStopping] = useState(false)
+  const [stopping, setStopping] = useState(() => inFlightStops.has(commandKey))
   const [refreshVersion, setRefreshVersion] = useState(0)
+  const isConnectedRef = useRef(isConnected)
+  isConnectedRef.current = isConnected
+  const commandKeyRef = useRef(commandKey)
+  commandKeyRef.current = commandKey
+
   useEffect(() => {
-    if (!isConnected) return
+    setDetail(null)
+    setError('')
+    setStopping(inFlightStops.has(commandKey))
+    const handleStopEvent = (event: StopLifecycleEvent) => {
+      if (commandKeyRef.current !== commandKey) return
+      if (!isConnectedRef.current) {
+        if (event.type !== 'started') setStopping(false)
+        return
+      }
+      if (event.type === 'started') {
+        setStopping(true)
+        setError('')
+      } else if (event.type === 'succeeded') {
+        setStopping(false)
+        setDetail((current) => ({ ...event.detail, output: current?.output ?? event.detail.output }))
+        setRefreshVersion((value) => value + 1)
+      } else {
+        setStopping(false)
+        setError(event.message)
+      }
+    }
+    let listeners = stopListeners.get(commandKey)
+    if (!listeners) {
+      listeners = new Set()
+      stopListeners.set(commandKey, listeners)
+    }
+    listeners.add(handleStopEvent)
+    return () => {
+      const current = stopListeners.get(commandKey)
+      if (!current) return
+      current.delete(handleStopEvent)
+      if (current.size === 0) stopListeners.delete(commandKey)
+    }
+  }, [commandKey])
+
+  useEffect(() => {
+    if (!isConnected) {
+      setStopping(false)
+      return
+    }
+    setStopping(inFlightStops.has(commandKey))
     const controller = new AbortController()
     let cursor = 0
     let timer: number | undefined
@@ -31,15 +95,23 @@ export const BackgroundCommandDetails = ({ conversationId, commandId, onBack }: 
     setDetail(null); setError('')
     void read()
     return () => { controller.abort(); window.clearTimeout(timer) }
-  }, [conversationId, commandId, isConnected, refreshVersion])
-  const stop = async () => {
-    setStopping(true); setError('')
-    try {
-      const stopped = await stopBackgroundCommand(conversationId, commandId)
-      setDetail((current) => ({ ...stopped, output: current?.output ?? stopped.output }))
-      setRefreshVersion((value) => value + 1)
-    } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
-    finally { setStopping(false) }
+  }, [conversationId, commandId, commandKey, isConnected, refreshVersion])
+  const stop = () => {
+    if (!isConnectedRef.current || inFlightStops.has(commandKey)) return
+    const targetKey = commandKey
+    const request = stopBackgroundCommand(conversationId, commandId)
+    inFlightStops.set(targetKey, request)
+    notifyStopListeners(targetKey, { type: 'started' })
+    void request.then(
+      (stopped) => {
+        if (inFlightStops.get(targetKey) === request) inFlightStops.delete(targetKey)
+        notifyStopListeners(targetKey, { type: 'succeeded', detail: stopped })
+      },
+      (failure) => {
+        if (inFlightStops.get(targetKey) === request) inFlightStops.delete(targetKey)
+        notifyStopListeners(targetKey, { type: 'failed', message: failure instanceof Error ? failure.message : String(failure) })
+      },
+    )
   }
   const status = detail?.cleanup_pending ? t('清理未完成') : detail ? ({
     running: t('运行中'),
