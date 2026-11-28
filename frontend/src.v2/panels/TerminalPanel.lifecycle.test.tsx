@@ -9,6 +9,7 @@ import { BottomDock } from "../shell/BottomDock";
 import { SidebarRight } from "../shell/SidebarRight";
 import { TerminalPanel, type TerminalPanelHandle } from "./TerminalPanel";
 import { LanguageProvider } from "../i18n";
+import { useKeyboardShortcuts } from "../hooks/useKeyboardShortcuts";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { emptyAppearanceColors, applyAppearanceColors } from "../lib/appearance-colors";
 import { defaultThemePreferences, emptyAppearanceThemes } from "../lib/appearance-themes";
@@ -1432,5 +1433,151 @@ describe("terminal lifecycle", () => {
     expect(useAppStore.getState().draft).toBe("real-pty-draft");
     expect(term.disposed).toBe(false);
     view.unmount();
+  });
+
+  it("FE-TERMINAL-MOD-K-CLEAR-ENTRY-MISSING: routes Mod+K (Cmd+K on macOS, Ctrl+K on Win/Linux) across SidebarRight and BottomDock without opening CommandPalette or writing PTY", async () => {
+    function ShortcutHarness() {
+      useKeyboardShortcuts();
+      return null;
+    }
+
+    try {
+      for (const scenario of [
+        { platform: "darwin", navPlatform: "MacIntel", matchInit: { key: "k", metaKey: true }, nonMatchInit: { key: "k", ctrlKey: true } },
+        { platform: "linux", navPlatform: "Linux x86_64", matchInit: { key: "k", ctrlKey: true }, nonMatchInit: { key: "k", metaKey: true } },
+      ]) {
+        mocks.platform = scenario.platform;
+        vi.spyOn(navigator, "platform", "get").mockReturnValue(scenario.navPlatform);
+        mocks.clearPty.mockReset().mockResolvedValue({ cleared: true, outputCursor: 40 });
+        mocks.write.mockReset();
+        mocks.send.mockReset();
+
+        // 1. SidebarRight host (visible) + hidden TerminalPanel host
+        mocks.instances.length = 0;
+        mocks.list.mockResolvedValue([pty("conv-a", "term-right")]);
+        mocks.snapshot.mockImplementation(async (id: string, owner: string) => pty(owner, id));
+        useAppStore.setState({
+          conversationId: "conv-a",
+          workingDirectory: "C:/conv-a",
+          appMode: "chat",
+          defaultTerminalLocation: "right",
+          dockCollapsed: true,
+          rightPanelOpen: true,
+          rightStackTab: "terminal",
+          rightStackTabLocked: true,
+          commandPaletteOpen: false,
+          settingsOpen: false,
+          modelsOpen: false,
+          quickOpenVisible: false,
+          shortcutsHelpOpen: false,
+          liveArtifactsOpen: false,
+          agentEditorOpen: false,
+          activeTerminalSessionId: "term-right",
+          terminalSessions: [],
+          draft: `keep-terminal-draft-${scenario.platform}`,
+        });
+
+        const rightView = render(
+          <>
+            <ShortcutHarness />
+            <SidebarRight />
+            <div data-testid="hidden-terminal-host">
+              <TerminalPanel visible={false} panelId="hidden-term" tabIdPrefix="hidden-tab" />
+            </div>
+            <button type="button" aria-label="Outside chat button">Outside</button>
+          </>,
+        );
+
+        await waitFor(() => expect(
+          mocks.instances.some(item => item.host?.dataset.terminalSession === "term-right" && item.keyHandler && item.host.querySelector("pre")),
+        ).toBe(true));
+        const rightTerm = mocks.instances.find(item => item.host?.dataset.terminalSession === "term-right")!;
+        const rightPre = rightTerm.host!.querySelector("pre") as HTMLElement;
+        expect((rightTerm.host!.closest(".mc-terminal-panel") as HTMLElement).dataset.terminalVisible).toBe("true");
+        const hiddenHostEl = screen.getByTestId("hidden-terminal-host").querySelector(".mc-terminal-panel") as HTMLElement;
+        expect(hiddenHostEl.dataset.terminalVisible).toBe("false");
+
+        // Mismatched platform modifier does NOT clear terminal (Cmd+K on Linux, Ctrl+K on macOS).
+        rightPre.focus();
+        const nonMatch = terminalKey(rightTerm, scenario.nonMatchInit);
+        expect(nonMatch.result).toBe(true);
+        expect(mocks.clearPty).not.toHaveBeenCalled();
+
+        // Matching Mod+K via xterm key handler clears focused visible SidebarRight terminal, prevents default & writes 0 bytes to PTY.
+        const firstClear = terminalKey(rightTerm, scenario.matchInit);
+        expect(firstClear.result).toBe(false);
+        expect(firstClear.event.defaultPrevented).toBe(true);
+        await waitFor(() => expect(mocks.clearPty).toHaveBeenCalledExactlyOnceWith("term-right", "conv-a"));
+        expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+        expect(mocks.write).not.toHaveBeenCalled();
+
+        // Keydown reaching window ShortcutHarness (e.g. canvas/tab focus inside visible panel) also clears without CommandPalette.
+        rightPre.focus();
+        fireEvent.keyDown(rightPre, { ...scenario.matchInit, bubbles: true, cancelable: true });
+        await waitFor(() => expect(mocks.clearPty).toHaveBeenCalledTimes(2));
+        expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+
+        // Rebinding CommandPalette off Mod+K still lets Mod+K clear focused terminal.
+        act(() => useAppStore.getState().setShortcutBinding("commandPalette", "Mod+Shift+K"));
+        fireEvent.keyDown(rightPre, { ...scenario.matchInit, bubbles: true, cancelable: true });
+        await waitFor(() => expect(mocks.clearPty).toHaveBeenCalledTimes(3));
+        expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+
+        // Hidden terminal host ignores clear even if an inner tab holds focus.
+        act(() => useAppStore.getState().setShortcutBinding("commandPalette", "Mod+K"));
+        const hiddenTab = hiddenHostEl.querySelector('[role="tab"]') as HTMLElement;
+        hiddenTab.focus();
+        fireEvent.keyDown(hiddenTab, { ...scenario.matchInit, bubbles: true, cancelable: true });
+        expect(mocks.clearPty).toHaveBeenCalledTimes(3);
+
+        // Outside terminal focus opens CommandPalette with default binding without clearing PTY.
+        act(() => useAppStore.setState({ commandPaletteOpen: false }));
+        const outsideBtn = screen.getByRole("button", { name: "Outside chat button" });
+        outsideBtn.focus();
+        fireEvent.keyDown(outsideBtn, { ...scenario.matchInit, bubbles: true, cancelable: true });
+        expect(mocks.clearPty).toHaveBeenCalledTimes(3);
+        expect(useAppStore.getState().commandPaletteOpen).toBe(true);
+
+        rightView.unmount();
+
+        // 2. BottomDock host (visible) also routes Mod+K cleanly to clear-active-terminal without CommandPalette.
+        mocks.instances.length = 0;
+        mocks.list.mockResolvedValue([pty("conv-a", "term-bottom")]);
+        useAppStore.setState({
+          defaultTerminalLocation: "bottom",
+          dockCollapsed: false,
+          activeBottomTab: "terminal",
+          rightPanelOpen: false,
+          commandPaletteOpen: false,
+          activeTerminalSessionId: "term-bottom",
+          terminalSessions: [],
+        });
+
+        const bottomView = render(
+          <>
+            <ShortcutHarness />
+            <BottomDock />
+          </>,
+        );
+        await waitFor(() => expect(
+          mocks.instances.some(item => item.host?.dataset.terminalSession === "term-bottom" && item.keyHandler && item.host.querySelector("pre")),
+        ).toBe(true));
+        const bottomTerm = mocks.instances.find(item => item.host?.dataset.terminalSession === "term-bottom")!;
+        const bottomPre = bottomTerm.host!.querySelector("pre") as HTMLElement;
+        bottomPre.focus();
+        const bottomClear = terminalKey(bottomTerm, scenario.matchInit);
+        expect(bottomClear.result).toBe(false);
+        expect(bottomClear.event.defaultPrevented).toBe(true);
+        await waitFor(() => expect(mocks.clearPty).toHaveBeenLastCalledWith("term-bottom", "conv-a"));
+        expect(mocks.clearPty).toHaveBeenCalledTimes(4);
+        expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+        expect(mocks.write).not.toHaveBeenCalled();
+        expect(useAppStore.getState().conversationId).toBe("conv-a");
+        expect(useAppStore.getState().draft).toBe(`keep-terminal-draft-${scenario.platform}`);
+        bottomView.unmount();
+      }
+    } finally {
+      mocks.platform = "darwin";
+    }
   });
 });

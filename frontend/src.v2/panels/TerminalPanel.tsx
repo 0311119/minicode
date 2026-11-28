@@ -15,6 +15,7 @@ import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult
 import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../protocol/official-agents";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
+import { isTerminalClearShortcut } from "../lib/shortcut-context";
 import "./TerminalPanel.css";
 
 type XtermLike = {
@@ -194,6 +195,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const activeRef = useRef<string | null>(null);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const clearActiveTerminalRef = useRef<() => Promise<void>>(async () => {});
   const terminalViewsRef = useRef(new Map<string, TerminalView>());
   const terminalModulesRef = useRef<{ Terminal: typeof import("@xterm/xterm").Terminal; FitAddon: typeof import("@xterm/addon-fit").FitAddon } | null>(null);
   const outputBufferRef = useRef<Record<string, string>>({});
@@ -1040,6 +1042,14 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       const pasteOnCtrlV = desktopPlatform !== null ? desktopPlatform === "win32" : navigator.platform.startsWith("Win");
       term.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
         if (event.type !== "keydown") return true;
+        if (isTerminalClearShortcut(event, isMacOS)) {
+          if (visibleRef.current && panelRef.current?.contains(document.activeElement)) {
+            event.preventDefault(); event.stopPropagation();
+            void clearActiveTerminalRef.current();
+            return false;
+          }
+          return true;
+        }
         const commandKey = event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
         if (commandKey && event.key === "t") {
           event.preventDefault(); event.stopPropagation(); void createSession(); return false;
@@ -1332,6 +1342,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       }
     }
   };
+  clearActiveTerminalRef.current = clearActiveTerminal;
 
   const closeSession = async (id: string): Promise<boolean> => {
     const state = useAppStore.getState();
@@ -1382,7 +1393,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       onClose={() => void closeSession(session.id)} />;
   };
 
-  return <div ref={panelRef} className="mc-terminal-panel"
+  return <div ref={panelRef} className="mc-terminal-panel" data-terminal-visible={visible ? "true" : "false"}
     onMouseDown={event => { if (containerRef.current?.contains(event.target as Node)) termRef.current?.focus?.(); }}
     onContextMenu={event => {
       if (termRef.current?.hasSelection?.()) { event.preventDefault(); void copyTerminalSelection(); }

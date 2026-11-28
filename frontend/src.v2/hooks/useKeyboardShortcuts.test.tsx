@@ -374,4 +374,61 @@ describe("useKeyboardShortcuts modal routing", () => {
     window.dispatchEvent(new KeyboardEvent("keydown", { key: "K", ctrlKey: true, shiftKey: true, bubbles: true }));
     expect(useAppStore.getState().commandPaletteOpen).toBe(true);
   });
+
+  it("dispatches clear-active-terminal instead of CommandPalette when a visible terminal is focused", () => {
+    const clearSpy = vi.fn();
+    window.addEventListener("clear-active-terminal", clearSpy);
+    try {
+      vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+      useAppStore.setState({
+        commandPaletteOpen: false,
+        settingsOpen: false,
+        modelsOpen: false,
+        shortcutsHelpOpen: false,
+        quickOpenVisible: false,
+        skillsMarketplaceOpen: false,
+        liveArtifactsOpen: false,
+        agentEditorOpen: false,
+      });
+      const view = render(
+        <>
+          <ShortcutHarness />
+          <div className="mc-terminal-panel" data-terminal-visible="true">
+            <div className="xterm" tabIndex={0} data-testid="visible-term" />
+          </div>
+          <div className="mc-terminal-panel" data-terminal-visible="false">
+            <div className="xterm" tabIndex={0} data-testid="hidden-term" />
+          </div>
+          <button type="button" data-testid="outside-btn">Outside</button>
+        </>,
+      );
+
+      const visibleTerm = screen.getByTestId("visible-term");
+      visibleTerm.focus();
+      fireEvent.keyDown(visibleTerm, { key: "k", ctrlKey: true });
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+
+      // Invisible terminal host does not intercept Mod+K as terminal clear.
+      const hiddenTerm = screen.getByTestId("hidden-term");
+      hiddenTerm.focus();
+      fireEvent.keyDown(hiddenTerm, { key: "k", ctrlKey: true });
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().commandPaletteOpen).toBe(true);
+
+      // Re-close commandPalette and verify desktop native-menu interception is bypassed when terminal focused.
+      useAppStore.setState({ commandPaletteOpen: false });
+      const executeMenu = vi.fn();
+      window.__MINICODE_RUNTIME__ = { desktop: { menu: { execute: executeMenu }, platformInfo: { platform: "darwin" } } } as never;
+      visibleTerm.focus();
+      fireEvent.keyDown(visibleTerm, { key: "k", metaKey: true });
+      expect(clearSpy).toHaveBeenCalledTimes(2);
+      expect(executeMenu).not.toHaveBeenCalled();
+
+      view.unmount();
+    } finally {
+      window.removeEventListener("clear-active-terminal", clearSpy);
+      window.__MINICODE_RUNTIME__ = undefined;
+    }
+  });
 });

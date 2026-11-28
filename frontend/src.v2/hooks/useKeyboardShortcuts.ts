@@ -12,7 +12,7 @@ import { numberedShortcut } from "../lib/shortcut-navigation";
 import { SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import { queueHistoryShortcutIsStandard, routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { canExecuteThreadAction, captureThreadActionOwner, executeThreadAction, THREAD_ACTION_IDS, type ThreadActionId } from "../lib/thread-actions";
-import { isModalTarget, isTopLevelModalOpen, shortcutBindingAllowedInContext } from "../lib/shortcut-context";
+import { isModalTarget, isTerminalClearShortcut, isTopLevelModalOpen, isVisibleTerminalFocused, shortcutBindingAllowedInContext } from "../lib/shortcut-context";
 import { cancelPendingCodeCopy } from "../chat/copyLastCodeBlock";
 import { focusBrowserAddressBar } from "../chat/openWebInBrowser";
 import { currentNewConversationOptions } from "../lib/new-conversation";
@@ -69,6 +69,11 @@ export const useKeyboardShortcuts = () => {
       }
       // Frameless renderer input uses the same owned command as a native menu click.
       const modalOpen = isTopLevelModalOpen(s);
+      if (!completedAction && !modalOpen && !isModalTarget(e.target) && isVisibleTerminalFocused(e.target) && isTerminalClearShortcut(e)) {
+        e.preventDefault(); e.stopPropagation();
+        window.dispatchEvent(new Event("clear-active-terminal"));
+        return;
+      }
       const threadAction = THREAD_ACTION_IDS.find(match);
       const nativeAction = NATIVE_MENU_SHORTCUT_ACTIONS.find(match);
       if (window.__MINICODE_RUNTIME__?.desktop?.menu && nativeAction) {

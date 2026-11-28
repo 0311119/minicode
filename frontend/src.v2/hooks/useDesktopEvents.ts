@@ -14,7 +14,7 @@ import { pushToast } from "../overlays/ToastContainer";
 import { routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { installDesktopVoiceControl } from "../desktop/voice-control";
 import { captureThreadActionOwner, executeThreadAction, THREAD_ACTION_EVENTS, THREAD_ACTION_IDS } from "../lib/thread-actions";
-import { isModalTarget, isTopLevelModalOpen } from "../lib/shortcut-context";
+import { bindingMatchesTerminalClear, isModalTarget, isTopLevelModalOpen, isVisibleTerminalFocused } from "../lib/shortcut-context";
 import { browserOwnerId, readBrowserWorkbench, saveBrowserWorkbenchLayout } from "../stores/browser-workbench";
 import { automaticReadHolds, setThreadReadState } from "../chat/threadReadState";
 import { commandResultSucceeded } from "../protocol/ws-outbox";
@@ -174,6 +174,15 @@ export const useDesktopEvents = () => {
     };
     const openCommandMenu = () => {
       const store = useAppStore.getState();
+      if (
+        !isTopLevelModalOpen(store)
+        && !isModalTarget(document.activeElement)
+        && isVisibleTerminalFocused()
+        && store.shortcutBindings.commandPalette.some(binding => bindingMatchesTerminalClear(binding))
+      ) {
+        window.dispatchEvent(new Event("clear-active-terminal"));
+        return;
+      }
       if (!store.commandPaletteOpen) store.toggleCommandPalette();
     };
     const findInActivePane = (action: "find" | "find-next" | "find-previous") => {

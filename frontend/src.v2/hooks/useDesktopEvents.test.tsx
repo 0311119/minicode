@@ -685,4 +685,45 @@ describe("useDesktopEvents open actions", () => {
     expect(replay).toEqual([]);
     stopReplay(); unsubscribe();
   });
+
+  it("routes desktop open-command-menu to clear-active-terminal only when a visible terminal is focused and CommandPalette uses Mod+K", () => {
+    const clearSpy = vi.fn();
+    window.addEventListener("clear-active-terminal", clearSpy);
+    try {
+      const view = render(
+        <>
+          <Harness />
+          <div className="mc-terminal-panel" data-terminal-visible="true">
+            <div className="xterm" tabIndex={0} data-testid="desktop-visible-term" />
+          </div>
+          <button type="button" data-testid="desktop-outside">Outside</button>
+        </>,
+      );
+
+      const term = view.getByTestId("desktop-visible-term");
+      act(() => term.focus());
+      fireEvent(window, new Event("open-command-menu"));
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().commandPaletteOpen).toBe(false);
+
+      // When CommandPalette is rebound away from Mod+K, open-command-menu opens the command palette normally.
+      act(() => useAppStore.getState().setShortcutBinding("commandPalette", "Mod+Shift+K"));
+      fireEvent(window, new Event("open-command-menu"));
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().commandPaletteOpen).toBe(true);
+
+      // When focus leaves the terminal, default open-command-menu opens the command palette.
+      act(() => {
+        useAppStore.setState({ commandPaletteOpen: false, shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
+        view.getByTestId("desktop-outside").focus();
+      });
+      fireEvent(window, new Event("open-command-menu"));
+      expect(clearSpy).toHaveBeenCalledTimes(1);
+      expect(useAppStore.getState().commandPaletteOpen).toBe(true);
+
+      view.unmount();
+    } finally {
+      window.removeEventListener("clear-active-terminal", clearSpy);
+    }
+  });
 });

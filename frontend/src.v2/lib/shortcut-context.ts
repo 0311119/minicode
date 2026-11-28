@@ -27,3 +27,53 @@ export const isTopLevelModalOpen = (state: AppStore): boolean =>
   state.commandPaletteOpen || state.quickOpenVisible || state.settingsOpen || state.modelsOpen
   || state.shortcutsHelpOpen || state.liveArtifactsOpen
   || (state.agentEditorOpen && capabilityFeatureEnabled(state.runtimeCapabilities, "agent_editor", true));
+
+export const isMacShortcutPlatform = (): boolean => {
+  const runtimePlatform = typeof window !== "undefined"
+    ? (window as { __MINICODE_RUNTIME__?: { desktop?: { platformInfo?: { platform?: string } } } }).__MINICODE_RUNTIME__?.desktop?.platformInfo?.platform
+    : undefined;
+  if (typeof runtimePlatform === "string" && runtimePlatform.length > 0) {
+    return runtimePlatform === "darwin";
+  }
+  return typeof navigator !== "undefined" && /Mac|iPod|iPhone|iPad/i.test(navigator.platform || "");
+};
+
+export const isTerminalClearShortcut = (
+  event: KeyboardEvent,
+  isMacOS: boolean = isMacShortcutPlatform(),
+): boolean => {
+  if (event.key.toLowerCase() !== "k" || event.altKey || event.shiftKey) return false;
+  return isMacOS ? (event.metaKey && !event.ctrlKey) : (event.ctrlKey && !event.metaKey);
+};
+
+export const isVisibleTerminalFocused = (target?: EventTarget | null): boolean => {
+  const activeElement = typeof document !== "undefined" && document.activeElement instanceof Element
+    ? document.activeElement
+    : null;
+  const element = target instanceof Element ? target : activeElement;
+  if (!element || isModalTarget(element)) return false;
+  const panel = element.closest<HTMLElement>('.mc-terminal-panel[data-terminal-visible="true"]');
+  if (!panel || (activeElement !== null && !panel.contains(activeElement))) return false;
+  let current: HTMLElement | null = element instanceof HTMLElement ? element : panel;
+  while (current) {
+    if (current.hasAttribute("hidden") || current.getAttribute("aria-hidden") === "true") return false;
+    current = current.parentElement;
+  }
+  return true;
+};
+
+export const bindingMatchesTerminalClear = (
+  binding: string,
+  isMacOS: boolean = isMacShortcutPlatform(),
+): boolean => {
+  const chords = shortcutChords(binding);
+  if (chords.length !== 1) return false;
+  const tokens = chords[0].split("+").map(token => token.trim().toLowerCase()).filter(Boolean);
+  if (tokens.length !== 2 || !tokens.includes("k")) return false;
+  const modToken = tokens.find(token => token !== "k");
+  if (!modToken) return false;
+  if (modToken === "mod") return true;
+  return isMacOS
+    ? (modToken === "cmd" || modToken === "command" || modToken === "meta" || modToken === "super")
+    : (modToken === "ctrl" || modToken === "control");
+};
