@@ -65,6 +65,7 @@ export const openSettings = (tab?: Tab, options?: OpenSettingsOptions) => {
 export const openRightPanelFromSettings = (tab: RightStackTab) => {
   const state = useAppStore.getState();
   if (state.modelsOpen) useAppStore.setState({ modelsOpen: false });
+  useAppStore.setState({ settingsReturnPlugins: null });
   if (isCompactWorkbenchViewport()) {
     if (state.rightPanelOpen) state.toggleRightPanel();
     if (useAppStore.getState().settingsOpen) useAppStore.getState().toggleSettings();

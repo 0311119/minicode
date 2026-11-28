@@ -309,6 +309,7 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     setChatMenu(null);
     const state = useAppStore.getState();
     state.requestConversationSwitch(conversationId);
+    useAppStore.setState({ settingsReturnPlugins: null });
     state.toggleSettings();
   };
 

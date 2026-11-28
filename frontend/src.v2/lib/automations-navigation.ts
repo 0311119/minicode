@@ -9,9 +9,7 @@ export const openAutomations = () => {
   settingsIntent = null;
   pageState = { ...pageState, open: true, navigationId: pageState.navigationId + 1 };
   listeners.forEach(listener => listener());
-  const state = useAppStore.getState();
-  if (state.settingsOpen) state.toggleSettings();
-  useAppStore.setState({ modelsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null, projectsOpen: false });
+  useAppStore.setState({ settingsOpen: false, settingsReturnPlugins: null, modelsOpen: false, skillsMarketplaceOpen: false, skillsMarketplaceReturnTarget: "app", skillsMarketplaceReturnSettingsTab: null, projectsOpen: false });
 };
 
 export const closeAutomations = () => {

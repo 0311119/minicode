@@ -11,6 +11,7 @@ import { ModelsAccountsPage } from "./ModelsAccountsPage";
 vi.mock("./OfficialAgentsSettings", () => ({ OfficialAgentsSettings: () => <div>Official agent settings</div> }));
 const SettingsCenter = (props: Parameters<typeof SettingsCenterComponent>[0]) => <><SettingsCenterComponent {...props} /><ModelsAccountsPage /></>;
 import { SidebarLeft } from "../shell/SidebarLeft";
+import { NavigationRail } from "../shell/NavigationRail";
 import { loadInitialLayout } from "../stores/shared-helpers";
 import type { EmbeddedBrowserSettingsPatch } from "../desktop/runtime";
 import { browserUseSettings, embeddedBrowserSettings } from "../../test/browser-settings";
@@ -18,7 +19,7 @@ import { SkillsMarketplace } from "./SkillsMarketplace";
 import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 import { openSettings } from "../lib/settings-navigation";
-import { navigatePageHistory, usePageHistory } from "../lib/page-navigation";
+import { navigatePageHistory, usePageHistory, visitNavigationRoot } from "../lib/page-navigation";
 import { useSettingsHostStore } from "../hooks/useSettingsHost";
 import { LanguageProvider } from "../i18n";
 import type { ComputerUseSettingsSnapshot } from "../protocol/computer-use-settings";
@@ -2994,10 +2995,11 @@ describe("SettingsCenter reasoning effort visibility", () => {
     const { readFileSync } = await import("node:fs");
     const { resolve } = await import("node:path");
     const css = readFileSync(resolve(process.cwd(), "src.v2/overlays/SettingsCenter.css"), "utf8");
+    const sharedCss = readFileSync(resolve(process.cwd(), "src.v2/styles/shared-controls.css"), "utf8");
 
     expect(css).toMatch(/\.settings-search input\s*\{[^}]*box-shadow:\s*none;[^}]*font-size:\s*var\(--text-base\);[^}]*font-weight:\s*var\(--font-ui-weight\);/s);
     expect(css).toMatch(/\.settings-search-result\[data-highlighted\]\s*\{\s*background:\s*var\(--codex-background-secondary-soft-alpha\)\s*!important;/);
-    expect(css).toMatch(/\.settings-toggle > span\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;[^}]*background:\s*white;/s);
+    expect(sharedCss).toMatch(/\.settings-toggle > span\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;[^}]*background:\s*white;/s);
     expect(css).toMatch(/:root:has\(\.settings-workspace \.settings-select\[data-open="true"\]\)\s*\.mc-select-popover\[data-settings-select="true"\]\s*\{[^}]*color-mix\(in oklab,\s*var\(--menu-surface\) 90%,\s*transparent\)[^}]*backdrop-filter:\s*blur\(8px\);/s);
 
     render(<SettingsCenter />);
@@ -3984,5 +3986,179 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
       else delete (globalThis as { CSS?: unknown }).CSS;
       if (matchMediaDesc) Object.defineProperty(window, "matchMedia", matchMediaDesc);
     }
+  });
+});
+
+describe("FE-SETTINGS-CLOSE-LOSES-PLUGIN-RETURN-PAGE: closing settings restores plugin origin and plugins root history", () => {
+  beforeEach(() => {
+    cleanup();
+    desktopModeMock.mockReturnValue(true);
+    pluginsFeature.enabled = true;
+    computerUseFixture.data = null;
+    appshotsNative.api = null;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://test.local");
+      if (url.pathname === "/api/plugins") return Response.json({ plugins: [] });
+      if (url.pathname === "/api/plugins/marketplaces") return Response.json({ marketplaces: [] });
+      if (url.pathname === "/api/settings/computer-use") return Response.json(null);
+      if (url.pathname === "/api/settings/agent-config") return Response.json(defaultAgentConfigSnapshot);
+      if (url.pathname === "/api/settings/import/detect") return Response.json({ detection_id: "empty", items: [], issues: [] });
+      if (url.pathname === "/api/settings/import") return Response.json({ providers: [], history: [], sync: { enabled: false, item_types: [] }, connected_provider_ids: [], item_types: [], running_import: null });
+      if (url.pathname === "/api/settings/code-navigation") return Response.json({ host_id: "local", enabled: true, projects: [], languages: [], servers: [] });
+      throw new Error(`Unexpected fetch: ${url.pathname}`);
+    }));
+    useSettingsHostStore.setState({ selectedHostId: "local", hosts: [{ id: "local", displayName: "Local", kind: "local" }], error: "" });
+    useAppStore.setState({
+      conversationId: "chat-owner-plugin-return",
+      pendingConversationSwitchId: null,
+      draft: "Keep unsent chat draft",
+      settingsOpen: false,
+      settingsTab: "general",
+      settingsReturnPlugins: null,
+      modelsOpen: false,
+      projectsOpen: false,
+      skillsMarketplaceOpen: false,
+      skillsMarketplaceTab: "plugins",
+      skillsMarketplaceSelectedPluginId: null,
+      skillsMarketplaceSelectedCategoryId: null,
+      skillsMarketplaceReturnTarget: "app",
+      skillsMarketplaceReturnSettingsTab: null,
+      pageNavigation: { activeRoot: "home", roots: {}, areas: {}, pending: null },
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    useAppStore.setState({
+      settingsOpen: false,
+      settingsReturnPlugins: null,
+      skillsMarketplaceOpen: false,
+      projectsOpen: false,
+    });
+  });
+
+  it("restores the plugins catalog on Escape after entering General from profile menu and returns cleanly from Projects", async () => {
+    render(<>
+      <SettingsPageHistoryBridge />
+      <NavigationRail />
+      <SettingsCenter />
+    </>);
+
+    act(() => visitNavigationRoot("plugins"));
+    act(() => useAppStore.setState({
+      skillsMarketplaceSelectedPluginId: "featured-plugin",
+      skillsMarketplaceSelectedCategoryId: "productivity",
+    }));
+
+    expect(useAppStore.getState()).toMatchObject({
+      skillsMarketplaceOpen: true,
+      skillsMarketplaceTab: "plugins",
+      conversationId: "chat-owner-plugin-return",
+    });
+
+    // Open profile menu -> Settings (goes to General tab)
+    fireEvent.click(screen.getByRole("button", { name: "打开个人资料菜单" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^设置/ }));
+
+    expect(useAppStore.getState()).toMatchObject({
+      settingsOpen: true,
+      settingsTab: "general",
+      skillsMarketplaceOpen: false,
+    });
+    expect(useAppStore.getState().settingsReturnPlugins).toEqual({
+      tab: "plugins",
+      pluginId: "featured-plugin",
+      categoryId: "productivity",
+      returnTarget: "app",
+      returnSettingsTab: null,
+    });
+
+    // Guard check: Escape in Settings search clears query first without closing settings
+    const searchInput = screen.getByRole("searchbox", { name: "搜索设置" }) as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: "通知" } });
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(searchInput.value).toBe("");
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+
+    // Second Escape closes settings via SettingsCenter and restores plugins catalog (not underlying chat)
+    fireEvent.keyDown(screen.getByRole("main", { name: "设置" }), { key: "Escape" });
+
+    const afterClose = useAppStore.getState();
+    expect(afterClose.settingsOpen).toBe(false);
+    expect(afterClose.settingsReturnPlugins).toBeNull();
+    expect(afterClose.skillsMarketplaceOpen).toBe(true);
+    expect(afterClose.skillsMarketplaceTab).toBe("plugins");
+    expect(afterClose.skillsMarketplaceSelectedPluginId).toBe("featured-plugin");
+    expect(afterClose.skillsMarketplaceSelectedCategoryId).toBe("productivity");
+    expect(afterClose.conversationId).toBe("chat-owner-plugin-return");
+    expect(afterClose.draft).toBe("Keep unsent chat draft");
+
+    const pluginsHistory = afterClose.pageNavigation.roots.plugins;
+    expect(afterClose.pageNavigation.activeRoot).toBe("plugins");
+    expect(pluginsHistory?.entries[pluginsHistory.index]).toMatchObject({
+      kind: "plugins",
+      tab: "plugins",
+      plugin: "featured-plugin",
+      category: "productivity",
+    });
+    expect(pluginsHistory?.entries.some(entry => entry.kind === "conversation")).toBe(false);
+
+    // Navigate away to Projects and back to Plugins with a single rail click
+    act(() => visitNavigationRoot("projects"));
+    expect(useAppStore.getState()).toMatchObject({ projectsOpen: true, skillsMarketplaceOpen: false });
+    fireEvent.click(within(screen.getByRole("navigation", { name: "应用导航" })).getByRole("button", { name: "插件" }));
+
+    const backToPlugins = useAppStore.getState();
+    expect(backToPlugins.projectsOpen).toBe(false);
+    expect(backToPlugins.skillsMarketplaceOpen).toBe(true);
+    expect(backToPlugins.skillsMarketplaceTab).toBe("plugins");
+    expect(backToPlugins.skillsMarketplaceSelectedPluginId).toBe("featured-plugin");
+    expect(backToPlugins.conversationId).toBe("chat-owner-plugin-return");
+    expect(backToPlugins.draft).toBe("Keep unsent chat draft");
+
+    // History forward/back between plugins and settings still works cleanly
+    act(() => navigatePageHistory(1));
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "general" });
+    act(() => navigatePageHistory(-1));
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, skillsMarketplaceOpen: true });
+  });
+
+  it("restores skills tab origin on toggleSettings close, while Home rail click from Settings navigates home instead of plugins", () => {
+    render(<>
+      <SettingsPageHistoryBridge />
+      <NavigationRail />
+      <SettingsCenter />
+    </>);
+
+    act(() => visitNavigationRoot("plugins"));
+    act(() => useAppStore.setState({ skillsMarketplaceTab: "skills" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "打开个人资料菜单" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^设置/ }));
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, skillsMarketplaceOpen: false });
+
+    act(() => useAppStore.getState().toggleSettings());
+    expect(useAppStore.getState()).toMatchObject({
+      settingsOpen: false,
+      settingsReturnPlugins: null,
+      skillsMarketplaceOpen: true,
+      skillsMarketplaceTab: "skills",
+    });
+
+    // Re-enter Settings from plugins, then click Home on rail -> goes to Home, clears settingsReturnPlugins
+    fireEvent.click(screen.getByRole("button", { name: "打开个人资料菜单" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: /^设置/ }));
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+
+    fireEvent.click(within(screen.getByRole("navigation", { name: "应用导航" })).getByRole("button", { name: "首页" }));
+    expect(useAppStore.getState()).toMatchObject({
+      settingsOpen: false,
+      settingsReturnPlugins: null,
+      skillsMarketplaceOpen: false,
+      conversationId: "chat-owner-plugin-return",
+      draft: "Keep unsent chat draft",
+    });
   });
 });

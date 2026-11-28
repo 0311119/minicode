@@ -551,6 +551,13 @@ export interface UISlice {
   skillsMarketplaceSelectedCategoryId: string | null;
   skillsMarketplaceReturnTarget: "app" | "settings";
   skillsMarketplaceReturnSettingsTab: SettingsTab | null;
+  settingsReturnPlugins: {
+    tab: "plugins" | "skills";
+    pluginId: string | null;
+    categoryId: string | null;
+    returnTarget: "app" | "settings";
+    returnSettingsTab: SettingsTab | null;
+  } | null;
   liveArtifactsOpen: boolean;
   agentEditorOpen: boolean;
   setThemeMode: (m: ThemeMode) => void;

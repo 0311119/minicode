@@ -71,6 +71,7 @@ import { visitNavigationRoot } from "../lib/page-navigation";
 const CLOSED_OVERLAYS = {
   commandPaletteOpen: false,
   settingsOpen: false,
+  settingsReturnPlugins: null,
   modelsOpen: false,
   shortcutsHelpOpen: false,
   skillsMarketplaceOpen: false,
@@ -428,6 +429,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   skillsMarketplaceSelectedCategoryId: null,
   skillsMarketplaceReturnTarget: "app",
   skillsMarketplaceReturnSettingsTab: null,
+  settingsReturnPlugins: null,
   liveArtifactsOpen: false,
   agentEditorOpen: false,
   toggleAgentEditor: () =>
@@ -648,12 +650,35 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   toggleSettings: () =>
     set((s) => {
       if (s.settingsOpen) {
-        return { settingsOpen: false };
+        if (s.settingsReturnPlugins) {
+          const restored = s.settingsReturnPlugins;
+          return {
+            settingsOpen: false,
+            settingsReturnPlugins: null,
+            skillsMarketplaceOpen: true,
+            skillsMarketplaceTab: restored.tab,
+            skillsMarketplaceSelectedPluginId: restored.pluginId,
+            skillsMarketplaceSelectedCategoryId: restored.categoryId,
+            skillsMarketplaceReturnTarget: restored.returnTarget,
+            skillsMarketplaceReturnSettingsTab: restored.returnSettingsTab,
+          };
+        }
+        return { settingsOpen: false, settingsReturnPlugins: null };
       }
+      const settingsReturnPlugins = s.skillsMarketplaceOpen
+        ? {
+            tab: s.skillsMarketplaceTab,
+            pluginId: s.skillsMarketplaceSelectedPluginId,
+            categoryId: s.skillsMarketplaceSelectedCategoryId,
+            returnTarget: s.skillsMarketplaceReturnTarget,
+            returnSettingsTab: s.skillsMarketplaceReturnSettingsTab,
+          }
+        : null;
       // Close all other modals when opening settings
       return {
         ...CLOSED_OVERLAYS,
         settingsOpen: true,
+        settingsReturnPlugins,
       };
     }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),

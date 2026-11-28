@@ -54,6 +54,7 @@ function applyPage(target: PageTarget): PageTarget {
   else closeAutomations();
   useAppStore.setState({
     settingsOpen: target.kind === "settings",
+    settingsReturnPlugins: null,
     modelsOpen: target.kind === "models",
     ...(target.kind === "models" ? { commandPaletteOpen: false, quickOpenVisible: false, shortcutsHelpOpen: false,
       liveArtifactsOpen: false, agentEditorOpen: false } : {}),
@@ -161,6 +162,15 @@ export function usePageHistory() {
     const history = current.roots[root] ?? { entries: [], index: -1 };
     const previous = history.entries[history.index];
     if (previous && key(previous) === key(page)) return;
+    if (previous?.kind === "settings" && page.kind !== "settings") {
+      let priorIndex = history.index - 1;
+      while (priorIndex >= 0 && history.entries[priorIndex].kind === "settings") priorIndex--;
+      if (priorIndex >= 0 && key(history.entries[priorIndex]) === key(page)) {
+        useAppStore.setState({ pageNavigation: { activeRoot: root, pending: null, areas: visitedAreas(current, page),
+          roots: { ...current.roots, [root]: { entries: history.entries, index: priorIndex } } } });
+        return;
+      }
+    }
     const replace = previous?.kind === "home" && (page.kind === "draft" || page.kind === "conversation")
       || previous?.kind === "draft" && page.kind === "conversation" && state.conversationDrafts[previous.id]?.conversationId === page.id;
     const entries = replace ? history.entries.map((entry, index) => index === history.index ? page : entry)
