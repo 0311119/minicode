@@ -693,6 +693,15 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         void embeddedBrowserCapture({ id, conversationId: owner, expectedUrl: url, purpose: "occlusion" }).then(capture => {
           if (!isStillCurrentOcclusion()) return;
           if (capture.url && capture.url !== url) return;
+          if (!capture.data || capture.width <= 0 || capture.height <= 0) {
+            setOccludedSnapshot(current => (
+              current?.token === pending || (current && (current.id !== id || current.owner !== owner || current.url !== url))
+                ? null
+                : current
+            ));
+            pending.ready = true;
+            return;
+          }
           setOccludedSnapshot({
             id,
             owner,

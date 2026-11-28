@@ -2467,4 +2467,230 @@ describe("BrowserPanel", () => {
     expect(toastSpy).not.toHaveBeenCalled();
     toastSpy.mockRestore();
   });
+
+  it("FE-BROWSER-OCCLUSION-CAPTURE-WAITS-UNTIL-CLOSE: renders the real manager occlusion snapshot while menu remains open and guards stale navigation/owner results", async () => {
+    const managerPath = decodeURIComponent(
+      new URL("../../../desktop/embedded-browser-manager.js", import.meta.url).pathname.replace(/^\/@fs/, ""),
+    );
+    const desktopRequire = createRequire(managerPath);
+    const nodeFs = desktopRequire("node:fs") as typeof import("node:fs");
+    const nodePath = desktopRequire("node:path") as typeof import("node:path");
+    const nodeOs = desktopRequire("node:os") as typeof import("node:os");
+    const nodeVm = desktopRequire("node:vm") as typeof import("node:vm");
+    const { EventEmitter } = desktopRequire("node:events") as typeof import("node:events");
+
+    const mockSession = {
+      webRequest: { onBeforeRequest() {}, onHeadersReceived() {} },
+      setPermissionRequestHandler() {},
+      setPermissionCheckHandler() {},
+      setDevicePermissionHandler() {},
+      on() {},
+    };
+    let capturedView: {
+      bounds: { x: number; y: number; width: number; height: number };
+      visible: boolean;
+      webContents: InstanceType<typeof EventEmitter> & { url: string; title: string };
+    } | null = null;
+    let captureGate: (() => void) | null = null;
+    let nextCaptureData = "live-occ-png-1";
+    let executeJsCalls = 0;
+
+    class MockWebContentsView {
+      bounds = { x: 0, y: 0, width: 0, height: 0 };
+      visible = false;
+      webContents: InstanceType<typeof EventEmitter> & Record<string, unknown>;
+      constructor() {
+        capturedView = this as unknown as typeof capturedView;
+        this.webContents = Object.assign(new EventEmitter(), {
+          id: 91,
+          session: mockSession,
+          url: "about:blank",
+          title: "Stable Page",
+          navigationHistory: {},
+          destroyed: false,
+          bgThrottling: true,
+          setWindowOpenHandler() {},
+          getURL() { return this.url as string; },
+          getTitle() { return this.title as string; },
+          isLoading: () => false,
+          isDestroyed() { return Boolean(this.destroyed); },
+          getBackgroundThrottling() { return Boolean(this.bgThrottling); },
+          setBackgroundThrottling(value: boolean) { this.bgThrottling = Boolean(value); },
+          close() { this.destroyed = true; },
+          async loadURL(url: string) { this.url = url; },
+          executeJavaScript() {
+            executeJsCalls += 1;
+            return Promise.resolve(undefined);
+          },
+          capturePage() {
+            const payloadData = nextCaptureData;
+            return new Promise((resolve) => {
+              captureGate = () => resolve({
+                isEmpty: () => false,
+                getSize: () => ({ width: 300, height: 600 }),
+                crop: () => ({ isEmpty: () => false, getSize: () => ({ width: 50, height: 50 }), toPNG: () => Buffer.from("crop") }),
+                toPNG: () => Buffer.from(payloadData),
+              });
+            });
+          },
+        });
+      }
+      getBounds() { return this.bounds; }
+      setBounds(bounds: { x: number; y: number; width: number; height: number }) { this.bounds = { ...bounds }; }
+      setVisible(visible: boolean) { this.visible = Boolean(visible); }
+    }
+
+    const ownerWindow = {
+      isDestroyed: () => false,
+      webContents: { send() {}, getZoomFactor: () => 1 },
+      getContentBounds: () => ({ width: 1200, height: 900 }),
+      contentView: { addChildView() {}, removeChildView() {} },
+    };
+    const managerBox = { exports: {} as Record<string, (...args: unknown[]) => unknown> };
+    nodeVm.runInNewContext(nodeFs.readFileSync(managerPath, "utf8"), {
+      module: managerBox,
+      exports: managerBox.exports,
+      __dirname: nodePath.dirname(managerPath),
+      __filename: managerPath,
+      process,
+      console,
+      URL,
+      Buffer,
+      AbortController,
+      Date,
+      setTimeout,
+      clearTimeout,
+      require(name: string) {
+        if (name === "electron") {
+          return {
+            WebContentsView: MockWebContentsView,
+            app: { getPath: () => nodeOs.tmpdir(), getLocale: () => "zh-CN" },
+            dialog: {},
+            Menu: {},
+            shell: {},
+            session: { fromPartition: () => mockSession },
+          };
+        }
+        return desktopRequire(name);
+      },
+    }, { filename: managerPath });
+
+    const manager = managerBox.exports as {
+      init: (opts: unknown) => void;
+      create: (payload: unknown) => Promise<unknown>;
+      activate: (id: string, owner: string, win: string) => boolean;
+      listTargets: (owner: string, win: string) => Array<Record<string, unknown>>;
+      setBounds: (payload: unknown) => boolean;
+      capture: (payload: unknown) => Promise<{ data: string; mimeType: "image/png"; width: number; height: number; url: string }>;
+      disposeAll: () => void;
+    };
+    manager.init({
+      getWindowByInstanceId: (id: string) => (id === "win-occ" ? ownerWindow : null),
+      browserSettingsPath: nodePath.join(nodeOs.tmpdir(), `.nonexistent-fe-occ-${Date.now()}.json`),
+    });
+
+    await manager.create({ id: "live-occ-tab", conversation_id: "conv-browser", url: "about:blank", window_instance_id: "win-occ" });
+    capturedView!.webContents.url = "https://stable.example/app";
+    manager.activate("live-occ-tab", "conv-browser", "win-occ");
+
+    const prevList = runtimeMocks.list.getMockImplementation();
+    const prevActivate = runtimeMocks.activate.getMockImplementation();
+    const prevSetBounds = runtimeMocks.setBounds.getMockImplementation();
+    const prevCapture = runtimeMocks.capture.getMockImplementation();
+    const toastSpy = vi.spyOn(toastModule, "pushToast");
+
+    try {
+      runtimeMocks.list.mockImplementation(async (owner: string) =>
+        manager.listTargets(owner, "win-occ").map((target) => ({
+          ...page(String(target.id), String(target.title), String(target.url), Boolean(target.active)),
+          conversationId: owner,
+        })),
+      );
+      runtimeMocks.activate.mockImplementation(async (owner: string, id: string) =>
+        manager.activate(id, owner, "win-occ"),
+      );
+      runtimeMocks.setBounds.mockImplementation(async (payload: Record<string, unknown>) =>
+        manager.setBounds({ ...payload, conversation_id: payload.conversationId, window_instance_id: "win-occ" }),
+      );
+      runtimeMocks.capture.mockImplementation(async (payload: Record<string, unknown>) =>
+        manager.capture({ ...payload, conversation_id: payload.conversationId, window_instance_id: "win-occ" }),
+      );
+
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("context-menu-surface")
+          ? new DOMRect(740, 90, 240, 300)
+          : new DOMRect(700, 150, 300, 600);
+      });
+      useAppStore.setState({ conversationId: "conv-browser", draft: "KEEP_OCCLUSION_WAIT_DRAFT", rightPanelOpen: true, rightStackTab: "browser" });
+
+      render(<BrowserPanel />);
+      await screen.findByRole("tab", { name: "Stable Page" });
+      await waitFor(() => expect(capturedView?.visible).toBe(true));
+      expect(capturedView?.bounds).toEqual({ x: 700, y: 150, width: 300, height: 600 });
+
+      // 1) Open menu overlapping browser surface: capture starts immediately while setBounds(0, 0) defers hide.
+      const menu = render(<ContextMenu position={{ x: 740, y: 90 }} items={[{ label: "文件" }]} onClose={() => {}} />);
+      await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ width: 0, height: 0 })));
+      expect(executeJsCalls).toBe(0);
+      expect(capturedView?.visible).toBe(true);
+      expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+
+      // Release capturePage() while the menu is STILL open: snapshot mounts and native view hides immediately.
+      await act(async () => {
+        captureGate!();
+        await Promise.resolve();
+      });
+      const snapshot = await waitFor(() => {
+        const img = document.querySelector<HTMLImageElement>(".mc-browser-occluded-snapshot");
+        expect(img).not.toBeNull();
+        return img!;
+      });
+      expect(snapshot.getAttribute("src")).toBe(`data:image/png;base64,${Buffer.from("live-occ-png-1").toString("base64")}`);
+      expect(capturedView?.visible).toBe(false);
+      expect(capturedView?.bounds).toEqual({ x: 700, y: 150, width: 0, height: 0 });
+      fireEvent.load(snapshot);
+
+      // Close menu: native view restores bounds/visibility, snapshot clears, owner and draft remain intact.
+      menu.unmount();
+      await waitFor(() => expect(capturedView?.visible).toBe(true));
+      expect(capturedView?.bounds).toEqual({ x: 700, y: 150, width: 300, height: 600 });
+      expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+      expect(useAppStore.getState().conversationId).toBe("conv-browser");
+      expect(useAppStore.getState().draft).toBe("KEEP_OCCLUSION_WAIT_DRAFT");
+
+      // 2) Stale URL / owner guard: navigation during pending occlusion capture discards the old capture cleanly.
+      captureGate = null;
+      nextCaptureData = "stale-after-nav";
+      const menu2 = render(<ContextMenu position={{ x: 740, y: 90 }} items={[{ label: "文件" }]} onClose={() => {}} />);
+      await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledTimes(2));
+      const staleGate = captureGate!;
+      capturedView!.webContents.url = "https://stable.example/other";
+      act(() => {
+        emitNative(page("live-occ-tab", "Other Page", "https://stable.example/other", true));
+      });
+      await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledTimes(3));
+      const nextGate = captureGate!;
+      await act(async () => {
+        staleGate();
+        await Promise.resolve();
+      });
+      expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+      useAppStore.setState({ conversationId: "conv-other" });
+      await act(async () => {
+        nextGate();
+        await Promise.resolve();
+      });
+      expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+      expect(toastSpy).not.toHaveBeenCalled();
+      menu2.unmount();
+    } finally {
+      toastSpy.mockRestore();
+      manager.disposeAll();
+      if (prevList) runtimeMocks.list.mockImplementation(prevList);
+      if (prevActivate) runtimeMocks.activate.mockImplementation(prevActivate);
+      if (prevSetBounds) runtimeMocks.setBounds.mockImplementation(prevSetBounds);
+      if (prevCapture) runtimeMocks.capture.mockImplementation(prevCapture);
+    }
+  });
 });

@@ -690,3 +690,251 @@ test("FE-BROWSER-OCCLUSION-CAPTURE-MISLEADING-TOAST: capture keeps guards intact
 
   manager.disposeAll();
 });
+
+test("FE-BROWSER-OCCLUSION-CAPTURE-WAITS-UNTIL-CLOSE: occlusion capture resolves before menu hide without double-rAF stall and settles safely on close, timeout, hide, and navigation", async () => {
+  const vm = require("node:vm");
+  const { EventEmitter } = require("node:events");
+  const session = {
+    webRequest: { onBeforeRequest() {}, onHeadersReceived() {} },
+    setPermissionRequestHandler() {},
+    setPermissionCheckHandler() {},
+    setDevicePermissionHandler() {},
+    on() {},
+  };
+  let capturedView = null;
+  let executeJavaScriptCalls = 0;
+  let capturePageCalls = 0;
+  let pendingCapturePage = null;
+  let pendingExecuteJs = null;
+
+  class View {
+    constructor() {
+      this.bounds = { x: 0, y: 0, width: 0, height: 0 };
+      this.visible = false;
+      this.visibilityHistory = [];
+      this.boundsHistory = [];
+      capturedView = this;
+      this.webContents = Object.assign(new EventEmitter(), {
+        id: 2,
+        session,
+        url: "about:blank",
+        navigationHistory: {},
+        destroyed: false,
+        bgThrottling: true,
+        setWindowOpenHandler() {},
+        getURL() { return this.url; },
+        getTitle: () => "Stable Page",
+        isLoading: () => false,
+        isDestroyed() { return this.destroyed; },
+        getBackgroundThrottling() { return this.bgThrottling; },
+        setBackgroundThrottling(value) { this.bgThrottling = Boolean(value); },
+        close() { this.destroyed = true; },
+        async loadURL(url) { this.url = url; },
+        executeJavaScript() {
+          executeJavaScriptCalls += 1;
+          if (pendingExecuteJs) return pendingExecuteJs();
+          return Promise.resolve(undefined);
+        },
+        capturePage() {
+          capturePageCalls += 1;
+          if (pendingCapturePage) return pendingCapturePage();
+          return Promise.resolve({
+            isEmpty: () => false,
+            getSize: () => ({ width: 600, height: 400 }),
+            crop: () => ({ isEmpty: () => false, getSize: () => ({ width: 50, height: 50 }), toPNG: () => Buffer.from("png-crop") }),
+            toPNG: () => Buffer.from("png-immediate"),
+          });
+        },
+      });
+    }
+    getBounds() { return this.bounds; }
+    setBounds(bounds) {
+      this.bounds = { ...bounds };
+      this.boundsHistory.push({ ...bounds });
+    }
+    setVisible(value) {
+      this.visible = Boolean(value);
+      this.visibilityHistory.push(this.visible);
+    }
+  }
+
+  const ownerWindow = {
+    isDestroyed: () => false,
+    webContents: { send() {}, getZoomFactor: () => 1 },
+    getContentBounds: () => ({ width: 1000, height: 800 }),
+    contentView: { addChildView() {}, removeChildView() {} },
+  };
+  const managerBox = { exports: {} };
+  const managerFilename = require.resolve("./embedded-browser-manager");
+  vm.runInNewContext(fs.readFileSync(managerFilename, "utf8"), {
+    module: managerBox,
+    exports: managerBox.exports,
+    __dirname: path.dirname(managerFilename),
+    __filename: managerFilename,
+    process,
+    console,
+    URL,
+    Buffer,
+    AbortController,
+    Date,
+    setTimeout,
+    clearTimeout,
+    require(name) {
+      if (name === "electron") {
+        return {
+          WebContentsView: View,
+          app: { getPath: () => os.tmpdir(), getLocale: () => "zh-CN" },
+          dialog: {},
+          Menu: {},
+          shell: {},
+          session: { fromPartition: () => session },
+        };
+      }
+      return require(name);
+    },
+  }, { filename: managerFilename });
+
+  const manager = managerBox.exports;
+  manager.init({
+    getWindowByInstanceId: id => (id === "win-occ" ? ownerWindow : null),
+    browserSettingsPath: path.join(os.tmpdir(), `.nonexistent-occ-${Date.now()}.json`),
+  });
+
+  await manager.create({ id: "tab-occ", conversation_id: "owner-a", url: "about:blank", window_instance_id: "win-occ" });
+  capturedView.webContents.url = "https://stable.example/app";
+  manager.activate("tab-occ", "owner-a", "win-occ");
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 600, height: 400 });
+  assert.equal(capturedView.visible, true);
+
+  // 1) Occlusion capture starts capturePage immediately without 2x rAF, defers setBounds(0, 0),
+  // settles BEFORE menu closes, and then synchronously applies the deferred hide.
+  let resolvePage1;
+  pendingCapturePage = () => new Promise(resolve => { resolvePage1 = resolve; });
+  const shot1Promise = manager.capture({
+    id: "tab-occ",
+    conversation_id: "owner-a",
+    window_instance_id: "win-occ",
+    expectedUrl: "https://stable.example/app",
+    purpose: "occlusion",
+  });
+  assert.equal(executeJavaScriptCalls, 0);
+  assert.equal(capturePageCalls, 1);
+
+  assert.equal(
+    manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 0, height: 0 }),
+    true,
+  );
+  assert.equal(capturedView.visible, true);
+  assert.equal(capturedView.bounds.width, 600);
+
+  let shot1SettledBeforeClose = false;
+  shot1Promise.then(() => { shot1SettledBeforeClose = true; });
+  resolvePage1({
+    isEmpty: () => false,
+    getSize: () => ({ width: 600, height: 400 }),
+    toPNG: () => Buffer.from("png-occ-1"),
+  });
+  const shot1 = await shot1Promise;
+  assert.equal(shot1SettledBeforeClose, true);
+  assert.equal(shot1.data, Buffer.from("png-occ-1").toString("base64"));
+  assert.equal(capturedView.visible, false);
+  assert.deepEqual(capturedView.bounds, { x: 0, y: 0, width: 0, height: 0 });
+
+  // Closing the menu restores normal view bounds and visibility.
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 600, height: 400 });
+  assert.equal(capturedView.visible, true);
+  assert.deepEqual(capturedView.bounds, { x: 0, y: 0, width: 600, height: 400 });
+
+  // 2) If menu closes before capturePage finishes, old capture rejects cleanly and a late resolution
+  // must NOT re-hide the restored view.
+  let resolvePage2;
+  pendingCapturePage = () => new Promise(resolve => { resolvePage2 = resolve; });
+  const shot2Promise = manager.capture({
+    id: "tab-occ",
+    conversation_id: "owner-a",
+    window_instance_id: "win-occ",
+    expectedUrl: "https://stable.example/app",
+    purpose: "occlusion",
+  });
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 0, height: 0 });
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 600, height: 400 });
+  await assert.rejects(() => shot2Promise, /遮挡快照/);
+  assert.equal(capturedView.visible, true);
+  resolvePage2({
+    isEmpty: () => false,
+    getSize: () => ({ width: 600, height: 400 }),
+    toPNG: () => Buffer.from("png-stale-2"),
+  });
+  await Promise.resolve();
+  assert.equal(capturedView.visible, true);
+  assert.deepEqual(capturedView.bounds, { x: 0, y: 0, width: 600, height: 400 });
+
+  // 3) Hung compositor (>250ms) times out cleanly, flushes the deferred hide, and restores on menu close.
+  let resolveHung;
+  pendingCapturePage = () => new Promise(resolve => { resolveHung = resolve; });
+  const shot3Promise = manager.capture({
+    id: "tab-occ",
+    conversation_id: "owner-a",
+    window_instance_id: "win-occ",
+    expectedUrl: "https://stable.example/app",
+    purpose: "occlusion",
+  });
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 0, height: 0 });
+  await assert.rejects(() => shot3Promise, /暂不可截取遮挡快照/);
+  assert.equal(capturedView.visible, false);
+  assert.deepEqual(capturedView.bounds, { x: 0, y: 0, width: 0, height: 0 });
+  resolveHung({ isEmpty: () => false, getSize: () => ({ width: 600, height: 400 }), toPNG: () => Buffer.from("png-late-hung") });
+  await Promise.resolve();
+
+  // 4) Calling occlusion capture when already hidden rejects immediately without invoking capturePage.
+  const callsBeforeHidden = capturePageCalls;
+  await assert.rejects(
+    () => manager.capture({
+      id: "tab-occ",
+      conversation_id: "owner-a",
+      window_instance_id: "win-occ",
+      expectedUrl: "https://stable.example/app",
+      purpose: "occlusion",
+    }),
+    /暂不可截取遮挡快照/,
+  );
+  assert.equal(capturePageCalls, callsBeforeHidden);
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 600, height: 400 });
+
+  // 5) Navigation mid occlusion capture still rejects with page-change error and flushes deferred hide.
+  let resolvePage5;
+  pendingCapturePage = () => new Promise(resolve => { resolvePage5 = resolve; });
+  const shot5Promise = manager.capture({
+    id: "tab-occ",
+    conversation_id: "owner-a",
+    window_instance_id: "win-occ",
+    expectedUrl: "https://stable.example/app",
+    purpose: "occlusion",
+  });
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 0, height: 0 });
+  capturedView.webContents.emit("did-start-navigation", { isMainFrame: true });
+  capturedView.webContents.url = "https://stable.example/next";
+  resolvePage5({ isEmpty: () => false, getSize: () => ({ width: 600, height: 400 }), toPNG: () => Buffer.from("png-nav") });
+  await assert.rejects(() => shot5Promise, err => /页面正在切换/.test(err.message) && !/批注/.test(err.message));
+  assert.equal(capturedView.visible, false);
+  assert.deepEqual(capturedView.bounds, { x: 0, y: 0, width: 0, height: 0 });
+
+  // 6) Annotation (non-occlusion) capture interrupted mid double-rAF rejects promptly instead of hanging until close.
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 600, height: 400 });
+  pendingCapturePage = null;
+  let resolveRaf;
+  pendingExecuteJs = () => new Promise(resolve => { resolveRaf = resolve; });
+  const annPromise = manager.capture({
+    id: "tab-occ",
+    conversation_id: "owner-a",
+    window_instance_id: "win-occ",
+    expectedUrl: "https://stable.example/next",
+  });
+  assert.equal(executeJavaScriptCalls, 1);
+  manager.setBounds({ id: "tab-occ", conversation_id: "owner-a", window_instance_id: "win-occ", x: 0, y: 0, width: 0, height: 0 });
+  await assert.rejects(() => annPromise, /浏览器页面已经变化，请重新选择批注位置。/);
+  resolveRaf();
+  await Promise.resolve();
+
+  manager.disposeAll();
+});

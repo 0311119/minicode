@@ -24,6 +24,7 @@ const ID_PATTERN = /^[a-zA-Z0-9_-]{1,96}$/;
 const CONTROL_DEFAULT_MAX_CHARS = 20_000;
 const CONTROL_MAX_CHARS = 200_000;
 const API_IMAGE_MAX_BASE64_SIZE = 5 * 1024 * 1024;
+const OCCLUSION_CAPTURE_TIMEOUT_MS = 250;
 
 let getWindowByInstanceId = () => null;
 let getMainWindows = () => [];
@@ -1470,9 +1471,104 @@ function activate(id, conversationId, windowInstanceId) {
   return true;
 }
 
+function occlusionCaptureUnavailableError() {
+  return new Error("当前页面暂不可截取遮挡快照。");
+}
+
+function failHiddenCaptureWaiters(entry) {
+  for (const complete of Array.from(entry.captureWaiters)) {
+    if (complete.failWhenHidden) {
+      complete(null, complete.hiddenError || new Error("浏览器页面不可见，请重新选择批注位置。"));
+    }
+  }
+}
+
+function settleOcclusionCapture(entry, state, image, error, { flushDeferredHide = true } = {}) {
+  if (!state || state.settled) return;
+  state.settled = true;
+  if (state.timeoutId) {
+    clearTimeout(state.timeoutId);
+    state.timeoutId = null;
+  }
+  if (entry.occlusionCapture === state) entry.occlusionCapture = null;
+  const contents = entry.view.webContents;
+  if (!contents.isDestroyed?.()) contents.setBackgroundThrottling(state.backgroundThrottling);
+  const deferredHide = state.deferredHide;
+  state.deferredHide = null;
+  if (
+    flushDeferredHide
+    && deferredHide
+    && views.get(entry.key) === entry
+    && entry.window
+    && !entry.window.isDestroyed()
+    && !contents.isDestroyed?.()
+  ) {
+    applyBoundsAndViewport(entry, deferredHide.payload, deferredHide.bounds, deferredHide.zoomFactor);
+  }
+  if (error) state.reject(error);
+  else state.resolve(image);
+}
+
+function captureOcclusionPage(entry) {
+  const contents = entry.view.webContents;
+  if (!entry.presented || contents.isDestroyed?.()) {
+    return Promise.reject(occlusionCaptureUnavailableError());
+  }
+  const previous = entry.occlusionCapture;
+  let inheritedHide = null;
+  if (previous && !previous.settled) {
+    inheritedHide = previous.deferredHide;
+    previous.deferredHide = null;
+    settleOcclusionCapture(
+      entry,
+      previous,
+      null,
+      new Error("浏览器页面正在切换，已放弃过期的遮挡快照。"),
+      { flushDeferredHide: false },
+    );
+  }
+  const backgroundThrottling = contents.getBackgroundThrottling?.() ?? false;
+  if (!contents.isDestroyed?.()) contents.setBackgroundThrottling?.(false);
+  return new Promise((resolve, reject) => {
+    const state = {
+      settled: false,
+      resolve,
+      reject,
+      backgroundThrottling,
+      deferredHide: inheritedHide,
+      timeoutId: null,
+    };
+    entry.occlusionCapture = state;
+    state.timeoutId = setTimeout(() => {
+      settleOcclusionCapture(entry, state, null, occlusionCaptureUnavailableError(), { flushDeferredHide: true });
+    }, OCCLUSION_CAPTURE_TIMEOUT_MS);
+    // Occlusion snapshots capture the already-presented view before any overlapping
+    // menu hide detaches or blanks its compositor surface.
+    let capturePromise;
+    try {
+      capturePromise = contents.capturePage();
+    } catch (error) {
+      settleOcclusionCapture(entry, state, null, error, { flushDeferredHide: true });
+      return;
+    }
+    Promise.resolve(capturePromise).then(
+      image => {
+        const error = !image || image.isEmpty() ? occlusionCaptureUnavailableError() : null;
+        settleOcclusionCapture(entry, state, image, error, { flushDeferredHide: true });
+      },
+      error => {
+        settleOcclusionCapture(entry, state, null, error, { flushDeferredHide: true });
+      },
+    );
+  });
+}
+
 function syncFrameCapture(entry) {
   const contents = entry.view.webContents;
-  if (!entry.presented || entry.captureWaiters.size === 0 || entry.captureInFlight) return;
+  if (!entry.presented || entry.captureWaiters.size === 0 || entry.captureInFlight) {
+    if (!entry.presented) failHiddenCaptureWaiters(entry);
+    return;
+  }
   entry.captureInFlight = true;
   const backgroundThrottling = contents.getBackgroundThrottling();
   contents.setBackgroundThrottling(false);
@@ -1481,7 +1577,10 @@ function syncFrameCapture(entry) {
   // image; this does not poll or substitute another page's rendering.
   void contents.executeJavaScript("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))")
     .then(async () => {
-      if (!entry.presented || entry.captureWaiters.size === 0) return;
+      if (!entry.presented || entry.captureWaiters.size === 0) {
+        if (!entry.presented) failHiddenCaptureWaiters(entry);
+        return;
+      }
       const image = await contents.capturePage();
       const error = image.isEmpty() ? new Error("Browser compositor returned an empty frame.") : null;
       for (const complete of Array.from(entry.captureWaiters)) complete(image, error);
@@ -1502,13 +1601,22 @@ function syncViewPresentation(entry) {
   entry.presented = entry.layoutBound && activeViewIds.get(entry.windowInstanceId) === entry.id && bounds.width > 0 && bounds.height > 0;
   entry.view.setVisible(entry.presented);
   if (entry.presented) void presentGuestPermission(entry);
-  else entry.permissionPrompt?.controller.abort();
+  else {
+    entry.permissionPrompt?.controller.abort();
+    if (entry.occlusionCapture && !entry.occlusionCapture.settled) {
+      settleOcclusionCapture(entry, entry.occlusionCapture, null, occlusionCaptureUnavailableError(), { flushDeferredHide: true });
+    }
+    failHiddenCaptureWaiters(entry);
+  }
   if (wasPresented !== entry.presented) onMenuStateChanged(entry.window);
   syncFrameCapture(entry);
 }
 
 function capturePresentedPage(entry, control) {
   control.signal?.throwIfAborted();
+  if (control.failWhenHidden && !entry.presented) {
+    return Promise.reject(control.hiddenError || new Error("浏览器页面不可见，请重新选择批注位置。"));
+  }
   return new Promise((resolve, reject) => {
     const complete = (image, error) => {
       entry.captureWaiters.delete(complete);
@@ -1516,6 +1624,8 @@ function capturePresentedPage(entry, control) {
       syncFrameCapture(entry);
       if (error) reject(error); else resolve(image);
     };
+    complete.failWhenHidden = Boolean(control.failWhenHidden);
+    complete.hiddenError = control.hiddenError;
     const cancelled = () => complete(null, control.signal.reason);
     entry.captureWaiters.add(complete);
     control.signal?.addEventListener("abort", cancelled, { once: true });
@@ -1744,7 +1854,7 @@ function createViewEntry({ id, conversationId, windowInstanceId, mainWindow, url
     lastUserActivationAt: 0, userActivationRemaining: 0, userActivationSeq: 0, pageLoaded: false,
     downloadBurstSeq: -1, downloadBurstCount: 0, downloadBurstOrigin: "", downloadBurstAt: 0,
     approvedPrivateOrigins: new Set(),
-    layoutBound: false, presented: false, captureWaiters: new Set(), captureInFlight: false,
+    layoutBound: false, presented: false, captureWaiters: new Set(), captureInFlight: false, occlusionCapture: null,
   };
   views.set(entry.key, entry);
   entriesByWebContentsId.set(view.webContents.id, entry);
@@ -1807,21 +1917,19 @@ async function create(payload = {}, control = {}) {
   }
 }
 
-function setBounds(payload = {}) {
-  const { id, x, y, width, height } = payload;
-  const owner = conversationIdFrom(payload);
-  requireWindow(payload.window_instance_id);
-  // Layout messages can already be queued when the native Close command retires a page.
-  if (!views.has(viewKey(payload.window_instance_id, assertViewId(id)))) return false;
-  const entry = selectEntry(id, owner, payload.window_instance_id);
-  const mainWindow = entry.window;
-  if (!mainWindow || mainWindow.isDestroyed()) return false;
-  const content = mainWindow.getContentBounds();
-  // getBoundingClientRect() is expressed in renderer CSS pixels. Electron View
-  // bounds use unzoomed content coordinates, so compensate for Ctrl +/- zoom
-  // or the guest view drifts left and overlaps the chat/composer.
-  const zoomFactor = Number(mainWindow.webContents.getZoomFactor?.()) || 1;
-  const bounds = normalizeViewBounds({ x, y, width, height }, content, zoomFactor);
+function validateViewportPayload(payload) {
+  if (!("viewport" in payload) || payload.viewport === null) return;
+  const viewport = payload.viewport;
+  if (!Number.isInteger(viewport?.width) || !Number.isInteger(viewport?.height)
+    || viewport.width < 240 || viewport.width > 4096 || viewport.height < 160 || viewport.height > 4096) {
+    throw new Error("预览视口宽度必须在 240–4096 px、高度在 160–4096 px 之间。");
+  }
+  if (viewport.scale !== undefined && (!Number.isFinite(viewport.scale) || viewport.scale < 0 || viewport.scale > 1)) {
+    throw new Error("设备视口显示比例必须在 0–1 之间。");
+  }
+}
+
+function applyBoundsAndViewport(entry, payload, bounds, zoomFactor) {
   entry.view.setBounds(bounds);
   entry.layoutBound = bounds.width > 0 && bounds.height > 0;
   if ("viewport" in payload) {
@@ -1830,13 +1938,6 @@ function setBounds(payload = {}) {
       if (entry.deviceViewport) entry.view.webContents.disableDeviceEmulation();
       entry.deviceViewport = null;
     } else {
-      if (!Number.isInteger(viewport?.width) || !Number.isInteger(viewport?.height)
-        || viewport.width < 240 || viewport.width > 4096 || viewport.height < 160 || viewport.height > 4096) {
-        throw new Error("预览视口宽度必须在 240–4096 px、高度在 160–4096 px 之间。");
-      }
-      if (viewport.scale !== undefined && (!Number.isFinite(viewport.scale) || viewport.scale < 0 || viewport.scale > 1)) {
-        throw new Error("设备视口显示比例必须在 0–1 之间。");
-      }
       // The renderer supplies the centred visual frame, not the whole stage.
       // Host zoom scales that frame in DIP; it must scale emulation as well.
       // Keep the logical viewport current while its pixels yield to an HTML
@@ -1857,6 +1958,35 @@ function setBounds(payload = {}) {
     }
   }
   syncViewPresentation(entry);
+}
+
+function setBounds(payload = {}) {
+  const { id, x, y, width, height } = payload;
+  const owner = conversationIdFrom(payload);
+  requireWindow(payload.window_instance_id);
+  // Layout messages can already be queued when the native Close command retires a page.
+  if (!views.has(viewKey(payload.window_instance_id, assertViewId(id)))) return false;
+  const entry = selectEntry(id, owner, payload.window_instance_id);
+  const mainWindow = entry.window;
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  validateViewportPayload(payload);
+  const content = mainWindow.getContentBounds();
+  // getBoundingClientRect() is expressed in renderer CSS pixels. Electron View
+  // bounds use unzoomed content coordinates, so compensate for Ctrl +/- zoom
+  // or the guest view drifts left and overlaps the chat/composer.
+  const zoomFactor = Number(mainWindow.webContents.getZoomFactor?.()) || 1;
+  const bounds = normalizeViewBounds({ x, y, width, height }, content, zoomFactor);
+  const hiding = bounds.width <= 0 || bounds.height <= 0;
+  const pendingOcclusion = entry.occlusionCapture;
+  if (pendingOcclusion && !pendingOcclusion.settled) {
+    if (hiding) {
+      pendingOcclusion.deferredHide = { payload, bounds, zoomFactor };
+      return true;
+    }
+    pendingOcclusion.deferredHide = null;
+    settleOcclusionCapture(entry, pendingOcclusion, null, occlusionCaptureUnavailableError(), { flushDeferredHide: false });
+  }
+  applyBoundsAndViewport(entry, payload, bounds, zoomFactor);
   return true;
 }
 
@@ -2020,7 +2150,9 @@ async function capture(payload) {
   if (contents.isDestroyed?.() || contents.getURL() !== payload.expectedUrl) throw pageChangedError();
   const initialNavigationVersion = entry.navigationVersion;
   const initialDocumentVersion = entry.documentVersion;
-  let image = await capturePresentedPage(entry, {});
+  let image = isOcclusion
+    ? await captureOcclusionPage(entry)
+    : await capturePresentedPage(entry, { failWhenHidden: true, hiddenError: pageChangedError() });
   if (
     contents.isDestroyed?.()
     || contents.getURL() !== payload.expectedUrl
@@ -2658,6 +2790,9 @@ function closeEntry(entry) {
   entry.agentControls.clear();
   entry.allowedDownload = null;
   closeBrowserDebugger(entry);
+  if (entry.occlusionCapture && !entry.occlusionCapture.settled) {
+    settleOcclusionCapture(entry, entry.occlusionCapture, null, new Error("Browser tab closed before screenshot presentation completed."), { flushDeferredHide: false });
+  }
   for (const complete of Array.from(entry.captureWaiters)) {
     complete(null, new Error("Browser tab closed before screenshot presentation completed."));
   }
