@@ -2164,6 +2164,21 @@ async def _handle_conversation_delete_after_run_fence(
         )
         return True
 
+    from backend.memory.file_memory import FileMemory
+
+    lifecycle = getattr(session, "session_lifecycle", None)
+    pre_cleanup_workspace = (
+        lifecycle.workspace_root_for_conversation(target)
+        if lifecycle is not None
+        else None
+    )
+    pre_cleanup_identity = (
+        FileMemory.resolve_workspace_identity(pre_cleanup_workspace)
+        if pre_cleanup_workspace is not None
+        else None
+    )
+    cleanup_workspace_root: str | None = None
+
     released_workspace_sessions: list["WebSocketSession"] = []
     if request.cleanup_worktree:
         for owner_session in owner_sessions:
@@ -2189,6 +2204,8 @@ async def _handle_conversation_delete_after_run_fence(
                 data=outcome.data,
             )
             return True
+        if cleanup.get("workspace_root"):
+            cleanup_workspace_root = str(cleanup["workspace_root"])
     deleted = await to_thread_cancel_safe(
         session.conversation_repo.delete_conversation, request.conversation_id,
         lifecycle_lock=lifecycle_lock,
@@ -2216,7 +2233,15 @@ async def _handle_conversation_delete_after_run_fence(
         except Exception:
             logger.exception("Failed to publish committed conversation deletion to session %s", owner_session.session_id)
             cleanup_errors.append(f"{owner_session.session_id}:deletion_fact")
-    _schedule_long_term_memory_forgetting(session, target)
+    forgetting_workspace_root = (
+        Path(cleanup_workspace_root).expanduser().resolve()
+        if cleanup_workspace_root
+        else pre_cleanup_identity
+    )
+    if forgetting_workspace_root is not None:
+        _schedule_long_term_memory_forgetting(session, target, forgetting_workspace_root)
+    else:
+        _schedule_long_term_memory_forgetting(session, target)
     # A renderer can connect while cancellation, scheduler cleanup, worktree
     # cleanup, or dormant replay scanning is awaiting. Each newly connected
     # owner needs its scoped runtime/cache purged; fallback activation is
@@ -3614,9 +3639,23 @@ async def handle_conversation_memory_mode_set(session: "WebSocketSession", data:
 def _schedule_long_term_memory_forgetting(
     session: "WebSocketSession",
     conversation: Any,
+    workspace_root: Path | str | None = None,
 ) -> None:
     from backend.config import load_config
-    config = load_config(cwd=session.session_lifecycle.workspace_root_for_conversation(conversation), resolve_credentials=False)
+    from backend.memory.file_memory import FileMemory
+
+    resolved_workspace = (
+        workspace_root
+        if workspace_root is not None
+        else session.session_lifecycle.workspace_root_for_conversation(conversation)
+    )
+    authoritative_workspace = FileMemory.resolve_workspace_identity(resolved_workspace) or resolved_workspace
+    config_cwd = (
+        authoritative_workspace
+        if resolved_workspace and not Path(resolved_workspace).exists()
+        else resolved_workspace
+    )
+    config = load_config(cwd=config_cwd, resolve_credentials=False)
     try:
         from backend.memory.generation import schedule_memory_forgetting
 
@@ -3624,9 +3663,7 @@ def _schedule_long_term_memory_forgetting(
         memory_task = schedule_memory_forgetting(
             repository=session.conversation_repo,
             llm=memory_llm,
-            workspace_root=session.session_lifecycle.workspace_root_for_conversation(
-                conversation
-            ),
+            workspace_root=authoritative_workspace,
             conversation_id=str(conversation.id),
             token_budget=int(
                 getattr(getattr(session.config, "token_budget", None), "total", 0)

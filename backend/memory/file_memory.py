@@ -77,19 +77,42 @@ class FileMemory:
         return cls(cls.workspace_memory_dir(workspace_root, version=version), version=version, initialize=initialize)
 
     @classmethod
-    def workspace_memory_dir(cls, workspace_root: Path | str | None, *, version: MemoryVersion = MemoryVersion.V1) -> Path:
-        """Resolve the stable memory root shared by all worktrees of a repo."""
-
-        if not workspace_root:
-            return cls.version_root(version)
-        root = Path(workspace_root).expanduser().resolve()
-        identity_path = root
-        for candidate in (root, *root.parents):
+    def _resolve_git_identity(cls, path: Path) -> tuple[Path, bool]:
+        resolved = path.expanduser().resolve()
+        for candidate in (resolved, *resolved.parents):
             marker = candidate / ".git"
             if not marker.exists():
                 continue
-            identity_path = cls._git_common_identity(marker, candidate)
-            break
+            return cls._git_common_identity(marker, candidate), True
+        return resolved, False
+
+    @classmethod
+    def resolve_workspace_identity(cls, workspace_root: Path | str | None) -> Path | None:
+        """Resolve the shared canonical repository path for live or deleted managed worktrees."""
+
+        if not workspace_root:
+            return None
+        root = Path(workspace_root).expanduser().resolve()
+        identity_path, found_git = cls._resolve_git_identity(root)
+        if not found_git and not root.exists():
+            # A deleted managed worktree outside the main repo loses its .git pointer file;
+            # recover the shared repository root from the persistent managed-worktree registry.
+            from backend.services.worktree_settings_service import managed_worktree_record
+
+            for candidate in (root, *root.parents):
+                record = managed_worktree_record(candidate)
+                if record and record.get("repo_root"):
+                    identity_path, _ = cls._resolve_git_identity(Path(record["repo_root"]))
+                    break
+        return identity_path
+
+    @classmethod
+    def workspace_memory_dir(cls, workspace_root: Path | str | None, *, version: MemoryVersion = MemoryVersion.V1) -> Path:
+        """Resolve the stable memory root shared by all worktrees of a repo."""
+
+        identity_path = cls.resolve_workspace_identity(workspace_root)
+        if identity_path is None:
+            return cls.version_root(version)
         identity = str(identity_path)
         if os.name == "nt":
             identity = identity.casefold()

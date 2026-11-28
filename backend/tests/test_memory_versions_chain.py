@@ -442,3 +442,148 @@ def test_v2_tiered_input_retains_partial_max_output_cancelled_and_reply_while_ex
         assert token not in final_text
     assert "DIRECT_REPLY_ANSWER_KEEP" in final_text
     assert "DIRECT_REPLY_ANSWER_KEEP" not in partial_text
+
+
+@pytest.mark.parametrize("generate_memories", [True, False])
+def test_be_memory_deleted_worktree_preserves_shared_repo_store_identity_and_forgetting(
+    memory_root, tmp_path, monkeypatch, generate_memories,
+):
+    import subprocess
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from backend.config import AppConfig, LLMSettings
+    from backend.feature_flags import FeatureFlags
+    from backend.memory.job_store import PHASE2_JOB_KIND, STAGE1_JOB_KIND
+    from backend.services import worktree_settings_service as wt_service
+    from backend.services.conversation_payload_service import create_isolated_worktree_binding
+    from backend.services.workspace_service import main_worktree_root, worktree_has_local_changes
+    from backend.workspace.trust import trust_created_task_directory
+    from backend.ws.handlers import conversation as conversation_handlers
+    from backend.ws.manager import WebSocketManager
+
+    def git(cwd: Path, *args: str) -> str:
+        res = subprocess.run(["git", *args], cwd=cwd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8")
+        return res.stdout
+
+    monkeypatch.setattr("backend.workspace.trust.TRUSTED_WORKSPACES_FILE", tmp_path / "trusted-workspaces.json")
+    monkeypatch.setattr(wt_service, "WORKTREE_PREFERENCES_FILE", tmp_path / "worktree-preferences.json")
+    monkeypatch.setattr(wt_service, "MANAGED_WORKTREES_FILE", tmp_path / "managed-worktrees.json")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init")
+    git(repo, "config", "user.email", "offline@example.invalid")
+    git(repo, "config", "user.name", "Offline")
+    (repo / "README.md").write_text("root\n", encoding="utf-8")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Initial commit")
+    trust_created_task_directory(repo)
+
+    external_pool = tmp_path / "external-worktree-pool"
+    wt_service.update_worktree_preferences(wt_service.WorktreePreferences(worktree_root=str(external_pool)))
+
+    repository = ConversationRepository(tmp_path / "conversations")
+    target = repository.create_conversation(workspace_root=str(repo), git_isolated=True)
+    sibling = repository.create_conversation(workspace_root=str(repo))
+
+    creation = create_isolated_worktree_binding(target, current_workspace_root=repo, main_worktree_root=main_worktree_root)
+    assert creation.created, creation.error_event
+    worktree_path = Path(creation.worktree_path).resolve()
+    assert not worktree_path.is_relative_to(repo)
+    target = repository.update_workspace_binding(
+        target.id,
+        workspace_root=creation.workspace_root,
+        worktree_path=creation.worktree_path,
+        git_branch=creation.git_branch,
+        git_isolated=True,
+    )
+
+    # Both V1 and V2 stores resolve identically for main repo and external worktree before deletion.
+    recent = int(time.time())
+    expected_stores = {version: FileMemory.for_workspace(repo, version=version) for version in MemoryVersion}
+    for version, mem in expected_stores.items():
+        assert FileMemory.workspace_memory_dir(worktree_path, version=version) == mem.memory_dir
+        store = MemoryJobStore(mem.memory_dir / MEMORY_DB_NAME, reset_lock=mem.reset_lock, version=version)
+        for tid, text in ((target.id, "target fact"), (sibling.id, "sibling kept fact")):
+            claim = store.claim_stage1(thread_id=tid, source_revision=10, worker_id="w1", lease_seconds=60, retry_limit=1, max_running_jobs=8, now=recent)
+            assert claim is not None
+            assert store.complete_stage1(claim, raw_memory=text, rollout_summary=text, rollout_slug=f"slug-{tid[:6]}", source_updated_at=recent - 10, now=recent + 1)
+        outputs = store.list_stage1_outputs(limit=None, max_unused_days=30)
+        p2_claim = store.claim_phase2(worker_id="p2", lease_seconds=60, retry_limit=3, success_cooldown_seconds=0, now=recent + 4)
+        assert p2_claim is not None
+        assert store.complete_phase2(p2_claim, outputs, now=recent + 5)
+        claim_again = store.claim_stage1(thread_id=target.id, source_revision=11, worker_id="w2", lease_seconds=60, retry_limit=1, max_running_jobs=8, now=recent + 6)
+        assert claim_again is not None
+
+    # Positive control: existing non-git directory keeps its own hashed dir even when registry exists.
+    plain_dir = tmp_path / "plain-non-git-dir"
+    plain_dir.mkdir()
+    assert FileMemory.workspace_memory_dir(plain_dir, version=MemoryVersion.V2) != expected_stores[MemoryVersion.V2].memory_dir
+
+    async def run_delete() -> None:
+        config = AppConfig(
+            llm=LLMSettings(api_key="fixture"),
+            feature_flags=FeatureFlags({"memories": True}),
+            memories=MemorySettings(generate_memories=generate_memories, version=MemoryVersion.V2),
+        )
+        monkeypatch.setattr("backend.config.load_config", lambda **kwargs: config)
+        monkeypatch.setattr("backend.memory.generation.memory_settings_for_workspace", lambda *a, **kw: config.memories)
+        monkeypatch.setattr(conversation_handlers, "_stop_conversation_run", AsyncMock(return_value=True))
+        monkeypatch.setattr(conversation_handlers, "_purge_conversation_replay_state", AsyncMock(return_value=({}, [])))
+        monkeypatch.setattr(conversation_handlers, "_purge_conversation_runtime_state", AsyncMock(return_value=({}, [])))
+        monkeypatch.setattr(conversation_handlers, "_activate_conversation_or_blank", AsyncMock())
+        monkeypatch.setattr(conversation_handlers, "_broadcast_conversation_lists", AsyncMock(return_value=[]))
+        monkeypatch.setattr("backend.tasks.scheduler.get_global_scheduler", lambda: SimpleNamespace(destroy_for_conversation=AsyncMock()))
+        monkeypatch.setattr("backend.preview.launcher.stop_preview_launches_for_conversation", AsyncMock())
+
+        manager = WebSocketManager()
+        session = SimpleNamespace(
+            session_id="delete-wt-memory",
+            active_conversation_id=None,
+            is_connected=True,
+            conversation_repo=repository,
+            ws_manager=manager,
+            config=config,
+            llm=None,
+            cleanup_tasks=set(),
+            main_worktree_root=main_worktree_root,
+            is_path_within=lambda p, r: p.is_relative_to(r),
+            worktree_has_local_changes=worktree_has_local_changes,
+            session_lifecycle=SimpleNamespace(
+                clear_workspace_runtime=lambda: None,
+                current_workspace_root=lambda: None,
+                workspace_root_for_conversation=lambda rec: Path(rec.worktree_path or rec.execution_cwd or rec.workspace_root),
+            ),
+            background_manager=SimpleNamespace(destroy_for_conversation=AsyncMock()),
+            terminal_manager=SimpleNamespace(destroy_sessions_for_conversation=AsyncMock()),
+            emit_command_result=AsyncMock(),
+            send_conversation_list=AsyncMock(),
+        )
+        await conversation_handlers.handle_conversation_delete(
+            session, {"conversation_id": target.id, "cleanup_worktree": True}
+        )
+        if manager._conversation_delete_tasks:
+            await asyncio.gather(*tuple(manager._conversation_delete_tasks))
+        while generation._BACKGROUND_TASKS:
+            await asyncio.gather(*tuple(generation._BACKGROUND_TASKS))
+
+    asyncio.run(run_delete())
+
+    # Worktree directory is gone, yet both V1 and V2 shared repo stores evicted target while keeping sibling intact.
+    assert not worktree_path.exists()
+    for version, mem in expected_stores.items():
+        store = MemoryJobStore(mem.memory_dir / MEMORY_DB_NAME, reset_lock=mem.reset_lock, version=version)
+        remaining_ids = [item.thread_id for item in store.list_stage1_outputs(limit=None, max_unused_days=30)]
+        assert remaining_ids == [sibling.id]
+        import sqlite3
+        with sqlite3.connect(store.path) as conn:
+            stage1_rows = conn.execute("SELECT job_key FROM jobs WHERE kind = ?", (STAGE1_JOB_KIND,)).fetchall()
+            phase2_row = conn.execute("SELECT status, input_revision FROM jobs WHERE kind = ? AND job_key = 'global'", (PHASE2_JOB_KIND,)).fetchone()
+        assert all(row[0] != target.id for row in stage1_rows)
+        assert phase2_row is not None and phase2_row[0] == "pending"
+        # Managed worktree registry also resolves already-removed worktree paths back to repo's shared store.
+        wt_service.unregister_managed_worktree(worktree_path)
+        assert FileMemory.workspace_memory_dir(worktree_path, version=version) == mem.memory_dir
+
+    # Sibling conversation still resolves to the exact same shared memory store.
+    assert FileMemory.for_workspace(sibling.workspace_root, version=MemoryVersion.V2).memory_dir == expected_stores[MemoryVersion.V2].memory_dir
