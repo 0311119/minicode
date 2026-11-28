@@ -2289,6 +2289,7 @@ const hasValidSemanticPayload = (
       && (!("input" in value) || (queued && isRecord(value.input)
         && typeof value.input.content === "string"
         && (!("display_content" in value.input) || typeof value.input.display_content === "string")
+        && (!("user_message_format" in value.input) || value.input.user_message_format === "plain" || value.input.user_message_format === "markdown")
         && (!("attachments" in value.input) || Array.isArray(value.input.attachments))
         && (!("context_refs" in value.input) || Array.isArray(value.input.context_refs))));
   }

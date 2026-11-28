@@ -7,6 +7,10 @@ import { useAppStore, waitComposerDraftRecovery } from "../stores";
 import { emptyComposerDraft, flushComposerDrafts, loadComposerDrafts, resetComposerDraftStorageForTests } from "../stores/composer-drafts";
 import { registerWebSocketSender, resetPendingCommandResultsForTests } from "../protocol/ws-outbox";
 import { resetPendingUserMessagesForTests } from "../chat/sendChatMessage";
+import { readLocalUserMessageFormat } from "../chat/localUserMessageFormats";
+import { hydrateMessages } from "../chat/transcriptHydration";
+import { UserMessageCell } from "../chat/cells/UserMessageCell";
+import { currentSettingsHost } from "../protocol/settings-host";
 import { handleCommandResultEvent } from "../chat/commandResultEvents";
 import { handleRuntimeEvent } from "../chat/runtimeEvents";
 import { applyUserMessageQueueUpdate } from "../chat/sessionEvents";
@@ -177,4 +181,151 @@ it("does not recreate a deleted side owner when its success arrives late", async
   act(() => handleCommandResultEvent(result(command, { admitted: true })));
   expect(useAppStore.getState().sideChats[owner]).toBeUndefined();
   expect(useAppStore.getState().conversationMessages[owner]).toBeUndefined();
+});
+
+it("FE-SIDECHAT-SUBMITTED-FORMAT-FOLLOWS-PREFERENCE: pins rich and plain side-chat message formats across preference changes and hydration", async () => {
+  const editorRange = { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 26 };
+  const editorSelection: CodeSelectionContext = {
+    text: "const lineOne = 'selected';",
+    source: `${root}/selection.txt`,
+    range: editorRange,
+    workspaceRoot: root,
+  };
+  const serializedRichInput = String.raw`SIDE_LITERAL \[ordinary words\] \[中文 标签\]`;
+  const renderedLiteral = "SIDE_LITERAL [ordinary words] [中文 标签]";
+  const richDocument = {
+    markdown: serializedRichInput,
+    plainTextMode: false,
+    document: { type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text: renderedLiteral }] }] },
+  };
+
+  useAppStore.setState({
+    composerPlainTextMode: false,
+    draft: "UNSENT_MAIN_EDITOR_SIDECHAT",
+    sideChats: {
+      [owner]: {
+        id: owner,
+        workspaceRoot: root,
+        parentConversationId: "main",
+        messages: [],
+        isStreaming: false,
+        draft: serializedRichInput,
+        richDraft: richDocument,
+        selectedContext: editorSelection,
+        contextRefs: [],
+      },
+    },
+    activeSideChatId: owner,
+  });
+
+  const firstView = render(<SideChatPanel />);
+  await waitFor(() => expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(false));
+  submit();
+  await waitFor(() => expect(wire.commands).toHaveLength(1));
+
+  const richCommand = wire.commands[0];
+  expect(richCommand.user_message_format).toBe("markdown");
+  expect(richCommand.display_content).toBe(serializedRichInput);
+  expect(richCommand.context_refs).toEqual([expect.objectContaining({ path: `${root}/selection.txt`, range: editorRange })]);
+  expect(await readLocalUserMessageFormat(currentSettingsHost().id, richCommand.user_message_id!)).toBe("markdown");
+
+  await act(async () => {
+    handleCommandResultEvent(result(richCommand, { admitted: true }));
+  });
+
+  const bubbleText = () => document.querySelector("[data-user-message-bubble]")?.textContent ?? "";
+  await waitFor(() => expect(bubbleText()).toContain(renderedLiteral));
+  expect(bubbleText()).not.toContain(String.raw`\[ordinary words\]`);
+  expect(document.querySelector(".katex")).toBeNull();
+
+  // Keep a separate unsent side draft and main draft intact while toggling the global plain-text preference.
+  act(() => {
+    useAppStore.getState().setSideChatDraft(owner, "UNSENT_SIDE_FORMAT_DRAFT");
+    useAppStore.setState({ composerPlainTextMode: true });
+  });
+  expect(bubbleText()).toContain(renderedLiteral);
+  expect(bubbleText()).not.toContain(String.raw`\[ordinary words\]`);
+
+  act(() => {
+    useAppStore.setState({ composerPlainTextMode: false });
+  });
+  expect(bubbleText()).toContain(renderedLiteral);
+  expect(useAppStore.getState().draft).toBe("UNSENT_MAIN_EDITOR_SIDECHAT");
+  expect(useAppStore.getState().sideChats[owner].draft).toBe("UNSENT_SIDE_FORMAT_DRAFT");
+  firstView.unmount();
+
+  // Hydration preserves the persisted user_message_format under plain-text preference.
+  const [hydratedMessage] = hydrateMessages([{
+    id: "hydrated-side-rich",
+    role: "user",
+    content: serializedRichInput,
+    display_content: serializedRichInput,
+    user_message_format: "markdown",
+    timestamp: 100,
+  }]);
+  expect(hydratedMessage.localComposerFormat).toBe("markdown");
+
+  act(() => {
+    useAppStore.setState({ composerPlainTextMode: true });
+  });
+  const plainToggleHydrated = render(
+    <UserMessageCell
+      conversationId={owner}
+      cell={{
+        kind: "user_message",
+        id: hydratedMessage.id,
+        content: hydratedMessage.content,
+        localComposerFormat: hydratedMessage.localComposerFormat,
+        createdAt: hydratedMessage.timestamp,
+      }}
+    />,
+  );
+  expect(plainToggleHydrated.container.textContent).toContain(renderedLiteral);
+  expect(plainToggleHydrated.container.textContent).not.toContain(String.raw`\[ordinary words\]`);
+  plainToggleHydrated.unmount();
+
+  // Plain-text mode positive control: literal backslashes remain escaped/raw even after switching back to rich mode.
+  const plainOwner = "side-plain-owner";
+  const plainTextPayload = String.raw`SIDE_PLAIN \[keep\] \\literal`;
+  act(() => {
+    useAppStore.setState({
+      composerPlainTextMode: true,
+      sideChats: {
+        ...useAppStore.getState().sideChats,
+        [plainOwner]: {
+          id: plainOwner,
+          workspaceRoot: root,
+          parentConversationId: "main",
+          messages: [],
+          isStreaming: false,
+          draft: "",
+        },
+      },
+      activeSideChatId: plainOwner,
+    });
+  });
+
+  render(<SideChatPanel />);
+  const plainTextarea = screen.getByRole("textbox", { name: "侧边对话消息" });
+  fireEvent.change(plainTextarea, { target: { value: plainTextPayload } });
+  await waitFor(() => expect((screen.getByRole("button", { name: "发送" }) as HTMLButtonElement).disabled).toBe(false));
+  submit();
+  await waitFor(() => expect(wire.commands).toHaveLength(2));
+
+  const plainCommand = wire.commands[1];
+  expect(plainCommand.user_message_format).toBe("plain");
+  expect(await readLocalUserMessageFormat(currentSettingsHost().id, plainCommand.user_message_id!)).toBe("plain");
+  await act(async () => {
+    handleCommandResultEvent({
+      ...result(plainCommand, { admitted: true }),
+      data: { conversation_id: plainOwner, user_message_id: plainCommand.user_message_id, assistant_message_id: plainCommand.assistant_message_id, admitted: true },
+    });
+  });
+
+  const plainBubbleText = () => document.querySelector("[data-user-message-bubble]")?.textContent ?? "";
+  await waitFor(() => expect(plainBubbleText()).toContain(plainTextPayload));
+  act(() => {
+    useAppStore.setState({ composerPlainTextMode: false });
+  });
+  expect(plainBubbleText()).toContain(plainTextPayload);
 });

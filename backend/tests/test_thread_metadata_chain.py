@@ -369,3 +369,145 @@ async def test_gitlab_cli_uses_the_saved_host_and_encoded_project_with_source_st
     assert spawn.call_args.args == ("original-glab", "api", "--hostname", "gitlab.enterprise", "projects/group%2Fsubgroup%2Frepo/merge_requests/8")
     assert result["pr"]["state"] == projected and result["pr"]["isDraft"] == draft
     assert result["pr"]["url"] == payload["url"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "dirty_url",
+    [
+        "https://audit.invalid/Owner/Repo/pull/42?return=/-/merge_requests/999",
+        "https://audit.invalid/Owner/Repo/pull/42#/-/merge_requests/999",
+    ],
+)
+async def test_pr_query_and_fragment_never_corrupt_github_route_or_glab_dispatch(stores, monkeypatch, dirty_url):
+    repository, sessions, _app = stores
+    first = repository.create_conversation()
+    context = SimpleNamespace(conversation_id=first.id, run_context=SimpleNamespace(conversation_repository=repository))
+
+    attached = await ThreadResourceTool("attach_artifact").execute(
+        {"artifact_type": "pull_request", "url": dirty_url},
+        context,
+    )
+    assert not attached.is_error
+    created_receipt = json.loads(attached.content)
+    expected_identity = '["audit.invalid","owner","repo",42]'
+    expected_url = "https://audit.invalid/owner/repo/pull/42"
+    assert created_receipt["outcome"] == "created"
+    assert created_receipt["attachment"]["identity_key"] == expected_identity
+    assert created_receipt["attachment"]["payload"]["url"] == expected_url
+
+    reattached = await ThreadResourceTool("attach_artifact").execute(
+        {"artifact_type": "pull_request", "url": "https://audit.invalid/Owner/Repo/pull/42"},
+        context,
+    )
+    assert not reattached.is_error
+    existing_receipt = json.loads(reattached.content)
+    assert existing_receipt["outcome"] == "existing"
+    assert existing_receipt["attachment"]["identity_key"] == expected_identity
+    assert existing_receipt["attachment"]["payload"]["url"] == expected_url
+
+    # Cold restart reload retains canonical GitHub PR payload.
+    restarted_repo = ConversationRepository(repository.storage_root)
+    listed = restarted_repo.thread_resources.list(first.id)["data"]
+    assert len(listed) == 1
+    assert listed[0]["payload"]["url"] == expected_url
+
+    spawn = AsyncMock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(pr_service, "github_cli_command", lambda: "actual-gh")
+    monkeypatch.setattr(pr_service, "spawn_exec", spawn)
+    monkeypatch.setattr(pr_service, "communicate", AsyncMock(return_value=(_pr_body(expected_url), b"")))
+    status = await pr_service.linked_pull_request_status(sessions["original-session"], first.id, listed[0]["id"])
+    assert status["pr"]["url"] == expected_url
+    assert spawn.call_args.args == ("actual-gh", "pr", "view", expected_url, "--json", pr_service._FIELDS)
+
+
+def test_repair_invalid_github_polluted_url_while_preserving_legitimate_gitlab_records(tmp_path):
+    repository = ConversationRepository(tmp_path / "repo-repair")
+    conv_gh = repository.create_conversation()
+    identity_gh = '["github.com","owner","repo",42]'
+    invalid_polluted_url = "https://github.com/owner/repo/-/merge_requests/42"
+    repository.thread_resources.add(
+        conv_gh.id,
+        "pull_request",
+        identity_gh,
+        {"url": invalid_polluted_url, "root": None, "headBranch": None},
+    )
+    canonical_identity, canonical_payload = pull_request_resource("https://github.com/owner/repo/pull/42")
+    assert canonical_identity == identity_gh
+    repaired = repository.thread_resources.add(conv_gh.id, "pull_request", canonical_identity, canonical_payload)
+    assert repaired["outcome"] == "existing"
+    assert repaired["attachment"]["payload"]["url"] == "https://github.com/owner/repo/pull/42"
+    reloaded_gh = ConversationRepository(repository.storage_root).thread_resources.list(conv_gh.id)["data"]
+    assert reloaded_gh[0]["payload"]["url"] == "https://github.com/owner/repo/pull/42"
+
+    # Genuine GitLab records remain untouched when a conflicting URL mapping to the same identity is attached.
+    conv_gl = repository.create_conversation()
+    identity_gl, payload_gl = pull_request_resource("https://gitlab.enterprise/owner/repo/-/merge_requests/42")
+    repository.thread_resources.add(conv_gl.id, "pull_request", identity_gl, payload_gl)
+    _id_alt, payload_alt = pull_request_resource("https://gitlab.enterprise/owner/repo/pull/42")
+    preserved = repository.thread_resources.add(conv_gl.id, "pull_request", identity_gl, payload_alt)
+    assert preserved["outcome"] == "existing"
+    assert preserved["attachment"]["payload"]["url"] == "https://gitlab.enterprise/owner/repo/-/merge_requests/42"
+
+
+@pytest.mark.asyncio
+async def test_gitlab_subgroup_named_pull_is_resolved_and_queried_via_glab(stores, monkeypatch):
+    repository, sessions, _app = stores
+    first = repository.create_conversation()
+    context = SimpleNamespace(conversation_id=first.id, run_context=SimpleNamespace(conversation_repository=repository))
+    gitlab_pull_subgroup_url = "https://gitlab.audit.invalid/group/subgroup/pull/project/-/merge_requests/43/diffs?view=inline"
+    expected_identity = '["gitlab.audit.invalid","group/subgroup/pull","project",43]'
+    expected_url = "https://gitlab.audit.invalid/group/subgroup/pull/project/-/merge_requests/43"
+
+    attached = await ThreadResourceTool("attach_artifact").execute(
+        {"artifact_type": "pull_request", "url": gitlab_pull_subgroup_url},
+        context,
+    )
+    assert not attached.is_error
+    receipt = json.loads(attached.content)
+    assert receipt["outcome"] == "created"
+    assert receipt["attachment"]["identity_key"] == expected_identity
+    assert receipt["attachment"]["payload"]["url"] == expected_url
+
+    restarted_repo = ConversationRepository(repository.storage_root)
+    listed = restarted_repo.thread_resources.list(first.id)["data"]
+    assert len(listed) == 1
+    assert listed[0]["identity_key"] == expected_identity
+    assert listed[0]["payload"]["url"] == expected_url
+
+    body = json.dumps({
+        "iid": 43,
+        "title": "GitLab pull subgroup MR",
+        "state": "opened",
+        "draft": False,
+        "web_url": expected_url,
+        "source_branch": "feat/pull-subgroup",
+    }).encode()
+    spawn = AsyncMock(return_value=SimpleNamespace(returncode=0))
+    monkeypatch.setattr(pr_service.shutil, "which", lambda program: "actual-glab" if program == "glab" else None)
+    monkeypatch.setattr(pr_service, "spawn_exec", spawn)
+    monkeypatch.setattr(pr_service, "communicate", AsyncMock(return_value=(body, b"")))
+    status = await pr_service.linked_pull_request_status(sessions["original-session"], first.id, listed[0]["id"])
+    assert status["pr"]["url"] == expected_url
+    assert spawn.call_args.args == (
+        "actual-glab",
+        "api",
+        "--hostname",
+        "gitlab.audit.invalid",
+        "projects/group%2Fsubgroup%2Fpull%2Fproject/merge_requests/43",
+    )
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/owner/repo/-/merge_requests/43",
+    "https://enterprise.github.com/owner/repo/-/merge_requests/43",
+    "https://team.ghe.com/owner/repo/-/merge_requests/43",
+    "https://gitlab.com/owner/repo/pull/43",
+    "http://gitlab.audit.invalid/group/subgroup/pull/project/-/merge_requests/43",
+    "https://user:pass@gitlab.audit.invalid/group/pull/project/-/merge_requests/43",
+    "https://gitlab.audit.invalid/group/pull/../project/-/merge_requests/43",
+    "https://gitlab.audit.invalid/group/pull/project/-/merge_requests/43\\bad",
+])
+def test_provider_host_and_security_boundaries_remain_strict(url):
+    with pytest.raises(ValueError):
+        pull_request_identity(url)

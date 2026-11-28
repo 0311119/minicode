@@ -1,4 +1,5 @@
 import { useAppStore } from "../stores";
+import { normalizeUserMessageFormat } from "./localUserMessageFormats";
 import { pendingPromptMatchesOwner } from "../lib/pending-prompts";
 import type { PendingApproval, PendingDiffReview } from "../stores/types";
 import { composerDraftOf, composerWorkspaceKey, emptyComposerDraft, isComposerConversationDeleted } from "../stores/composer-drafts";
@@ -191,12 +192,14 @@ export const applyUserMessageQueueUpdate = (event: UserMessageQueueUpdatedEvent)
           : message;
       }
       if (event.status === "queued") {
+        const localComposerFormat = isUser ? normalizeUserMessageFormat(event.input?.user_message_format) : undefined;
         return {
           ...message,
           ...(isUser && event.input ? {
             content: event.input.display_content ?? event.input.content,
             backendContent: event.input.content,
             messageSource: normalizeMessageSource(event.input.metadata),
+            ...(localComposerFormat ? { localComposerFormat } : {}),
             attachmentRefs: normalizeTranscriptAttachmentRefs(event.input.attachments),
             contextRefs: normalizeMessageContextRefs(event.input.context_refs),
             quotedMessage: normalizeQuotedMessage(event.input.quoted_message),
@@ -712,11 +715,13 @@ const applyQueuedSnapshotToMessages = (messages: ChatMessage[], entry: QueuedSna
   const backendContent = String(entry.content ?? "");
   const userIndex = current.findIndex((message) => message.role === "user"
     && (message.id === userMessageId || message.queueMessageId === messageId));
+  const localComposerFormat = normalizeUserMessageFormat(entry.user_message_format);
   const input = {
     ...(entry.display_content !== undefined ? { content: entry.display_content }
       : userIndex < 0 || current[userIndex].backendContent !== backendContent ? { content: backendContent } : {}),
     backendContent,
     messageSource: normalizeMessageSource(entry.metadata),
+    ...(localComposerFormat ? { localComposerFormat } : {}),
     ...(entry.async_request_id !== undefined ? { asyncRequestId: entry.async_request_id } : {}),
     ...(entry.context_refs !== undefined ? { contextRefs: normalizeMessageContextRefs(entry.context_refs) } : {}),
     ...(entry.quoted_message !== undefined ? { quotedMessage: normalizeQuotedMessage(entry.quoted_message) } : {}),
@@ -822,11 +827,13 @@ const applySteerSnapshotToMessages = (messages: ChatMessage[], entry: PendingTur
   ));
   const attachmentRefs = normalizeTranscriptAttachmentRefs(entry.attachments);
   const backendContent = String(entry.content ?? "");
+  const localComposerFormat = normalizeUserMessageFormat(entry.user_message_format);
   const input = {
     ...(entry.display_content !== undefined ? { content: entry.display_content }
       : existingUserIndex < 0 || withoutPlaceholder[existingUserIndex].backendContent !== backendContent ? { content: backendContent } : {}),
     backendContent,
     messageSource: normalizeMessageSource(entry.metadata),
+    ...(localComposerFormat ? { localComposerFormat } : {}),
     ...(entry.async_request_id !== undefined ? { asyncRequestId: entry.async_request_id } : {}),
     ...(entry.context_refs !== undefined ? { contextRefs: normalizeMessageContextRefs(entry.context_refs) } : {}),
     ...(entry.quoted_message !== undefined ? { quotedMessage: normalizeQuotedMessage(entry.quoted_message) } : {}),

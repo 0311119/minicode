@@ -24,36 +24,88 @@ def validate_resource_identity(attachment_type, identity_key, payload=None):
         raise ValueError("Resource payload must not exceed 65536 bytes")
 
 
-def pull_request_identity(url):
-    parsed = urlparse(url)
-    parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("A pull request URL must identify its original host, owner, repository and number")
-    merge_route = next((index for index in range(2, len(parts) - 2) if parts[index:index + 2] == ["-", "merge_requests"]), None)
-    if len(parts) >= 4 and parts[2] == "pull":
-        owner, repository, number = parts[0], parts[1], parts[3]
-        project_parts = parts[:2]
-    elif merge_route is not None:
-        split = merge_route
-        if parsed.scheme != "https" or parsed.port not in {None, 443} or parsed.username or parsed.password or "\\" in url:
-            raise ValueError("A GitLab merge request requires an HTTPS project URL")
-        owner, repository, number = "/".join(parts[:split - 1]), parts[split - 1], parts[split + 2] if len(parts) > split + 2 else ""
-        project_parts = parts[:split]
-    else:
-        raise ValueError("A pull request URL must identify its original host, owner, repository and number")
-    if not owner or not repository or not number.isascii() or not number.isdigit() or int(number) < 1 or any(
+def _is_github_public_host(host):
+    return host == "github.com" or host.endswith(".github.com") or host.endswith(".ghe.com")
+
+
+def _has_invalid_project_parts(parts):
+    return any(
         not part or part in {".", ".."} or any(char.isspace() or char in "/\\" for char in part)
-        for part in project_parts
+        for part in parts
+    )
+
+
+def _parse_gitlab_merge_request(url, parsed, host):
+    raw_path = parsed.path[1:] if parsed.path.startswith("/") else parsed.path
+    parts = [unquote(part) for part in raw_path.split("/")]
+    if parts and parts[-1] == "":
+        parts.pop()
+    merge_route = next(
+        (index for index in range(2, len(parts) - 2) if parts[index] == "-" and parts[index + 1].lower() == "merge_requests"),
+        None,
+    )
+    if merge_route is None:
+        return None
+    if parsed.scheme != "https" or parsed.port not in {None, 443} or parsed.username or parsed.password or "\\" in url:
+        raise ValueError("A GitLab merge request requires an HTTPS project URL")
+    if _has_invalid_project_parts(parts):
+        raise ValueError("Invalid pull request project identity")
+    owner = "/".join(parts[:merge_route - 1])
+    repository = parts[merge_route - 1]
+    number = parts[merge_route + 2] if len(parts) > merge_route + 2 else ""
+    if not owner or not repository or not number.isascii() or not number.isdigit() or int(number) < 1:
+        raise ValueError("Invalid pull request project identity")
+    return "gitlab", host, owner.lower(), repository.lower(), int(number)
+
+
+def _parse_github_pull_request(parsed, host):
+    if host == "gitlab.com":
+        return None
+    if parsed.username or parsed.password:
+        raise ValueError("Invalid pull request project identity")
+    parts = [unquote(part) for part in parsed.path.strip("/").split("/")]
+    if len(parts) < 4 or parts[2] != "pull":
+        return None
+    owner, repository, number = parts[0], parts[1], parts[3]
+    if (
+        not owner
+        or not repository
+        or not number.isascii()
+        or not number.isdigit()
+        or int(number) < 1
+        or _has_invalid_project_parts(parts[:2])
     ):
         raise ValueError("Invalid pull request project identity")
-    return json.dumps([parsed.hostname.lower().rstrip("."), owner.lower(), repository.lower(), int(number)], separators=(",", ":"))
+    return "github", host, owner.lower(), repository.lower(), int(number)
+
+
+def parse_pull_request_url(url):
+    if not isinstance(url, str):
+        raise ValueError("A pull request URL must identify its original host, owner, repository and number")
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("A pull request URL must identify its original host, owner, repository and number")
+    host = parsed.hostname.lower().rstrip(".")
+    if not _is_github_public_host(host):
+        gitlab = _parse_gitlab_merge_request(url, parsed, host)
+        if gitlab is not None:
+            return gitlab
+    github = _parse_github_pull_request(parsed, host)
+    if github is not None:
+        return github
+    raise ValueError("A pull request URL must identify its original host, owner, repository and number")
+
+
+def pull_request_identity(url):
+    _provider, host, owner, repository, number = parse_pull_request_url(url)
+    return json.dumps([host, owner, repository, number], separators=(",", ":"))
 
 
 def pull_request_resource(url, *, root=None, head_branch=None):
-    identity = pull_request_identity(url)
-    host, owner, repository, number = json.loads(identity)
+    provider, host, owner, repository, number = parse_pull_request_url(url)
+    identity = json.dumps([host, owner, repository, number], separators=(",", ":"))
     project = "/".join(quote(part, safe="") for part in [*owner.split("/"), repository])
-    route = f"-/merge_requests/{number}" if "/-/merge_requests/" in url else f"pull/{number}"
+    route = f"-/merge_requests/{number}" if provider == "gitlab" else f"pull/{number}"
     return identity, {"url": f"https://{host}/{project}/{route}", "root": root, "headBranch": head_branch}
 
 
@@ -95,6 +147,23 @@ class ThreadResourceReferences:
             existing = next((item for item in record.resource_references
                 if item["attachment_type"] == attachment_type and item["identity_key"] == identity_key), None)
             if existing is not None:
+                if attachment_type == "pull_request":
+                    existing_url = existing.get("payload", {}).get("url") if isinstance(existing.get("payload"), dict) else None
+                    repaired = False
+                    if isinstance(existing_url, str) and existing_url:
+                        try:
+                            parse_pull_request_url(existing_url)
+                        except ValueError:
+                            repaired = True
+                    else:
+                        repaired = True
+                    if repaired and isinstance(payload, dict) and isinstance(payload.get("url"), str):
+                        if not isinstance(existing.get("payload"), dict):
+                            existing["payload"] = deepcopy(payload)
+                        else:
+                            existing["payload"]["url"] = payload["url"]
+                        outcome.update(outcome="existing", attachment=deepcopy(existing))
+                        return True
                 outcome.update(outcome="existing", attachment=deepcopy(existing))
                 return False
             if len(record.resource_references) >= 100:

@@ -3,6 +3,9 @@ import { committed, result } from "../stores/indexedDB";
 
 export type LocalUserMessageFormat = "plain" | "markdown";
 
+export const normalizeUserMessageFormat = (value: unknown): LocalUserMessageFormat | undefined =>
+  value === "plain" || value === "markdown" ? value : undefined;
+
 export interface LocalUserMessageFormatSnapshot {
   data: LocalUserMessageFormat | null | undefined;
   isPending: boolean;

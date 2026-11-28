@@ -11,6 +11,7 @@ import {
 } from "../chat/ScrollToBottomButton";
 import type { CommandResultEvent } from "../protocol/events";
 import { attachmentRefFromPayload, sendChatMessage } from "../chat/sendChatMessage";
+import type { LocalUserMessageFormat } from "../chat/localUserMessageFormats";
 import { captureSteerTurnId } from "../lib/steer-command";
 import type { CodeSelectionContext, FollowUpBehavior, MessageContextRef, PermissionMode } from "../stores/types";
 import { contextReferenceLabel, openContextReference } from "../chat/contextReferenceActions";
@@ -318,6 +319,9 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
       : "";
     const contextRefs = [...(thread.contextRefs ?? []), ...(selectionRef ? [selectionRef] : [])];
     const capturedInput = { draft: thread.draft, richDraft: thread.richDraft, selectedContext: thread.selectedContext };
+    const submittedFormat: LocalUserMessageFormat = (thread.richDraft
+      ? Boolean(thread.richDraft.plainTextMode)
+      : useAppStore.getState().composerPlainTextMode) ? "plain" : "markdown";
     const operation = {};
     submittingOperationRef.current = operation;
     const finishSubmission = () => {
@@ -370,6 +374,7 @@ const SideChatThreadPanel = ({ active, owner }: { active: boolean; owner: SideCh
         allowWhileStreaming: thread.isStreaming,
         busyBehavior,
         expectedTurnId,
+        userMessageFormat: submittedFormat,
         awaitAdmission: true,
         onAdmission: consumeNativeInput,
         onModelAccepted: consumeModelInput,

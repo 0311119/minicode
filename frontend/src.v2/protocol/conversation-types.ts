@@ -402,7 +402,7 @@ export interface UserMessageQueueUpdatedEvent {
   reason?: string;
   target_message_id?: string;
   turn_mode?: "follow_up" | "steer";
-  input?: { content: string; attachments?: Record<string, unknown>[]; display_content?: string; metadata?: Record<string, unknown>;
+  input?: { content: string; attachments?: Record<string, unknown>[]; display_content?: string; user_message_format?: "plain" | "markdown"; metadata?: Record<string, unknown>;
     context_refs?: MessageContextRef[]; quoted_message?: ComposerQuote | null; code_review?: import("./code-review-types").CodeReviewScope; async_request_id?: string };
 }
 
@@ -413,6 +413,7 @@ export interface UserMessageQueueUpdateCommand {
   content: string;
   attachments?: Record<string, unknown>[];
   display_content?: string;
+  user_message_format?: "plain" | "markdown";
   context_refs?: MessageContextRef[];
   quoted_message?: ComposerQuote | null;
   code_review?: import("./code-review-types").CodeReviewScope;

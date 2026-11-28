@@ -18,7 +18,7 @@ import { submitQueuedMessageEdit } from "../composer/queued-message-edit";
 import { reconcileRetainedInputOutcome } from "../composer/retainedComposerInputs";
 import { normalizeMessageSource } from "./transcriptHydration";
 import { currentSettingsHost } from "../protocol/settings-host";
-import { readLocalUserMessageFormat, saveLocalUserMessageFormat, type LocalUserMessageFormat } from "./localUserMessageFormats";
+import { normalizeUserMessageFormat, readLocalUserMessageFormat, saveLocalUserMessageFormat, type LocalUserMessageFormat } from "./localUserMessageFormats";
 
 export interface SendChatMessageOptions {
   /** Captured session transport and live source ownership for app actions. */
@@ -167,6 +167,7 @@ const appendLocalUserTurn = ({
   attachmentRefs,
   assistantMessageId,
   userMessageId,
+  userMessageFormat,
   retryFromMessageId,
   queued,
   includeAssistant = true,
@@ -183,6 +184,7 @@ const appendLocalUserTurn = ({
   attachmentRefs: MessageAttachmentRef[];
   assistantMessageId: string;
   userMessageId: string;
+  userMessageFormat?: LocalUserMessageFormat;
   retryFromMessageId?: string;
   queued: boolean;
   includeAssistant?: boolean;
@@ -209,6 +211,7 @@ const appendLocalUserTurn = ({
       backendContent,
       codeReview,
       messageSource,
+      ...(userMessageFormat ? { localComposerFormat: userMessageFormat } : {}),
       quotedMessage: quotedMessage ? { ...quotedMessage } : null,
       contextRefs,
       attachmentRefs,
@@ -592,6 +595,7 @@ const dispatchChatMessage = ({
       codeReview,
       assistantMessageId,
       userMessageId,
+      userMessageFormat,
       retryFromMessageId,
       queued,
       includeAssistant: !awaitAdmission,
@@ -606,7 +610,7 @@ const dispatchChatMessage = ({
     if (awaitAdmission || (isRetry && !skipLocalAppend)) pendingInputs.set(command.client_command_id!, {
       content: contentForDisplay, backendContent: contentForBackend, quotedMessage, codeReview, asyncRequestId,
       conversationId: targetConversationId, contextRefs, attachmentRefs: displayAttachmentRefs,
-      assistantMessageId, userMessageId, retryFromMessageId, queued: isRetry ? false : queued,
+      assistantMessageId, userMessageId, userMessageFormat, retryFromMessageId, queued: isRetry ? false : queued,
       workspaceRoot: state.workingDirectory,
       onAdmission: acceptInput, onRejected: rejectInput, onModelAccepted: acceptModelInput,
     });
@@ -686,12 +690,16 @@ const dispatchChatMessage = ({
   }
 };
 
-const publicUserInputPresentation = (input: NonNullable<UserMessageQueueUpdatedEvent["input"]>) => ({
-  content: input.display_content ?? input.content,
-  backendContent: input.content,
-  codeReview: input.code_review,
-  messageSource: normalizeMessageSource(input.metadata),
-});
+const publicUserInputPresentation = (input: NonNullable<UserMessageQueueUpdatedEvent["input"]>) => {
+  const userMessageFormat = normalizeUserMessageFormat(input.user_message_format);
+  return {
+    content: input.display_content ?? input.content,
+    backendContent: input.content,
+    codeReview: input.code_review,
+    ...(userMessageFormat ? { userMessageFormat } : {}),
+    messageSource: normalizeMessageSource(input.metadata),
+  };
+};
 
 const appendAdmittedInput = (input: Parameters<typeof appendLocalUserTurn>[0] & { workspaceRoot: string }, owner: string, queued: boolean, started = false) => {
   const state = useAppStore.getState();

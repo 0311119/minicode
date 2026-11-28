@@ -1,3 +1,4 @@
+import { normalizeUserMessageFormat } from "./localUserMessageFormats";
 import { isGuardianAssessment } from "../protocol/guardian-types";
 import { isMcpAppReceipt } from "../protocol/mcp-app-types";
 import { isMcpToolSource } from "../protocol/mcp-tool-source";
@@ -36,6 +37,7 @@ export type BackendTranscriptMessage = {
   role?: unknown;
   content?: unknown;
   display_content?: unknown;
+  user_message_format?: unknown;
   submitted_content?: unknown;
   code_review?: import("../protocol/code-review-types").CodeReviewScope;
   quoted_message?: unknown;
@@ -926,6 +928,7 @@ export const hydrateMessages = (
     const timestamp = toTimestamp(message.timestamp, index);
     const id = typeof message.id === "string" && message.id ? message.id : `m-${index}-${timestamp}`;
     const messageTurnId = stringValue(message.turnId ?? message.turn_id);
+    const localComposerFormat = role === "user" ? normalizeUserMessageFormat(message.user_message_format) : undefined;
     const turnDiff = role === "assistant" ? messageTurnDiff(message.metadata, id, messageTurnId) : undefined;
     return {
       toolPage,
@@ -934,6 +937,7 @@ export const hydrateMessages = (
       turnDiff,
       role,
       content,
+      ...(localComposerFormat ? { localComposerFormat } : {}),
       ...(realtimeItem ? { realtimeItem, realtimeCompleted: true } : {}),
       asyncRequestId: message.async_request_id,
       ...(hasDisplayContent ? { backendContent } : {}),

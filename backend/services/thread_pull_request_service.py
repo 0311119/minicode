@@ -11,7 +11,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from backend.async_cleanup import to_thread_cancel_safe
-from backend.conversations.thread_resources import pull_request_identity
+from backend.conversations.thread_resources import parse_pull_request_url, pull_request_identity
 from backend.services.github_service import github_cli_command, github_command_env
 from backend.services.workspace_api_service import capture_workspace_execution
 from backend.subprocesses import communicate, spawn_exec
@@ -71,14 +71,14 @@ async def linked_pull_request_status(session, conversation_id, resource_id):
         raise HTTPException(409, "The saved pull request has no usable URL")
     url = payload["url"]
     try:
-        identity = pull_request_identity(url)
+        provider, host, owner, repository_name, number = parse_pull_request_url(url)
+        identity = json.dumps([host, owner, repository_name, number], separators=(",", ":"))
     except ValueError as error:
         raise HTTPException(409, str(error)) from error
     if identity != reference["identity_key"]:
         raise HTTPException(409, "The saved pull request URL does not match its identity")
-    gitlab = "/-/merge_requests/" in url
+    gitlab = provider == "gitlab"
     if gitlab:
-        host, owner, repository_name, number = json.loads(identity)
         endpoint = f"projects/{quote(owner + '/' + repository_name, safe='')}/merge_requests/{number}"
         program, arguments = "glab", ["api", "--hostname", host, endpoint]
     else:
