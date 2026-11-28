@@ -422,7 +422,13 @@ def list_managed_worktrees(*, repository=None, ws_manager=None) -> list[dict]:
     return sorted(results, key=lambda record: record["last_used_at"], reverse=True)
 
 
-def remove_managed_worktree(path: str, *, repository=None, ws_manager=None) -> dict:
+def remove_managed_worktree(
+    path: str,
+    *,
+    repository=None,
+    ws_manager=None,
+    archive_conversations: bool = False,
+) -> dict:
     from backend.agent.conversation_query_guard import conversation_query_guards
     from backend.conversations.repository import ConversationRepository
     from backend.workspace.worktree import NotGitRepositoryError, WorktreeManager
@@ -456,11 +462,27 @@ def remove_managed_worktree(path: str, *, repository=None, ws_manager=None) -> d
         removal = manager.safe_remove_worktree(target, snapshot=False)
         if not removal.removed:
             return {"removed": False, "snapshot_id": snapshot.id, "error": removal.error}
+        archived_conversation_ids: list[str] = []
         for conversation_id in record["conversation_ids"]:
             repository.thread_resources.add(conversation_id, "worktree_snapshot", snapshot.id, snapshot.to_dict())
             repository.update_workspace_binding(conversation_id, workspace_root=record["repo_root"],
                 git_branch="", worktree_path="", git_isolated=False)
-        return {"removed": True, "snapshot_id": snapshot.id, "error": None}
+            if archive_conversations:
+                archived_summary = repository.set_archived(conversation_id, True)
+                if archived_summary is not None:
+                    archived_conversation_ids.append(conversation_id)
+                try:
+                    from backend.memory.generation import evict_thread_memory_outputs
+
+                    evict_thread_memory_outputs(record["repo_root"], conversation_id)
+                except Exception:
+                    logger.exception("Failed to evict memory outputs for archived worktree chat %s", conversation_id)
+        return {
+            "removed": True,
+            "snapshot_id": snapshot.id,
+            "archived_conversation_ids": archived_conversation_ids,
+            "error": None,
+        }
     finally:
         for transition in transitions:
             guards.release_transition(transition)

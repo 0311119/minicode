@@ -1,8 +1,11 @@
 """Settings and lifecycle actions for host-local managed worktrees."""
+import logging
+
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict
 
 from backend.api import _state
+from backend.async_cleanup import to_thread_cancel_safe
 from backend.services.worktree_settings_service import (
     WorktreePreferences, default_worktree_root, get_worktree_preferences,
     list_managed_worktrees, remove_managed_worktree, update_worktree_preferences,
@@ -11,6 +14,7 @@ from backend.services.worktree_settings_service import (
 )
 
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -69,8 +73,26 @@ class WorktreeRemovalRequest(BaseModel):
 
 
 @router.post("/api/settings/worktrees/remove")
-def remove_worktree(request: WorktreeRemovalRequest) -> dict:
+async def remove_worktree(request: WorktreeRemovalRequest) -> dict:
     try:
-        return remove_managed_worktree(request.path, ws_manager=_state.ws_manager)
+        result = await to_thread_cancel_safe(
+            remove_managed_worktree,
+            request.path,
+            ws_manager=_state.ws_manager,
+            archive_conversations=True,
+        )
     except OSError as error:
         raise HTTPException(500, f"无法移除 Worktree：{error}") from error
+    ws_manager = _state.ws_manager
+    if result.get("removed") and result.get("archived_conversation_ids") and ws_manager is not None:
+        for session in ws_manager.iter_sessions():
+            if not getattr(session, "is_connected", False):
+                continue
+            try:
+                await session.send_conversation_list()
+            except Exception:
+                logger.exception(
+                    "Failed to broadcast conversation list after archiving worktree chats for session %s",
+                    getattr(session, "session_id", ""),
+                )
+    return result

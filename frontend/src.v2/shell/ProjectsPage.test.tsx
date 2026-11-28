@@ -467,3 +467,30 @@ it.each([
   expect(useAppStore.getState().draft).toBe("keep unsaved");
   void cancelLabel;
 });
+
+it("FE-WORKTREE-KNOWN-CHAT-SWITCH-BYPASSES-SERVER: clicking a recent chat on ProjectsPage sends conversation.switch via requestConversationSwitch without bypassing server authority", () => {
+  projects = [{ path: "C:/RepoA", name: "Repo A", project_type: "project", last_opened: 10, source_folders: ["C:/RepoA"], pinned: true, named: true }];
+  useAppStore.setState({
+    projectsOpen: true,
+    conversationId: "conv-current",
+    pendingConversationSwitchId: null,
+    isConnected: true,
+    conversations: [
+      { id: "conv-current", title: "Current chat", updatedAt: "", workspaceRoot: "C:/RepoA", executionCwd: "C:/RepoA" },
+      { id: "conv-recent", title: "Recent project chat", updatedAt: "2026-11-28T10:00:00Z", workspaceRoot: "C:/RepoA", executionCwd: "C:/RepoA" },
+    ],
+    recentWorkspaces: [
+      { path: "C:/RepoA", name: "Repo A", projectType: "project", lastOpened: 10, sourceFolders: ["C:/RepoA"], pinned: true, named: true },
+    ],
+  });
+  mocks.sendRecent.mockReturnValue(true);
+  render(<ProjectsPage />);
+  fireEvent.click(screen.getByRole("button", { name: "展开/折叠项目" }));
+  fireEvent.click(screen.getByRole("button", { name: "Recent project chat" }));
+  expect(mocks.sendRecent).toHaveBeenCalledWith(expect.objectContaining({
+    type: "conversation.switch",
+    conversation_id: "conv-recent",
+  }));
+  expect(useAppStore.getState().conversationId).toBe("conv-current");
+  expect(useAppStore.getState().pendingConversationSwitchId).toBe("conv-recent");
+});

@@ -221,7 +221,7 @@ export function ProjectsPage() {
                   aria-label={t("{projectName} 中的最近聊天", { projectName: displayName })}
                 >
                   {visibleChats.length > 0
-                    ? visibleChats.map(chat => <button type="button" key={chat.id} onClick={() => { useAppStore.getState().switchConversation(chat.id); close(); }}>{chat.title}</button>)
+                    ? visibleChats.map(chat => <button type="button" key={chat.id} onClick={() => { useAppStore.getState().requestConversationSwitch(chat.id); close(); }}>{chat.title}</button>)
                     : <p className="mc-project-chats-empty">{t("暂无聊天")}</p>}
                 </div>
               )}

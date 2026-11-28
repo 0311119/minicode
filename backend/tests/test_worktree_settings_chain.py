@@ -183,3 +183,105 @@ def test_list_managed_worktrees_skips_removed_records_and_resolves_alias_paths(t
     assert listed[0]["can_remove"] is False
     assert listed[0]["protection_reason"] == "pinned"
 
+
+def test_remove_worktree_archives_linked_chats_evicts_memory_and_keeps_snapshot_and_peers(
+    tmp_path, monkeypatch,
+):
+    import asyncio
+    from unittest.mock import AsyncMock
+    from backend.api import _state as api_state, routes_worktree_settings
+    from backend.memory.file_memory import FileMemory
+    from backend.memory.job_store import MEMORY_DB_NAME, MemoryJobStore
+    from backend.memory.settings import MemoryVersion
+    from backend.services import worktree_settings_service as wt_service
+
+    monkeypatch.setattr("backend.memory.file_memory.DATA_ROOT", tmp_path / "memory-data")
+    monkeypatch.setattr("backend.memory.file_memory.MEMORY_DIR", tmp_path / "memory-data" / "memory")
+    monkeypatch.setattr(wt_service, "WORKTREE_PREFERENCES_FILE", tmp_path / "worktree-preferences.json")
+    monkeypatch.setattr(wt_service, "MANAGED_WORKTREES_FILE", tmp_path / "managed-worktrees.json")
+
+    repo = repository(tmp_path / "repo")
+    manager = WorktreeManager(repo)
+    pool = wt_service.managed_worktree_root()
+    pool.mkdir(parents=True)
+    clean_tree = pool / "clean-linked"
+    dirty_tree = pool / "dirty-linked"
+    assert manager.create_worktree(clean_tree, branch="codex/clean-linked", new_branch=True)
+    assert manager.create_worktree(dirty_tree, branch="codex/dirty-linked", new_branch=True)
+    # Unique committed file on clean worktree branch (not on main).
+    (clean_tree / "worktree-only.txt").write_text("only in clean worktree\n", encoding="utf-8")
+    git(clean_tree, "add", "worktree-only.txt")
+    git(clean_tree, "commit", "-m", "Worktree unique commit")
+    expected_blob = git(clean_tree, "rev-parse", "HEAD:worktree-only.txt").strip()
+    (dirty_tree / "uncommitted.txt").write_text("dirty change\n", encoding="utf-8")
+
+    wt_service.register_managed_worktree(clean_tree, repo, branch="codex/clean-linked")
+    wt_service.register_managed_worktree(dirty_tree, repo, branch="codex/dirty-linked")
+
+    conversations = ConversationRepository(tmp_path / "conversations")
+    main_chat = conversations.create_conversation(workspace_root=str(repo), title="Main chat")
+    linked_chat = conversations.create_conversation(workspace_root=str(clean_tree), git_isolated=True, title="Linked clean chat")
+    conversations.update_workspace_binding(
+        linked_chat.id, workspace_root=str(clean_tree), worktree_path=str(clean_tree), git_branch="codex/clean-linked", git_isolated=True,
+    )
+    dirty_chat = conversations.create_conversation(workspace_root=str(dirty_tree), git_isolated=True, title="Linked dirty chat")
+    conversations.update_workspace_binding(
+        dirty_chat.id, workspace_root=str(dirty_tree), worktree_path=str(dirty_tree), git_branch="codex/dirty-linked", git_isolated=True,
+    )
+
+    recent = int(__import__("time").time())
+    mem = FileMemory.for_workspace(repo, version=MemoryVersion.V2)
+    store = MemoryJobStore(mem.memory_dir / MEMORY_DB_NAME, reset_lock=mem.reset_lock, version=MemoryVersion.V2)
+    for tid in (linked_chat.id, main_chat.id):
+        claim = store.claim_stage1(thread_id=tid, source_revision=1, worker_id="w1", lease_seconds=60, retry_limit=1, max_running_jobs=8, now=recent)
+        assert claim is not None
+        assert store.complete_stage1(claim, raw_memory=tid, rollout_summary=tid, rollout_slug=tid[:6], source_updated_at=recent, now=recent + 1)
+
+    send_list = AsyncMock()
+    ws_manager = SimpleNamespace(
+        execution_contexts=SimpleNamespace(contexts=lambda: []),
+        resource_sessions=lambda: (),
+        iter_sessions=lambda: (SimpleNamespace(session_id="ws-1", is_connected=True, send_conversation_list=send_list),),
+    )
+
+    # 1. Dirty worktree removal fails and keeps dirty_chat unarchived & directory intact.
+    orig_remove_managed = wt_service.remove_managed_worktree
+    monkeypatch.setattr(routes_worktree_settings, "remove_managed_worktree",
+        lambda path, *, ws_manager=None, archive_conversations=False: orig_remove_managed(
+            path, repository=conversations, ws_manager=ws_manager, archive_conversations=archive_conversations,
+        ))
+    monkeypatch.setattr(api_state, "ws_manager", ws_manager)
+
+    dirty_result = asyncio.run(routes_worktree_settings.remove_worktree(
+        routes_worktree_settings.WorktreeRemovalRequest(path=str(dirty_tree))
+    ))
+    assert dirty_result["removed"] is False
+    assert dirty_result["error"] == "Worktree has local changes"
+    assert dirty_tree.exists()
+    assert conversations.get_conversation(dirty_chat.id).archived is False
+    send_list.assert_not_awaited()
+
+    # 2. Clean worktree removal deletes dir, archives linked_chat, keeps snapshot readable, evicts memory, broadcasts WS list, leaves main & dirty unarchived.
+    clean_result = asyncio.run(routes_worktree_settings.remove_worktree(
+        routes_worktree_settings.WorktreeRemovalRequest(path=str(clean_tree))
+    ))
+    assert clean_result["removed"] is True
+    assert clean_result["archived_conversation_ids"] == [linked_chat.id]
+    assert not clean_tree.exists()
+    archived_linked = conversations.get_conversation(linked_chat.id)
+    assert archived_linked is not None and archived_linked.archived is True
+    assert archived_linked.worktree_path == ""
+    assert archived_linked.workspace_root == str(repo)
+    assert conversations.get_conversation(main_chat.id).archived is False
+    assert conversations.get_conversation(dirty_chat.id).archived is False
+    summaries = {item.id: item for item in conversations.list_conversations()}
+    assert summaries[linked_chat.id].archived is True
+    assert summaries[main_chat.id].archived is False
+    assert summaries[dirty_chat.id].archived is False
+    # Snapshot can still read back unique file hash.
+    snap = next(item for item in manager.list_snapshots() if item.id == clean_result["snapshot_id"])
+    assert git(repo, "rev-parse", f"{snap.snapshot_sha}:worktree-only.txt").strip() == expected_blob
+    # Memory outputs for linked_chat evicted while main_chat retained.
+    assert [o.thread_id for o in store.list_stage1_outputs(limit=None, max_unused_days=30)] == [main_chat.id]
+    send_list.assert_awaited_once()
+

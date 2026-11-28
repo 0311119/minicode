@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Info, SquarePen, Trash2 } from "../lib/icons";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, Info, Pin, SquarePen, Trash2 } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
@@ -15,9 +15,53 @@ type CreationPreference = "ask" | "always" | "dirty" | "never";
 type RepositoryPreference = { repository: { host_id: "local"; common_dir: string; root: string }; preference: CreationPreference | null; cwd: string | null };
 const creationLabels = { ask: "需要时询问", always: "始终允许", dirty: "工作区有未提交更改时允许", never: "从不创建" } as const;
 type Preferences = { default_creation_preference: CreationPreference; confirm_before_delete: boolean; worktree_root: string; default_worktree_root: string; auto_cleanup_enabled: boolean; keep_count: number; upstream_refresh_mode: "best-effort" | "never" };
-type ManagedWorktree = { path: string; repo_root: string; branch: string; pinned: boolean; conversation_ids: string[]; can_remove: boolean; protection_reason: string };
+type ManagedWorktree = { path: string; repo_root: string; branch: string; pinned: boolean; conversation_ids: string[]; can_remove: boolean; protection_reason: string; last_used_at?: string };
+type PendingFocusAction =
+  | { mode: "trigger"; element: HTMLElement }
+  | { mode: "after-delete"; deletedPath: string; neighborPaths: string[] };
 const EMPTY_CONVERSATIONS: never[] = [];
 const describeError = (reason: unknown) => reason instanceof Error ? reason.message : String(reason);
+const pathBasename = (value: string): string => value.split(/[\\/]/).filter(Boolean).pop() || value;
+
+function protectionReasonMessage(
+  reason: string,
+  pinned: boolean,
+  t: ReturnType<typeof useI18n>["t"],
+): string | undefined {
+  if (!reason && !pinned) return undefined;
+  switch (reason) {
+    case "pinned":
+      return t("已置顶的聊天会阻止此工作树被删除");
+    case "repository_not_trusted":
+      return t("原仓库尚未受信任，无法删除此工作树");
+    case "loaded_or_running_conversation":
+      return t("有正在打开或运行中的聊天正在使用此工作树");
+    case "loaded_workspace":
+      return t("当前工作区正在使用此工作树");
+    case "live_workspace_resources":
+      return t("此工作树仍有活动中的终端或资源");
+    case "live_agent":
+      return t("有正在运行的子代理正在使用此工作树");
+    default:
+      if (pinned) return t("已置顶的聊天会阻止此工作树被删除");
+      return reason ? t("此工作树当前受保护，无法删除") : undefined;
+  }
+}
+
+function collectNeighborRowPaths(trigger: HTMLElement | null): string[] {
+  if (!trigger) return [];
+  const inventory = trigger.closest("#worktree-inventory");
+  const currentRow = trigger.closest<HTMLElement>("[data-worktree-row]");
+  if (!inventory || !currentRow) return [];
+  const rows = Array.from(inventory.querySelectorAll<HTMLElement>("[data-worktree-row]"));
+  const index = rows.indexOf(currentRow);
+  if (index < 0) return [];
+  const candidates = [rows[index + 1], rows[index - 1]]
+    .map(row => row?.dataset.worktreePath ?? "")
+    .filter(Boolean);
+  return candidates;
+}
+
 export function WorktreesTab({ active = true }: { active?: boolean }) {
   const { t } = useI18n();
   const conversations = useAppStore(state => active ? state.conversations : EMPTY_CONVERSATIONS);
@@ -25,7 +69,12 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
   const [repositories, setRepositories] = useState<RepositoryPreference[]>([]);
   const [repositoriesExpanded, setRepositoriesExpanded] = useState(false);
   const repositoryListId = useId();
+  const inventorySectionId = useId();
   const [trees, setTrees] = useState<ManagedWorktree[]>([]);
+  const [collapsedRepoGroups, setCollapsedRepoGroups] = useState<Set<string>>(() => new Set());
+  const [openChatMenuPath, setOpenChatMenuPath] = useState<string | null>(null);
+  const chatMenuRootRef = useRef<HTMLDivElement | null>(null);
+  const chatMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
   const [root, setRoot] = useState<string | null>(null);
   const [count, setCount] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -38,14 +87,45 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
   const readOperation = useRef<AbortController>();
   const removalOperation = useRef<symbol>();
   const autoCleanupConfirmOperation = useRef<symbol>();
+  const pendingFocusRef = useRef<PendingFocusAction | null>(null);
   useEffect(() => {
     setRemoving(false);
     setConfirmingAutoCleanupDisable(false);
+    setOpenChatMenuPath(null);
+    pendingFocusRef.current = null;
     return () => {
       removalOperation.current = undefined;
       autoCleanupConfirmOperation.current = undefined;
     };
   }, [active]);
+  useEffect(() => {
+    if (!openChatMenuPath) return;
+    const closeMenu = (restoreTriggerFocus: boolean) => {
+      const trigger = chatMenuTriggerRef.current;
+      setOpenChatMenuPath(null);
+      if (restoreTriggerFocus && trigger?.isConnected) {
+        queueMicrotask(() => {
+          if (trigger.isConnected) trigger.focus({ preventScroll: true });
+        });
+      }
+    };
+    const handlePointerDown = (event: PointerEvent) => {
+      if (chatMenuRootRef.current?.contains(event.target as Node)) return;
+      closeMenu(false);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenu(true);
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [openChatMenuPath]);
   useEffect(() => {
     if (!active) return;
     const controller = readOperation.current = new AbortController(); setError("");
@@ -63,6 +143,28 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     });
     return () => controller.abort();
   }, [active, revision]);
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending || removing) return;
+    if (pending.mode === "trigger") {
+      pendingFocusRef.current = null;
+      if (pending.element.isConnected && !pending.element.hasAttribute("disabled")) {
+        pending.element.focus({ preventScroll: true });
+      }
+      return;
+    }
+    if (loading) return;
+    if (trees.some(tree => tree.path === pending.deletedPath)) return;
+    pendingFocusRef.current = null;
+    const inventory = document.getElementById("worktree-inventory");
+    if (!inventory) return;
+    const rows = Array.from(inventory.querySelectorAll<HTMLElement>("[data-worktree-row]"));
+    const neighbor = pending.neighborPaths
+      .map(candidate => rows.find(row => row.dataset.worktreePath === candidate))
+      .find((row): row is HTMLElement => Boolean(row));
+    const target = neighbor ?? inventory.querySelector<HTMLElement>("[data-worktree-inventory-heading]");
+    target?.focus({ preventScroll: true });
+  }, [loading, removing, trees]);
   const write = async (path: string, patch: unknown, receive: (value: unknown) => void) => {
     // A read that started before this write could land after it and revert the
     // saved value; cancel it and reload once the write has settled.
@@ -93,18 +195,23 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
     write("/api/settings/worktrees/repositories", { repository: row.repository, cwd: row.cwd, preference }, value => {
       setRepositories((value as { repositories: RepositoryPreference[] }).repositories);
     });
-  const remove = async (tree: ManagedWorktree) => {
-    if (!active || removalOperation.current) return;
+  const remove = async (tree: ManagedWorktree, trigger?: HTMLElement | null) => {
+    if (!active || removalOperation.current || busy || !tree.can_remove) return;
     const operation = removalOperation.current = Symbol();
     const current = () => removalOperation.current === operation;
+    const neighborPaths = collectNeighborRowPaths(trigger ?? null);
     setRemoving(true); setError("");
     try {
       if (preferences?.confirm_before_delete !== false) {
         let dontAskAgain = false;
         const confirmed = await showConfirm({ title: t("删除此工作树？"), confirmLabel: t("删除工作树"), danger: true,
-          message: <div className="settings-worktree-delete-copy"><p>{t("这将删除工作树中的文件。删除前会保存快照，以便恢复。")}</p><code>{tree.path}</code>
+          message: <div className="settings-worktree-delete-copy"><p>{t("这将删除工作树中的文件并归档使用此工作树的聊天。删除前会保存快照，以便恢复。")}</p><code>{tree.path}</code>
             <label className="settings-worktree-delete-remember"><input type="checkbox" name="dontAskAgain" onChange={event => { dontAskAgain = event.target.checked; }} /><span>{t("不再询问")}</span></label></div> });
-        if (!current() || !confirmed) return;
+        if (!current()) return;
+        if (!confirmed) {
+          if (trigger) pendingFocusRef.current = { mode: "trigger", element: trigger };
+          return;
+        }
         if (dontAskAgain) {
           const saved = await save({ confirm_before_delete: false });
           if (!current()) return;
@@ -116,8 +223,14 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       const result = await response.json() as { removed: boolean; error?: string };
       if (!result.removed) throw new Error(result.error === "Worktree has local changes" ? t("工作树有未提交的更改，无法删除。") : result.error || t("无法删除工作树。"));
+      pendingFocusRef.current = { mode: "after-delete", deletedPath: tree.path, neighborPaths };
       setRevision(value => value + 1);
-    } catch (reason) { if (current()) setError(describeError(reason)); }
+    } catch (reason) {
+      if (current()) {
+        setError(describeError(reason));
+        if (trigger) pendingFocusRef.current = { mode: "trigger", element: trigger };
+      }
+    }
     finally { if (current()) { removalOperation.current = undefined; setRemoving(false); } }
   };
   const commitRoot = () => {
@@ -177,8 +290,44 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
   };
   const isEmpty = preferences !== null && trees.length === 0;
   const savedRepositoryCount = repositories.filter(row => row.preference !== null).length;
-  const repositoryName = (row: RepositoryPreference) => row.repository.root.split(/[\\/]/).filter(Boolean).pop() || row.repository.root;
+  const repositoryName = (row: RepositoryPreference) => pathBasename(row.repository.root);
   const duplicateNames = new Set(repositories.map(repositoryName).filter((name, index, names) => names.indexOf(name) !== index));
+
+  const treeGroups = useMemo(() => {
+    const groups = new Map<string, { key: string; repoRoot: string | null; label: string; trees: ManagedWorktree[] }>();
+    for (const tree of trees) {
+      const repoRoot = tree.repo_root?.trim() || null;
+      const key = repoRoot ?? "__unknown__";
+      let group = groups.get(key);
+      if (!group) {
+        group = { key, repoRoot, label: repoRoot ? pathBasename(repoRoot) : t("未知仓库"), trees: [] };
+        groups.set(key, group);
+      }
+      group.trees.push(tree);
+    }
+    const items = Array.from(groups.values());
+    const nameCounts = new Map<string, number>();
+    for (const group of items) {
+      if (group.repoRoot) nameCounts.set(group.label, (nameCounts.get(group.label) ?? 0) + 1);
+    }
+    return items.map(group => ({
+      ...group,
+      displayLabel: group.repoRoot && (nameCounts.get(group.label) ?? 0) > 1 ? group.repoRoot : group.label,
+    })).sort((a, b) => Number(a.repoRoot === null) - Number(b.repoRoot === null));
+  }, [t, trees]);
+
+  const conversationMap = useMemo(
+    () => new Map(conversations.map(chat => [chat.id, chat])),
+    [conversations],
+  );
+
+  const openLinkedChat = (conversationId: string) => {
+    setOpenChatMenuPath(null);
+    const state = useAppStore.getState();
+    state.requestConversationSwitch(conversationId);
+    state.toggleSettings();
+  };
+
   return <>
     {error && <p className="settings-worktrees-error" role="alert">{error}</p>}
     <div className="settings-worktrees-content">
@@ -206,13 +355,149 @@ export function WorktreesTab({ active = true }: { active?: boolean }) {
         <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("保留的工作树数量")}</div><div className="settings-row-description">{t("较旧的工作树会自动删除。已置顶或进行中的聊天所用的工作树会保留。")}</div></div><input type="number" min={1} step={1} inputMode="numeric" aria-label={t("保留的工作树数量")} disabled={!preferences || busy || !preferences.auto_cleanup_enabled} value={count ?? preferences?.keep_count ?? ""} onChange={event => setCount(event.target.value)} onBlur={commitKeepCount} onKeyDown={event => { if (event.key === "Enter" && !isImeComposingEvent(event)) { event.preventDefault(); commitKeepCount(); } }} /></div>
         <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("删除工作树前询问")}</div><div className="settings-row-description">{t("适用于你手动删除的工作树。")}</div></div><button type="button" className="settings-toggle" role="switch" aria-label={t("删除工作树前询问")} disabled={!preferences || busy} aria-checked={preferences?.confirm_before_delete ?? true} data-active={preferences?.confirm_before_delete ?? true} onClick={() => void save({ confirm_before_delete: !preferences!.confirm_before_delete })}><span /></button></div>
       </div></section>
-      <section className="settings-group"><div className="settings-section-heading settings-section-heading-row"><h3 className="settings-group-title">{t(isEmpty ? "暂无工作树" : "工作树")}</h3><button type="button" className="settings-icon-button settings-refresh-button settings-worktrees-refresh" aria-label={t("刷新")} title={t("刷新")} disabled={loading} aria-busy={loading} onClick={() => setRevision(value => value + 1)}>
+      <section id="worktree-inventory" className="settings-group"><div className="settings-section-heading settings-section-heading-row"><h3 className="settings-group-title" data-worktree-inventory-heading="true" tabIndex={-1}>{t(isEmpty ? "暂无工作树" : "工作树")}</h3><button type="button" className="settings-icon-button settings-refresh-button settings-worktrees-refresh" aria-label={t("刷新")} title={t("刷新")} disabled={loading} aria-busy={loading} onClick={() => setRevision(value => value + 1)}>
         {loading ? <span className="settings-refresh-spinner"><SettingsSourceIcon icon="spinner" size={12} /></span> : <SettingsSourceIcon icon="refresh" />}
       </button></div>
         {!preferences && !error && <p className="settings-page-note" role="status">{t("正在获取工作树详情…")}</p>}
-        <div className={isEmpty ? "settings-card settings-worktrees-empty-card" : "settings-card"}>
-          {isEmpty && <p className="settings-worktrees-empty settings-section-description">{t("MiniCode 创建的工作树将显示在这里。")}</p>}
-          {trees.map(tree => <details key={tree.path} className="settings-detail-block"><summary className="settings-row settings-row-compact"><span className="settings-row-copy"><span className="settings-row-title">{tree.repo_root.split(/[\\/]/).pop()} · {tree.branch}</span><span className="settings-row-description">{tree.path}</span></span></summary><div className="settings-worktrees-detail-body"><div className="settings-worktrees-detail-actions"><button type="button" className="settings-action-button" onClick={() => { const state = useAppStore.getState(); state.startConversationDraft({ bindWorkspace: true, workspaceRoot: tree.path, appMode: "cowork" }); }}><SquarePen size={15} />{t("在此工作树中新建聊天")}</button><button type="button" className="settings-action-button" disabled={busy || !tree.can_remove} title={tree.protection_reason} onClick={() => { void remove(tree); }}><Trash2 size={15} />{t("删除")}</button></div><h4 className="settings-worktrees-detail-heading">{t("已知聊天")}</h4><div className="settings-worktrees-known-chats">{tree.conversation_ids.map(id => <button type="button" className="settings-action-button" key={id} onClick={() => { const state = useAppStore.getState(); state.switchConversation(id); state.toggleSettings(); }}>{conversations.find(chat => chat.id === id)?.title || id}</button>)}</div></div></details>)}</div>
+        {isEmpty && <div className="settings-card settings-worktrees-empty-card"><p className="settings-worktrees-empty settings-section-description">{t("MiniCode 创建的工作树将显示在这里。")}</p></div>}
+        {!isEmpty && treeGroups.length > 0 && <div className="settings-worktrees-groups">{treeGroups.map(group => {
+          const expanded = !collapsedRepoGroups.has(group.key);
+          const groupContentId = `${inventorySectionId}-${group.key}`;
+          return <div key={group.key} className="settings-card settings-worktrees-group-card">
+            <button type="button" className="settings-row settings-row-compact settings-worktrees-group-header" aria-expanded={expanded} aria-controls={groupContentId} onClick={() => setCollapsedRepoGroups(prev => {
+              const next = new Set(prev);
+              if (next.has(group.key)) next.delete(group.key);
+              else next.add(group.key);
+              return next;
+            })}>
+              <span className="settings-worktrees-group-title" dir={group.repoRoot ? "ltr" : undefined} title={group.repoRoot ?? undefined}>{group.displayLabel}</span>
+              <span className="settings-worktrees-group-meta">
+                <span className="settings-worktrees-group-count">{t("{count} 个工作树", { count: group.trees.length })}</span>
+                {expanded ? <ChevronDown size={15} aria-hidden="true" /> : <ChevronRight size={15} aria-hidden="true" />}
+              </span>
+            </button>
+            {expanded && <div id={groupContentId} className="settings-worktrees-group-list">
+              {group.trees.map((tree, index) => {
+                const pinned = Boolean(tree.pinned || tree.protection_reason === "pinned");
+                const pinnedHint = pinned ? t("已置顶的聊天会阻止此工作树被删除") : undefined;
+                const protectedHint = !tree.can_remove ? protectionReasonMessage(tree.protection_reason, pinned, t) : undefined;
+                const deleteTooltip = protectedHint ?? (preferences?.confirm_before_delete !== false ? t("删除工作树") : t("删除"));
+                const pinnedHintId = `${inventorySectionId}-pin-${index}-${tree.path}`;
+                const linkedChats = tree.conversation_ids.map(id => {
+                  const chat = conversationMap.get(id);
+                  return {
+                    id,
+                    title: chat ? (chat.title.trim() || t("未命名对话")) : id,
+                    isPinned: Boolean(chat?.pinned),
+                  };
+                });
+                const primaryChat = linkedChats.find(chat => chat.isPinned) ?? linkedChats[0] ?? null;
+                const extraChats = primaryChat ? linkedChats.filter(chat => chat.id !== primaryChat.id) : [];
+                const menuOpen = openChatMenuPath === tree.path;
+                const isProtected = !tree.can_remove;
+                return <div
+                  key={tree.path}
+                  role="group"
+                  aria-label={tree.path}
+                  data-worktree-row="true"
+                  data-worktree-path={tree.path}
+                  tabIndex={-1}
+                  className="settings-row settings-row-compact settings-worktrees-row"
+                >
+                  <div className="settings-row-copy settings-worktrees-row-copy">
+                    <div className="settings-worktrees-row-primary">
+                      {primaryChat ? <>
+                        <button
+                          type="button"
+                          className="settings-worktrees-chat-link"
+                          aria-describedby={pinnedHint ? pinnedHintId : undefined}
+                          title={t("打开聊天")}
+                          onClick={() => openLinkedChat(primaryChat.id)}
+                        >
+                          <span className="settings-worktrees-chat-link-label" title={primaryChat.title}>{primaryChat.title}</span>
+                        </button>
+                        {extraChats.length > 0 && <div ref={menuOpen ? chatMenuRootRef : undefined} className="settings-worktrees-more-chats">
+                          <button
+                            ref={menuOpen ? chatMenuTriggerRef : undefined}
+                            type="button"
+                            className="settings-worktrees-more-button"
+                            aria-label={t("另有 {count} 个聊天", { count: extraChats.length })}
+                            title={t("另有 {count} 个聊天", { count: extraChats.length })}
+                            aria-haspopup="menu"
+                            aria-expanded={menuOpen}
+                            onClick={event => {
+                              chatMenuTriggerRef.current = event.currentTarget;
+                              setOpenChatMenuPath(current => current === tree.path ? null : tree.path);
+                            }}
+                          >
+                            <span>{t("另有 {count} 个聊天", { count: extraChats.length })}</span>
+                            <ChevronDown size={13} aria-hidden="true" />
+                          </button>
+                          {menuOpen && <div role="menu" className="settings-worktrees-chat-menu" aria-label={t("已知聊天")}>
+                            {extraChats.map(chat => <button
+                              key={chat.id}
+                              type="button"
+                              role="menuitem"
+                              className="settings-worktrees-chat-menu-item"
+                              onClick={() => openLinkedChat(chat.id)}
+                            >
+                              <span className="settings-worktrees-chat-menu-title">{chat.title}</span>
+                              {chat.isPinned && <span className="settings-worktrees-chat-menu-badge">{t("已置顶")}</span>}
+                            </button>)}
+                          </div>}
+                        </div>}
+                      </> : <span className="settings-worktrees-branch-label" aria-describedby={pinnedHint ? pinnedHintId : undefined}>
+                        {tree.branch || pathBasename(tree.path)}
+                      </span>}
+                    </div>
+                    <div className="settings-row-description settings-worktrees-path-line">
+                      <span className="settings-worktrees-path" dir="ltr" title={tree.path}>{tree.path}</span>
+                      {pinnedHint && <>
+                        <span className="settings-worktrees-pin-indicator" aria-hidden="true" title={pinnedHint}>
+                          <Pin size={13} />
+                        </span>
+                        <span className="sr-only" id={pinnedHintId}>{pinnedHint}</span>
+                      </>}
+                    </div>
+                  </div>
+                  <div className="settings-worktrees-row-actions">
+                    <Tip content={t("在此工作树中新建聊天")}>
+                      <button
+                        type="button"
+                        className="settings-icon-button"
+                        aria-label={t("在此工作树中新建聊天")}
+                        disabled={busy}
+                        onClick={() => {
+                          const state = useAppStore.getState();
+                          state.startConversationDraft({ bindWorkspace: true, workspaceRoot: tree.path, appMode: "cowork" });
+                        }}
+                      >
+                        <SquarePen size={15} aria-hidden="true" />
+                      </button>
+                    </Tip>
+                    <Tip interactive={isProtected} content={deleteTooltip}>
+                      <button
+                        type="button"
+                        className="settings-icon-button settings-worktrees-delete-button"
+                        aria-label={t("删除")}
+                        title={isProtected ? protectedHint : undefined}
+                        disabled={busy}
+                        aria-disabled={!busy && isProtected ? true : undefined}
+                        aria-haspopup={preferences?.confirm_before_delete !== false ? "dialog" : undefined}
+                        onClick={event => {
+                          if (busy || isProtected) return;
+                          void remove(tree, event.currentTarget);
+                        }}
+                      >
+                        <Trash2 size={15} aria-hidden="true" />
+                      </button>
+                    </Tip>
+                  </div>
+                </div>;
+              })}
+            </div>}
+          </div>;
+        })}</div>}
       </section>
     </div>
   </>;

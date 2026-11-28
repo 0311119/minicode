@@ -2,6 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n";
+import { useAppStore } from "../stores";
+import * as wsOutbox from "../protocol/ws-outbox";
 import { WorktreesTab } from "./WorktreesTab";
 const mocks = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock("../protocol/api", async load => ({ ...await load<typeof import("../protocol/api")>(),
@@ -10,7 +12,7 @@ const preferences = { default_creation_preference: "ask", confirm_before_delete:
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 const snapshot = (url: URL) => response(url.pathname.endsWith("/managed") ? { worktrees: [] } : url.pathname.endsWith("/repositories") ? { repositories: [] } : preferences);
 const toggle = () => screen.getByRole("switch", { name: "创建工作树前始终获取上游更新" });
-afterEach(() => { cleanup(); mocks.fetch.mockReset(); });
+afterEach(() => { cleanup(); mocks.fetch.mockReset(); vi.restoreAllMocks(); });
 
 const ready = () => waitFor(() => expect(screen.getByRole("button", { name: "刷新" })).toHaveProperty("disabled", false));
 const managedTree = { path: "/managed/tree", repo_root: "/projects/repo", branch: "audit", pinned: false, conversation_ids: [], can_remove: true, protection_reason: "" };
@@ -65,14 +67,14 @@ it.each([false, true])("only persists don't ask again and removes after confirma
     return url.pathname === "/api/settings/worktrees" ? response(current) : snapshot(url);
   });
   render(<WorktreesTab />); await ready();
-  const summary = screen.getByText("repo · audit").closest("details")!; summary.open = true;
   fireEvent.click(screen.getByRole("button", { name: "删除", exact: true }));
   const dialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
+  expect(within(dialog).getByText("这将删除工作树中的文件并归档使用此工作树的聊天。删除前会保存快照，以便恢复。")).toBeTruthy();
   fireEvent.click(within(dialog).getByRole("checkbox", { name: "不再询问" }));
   fireEvent.click(within(dialog).getByRole("button", { name: confirm ? "删除工作树" : "取消", exact: true }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   if (confirm) {
-    await waitFor(() => expect(screen.queryByText("repo · audit")).toBeNull());
+    await waitFor(() => expect(screen.queryByText(managedTree.path)).toBeNull());
     expect(current.confirm_before_delete).toBe(false);
     expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT" || init?.method === "POST").map(([, init]) => init.method)).toEqual(["PUT", "POST"]);
   } else expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "PUT" || init?.method === "POST")).toHaveLength(0);
@@ -85,16 +87,14 @@ it.each([["Worktree has local changes", "工作树有未提交的更改，无法
     return url.pathname === "/api/settings/worktrees" ? response({ ...preferences, confirm_before_delete: false }) : snapshot(url);
   });
   render(<WorktreesTab />); await ready();
-  screen.getByText("repo · audit").closest("details")!.open = true;
   fireEvent.click(screen.getByRole("button", { name: "删除", exact: true }));
   await waitFor(() => expect(screen.getByRole("alert").textContent).toBe(expected));
-  expect(screen.queryByRole("dialog")).toBeNull(); expect(screen.getByText("repo · audit")).toBeTruthy();
+  expect(screen.queryByRole("dialog")).toBeNull(); expect(screen.getByText(managedTree.path)).toBeTruthy();
 });
 
 it("owns one deletion through confirmation and releases it on cancellation", async () => {
   mocks.fetch.mockImplementation(async url => url.pathname.endsWith("/managed") ? response({ worktrees: [managedTree] }) : snapshot(url));
   render(<WorktreesTab />); await ready();
-  screen.getByText("repo · audit").closest("details")!.open = true;
   const remove = screen.getByRole("button", { name: "删除", exact: true });
   fireEvent.click(remove); fireEvent.click(remove);
   const dialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
@@ -112,7 +112,6 @@ it("owns one deletion through confirmation and releases it on cancellation", asy
 it.each(["unmount", "deactivate"])("does not apply a late confirmation after %s", async lifecycle => {
   mocks.fetch.mockImplementation(async url => url.pathname.endsWith("/managed") ? response({ worktrees: [managedTree] }) : snapshot(url));
   const view = render(<WorktreesTab />); await ready();
-  screen.getByText("repo · audit").closest("details")!.open = true;
   fireEvent.click(screen.getByRole("button", { name: "删除", exact: true }));
   const dialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
   fireEvent.click(within(dialog).getByRole("checkbox", { name: "不再询问" }));
@@ -293,4 +292,199 @@ it("declares and updates dialog trigger accessibility attributes on the auto cle
   await waitFor(() => expect(toggleSwitch().getAttribute("aria-checked")).toBe("true"));
   expect(toggleSwitch().getAttribute("aria-haspopup")).toBe("dialog");
   expect(toggleSwitch().getAttribute("aria-expanded")).toBe("false");
+});
+
+it("FE-WORKTREE-INVENTORY-ROW-STRUCTURE & FE-WORKTREE-KNOWN-CHAT-SWITCH-BYPASSES-SERVER: renders expanded repository groups, flat rows with inline icon actions, extra chat menu, and routes chat clicks through requestConversationSwitch", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const sendMock = vi.spyOn(wsOutbox, "sendClientCommand").mockReturnValue(true);
+  const toggleSettings = vi.fn();
+  useAppStore.setState({
+    conversationId: "conv-main",
+    pendingConversationSwitchId: null,
+    isConnected: true,
+    settingsOpen: true,
+    toggleSettings,
+    conversations: [
+      { id: "conv-main", title: "Main workspace chat", updatedAt: "", workspaceRoot: "/projects/alpha", executionCwd: "/projects/alpha" },
+      { id: "conv-alpha-1", title: "Alpha primary chat", updatedAt: "", pinned: true, workspaceRoot: "/managed/alpha-1", executionCwd: "/managed/alpha-1" },
+      { id: "conv-alpha-2", title: "Alpha secondary chat", updatedAt: "", workspaceRoot: "/managed/alpha-1", executionCwd: "/managed/alpha-1" },
+    ],
+  });
+  const managed = [
+    { path: "/managed/alpha-1", repo_root: "/projects/alpha", branch: "codex/a1", pinned: true, conversation_ids: ["conv-alpha-1", "conv-alpha-2"], can_remove: false, protection_reason: "pinned" },
+    { path: "/managed/beta-1", repo_root: "/projects/beta", branch: "codex/b1", pinned: false, conversation_ids: [], can_remove: true, protection_reason: "" },
+  ];
+  mocks.fetch.mockImplementation(async url => url.pathname.endsWith("/managed") ? response({ worktrees: managed }) : snapshot(url));
+  try {
+    render(<WorktreesTab />); await ready();
+    expect(document.querySelectorAll("#worktree-inventory details")).toHaveLength(0);
+    const alphaHeader = screen.getByRole("button", { name: /alpha.*1 个工作树/ });
+    const betaHeader = screen.getByRole("button", { name: /beta.*1 个工作树/ });
+    expect(alphaHeader.getAttribute("aria-expanded")).toBe("true");
+    expect(betaHeader.getAttribute("aria-expanded")).toBe("true");
+
+    // Collapse beta group only; alpha remains visible.
+    fireEvent.click(betaHeader);
+    expect(betaHeader.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("/managed/beta-1")).toBeNull();
+    expect(screen.getByText("/managed/alpha-1")).toBeTruthy();
+    fireEvent.click(betaHeader);
+    expect(screen.getByText("/managed/beta-1")).toBeTruthy();
+
+    // Unlinked tree renders branch label and direct inline icons without expanding details.
+    const betaRow = screen.getByRole("group", { name: "/managed/beta-1" });
+    expect(within(betaRow).getByText("codex/b1")).toBeTruthy();
+    expect(within(betaRow).getByRole("button", { name: "在此工作树中新建聊天" })).toBeTruthy();
+    expect(within(betaRow).getByRole("button", { name: "删除" })).toBeTruthy();
+
+    // Linked chats: primary button + extra chats menu, clicking emits conversation.switch without advancing conversationId before server confirmation.
+    const alphaRow = screen.getByRole("group", { name: "/managed/alpha-1" });
+    fireEvent.click(within(alphaRow).getByRole("button", { name: "Alpha primary chat" }));
+    expect(sendMock).toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.switch", conversation_id: "conv-alpha-1" }));
+    expect(useAppStore.getState().conversationId).toBe("conv-main");
+    expect(useAppStore.getState().pendingConversationSwitchId).toBe("conv-alpha-1");
+    expect(toggleSettings).toHaveBeenCalledTimes(1);
+
+    // Extra chat menu entry also uses requestConversationSwitch and clears pending if offline.
+    fireEvent.click(within(alphaRow).getByRole("button", { name: "另有 1 个聊天" }));
+    const menu = screen.getByRole("menu", { name: "已知聊天" });
+    sendMock.mockReturnValueOnce(false);
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Alpha secondary chat/ }));
+    expect(sendMock).toHaveBeenLastCalledWith(expect.objectContaining({ type: "conversation.switch", conversation_id: "conv-alpha-2" }));
+    expect(useAppStore.getState().conversationId).toBe("conv-main");
+    expect(useAppStore.getState().pendingConversationSwitchId).toBeNull();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("FE-WORKTREE-PINNED-PROTECTION-HINT: localizes pinned and every protection reason without exposing raw enum codes, keeps button focusable via aria-disabled, and blocks delete POST", async () => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  const protectedCases = [
+    { reason: "pinned", zh: "已置顶的聊天会阻止此工作树被删除", en: "A pinned chat keeps this worktree from being deleted" },
+    { reason: "repository_not_trusted", zh: "原仓库尚未受信任，无法删除此工作树", en: "The repository must be trusted before this worktree can be deleted" },
+    { reason: "loaded_or_running_conversation", zh: "有正在打开或运行中的聊天正在使用此工作树", en: "An open or running chat is using this worktree" },
+    { reason: "loaded_workspace", zh: "当前工作区正在使用此工作树", en: "The active workspace is using this worktree" },
+    { reason: "live_workspace_resources", zh: "此工作树仍有活动中的终端或资源", en: "This worktree still has active terminals or workspace resources" },
+    { reason: "live_agent", zh: "有正在运行的子代理正在使用此工作树", en: "A running subagent is using this worktree" },
+  ];
+  useAppStore.setState({
+    conversations: [{ id: "conv-pin", title: "Pinned chat", updatedAt: "", pinned: true, workspaceRoot: "/wt/pinned", executionCwd: "/wt/pinned" }],
+  });
+  const managed = protectedCases.map((entry, idx) => ({
+    path: `/wt/${entry.reason}`,
+    repo_root: "/projects/repo",
+    branch: `b-${idx}`,
+    pinned: entry.reason === "pinned",
+    conversation_ids: entry.reason === "pinned" ? ["conv-pin"] : [],
+    can_remove: false,
+    protection_reason: entry.reason,
+  }));
+  mocks.fetch.mockImplementation(async url => url.pathname.endsWith("/managed") ? response({ worktrees: managed }) : snapshot(url));
+  try {
+    const view = render(<WorktreesTab />); await ready();
+    const pinnedRow = screen.getByRole("group", { name: "/wt/pinned" });
+    const pinnedChatBtn = within(pinnedRow).getByRole("button", { name: "Pinned chat" });
+    const descId = pinnedChatBtn.getAttribute("aria-describedby");
+    expect(descId).toBeTruthy();
+    expect(document.getElementById(descId!)?.textContent).toBe("已置顶的聊天会阻止此工作树被删除");
+
+    for (const entry of protectedCases) {
+      const row = screen.getByRole("group", { name: `/wt/${entry.reason}` });
+      const del = within(row).getByRole("button", { name: "删除" });
+      expect(del.hasAttribute("disabled")).toBe(false);
+      expect(del.getAttribute("aria-disabled")).toBe("true");
+      expect(del.getAttribute("title")).toBe(entry.zh);
+      expect(del.getAttribute("title")).not.toBe(entry.reason);
+      const origMatches = del.matches.bind(del);
+      vi.spyOn(del, "matches").mockImplementation(selector => selector === ":focus-visible" || origMatches(selector));
+      act(() => del.focus());
+      expect(document.activeElement).toBe(del);
+      const tip = await screen.findByRole("tooltip");
+      expect(tip.textContent).toBe(entry.zh);
+      fireEvent.blur(del, { relatedTarget: null });
+      fireEvent.click(del);
+    }
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocks.fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(0);
+
+    view.rerender(<LanguageProvider locale="en-US"><WorktreesTab /></LanguageProvider>);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Refresh" })).toHaveProperty("disabled", false));
+    for (const entry of protectedCases) {
+      const row = screen.getByRole("group", { name: `/wt/${entry.reason}` });
+      const del = within(row).getByRole("button", { name: "Delete" });
+      expect(del.getAttribute("title")).toBe(entry.en);
+    }
+  } finally {
+    render(<LanguageProvider locale="zh-CN"><div /></LanguageProvider>);
+    vi.unstubAllGlobals();
+  }
+});
+
+it("FE-WORKTREE-DELETE-DIALOG-FOCUS-LOST: restores focus on confirm cancel/Escape/backdrop/failure to opener and on delete success to next, previous, or heading", async () => {
+  let current = { ...preferences };
+  let trees = [
+    { ...managedTree, path: "/managed/t1", branch: "b1" },
+    { ...managedTree, path: "/managed/t2", branch: "b2" },
+    { ...managedTree, path: "/managed/t3", branch: "b3" },
+  ];
+  let failRemove = false;
+  mocks.fetch.mockImplementation(async (url, init) => {
+    if (init?.method === "POST") {
+      if (failRemove) return response({ removed: false, error: "Worktree has local changes" });
+      const { path } = JSON.parse(String(init.body));
+      trees = trees.filter(item => item.path !== path);
+      return response({ removed: true });
+    }
+    if (url.pathname.endsWith("/managed")) return response({ worktrees: trees });
+    return url.pathname === "/api/settings/worktrees" ? response(current) : snapshot(url);
+  });
+  render(<WorktreesTab />); await ready();
+
+  const deleteButtonFor = (path: string) => within(screen.getByRole("group", { name: path })).getByRole("button", { name: "删除" });
+
+  // 1. Cancel via button, Escape, and backdrop all return focus to original opener after unlocked
+  for (const dismiss of ["button", "escape", "backdrop"] as const) {
+    const btn = deleteButtonFor("/managed/t2");
+    btn.focus();
+    fireEvent.click(btn);
+    const dialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
+    if (dismiss === "button") fireEvent.click(within(dialog).getByRole("button", { name: "取消", exact: true }));
+    else if (dismiss === "escape") fireEvent.keyDown(dialog, { key: "Escape" });
+    else fireEvent.click(dialog.parentElement!);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(deleteButtonFor("/managed/t2").disabled).toBe(false));
+    expect(document.activeElement).toBe(deleteButtonFor("/managed/t2"));
+  }
+
+  // 2. Delete failure (local changes) preserves row and returns focus to opener
+  failRemove = true;
+  deleteButtonFor("/managed/t2").focus();
+  fireEvent.click(deleteButtonFor("/managed/t2"));
+  const dirtyDialog = await screen.findByRole("dialog", { name: "删除此工作树？" });
+  fireEvent.click(within(dirtyDialog).getByRole("button", { name: "删除工作树", exact: true }));
+  await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+  await waitFor(() => expect(deleteButtonFor("/managed/t2").disabled).toBe(false));
+  expect(document.activeElement).toBe(deleteButtonFor("/managed/t2"));
+  failRemove = false;
+
+  // 3. Delete middle row (/managed/t2) -> focuses next row (/managed/t3)
+  fireEvent.click(deleteButtonFor("/managed/t2"));
+  const delMiddle = await screen.findByRole("dialog", { name: "删除此工作树？" });
+  fireEvent.click(within(delMiddle).getByRole("button", { name: "删除工作树", exact: true }));
+  await waitFor(() => expect(screen.queryByRole("group", { name: "/managed/t2" })).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("group", { name: "/managed/t3" })));
+
+  // 4. Direct delete (confirm_before_delete=false) on last row (/managed/t3) -> focuses previous row (/managed/t1)
+  current = { ...preferences, confirm_before_delete: false };
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  await ready();
+  fireEvent.click(deleteButtonFor("/managed/t3"));
+  await waitFor(() => expect(screen.queryByRole("group", { name: "/managed/t3" })).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("group", { name: "/managed/t1" })));
+
+  // 5. Direct delete on final remaining row (/managed/t1) -> focuses inventory heading
+  fireEvent.click(deleteButtonFor("/managed/t1"));
+  await waitFor(() => expect(screen.queryByRole("group", { name: "/managed/t1" })).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(document.querySelector("[data-worktree-inventory-heading]")));
 });
