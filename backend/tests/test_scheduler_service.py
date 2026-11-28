@@ -366,3 +366,151 @@ def test_paused_future_finite_schedule_reports_not_exhausted_until_truly_exhaust
     bad_row = next(item for item in scheduler.list_tasks(workspace_root=str(root)) if item["id"] == bad_zone.id)
     assert bad_row["schedule_exhausted"] is False
 
+
+def test_failed_project_save_leaves_live_task_unmutated_and_recovers_on_retry(tmp_path, monkeypatch) -> None:
+    import json
+
+    global_file = tmp_path / "state" / "scheduled_tasks.json"
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", global_file)
+    root = tmp_path / "project"
+    root.mkdir()
+    changes = 0
+    scheduler = TaskScheduler()
+
+    def note_change() -> None:
+        nonlocal changes
+        changes += 1
+
+    scheduler.set_on_change(note_change)
+    original_prompt = "SCHED_RETRY_OWNED 未来任务；不运行"
+    updated_prompt = "SCHED_RETRY_VALID_EDIT 第一行\n第二行：保持相同草稿重试"
+    added = add_scheduled_task(
+        scheduler,
+        {
+            "name": "Sunday task",
+            "prompt": original_prompt,
+            "schedule": "0 9 * * 0",
+            "timezone": "Asia/Shanghai",
+            "permission_mode": "auto",
+            "isolation": "worktree",
+            "notification_policy": "failed_runs_only",
+        },
+        workspace_root=str(root),
+    )
+    task_id = added.task["id"]
+    initial_next_run = added.task["next_run_at"]
+    project_file = root / ".minicode" / "scheduled_tasks.json"
+    backup_file = tmp_path / "scheduled_tasks.backup.json"
+    assert project_file.exists()
+    changes_before_fail = changes
+
+    # Replace project scheduled_tasks.json with a directory obstacle to trigger IsADirectoryError
+    project_file.replace(backup_file)
+    project_file.mkdir()
+    with pytest.raises(IsADirectoryError):
+        update_scheduled_task(
+            scheduler,
+            {
+                "task_id": task_id,
+                "name": "Sunday task",
+                "prompt": updated_prompt,
+                "schedule": "0 10 * * 1-5",
+                "timezone": "Asia/Shanghai",
+                "permission_mode": "auto",
+                "isolation": "worktree",
+                "notification_policy": "failed_runs_only",
+            },
+            workspace_root=str(root),
+        )
+
+    assert not global_file.exists()
+    assert changes == changes_before_fail
+    live_rows = scheduler.list_tasks(workspace_root=str(root))
+    assert len(live_rows) == 1
+    assert live_rows[0]["prompt"] == original_prompt
+    assert live_rows[0]["schedule"] == "0 9 * * 0"
+    assert live_rows[0]["next_run_at"] == initial_next_run
+    assert live_rows[0]["notification_policy"] == "failed_runs_only"
+
+    # Remove obstacle and restore previous disk file: live state must still match disk before retrying
+    project_file.rmdir()
+    backup_file.replace(project_file)
+    restored_rows = scheduler.list_tasks(workspace_root=str(root))
+    assert restored_rows[0]["prompt"] == original_prompt
+    assert restored_rows[0]["next_run_at"] == initial_next_run
+
+    # Retry identical update payload: must succeed cleanly in memory, project file, and fresh reload
+    retried = update_scheduled_task(
+        scheduler,
+        {
+            "task_id": task_id,
+            "name": "Sunday task",
+            "prompt": updated_prompt,
+            "schedule": "0 10 * * 1-5",
+            "timezone": "Asia/Shanghai",
+            "permission_mode": "auto",
+            "isolation": "worktree",
+            "notification_policy": "failed_runs_only",
+        },
+        workspace_root=str(root),
+    )
+    assert changes == changes_before_fail + 1
+    assert retried.task["prompt"] == updated_prompt
+    assert retried.task["schedule"] == "0 10 * * 1-5"
+    persisted = json.loads(project_file.read_text(encoding="utf-8"))
+    assert persisted["tasks"][0]["prompt"] == updated_prompt
+    assert TaskScheduler().list_tasks(workspace_root=str(root))[0] == retried.task
+
+
+def test_scheduler_mutation_commit_boundaries_and_trailing_registry_failure(tmp_path, monkeypatch) -> None:
+    import json
+    from backend.tasks.scheduler import _registry_file
+
+    global_file = tmp_path / "state" / "scheduled_tasks.json"
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", global_file)
+    root_a = tmp_path / "project-a"
+    root_b = tmp_path / "project-b"
+    root_a.mkdir()
+    root_b.mkdir()
+    scheduler = TaskScheduler()
+
+    # 1. Trailing registry write failure after owning project file commit must keep committed task live
+    real_atomic_write = scheduler_module.atomic_write_text
+
+    def fail_registry_write(path, content, encoding="utf-8"):
+        if path == _registry_file():
+            raise OSError("registry temporarily locked")
+        return real_atomic_write(path, content, encoding=encoding)
+
+    monkeypatch.setattr(scheduler_module, "atomic_write_text", fail_registry_write)
+    created_a = scheduler.add_task("Project A", "Run A", "0 9 * * *", workspace_root=str(root_a))
+    assert len(scheduler.list_tasks(workspace_root=str(root_a))) == 1
+    assert (root_a / ".minicode" / "scheduled_tasks.json").exists()
+    assert not _registry_file().exists()
+    monkeypatch.undo()
+    monkeypatch.setattr(scheduler_module, "SCHEDULE_FILE", global_file)
+
+    # 2. Failed add_task / toggle_task / remove_task on owning project store leave _tasks untouched
+    file_b = root_b / ".minicode" / "scheduled_tasks.json"
+    file_b.mkdir(parents=True)
+    with pytest.raises(IsADirectoryError):
+        scheduler.add_task("Blocked B", "Never enters memory", "0 9 * * *", workspace_root=str(root_b))
+    assert scheduler.list_tasks(workspace_root=str(root_b)) == []
+
+    file_a = root_a / ".minicode" / "scheduled_tasks.json"
+    backup_a = tmp_path / "a.backup.json"
+    file_a.replace(backup_a)
+    file_a.mkdir()
+    with pytest.raises(IsADirectoryError):
+        scheduler.toggle_task(created_a.id, False, workspace_root=str(root_a))
+    assert scheduler.list_tasks(workspace_root=str(root_a))[0]["enabled"] is True
+
+    with pytest.raises(IsADirectoryError):
+        scheduler.remove_task(created_a.id, workspace_root=str(root_a))
+    assert len(scheduler.list_tasks(workspace_root=str(root_a))) == 1
+
+    file_a.rmdir()
+    backup_a.replace(file_a)
+    assert scheduler.toggle_task(created_a.id, False, workspace_root=str(root_a)) is True
+    assert json.loads(_registry_file().read_text(encoding="utf-8"))["workspace_roots"] == [str(root_a)]
+

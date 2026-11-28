@@ -13,7 +13,7 @@ import logging
 import re
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Coroutine
@@ -419,6 +419,7 @@ class TaskScheduler:
         # for tasks whose stored schedule could not be recomputed.
         self.last_load_error: dict[str, str] | None = None
         self._unusable_schedule_ids: set[str] = set()
+        self._registered_workspace_roots: set[str] = set()
         self._load()
         self._saved_workspace_roots = {
             item.workspace_root for item in (*self._tasks.values(), *self._runs.values())
@@ -437,11 +438,14 @@ class TaskScheduler:
         except (json.JSONDecodeError, OSError) as exc:
             logger.warning("scheduler registry load failed: %s", exc)
             workspace_roots = []
+        loaded_roots: set[str] = set()
         for raw_root in workspace_roots:
             workspace_root = _normalize_workspace_root(str(raw_root))
             if not workspace_root:
                 continue
+            loaded_roots.add(workspace_root)
             self._load_file(_project_schedule_file(workspace_root), workspace_root=workspace_root)
+        self._registered_workspace_roots = loaded_roots
 
     def _load_file(self, path: Path, *, workspace_root: str = "") -> None:
         if not path.exists():
@@ -519,7 +523,10 @@ class TaskScheduler:
             if run.task_id:
                 self._runs[run.id] = run
 
-    def _save(self, *, workspace_root: str | None = None) -> None:
+    def _retained_state_snapshot(
+        self,
+        tasks: dict[str, ScheduledTask] | None = None,
+    ) -> tuple[list[ScheduledTaskRun], dict[str, list[ScheduledTask]], dict[str, list[ScheduledTaskRun]]]:
         ordered_runs = sorted(
             self._runs.values(),
             key=lambda run: (run.started_at or run.scheduled_at, run.id),
@@ -532,12 +539,72 @@ class TaskScheduler:
         ]
         tasks_by_workspace: dict[str, list[ScheduledTask]] = {}
         runs_by_workspace: dict[str, list[ScheduledTaskRun]] = {}
+        source_tasks = self._tasks if tasks is None else tasks
+        for task in source_tasks.values():
+            root = _normalize_workspace_root(task.workspace_root)
+            tasks_by_workspace.setdefault(root, []).append(task)
+        for run in history:
+            root = _normalize_workspace_root(run.workspace_root)
+            runs_by_workspace.setdefault(root, []).append(run)
+        return history, tasks_by_workspace, runs_by_workspace
+
+    def _sync_workspace_registry(self, workspace_roots: list[str], *, strict: bool) -> None:
+        try:
+            atomic_write_text(
+                _registry_file(),
+                json.dumps({"version": 1, "workspace_roots": workspace_roots}, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            if strict:
+                raise
+            logger.warning("Failed to update scheduled task project registry: %s", exc)
+        else:
+            root_set = set(workspace_roots)
+            self._saved_workspace_roots = root_set
+            self._registered_workspace_roots = set(root_set)
+
+    def _commit_workspace_mutation(
+        self,
+        workspace_root: str,
+        *,
+        tasks: dict[str, ScheduledTask],
+        publish: Callable[[], None],
+        sync_registry: bool = False,
+    ) -> None:
+        # Commit the task's owning store before publishing into live state so
+        # persistence failures never leak unpersisted edits into memory.
+        root = _normalize_workspace_root(workspace_root)
+        _history, tasks_by_workspace, runs_by_workspace = self._retained_state_snapshot(tasks)
+        self._write_state_file(
+            _project_schedule_file(root) if root else SCHEDULE_FILE,
+            tasks_by_workspace.get(root, []),
+            runs_by_workspace.get(root, []),
+        )
+        publish()
+        if root and tasks_by_workspace.get(root):
+            self._saved_workspace_roots.add(root)
+        retained_ids = {run.id for run in runs_by_workspace.get(root, [])}
+        self._runs = {
+            run_id: run for run_id, run in self._runs.items()
+            if _normalize_workspace_root(run.workspace_root) != root or run_id in retained_ids
+        }
+        if sync_registry or (root and root not in self._registered_workspace_roots):
+            workspace_roots = sorted({
+                _normalize_workspace_root(item.workspace_root)
+                for item in (*self._tasks.values(), *self._runs.values())
+                if _normalize_workspace_root(item.workspace_root)
+            })
+            if set(workspace_roots) != self._registered_workspace_roots:
+                self._sync_workspace_registry(workspace_roots, strict=False)
+        self._notify_changed()
+
+    def _save(self, *, workspace_root: str | None = None) -> None:
+        history, tasks_by_workspace, runs_by_workspace = self._retained_state_snapshot()
         for task in self._tasks.values():
             task.workspace_root = _normalize_workspace_root(task.workspace_root)
-            tasks_by_workspace.setdefault(task.workspace_root, []).append(task)
         for run in history:
             run.workspace_root = _normalize_workspace_root(run.workspace_root)
-            runs_by_workspace.setdefault(run.workspace_root, []).append(run)
 
         if workspace_root is not None:
             # A claim and its cursor have one commit point: their own project
@@ -563,19 +630,13 @@ class TaskScheduler:
             runs_by_workspace.get("", []),
         )
         workspace_roots = sorted(root for root in set(tasks_by_workspace) | set(runs_by_workspace) if root)
-        for workspace_root in sorted(set(workspace_roots) | self._saved_workspace_roots):
+        for root in sorted(set(workspace_roots) | self._saved_workspace_roots):
             self._write_state_file(
-                _project_schedule_file(workspace_root),
-                tasks_by_workspace.get(workspace_root, []),
-                runs_by_workspace.get(workspace_root, []),
+                _project_schedule_file(root),
+                tasks_by_workspace.get(root, []),
+                runs_by_workspace.get(root, []),
             )
-        registry_file = _registry_file()
-        atomic_write_text(
-            registry_file,
-            json.dumps({"version": 1, "workspace_roots": workspace_roots}, indent=2),
-            encoding="utf-8",
-        )
-        self._saved_workspace_roots = set(workspace_roots)
+        self._sync_workspace_registry(workspace_roots, strict=True)
         self._runs = {run.id: run for run in history}
         self._notify_changed()
 
@@ -735,8 +796,12 @@ class TaskScheduler:
         )
         next_run = _next_task_run_after(task, datetime.now(UTC))
         task.next_run_at = next_run.isoformat() if next_run else None
-        self._tasks[task.id] = task
-        self._save()
+        self._commit_workspace_mutation(
+            task.workspace_root,
+            tasks={**self._tasks, task.id: task},
+            publish=lambda: self._tasks.__setitem__(task.id, task),
+            sync_registry=bool(task.workspace_root),
+        )
         return task
 
     def update_task(
@@ -756,31 +821,46 @@ class TaskScheduler:
             raise ValueError(
                 f"Unknown timezone '{clean_timezone}'. Use an IANA zone name (e.g. Asia/Shanghai) or leave it empty."
             )
-        task.name = name
-        task.prompt = prompt
-        task.schedule = schedule
-        task.timezone = clean_timezone
-        task.isolation = isolation
-        task.conversation_id = conversation_id
-        task.kind = kind or ("heartbeat" if conversation_id else "cron")
+        updates: dict[str, Any] = {
+            "name": name,
+            "prompt": prompt,
+            "schedule": schedule,
+            "timezone": clean_timezone,
+            "isolation": isolation,
+            "conversation_id": conversation_id,
+            "kind": kind or ("heartbeat" if conversation_id else "cron"),
+            "permission_mode": permission_mode,
+        }
         if notification_policy is not ...:
-            task.notification_policy = notification_policy
+            updates["notification_policy"] = notification_policy
         for key, value in (("execution_workspace_root", execution_workspace_root), ("projectless_base", projectless_base), ("provider", provider), ("model", model), ("reasoning_effort", reasoning_effort)):
             if value is not ...:
-                setattr(task, key, value)
-        task.permission_mode = permission_mode
-        next_run = _next_task_run_after(task, datetime.now(UTC)) if task.enabled else None
-        task.next_run_at = next_run.isoformat() if next_run else None
-        self._unusable_schedule_ids.discard(task_id)
-        self._save()
+                updates[key] = value
+        candidate = replace(task, **updates)
+        next_run = _next_task_run_after(candidate, datetime.now(UTC)) if candidate.enabled else None
+        candidate.next_run_at = next_run.isoformat() if next_run else None
+
+        def publish() -> None:
+            task.__dict__.update(candidate.__dict__)
+            self._unusable_schedule_ids.discard(task_id)
+
+        self._commit_workspace_mutation(
+            candidate.workspace_root,
+            tasks={**self._tasks, task_id: candidate},
+            publish=publish,
+        )
         return True
 
     def remove_task(self, task_id: str, *, workspace_root: str | None = None) -> bool:
         task = self._tasks.get(task_id)
         if task is None or not self._workspace_matches(task.workspace_root, workspace_root):
             return False
-        del self._tasks[task_id]
-        self._save()
+        self._commit_workspace_mutation(
+            task.workspace_root,
+            tasks={key: item for key, item in self._tasks.items() if key != task_id},
+            publish=lambda: self._tasks.pop(task_id, None),
+            sync_registry=bool(task.workspace_root),
+        )
         return True
 
     def toggle_task(self, task_id: str, enabled: bool, *, workspace_root: str | None = None) -> bool:
@@ -795,14 +875,20 @@ class TaskScheduler:
             raise ValueError(
                 f"Task '{task.id}' has unknown timezone '{task.timezone}'; fix the timezone before enabling."
             )
-        self._unusable_schedule_ids.discard(task_id)
-        task.enabled = enabled
+        candidate = replace(task, enabled=enabled, next_run_at=None)
         if enabled:
-            next_run = _next_task_run_after(task, datetime.now(UTC))
-            task.next_run_at = next_run.isoformat() if next_run else None
-        else:
-            task.next_run_at = None
-        self._save()
+            next_run = _next_task_run_after(candidate, datetime.now(UTC))
+            candidate.next_run_at = next_run.isoformat() if next_run else None
+
+        def publish() -> None:
+            task.__dict__.update(candidate.__dict__)
+            self._unusable_schedule_ids.discard(task_id)
+
+        self._commit_workspace_mutation(
+            candidate.workspace_root,
+            tasks={**self._tasks, task_id: candidate},
+            publish=publish,
+        )
         return True
 
     def run_now(self, task_id: str, *, workspace_root: str | None = None) -> ScheduledTaskRun | None:

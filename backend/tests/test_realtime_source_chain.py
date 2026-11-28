@@ -769,3 +769,130 @@ async def test_realtime_active_steer_acknowledges_and_emits_unique_final_and_pro
         finally:
             model.gate.set()
             await _release_session(session)
+
+
+@pytest.mark.asyncio
+async def test_invalid_realtime_start_preserves_active_session_across_public_commands(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.workspace.trust.is_workspace_trusted", lambda _root: True)
+    from backend.realtime import session as module
+    from websockets.asyncio.server import serve
+
+    conns = []
+    disconnected = []
+
+    async def receive(socket):
+        record = {"messages": [], "closed": False}
+        conns.append(record)
+        try:
+            async for raw in socket:
+                record["messages"].append(json.loads(raw))
+        finally:
+            record["closed"] = True
+            disconnected.append(record)
+
+    async with serve(receive, "127.0.0.1", 0) as server:
+        base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1"
+        config = AppConfig(llm=LLMSettings(api_key="", provider="custom", base_url=base_url,
+            model="isolated-script-model", wire_api="chat"))
+        connection = _connection(tmp_path, "realtime-start-validation-keeps-active")
+        connection.update(config=config)
+        manager = WebSocketManager()
+        session, _ = await manager.connect(**connection)
+        monkeypatch.setattr(module, "capture_config", lambda *_args, **_kwargs:
+            RealtimeConfig(base_url, {"Authorization": "Bearer isolated-realtime"}, version="v2", configured=True))
+        conv_a = session.conversation_repo.create_conversation(workspace_root=str(tmp_path), permission_mode="bypass", memory_mode="disabled")
+        conv_b = session.conversation_repo.create_conversation(workspace_root=str(tmp_path), permission_mode="bypass", memory_mode="disabled")
+        ws_sent = connection["websocket"].sent
+        try:
+            # 1. Start valid V1 connection on conv_a and confirm appendText works
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "version": "v1", "outputModality": "audio",
+                "client_command_id": "start-v1-ok"}), session.connection_generation)
+            owner_a = thread_runtime(session, conv_a.id)
+            conn0 = owner_a.realtime_runtime
+            await until(lambda: conn0.started and len(conns) == 1)
+
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/appendText", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "text": "CTRL_BEFORE_INVALID", "role": "user",
+                "client_command_id": "append-before-invalid"}), session.connection_generation)
+            await until(lambda: any("CTRL_BEFORE_INVALID" in json.dumps(m) for m in conns[0]["messages"]))
+            sent_cursor = len(ws_sent)
+
+            async def start_error(start_index):
+                await session.event_outbox.drain_delivery()
+                return next(
+                    m for m in ws_sent[start_index:]
+                    if m.get("type") == "command.result"
+                    and m.get("command") == "thread/realtime/start"
+                )
+
+            # 2. Semantically invalid start (text outputModality requires v2) must fail WITHOUT closing conn0
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "version": "v1", "outputModality": "text",
+                "client_command_id": "start-invalid-text"}), session.connection_generation)
+            err_text = await start_error(sent_cursor)
+            assert err_text.get("level") == "error" and "requires realtime v2" in err_text.get("message", "")
+            assert not any(m.get("type") == "thread/realtime/closed" or "realtimeSessionClosed" in json.dumps(m) for m in ws_sent[sent_cursor:])
+            assert owner_a.realtime_runtime is conn0 and conn0.active and not conns[0]["closed"] and len(conns) == 1
+
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/appendText", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "text": "STILL_ALIVE_AFTER_TEXT_ERR", "role": "user",
+                "client_command_id": "append-after-invalid-text"}), session.connection_generation)
+            await until(lambda: any("STILL_ALIVE_AFTER_TEXT_ERR" in json.dumps(m) for m in conns[0]["messages"]))
+            sent_cursor = len(ws_sent)
+
+            # 3. Semantically invalid start (v2 voice "marin" invalid on v1) must fail WITHOUT closing conn0
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "version": "v1", "voice": "marin",
+                "outputModality": "audio", "client_command_id": "start-invalid-voice"}), session.connection_generation)
+            err_voice = await start_error(sent_cursor)
+            assert err_voice.get("level") == "error" and "not supported by realtime v1" in err_voice.get("message", "")
+            assert not any(m.get("type") == "thread/realtime/closed" or "realtimeSessionClosed" in json.dumps(m) for m in ws_sent[sent_cursor:])
+            assert owner_a.realtime_runtime is conn0 and conn0.active and not conns[0]["closed"] and len(conns) == 1
+
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/appendSpeech", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "text": "SPEECH_AFTER_VOICE_ERR",
+                "client_command_id": "speech-after-invalid-voice"}), session.connection_generation)
+            await until(lambda: any(m.get("output_text") == "SPEECH_AFTER_VOICE_ERR" for m in conns[0]["messages"]))
+            sent_cursor = len(ws_sent)
+
+            # 4. Structural unknown-field start & unconfigured capture_config also preserve conn0 and isolate conv_b
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "version": "v1", "outputModality": "audio",
+                "unknownExtra": True, "client_command_id": "start-invalid-structural"}), session.connection_generation)
+            err_struct = await start_error(sent_cursor)
+            assert err_struct.get("level") == "error"
+            assert owner_a.realtime_runtime is conn0 and conn0.active and len(conns) == 1
+            sent_cursor = len(ws_sent)
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(module, "capture_config", lambda *_args, **_kwargs:
+                    RealtimeConfig(base_url, {}, version="v2", configured=False))
+                await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                    "threadId": conv_a.id, "conversation_id": conv_a.id, "version": "v1", "outputModality": "audio",
+                    "client_command_id": "start-invalid-unconfigured"}), session.connection_generation)
+            err_unconf = await start_error(sent_cursor)
+            assert err_unconf.get("level") == "error" and "no configured realtime endpoint" in err_unconf.get("message", "")
+            assert owner_a.realtime_runtime is conn0 and conn0.active and not conns[0]["closed"] and len(conns) == 1
+            assert thread_runtime(session, conv_b.id).realtime_runtime is None
+
+            # 5. Valid restart cleanly closes conn0 and leaves exactly one active replacement conn1
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/start", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "version": "v1", "voice": "cove",
+                "outputModality": "audio", "client_command_id": "start-valid-restart"}), session.connection_generation)
+            conn1 = owner_a.realtime_runtime
+            await until(lambda: conn1 is not conn0 and conn1.started and conns[0]["closed"] and len(conns) == 2)
+            assert not conn0.active and conn1.active
+
+            await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/appendText", data={
+                "threadId": conv_a.id, "conversation_id": conv_a.id, "text": "ON_REPLACED_CONN", "role": "user",
+                "client_command_id": "append-on-conn1"}), session.connection_generation)
+            await until(lambda: any("ON_REPLACED_CONN" in json.dumps(m) for m in conns[1]["messages"]))
+
+            # 6. Stop and repeated stop cleanly close conn1 without errors
+            for cid in ("stop-first", "stop-repeat"):
+                await session.command_dispatcher._dispatch_client_command(UserCommand(type="thread/realtime/stop", data={
+                    "threadId": conv_a.id, "conversation_id": conv_a.id, "client_command_id": cid}), session.connection_generation)
+            await until(lambda: conns[1]["closed"] and not conn1.active)
+        finally:
+            await _release_session(session)

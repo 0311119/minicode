@@ -120,12 +120,9 @@ async def start_runtime(session, params: Start, *, desktop_voice=None):
     if conversation is None or conversation.archived:
         raise ValueError("The realtime thread does not exist or is archived")
     owner = thread_runtime(session, conversation_id)
-    if owner.realtime_runtime is not None:
-        await owner.realtime_runtime.aclose()
     config = capture_config(session, conversation_id)
     if not config.configured:
         raise ValueError("The selected provider has no configured realtime endpoint/authentication")
-    session.ws_manager.load_conversation_execution(conversation_id, session)
 
     async def emit(payload):
         # The service belongs to this thread across window navigation and WS
@@ -198,6 +195,11 @@ async def start_runtime(session, params: Start, *, desktop_voice=None):
     if desktop_voice is not None:
         from backend.realtime.desktop_client import DesktopVoiceClient
         service.desktop_client = DesktopVoiceClient(session, desktop_voice)
+    session.ws_manager.load_conversation_execution(conversation_id, session)
+    while (previous := owner.realtime_runtime) is not None:
+        await previous.aclose()
+        if owner.realtime_runtime is previous:
+            owner.realtime_runtime = None
     owner.realtime_runtime = service
     service.launch()
     return service
