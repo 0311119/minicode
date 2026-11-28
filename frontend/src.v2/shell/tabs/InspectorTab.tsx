@@ -8,6 +8,7 @@ import { ChevronDown, Copy, Database, Download, FolderOpen, GitBranch, TerminalS
 import { isDesktop, revealPath } from '../../desktop/runtime'
 import { fetchWorkspaceGitStatus, type WorkspaceGitStatusResponse } from '../../protocol/workspace'
 import { useAppStore } from '../../stores'
+import { entryMatchesInspectorFocus } from '../../stores/inspector-slice'
 import { copyText } from '../../lib/clipboard'
 import { saveBlobFile } from '../../lib/save-blob'
 import { pushToast } from '../../overlays/ToastContainer'
@@ -659,8 +660,7 @@ const DetailsTab = ({ traceExportEnabled, focusedOnly = false }: { traceExportEn
   const importRef = useRef<HTMLInputElement>(null)
   const focusedEntry = useMemo(
     () => inspectorFocus
-      ? inspectorEntries.find((e) => e.targetKind === inspectorFocus.kind && e.targetId === inspectorFocus.id
-        && (e.conversationId ?? '') === (inspectorFocus.conversationId ?? conversationId ?? ''))
+      ? inspectorEntries.find((e) => entryMatchesInspectorFocus(e, inspectorFocus, conversationId))
       : null,
     [inspectorEntries, inspectorFocus, conversationId],
   )
@@ -708,7 +708,13 @@ const DetailsTab = ({ traceExportEnabled, focusedOnly = false }: { traceExportEn
     : focusedEntry.targetKind === 'cache' ? <CacheMetricDetails entry={focusedEntry} />
     : isPermissionDecisionEntry(focusedEntry) ? <PermissionDecisionDetails entry={focusedEntry} />
     : <pre style={jsonBlockStyle}>{JSON.stringify(focusedEntry.payload, null, 2)}</pre>)
-  if (focusedOnly) return focusedDetails || null
+  if (focusedOnly) {
+    return focusedDetails || (
+      <InfoCard>
+        <InfoRow label={t('inspector.details.records')} value={t('inspector.details.noRecords')} />
+      </InfoCard>
+    )
+  }
 
   const filterLabels = {
     all: t('inspector.details.filter.all'),

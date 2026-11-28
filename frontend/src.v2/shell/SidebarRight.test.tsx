@@ -162,6 +162,7 @@ import { ActivityTab } from "./tabs/ActivityTab";
 import { ArtifactsTab } from "./tabs/ArtifactsTab";
 import { InspectorTab } from "./tabs/InspectorTab";
 import { handleArtifactEvent } from "../chat/artifactEvents";
+import { handleChatStreamEvent } from "../chat/chatStreamEvents";
 
 const chatMessage = (patch: Partial<ChatMessage> & Pick<ChatMessage, "id" | "role">): ChatMessage => ({
   content: "",
@@ -2969,5 +2970,119 @@ describe("SidebarRight diagnostics", () => {
     expect(screen.queryByRole("heading", { name: "在聊天中创建" })).toBeNull();
     view.unmount();
     resetSidebarState();
+  });
+
+  it("FE-DETAILS-FOCUSED-ENTRY-EVICTED: keeps focused page note readable across 50+ distinct WS tool_call events, recovers on empty entry, and isolates owner switches", async () => {
+    vi.stubEnv("DEV", false);
+    resetSidebarState();
+    const noopBuffer = { push: vi.fn(), flush: vi.fn(), destroy: vi.fn() } as never;
+    const streamHandlers = { textStreamBuffer: noopBuffer, thinkingStreamBuffer: noopBuffer };
+    try {
+      useAppStore.setState({
+        isConnected: true,
+        conversationId: "conv-ann-a",
+        pendingConversationSwitchId: null,
+        pendingConversationCreateId: null,
+        conversations: [
+          { id: "conv-ann-a", title: "Ann A", updatedAt: "" },
+          { id: "conv-ann-b", title: "Ann B", updatedAt: "" },
+        ],
+        rightPanelOpen: true,
+        rightStackTab: "tasks",
+        rightStackTabLocked: false,
+        draft: "keep annotation draft A",
+        inspectorEntries: [],
+        inspectorFocus: null,
+        browserAnnotations: [{
+          id: "ann-1",
+          url: "",
+          title: "Target Page",
+          selector: "#checkout-cta",
+          note: "UNIQUE_PAGE_NOTE_BODY_DETAILS",
+          createdAt: 1000,
+        }],
+        messages: [chatMessage({
+          id: "assistant-ann-1",
+          role: "assistant",
+          content: "",
+          isStreaming: true,
+        })],
+      });
+
+      const view = render(<SidebarRight />);
+      // Click the real ActivityTab browser annotation button to open Inspector details
+      const noteButton = await screen.findByRole("button", { name: /#checkout-cta/ });
+      fireEvent.click(noteButton);
+      expect(useAppStore.getState().rightStackTab).toBe("inspector");
+      expect(await screen.findByRole("tab", { name: "打开详情" })).toBeTruthy();
+      expect(await screen.findByText(/UNIQUE_PAGE_NOTE_BODY_DETAILS/)).toBeTruthy();
+
+      // Inject 49 distinct tool_call stream events, then the 50th distinct tool_call (and 60th) via real handleChatStreamEvent
+      const dispatchTool = (id: string) => {
+        handleChatStreamEvent(
+          {
+            type: "tool_call",
+            conversation_id: "conv-ann-a",
+            message_id: "assistant-ann-1",
+            id,
+            name: "read_file",
+            args: { file_path: `${id}.ts` },
+            turn_id: "turn-1",
+            iteration_id: "iter-1",
+          } as never,
+          "conv-ann-a",
+          streamHandlers,
+        );
+      };
+      act(() => {
+        for (let i = 1; i <= 49; i += 1) dispatchTool(`tool-evict-${i}`);
+      });
+      expect(screen.getByRole("tab", { name: "打开详情" }).getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByText(/UNIQUE_PAGE_NOTE_BODY_DETAILS/)).toBeTruthy();
+
+      // 50th distinct tool_call (eviction boundary) + 51..60 + 50 same-id updates on tool-evict-60
+      act(() => {
+        for (let i = 50; i <= 60; i += 1) dispatchTool(`tool-evict-${i}`);
+        for (let j = 1; j <= 50; j += 1) dispatchTool("tool-evict-60");
+      });
+      expect(useAppStore.getState().inspectorEntries).toHaveLength(50);
+      expect(screen.getByRole("tab", { name: "打开详情" }).getAttribute("aria-selected")).toBe("true");
+      expect(screen.getByText(/UNIQUE_PAGE_NOTE_BODY_DETAILS/)).toBeTruthy();
+      expect(useAppStore.getState().draft).toBe("keep annotation draft A");
+
+      // Owner switch A -> B -> A must never leak A's focused note into B, and must keep tasks tab available
+      act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-ann-b" }));
+      await waitFor(() => expect(screen.queryByRole("tab", { name: /详情/ })).toBeNull());
+      expect(screen.queryByText(/UNIQUE_PAGE_NOTE_BODY_DETAILS/)).toBeNull();
+
+      act(() => useAppStore.getState().applyConversationSwitched({ conversationId: "conv-ann-a" }));
+      expect(useAppStore.getState().draft).toBe("keep annotation draft A");
+
+      // Reopen from Context -> Page note, then force-clear entries to verify missing-entry fallback exits empty Details tab
+      act(() => {
+        useAppStore.setState({
+          rightPanelOpen: true,
+          rightStackTab: "tasks",
+          browserAnnotations: [{
+            id: "ann-1",
+            url: "",
+            title: "Target Page",
+            selector: "#checkout-cta",
+            note: "UNIQUE_PAGE_NOTE_BODY_DETAILS",
+            createdAt: 1000,
+          }],
+        });
+      });
+      fireEvent.click(await screen.findByRole("button", { name: /#checkout-cta/ }));
+      expect(await screen.findByText(/UNIQUE_PAGE_NOTE_BODY_DETAILS/)).toBeTruthy();
+
+      act(() => useAppStore.setState({ inspectorEntries: [] }));
+      await waitFor(() => expect(screen.queryByRole("tab", { name: /详情/ })).toBeNull());
+      expect(useAppStore.getState().rightStackTab).toBe("tasks");
+      view.unmount();
+    } finally {
+      vi.unstubAllEnvs();
+      resetSidebarState();
+    }
   });
 });

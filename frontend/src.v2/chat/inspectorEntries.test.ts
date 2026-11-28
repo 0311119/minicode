@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { addInspectorPayload, focusInspectorEntry } from "./inspectorEntries";
 import { useAppStore } from "../stores";
+import { hasFocusedInspectorRecord } from "../stores/inspector-slice";
 import { registerWebSocketSender } from "../protocol/ws-outbox";
 
 describe("inspector entries", () => {
@@ -149,5 +150,51 @@ describe("inspector entries", () => {
     useAppStore.getState().appendAgentMessageDelta("item-2", "", "conversation-1", "assistant-gone");
 
     expect(useAppStore.getState().inspectorEntries).toHaveLength(0);
+  });
+
+  it("retains the currently focused entry across 50+ distinct subsequent records and scopes focus availability to owner", () => {
+    const state = useAppStore.getState();
+    state.addInspectorEntry({
+      targetKind: "message",
+      targetId: "page-note-1",
+      conversationId: "conversation-1",
+      payload: { kind: "browser_annotation", note: "Original note body" },
+      timestamp: 1,
+    });
+    state.setInspectorFocus({ kind: "message", id: "page-note-1", conversationId: "conversation-1" });
+
+    // Inject 49 distinct tool_call entries (total 50), then 50th and 60th (total distinct 61)
+    for (let i = 1; i <= 60; i += 1) {
+      addInspectorPayload("tool_call", `tool-${i}`, { conversation_id: "conversation-1", step: i });
+    }
+    const entries = useAppStore.getState().inspectorEntries;
+    expect(entries).toHaveLength(50);
+    expect(entries.find((e) => e.targetKind === "message" && e.targetId === "page-note-1")?.payload.note).toBe("Original note body");
+    expect(entries.some((e) => e.targetId === "tool-60")).toBe(true);
+    expect(hasFocusedInspectorRecord(useAppStore.getState().inspectorFocus, entries, [], "conversation-1")).toBe(true);
+
+    // 50 same-id updates to the focused note update it in place without growing beyond 50 or losing focus
+    for (let j = 1; j <= 50; j += 1) {
+      state.addInspectorEntry({
+        targetKind: "message",
+        targetId: "page-note-1",
+        conversationId: "conversation-1",
+        payload: { kind: "browser_annotation", note: `Updated note ${j}` },
+        timestamp: 100 + j,
+      });
+    }
+    expect(useAppStore.getState().inspectorEntries).toHaveLength(50);
+    expect(
+      useAppStore.getState().inspectorEntries.find((e) => e.targetId === "page-note-1")?.payload.note,
+    ).toBe("Updated note 50");
+
+    // Switching owner makes the old conversation's focused record unavailable
+    expect(hasFocusedInspectorRecord(useAppStore.getState().inspectorFocus, useAppStore.getState().inspectorEntries, [], "conversation-2")).toBe(false);
+    // Switching back and rolling another owner doesn't protect previous owner's note
+    useAppStore.setState({ conversationId: "conversation-2" });
+    for (let k = 1; k <= 55; k += 1) {
+      addInspectorPayload("tool_call", `other-tool-${k}`, { conversation_id: "conversation-2", step: k });
+    }
+    expect(useAppStore.getState().inspectorEntries.some((e) => e.targetId === "page-note-1")).toBe(false);
   });
 });

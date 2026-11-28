@@ -236,3 +236,103 @@ it("restores an initially empty Home as a local draft after another root visits 
   const state = useAppStore.getState();
   expect(state.conversationDrafts[state.activeConversationDraftId!].workspaceRoot).toBe("C:/project");
 });
+
+it("FE-CODE-SETTINGS-BACK-EXITS-WORKSPACE: keeps Code mode, collapsed left sidebar, dirty editor state, and draft when returning from settings via Back", () => {
+  const dirtyTab = {
+    id: "tab-app",
+    owner: { scopeId: "conversation:A", conversationId: "A", workspaceRoot: "C:/project" },
+    pane: "right" as const,
+    open: true,
+    path: "C:/project/src/app.ts",
+    name: "app.ts",
+    language: "typescript",
+    content: "export const updated = true;\n",
+    savedContent: "export const updated = false;\n",
+    dirty: true,
+    viewState: { line: 1, column: 12 },
+  };
+  useAppStore.setState({
+    leftSidebarWidth: 280,
+    leftSidebarExpandedWidth: 280,
+    rightPanelOpen: true,
+    rightSidebarWidth: 420,
+    editorTabs: [dirtyTab as never],
+    activeTabPath: dirtyTab.path,
+    activeEditorPath: dirtyTab.path,
+    draft: "keep code draft",
+  });
+  act(() => useAppStore.getState().setAppMode("code"));
+  expect(useAppStore.getState()).toMatchObject({
+    appMode: "code",
+    leftSidebarWidth: 0,
+    codeModeAutoCollapsedLeftSidebar: true,
+  });
+
+  const { back, forward } = navigation();
+
+  // 1. Open Settings in Code mode -> click Back without changing settings: preserves Code mode and auto-collapsed sidebar
+  act(() => useAppStore.getState().toggleSettings());
+  expect(useAppStore.getState().settingsOpen).toBe(true);
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({
+    settingsOpen: false,
+    conversationId: "A",
+    workingDirectory: "C:/project",
+    appMode: "code",
+    leftSidebarWidth: 0,
+    codeModeAutoCollapsedLeftSidebar: true,
+    rightSidebarWidth: 420,
+    draft: "keep code draft",
+    activeTabPath: dirtyTab.path,
+  });
+  expect(useAppStore.getState().panelSlots.some((s) => s.kind === "editor")).toBe(true);
+  expect(useAppStore.getState().panelSlots.some((s) => s.kind === "chat")).toBe(true);
+  expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: dirtyTab.content, dirty: true });
+  expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.switch" }));
+
+  // 2. Forward back into Settings, change an ordinary preference on the current tab, then Back: still keeps Code mode & dirty state
+  fireEvent.click(forward);
+  expect(useAppStore.getState().settingsOpen).toBe(true);
+  act(() => {
+    useAppStore.getState().setThemeMode("light");
+  });
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({
+    settingsOpen: false,
+    conversationId: "A",
+    appMode: "code",
+    leftSidebarWidth: 0,
+    draft: "keep code draft",
+    themeMode: "light",
+  });
+  expect(sendClientCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.switch" }));
+
+  // Multi-tab settings hop (general -> appearance) then Back twice also preserves Code mode
+  fireEvent.click(forward);
+  act(() => {
+    useAppStore.getState().setSettingsTab("appearance");
+  });
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, settingsTab: "general", appMode: "code" });
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({
+    settingsOpen: false,
+    conversationId: "A",
+    appMode: "code",
+    leftSidebarWidth: 0,
+    draft: "keep code draft",
+  });
+
+  // 3. Cowork control: opening settings in cowork and clicking Back stays cowork
+  act(() => useAppStore.getState().setAppMode("cowork"));
+  act(() => useAppStore.getState().toggleSettings());
+  fireEvent.click(back);
+  expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, appMode: "cowork", conversationId: "A" });
+
+  // 4. Cross-conversation switch from Code mode still transitions to cowork and dispatches conversation.switch
+  act(() => useAppStore.getState().setAppMode("code"));
+  expect(useAppStore.getState().appMode).toBe("code");
+  act(() => useAppStore.getState().requestConversationSwitch("B"));
+  expect(useAppStore.getState().appMode).toBe("cowork");
+  expect(sendClientCommand).toHaveBeenCalledWith(expect.objectContaining({ type: "conversation.switch", conversation_id: "B" }));
+});

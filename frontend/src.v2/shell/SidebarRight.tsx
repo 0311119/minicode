@@ -20,6 +20,7 @@ import { createSourceIconFactory } from "../lib/source-icon";
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useAppStore } from "../stores";
+import { hasFocusedInspectorRecord } from "../stores/inspector-slice";
 import { openLocalFileInBrowser, openNewBrowserTab, openWebInBrowser } from "../chat/openWebInBrowser";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { artifactResourceUrl } from "../lib/artifact-resource";
@@ -200,11 +201,16 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const appMode = useAppStore((s) => s.appMode);
   const setWorkbenchLayout = useAppStore((s) => s.setWorkbenchLayout);
   const conversationId = useAppStore((s) => s.conversationId);
+  const chatMessages = useAppStore((s) => s.messages);
+  const inspectorEntries = useAppStore((s) => s.inspectorEntries);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
   const inspectorFocus = useAppStore((s) => s.inspectorFocus);
   const goalsEnabled = capabilityFeatureEnabled(runtimeCapabilities, "goals");
   const debugAllowed = allowDebugMenu();
-  const focusedRecordAvailable = Boolean(inspectorFocus && (inspectorFocus.conversationId ?? conversationId) === conversationId);
+  const focusedRecordAvailable = useMemo(
+    () => hasFocusedInspectorRecord(inspectorFocus, inspectorEntries, chatMessages, conversationId),
+    [inspectorFocus, inspectorEntries, chatMessages, conversationId],
+  );
   const workspaceFileTabs = useAppStore(s => s.workspaceFileTabs);
   const fileScope = useAppStore(s => fileWorkspaceScope(s));
   const pendingFileTabId = useAppStore(s => s.pendingWorkspaceFileTabId);
@@ -797,7 +803,6 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   ];
   const isConnected = useAppStore((s) => s.isConnected);
   const wsSessionId = getWebSocket()?.sessionId;
-  const chatMessages = useAppStore(s => s.messages);
   // Codex "在聊天中创建": files and images produced in this chat, newest first.
   const newTabArtifacts = useMemo<NewTabArtifact[]>(() => {
     const activeOwner = !pendingConversationSwitchId ? (conversationId || undefined) : undefined;
