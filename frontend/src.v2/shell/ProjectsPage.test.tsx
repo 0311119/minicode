@@ -556,3 +556,22 @@ it("FE-PROJECTS-PAGE-SHRINKS-NAMES-TO-ZERO: stretches ProjectsPage to fill horiz
   await waitFor(() => expect(useAppStore.getState().projectsOpen).toBe(false));
   expect(useAppStore.getState().draft).toBe("keep unsaved");
 });
+
+it("FE-PROJECTS-CREATE-BUTTON-MISSING-COLD-CSS: loads shared .settings-action-button CSS cleanly on cold start without SettingsCenter", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const mainSource = readFileSync(resolve(__dirname, "../main.tsx"), "utf8");
+  const pageSource = readFileSync(resolve(__dirname, "./ProjectsPage.tsx"), "utf8");
+  const sharedCss = readFileSync(resolve(__dirname, "../styles/shared-controls.css"), "utf8");
+  const settingsCss = readFileSync(resolve(__dirname, "../overlays/SettingsCenter.css"), "utf8");
+
+  expect(mainSource).toContain('import "./styles/shared-controls.css"');
+  expect(pageSource).toContain('import "../styles/shared-controls.css"');
+  expect(sharedCss).toMatch(/\.settings-action-button\s*\{[^}]*display:\s*inline-flex;[^}]*height:\s*28px;[^}]*gap:\s*4px;[^}]*white-space:\s*nowrap;/s);
+  expect(sharedCss).toMatch(/\.settings-action-button\s*>\s*svg\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;/s);
+  expect(settingsCss).not.toMatch(/^\.settings-action-button\s*\{/m);
+
+  render(<ProjectsPage />);
+  const createBtn = screen.getByRole("button", { name: "创建" });
+  expect(createBtn.className).toContain("settings-action-button");
+});

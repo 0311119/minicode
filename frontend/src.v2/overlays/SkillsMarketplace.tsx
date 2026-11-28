@@ -18,6 +18,7 @@ import { SkillDetailsDialog, type SettingsSkill } from "./SkillDetailsDialog";
 import { useSkillSettings } from "./useSkillSettings";
 import { pushToast } from "./ToastContainer";
 import { captureExtensionSettingsOwner, extensionSettingsOwnerMatches } from "../lib/extension-settings-events";
+import "../styles/shared-controls.css";
 import "./SkillsMarketplace.css";
 
 type CatalogLoadError =

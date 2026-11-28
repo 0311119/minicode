@@ -949,4 +949,25 @@ describe("PluginsTab loading", () => {
     expect(screen.queryByRole("button", { name: `查看插件详情 ${localPlugin.id}` })).toBeNull();
     expect(useAppStore.getState().draft).toBe("KEEP_PLUGIN_DRAFT");
   });
+
+  it("FE-PLUGIN-CATALOG-CONTROLS-MISSING-COLD-CSS: cold catalog entry imports shared .settings-toggle and .settings-spin styles with no warm duplicate drift", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const pluginsSource = readFileSync(resolve(__dirname, "./PluginsTab.tsx"), "utf8");
+    const marketplaceSource = readFileSync(resolve(__dirname, "./SkillsMarketplace.tsx"), "utf8");
+    const settingsSource = readFileSync(resolve(__dirname, "./SettingsCenter.tsx"), "utf8");
+    const sharedCss = readFileSync(resolve(__dirname, "../styles/shared-controls.css"), "utf8");
+    const settingsCss = readFileSync(resolve(__dirname, "./SettingsCenter.css"), "utf8");
+
+    expect(pluginsSource).toContain('import "../styles/shared-controls.css"');
+    expect(marketplaceSource).toContain('import "../styles/shared-controls.css"');
+    expect(settingsSource).toContain('import "../styles/shared-controls.css"');
+    expect(sharedCss).toMatch(/\.settings-toggle\s*\{[^}]*width:\s*32px;[^}]*height:\s*20px;/s);
+    expect(sharedCss).toMatch(/\.settings-toggle\s*>\s*span\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;/s);
+    expect(sharedCss).toMatch(/\.settings-toggle\[data-active="true"\]\s*>\s*span\s*\{[^}]*transform:\s*translateX\(12px\)/s);
+    expect(sharedCss).toMatch(/\.settings-spin\s*\{[^}]*animation:\s*spin var\(--duration-spin\) linear infinite;/s);
+    expect(sharedCss).toMatch(/prefers-reduced-motion:\s*reduce/);
+    expect(settingsCss).not.toMatch(/^\.settings-toggle\s*\{/m);
+    expect(settingsCss).not.toMatch(/^\.settings-spin\s*\{/m);
+  });
 });

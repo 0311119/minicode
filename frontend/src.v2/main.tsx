@@ -9,6 +9,7 @@ import "./styles/fonts.css";
 import "./styles/tokens.css";
 import "./reset.css";
 import "./styles/components.css";     // 🎨 Reusable components
+import "./styles/shared-controls.css";
 import "./styles/animations.css";
 import "./styles/utilities.css";
 import "./styles/z-index.css";

@@ -12,6 +12,7 @@ import { ProjectMarker } from "../components/ProjectMarker";
 import { saveProject } from "../lib/project-registry";
 import { pushToast } from "../overlays/ToastContainer";
 import type { ConversationMeta, RecentWorkspaceProjection } from "../stores/types";
+import "../styles/shared-controls.css";
 import "./ProjectsPage.css";
 
 type ProjectSortColumn = "name" | "updated";

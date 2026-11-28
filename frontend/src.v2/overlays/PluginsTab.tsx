@@ -34,6 +34,7 @@ import {
 } from "../protocol/api";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { fetchJsonWithStartupRetry, formatSettingsLoadError } from "./settingsLoad";
+import "../styles/shared-controls.css";
 import "./PluginsTab.css";
 import { openSettings } from "../lib/settings-navigation";
 import { normalizeWorkspaceRoot, workspaceRootsEqual } from "../lib/workspace-path";

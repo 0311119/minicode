@@ -19,6 +19,7 @@ import { openModelsAccounts, consumePendingIntegrationSearch, consumePendingRetu
 import { pushToast } from "./ToastContainer";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { useEscapeKey } from "../hooks/useFocusTrap";
+import "../styles/shared-controls.css";
 import "./SettingsCenter.css";
 import {
   type Tab,
