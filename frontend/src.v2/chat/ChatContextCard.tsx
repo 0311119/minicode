@@ -7,7 +7,7 @@ import {
   SquarePlus,
   SquareTerminal,
 } from "../lib/icons";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { BrandIcon } from "../components/BrandIcon";
@@ -19,6 +19,7 @@ import {
   onEmbeddedBrowserEvent,
   type EmbeddedBrowserState,
 } from "../desktop/runtime";
+import { ResourceSectionChevron } from "../lib/conversation-resource-icons";
 import { agentStatusSummary, projectAgentViews } from "../lib/agent-view-model";
 import { pushToast } from "../overlays/ToastContainer";
 import { stopBackgroundCommand } from "../protocol/conversation-resources";
@@ -91,10 +92,53 @@ const backgroundTaskStatusLabel = (tr: ReturnType<typeof useI18n>["t"], task: Ba
   }
 };
 
+function useSectionExpanded(sectionKey: "background-subagents" | "background-tasks") {
+  const preferenceKey = `minicode.thread-summary-panel-section-expanded-${sectionKey}`;
+  const [expanded, setExpanded] = useState(() => localStorage.getItem(preferenceKey) !== "false");
+  const toggle = () => setExpanded((value) => {
+    const next = !value;
+    localStorage.setItem(preferenceKey, String(next));
+    return next;
+  });
+  return [expanded, toggle] as const;
+}
+
+function AnimatedSummarySectionBody({ children }: { children: ReactNode }) {
+  const present = useIsPresent();
+  return (
+    <motion.div
+      className="mc-chat-context-resource-section-body"
+      aria-hidden={!present || undefined}
+      {...(!present ? { inert: "" } : {})}
+      initial={{ height: 0, opacity: 0, marginTop: 0 }}
+      animate={{ height: "auto", opacity: 1, marginTop: 2 }}
+      exit={{ height: 0, opacity: 0, marginTop: 0 }}
+      transition={{ duration: 0.3, ease: [0.19, 1, 0.22, 1] }}
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+function CollapsibleSectionBody({ expanded, reducedMotion, content }: {
+  expanded: boolean;
+  reducedMotion: boolean;
+  content: ReactNode;
+}) {
+  if (reducedMotion) {
+    return expanded ? <div className="mc-chat-context-resource-section-body" style={{ marginTop: 2 }}>{content}</div> : null;
+  }
+  return (
+    <AnimatePresence initial={false}>
+      {expanded && <AnimatedSummarySectionBody key="content">{content}</AnimatedSummarySectionBody>}
+    </AnimatePresence>
+  );
+}
+
 export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.innerWidth) }: {
   displayMode?: ReturnType<typeof threadSummaryDisplayMode>;
 } = {}) => {
-  const { t: tr } = useI18n();
+  const { t: tr, locale } = useI18n();
   const isConnected = useAppStore((state) => state.isConnected);
   const subagents = useAppStore((state) => state.subagents);
   const backgroundTasks = useAppStore((state) => state.backgroundTasks);
@@ -106,11 +150,13 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const collapsed = useAppStore((state) => state.contextCardCollapsed);
   const setCollapsed = useAppStore((state) => state.setContextCardCollapsed);
   const pinned = useAppStore((state) => state.contextCardPinned);
+  const reducedMotion = useAppStore((state) => state.reducedMotion);
   const setRightStackTab = useAppStore((state) => state.setRightStackTab);
   const setFocusedSubagentId = useAppStore((state) => state.setFocusedSubagentId);
   const openBackgroundCommand = useAppStore((state) => state.openBackgroundCommand);
-  const clearFocusedBackgroundCommand = useAppStore((state) => state.clearFocusedBackgroundCommand);
   const addBackgroundTask = useAppStore((state) => state.addBackgroundTask);
+  const [subagentsExpanded, toggleSubagentsExpanded] = useSectionExpanded("background-subagents");
+  const [backgroundTasksExpanded, toggleBackgroundTasksExpanded] = useSectionExpanded("background-tasks");
   const [browserTargets, setBrowserTargets] = useState<EmbeddedBrowserState[]>([]);
   const [stoppingConversationId, setStoppingConversationId] = useState<string | null>(null);
   const stopRequestTokenRef = useRef(0);
@@ -217,10 +263,6 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
     if (target?.id && conversationId) void embeddedBrowserActivate(conversationId, target.id);
     setRightStackTab("browser");
   };
-  const openBackgroundTasks = () => {
-    clearFocusedBackgroundCommand();
-    setRightStackTab("tasks");
-  };
   const stopAllBackgroundCommands = async () => {
     if (!conversationId || !isConnected || stoppingAllBackground) return;
     const targetConversationId = conversationId;
@@ -294,32 +336,45 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
           </button>}
           </div>
         </section>}
-        {agentViews.length > 0 && <section className="mc-chat-context-card-section" aria-label={tr("子智能体摘要")}>
+        {agentViews.length > 0 && <section className="mc-chat-context-card-section" data-expanded={subagentsExpanded} aria-label={tr("子智能体摘要")}>
           <header className="mc-chat-context-section-header">
-          <button type="button" className="mc-chat-context-section-title" onClick={() => openAgent()}>
-            <span>{tr("子智能体")}</span>
-          </button>
-          </header>
-          <div className="mc-chat-context-section-content">
-          <div className="mc-chat-context-agents" aria-label={tr("最近的子智能体")}>
-            {avatarViews.slice(0, 4).map((agent) => (
-              <button
-                key={agent.id}
-                type="button"
-                className="mc-chat-context-agent"
-                aria-label={tr("打开子智能体：{v0}", { v0: agent.title })}
-                title={`${agent.teammateName ? `${agent.teammateName} · ` : ""}${agent.title}\n${agent.statusLabel}${agent.summary && agent.summary !== agent.title ? ` · ${agent.summary}` : ""}`}
-                onClick={() => openAgent(agent.id)}
-              >
-                <AgentAvatar identityKey={agent.avatarSeed} status={agent.status} showStatus={false} size="small" />
-              </button>
-            ))}
-            <button type="button" className="mc-chat-context-agent-summary" aria-label={agentSummary} title={agentSummary} onClick={() => openAgent()}>
-              {activeAgentViews.length > 0 && <span>{agentStatusSummary(activeAgentViews)}</span>}
-              {terminalAgentViews.length > 0 && <span className="mc-chat-context-agent-finished">{agentStatusSummary(terminalAgentViews)}</span>}
+            <button type="button" className="mc-chat-context-section-title" aria-expanded={subagentsExpanded} onClick={toggleSubagentsExpanded}>
+              <span>{tr("子智能体")}</span>
+              {!subagentsExpanded && (
+                <span className="mc-chat-context-section-count">
+                  <span aria-hidden="true">·</span>
+                  <span>{new Intl.NumberFormat(locale).format(agentViews.length)}</span>
+                </span>
+              )}
+              <ResourceSectionChevron size={14} className="mc-chat-context-source-disclosure" data-expanded={subagentsExpanded} aria-hidden="true" />
             </button>
-          </div>
-          </div>
+          </header>
+          <CollapsibleSectionBody
+            expanded={subagentsExpanded}
+            reducedMotion={reducedMotion}
+            content={
+              <div className="mc-chat-context-section-content">
+                <div className="mc-chat-context-agents" aria-label={tr("最近的子智能体")}>
+                  {avatarViews.slice(0, 4).map((agent) => (
+                    <button
+                      key={agent.id}
+                      type="button"
+                      className="mc-chat-context-agent"
+                      aria-label={tr("打开子智能体：{v0}", { v0: agent.title })}
+                      title={`${agent.teammateName ? `${agent.teammateName} · ` : ""}${agent.title}\n${agent.statusLabel}${agent.summary && agent.summary !== agent.title ? ` · ${agent.summary}` : ""}`}
+                      onClick={() => openAgent(agent.id)}
+                    >
+                      <AgentAvatar identityKey={agent.avatarSeed} status={agent.status} showStatus={false} size="small" />
+                    </button>
+                  ))}
+                  <button type="button" className="mc-chat-context-agent-summary" aria-label={agentSummary} title={agentSummary} onClick={() => openAgent()}>
+                    {activeAgentViews.length > 0 && <span>{agentStatusSummary(activeAgentViews)}</span>}
+                    {terminalAgentViews.length > 0 && <span className="mc-chat-context-agent-finished">{agentStatusSummary(terminalAgentViews)}</span>}
+                  </button>
+                </div>
+              </div>
+            }
+          />
         </section>}
 
         <ConversationResourcesSection key={`outputs:${conversationId}`} section="outputs" items={outputs} conversationId={conversationId} />
@@ -372,11 +427,18 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
         )}
 
         {hasBackgroundTasks && (
-          <section className="mc-chat-context-card-section" aria-label={tr("后台任务摘要")}>
+          <section className="mc-chat-context-card-section" data-expanded={backgroundTasksExpanded} aria-label={tr("后台任务摘要")}>
             <header className="mc-chat-context-section-header">
-              <button type="button" className="mc-chat-context-section-title" onClick={openBackgroundTasks}>
+              <button type="button" className="mc-chat-context-section-title" aria-expanded={backgroundTasksExpanded} onClick={toggleBackgroundTasksExpanded}>
                 <span>{tr("后台任务")}</span>
-                <small>{backgroundTaskSummary}</small>
+                {backgroundTaskSummary && <small>{backgroundTaskSummary}</small>}
+                {!backgroundTasksExpanded && (
+                  <span className="mc-chat-context-section-count">
+                    <span aria-hidden="true">·</span>
+                    <span>{new Intl.NumberFormat(locale).format(activeBackgroundTasks.length)}</span>
+                  </span>
+                )}
+                <ResourceSectionChevron size={14} className="mc-chat-context-source-disclosure" data-expanded={backgroundTasksExpanded} aria-hidden="true" />
               </button>
               {activeBackgroundTasks.length > 0 && (
                 <button
@@ -395,30 +457,36 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
                 </button>
               )}
             </header>
-            <div className="mc-chat-context-section-content">
-              {activeBackgroundTasks.map((task) => {
-                const commandLabel = task.description?.trim() || task.command;
-                const statusLabel = backgroundTaskStatusLabel(tr, task);
-                return (
-                  <button
-                    key={task.id}
-                    type="button"
-                    className="mc-chat-context-task-row"
-                    aria-label={tr("查看后台任务：{v0}", { v0: commandLabel })}
-                    title={task.command}
-                    onClick={() => openBackgroundCommand(conversationId!, task.id)}
-                  >
-                    <span className="mc-chat-context-task-leading" aria-hidden="true">
-                      <SquareTerminal size={15} />
-                    </span>
-                    <span className="mc-chat-context-task-copy">
-                      <span>{commandLabel}</span>
-                      <small>{statusLabel}</small>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+            <CollapsibleSectionBody
+              expanded={backgroundTasksExpanded}
+              reducedMotion={reducedMotion}
+              content={
+                <div className="mc-chat-context-section-content">
+                  {activeBackgroundTasks.map((task) => {
+                    const commandLabel = task.description?.trim() || task.command;
+                    const statusLabel = backgroundTaskStatusLabel(tr, task);
+                    return (
+                      <button
+                        key={task.id}
+                        type="button"
+                        className="mc-chat-context-task-row"
+                        aria-label={tr("查看后台任务：{v0}", { v0: commandLabel })}
+                        title={task.command}
+                        onClick={() => openBackgroundCommand(conversationId!, task.id)}
+                      >
+                        <span className="mc-chat-context-task-leading" aria-hidden="true">
+                          <SquareTerminal size={15} />
+                        </span>
+                        <span className="mc-chat-context-task-copy">
+                          <span>{commandLabel}</span>
+                          <small>{statusLabel}</small>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              }
+            />
           </section>
         )}
       </div>

@@ -71,6 +71,8 @@ describe("ChatContextCard", () => {
   beforeEach(() => {
     localStorage.removeItem("minicode.thread-summary-panel-section-expanded-outputs");
     localStorage.removeItem("minicode.thread-summary-panel-section-expanded-sources");
+    localStorage.removeItem("minicode.thread-summary-panel-section-expanded-background-subagents");
+    localStorage.removeItem("minicode.thread-summary-panel-section-expanded-background-tasks");
     useAppStore.setState({
       conversations: [{ id: "conv-active", title: "Active", updatedAt: "", executionCwd: "C:\\Desktop\\MiniCode", workspaceRoot: "C:\\Desktop\\MiniCode" }],
       conversationHistoryPages: {},
@@ -851,6 +853,99 @@ describe("ChatContextCard", () => {
     await screen.findByLabelText("后台进程详情");
     expect(fetchSpy).toHaveBeenCalledWith("conv-active", "bg-2", 0, expect.any(AbortSignal));
     retainedActivityView.unmount();
+  });
+
+  it("FE-SUMMARY-SECTION-HEADINGS-NAVIGATE-INSTEAD-OF-COLLAPSE: toggles subagent and background task section disclosure without navigating to right panel while preserving item navigation", () => {
+    useAppStore.setState({
+      reducedMotion: true,
+      rightPanelOpen: false,
+      rightStackTab: "files",
+      focusedSubagentId: null,
+      focusedBackgroundCommand: null,
+      draft: "keep-summary-draft",
+    });
+
+    const view = render(<ChatContextCard />);
+
+    const subagentsSection = screen.getByRole("region", { name: "子智能体摘要" });
+    const tasksSection = screen.getByRole("region", { name: "后台任务摘要" });
+    const sourcesSection = screen.getByRole("region", { name: "来源摘要" });
+
+    const subagentsHeading = subagentsSection.querySelector("button.mc-chat-context-section-title") as HTMLButtonElement;
+    const tasksHeading = tasksSection.querySelector("button.mc-chat-context-section-title") as HTMLButtonElement;
+
+    expect(subagentsHeading.getAttribute("aria-expanded")).toBe("true");
+    expect(tasksHeading.getAttribute("aria-expanded")).toBe("true");
+    expect(subagentsSection.getAttribute("data-expanded")).toBe("true");
+    expect(tasksSection.getAttribute("data-expanded")).toBe("true");
+    expect(subagentsHeading.querySelector(".mc-chat-context-source-disclosure")?.getAttribute("data-expanded")).toBe("true");
+    expect(tasksHeading.querySelector(".mc-chat-context-source-disclosure")?.getAttribute("data-expanded")).toBe("true");
+
+    // 1. Toggle subagents section collapsed -> hides body, shows collapsed count, does NOT open right panel
+    fireEvent.click(subagentsHeading);
+    expect(subagentsHeading.getAttribute("aria-expanded")).toBe("false");
+    expect(subagentsSection.getAttribute("data-expanded")).toBe("false");
+    expect(subagentsHeading.querySelector(".mc-chat-context-source-disclosure")?.getAttribute("data-expanded")).toBe("false");
+    expect(subagentsHeading.querySelector(".mc-chat-context-section-count")?.textContent).toBe("·1");
+    expect(screen.queryByRole("button", { name: "打开子智能体：Audit layout" })).toBeNull();
+    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-subagents")).toBe("false");
+    expect(useAppStore.getState()).toMatchObject({
+      conversationId: "conv-active",
+      draft: "keep-summary-draft",
+      rightPanelOpen: false,
+      rightStackTab: "files",
+      focusedSubagentId: null,
+    });
+    // Sibling background tasks and sources sections remain expanded
+    expect(screen.getByRole("button", { name: "查看后台任务：npm test" })).toBeTruthy();
+    expect(sourcesSection.getAttribute("data-expanded")).toBe("true");
+
+    // 2. Toggle background tasks section collapsed -> hides command rows, keeps header stop-all button scoped & disabled, no navigation
+    fireEvent.click(tasksHeading);
+    expect(tasksHeading.getAttribute("aria-expanded")).toBe("false");
+    expect(tasksSection.getAttribute("data-expanded")).toBe("false");
+    expect(tasksHeading.querySelector(".mc-chat-context-source-disclosure")?.getAttribute("data-expanded")).toBe("false");
+    expect(tasksHeading.querySelector(".mc-chat-context-section-count")?.textContent).toBe("·1");
+    expect(screen.queryByRole("button", { name: "查看后台任务：npm test" })).toBeNull();
+    expect((screen.getByRole("button", { name: "停止全部后台终端" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-tasks")).toBe("false");
+    expect(useAppStore.getState()).toMatchObject({
+      conversationId: "conv-active",
+      draft: "keep-summary-draft",
+      rightPanelOpen: false,
+      rightStackTab: "files",
+      focusedBackgroundCommand: null,
+    });
+
+    // 3. Remount restores persisted collapsed state for both sections
+    view.unmount();
+    render(<ChatContextCard />);
+    expect(screen.getByRole("region", { name: "子智能体摘要" }).querySelector("button.mc-chat-context-section-title")?.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByRole("region", { name: "后台任务摘要" }).querySelector("button.mc-chat-context-section-title")?.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("button", { name: "打开子智能体：Audit layout" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "查看后台任务：npm test" })).toBeNull();
+
+    // 4. Re-expand both sections and verify specific item navigation remains exact
+    fireEvent.click(screen.getByRole("region", { name: "子智能体摘要" }).querySelector("button.mc-chat-context-section-title") as HTMLButtonElement);
+    fireEvent.click(screen.getByRole("region", { name: "后台任务摘要" }).querySelector("button.mc-chat-context-section-title") as HTMLButtonElement);
+    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-subagents")).toBe("true");
+    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-tasks")).toBe("true");
+
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Audit layout" }));
+    expect(useAppStore.getState()).toMatchObject({
+      focusedSubagentId: "subagent-layout",
+      rightStackTab: "subagents",
+      rightPanelOpen: true,
+    });
+
+    // Opening a right panel tab closes the unpinned popover card; reopen it to click the command row
+    act(() => useAppStore.getState().setContextCardCollapsed(false));
+    fireEvent.click(screen.getByRole("button", { name: "查看后台任务：npm test" }));
+    expect(useAppStore.getState()).toMatchObject({
+      focusedBackgroundCommand: { conversationId: "conv-active", commandId: "bg-1" },
+      rightStackTab: "tasks",
+      rightPanelOpen: true,
+    });
   });
 
 });
