@@ -355,3 +355,25 @@ it("FE-PERSONALIZATION-SAVE-ERROR-PRESENTATION hides raw IPC and path details fr
     errSpy.mockRestore();
   }
 });
+
+it("FE-SETTINGS-PRIMARY-WHERE-DEFAULT-REGRESSION renders non-zero specificity primary Save defaults in shared-controls.css", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const sharedCss = readFileSync(resolve(process.cwd(), "src.v2/styles/shared-controls.css"), "utf8");
+  const baseIdx = sharedCss.search(/\.settings-action-button\s*\{/);
+  const primaryMatch = /\.settings-action-button:where\(\[data-primary="true"\]\)\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--text-primary\);[^}]*color:\s*var\(--surface-page\);/s.exec(sharedCss);
+  expect(baseIdx).toBeGreaterThanOrEqual(0);
+  expect(primaryMatch).not.toBeNull();
+  expect(primaryMatch!.index).toBeGreaterThan(baseIdx);
+
+  render(<PersonalizationTab />);
+  fireEvent.click(await screen.findByRole("button", { name: "编辑 MiniCode 自定义指令" }));
+  const editor = await screen.findByRole("textbox", { name: "自定义指令" }) as HTMLTextAreaElement;
+  await waitFor(() => expect(editor.value).toBe("original instruction"));
+  fireEvent.change(editor, { target: { value: "updated authored instruction" } });
+
+  const saveBtn = screen.getByRole("button", { name: "保存", exact: true });
+  expect(saveBtn.className).toContain("settings-action-button");
+  expect(saveBtn.getAttribute("data-primary")).toBe("true");
+  expect(saveBtn.hasAttribute("disabled")).toBe(false);
+});

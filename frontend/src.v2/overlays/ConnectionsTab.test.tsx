@@ -734,8 +734,9 @@ describe("desktop remote connection controls", () => {
     const tokensCss = readFileSync(resolve(process.cwd(), "src.v2/styles/tokens.css"), "utf8");
 
     expect(sharedCss).not.toMatch(/^\.settings-action-button:hover:not\(:disabled\)\s*\{/m);
+    expect(sharedCss).not.toMatch(/^:where\(\.settings-action-button\[data-primary="true"\]\)\s*\{/m);
     expect(sharedCss).toMatch(/\.settings-action-button:not\(\[data-primary="true"\]\):not\(\[data-danger="true"\]\):hover:not\(:disabled\)\s*\{/);
-    expect(sharedCss).toMatch(/:where\(\.settings-action-button\[data-primary="true"\]\)\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--text-primary\);[^}]*color:\s*var\(--surface-page\);/s);
+    expect(sharedCss).toMatch(/\.settings-action-button:where\(\[data-primary="true"\]\)\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--text-primary\);[^}]*color:\s*var\(--surface-page\);/s);
     expect(sharedCss).toMatch(/:where\(\.settings-action-button\[data-primary="true"\]\):hover:not\(:disabled\)\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--codex-background-primary-solid-hover\);[^}]*color:\s*var\(--surface-page\);/s);
 
     expect(connectionsCss).toMatch(/\.remote-connection-dialog \.settings-action-button\[data-primary="true"\]\s*\{[^}]*border-color:\s*var\(--codex-border-default\);[^}]*background:\s*var\(--text-primary\);[^}]*color:\s*var\(--surface-page\);/s);

@@ -68,7 +68,7 @@
   color: var(--text-primary);
 }
 
-:where(.settings-action-button[data-primary="true"]) {
+.settings-action-button:where([data-primary="true"]) {
   border-color: var(--codex-border-default);
   background: var(--text-primary);
   color: var(--surface-page);
