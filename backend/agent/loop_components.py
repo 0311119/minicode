@@ -192,6 +192,17 @@ def build_agent_loop_components(
             collect_mcp_instructions(mcp_manager) if mcp_manager is not None else {},
         )
 
+    llm_request_metadata = build_llm_request_metadata(
+        metadata=metadata,
+        session_id=bootstrap.session_id,
+        task_id=bootstrap.task_id,
+        workspace_root=bootstrap.workspace_root,
+        run_id=run_record.run_id,
+        conversation_id=run_record.conversation_id,
+        provider_lifecycle_runtime=bootstrap.run_context.lifecycle_runtime,
+    )
+    bootstrap.run_context.responses_session_id = str(llm_request_metadata.get("session_id") or "")
+
     # The first iteration captures live model, permission and MCP changes
     # before deriving schemas. Building them here would immediately repeat
     # the same work, potentially for an already outdated tool surface.
@@ -219,6 +230,7 @@ def build_agent_loop_components(
         skill_manager=skill_manager,
         agent_session=bootstrap.agent_session,
         code_mode_only=settings.code_mode_only,
+        llm_request_metadata=llm_request_metadata,
     )
 
     turn_start_tool_call_count = len(state.tool_calls)
@@ -266,16 +278,6 @@ def build_agent_loop_components(
         cost_session_id=bootstrap.cost_session_id,
     )
 
-    llm_request_metadata = build_llm_request_metadata(
-        metadata=metadata,
-        session_id=bootstrap.session_id,
-        task_id=bootstrap.task_id,
-        workspace_root=bootstrap.workspace_root,
-        run_id=run_record.run_id,
-        conversation_id=run_record.conversation_id,
-        provider_lifecycle_runtime=bootstrap.run_context.lifecycle_runtime,
-    )
-    bootstrap.run_context.responses_session_id = str(llm_request_metadata.get("session_id") or "")
     tracking_source = prompt_cache_tracking_source(
         run_record=run_record,
         session_id=bootstrap.session_id,

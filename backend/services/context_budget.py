@@ -36,6 +36,7 @@ async def manage_context_budget(
     tool_schemas: list[dict[str, Any]],
     *,
     messages: list[LLMMessage] | None = None,
+    request_metadata: dict[str, Any] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Run automatic compaction at the active model's window boundary.
 
@@ -80,7 +81,12 @@ async def manage_context_budget(
         )
         return
 
-    async for event in _run_normal_compaction(ctx, state, tool_schemas):
+    async for event in _run_normal_compaction(
+        ctx,
+        state,
+        tool_schemas,
+        request_metadata=request_metadata,
+    ):
         yield event
 
 
@@ -88,6 +94,8 @@ async def _run_normal_compaction(
     ctx: ContextBuilder,
     state: AgentState,
     tool_schemas: list[dict[str, Any]],
+    *,
+    request_metadata: dict[str, Any] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     before_ledger = context_ledger_snapshot(ctx)
     pre_compact_result = await run_context_compaction_hook(ctx, HookEvent.PRE_COMPACT, trigger="auto")
@@ -97,7 +105,12 @@ async def _run_normal_compaction(
         stop_context_compaction(state)
         return
     try:
-        summary = await ctx.compact(focus=None, restore_state=state, tool_schemas=tool_schemas)
+        summary = await ctx.compact(
+            focus=None,
+            restore_state=state,
+            tool_schemas=tool_schemas,
+            request_metadata=request_metadata,
+        )
     except CompactionNoopError as exc:
         # No eligible history was removed and no summarizer request failed.
         logger.info("Automatic compaction made no change: %s", exc)

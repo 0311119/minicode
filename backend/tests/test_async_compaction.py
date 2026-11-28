@@ -375,3 +375,159 @@ async def test_scheduled_request_keeps_captured_model_before_its_task_first_runs
     assert f.endpoint.requests[0]["model"] == "background-fixture"
     assert not f.owner.ready(f.builder, f.execution)
     assert f.budget.tokens_used() == 730
+
+
+@pytest.mark.asyncio
+async def test_foreground_native_compaction_v2_preserves_canonical_turn_identity_and_filters_raw_execution_metadata(tmp_path):
+    from backend.agent.provider_protocol import build_llm_request_metadata
+
+    endpoint = Endpoint()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(endpoint))
+    settings = LLMSettings(
+        provider="custom",
+        model="foreground-v2-fixture",
+        api_key="fixture",
+        base_url="https://fixture.invalid/v1",
+        wire_api="responses",
+        context_window=100_000,
+        max_tokens=1024,
+    )
+    adapter = OpenAIAdapter(settings, http_client=client)
+    adapter.configure_remote_compaction("v2")
+    config = AppConfig(
+        llm=settings,
+        token_budget=TokenBudget(total=100_000),
+        feature_flags=FeatureFlags({"async_compaction": True}),
+        config_layer_stack=ConfigLayerStack((ConfigLayer(
+            ConfigLayerSource(kind="user"),
+            {"features": {"async_compaction": {"enabled": True, "model_async_compact_threshold_percent": 1}}},
+        ),)),
+    )
+    execution = ModelExecutionSnapshot(config=config, llm=adapter, provider="custom", model=settings.model)
+    builder = ContextBuilder(
+        llm=adapter,
+        token_budget=config.token_budget,
+        conversation_id="conv_canonical_owner",
+        workspace_root=tmp_path,
+    )
+    builder._history_store.append(LLMMessage("user", "Retained task", is_user_input=True))
+    builder.append_assistant("evidence " * 1_500)
+    builder._async_compaction = AsyncCompaction()
+    builder._async_compaction_execution = execution
+
+    raw_tool_metadata = {
+        "session_id": "ws-window-session",
+        "conversation_id": "conv_canonical_owner",
+        "run_id": "run_canonical_turn",
+        "assistant_message_id": "assistant_msg_should_not_leak",
+    }
+    run = RunContext(
+        model_execution=execution,
+        active_model_execution=execution,
+        execution_journal=ExecutionJournal("foreground-v2", base_dir=tmp_path / "journals"),
+        llm_turn_context=LLMTurnContext(cost_session_id="conv_canonical_owner"),
+    )
+    tool_ctx = ToolExecutionContext(
+        permission=PermissionContext(mode="bypass"),
+        session_id="ws-window-session",
+        task_id="task-root",
+        metadata=dict(raw_tool_metadata),
+        cancel_event=asyncio.Event(),
+        model_execution=execution,
+        llm=adapter,
+        workspace_root=tmp_path,
+        conversation_id="conv_canonical_owner",
+        run_context=run,
+    )
+    builder._tool_execution_context = tool_ctx
+    state = AgentState(user_message="Continue", conversation_id="conv_canonical_owner", workspace_root=tmp_path)
+    budget = RolloutBudget()
+    canonical_metadata = build_llm_request_metadata(
+        metadata=raw_tool_metadata,
+        session_id="ws-window-session",
+        task_id="task-root",
+        workspace_root=tmp_path,
+        run_id="run_canonical_turn",
+        conversation_id="conv_canonical_owner",
+    )
+    run.responses_session_id = str(canonical_metadata.get("session_id") or "")
+
+    try:
+        # 1. Trigger a failed background candidate (completed response lacking compaction item).
+        endpoint.fail = True
+        builder._async_compaction.maybe_start(
+            builder,
+            state,
+            execution=execution,
+            tools=[],
+            metadata=canonical_metadata,
+            run_context=run,
+            rollout_budget=budget,
+            phase="post_turn",
+        )
+        endpoint.release.set()
+        await asyncio.gather(*builder._async_compaction.pending_tasks())
+        assert builder._async_compaction.current is not None
+        assert builder._async_compaction.current.error
+        assert len(endpoint.requests) == 1
+        assert endpoint.requests[0]["prompt_cache_key"] == "conv_canonical_owner"
+        assert endpoint.requests[0]["client_metadata"]["session_id"] == "conv_canonical_owner"
+        assert endpoint.requests[0]["client_metadata"]["turn_id"] == "run_canonical_turn"
+
+        # 2. Foreground budget compaction with the failed candidate falls back to synchronous V2 compaction;
+        # passing canonical request_metadata from admission keeps identical prompt_cache_key & turn_id.
+        endpoint.fail = False
+        builder._history_store.append(LLMMessage("user", "late turn suffix " * 45_000, is_user_input=True))
+        events = []
+        async for event in manage_context_budget(
+            builder,
+            state,
+            config.token_budget,
+            [],
+            request_metadata=canonical_metadata,
+        ):
+            events.append(event)
+
+        assert builder._async_compaction.current is None
+
+        assert any(ev.type == "context_compacted" for ev in events)
+        assert len(endpoint.requests) == 2
+        fg_req = endpoint.requests[1]
+        assert fg_req["prompt_cache_key"] == "conv_canonical_owner"
+        assert fg_req["client_metadata"]["session_id"] == "conv_canonical_owner"
+        assert fg_req["client_metadata"]["thread_id"] == "conv_canonical_owner"
+        assert fg_req["client_metadata"]["turn_id"] == "run_canonical_turn"
+        assert fg_req["client_metadata"]["session_id"] != "ws-window-session"
+        assert fg_req["client_metadata"]["turn_id"] != "assistant_msg_should_not_leak"
+
+        # 3. Direct builder.compact() fallback without explicit request_metadata also sanitizes raw execution.metadata.
+        builder.append_assistant("step2 answer " * 200)
+        builder._history_store.append(LLMMessage("user", "more suffix " * 5_000, is_user_input=True))
+        await builder.compact(tool_schemas=[])
+        assert len(endpoint.requests) == 3
+        fallback_req = endpoint.requests[2]
+        assert fallback_req["prompt_cache_key"] == "conv_canonical_owner"
+        assert fallback_req["client_metadata"]["session_id"] == "conv_canonical_owner"
+        assert fallback_req["client_metadata"]["turn_id"] == "run_canonical_turn"
+
+        # 4. Explicit custom/subagent request_metadata continues to be respected verbatim.
+        subagent_meta = {
+            "session_id": "conv_canonical_owner",
+            "thread_id": "subagent-child-thread",
+            "turn_id": "run_subagent_turn",
+            "agent_mode": "subagent",
+            "agent_role": "subagent:researcher",
+        }
+        builder.append_assistant("step3 answer " * 200)
+        builder._history_store.append(LLMMessage("user", "subagent suffix " * 5_000, is_user_input=True))
+        await builder.compact(tool_schemas=[], request_metadata=subagent_meta)
+        assert len(endpoint.requests) == 4
+        subagent_req = endpoint.requests[3]
+        assert subagent_req["prompt_cache_key"] == "conv_canonical_owner"
+        assert subagent_req["client_metadata"]["thread_id"] == "subagent-child-thread"
+        assert subagent_req["client_metadata"]["turn_id"] == "run_subagent_turn"
+    finally:
+        endpoint.release.set()
+        await builder._async_compaction.aclose()
+        await adapter.aclose()
+        await client.aclose()

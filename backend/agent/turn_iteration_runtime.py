@@ -64,6 +64,7 @@ class TurnIterationRuntime:
         skill_manager: Any | None = None,
         agent_session: Any | None = None,
         code_mode_only: bool = False,
+        llm_request_metadata: dict[str, Any] | None = None,
     ) -> None:
         self.context = context
         self.state = state
@@ -82,6 +83,7 @@ class TurnIterationRuntime:
         self.skill_manager = skill_manager
         self.agent_session = agent_session
         self.code_mode_only = code_mode_only
+        self.llm_request_metadata = dict(llm_request_metadata) if llm_request_metadata is not None else None
         self._base_schema_key: tuple[Any, ...] | None = None
         self._base_schema_permission: Any = None
         self._base_schemas: list[dict[str, Any]] = []
@@ -260,6 +262,7 @@ class TurnIterationRuntime:
                 summary = await self.context.compact(
                     restore_state=self.state, replacement_budget=target_budget,
                     replacement_llm=snapshot.llm,
+                    request_metadata=self.llm_request_metadata,
                 )
                 model_events.append(build_context_compacted_event(summary, before, context_ledger_snapshot(self.context)))
         self.sync_active_session_model(snapshot)

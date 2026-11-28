@@ -278,6 +278,7 @@ class TurnIterationAdmission:
         async with aclosing(manage_context_budget(
             self.context, self.state, self.token_budget, tool_schemas,
             messages=prepared_context.messages,
+            request_metadata=self.llm_request_metadata,
         )) as budget_events:
             async for event in budget_events:
                 compacted = compacted or event.type == "context_compacted"

@@ -4540,8 +4540,22 @@ class ContextBuilder:
             registry = execution.tool_registry if execution is not None else None
             tools = tool_schemas if tool_schemas is not None else registry.get_schemas(permission_checker=execution.permission_checker,
                 permission_context=execution.permission, toolset_policy=execution.run_context.toolset_policy) if registry is not None else []
+            effective_metadata = request_metadata
+            if effective_metadata is None and execution is not None:
+                from backend.agent.provider_protocol import build_llm_request_metadata
+
+                raw_execution_metadata = dict(execution.metadata or {})
+                effective_metadata = build_llm_request_metadata(
+                    metadata=raw_execution_metadata,
+                    session_id=str(getattr(execution, "session_id", "") or ""),
+                    task_id=str(getattr(execution, "task_id", "") or ""),
+                    workspace_root=getattr(execution, "workspace_root", None) or self._workspace_root,
+                    run_id=str(raw_execution_metadata.get("run_id") or ""),
+                    conversation_id=self._conversation_id or str(raw_execution_metadata.get("conversation_id") or ""),
+                    provider_lifecycle_runtime=getattr(getattr(execution, "run_context", None), "lifecycle_runtime", None),
+                )
             replacement = await self._llm.compact_context_v2(messages, tools=tools,
-                metadata=request_metadata if request_metadata is not None else execution.metadata if execution is not None else None,
+                metadata=effective_metadata,
                 turn_context=self._llm_turn_context)
         else:
             replacement = await self._llm.compact_context(messages, turn_context=self._llm_turn_context)
