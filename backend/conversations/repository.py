@@ -1658,6 +1658,7 @@ class ConversationRepository:
         conversation_id: str,
         *,
         context_snapshot: dict[str, Any] | None = None,
+        clean_memory_mode: str = "enabled",
     ) -> ConversationRecord | None:
         """Atomically reset durable conversation history and derived context.
 
@@ -1675,8 +1676,15 @@ class ConversationRepository:
             record.transcript = []
             record.message_count = 0
             record.summary = ""
+            current_memory_mode = str(record.memory_mode or "").strip().lower()
+            if current_memory_mode == "disabled":
+                next_memory_mode = "disabled"
+            elif current_memory_mode == "polluted" or record.memory_polluted:
+                next_memory_mode = clean_memory_mode
+            else:
+                next_memory_mode = current_memory_mode or clean_memory_mode
             record.memory_mode = normalize_memory_mode(
-                "enabled",
+                next_memory_mode,
                 conversation_type=record.conversation_type,
             )
             record.memory_polluted = False

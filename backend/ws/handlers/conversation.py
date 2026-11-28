@@ -3334,9 +3334,23 @@ async def handle_conversation_clear(session: "WebSocketSession", data: dict[str,
                         "available" if plan_content else "missing"
                     )
 
+        from backend.memory.settings import memory_settings_for_workspace
+
+        clear_config_cwd = str(
+            getattr(target, "execution_cwd", "")
+            or getattr(target, "workspace_root", "")
+            or ""
+        ).strip()
+        clear_memory_settings = memory_settings_for_workspace(clear_config_cwd)
+        clean_memory_mode = (
+            "enabled"
+            if bool(getattr(clear_memory_settings, "generate_memories", True))
+            else "disabled"
+        )
         updated = session.conversation_repo.clear_conversation(
             request.conversation_id,
             context_snapshot=retained_plan_snapshot,
+            clean_memory_mode=clean_memory_mode,
         )
         if updated is None:
             await emit_conversation_not_found(session, request.conversation_id)

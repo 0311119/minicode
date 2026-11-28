@@ -340,3 +340,75 @@ def test_delete_cleanup_failure_cannot_resurrect_tombstoned_generations(
         (base_dir / f"{created.id}.manifest.json").read_text(encoding="utf-8")
     )
     assert tombstone["deleted"] is True
+
+
+def test_clear_conversation_preserves_disabled_memory_and_respects_clean_policy(
+    tmp_path: Path,
+) -> None:
+    from backend.memory.generation import MemoryGenerationCoordinator
+
+    base_dir = tmp_path / "conversations"
+    repo = ConversationRepository(base_dir)
+
+    disabled_conv = repo.create_conversation(
+        title="Explicit disabled memory",
+        memory_mode="disabled",
+        transcript=[{"id": "m1", "role": "user", "content": "secret"}],
+    )
+    cleared_disabled = repo.clear_conversation(
+        disabled_conv.id,
+        clean_memory_mode="enabled",
+    )
+    assert cleared_disabled is not None
+    assert cleared_disabled.memory_mode == "disabled"
+    assert cleared_disabled.memory_polluted is False
+    assert MemoryGenerationCoordinator._generation_mode(cleared_disabled) == "disabled"
+    reloaded_disabled = ConversationRepository(base_dir).get_conversation(disabled_conv.id)
+    assert reloaded_disabled is not None
+    assert reloaded_disabled.memory_mode == "disabled"
+
+    enabled_conv = repo.create_conversation(
+        title="Enabled memory",
+        memory_mode="enabled",
+        transcript=[{"id": "m2", "role": "user", "content": "hello"}],
+    )
+    cleared_enabled = repo.clear_conversation(enabled_conv.id, clean_memory_mode="enabled")
+    assert cleared_enabled is not None
+    assert cleared_enabled.memory_mode == "enabled"
+
+    polluted_to_enabled = repo.create_conversation(
+        title="Polluted restores enabled",
+        memory_mode="polluted",
+        memory_polluted=True,
+        memory_pollution_sources=["web_search"],
+    )
+    cleared_polluted_enabled = repo.clear_conversation(
+        polluted_to_enabled.id,
+        clean_memory_mode="enabled",
+    )
+    assert cleared_polluted_enabled is not None
+    assert cleared_polluted_enabled.memory_mode == "enabled"
+    assert cleared_polluted_enabled.memory_polluted is False
+
+    polluted_to_disabled = repo.create_conversation(
+        title="Polluted respects disabled config",
+        memory_mode="polluted",
+        memory_polluted=True,
+        memory_pollution_sources=["web_search"],
+    )
+    cleared_polluted_disabled = repo.clear_conversation(
+        polluted_to_disabled.id,
+        clean_memory_mode="disabled",
+    )
+    assert cleared_polluted_disabled is not None
+    assert cleared_polluted_disabled.memory_mode == "disabled"
+    assert cleared_polluted_disabled.memory_polluted is False
+
+    subagent_conv = repo.create_conversation(
+        title="Subagent session",
+        conversation_type="subagent",
+        memory_mode="disabled",
+    )
+    cleared_subagent = repo.clear_conversation(subagent_conv.id, clean_memory_mode="enabled")
+    assert cleared_subagent is not None
+    assert cleared_subagent.memory_mode == "disabled"

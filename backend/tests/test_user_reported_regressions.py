@@ -905,7 +905,7 @@ def test_clear_and_empty_truncate_mark_switched_payload_authoritative_empty(
         artifact_store=artifacts,
         conversation_repo=SimpleNamespace(
             get_conversation=lambda _cid: state["current"],
-            clear_conversation=lambda _cid, context_snapshot=None: (
+            clear_conversation=lambda _cid, context_snapshot=None, clean_memory_mode="enabled": (
                 state.__setitem__("current", cleared) or cleared
             ),
         ),
