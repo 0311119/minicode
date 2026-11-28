@@ -421,6 +421,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   envVars: [],
   gitChanges: { workingTree: [], staged: [], untracked: [], loading: false },
   gitOverviewInvalidation: { workspaceRoot: "", version: 0 },
+  focusedBackgroundCommand: null,
   skillsMarketplaceOpen: false,
   skillsMarketplaceTab: "skills",
   skillsMarketplaceSelectedPluginId: null,
@@ -616,6 +617,11 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
     focusedSubagentId: id,
     focusedSubagentRequest: id ? { id, displayName, conversationId: state.conversationId, workspaceRoot: state.workingDirectory } : null,
   })),
+  openBackgroundCommand: (conversationId, commandId) => {
+    set({ focusedBackgroundCommand: { conversationId, commandId } });
+    get().setRightStackTab("tasks");
+  },
+  clearFocusedBackgroundCommand: () => set({ focusedBackgroundCommand: null }),
   setContextUsage: (u) => set({ contextUsage: u }),
   setRemoteImagePolicy: (policy) => {
     writeLS(LS.remoteImagePolicy, policy);

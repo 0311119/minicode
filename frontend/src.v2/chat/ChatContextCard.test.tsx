@@ -11,7 +11,10 @@ import { hydrateMessages } from "./transcriptHydration";
 import * as desktopRuntime from "../desktop/runtime";
 import type { EmbeddedBrowserState } from "../desktop/runtime";
 import * as protocolApi from "../protocol/api";
+import * as conversationResources from "../protocol/conversation-resources";
+import * as toastContainer from "../overlays/ToastContainer";
 import { readFileWorkspacePreview } from "../protocol/file-workspace";
+import { ActivityTab } from "../shell/tabs/ActivityTab";
 
 vi.mock("../hooks/useWebSocket", () => ({
   getWebSocket: () => ({ sessionId: "session-context-image" }),
@@ -112,6 +115,7 @@ describe("ChatContextCard", () => {
         objective: "Audit layout",
       }],
       focusedSubagentId: null,
+      focusedBackgroundCommand: null,
       backgroundTasks: [{ id: "bg-1", command: "npm test", status: "running", timestamp: 1, conversationId: "conv-active" }],
       terminalSessions: [],
       rightStackTab: "tasks",
@@ -660,6 +664,147 @@ describe("ChatContextCard", () => {
     act(() => useAppStore.getState().setContextCardCollapsed(false));
     expect(screen.getByText("layout-reference.png")).toBeTruthy();
     expect(screen.getByText("Layout guide")).toBeTruthy();
+  });
+
+  it("renders scoped background command rows, opens direct command details, and stops all active conversation terminals with busy/failure handling", async () => {
+    const fetchSpy = vi.spyOn(conversationResources, "fetchBackgroundCommand").mockResolvedValue({
+      command_id: "bg-2",
+      command: "npm run dev",
+      description: "本地开发服务",
+      cwd: "/project",
+      status: "stalled",
+      exit_code: null,
+      started_at: 10,
+      completed_at: null,
+      conversation_id: "conv-active",
+      cleanup_pending: false,
+      cleanup_reason: "",
+      cleanup_error: {},
+      managed: true,
+      output: "listening",
+      next_cursor: 9,
+      has_more: false,
+    });
+    const deferredStops = new Map<string, { resolve: (value: conversationResources.BackgroundCommandDetail) => void; reject: (reason?: unknown) => void }>();
+    const stopSpy = vi.spyOn(conversationResources, "stopBackgroundCommand").mockImplementation(
+      (_conversationId, commandId) =>
+        new Promise((resolve, reject) => {
+          deferredStops.set(commandId, { resolve, reject });
+        }),
+    );
+    const toastSpy = vi.spyOn(toastContainer, "pushToast");
+
+    useAppStore.setState({
+      isConnected: true,
+      focusedBackgroundCommand: null,
+      conversations: [{ id: "conv-active", title: "Active", createdAt: "", updatedAt: "", archived: false }],
+      backgroundTasks: [
+        { id: "bg-1", command: "npm test", status: "running", timestamp: 1, conversationId: "conv-active" },
+        { id: "bg-2", command: "npm run dev", description: "本地开发服务", status: "stalled", timestamp: 2, conversationId: "conv-active" },
+        { id: "bg-done", command: "npm run lint", status: "completed", timestamp: 3, conversationId: "conv-active" },
+        { id: "bg-other", command: "python -m http.server", status: "running", timestamp: 4, conversationId: "conv-other" },
+      ],
+    });
+
+    const summaryView = render(<ChatContextCard />);
+    const taskRows = summaryView.container.querySelectorAll(".mc-chat-context-task-row");
+    expect(taskRows).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "查看后台任务：npm test" })).toBeTruthy();
+    const stalledRow = screen.getByRole("button", { name: "查看后台任务：本地开发服务" });
+    expect(stalledRow.textContent).toContain("等待输入");
+    expect(screen.getByRole("button", { name: "查看后台任务：npm run lint" }).textContent).toContain("已完成");
+    expect(screen.queryByRole("button", { name: /python -m http\.server/ })).toBeNull();
+
+    fireEvent.click(stalledRow);
+    expect(useAppStore.getState().rightStackTab).toBe("tasks");
+    expect(useAppStore.getState().focusedBackgroundCommand).toEqual({
+      conversationId: "conv-active",
+      commandId: "bg-2",
+    });
+
+    const activityView = render(<ActivityTab />);
+    await screen.findByLabelText("后台进程详情");
+    expect(fetchSpy).toHaveBeenCalledWith("conv-active", "bg-2", 0, expect.any(AbortSignal));
+
+    fireEvent.click(screen.getByRole("button", { name: "返回上下文" }));
+    expect(useAppStore.getState().focusedBackgroundCommand).toBeNull();
+    expect(screen.queryByLabelText("后台进程详情")).toBeNull();
+    activityView.unmount();
+
+    expect(useAppStore.getState().contextCardCollapsed).toBe(true);
+    act(() => useAppStore.getState().setContextCardCollapsed(false));
+
+    const stopAllBtn = screen.getByRole("button", { name: "停止全部后台终端" }) as HTMLButtonElement;
+    stopAllBtn.focus();
+    expect(document.activeElement).toBe(stopAllBtn);
+
+    fireEvent.click(stopAllBtn);
+    expect(stopAllBtn.disabled).toBe(true);
+    expect(stopAllBtn.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(stopAllBtn);
+
+    expect(stopSpy).toHaveBeenCalledTimes(2);
+    expect(stopSpy).toHaveBeenCalledWith("conv-active", "bg-1");
+    expect(stopSpy).toHaveBeenCalledWith("conv-active", "bg-2");
+
+    await act(async () => {
+      deferredStops.get("bg-1")!.resolve({
+        command_id: "bg-1",
+        command: "npm test",
+        description: "",
+        cwd: "/project",
+        status: "cancelled",
+        exit_code: -1,
+        started_at: 1,
+        completed_at: 2,
+        conversation_id: "conv-active",
+        cleanup_pending: false,
+        cleanup_reason: "",
+        cleanup_error: {},
+        managed: true,
+        output: "",
+        next_cursor: 0,
+        has_more: false,
+      });
+      deferredStops.get("bg-2")!.reject(new Error("SIGTERM failed"));
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(toastSpy).toHaveBeenCalledWith("停止后台终端失败：SIGTERM failed", "error", 3500));
+    await waitFor(() => expect(stopAllBtn.disabled).toBe(false));
+    expect(stopAllBtn.getAttribute("aria-busy")).toBe("false");
+    expect(screen.getByRole("button", { name: "查看后台任务：npm test" }).textContent).toContain("已停止");
+    expect(screen.getByRole("button", { name: "查看后台任务：本地开发服务" }).textContent).toContain("等待输入");
+    expect(useAppStore.getState().backgroundTasks.find((t) => t.id === "bg-other")?.status).toBe("running");
+
+    fireEvent.click(stopAllBtn);
+    expect(stopSpy).toHaveBeenCalledTimes(3);
+    expect(stopSpy).toHaveBeenLastCalledWith("conv-active", "bg-2");
+
+    await act(async () => {
+      deferredStops.get("bg-2")!.resolve({
+        command_id: "bg-2",
+        command: "npm run dev",
+        description: "本地开发服务",
+        cwd: "/project",
+        status: "cancelled",
+        exit_code: -1,
+        started_at: 2,
+        completed_at: 3,
+        conversation_id: "conv-active",
+        cleanup_pending: false,
+        cleanup_reason: "",
+        cleanup_error: {},
+        managed: true,
+        output: "",
+        next_cursor: 0,
+        has_more: false,
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => expect(screen.queryByRole("button", { name: "停止全部后台终端" })).toBeNull());
+    expect(screen.getByRole("button", { name: "查看后台任务：本地开发服务" }).textContent).toContain("已停止");
   });
 
 });

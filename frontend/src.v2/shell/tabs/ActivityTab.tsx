@@ -2,7 +2,7 @@
  * Context tab — captured files, sources, workspace state, and runtime details.
  */
 import { ChevronRight, FileCode2, FileText, FileType, Folder, GitBranch, Image, MessageSquare, MonitorPlay, Layers, Paperclip, SquareTerminal, CalendarClock, Activity } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useI18n, type Translate } from '../../i18n'
 import { usePanelVisible } from '../panelVisibility'
 import { BackgroundCommandDetails } from './BackgroundCommandDetails'
@@ -42,8 +42,20 @@ import {
 export const ActivityTab = () => {
   const { t } = useI18n()
   const conversationId = useAppStore((s) => s.conversationId)
+  const focusedBackgroundCommand = useAppStore((s) => s.focusedBackgroundCommand)
+  const clearFocusedBackgroundCommand = useAppStore((s) => s.clearFocusedBackgroundCommand)
   const [backgroundDetail, setBackgroundDetail] = useState<{ conversationId: string; commandId: string } | null>(null)
   const hasActiveConversation = useAppStore((s) => hasVisibleActiveConversation(s.conversationId, s.conversations))
+  useEffect(() => {
+    if (focusedBackgroundCommand && focusedBackgroundCommand.conversationId === conversationId) {
+      setBackgroundDetail(focusedBackgroundCommand)
+    } else if (backgroundDetail && backgroundDetail.conversationId !== conversationId) {
+      setBackgroundDetail(null)
+    }
+  }, [focusedBackgroundCommand, conversationId, backgroundDetail])
+  const activeBackgroundDetail = backgroundDetail && backgroundDetail.conversationId === conversationId
+    ? backgroundDetail
+    : (focusedBackgroundCommand && focusedBackgroundCommand.conversationId === conversationId ? focusedBackgroundCommand : null)
   const visible = usePanelVisible()
   // Text deltas leave this key unchanged, so the tab re-derives only when the
   // artifacts, attachments, tool records or references it reads change. A
@@ -130,8 +142,9 @@ export const ActivityTab = () => {
     t,
   ])
 
-  if (backgroundDetail && backgroundDetail.conversationId === conversationId) {
-    return <BackgroundCommandDetails conversationId={backgroundDetail.conversationId} commandId={backgroundDetail.commandId} onBack={() => setBackgroundDetail(null)} />
+  if (activeBackgroundDetail && activeBackgroundDetail.conversationId === conversationId) {
+    return <BackgroundCommandDetails conversationId={activeBackgroundDetail.conversationId} commandId={activeBackgroundDetail.commandId}
+      onBack={() => { setBackgroundDetail(null); clearFocusedBackgroundCommand() }} />
   }
 
   if (!state.hasConversation) {

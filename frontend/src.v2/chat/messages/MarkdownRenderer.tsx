@@ -109,6 +109,7 @@ interface Props {
   knownFilePaths?: string[];
   openFileLinksInSidePanel?: boolean;
   allowWideBlocks?: boolean;
+  allowBracketMath?: boolean;
 }
 
 type MarkdownNode = {
@@ -720,8 +721,8 @@ const matchSingleDollarMath = (source: string): InlineMathMatch | undefined => {
   }
 };
 
-const matchCodexInlineMath = (source: string): InlineMathMatch | undefined => {
-  const opening = source.match(/^(?:\\\(|\\\[|\${2,})/)?.[0];
+const matchCodexInlineMath = (source: string, allowBracketMath = true): InlineMathMatch | undefined => {
+  const opening = source.match(allowBracketMath ? /^(?:\\\(|\\\[|\${2,})/ : /^(?:\\\(|(?:\${2,}))/)?.[0];
   if (!opening) return matchSingleDollarMath(source);
   const closing = opening === "\\(" ? "\\)" : opening === "\\[" ? "\\]" : opening;
   let offset = -1;
@@ -904,14 +905,16 @@ const bracketMathFlow: Construct = {
   },
 };
 
-function remarkCodexMath(this: Processor<MarkdownRoot>) {
+function remarkCodexMath(this: Processor, options?: { allowBracketMath?: boolean }) {
+  const allowBracketMath = options?.allowBracketMath ?? true;
+  const processor = this as unknown as Processor<MarkdownRoot>;
   // Rv71 supplies block/multiple-dollar syntax; Wwdm adds guarded single dollars.
-  remarkMath.call(this, { singleDollarTextMath: false });
+  remarkMath.call(processor, { singleDollarTextMath: false });
   let definitions: Links = {};
   const definitionsByTree = new WeakMap<MarkdownNode, Links>();
   const textEnds = new WeakMap<TokenizeContext, Point>();
-  const parse = this.parser!;
-  this.parser = (document, file) => {
+  const parse = processor.parser!;
+  processor.parser = (document, file) => {
     const previous = definitions;
     definitions = mathLinkGuard.lexer(document).links;
     try {
@@ -920,7 +923,7 @@ function remarkCodexMath(this: Processor<MarkdownRoot>) {
       return tree;
     } finally { definitions = previous; }
   };
-  const extension = this.data("micromarkExtensions")!.at(-1)!;
+  const extension = processor.data("micromarkExtensions")!.at(-1)!;
   const inlineMath: Construct = {
     name: "mathText",
     previous(code) { return code !== 36 || this.events.at(-1)?.[1].type === "characterEscape"; },
@@ -932,7 +935,7 @@ function remarkCodexMath(this: Processor<MarkdownRoot>) {
       let offset = 0;
       let inData = false;
       const candidate = (raw: string, start: Point): InlineMathMatch | undefined => {
-        const match = matchCodexInlineMath(raw);
+        const match = matchCodexInlineMath(raw, allowBracketMath);
         return match && !(mathIsInsideLink(context, eventsBefore, start, raw, match, definitions)
           || (/^\$\.?\d/.test(raw) && numericMathCrossesLink(match.raw, raw, definitions))) ? match : undefined;
       };
@@ -989,14 +992,14 @@ function remarkCodexMath(this: Processor<MarkdownRoot>) {
     },
   };
   extension.text = { 36: inlineMath, 92: { ...inlineMath, previous: undefined } };
-  extension.flow![92] = bracketMathFlow;
-  this.data("fromMarkdownExtensions")!.push({
+  if (allowBracketMath) extension.flow![92] = bracketMathFlow;
+  processor.data("fromMarkdownExtensions")!.push({
     exit: {
       mathText(token) {
         this.resume();
         const node = this.stack.at(-1);
         if (node?.type === "inlineMath") {
-          node.value = matchCodexInlineMath(this.sliceSerialize(token))!.text;
+          node.value = matchCodexInlineMath(this.sliceSerialize(token), allowBracketMath)!.text;
           node.data = { ...node.data, hChildren: [{ type: "text", value: node.value }] };
         }
         this.exit(token);
@@ -3226,6 +3229,16 @@ const remarkPlugins: MarkdownRemarkPlugins = [
   preserveMarkdownSoftBreaks,
 ];
 
+const remarkPluginsWithoutBracketMath: MarkdownRemarkPlugins = [
+  [remarkGfm, { singleTilde: false }],
+  remarkDirective,
+  normalizeMarkdownDetails,
+  preserveTaskListLabels,
+  [remarkCodexMath, { allowBracketMath: false }],
+  normalizeFallbackStrongMarkers,
+  preserveMarkdownSoftBreaks,
+];
+
 const rehypePlugins: MarkdownRehypePlugins = [
   normalizeTaskListStructure,
   normalizeMarkdownCodeFences,
@@ -3455,7 +3468,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
 });
 
 function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId,
-  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false }: Props) {
+  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false, allowBracketMath = true }: Props) {
   content = withoutCodeCommentDirectives(content);
   const resolved = useResolvedTheme();
   const rawId = useId();
@@ -3475,12 +3488,13 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   const boundCitationIndexes = useMemo(() => new Set(
     (citations ?? []).flatMap((citation, index) => citation.source || citation.url ? [index + 1] : []),
   ), [citations]);
+  const baseRemarkPlugins = allowBracketMath ? remarkPlugins : remarkPluginsWithoutBracketMath;
   const plugins = useMemo<MarkdownRemarkPlugins>(() => {
     const fileRefs: MarkdownRemarkPlugins[number] = [linkifyBareFileReferences, resources];
     return boundCitationIndexes.size
-      ? [...remarkPlugins, fileRefs, [removeCitationMarkers, boundCitationIndexes]]
-      : [...remarkPlugins, fileRefs];
-  }, [boundCitationIndexes, resources]);
+      ? [...baseRemarkPlugins, fileRefs, [removeCitationMarkers, boundCitationIndexes]]
+      : [...baseRemarkPlugins, fileRefs];
+  }, [baseRemarkPlugins, boundCitationIndexes, resources]);
   // Completed blocks and the mutable tail share one keyed child list. Moving
   // a finished block under another component remounted its measured DOM.
   const committed = useMemo(() => view.wholeDocument ? [] : view.parts.map(part =>

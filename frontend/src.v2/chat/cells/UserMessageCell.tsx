@@ -244,7 +244,7 @@ export function UserMessageCell({
           ) : visibleContent ? (
             <UserMessageText ref={copyContentRef} key={cell.id} text={displayContent} forceExpanded={transcriptSearch}
               className={messageFormat === "markdown" ? "user-cell-markdown-content md-prose" : undefined}>
-              {messageFormat === "markdown" ? text => <MarkdownRenderer content={text}
+              {messageFormat === "markdown" ? text => <MarkdownRenderer content={text} allowBracketMath={false}
                 conversationId={ownerConversationId || undefined} workspaceRoot={workspaceRoot} />
                 : text => <UserMessagePlainText text={text.replaceAll("](codex-text-link://", "](")}
                   renderLink={link => renderPromptFileReference(link, { conversationId: ownerConversationId || undefined, workspaceRoot })} />}

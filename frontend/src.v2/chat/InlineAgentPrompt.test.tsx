@@ -1167,4 +1167,115 @@ describe("InlineAgentPrompt control protocol responses", () => {
       useAppStore.setState({ mcpServers: [] });
     }
   });
+
+  it("grows the Other textarea for multiline Chinese answers, restores its height across question navigation and A/B switches, and caps overflow at max-height", async () => {
+    let scrollHeightValue = 30;
+    let maxHeightValue = "188px";
+    let resizeCallback: ResizeObserverCallback | null = null;
+    class PromptResizeObserver {
+      constructor(callback: ResizeObserverCallback) { resizeCallback = callback; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", PromptResizeObserver);
+    vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockImplementation(() => scrollHeightValue);
+    const nativeGetComputedStyle = window.getComputedStyle.bind(window);
+    vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
+      const style = nativeGetComputedStyle(element);
+      if (element instanceof HTMLTextAreaElement && element.classList.contains("inline-request-other")) {
+        return new Proxy(style, {
+          get(target, prop, receiver) {
+            if (prop === "maxHeight") return maxHeightValue;
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+      return style;
+    });
+
+    const threeQuestions = [
+      { id: "q1", header: "Q1", question: "First question?", isOther: true, options: [{ label: "Yes", description: "" }, { label: "No", description: "" }] },
+      { id: "q2", header: "Q2", question: "Second question?", isOther: true, options: [{ label: "Read only", description: "" }, { label: "Edit", description: "" }] },
+      { id: "q3", header: "Q3", question: "Third question?", isOther: true, options: [{ label: "Confirm", description: "" }, { label: "Skip", description: "" }] },
+    ];
+    useAppStore.setState({
+      conversations: [
+        { id: "conv-a", title: "A", updatedAt: "" },
+        { id: "conv-b", title: "B", updatedAt: "" },
+      ],
+      conversationId: "conv-a",
+      draft: "Keep composer A draft",
+      composerDrafts: { "conv-a": "Keep composer A draft", "conv-b": "Keep composer B draft" },
+    });
+    useAppStore.getState().setAskUser({
+      requestId: "req-plan-other",
+      conversationId: "conv-a",
+      question: "First question?",
+      requestUserInput: { toolCallId: "tool-plan-other", isBlocking: true, questions: threeQuestions },
+    });
+
+    const view = render(<InlineAgentPrompt />);
+    // Move to question 2.
+    fireEvent.click(screen.getByRole("button", { name: "下一题" }));
+    expect(screen.getByText("第 2 题，共 3 题")).toBeTruthy();
+
+    const twoLines = "第一行：保持只读审计，保留所有已勾选记录。\n第二行：记录实际行为与验收标准，不改业务代码。";
+    const otherInput = () => screen.getByRole("textbox", { name: "回答当前问题" }) as HTMLTextAreaElement;
+    scrollHeightValue = 47;
+    fireEvent.focus(otherInput());
+    fireEvent.change(otherInput(), { target: { value: twoLines } });
+    expect(otherInput().style.height).toBe("47px");
+    expect(otherInput().style.overflowY).toBe("hidden");
+
+    // Navigate back to Q1 and forward to Q2: height must still sync to 47px instead of resetting to 30px.
+    fireEvent.click(screen.getByRole("button", { name: "上一题" }));
+    expect(screen.getByText("第 1 题，共 3 题")).toBeTruthy();
+    scrollHeightValue = 30;
+    fireEvent.click(screen.getByRole("button", { name: "下一题" }));
+    // Simulate Q2 multiline scrollHeight being present on question switch.
+    scrollHeightValue = 47;
+    act(() => { resizeCallback?.([] as never, {} as never); });
+    expect(otherInput().value).toBe(twoLines);
+    expect(otherInput().style.height).toBe("47px");
+
+    // Simulate A -> B -> A remount/draft restore with immediate multiline layout height.
+    act(() => useAppStore.setState({ conversationId: "conv-b" }));
+    view.rerender(<InlineAgentPrompt />);
+    expect(screen.queryByRole("textbox", { name: "回答当前问题" })).toBeNull();
+    scrollHeightValue = 47;
+    act(() => useAppStore.setState({ conversationId: "conv-a" }));
+    view.rerender(<InlineAgentPrompt />);
+    expect(otherInput().value).toBe(twoLines);
+    expect(otherInput().style.height).toBe("47px");
+
+    // Resize to narrow viewport wrapping and overflowing 25dvh cap -> caps at maxHeight and enables vertical scroll.
+    scrollHeightValue = 260;
+    maxHeightValue = "170px";
+    act(() => { resizeCallback?.([] as never, {} as never); });
+    expect(otherInput().style.height).toBe("170px");
+    expect(otherInput().style.overflowY).toBe("auto");
+
+    // Submit across Q2 -> Q3 and verify single control_response preserves the exact two lines.
+    scrollHeightValue = 47;
+    maxHeightValue = "188px";
+    expect(fireEvent.keyDown(otherInput(), { key: "Enter", shiftKey: true })).toBe(true);
+    expect(screen.getByText("第 2 题，共 3 题")).toBeTruthy();
+    expect(fireEvent.keyDown(otherInput(), { key: "Enter", isComposing: false })).toBe(false);
+    expect(screen.getByText("第 3 题，共 3 题")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "跳过" }));
+    await waitFor(() => expect(mocks.sendPromptResponseCommand).toHaveBeenCalledTimes(1));
+    expect(mocks.sendPromptResponseCommand).toHaveBeenCalledWith(expect.objectContaining({
+      type: "control_response",
+      response: expect.objectContaining({
+        subtype: "success",
+        response: expect.objectContaining({
+          answers: expect.objectContaining({
+            q2: { answers: [twoLines] },
+          }),
+        }),
+      }),
+    }));
+  });
 });

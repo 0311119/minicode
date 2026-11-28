@@ -1,11 +1,13 @@
 import { useI18n } from "../i18n";
 import {
   GitBranch,
+  LoaderCircle,
   MessageCirclePlus,
+  Square,
   SquarePlus,
-  ListChecks,
+  SquareTerminal,
 } from "../lib/icons";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { AgentAvatar } from "../components/AgentAvatar";
 import { BrandIcon } from "../components/BrandIcon";
@@ -18,7 +20,10 @@ import {
   type EmbeddedBrowserState,
 } from "../desktop/runtime";
 import { agentStatusSummary, projectAgentViews } from "../lib/agent-view-model";
+import { pushToast } from "../overlays/ToastContainer";
+import { stopBackgroundCommand } from "../protocol/conversation-resources";
 import { useAppStore } from "../stores";
+import type { BackgroundTaskEntry } from "../stores/types";
 import { useTurnChanges } from "./useTurnChanges";
 import { useConversationResources } from "./useConversationResources";
 import { ConversationResourcesSection } from "./ConversationResourcesSection";
@@ -72,10 +77,25 @@ const sourceLabel = (value: string): string => {
   }
 };
 
+const isActiveBackgroundTask = (task: BackgroundTaskEntry): boolean =>
+  task.status === "running" || task.status === "stalled" || Boolean(task.cleanupPending);
+
+const backgroundTaskStatusLabel = (tr: ReturnType<typeof useI18n>["t"], task: BackgroundTaskEntry): string => {
+  if (task.cleanupPending) return tr("清理未完成");
+  switch (task.status) {
+    case "running": return tr("运行中");
+    case "stalled": return tr("等待输入");
+    case "completed": return tr("已完成");
+    case "failed": return tr("失败");
+    case "cancelled": return tr("已停止");
+  }
+};
+
 export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.innerWidth) }: {
   displayMode?: ReturnType<typeof threadSummaryDisplayMode>;
 } = {}) => {
   const { t: tr } = useI18n();
+  const isConnected = useAppStore((state) => state.isConnected);
   const subagents = useAppStore((state) => state.subagents);
   const backgroundTasks = useAppStore((state) => state.backgroundTasks);
   const conversationId = useAppStore((state) => state.conversationId);
@@ -88,7 +108,12 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const pinned = useAppStore((state) => state.contextCardPinned);
   const setRightStackTab = useAppStore((state) => state.setRightStackTab);
   const setFocusedSubagentId = useAppStore((state) => state.setFocusedSubagentId);
+  const openBackgroundCommand = useAppStore((state) => state.openBackgroundCommand);
+  const clearFocusedBackgroundCommand = useAppStore((state) => state.clearFocusedBackgroundCommand);
+  const addBackgroundTask = useAppStore((state) => state.addBackgroundTask);
   const [browserTargets, setBrowserTargets] = useState<EmbeddedBrowserState[]>([]);
+  const [stoppingConversationId, setStoppingConversationId] = useState<string | null>(null);
+  const stopRequestTokenRef = useRef(0);
   const surface = threadSummarySurface(displayMode, pinned, !collapsed);
   const popover = surface === "popover";
   useEffect(() => {
@@ -180,6 +205,12 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
           ? tr("已取消")
           : tr("已完成");
   const hasBackgroundTasks = scopedBackgroundTasks.length > 0;
+  const activeBackgroundTasks = scopedBackgroundTasks.filter(isActiveBackgroundTask);
+  const orderedBackgroundTasks = [
+    ...activeBackgroundTasks,
+    ...scopedBackgroundTasks.filter((task) => !isActiveBackgroundTask(task)),
+  ];
+  const stoppingAllBackground = Boolean(conversationId && stoppingConversationId === conversationId);
   const contextCount = outputs.length + sources.length + browserTargets.length + agentViews.length + (hasBackgroundTasks ? 1 : 0) + (changes ? 1 : 0);
   const hasEnvironment = Boolean(changes || workspaceGit?.branch || conversationId);
   const isProjectless = !workingDirectory.trim();
@@ -193,7 +224,57 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
     if (target?.id && conversationId) void embeddedBrowserActivate(conversationId, target.id);
     setRightStackTab("browser");
   };
-  const openBackgroundTasks = () => useAppStore.getState().setRightStackTab("tasks");
+  const openBackgroundTasks = () => {
+    clearFocusedBackgroundCommand();
+    setRightStackTab("tasks");
+  };
+  const stopAllBackgroundCommands = async () => {
+    if (!conversationId || !isConnected || stoppingAllBackground) return;
+    const targetConversationId = conversationId;
+    const targetTasks = activeBackgroundTasks.map((task) => ({ ...task }));
+    if (targetTasks.length === 0) return;
+    const token = ++stopRequestTokenRef.current;
+    setStoppingConversationId(targetConversationId);
+    try {
+      const results = await Promise.allSettled(
+        targetTasks.map((task) => stopBackgroundCommand(targetConversationId, task.id)),
+      );
+      let firstError = "";
+      results.forEach((result, index) => {
+        const original = targetTasks[index];
+        if (result.status === "fulfilled") {
+          const detail = result.value;
+          const nextStatus: BackgroundTaskEntry["status"] = detail.cleanup_pending
+            ? (original.status === "stalled" ? "stalled" : "running")
+            : detail.status === "cancelled" || detail.status === "completed" || detail.status === "failed" || detail.status === "running" || detail.status === "stalled"
+              ? detail.status
+              : "failed";
+          addBackgroundTask({
+            ...original,
+            command: detail.command || original.command,
+            description: detail.description ?? original.description,
+            status: nextStatus,
+            exitCode: detail.exit_code ?? undefined,
+            cleanupPending: detail.cleanup_pending,
+            cleanupReason: detail.cleanup_reason || original.cleanupReason,
+            completedAt: detail.completed_at ? detail.completed_at * 1000 : original.completedAt,
+          });
+          if (detail.cleanup_pending && !firstError) {
+            firstError = detail.cleanup_reason || tr("清理未完成");
+          }
+        } else if (!firstError) {
+          firstError = result.reason instanceof Error ? result.reason.message : String(result.reason);
+        }
+      });
+      if (firstError) {
+        pushToast(tr("停止后台终端失败：{v0}", { v0: firstError }), "error", 3500);
+      }
+    } finally {
+      if (stopRequestTokenRef.current === token) {
+        setStoppingConversationId((current) => (current === targetConversationId ? null : current));
+      }
+    }
+  };
 
   return (
     <AnimatePresence initial={false}>
@@ -300,14 +381,50 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
         {hasBackgroundTasks && (
           <section className="mc-chat-context-card-section" aria-label={tr("后台任务摘要")}>
             <header className="mc-chat-context-section-header">
-            <button type="button" className="mc-chat-context-section-title" onClick={openBackgroundTasks}>
-              <span>{tr("后台任务")}</span>
-              <small>{backgroundTaskSummary}</small>
-            </button>
+              <button type="button" className="mc-chat-context-section-title" onClick={openBackgroundTasks}>
+                <span>{tr("后台任务")}</span>
+                <small>{backgroundTaskSummary}</small>
+              </button>
+              {activeBackgroundTasks.length > 0 && (
+                <button
+                  type="button"
+                  className="mc-chat-context-stop-all"
+                  aria-label={tr("停止全部后台终端")}
+                  title={tr("停止全部后台终端")}
+                  aria-busy={stoppingAllBackground}
+                  data-busy={stoppingAllBackground || undefined}
+                  disabled={stoppingAllBackground || !isConnected}
+                  onClick={() => void stopAllBackgroundCommands()}
+                >
+                  {stoppingAllBackground
+                    ? <LoaderCircle size={13} className="mc-chat-context-spinner" aria-hidden="true" />
+                    : <Square size={12} aria-hidden="true" />}
+                </button>
+              )}
             </header>
             <div className="mc-chat-context-section-content">
-            <button type="button" className="mc-chat-context-task-row" onClick={openBackgroundTasks}>
-              <ListChecks size={16} /> {tr("查看后台任务")}</button>
+              {orderedBackgroundTasks.map((task) => {
+                const commandLabel = task.description?.trim() || task.command;
+                const statusLabel = backgroundTaskStatusLabel(tr, task);
+                return (
+                  <button
+                    key={task.id}
+                    type="button"
+                    className="mc-chat-context-task-row"
+                    aria-label={tr("查看后台任务：{v0}", { v0: commandLabel })}
+                    title={task.command}
+                    onClick={() => openBackgroundCommand(conversationId!, task.id)}
+                  >
+                    <span className="mc-chat-context-task-leading" aria-hidden="true">
+                      <SquareTerminal size={15} />
+                    </span>
+                    <span className="mc-chat-context-task-copy">
+                      <span>{commandLabel}</span>
+                      <small>{statusLabel}</small>
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}

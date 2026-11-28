@@ -5,6 +5,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserMessageCell } from "./UserMessageCell";
 import { useAppStore } from "../../stores";
+import { literalComposerDocument, richComposerSchema, serializeComposerDocument } from "../../composer/rich-composer-document";
+import { MarkdownRenderer } from "../messages/MarkdownRenderer";
 import * as desktopRuntime from "../../desktop/runtime";
 import * as blobSaving from "../../lib/save-blob";
 
@@ -41,7 +43,10 @@ const { sendMock, cancelQueuedMessageMock, openAttachmentPreviewMock, openLocalF
 
 // The inline edit chain exercises the asynchronous format owner separately.
 vi.mock("../useUserMessageFormat", () => ({
-  useUserMessageFormat: () => ({ format: "plain", isPending: false }),
+  useUserMessageFormat: (_hostId: string, _id: string | null | undefined, localComposerFormat?: "plain" | "markdown" | null) => ({
+    format: localComposerFormat ?? "plain",
+    isPending: false,
+  }),
 }));
 
 class CellResizeObserver {
@@ -540,5 +545,84 @@ describe("UserMessageCell", () => {
     expect(screen.queryByRole("button", { name: "撤回到输入框" })).toBeNull();
     expect(sendMock).not.toHaveBeenCalled();
     expect(useAppStore.getState().isStreaming).toBe(true);
+  });
+
+  it("keeps literal brackets out of math rendering in rich-serialized user messages while preserving math, rich formatting, and assistant bracket math", () => {
+    const renderSerializedUser = (id: string, rawText: string) => {
+      const content = serializeComposerDocument(literalComposerDocument(rawText), false);
+      return render(
+        <UserMessageCell
+          cell={{
+            kind: "user_message",
+            id,
+            content,
+            localComposerFormat: "markdown",
+            createdAt: 1,
+          }}
+        />,
+      );
+    };
+
+    const singleLine = renderSerializedUser(
+      "rich-brackets-single",
+      "AUDIT_TYPED [ordinary words] [中文 标签] arr[0] [Owned page A](https://example.com/a)",
+    );
+    expect(singleLine.container.querySelectorAll(".katex")).toHaveLength(0);
+    expect(singleLine.container.textContent).toContain("[ordinary words]");
+    expect(singleLine.container.textContent).toContain("[中文 标签]");
+    expect(singleLine.container.textContent).toContain("arr[0]");
+    expect(singleLine.container.textContent).toContain("[Owned page A](https://example.com/a)");
+    expect(within(singleLine.container).queryByRole("link", { name: "Owned page A" })).toBeNull();
+
+    const multiline = renderSerializedUser("rich-brackets-multi", "[first line]\n[second line]");
+    expect(multiline.container.querySelectorAll(".katex")).toHaveLength(0);
+    expect(multiline.container.textContent).toContain("[first line]");
+    expect(multiline.container.textContent).toContain("[second line]");
+
+    const dollarMath = renderSerializedUser("rich-dollar-math", "$E=mc^2$\n\n$$x^2+y^2$$");
+    const annotations = Array.from(dollarMath.container.querySelectorAll(".katex annotation")).map((el) => el.textContent);
+    expect(annotations.length).toBeGreaterThanOrEqual(2);
+    expect(annotations.some((text) => text?.includes("E=mc^2"))).toBe(true);
+    expect(annotations.some((text) => text?.includes("x^2+y^2"))).toBe(true);
+
+    const richDoc = richComposerSchema.nodes.doc.create({}, [
+      richComposerSchema.nodes.paragraph.create({}, [
+        richComposerSchema.text("加粗文本", [richComposerSchema.marks.strong.create()]),
+        richComposerSchema.text(" "),
+        richComposerSchema.text("文档链接", [richComposerSchema.marks.link.create({ href: "https://example.com/docs" })]),
+      ]),
+    ]);
+    const richSerialized = serializeComposerDocument(richDoc, false);
+    const richView = render(
+      <UserMessageCell
+        cell={{
+          kind: "user_message",
+          id: "rich-formatted-marks",
+          content: richSerialized,
+          localComposerFormat: "markdown",
+          createdAt: 2,
+        }}
+      />,
+    );
+    expect(richView.container.querySelector("strong")?.textContent).toBe("加粗文本");
+    expect(within(richView.container).getByRole("link", { name: "文档链接" }).getAttribute("href")).toBe("https://example.com/docs");
+
+    const plainControl = render(
+      <UserMessageCell
+        cell={{
+          kind: "user_message",
+          id: "plain-bracket-math",
+          content: "\\[x^2+y^2\\]",
+          localComposerFormat: "plain",
+          createdAt: 3,
+        }}
+      />,
+    );
+    expect(plainControl.container.querySelectorAll(".katex")).toHaveLength(0);
+    expect(plainControl.container.textContent).toContain("\\[x^2+y^2\\]");
+
+    const assistantControl = render(<MarkdownRenderer content={"\\[x^2+y^2\\]"} />);
+    expect(assistantControl.container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(assistantControl.container.querySelector(".katex annotation")?.textContent).toContain("x^2+y^2");
   });
 });

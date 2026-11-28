@@ -1,6 +1,6 @@
 import { X } from "../lib/icons";
 import { PromptSourceIcon } from "../lib/prompt-source-icons";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import type { UserInputQuestionDraft } from "../stores/types";
 import { isImeComposingEvent } from "../hooks/useFocusTrap";
@@ -42,10 +42,36 @@ export function RequestInputPanel({ questions, initialDraft, responding, error, 
   const busy = responding || advancingChoice !== null;
   const update = (next: UserInputQuestionDraft) => { setDraft(next); onDraftChange(next); };
   const stopAdvance = () => { if (timer.current !== null) window.clearTimeout(timer.current); timer.current = null; setAdvancingChoice(null); };
+  const syncTextareaHeight = useCallback(() => {
+    const textarea = input.current;
+    if (!textarea) return;
+    textarea.style.height = "auto";
+    const maxHeight = Number.parseFloat(getComputedStyle(textarea).maxHeight);
+    const scrollHeight = textarea.scrollHeight;
+    const hasCap = Number.isFinite(maxHeight) && maxHeight > 0;
+    const capped = hasCap && scrollHeight > maxHeight;
+    const nextHeight = capped ? maxHeight : scrollHeight;
+    textarea.style.height = nextHeight > 0 ? `${nextHeight}px` : "";
+    textarea.style.overflowY = capped ? "auto" : "hidden";
+  }, []);
   useEffect(() => {
     (question.options.length ? root.current : input.current)?.focus({ preventScroll: true });
     return () => { if (timer.current !== null) window.clearTimeout(timer.current); };
   }, []);
+  useLayoutEffect(() => {
+    syncTextareaHeight();
+  }, [syncTextareaHeight, answer.freeformText, question.id, question.isOther, question.options.length]);
+  useEffect(() => {
+    const textarea = input.current;
+    if (!textarea) return;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(syncTextareaHeight);
+    observer?.observe(textarea);
+    window.addEventListener("resize", syncTextareaHeight);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", syncTextareaHeight);
+    };
+  }, [syncTextareaHeight, question.id, question.isOther, question.options.length]);
   const setAnswer = (next: typeof answer) => {
     setHoveredChoice(next.selectedOptionId);
     const answers = { ...draft.answers, [question.id]: next };

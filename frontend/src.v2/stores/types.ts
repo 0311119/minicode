@@ -577,6 +577,9 @@ export interface UISlice {
   setRightStackTab: (t: RightStackTab, options?: { automatic?: boolean }) => void;
   setRightStackTabLocked: (locked: boolean) => void;
   setFocusedSubagentId: (id: string | null, displayName?: string) => void;
+  focusedBackgroundCommand: { conversationId: string; commandId: string } | null;
+  openBackgroundCommand: (conversationId: string, commandId: string) => void;
+  clearFocusedBackgroundCommand: () => void;
   setContextUsage: (u: ContextUsage | null) => void;
   setRemoteImagePolicy: (policy: RemoteImagePolicy) => void;
   allowRemoteImageDomain: (domain: string) => void;
@@ -747,6 +750,7 @@ export interface CodeSelectionContext {
 export interface BackgroundTaskEntry {
   id: string;
   command: string;
+  description?: string;
   status: "running" | "stalled" | "completed" | "failed" | "cancelled";
   exitCode?: number;
   cleanupPending?: boolean;

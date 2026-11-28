@@ -461,6 +461,7 @@ export const handlePeripheralEvent = (e: ServerEvent): boolean => {
       s.addBackgroundTask({
         id: ev.command_id,
         command: ev.command ?? ev.description ?? "后台命令",
+        description: ev.description,
         status: "running",
         timestamp: ev.started_at ? ev.started_at * 1000 : Date.now(),
         conversationId,
@@ -480,6 +481,7 @@ export const handlePeripheralEvent = (e: ServerEvent): boolean => {
         ...existing,
         id: ev.command_id,
         command,
+        description: ev.description ?? existing?.description,
         status: "stalled",
         timestamp: existing?.timestamp ?? eventTimestampMs(e),
         conversationId,
@@ -542,6 +544,7 @@ export const handlePeripheralEvent = (e: ServerEvent): boolean => {
         ...existing,
         id: ev.command_id,
         command: cmd,
+        description: ev.description ?? existing?.description,
         status,
         exitCode: ev.exit_code,
         cleanupPending,

@@ -433,6 +433,7 @@
 
 .mc-chat-context-section-title {
   flex: 1;
+  width: auto;
   justify-content: flex-start;
   gap: 4px;
   min-height: 0;
@@ -449,6 +450,46 @@
   color: var(--text-muted);
   font-size: var(--text-xs);
   font-weight: var(--fw-medium);
+}
+
+.mc-chat-context-stop-all {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-inline-start: auto;
+  border-radius: calc(.5rem * var(--corner-radius-scale));
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity var(--transition-fast), background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.mc-chat-context-card-section:hover .mc-chat-context-stop-all,
+.mc-chat-context-card-section:focus-within .mc-chat-context-stop-all,
+.mc-chat-context-stop-all[data-busy="true"] {
+  opacity: 1;
+}
+
+.mc-chat-context-stop-all:hover:not(:disabled),
+.mc-chat-context-stop-all:focus-visible {
+  background: var(--codex-background-secondary-soft-alpha);
+  color: var(--text-primary);
+  opacity: 1;
+}
+
+.mc-chat-context-stop-all:disabled {
+  opacity: .45;
+  cursor: default;
+}
+
+@media (hover: none) {
+  .mc-chat-context-stop-all { opacity: 1; }
+}
+
+.mc-chat-context-spinner {
+  animation: spin var(--duration-spin, 1s) linear infinite;
 }
 
 .mc-chat-context-section-count {
@@ -539,7 +580,8 @@ button.mc-chat-context-source:hover::before,
   background: var(--codex-background-secondary-soft-alpha);
 }
 
-.mc-chat-context-source > span:first-child {
+.mc-chat-context-source > span:first-child,
+.mc-chat-context-task-leading {
   display: grid;
   width: 18px;
   height: 18px;
@@ -574,6 +616,30 @@ button.mc-chat-context-source:hover::before,
 .mc-chat-context-source-content > span {
   color: inherit;
   font-size: var(--text-sm);
+}
+
+.mc-chat-context-task-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mc-chat-context-task-copy > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+  font-size: var(--text-sm);
+}
+
+.mc-chat-context-task-copy > small {
+  flex: none;
+  color: var(--text-muted);
+  font-size: var(--text-xs);
 }
 
 .mc-chat-context-card button:focus-visible {
