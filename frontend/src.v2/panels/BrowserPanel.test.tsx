@@ -17,6 +17,7 @@ import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { hydrateMessages } from "../chat/transcriptHydration";
 import { __resetOpenWebInBrowserForTests, focusBrowserAddressBar, isBackgroundBrowserPage, openLocalFileInBrowser, openWebInBrowser, projectBrowserRequestEvent, refreshWebInBrowser, returnToBrowserPage, subscribeBrowserRequests } from "../chat/openWebInBrowser";
 import { readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
+import * as toastModule from "../overlays/ToastContainer";
 const preferencesMock = vi.hoisted(() => ({ current: null as { showFullUrl: boolean; localUrlOpenTarget?: string; urlOpenTarget?: string; annotationScreenshotsMode?: string } | null }));
 vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: preferencesMock.current, error: "", update: vi.fn() }) }));
 vi.mock("./browser-annotation-capture", () => ({ captureBrowserAnnotationAttachments: vi.fn(async () => ({ attachments: [], attachmentRefs: [], composerAttachments: [] })) }));
@@ -783,7 +784,7 @@ describe("BrowserPanel", () => {
       id: "device-drag", conversationId: "conv-browser", x: 843, y: 150, width: 314, height: 680,
     })));
     expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
-    expect(runtimeMocks.capture).toHaveBeenCalledExactlyOnceWith({ id: "device-drag", conversationId: "conv-browser", expectedUrl: "https://example.com/" });
+    expect(runtimeMocks.capture).toHaveBeenCalledExactlyOnceWith({ id: "device-drag", conversationId: "conv-browser", expectedUrl: "https://example.com/", purpose: "occlusion" });
     expect(address.value).toBe("unsent address");
     expect(runtimeMocks.navigate).not.toHaveBeenCalled();
     expect(runtimeMocks.create).not.toHaveBeenCalled();
@@ -1623,7 +1624,7 @@ describe("BrowserPanel", () => {
     await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
       id: "sidebar-hit-owner", conversationId: "conv-browser", width: 0, height: 0,
     })));
-    expect(runtimeMocks.capture).toHaveBeenCalledExactlyOnceWith({ id: "sidebar-hit-owner", conversationId: "conv-browser", expectedUrl: "https://example.com/" });
+    expect(runtimeMocks.capture).toHaveBeenCalledExactlyOnceWith({ id: "sidebar-hit-owner", conversationId: "conv-browser", expectedUrl: "https://example.com/", purpose: "occlusion" });
     act(() => { delete target.dataset.resizing; });
     await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({ x: 716, width: 284, height: 600 })));
     act(() => target.remove());
@@ -2339,5 +2340,131 @@ describe("BrowserPanel", () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  it("suppresses transient occlusion capture errors during navigation, avoids annotation toasts, and safely recaptures once settled", async () => {
+    const toastSpy = vi.spyOn(toastModule, "pushToast");
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(700, 150, 300, 600));
+    useAppStore.setState({ conversationId: "conv-browser", draft: "KEEP_OCCLUSION_MAIN_DRAFT", rightPanelOpen: true, rightStackTab: "browser" });
+    runtimeMocks.list.mockResolvedValueOnce([
+      { ...page("preview-loading", "Loading preview", "http://127.0.0.1:4173/", true), loading: true },
+    ]);
+    runtimeMocks.capture
+      .mockRejectedValueOnce(new Error("Error invoking remote method 'minicode:embeddedBrowser:capture': Error: 浏览器页面正在切换，已放弃过期的遮挡快照。"))
+      .mockResolvedValueOnce({ mimeType: "image/png", data: "settled-snapshot", width: 300, height: 600, url: "http://127.0.0.1:4173/" });
+
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Loading preview" });
+
+    const menuOverlay = render(<div role="dialog" aria-modal="true">预览服务菜单</div>);
+    await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledTimes(1));
+    expect(runtimeMocks.capture).toHaveBeenNthCalledWith(1, {
+      id: "preview-loading",
+      conversationId: "conv-browser",
+      expectedUrl: "http://127.0.0.1:4173/",
+      purpose: "occlusion",
+    });
+    expect(toastSpy).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toMatch(/批注|Error invoking remote method|minicode:embeddedBrowser:capture/);
+    expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+
+    // Once navigation finishes (loading: false), BrowserPanel safely recaptures the settled page.
+    act(() => {
+      emitNative({
+        ...page("preview-loading", "Ready preview", "http://127.0.0.1:4173/", true),
+        loading: false,
+      });
+    });
+
+    await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledTimes(2));
+    const snapshot = await waitFor(() => {
+      const img = document.querySelector<HTMLImageElement>(".mc-browser-occluded-snapshot");
+      expect(img).not.toBeNull();
+      return img!;
+    });
+    expect(snapshot.getAttribute("src")).toContain("settled-snapshot");
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    menuOverlay.unmount();
+    await waitFor(() => expect(runtimeMocks.setBounds).toHaveBeenLastCalledWith(expect.objectContaining({
+      id: "preview-loading",
+      width: 300,
+      height: 600,
+    })));
+    expect(useAppStore.getState().conversationId).toBe("conv-browser");
+    expect(useAppStore.getState().draft).toBe("KEEP_OCCLUSION_MAIN_DRAFT");
+    toastSpy.mockRestore();
+  });
+
+  it("discards late occlusion snapshots after the tab navigates or ownership changes", async () => {
+    const toastSpy = vi.spyOn(toastModule, "pushToast");
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(700, 150, 300, 600));
+    useAppStore.setState({ conversationId: "conv-browser", rightPanelOpen: true, rightStackTab: "browser" });
+    runtimeMocks.list.mockResolvedValue([
+      page("race-tab", "Page A", "https://page-a.example/", true),
+    ]);
+    const pageACapture = pending<Awaited<ReturnType<typeof runtimeMocks.capture>>>();
+    const pageBCapture = pending<Awaited<ReturnType<typeof runtimeMocks.capture>>>();
+    runtimeMocks.capture
+      .mockReturnValueOnce(pageACapture.promise)
+      .mockReturnValueOnce(pageBCapture.promise);
+
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Page A" });
+    const menuOverlay = render(<div role="dialog" aria-modal="true">菜单遮挡</div>);
+    await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledTimes(1));
+
+    // Tab navigates from Page A to Page B while Page A's capture is still in flight.
+    act(() => {
+      emitNative(page("race-tab", "Page B", "https://page-b.example/", true));
+    });
+    await waitFor(() => expect(runtimeMocks.capture).toHaveBeenCalledTimes(2));
+
+    // Late Page A snapshot resolves: it must NOT paint onto Page B.
+    await act(async () => {
+      pageACapture.resolve({ mimeType: "image/png", data: "stale-page-a", width: 300, height: 600, url: "https://page-a.example/" });
+    });
+    expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+
+    // Switch conversation owner while Page B's capture is also in flight; late resolve must also be discarded.
+    runtimeMocks.list.mockResolvedValueOnce([
+      { ...page("other-tab", "Other Page", "https://other.example/", true), conversationId: "conv-other" },
+    ]);
+    act(() => {
+      useAppStore.setState({ conversationId: "conv-other" });
+    });
+    await act(async () => {
+      pageBCapture.resolve({ mimeType: "image/png", data: "stale-page-b", width: 300, height: 600, url: "https://page-b.example/" });
+    });
+    expect(document.querySelector(".mc-browser-occluded-snapshot")).toBeNull();
+    expect(toastSpy).not.toHaveBeenCalled();
+
+    menuOverlay.unmount();
+    toastSpy.mockRestore();
+  });
+
+  it("blocks explicit annotation submission on real page changes and strips raw IPC method prefixes", async () => {
+    const toastSpy = vi.spyOn(toastModule, "pushToast");
+    useAppStore.setState({ isConnected: true, conversationId: "conv-browser" });
+    const { captureBrowserAnnotationAttachments } = await import("./browser-annotation-capture");
+    vi.mocked(captureBrowserAnnotationAttachments).mockRejectedValueOnce(
+      new Error("Error invoking remote method 'minicode:embeddedBrowser:capture': Error: 浏览器页面已经变化，请重新选择批注位置。"),
+    );
+    runtimeMocks.list.mockResolvedValueOnce([page("annotate-guard", "Annotate Guard", "https://example.com/", true)]);
+
+    render(<BrowserPanel />);
+    await screen.findByRole("tab", { name: "Annotate Guard" });
+    fireEvent.click(screen.getByRole("button", { name: "批注" }));
+    const noteBox = screen.getByRole("textbox", { name: "批注内容" }) as HTMLTextAreaElement;
+    fireEvent.change(noteBox, { target: { value: "Keep my annotation text" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送页面反馈" }));
+
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toBe("浏览器页面已经变化，请重新选择批注位置。");
+    expect(status.textContent).not.toMatch(/Error invoking remote method|minicode:embeddedBrowser:capture/);
+    expect(feedbackMocks.send).not.toHaveBeenCalled();
+    expect(noteBox.value).toBe("Keep my annotation text");
+    expect(toastSpy).not.toHaveBeenCalled();
+    toastSpy.mockRestore();
   });
 });

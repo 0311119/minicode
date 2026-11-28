@@ -73,7 +73,6 @@ import { BrowserDeviceToolbar, BrowserDeviceResizeHandles, browserDeviceLayout, 
 import { PreviewServerManager } from "./PreviewServerManager";
 import { captureBrowserAnnotationAttachments } from "./browser-annotation-capture";
 import { liveConversationWorkbenchState } from "../stores/ui-slice";
-import { pushToast } from "../overlays/ToastContainer";
 import { formatShortcut, matchesShortcut } from "../lib/keyboard-shortcuts";
 import { browserOwnerId, browserWorkbenchLayout, currentBrowserOwnerId, readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
 
@@ -92,6 +91,28 @@ interface BrowserTab {
 }
 
 type InspectorKind = "console" | "network";
+
+interface BrowserOcclusionState {
+  id: string;
+  owner: string;
+  ownerGeneration: number;
+  pageGeneration: number;
+  navigationRequest: number | undefined;
+  url: string;
+  loading: boolean;
+  ready: boolean;
+}
+
+const IPC_ERROR_PREFIX_RE = /^(?:(?:[A-Za-z]*Error:\s*)?Error invoking remote method '[^']+':\s*)+(?:[A-Za-z]*Error:\s*)?/i;
+
+function formatBrowserAnnotationCaptureError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const stripped = raw.replace(IPC_ERROR_PREFIX_RE, "").trim();
+  if (!stripped || /Error invoking remote method|minicode:embeddedBrowser/i.test(stripped)) {
+    return "批注截图失败，请重试。";
+  }
+  return stripped;
+}
 
 const RENDERER_OVERLAYS = '[role="menu"], [role="listbox"], [role="dialog"], .toast-container';
 const COMPOSER_REGION = ".workbench-primary .chat-pane-composer-region";
@@ -352,8 +373,15 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const [deviceDimensionsRevision, setDeviceDimensionsRevision] = useState(0);
   const [deviceFrame, setDeviceFrame] = useState<{ id: string; owner: string; layout: BrowserDeviceLayout } | null>(null);
   const activeDeviceLayout = deviceFrame?.id === activeId && deviceFrame.owner === conversationId ? deviceFrame.layout : null;
-  const occlusion = useRef<{ id: string; owner: string; url: string; ready: boolean } | null>(null);
-  const [occludedSnapshot, setOccludedSnapshot] = useState<{ id: string; owner: string; url: string; src: string; height: number; token: { id: string; owner: string; url: string; ready: boolean } } | null>(null);
+  const occlusion = useRef<BrowserOcclusionState | null>(null);
+  const [occludedSnapshot, setOccludedSnapshot] = useState<{
+    id: string;
+    owner: string;
+    url: string;
+    src: string;
+    height: number;
+    token: BrowserOcclusionState;
+  } | null>(null);
   const [nativeStageInset, setNativeStageInset] = useState(0);
   const overlaysRef = useRef(new Set<HTMLElement>());
   const panelRef = useRef<HTMLDivElement>(null);
@@ -621,20 +649,66 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         && (overlay.getAttribute("aria-modal") === "true"
           || (bounds.left < frame.x + frame.width && bounds.right > frame.x && bounds.top < frame.y + frame.height && bounds.bottom > frame.y));
     });
-    const url = tabsRef.current.find(tab => tab.id === id)!.url;
-    if (obscured && rect.width > 0 && bottom > rect.top) {
-      if (occlusion.current?.id !== id || occlusion.current.owner !== owner || occlusion.current.url !== url) {
-        const pending = { id, owner, url, ready: false };
+    const activeTab = tabsRef.current.find(tab => tab.id === id);
+    const url = activeTab?.url ?? "";
+    const loading = Boolean(activeTab?.loading);
+    if (obscured && rect.width > 0 && bottom > rect.top && Boolean(url) && url !== "about:blank") {
+      const ownerGeneration = ownerGenerationRef.current;
+      const pageGeneration = pageGenerationRef.current;
+      const navigationRequest = navigationRequestsRef.current.get(id);
+      const needsCapture = !occlusion.current
+        || occlusion.current.id !== id
+        || occlusion.current.owner !== owner
+        || occlusion.current.ownerGeneration !== ownerGeneration
+        || occlusion.current.pageGeneration !== pageGeneration
+        || occlusion.current.navigationRequest !== navigationRequest
+        || occlusion.current.url !== url
+        || (occlusion.current.loading && !loading);
+      if (needsCapture) {
+        setOccludedSnapshot(current => (
+          current && current.id === id && current.owner === owner && current.url === url ? current : null
+        ));
+        const pending: BrowserOcclusionState = {
+          id,
+          owner,
+          ownerGeneration,
+          pageGeneration,
+          navigationRequest,
+          url,
+          loading,
+          ready: false,
+        };
         occlusion.current = pending;
+        const isStillCurrentOcclusion = () => occlusion.current === pending
+          && browserVisibleRef.current
+          && ownerRef.current === owner
+          && ownerGenerationRef.current === ownerGeneration
+          && pageGenerationRef.current === pageGeneration
+          && activeIdRef.current === id
+          && navigationRequestsRef.current.get(id) === navigationRequest
+          && tabsRef.current.find(tab => tab.id === id)?.url === url;
         // Capture the same visible native owner while immediately yielding the
         // native view below renderer overlays so live Chromium never leaks over
         // menus, dialogs, or toasts while PNG capture completes.
-        void embeddedBrowserCapture({ id, conversationId: owner, expectedUrl: url }).then(capture => {
-          if (occlusion.current === pending) setOccludedSnapshot({ id, owner, url, src: `data:${capture.mimeType};base64,${capture.data}`,
-            height: stage.height, token: pending });
-        }).catch(error => {
+        void embeddedBrowserCapture({ id, conversationId: owner, expectedUrl: url, purpose: "occlusion" }).then(capture => {
+          if (!isStillCurrentOcclusion()) return;
+          if (capture.url && capture.url !== url) return;
+          setOccludedSnapshot({
+            id,
+            owner,
+            url,
+            src: `data:${capture.mimeType};base64,${capture.data}`,
+            height: stage.height,
+            token: pending,
+          });
+        }).catch(() => {
+          // Transient occlusion captures fail closed without surfacing annotation errors or raw IPC details.
           if (occlusion.current !== pending) return;
-          pushToast(String(error), "error");
+          setOccludedSnapshot(current => (
+            current?.token === pending || (current && (current.id !== id || current.owner !== owner || current.url !== url))
+              ? null
+              : current
+          ));
           pending.ready = true;
         });
       }
@@ -943,6 +1017,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     ownerGenerationRef.current += 1;
     pageGenerationRef.current += 1;
     inspectorRequestRef.current += 1;
+    occlusion.current = null;
     if (restoreFocusFrameRef.current != null) {
       window.cancelAnimationFrame(restoreFocusFrameRef.current);
       restoreFocusFrameRef.current = null;
@@ -1316,7 +1391,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       if (useAppStore.getState().conversationId === owner) items.forEach(({ annotation }) => addBrowserAnnotation(annotation));
       setAnnotationDrafts((drafts) => drafts[submittedPage] === submittedDraft ? { ...drafts, [submittedPage]: { ...EMPTY_ANNOTATION_DRAFT, elements: [] } } : drafts);
     } catch (error) {
-      setFeedbackStatus((statuses) => ({ ...statuses, [submittedPage]: error instanceof Error ? error.message : String(error) }));
+      setFeedbackStatus((statuses) => ({ ...statuses, [submittedPage]: formatBrowserAnnotationCaptureError(error) }));
       return;
     } finally { setFeedbackSubmittingPage((current) => current === submittedPage ? null : current); }
     const store = useAppStore.getState();
@@ -1344,7 +1419,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     try {
       captured = await captureBrowserAnnotationAttachments({ conversationId: owner, workspaceRoot: useAppStore.getState().workingDirectory, targetId: activeTab.id, url: activeTab.url, elements: pickedElements });
     } catch (error) {
-      setFeedbackStatus((statuses) => ({ ...statuses, [submittedPage]: error instanceof Error ? error.message : String(error) }));
+      setFeedbackStatus((statuses) => ({ ...statuses, [submittedPage]: formatBrowserAnnotationCaptureError(error) }));
       setFeedbackSubmittingPage((current) => current === submittedPage ? null : current);
       return;
     }

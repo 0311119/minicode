@@ -522,3 +522,171 @@ test("D-BROWSER-MODIFIER-TAB-ID-REJECTED: embedded browser assertViewId and crea
     );
   }
 });
+
+test("FE-BROWSER-OCCLUSION-CAPTURE-MISLEADING-TOAST: capture keeps guards intact and separates occlusion errors from annotation prompts", async () => {
+  const vm = require("node:vm");
+  const { EventEmitter } = require("node:events");
+  const session = {
+    setPermissionCheckHandler() {},
+    setPermissionRequestHandler() {},
+    setDevicePermissionHandler() {},
+    on() {},
+    webRequest: { onHeadersReceived() {} },
+  };
+  let onCapturePage = null;
+  let capturedView = null;
+  class View {
+    constructor() {
+      this.bounds = { x: 0, y: 0, width: 0, height: 0 };
+      capturedView = this;
+      this.webContents = Object.assign(new EventEmitter(), {
+        id: 1,
+        session,
+        url: "about:blank",
+        navigationHistory: {},
+        destroyed: false,
+        bgThrottling: true,
+        setWindowOpenHandler() {},
+        getURL() { return this.url; },
+        getTitle: () => "Fixture",
+        isLoading: () => false,
+        isDestroyed() { return this.destroyed; },
+        getBackgroundThrottling() { return this.bgThrottling; },
+        setBackgroundThrottling(value) { this.bgThrottling = Boolean(value); },
+        close() { this.destroyed = true; },
+        async loadURL(url) { this.url = url; },
+        async executeJavaScript() { return undefined; },
+        async capturePage() {
+          if (onCapturePage) await onCapturePage(this);
+          return {
+            isEmpty: () => false,
+            getSize: () => ({ width: 300, height: 200 }),
+            crop: () => ({ isEmpty: () => false, getSize: () => ({ width: 50, height: 50 }), toPNG: () => Buffer.from("png-crop") }),
+            toPNG: () => Buffer.from("png-full"),
+          };
+        },
+      });
+    }
+    getBounds() { return this.bounds; }
+    setBounds(bounds) { this.bounds = { ...bounds }; }
+    setVisible() {}
+  }
+  const ownerWindow = {
+    isDestroyed: () => false,
+    webContents: { send() {}, getZoomFactor: () => 1 },
+    getContentBounds: () => ({ width: 1000, height: 800 }),
+    contentView: { addChildView() {}, removeChildView() {} },
+  };
+  const managerBox = { exports: {} };
+  const managerFilename = require.resolve("./embedded-browser-manager");
+  vm.runInNewContext(fs.readFileSync(managerFilename, "utf8"), {
+    module: managerBox,
+    exports: managerBox.exports,
+    __dirname: path.dirname(managerFilename),
+    __filename: managerFilename,
+    process,
+    console,
+    URL,
+    Buffer,
+    AbortController,
+    Date,
+    setTimeout,
+    clearTimeout,
+    require(name) {
+      if (name === "electron") {
+        return {
+          WebContentsView: View,
+          app: { getPath: () => os.tmpdir(), getLocale: () => "zh-CN" },
+          dialog: {},
+          Menu: {},
+          shell: {},
+          session: { fromPartition: () => session },
+        };
+      }
+      return require(name);
+    },
+  }, { filename: managerFilename });
+
+  const manager = managerBox.exports;
+  manager.init({
+    getWindowByInstanceId: id => (id === "win-capture" ? ownerWindow : null),
+    browserSettingsPath: path.join(os.tmpdir(), `.nonexistent-capture-${Date.now()}.json`),
+  });
+
+  await manager.create({ id: "tab-cap", conversation_id: "owner-a", url: "about:blank", window_instance_id: "win-capture" });
+  capturedView.webContents.url = "https://preview.example/app";
+  manager.activate("tab-cap", "owner-a", "win-capture");
+  manager.setBounds({ id: "tab-cap", conversation_id: "owner-a", window_instance_id: "win-capture", x: 0, y: 0, width: 600, height: 400 });
+
+  // 1) Same-page captures succeed for both occlusion and annotation purposes.
+  const occShot = await manager.capture({
+    id: "tab-cap",
+    conversation_id: "owner-a",
+    window_instance_id: "win-capture",
+    expectedUrl: "https://preview.example/app",
+    purpose: "occlusion",
+  });
+  assert.equal(occShot.url, "https://preview.example/app");
+  assert.equal(occShot.data, Buffer.from("png-full").toString("base64"));
+
+  const annShot = await manager.capture({
+    id: "tab-cap",
+    conversation_id: "owner-a",
+    window_instance_id: "win-capture",
+    expectedUrl: "https://preview.example/app",
+  });
+  assert.equal(annShot.url, "https://preview.example/app");
+  assert.equal(annShot.data, Buffer.from("png-full").toString("base64"));
+
+  // 2) Pre-capture URL mismatch separates occlusion wording from annotation prompt.
+  await assert.rejects(
+    () => manager.capture({
+      id: "tab-cap",
+      conversation_id: "owner-a",
+      window_instance_id: "win-capture",
+      expectedUrl: "about:blank",
+      purpose: "occlusion",
+    }),
+    err => !/批注|Error invoking remote method/.test(err.message) && /遮挡快照|页面正在切换/.test(err.message),
+  );
+  await assert.rejects(
+    () => manager.capture({
+      id: "tab-cap",
+      conversation_id: "owner-a",
+      window_instance_id: "win-capture",
+      expectedUrl: "about:blank",
+    }),
+    /浏览器页面已经变化，请重新选择批注位置。/,
+  );
+
+  // 3) Mid-capture URL or documentVersion transition rejects instead of returning stale pixels.
+  onCapturePage = async contents => {
+    contents.emit("did-start-navigation", { isMainFrame: true });
+    contents.url = "https://preview.example/next";
+  };
+  await assert.rejects(
+    () => manager.capture({
+      id: "tab-cap",
+      conversation_id: "owner-a",
+      window_instance_id: "win-capture",
+      expectedUrl: "https://preview.example/app",
+      purpose: "occlusion",
+    }),
+    err => !/批注/.test(err.message),
+  );
+  onCapturePage = null;
+
+  // 4) Owner mismatch still fails closed.
+  await assert.rejects(
+    () => manager.capture({
+      id: "tab-cap",
+      conversation_id: "owner-b",
+      window_instance_id: "win-capture",
+      expectedUrl: "https://preview.example/next",
+      purpose: "occlusion",
+    }),
+    /another conversation/,
+  );
+
+  manager.disposeAll();
+});

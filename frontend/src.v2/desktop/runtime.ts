@@ -486,7 +486,7 @@ export interface DesktopTaskPresence {
   recentThreads: DesktopTrayThread[];
 }
 export interface BrowserHistoryVisit { id: string; url: string; title: string; visitTime: number; source: "agent" | "other" }
-export interface BrowserCaptureRequest { id: string; conversationId: string; expectedUrl: string; rect?: { x: number; y: number; width: number; height: number }; viewport?: { width: number; height: number } }
+export interface BrowserCaptureRequest { id: string; conversationId: string; expectedUrl: string; purpose?: "annotation" | "occlusion"; rect?: { x: number; y: number; width: number; height: number }; viewport?: { width: number; height: number } }
 export interface BrowserCaptureImage { data: string; mimeType: "image/png"; width: number; height: number; url: string }
 
 export type RemoteConnectionColor = "black" | "red" | "orange" | "yellow" | "green" | "blue" | "purple" | "pink";

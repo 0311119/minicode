@@ -2011,9 +2011,24 @@ async function clearBrowsingData(request = ["cookies", "siteData", "cache", "dow
 async function capture(payload) {
   const entry = selectEntry(payload.id, conversationIdFrom(payload), payload.window_instance_id);
   const contents = entry.view.webContents;
-  if (contents.getURL() !== payload.expectedUrl) throw new Error("浏览器页面已经变化，请重新选择批注位置。");
+  const isOcclusion = payload.purpose === "occlusion";
+  const pageChangedError = () => new Error(
+    isOcclusion
+      ? "浏览器页面正在切换，已放弃过期的遮挡快照。"
+      : "浏览器页面已经变化，请重新选择批注位置。",
+  );
+  if (contents.isDestroyed?.() || contents.getURL() !== payload.expectedUrl) throw pageChangedError();
+  const initialNavigationVersion = entry.navigationVersion;
+  const initialDocumentVersion = entry.documentVersion;
   let image = await capturePresentedPage(entry, {});
-  if (contents.getURL() !== payload.expectedUrl) throw new Error("浏览器页面已经变化，请重新选择批注位置。");
+  if (
+    contents.isDestroyed?.()
+    || contents.getURL() !== payload.expectedUrl
+    || entry.navigationVersion !== initialNavigationVersion
+    || entry.documentVersion !== initialDocumentVersion
+  ) {
+    throw pageChangedError();
+  }
   if (payload.rect) {
     const size = image.getSize();
     const viewport = payload.viewport;
