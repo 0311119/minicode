@@ -167,6 +167,7 @@ export const handleDiffEvent = (e: ServerEvent): boolean => {
       if (!eventTargetsCurrentWorkspace(ev)) return true;
       if (ev.ok !== false || ev.status === "partial-success") {
         s.requestGitChanges();
+        s.invalidateGitOverview(ev.workspace_root || s.workingDirectory);
       } else {
         s.setGitChangesLoading(false);
         pushToast(ev.message || "Git 操作失败，工作区未发生更改。", "error", 3500);

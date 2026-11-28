@@ -194,7 +194,7 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
       </section>}
     </div>
     {menu && <ContextMenu position={menu} anchor={trigger.current!} align="end" ariaLabel={optionsLabel} returnFocusTo={trigger.current!}
-      className="mc-new-tab-menu" style={{ width: 288 }}
+      className="mc-new-tab-menu" style={{ width: 288 }} loopTab
       onClose={() => setMenu(null)} items={[
         ...actions.map(action => ({ label: action.title, content: <span className="mc-new-tab-menu-row">
           <button type="button" className="mc-new-tab-menu-open" onClick={() => select(action)}>{action.icon}<span>{action.title}</span>

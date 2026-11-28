@@ -46,6 +46,11 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
   const { t: tr } = useI18n();
   const activeBottomTab = useAppStore((s) => s.activeBottomTab);
   const workspaceGit = useAppStore((s) => s.workspaceGit);
+  const gitOverviewVersion = useAppStore((s) =>
+    workspaceRootsEqual(s.gitOverviewInvalidation.workspaceRoot, workingDirectory)
+      ? s.gitOverviewInvalidation.version
+      : 0,
+  );
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [worktree, setWorktree] = useState<WorkspaceGitWorktreeResponse | null>(null);
   const [selected, setSelected] = useState<ReturnType<typeof toFileRows>[number] | null>(null);
@@ -79,7 +84,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
       if (isCurrent()) setLoading(false);
     });
     return () => { cancelled = true; };
-  }, [workingDirectory, refreshVersion, activeBottomTab, active]);
+  }, [workingDirectory, refreshVersion, gitOverviewVersion, activeBottomTab, active]);
 
   const fileRows = useMemo(() => toFileRows(status), [status]);
   const branch = branchDisplayName(status?.branch || workspaceGit?.branch) || tr("无分支");
@@ -135,7 +140,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
           icon={<GitBranch size={20} />}
           title={tr("当前文件夹未启用 Git")}
           hint={tr("可以继续使用文件编辑和聊天功能。")}
-          action={<><button type="button" onClick={refresh}>{tr("刷新 Git 状态")}</button><GitDelivery workspaceRoot={workingDirectory} active={active} stagedCount={0} onChanged={refresh} refreshKey={refreshVersion} /></>}
+          action={<><button type="button" onClick={refresh}>{tr("刷新 Git 状态")}</button><GitDelivery workspaceRoot={workingDirectory} active={active} stagedCount={0} onChanged={refresh} refreshKey={refreshVersion + gitOverviewVersion} /></>}
         />
       </div>
     );
@@ -159,7 +164,7 @@ const WorkspaceGitPanel = ({ workingDirectory, onEditorOpened, active }: { worki
         )}
         {repoError && <GitErrorDetails message={repoError} />}
 
-        <GitDelivery workspaceRoot={workingDirectory} active={active} stagedCount={status?.staged.length ?? 0} onChanged={refresh} refreshKey={refreshVersion} />
+        <GitDelivery workspaceRoot={workingDirectory} active={active} stagedCount={status?.staged.length ?? 0} onChanged={refresh} refreshKey={refreshVersion + gitOverviewVersion} />
         <SectionTitle label={tr("变更")} count={fileRows.length} />
         {fileRows.length === 0 ? (
           <div className="py-1 pb-3" style={{ color: "var(--text-muted)", fontSize: "var(--text-xs)" }}>

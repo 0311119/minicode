@@ -1,6 +1,7 @@
 .mc-preview-services-trigger { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 30px; padding: 0 9px; border: 0; border-radius: var(--radius-md); background: transparent; color: var(--text-secondary); cursor: pointer; font-size: var(--mc-font-secondary); }
 .mc-preview-services-trigger:hover { background: var(--surface-hover); color: var(--text-primary); }
-.mc-browser-toolbar > .mc-preview-services-trigger { display: inline-flex; width: auto; padding-inline: 9px; }
+.mc-browser-toolbar > .mc-preview-services-trigger { display: inline-flex; width: auto; height: 30px; border: 0; border-radius: var(--radius-md); background: transparent; padding-inline: 9px; }
+.mc-browser-empty-services { display: flex; justify-content: center; padding-bottom: 16px; }
 .mc-preview-services-menu { position: fixed; z-index: 1000; width: min(420px, calc(100vw - 24px)); max-height: calc(100vh - 28px); overflow: auto; padding: 14px; border: 1px solid var(--border-soft); border-radius: var(--radius-xl); background: var(--surface-base); box-shadow: var(--shadow-medium); color: var(--text-primary); outline: none; }
 .mc-preview-services-menu header { display: flex; align-items: flex-start; gap: 12px; }
 .mc-preview-services-menu header > div { flex: 1; min-width: 0; display: grid; gap: 4px; }

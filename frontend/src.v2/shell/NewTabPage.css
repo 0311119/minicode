@@ -28,7 +28,8 @@
 @container (min-width: 448px) { .mc-new-tab-move { inset-inline-end: 18px; } }
 .mc-new-tab-menu-row { display: flex; align-items: center; min-width: 0; border-radius: 8px; }
 .mc-new-tab-menu-row:hover, .mc-new-tab-menu-row:focus-within { background: var(--surface-hover); }
-.mc-new-tab-menu-open { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; height: 28px; padding: 0 8px; border: 0; background: transparent; color: var(--text-primary); font: inherit; text-align: start; cursor: pointer; }
+.mc-new-tab-menu-open { display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0; height: 28px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--text-primary); font: inherit; text-align: start; cursor: pointer; }
+.mc-new-tab-menu-open:focus-visible, .mc-new-tab-menu-pin:focus-visible { outline: 2px solid var(--border-focus); outline-offset: -2px; }
 .mc-new-tab-menu-row:not(:has(.mc-new-tab-menu-pin)) .mc-new-tab-menu-open { padding-inline-end: 36px; }
 .mc-new-tab-menu-open > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mc-new-tab-menu-open > .mc-new-tab-menu-shortcut { flex-shrink: 0; margin-inline-start: auto; padding: 0 6px; border-radius: 999px; background: var(--codex-background-secondary-soft-alpha); color: var(--text-secondary); font-size: var(--text-xs); line-height: 16px; }

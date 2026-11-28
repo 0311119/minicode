@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../i18n";
 import { NewTabPage, newTabShortcuts, type NewTabAction } from "./NewTabPage";
@@ -11,7 +11,7 @@ const actions = (changes: boolean): NewTabAction[] => [
   { id: "files", title: "文件", icon: null },
   { id: "browser", title: "浏览器", icon: null },
 ];
-afterEach(() => { cleanup(); localStorage.removeItem("minicode.newTab.clicks"); });
+afterEach(() => { cleanup(); localStorage.removeItem("minicode.newTab.clicks"); localStorage.removeItem("minicode.newTab.pins"); });
 
 it("shows the Codex default four shortcuts and drops review without changes", () => {
   expect(newTabShortcuts(actions(true), Date.now()).map(action => action.id)).toEqual(["sidechat", "diff", "terminal", "files"]);
@@ -74,4 +74,64 @@ it("lists files and images created in this chat and opens the chosen one", () =>
   expect(section.textContent).toContain("生成的图像");
   fireEvent.click(screen.getByRole("button", { name: /report\.md/ }));
   expect(onOpenArtifact).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ artifactId: "file-1" }));
+});
+
+it("lets keyboard users reach every tool and pin button via Tab/Shift+Tab/Arrows without Space hijacking, and restores trigger focus on Escape", () => {
+  const onSelect = vi.fn();
+  render(<NewTabPage actions={actions(false)} onSelect={onSelect} />);
+  const trigger = screen.getByRole("button", { name: "更多工具和快捷方式选项" });
+  trigger.focus();
+  fireEvent.click(trigger);
+
+  const menu = screen.getByRole("menu", { name: "更多工具和快捷方式选项" });
+  const visited: Array<{ label: string; className: string }> = [];
+  for (let step = 0; step < 12; step++) {
+    fireEvent.keyDown(document.activeElement!, { key: "Tab" });
+    const focused = document.activeElement as HTMLElement;
+    expect(menu.contains(focused)).toBe(true);
+    visited.push({
+      label: focused.getAttribute("aria-label") || focused.textContent?.trim() || "",
+      className: focused.className,
+    });
+  }
+  expect(visited.map(item => item.label)).toEqual([
+    "聊天", "取消固定 聊天",
+    "变更", "固定 变更",
+    "终端", "取消固定 终端",
+    "文件", "取消固定 文件",
+    "浏览器", "取消固定 浏览器",
+    "自定义",
+    "聊天",
+  ]);
+  expect(visited.some(item => item.className === "mc-new-tab-menu-pin")).toBe(true);
+
+  fireEvent.keyDown(document.activeElement!, { key: "Shift" });
+  fireEvent.keyDown(document.activeElement!, { key: "Tab", shiftKey: true });
+  expect((document.activeElement as HTMLElement).textContent?.trim()).toBe("自定义");
+
+  fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+  const lastPin = document.activeElement as HTMLButtonElement;
+  expect(lastPin.getAttribute("aria-label")).toBe("取消固定 浏览器");
+  expect(fireEvent.keyDown(lastPin, { key: " " })).toBe(true);
+  fireEvent.click(lastPin);
+  expect(onSelect).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "固定 浏览器" }).getAttribute("aria-pressed")).toBe("false");
+  expect(screen.getByRole("menu")).toBeTruthy();
+
+  fireEvent.keyDown(menu, { key: "End" });
+  expect((document.activeElement as HTMLElement).textContent?.trim()).toBe("恢复默认");
+  expect((document.activeElement as HTMLButtonElement).disabled).toBe(false);
+
+  const terminalBtn = within(menu).getByRole("button", { name: "终端" });
+  terminalBtn.focus();
+  expect(fireEvent.keyDown(terminalBtn, { key: "Enter" })).toBe(true);
+  fireEvent.click(terminalBtn);
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith("terminal");
+  expect(screen.queryByRole("menu")).toBeNull();
+
+  trigger.focus();
+  fireEvent.click(trigger);
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(document.activeElement).toBe(trigger);
 });

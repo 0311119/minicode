@@ -43,9 +43,10 @@ interface ContextMenuProps {
   align?: "start" | "end";
   alignOffset?: number;
   focusFirst?: boolean;
+  loopTab?: boolean;
 }
 
-export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className, style, itemFontSize, returnFocusTo, anchor, side = "bottom", align = "end", alignOffset = 0, focusFirst = false }: ContextMenuProps) => {
+export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className, style, itemFontSize, returnFocusTo, anchor, side = "bottom", align = "end", alignOffset = 0, focusFirst = false, loopTab = false }: ContextMenuProps) => {
   const visible = usePanelVisible();
   const surfaces = useRef(new Set<HTMLElement>());
   const surfaceRef = useRef<HTMLDivElement>(null);
@@ -107,7 +108,7 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
   const dismiss = () => { if (!closeMenu()) return false; triggerRef.current?.focus({ preventScroll: true }); return true; };
   const select = (item: ContextMenuItem) => { if (dismiss()) item.onClick?.(); };
   return visible ? createPortal(<MenuSurface items={items} position={position} surfaces={surfaces.current} onDismiss={dismiss} onSelect={select}
-    id={id} ariaLabel={ariaLabel} className={className} style={style} itemFontSize={itemFontSize} trigger={anchor} side={side} align={align} alignOffset={alignOffset} focusFirst={focusFirst} surfaceRef={surfaceRef} />, document.body) : null;
+    id={id} ariaLabel={ariaLabel} className={className} style={style} itemFontSize={itemFontSize} trigger={anchor} side={side} align={align} alignOffset={alignOffset} focusFirst={focusFirst} loopTab={loopTab} surfaceRef={surfaceRef} />, document.body) : null;
 };
 
 const surfaceStyle: CSSProperties = {
@@ -136,7 +137,7 @@ const containsPoint = (point: Point, polygon: Point[]) => {
   return inside;
 };
 
-function MenuSurface({ items, position, anchor, trigger, side, align = "end", alignOffset = 0, focusFirst = false, surfaces, onDismiss, onSelect, onBack, id, ariaLabel, className, style, itemFontSize, maxHeight, alignToParentBottom, surfaceRef }: {
+function MenuSurface({ items, position, anchor, trigger, side, align = "end", alignOffset = 0, focusFirst = false, loopTab = false, surfaces, onDismiss, onSelect, onBack, id, ariaLabel, className, style, itemFontSize, maxHeight, alignToParentBottom, surfaceRef }: {
   items: ContextMenuItem[];
   position: { x: number; y: number };
   anchor?: HTMLButtonElement;
@@ -145,6 +146,7 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
   align?: "start" | "end";
   alignOffset?: number;
   focusFirst?: boolean;
+  loopTab?: boolean;
   surfaces: Set<HTMLElement>;
   onDismiss: () => void;
   onSelect: (item: ContextMenuItem) => void;
@@ -312,12 +314,31 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
     prevLayoutRef.current = nextLayout;
   }, [entries]);
 
+  const interactiveButtons = (container: HTMLElement) =>
+    Array.from(
+      container.querySelectorAll<HTMLButtonElement>(
+        loopTab ? "button:not(:disabled)" : 'button[role^="menuitem"]:not(:disabled)',
+      ),
+    ).filter(button => !button.closest("[hidden]"));
+
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Enter" || event.key === " ") {
       if (event.target instanceof HTMLElement) keyboardActivatingRef.current = event.target;
     }
     if (event.key === "Tab") {
       event.preventDefault(); event.stopPropagation();
+      if (loopTab) {
+        clearDisplacementShield();
+        const buttons = interactiveButtons(event.currentTarget);
+        if (buttons.length) {
+          const current = buttons.findIndex(button => button === document.activeElement);
+          const delta = event.shiftKey ? -1 : 1;
+          const next = current < 0
+            ? (event.shiftKey ? buttons.length - 1 : 0)
+            : (current + delta + buttons.length) % buttons.length;
+          buttons[next].focus();
+        }
+      }
       return;
     }
     if (event.key === "Escape") {
@@ -335,6 +356,7 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
       return;
     }
     if (event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey
+      && !(loopTab && event.key === " ")
       && !(event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || (event.target as HTMLElement).isContentEditable)) {
       const now = Date.now();
       const previous = now - typeahead.current.time < 1000 ? typeahead.current.value : "";
@@ -343,18 +365,23 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
       const value = `${previous}${event.key.toLocaleLowerCase()}`;
       typeahead.current = { value, time: now };
       const query = [...value].every(char => char === value[0]) ? value[0] : value;
-      const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)'));
+      const buttons = interactiveButtons(event.currentTarget);
       const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
       const start = query.length === 1 ? current + 1 : Math.max(current, 0);
       const ordered = [...buttons.slice(start), ...buttons.slice(0, start)];
-      const match = ordered.find(button => items[Number(button.dataset.menuIndex)].label.toLocaleLowerCase().startsWith(query));
+      const match = ordered.find(button => {
+        const label = button.dataset.menuIndex !== undefined
+          ? items[Number(button.dataset.menuIndex)]?.label ?? ""
+          : button.textContent || button.getAttribute("aria-label") || "";
+        return label.toLocaleLowerCase().startsWith(query);
+      });
       if (match) { clearDisplacementShield(); event.preventDefault(); event.stopPropagation(); match.focus(); }
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     clearDisplacementShield();
     event.preventDefault(); event.stopPropagation();
-    const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role^="menuitem"]:not(:disabled)'));
+    const buttons = interactiveButtons(event.currentTarget);
     const current = buttons.findIndex(button => button === document.activeElement);
     const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
       : current < 0 ? (event.key === "ArrowDown" ? 0 : buttons.length - 1)
@@ -406,9 +433,9 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
   useEffect(() => {
     const surface = ref.current!;
     if (focusFirst && (document.activeElement === surface || !surface.contains(document.activeElement))) {
-      (surface.querySelector<HTMLElement>('button[role^="menuitem"]:not(:disabled)') ?? surface).focus({ preventScroll: true });
+      (interactiveButtons(surface)[0] ?? surface).focus({ preventScroll: true });
     } else if (!anchor && !focusFirst) surface.focus({ preventScroll: true });
-  }, [anchor, focusFirst, focusFirst ? items : null]);
+  }, [anchor, focusFirst, loopTab, focusFirst ? items : null]);
 
   return <>
     <div

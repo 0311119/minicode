@@ -168,7 +168,10 @@ export function DiffCell({ cell, showActions = true, allowRevert = true, convers
       }, "diff.git_revert_patch");
       if (!commandResultSucceeded(result)) throw new Error(result.message || "撤销更改失败");
       if (isSameCell()) setReverted(true);
-      if (isCurrent()) useAppStore.getState().requestGitChanges();
+      if (isCurrent()) {
+        useAppStore.getState().requestGitChanges();
+        useAppStore.getState().invalidateGitOverview(workingDirectory);
+      }
       pushToast(`${ownerTitle} 中的更改已撤销。`, "success", 3000);
     } catch (error) {
       pushToast(`${ownerTitle} 撤销失败：${error instanceof Error ? error.message : "撤销更改失败"}`, "error", 5000);

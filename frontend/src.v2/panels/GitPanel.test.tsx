@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
 import { GitPanel } from "./GitPanel";
+import { handleDiffEvent } from "../chat/diffEvents";
 
 const mocks = vi.hoisted(() => ({
   status: vi.fn(),
@@ -22,7 +23,8 @@ vi.mock("../protocol/workspace", () => ({
   fetchWorkspaceGitDiff: mocks.diff,
   removeWorkspaceGitWorktree: mocks.remove,
 }));
-vi.mock("../protocol/ws-outbox", () => ({
+vi.mock("../protocol/ws-outbox", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../protocol/ws-outbox")>(),
   sendClientCommandAwaitResult: mocks.command,
   commandResultSucceeded: (event: { level: string }) => event.level === "success",
 }));
@@ -229,5 +231,48 @@ describe("GitPanel workspace workflows", () => {
     await waitFor(() => expect(mocks.alert).toHaveBeenCalledWith({ title: "移除失败", message: "Worktree has local changes" }));
     expect(screen.getByRole("button", { name: "移除隔离工作区" })).toBeTruthy();
     expect(useAppStore.getState().workingDirectory).toBe(root);
+  });
+
+  it("refreshes file groups automatically after accepted review actions while ignoring failed or foreign-workspace events", async () => {
+    mocks.status
+      .mockResolvedValueOnce({ branch: "main", modified: ["alpha.txt"], staged: [], untracked: ["new.txt"] })
+      .mockResolvedValueOnce({ branch: "main", modified: [], staged: ["alpha.txt", "beta.txt", "new.txt"], untracked: [] })
+      .mockResolvedValueOnce({ branch: "main", modified: ["alpha.txt", "beta.txt"], staged: [], untracked: ["new.txt"] })
+      .mockResolvedValueOnce({ branch: "main", modified: [], staged: [], untracked: [] });
+
+    render(<GitPanel />);
+    expect(await screen.findByRole("button", { name: "已修改 alpha.txt" })).toBeTruthy();
+    expect(mocks.status).toHaveBeenCalledTimes(1);
+
+    // Foreign workspace stage-all and failed stage-all must not refresh current overview.
+    act(() => {
+      handleDiffEvent({ type: "diff.git_stage_all", ok: true, workspace_root: "C:\\other-repo", conversation_id: "git-conversation" } as never);
+      handleDiffEvent({ type: "diff.git_stage_all", ok: false, message: "Stage failed", workspace_root: root, conversation_id: "git-conversation" } as never);
+    });
+    expect(mocks.status).toHaveBeenCalledTimes(1);
+
+    // Stage all succeeds -> automatically switches rows to staged without manual refresh.
+    act(() => {
+      handleDiffEvent({ type: "diff.git_stage_all", ok: true, workspace_root: root, conversation_id: "git-conversation" } as never);
+    });
+    expect(await screen.findByRole("button", { name: "已暂存 alpha.txt" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "已暂存 beta.txt" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "已暂存 new.txt" })).toBeTruthy();
+    expect(mocks.status).toHaveBeenCalledTimes(2);
+
+    // Unstage all -> returns to working/untracked.
+    act(() => {
+      handleDiffEvent({ type: "diff.git_unstage_all", ok: true, workspace_root: root, conversation_id: "git-conversation" } as never);
+    });
+    expect(await screen.findByRole("button", { name: "已修改 beta.txt" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "已暂存 alpha.txt" })).toBeNull();
+    expect(mocks.status).toHaveBeenCalledTimes(3);
+
+    // Revert all -> shows clean working tree.
+    act(() => {
+      handleDiffEvent({ type: "diff.git_revert_all", ok: true, workspace_root: root, conversation_id: "git-conversation" } as never);
+    });
+    expect(await screen.findByText("工作树干净")).toBeTruthy();
+    expect(mocks.status).toHaveBeenCalledTimes(4);
   });
 });

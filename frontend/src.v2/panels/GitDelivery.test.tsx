@@ -2,6 +2,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { GitDelivery } from "./GitDelivery";
+import { GitPanel } from "./GitPanel";
+import { handleDiffEvent } from "../chat/diffEvents";
 import { useAppStore } from "../stores";
 import { showConfirm } from "../overlays/DialogService";
 import { bindWorkspaceOwnerRuntime } from "../protocol/workspace-owner";
@@ -229,4 +231,52 @@ it("preserves edits and rejects an old owner's generated message", async () => {
   expect(signal?.aborted).toBe(true);
   await act(async () => { finish(new Response(JSON.stringify({ message: "Old owner result" }))); });
   expect((input as HTMLTextAreaElement).value).toBe("New owner draft");
+});
+
+it("keeps GitPanel commit controls, commit message draft, and file groups in sync with review stage, unstage, and revert actions", async () => {
+  let repoState = { is_git_repo: true, branch: "feature", modified: ["alpha.txt", "beta.txt"], staged: [] as string[], untracked: ["new.txt"] };
+  useAppStore.setState({
+    workingDirectory: "C:/project",
+    conversationId: "conv-git-sync",
+    activeBottomTab: "git",
+    gitOverviewInvalidation: { workspaceRoot: "", version: 0 },
+  });
+  vi.mocked(fetch).mockImplementation(async (input) => {
+    const pathname = new URL(String(input)).pathname;
+    if (pathname.endsWith("/api/workspace/git/status")) return new Response(JSON.stringify(repoState));
+    if (pathname.endsWith("/api/workspace/git/worktree")) return new Response(JSON.stringify({ current_path: "C:/project", worktrees: [] }));
+    return new Response(JSON.stringify({ ...localStatus, github }));
+  });
+
+  render(<GitPanel />);
+  expect(await screen.findByRole("button", { name: "已修改 alpha.txt" })).toBeTruthy();
+  const messageBox = screen.getByRole("textbox", { name: "提交说明" }) as HTMLTextAreaElement;
+  fireEvent.change(messageBox, { target: { value: "Keep commit draft across stage/unstage" } });
+  expect((screen.getByRole("button", { name: "提交已暂存的 0 个文件" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "生成提交说明" }) as HTMLButtonElement).disabled).toBe(true);
+
+  repoState = { is_git_repo: true, branch: "feature", modified: [], staged: ["alpha.txt", "beta.txt", "new.txt"], untracked: [] };
+  act(() => {
+    handleDiffEvent({ type: "diff.git_stage_all", ok: true, workspace_root: "C:/project", conversation_id: "conv-git-sync" } as never);
+  });
+  const stagedCommitBtn = await screen.findByRole("button", { name: "提交已暂存的 3 个文件" }) as HTMLButtonElement;
+  await waitFor(() => expect(stagedCommitBtn.disabled).toBe(false));
+  expect((screen.getByRole("button", { name: "生成提交说明" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(messageBox.value).toBe("Keep commit draft across stage/unstage");
+
+  repoState = { is_git_repo: true, branch: "feature", modified: ["alpha.txt", "beta.txt"], staged: [], untracked: ["new.txt"] };
+  act(() => {
+    handleDiffEvent({ type: "diff.git_unstage_all", ok: true, workspace_root: "C:/project", conversation_id: "conv-git-sync" } as never);
+  });
+  const zeroCommitBtn = await screen.findByRole("button", { name: "提交已暂存的 0 个文件" }) as HTMLButtonElement;
+  expect(zeroCommitBtn.disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "生成提交说明" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(messageBox.value).toBe("Keep commit draft across stage/unstage");
+
+  repoState = { is_git_repo: true, branch: "feature", modified: [], staged: [], untracked: [] };
+  act(() => {
+    handleDiffEvent({ type: "diff.git_revert_all", ok: true, workspace_root: "C:/project", conversation_id: "conv-git-sync" } as never);
+  });
+  expect(await screen.findByText("工作树干净")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "提交已暂存的 0 个文件" }) as HTMLButtonElement).disabled).toBe(true);
 });

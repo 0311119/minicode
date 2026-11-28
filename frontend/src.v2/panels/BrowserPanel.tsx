@@ -70,6 +70,7 @@ import {
 import "./BrowserPanel.css";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { BrowserDeviceToolbar, BrowserDeviceResizeHandles, browserDeviceLayout, BrowserFindBar, BrowserPageActions, BrowserSiteInfo, DEFAULT_DEVICE_VIEWPORT, type BrowserDeviceLayout, type BrowserDeviceViewport } from "./BrowserPageActions";
+import { PreviewServerManager } from "./PreviewServerManager";
 import { captureBrowserAnnotationAttachments } from "./browser-annotation-capture";
 import { liveConversationWorkbenchState } from "../stores/ui-slice";
 import { pushToast } from "../overlays/ToastContainer";
@@ -1459,6 +1460,9 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
             <strong>{t("请先选择会话，再使用浏览器")}</strong>
             <span>从侧边栏选择一个会话，或创建新会话后打开浏览器。</span>
           </div>
+          <div className="mc-browser-empty-services">
+            <PreviewServerManager onOpenChange={() => window.requestAnimationFrame(syncBounds)} />
+          </div>
         </div>
       </div>
     );
@@ -1579,6 +1583,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         >
           <MessageSquarePlus size={16} />
         </button>
+        <PreviewServerManager onOpenChange={() => window.requestAnimationFrame(syncBounds)} />
         <button type="button" aria-label={t("更多浏览器操作")} title={t("更多浏览器操作")} aria-haspopup="menu" aria-expanded={moreMenuPosition != null} onClick={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect();
           setMoreMenuPosition(moreMenuPosition ? null : { x: bounds.right - 190, y: bounds.bottom + 4 });

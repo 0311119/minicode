@@ -2,13 +2,23 @@ import { useI18n } from "../i18n";
 import { useState } from "react";
 import { Check, FoldVertical, ListOrdered, MoreHorizontal, SaveAll, Search, UnfoldVertical, WrapText } from "../lib/icons";
 import { ContextMenu } from "../components/ContextMenu";
+import { useAppStore } from "../stores";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import "./EditorActions.css";
 
 export type EditorAction = "find" | "replace" | "gotoLine" | "foldAll" | "unfoldAll" | "format" | "definition" | "references" | "rename";
 
-export function EditorActions({ onAction, supportedActions, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, readOnly, onSaveAll, dirtyCount }: {
+const configuredShortcut = (bindings: readonly string[] | undefined): string => {
+  const clean = (bindings ?? []).filter(Boolean);
+  return clean.length ? formatShortcutForDisplay(clean) : "";
+};
+
+const withShortcut = (label: string, shortcut: string): string => (shortcut ? `${label} · ${shortcut}` : label);
+
+export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, readOnly, onSaveAll, dirtyCount }: {
   onAction: (action: EditorAction) => void;
   supportedActions: EditorAction[];
+  actionShortcuts?: Partial<Record<EditorAction, string>>;
   wordWrap: boolean;
   onToggleWordWrap: () => void;
   minimap: boolean;
@@ -19,24 +29,37 @@ export function EditorActions({ onAction, supportedActions, wordWrap, onToggleWo
   dirtyCount: number;
 }) {
   const { t: tr } = useI18n();
+  const shortcutBindings = useAppStore((s) => s.shortcutBindings);
   const [menuAnchor, setMenuAnchor] = useState<HTMLButtonElement | null>(null);
   const supports = (action: EditorAction) => supportedActions.includes(action);
+  const platform = typeof navigator !== "undefined" ? navigator.platform : "";
+  const isMac = platform.startsWith("Mac");
+  const isLinux = platform.startsWith("Linux");
+  const findShortcut = configuredShortcut(shortcutBindings.find);
+  const saveAllShortcut = configuredShortcut(shortcutBindings.saveAllFiles);
+  const gotoLineShortcut = actionShortcuts?.gotoLine ?? formatShortcutForDisplay("Ctrl+G");
+  const wordWrapShortcut = formatShortcutForDisplay("Alt+Z");
+  const replaceShortcut = actionShortcuts?.replace ?? formatShortcutForDisplay(isMac ? "Alt+Mod+F" : "Ctrl+H");
+  const definitionShortcut = actionShortcuts?.definition ?? formatShortcutForDisplay("F12");
+  const referencesShortcut = actionShortcuts?.references ?? formatShortcutForDisplay("Shift+F12");
+  const renameShortcut = actionShortcuts?.rename ?? formatShortcutForDisplay("F2");
+  const formatShortcut = actionShortcuts?.format ?? formatShortcutForDisplay(isLinux ? "Mod+Shift+I" : "Shift+Alt+F");
   return <div className="mc-editor-actions" role="toolbar" aria-label={tr("编辑器操作")}>
-    {supports("find") && <button type="button" aria-label={tr("查找")} title={tr("查找 · Ctrl+F")} onClick={() => onAction("find")}><Search size={15} /></button>}
-    {supports("gotoLine") && <button type="button" aria-label={tr("跳转到行")} title={tr("跳转到行 · Ctrl+G")} onClick={() => onAction("gotoLine")}><ListOrdered size={15} /></button>}
-    <button type="button" aria-label={tr("自动换行")} title={tr("自动换行 · Alt+Z")} aria-pressed={wordWrap} onClick={onToggleWordWrap}><WrapText size={15} /></button>
+    {supports("find") && <button type="button" aria-label={tr("查找")} title={withShortcut(tr("查找"), findShortcut)} onClick={() => onAction("find")}><Search size={15} /></button>}
+    {supports("gotoLine") && <button type="button" aria-label={tr("跳转到行")} title={withShortcut(tr("跳转到行"), gotoLineShortcut)} onClick={() => onAction("gotoLine")}><ListOrdered size={15} /></button>}
+    <button type="button" aria-label={tr("自动换行")} title={withShortcut(tr("自动换行"), wordWrapShortcut)} aria-pressed={wordWrap} onClick={onToggleWordWrap}><WrapText size={15} /></button>
     <button type="button" aria-label={tr("更多编辑器操作")} title={tr("更多编辑器操作")} aria-haspopup="menu" aria-expanded={Boolean(menuAnchor)} onClick={(event) => {
       const target = event.currentTarget;
       setMenuAnchor((current) => (current ? null : target));
     }}><MoreHorizontal size={15} /></button>
     {menuAnchor && <ContextMenu position={{ x: 0, y: 0 }} anchor={menuAnchor} returnFocusTo={menuAnchor} side="bottom" align="end" onClose={() => setMenuAnchor(null)} items={[
-      { label: tr("保存全部（{v0}）", { v0: dirtyCount }), icon: <SaveAll size={15} />, shortcut: "Ctrl+Shift+S", disabled: dirtyCount === 0, onClick: onSaveAll },
-      ...(supports("definition") ? [{ label: tr("转到定义"), shortcut: "F12", onClick: () => onAction("definition") }] : []),
-      ...(supports("references") ? [{ label: tr("查找所有引用"), shortcut: "Shift+F12", onClick: () => onAction("references") }] : []),
-      ...(supports("rename") && !readOnly ? [{ label: tr("重命名符号"), shortcut: "F2", onClick: () => onAction("rename") }] : []),
-      ...(supports("replace") && !readOnly ? [{ label: tr("查找并替换"), shortcut: "Ctrl+H", onClick: () => onAction("replace") }] : []),
+      { label: tr("保存全部（{v0}）", { v0: dirtyCount }), icon: <SaveAll size={15} />, shortcut: saveAllShortcut || undefined, disabled: dirtyCount === 0, onClick: onSaveAll },
+      ...(supports("definition") ? [{ label: tr("转到定义"), shortcut: definitionShortcut || undefined, onClick: () => onAction("definition") }] : []),
+      ...(supports("references") ? [{ label: tr("查找所有引用"), shortcut: referencesShortcut || undefined, onClick: () => onAction("references") }] : []),
+      ...(supports("rename") && !readOnly ? [{ label: tr("重命名符号"), shortcut: renameShortcut || undefined, onClick: () => onAction("rename") }] : []),
+      ...(supports("replace") && !readOnly ? [{ label: tr("查找并替换"), shortcut: replaceShortcut || undefined, onClick: () => onAction("replace") }] : []),
       ...(supports("foldAll") ? [{ label: tr("折叠所有区域"), icon: <FoldVertical size={15} />, onClick: () => onAction("foldAll") }, { label: tr("展开所有区域"), icon: <UnfoldVertical size={15} />, onClick: () => onAction("unfoldAll") }] : []),
-      ...(supports("format") && !readOnly ? [{ label: tr("格式化文档"), shortcut: "Shift+Alt+F", onClick: () => onAction("format") }] : []),
+      ...(supports("format") && !readOnly ? [{ label: tr("格式化文档"), shortcut: formatShortcut || undefined, onClick: () => onAction("format") }] : []),
       ...(showMinimap ? [{ label: tr("显示代码缩略图"), icon: minimap ? <Check size={15} /> : undefined, onClick: onToggleMinimap }] : []),
     ]} />}
   </div>;

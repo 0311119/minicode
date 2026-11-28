@@ -6,21 +6,46 @@ import type { ClientCommand, CommandResultEvent, PreviewLaunchProcessInfo, Serve
 import { handlePreviewEvent } from "../chat/previewEvents";
 import { registerWebSocketSender, resetPendingCommandResultsForTests, resolveClientCommandResult } from "../protocol/ws-outbox";
 import { openPreviewServiceManager } from "../lib/preview-server-actions";
+import { CommandPalette } from "../overlays/CommandPalette";
+import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { PreviewServerManager } from "./PreviewServerManager";
 import { BrowserPanel } from "./BrowserPanel";
 
 vi.hoisted(() => Object.defineProperty(globalThis, "matchMedia", { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) }));
-vi.mock("../desktop/runtime", async (load) => ({ ...await load<typeof import("../desktop/runtime")>(), isDesktop: () => false }));
+const desktopRuntimeMocks = vi.hoisted(() => ({
+  isDesktop: false,
+  list: vi.fn(async () => [] as unknown[]),
+}));
+vi.mock("../desktop/runtime", async (load) => ({
+  ...await load<typeof import("../desktop/runtime")>(),
+  isDesktop: () => desktopRuntimeMocks.isDesktop,
+  embeddedBrowserList: desktopRuntimeMocks.list,
+  embeddedBrowserGetSettings: async () => ({ browserEnabled: true, deviceToolbarAlwaysOnNewTabs: false }),
+  embeddedBrowserSetBounds: async () => true,
+  embeddedBrowserActivate: async () => true,
+  onEmbeddedBrowserEvent: () => () => {},
+  onEmbeddedBrowserSettingsChanged: () => () => {},
+}));
+vi.mock("../hooks/useDesktopPreferences", () => ({ useDesktopPreferences: () => ({ preferences: null, error: "", update: vi.fn() }) }));
+vi.mock("../components/BrandIcon", () => ({ BrandIcon: () => null }));
+vi.mock("../protocol/conversation-search", async (load) => ({
+  ...await load<typeof import("../protocol/conversation-search")>(),
+  searchConversations: vi.fn(async () => ({ results: [], total: 0 })),
+}));
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
 const scope = { conversation_id: "A", workspace_root: "C:/project" };
 const config = { name: "web", command: "node server.js", cwd: "C:/project", port: 4173, url: "http://127.0.0.1:4173", source: ".minicode/launch.json" };
 let running: PreviewLaunchProcessInfo[];
 const commands: ClientCommand[] = [];
 beforeEach(() => {
+  desktopRuntimeMocks.isDesktop = false;
+  desktopRuntimeMocks.list.mockReset().mockResolvedValue([]);
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   commands.length = 0;
   running = [];
-  useAppStore.setState({ conversationId: "A", workingDirectory: "C:/project", isConnected: true, conversations: [], sideChats: {}, conversationWorkbenchStates: {},
-    previewLaunchConfigs: [], previewLaunchProcesses: [], previewServers: [], previewVerification: null, previewServiceManagerRequest: null, editorTabs: [], messages: [], panelSlots: [{ id: "chat", kind: "chat", label: "Chat" }] });
+  useAppStore.setState({ conversationId: "A", workingDirectory: "C:/project", isConnected: true, appMode: "cowork", conversations: [], sideChats: {}, conversationWorkbenchStates: {},
+    previewLaunchConfigs: [], previewLaunchProcesses: [], previewServers: [], previewVerification: null, previewServiceManagerRequest: null, editorTabs: [], messages: [], panelSlots: [{ id: "chat", kind: "chat", label: "Chat" }],
+    commandPaletteOpen: false, rightStackTab: "files", rightPanelOpen: false, activeConversationDraftId: null, conversationDrafts: {} });
   registerWebSocketSender((command) => {
     commands.push(command);
     queueMicrotask(() => {
@@ -31,7 +56,7 @@ beforeEach(() => {
     return true;
   });
 });
-afterEach(() => { cleanup(); resetPendingCommandResultsForTests(); registerWebSocketSender(null); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); resetPendingCommandResultsForTests(); registerWebSocketSender(null); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("preview services menu", () => {
   it("retains a first-open request in the unavailable browser until the service manager mounts", async () => {
@@ -71,5 +96,83 @@ describe("preview services menu", () => {
     const target = await screen.findByRole("button", { name: actualUrl });
     fireEvent.click(target);
     expect(open).toHaveBeenCalledExactlyOnceWith(actualUrl, "_blank", "noopener,noreferrer");
+  });
+
+  it("mounts PreviewServerManager inside BrowserPanel and opens via CommandPalette across workspace, empty/disconnected, and A/B switches", async () => {
+    desktopRuntimeMocks.isDesktop = true;
+    const HostShell = () => {
+      const rightStackTab = useAppStore((state) => state.rightStackTab);
+      return (
+        <>
+          <CommandPalette />
+          <PanelVisibilityContext.Provider value={rightStackTab === "browser"}>
+            {rightStackTab === "browser" && <BrowserPanel />}
+          </PanelVisibilityContext.Provider>
+        </>
+      );
+    };
+
+    useAppStore.setState({ appMode: "code", commandPaletteOpen: true, rightStackTab: "files" });
+    render(<HostShell />);
+
+    const input = screen.getByRole("combobox");
+    fireEvent.change(input, { target: { value: "管理预览服务" } });
+    fireEvent.click(screen.getByRole("option", { name: /管理预览服务/ }));
+
+    expect(useAppStore.getState().rightStackTab).toBe("browser");
+    const dialog = await screen.findByRole("dialog", { name: "预览服务管理" });
+    expect(useAppStore.getState().previewServiceManagerRequest).toBeNull();
+    await waitFor(() => expect(commands.some((command) => command.type === "preview.launch.config" && command.conversation_id === "A")).toBe(true));
+    expect((await screen.findByRole("button", { name: "启动", exact: true })).hasAttribute("disabled")).toBe(false);
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "管理预览服务" }));
+
+    // Empty workspace shows scoped guidance with disabled config/refresh actions.
+    act(() => {
+      useAppStore.setState({ workingDirectory: "", rightStackTab: "files", commandPaletteOpen: true });
+    });
+    fireEvent.change(screen.getByRole("combobox"), { target: { value: "管理预览服务" } });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    const emptyDialog = await screen.findByRole("dialog", { name: "预览服务管理" });
+    expect(emptyDialog.textContent).toContain("选择项目会话后即可管理服务。");
+    expect((screen.getByRole("button", { name: "刷新服务" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "编辑 launch.json" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(useAppStore.getState().previewServiceManagerRequest).toBeNull();
+
+    // Disconnected state disables server commands and explains why.
+    fireEvent.keyDown(emptyDialog, { key: "Escape" });
+    act(() => {
+      useAppStore.setState({ workingDirectory: "C:/project", isConnected: false });
+    });
+    fireEvent.click(screen.getByRole("button", { name: "管理预览服务" }));
+    const offlineDialog = await screen.findByRole("dialog", { name: "预览服务管理" });
+    expect(offlineDialog.textContent).toContain("后端尚未连接，连接后可读取和管理服务。");
+    expect((screen.getByRole("button", { name: "刷新服务" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(offlineDialog, { key: "Escape" });
+
+    // Switching A -> B before reveal must discard A's queued request without opening it on B.
+    commands.length = 0;
+    act(() => {
+      useAppStore.setState({
+        rightStackTab: "files",
+        isConnected: true,
+        conversationId: "A",
+        workingDirectory: "C:/project",
+        previewServiceManagerRequest: { conversationId: "A", workspaceRoot: "C:/project" },
+      });
+    });
+    act(() => {
+      useAppStore.setState({
+        conversationId: "B",
+        workingDirectory: "C:/project-b",
+        rightStackTab: "browser",
+      });
+    });
+    await waitFor(() => expect(screen.getByRole("button", { name: "管理预览服务" })).toBeTruthy());
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    expect(useAppStore.getState().previewServiceManagerRequest).toBeNull();
+    expect(commands.filter((command) => command.type === "preview.launch.config")).toHaveLength(0);
   });
 });

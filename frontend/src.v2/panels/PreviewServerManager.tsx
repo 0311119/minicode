@@ -12,6 +12,7 @@ import {
 import type { PreviewLaunchProcessInfo } from "../protocol/events";
 import { pushToast } from "../overlays/ToastContainer";
 import { workspaceRootsEqual } from "../lib/workspace-path";
+import { usePanelVisible } from "../shell/panelVisibility";
 import "./PreviewServerManager.css";
 
 const processLabel = (tr: Translate, process?: PreviewLaunchProcessInfo): string => {
@@ -20,8 +21,9 @@ const processLabel = (tr: Translate, process?: PreviewLaunchProcessInfo): string
   return ({ starting: tr("进程已启动，等待服务"), running: tr("进程运行中"), ready: tr("已提供服务网址"), stopping: tr("正在停止"), exited: tr("已停止"), crashed: tr("进程异常退出"), unhealthy: tr("服务状态异常") })[process.status];
 };
 
-export const PreviewServerManager = () => {
+export const PreviewServerManager = ({ onOpenChange }: { onOpenChange?: (open: boolean) => void } = {}) => {
   const { t: tr } = useI18n();
+  const panelVisible = usePanelVisible();
   const conversationId = useAppStore((state) => state.conversationId) || "";
   const workspaceRoot = useAppStore((state) => state.workingDirectory);
   const connected = useAppStore((state) => state.isConnected);
@@ -29,19 +31,38 @@ export const PreviewServerManager = () => {
   const processes = useAppStore((state) => selectPreviewForConversation(state, conversationId).previewLaunchProcesses);
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const wasOpenRef = useRef(false);
   const [position, setPosition] = useState({ left: 12, top: 12 });
   const scopeKey = JSON.stringify([conversationId, workspaceRoot]);
   const show = useCallback(() => {
-    const rect = triggerRef.current!.getBoundingClientRect();
-    setPosition({ left: Math.max(12, Math.min(rect.right - 420, window.innerWidth - 432)), top: Math.max(12, Math.min(rect.bottom + 6, window.innerHeight - 360)) });
+    const rect = triggerRef.current?.getBoundingClientRect();
+    setPosition({
+      left: Math.max(12, Math.min((rect?.right ?? 432) - 420, window.innerWidth - 432)),
+      top: Math.max(12, Math.min((rect?.bottom ?? 48) + 6, window.innerHeight - 360)),
+    });
     setOpen(true);
   }, []);
   useEffect(() => { setOpen(false); }, [scopeKey]);
   useEffect(() => {
+    if (!panelVisible) setOpen(false);
+  }, [panelVisible]);
+  useEffect(() => {
+    if (wasOpenRef.current === open) return;
+    wasOpenRef.current = open;
+    onOpenChange?.(open);
+  }, [open, onOpenChange]);
+  useEffect(() => {
     if (!openRequest) return;
-    if (openRequest.conversationId === conversationId && workspaceRootsEqual(openRequest.workspaceRoot, workspaceRoot)) show();
+    const matchesScope = openRequest.conversationId === conversationId
+      && workspaceRootsEqual(openRequest.workspaceRoot, workspaceRoot);
+    if (!matchesScope) {
+      useAppStore.setState({ previewServiceManagerRequest: null });
+      return;
+    }
+    if (!panelVisible) return;
+    show();
     useAppStore.setState({ previewServiceManagerRequest: null });
-  }, [openRequest, conversationId, workspaceRoot, show]);
+  }, [openRequest, conversationId, workspaceRoot, panelVisible, show]);
   const close = useCallback(() => { setOpen(false); triggerRef.current?.focus(); }, []);
   const activeCount = processes.filter((process) => !["exited", "crashed"].includes(process.status) || process.cleanup_pending).length;
   return <>

@@ -612,6 +612,31 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const supportedEditorActions: EditorAction[] = canRenderMarkdown
     ? ["find", "replace", "gotoLine"]
     : ["find", "replace", "gotoLine", "foldAll", "unfoldAll", ...(["typescript", "javascript", "json", "html", "css", "scss", "less", "python", "yaml", "c", "cpp"].includes(language) ? ["format" as const] : []), ...(["typescript", "javascript", "python", "c", "cpp"].includes(language) ? ["definition", "references", "rename"] as const : [])];
+  const supportedActionsKey = supportedEditorActions.join(",");
+  const monacoActionShortcuts = useMemo<Partial<Record<EditorAction, string>>>(() => {
+    if (canRenderMarkdown) return {};
+    const service = (editorRef.current as unknown as {
+      _standaloneKeybindingService?: { lookupKeybinding?: (commandId: string) => { getLabel?: () => string | null } | null | undefined };
+    } | null)?._standaloneKeybindingService;
+    if (!service?.lookupKeybinding) return {};
+    const commandIds: Partial<Record<EditorAction, string>> = {
+      gotoLine: "editor.action.gotoLine",
+      replace: "editor.action.startFindReplaceAction",
+      format: "editor.action.formatDocument",
+      definition: "editor.action.revealDefinition",
+      references: "editor.action.referenceSearch.trigger",
+      rename: "editor.action.rename",
+    };
+    const next: Partial<Record<EditorAction, string>> = {};
+    for (const [action, commandId] of Object.entries(commandIds) as Array<[EditorAction, string]>) {
+      if (!supportedActionsKey.split(",").includes(action)) continue;
+      const binding = service.lookupKeybinding(commandId);
+      next[action] = binding?.getLabel?.() || "";
+    }
+    return next;
+  }, [canRenderMarkdown, editorEpoch, activeTabPath, supportedActionsKey]);
+  const askSelectionShortcut = formatShortcutForDisplay("Mod+K");
+  const outlineShortcut = formatShortcutForDisplay("Mod+Shift+O");
   const runEditorAction = (action: EditorAction) => {
     const ids: Record<EditorAction, string> = {
       find: "actions.find", replace: "editor.action.startFindReplaceAction", gotoLine: "editor.action.gotoLine",
@@ -1493,17 +1518,18 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             <button
               type="button"
               onClick={() => askAboutSelection(editorRef.current!)}
-              title={tr("将当前所选代码带入侧边对话 · Ctrl+K")}
+              title={`${tr("将当前所选代码带入侧边对话")} · ${askSelectionShortcut}`}
               className="mc-editor-selection-action"
             >
               <MessageSquare size={14} />
-              {tr("提问 · Ctrl+K")}</button>
+              {`${tr("提问")} · ${askSelectionShortcut}`}</button>
           )}
           <EditorActions
             onAction={runEditorAction}
             onSaveAll={() => void saveAll()}
             dirtyCount={tabs.filter((tab) => !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original).length}
             supportedActions={supportedEditorActions}
+            actionShortcuts={monacoActionShortcuts}
             wordWrap={wordWrap}
             onToggleWordWrap={() => setWordWrap((value) => !value)}
             minimap={minimap}
@@ -1511,7 +1537,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             showMinimap={!canRenderMarkdown}
             readOnly={Boolean(activeTab?.readOnly)}
           />
-          {!canRenderMarkdown && <button type="button" className="mc-editor-symbol-button" aria-label={tr("文件大纲")} title={tr("文件大纲 · Ctrl+Shift+O（Shift 点击：项目符号）")} onClick={(event) => setSymbolMode(event.shiftKey ? "project" : "file")}><Braces size={15} /></button>}
+          {!canRenderMarkdown && <button type="button" className="mc-editor-symbol-button" aria-label={tr("文件大纲")} title={tr("文件大纲 · {v0}（Shift 点击：项目符号）", { v0: outlineShortcut })} onClick={(event) => setSymbolMode(event.shiftKey ? "project" : "file")}><Braces size={15} /></button>}
         </div>
       )}
 

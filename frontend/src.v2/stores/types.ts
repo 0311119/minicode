@@ -544,6 +544,7 @@ export interface UISlice {
   mcpServers: McpServerStatus[];
   envVars: { name: string; description: string; scope: string; credential_status?: "stored" | "missing" }[];
   gitChanges: GitChangesState;
+  gitOverviewInvalidation: { workspaceRoot: string; version: number };
   skillsMarketplaceOpen: boolean;
   skillsMarketplaceTab: "plugins" | "skills";
   skillsMarketplaceSelectedPluginId: string | null;
@@ -637,6 +638,7 @@ export interface UISlice {
   setGitChanges: (changes: Partial<GitChangesState>) => void;
   setGitChangesLoading: (loading: boolean) => void;
   requestGitChanges: () => void;
+  invalidateGitOverview: (workspaceRoot?: string) => void;
   requestGitComparison: (selection: GitReviewSelection) => void;
 }
 

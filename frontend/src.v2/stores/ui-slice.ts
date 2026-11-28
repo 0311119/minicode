@@ -420,6 +420,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   mcpServers: [],
   envVars: [],
   gitChanges: { workingTree: [], staged: [], untracked: [], loading: false },
+  gitOverviewInvalidation: { workspaceRoot: "", version: 0 },
   skillsMarketplaceOpen: false,
   skillsMarketplaceTab: "skills",
   skillsMarketplaceSelectedPluginId: null,
@@ -1174,6 +1175,13 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
     set((s) => ({ gitChanges: { ...s.gitChanges, ...changes } })),
   setGitChangesLoading: (loading) =>
     set((s) => ({ gitChanges: { ...s.gitChanges, loading } })),
+  invalidateGitOverview: (workspaceRoot) =>
+    set((s) => ({
+      gitOverviewInvalidation: {
+        workspaceRoot: String(workspaceRoot ?? s.workingDirectory ?? "").trim(),
+        version: s.gitOverviewInvalidation.version + 1,
+      },
+    })),
   requestGitChanges: () => {
     const state = get();
     // A requested navigation still leaves the old conversation visible in

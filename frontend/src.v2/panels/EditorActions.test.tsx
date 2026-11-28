@@ -3,8 +3,14 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorActions } from "./EditorActions";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
+import { useAppStore } from "../stores";
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+const initialShortcutBindings = useAppStore.getState().shortcutBindings;
+afterEach(() => {
+  cleanup();
+  useAppStore.setState({ shortcutBindings: initialShortcutBindings });
+  vi.restoreAllMocks();
+});
 const props = {
   onAction: vi.fn(), supportedActions: [], wordWrap: true, onToggleWordWrap: vi.fn(),
   minimap: false, onToggleMinimap: vi.fn(), showMinimap: false, readOnly: false,
@@ -121,5 +127,94 @@ describe("editor Save All action", () => {
       </PanelVisibilityContext.Provider>,
     );
     expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("formats platform shortcuts accurately on macOS and Windows/Linux without altering Ctrl+G or inventing unbound defaults", () => {
+    const platformSpy = vi.spyOn(window.navigator, "platform", "get");
+    platformSpy.mockReturnValue("MacIntel");
+    useAppStore.setState({
+      shortcutBindings: {
+        ...initialShortcutBindings,
+        find: ["Mod+F"],
+        saveAllFiles: ["Mod+Shift+S"],
+      },
+    });
+    const macView = render(
+      <EditorActions
+        {...props}
+        supportedActions={["find", "replace", "gotoLine", "format", "definition", "references", "rename"]}
+        onSaveAll={vi.fn()}
+        dirtyCount={2}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "查找" }).getAttribute("title")).toBe("查找 · ⌘F");
+    expect(screen.getByRole("button", { name: "跳转到行" }).getAttribute("title")).toBe("跳转到行 · ⌃G");
+    expect(screen.getByRole("button", { name: "自动换行" }).getAttribute("title")).toBe("自动换行 · ⌥Z");
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    expect(screen.getByRole("menuitem", { name: /保存全部（2）/ }).textContent).toContain("⇧⌘S");
+    const macReplace = screen.getByRole("menuitem", { name: /查找并替换/ });
+    expect(macReplace.textContent).toContain("⌥⌘F");
+    expect(macReplace.textContent).not.toContain("Ctrl+H");
+    macView.unmount();
+
+    platformSpy.mockReturnValue("Win32");
+    const winView = render(
+      <EditorActions
+        {...props}
+        supportedActions={["find", "replace", "gotoLine"]}
+        onSaveAll={vi.fn()}
+        dirtyCount={1}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "查找" }).getAttribute("title")).toBe("查找 · Ctrl+F");
+    expect(screen.getByRole("button", { name: "跳转到行" }).getAttribute("title")).toBe("跳转到行 · Ctrl+G");
+    expect(screen.getByRole("button", { name: "自动换行" }).getAttribute("title")).toBe("自动换行 · Alt+Z");
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    expect(screen.getByRole("menuitem", { name: /保存全部（1）/ }).textContent).toContain("Ctrl+Shift+S");
+    expect(screen.getByRole("menuitem", { name: /查找并替换/ }).textContent).toContain("Ctrl+H");
+    winView.unmount();
+
+    platformSpy.mockReturnValue("MacIntel");
+    useAppStore.setState({
+      shortcutBindings: {
+        ...initialShortcutBindings,
+        find: ["Mod+Shift+L"],
+        saveAllFiles: [],
+      },
+    });
+    const customView = render(
+      <EditorActions
+        {...props}
+        supportedActions={["find", "replace", "gotoLine"]}
+        actionShortcuts={{ replace: "⌃⌥R", gotoLine: "" }}
+        onSaveAll={vi.fn()}
+        dirtyCount={1}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "查找" }).getAttribute("title")).toBe("查找 · ⇧⌘L");
+    expect(screen.getByRole("button", { name: "跳转到行" }).getAttribute("title")).toBe("跳转到行");
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    const customSaveAll = screen.getByRole("menuitem", { name: /保存全部（1）/ });
+    expect(customSaveAll.textContent).toBe("保存全部（1）");
+    expect(customSaveAll.textContent).not.toContain("Ctrl+Shift+S");
+    expect(customSaveAll.textContent).not.toContain("⇧⌘S");
+    expect(screen.getByRole("menuitem", { name: /查找并替换/ }).textContent).toContain("⌃⌥R");
+    customView.unmount();
+
+    useAppStore.setState({
+      shortcutBindings: {
+        ...initialShortcutBindings,
+        find: [],
+      },
+    });
+    render(
+      <EditorActions
+        {...props}
+        supportedActions={["find"]}
+        onSaveAll={vi.fn()}
+        dirtyCount={0}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "查找" }).getAttribute("title")).toBe("查找");
   });
 });
