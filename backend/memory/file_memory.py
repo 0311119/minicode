@@ -93,17 +93,20 @@ class FileMemory:
         if not workspace_root:
             return None
         root = Path(workspace_root).expanduser().resolve()
-        identity_path, found_git = cls._resolve_git_identity(root)
-        if not found_git and not root.exists():
-            # A deleted managed worktree outside the main repo loses its .git pointer file;
-            # recover the shared repository root from the persistent managed-worktree registry.
+        if not root.exists():
+            # A deleted managed worktree (or a subdir inside it) loses its .git pointer file;
+            # consult the trusted managed-worktree registry before falling back to any outer
+            # ancestor .git repository that might shadow it.
             from backend.services.worktree_settings_service import managed_worktree_record
 
             for candidate in (root, *root.parents):
+                if candidate.exists():
+                    break
                 record = managed_worktree_record(candidate)
                 if record and record.get("repo_root"):
                     identity_path, _ = cls._resolve_git_identity(Path(record["repo_root"]))
-                    break
+                    return identity_path
+        identity_path, _ = cls._resolve_git_identity(root)
         return identity_path
 
     @classmethod
