@@ -1,7 +1,17 @@
 .async-user-message { color: var(--text-primary); font-size: var(--prose-font-size); line-height: 1.6; margin: 16px 0; white-space: pre-wrap; }
+.agent-loop-persistent-apps:empty { display: none; }
 .async-user-message fieldset { border: 0; padding: 0; margin: 0 0 16px; min-width: 0; }
-.async-user-message legend { margin-bottom: 10px; font-weight: 500; }
-.async-user-option { display: flex; align-items: center; gap: 8px; margin: 6px 0; cursor: pointer; }
-.async-user-message textarea { display: block; width: 100%; resize: vertical; padding: 10px; color: inherit; font: inherit; background: var(--surface-soft); border: 1px solid var(--border-subtle); border-radius: 10px; }
-.async-user-message button { padding: 6px 14px; border-radius: 16px; border: 1px solid var(--border-subtle); color: var(--text-primary); background: var(--surface-soft); cursor: pointer; }
+.async-user-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.async-user-message legend { margin: 0; padding: 0; font-weight: 500; }
+.async-user-navigation { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-muted); flex-shrink: 0; }
+.async-user-navigation button { padding: 2px 8px; line-height: 1.2; border-radius: 10px; }
+.async-user-progress { white-space: nowrap; }
+.async-user-options { display: flex; flex-direction: column; gap: 6px; }
+.async-user-option { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--border-subtle); color: var(--text-primary); background: transparent; cursor: pointer; }
+.async-user-option[aria-checked="true"] { background: var(--surface-soft); border-color: var(--text-primary); }
+.async-user-option[data-advancing="true"] { background: color-mix(in srgb, var(--surface-soft) 70%, var(--accent-primary, currentColor) 12%); }
+.async-user-option-indicator { width: 14px; height: 14px; border-radius: 999px; border: 1.5px solid currentColor; flex-shrink: 0; display: inline-block; position: relative; }
+.async-user-option[aria-checked="true"] .async-user-option-indicator::after { content: ""; position: absolute; inset: 3px; border-radius: 999px; background: currentColor; }
+.async-user-message textarea { display: block; width: 100%; resize: vertical; margin-top: 8px; padding: 10px; color: inherit; font: inherit; background: var(--surface-soft); border: 1px solid var(--border-subtle); border-radius: 10px; }
+.async-user-submit { padding: 6px 14px; border-radius: 16px; border: 1px solid var(--border-subtle); color: var(--text-primary); background: var(--surface-soft); cursor: pointer; }
 .async-user-message button:disabled { opacity: .5; cursor: default; }

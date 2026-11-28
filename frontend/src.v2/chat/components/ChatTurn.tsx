@@ -118,7 +118,7 @@ export const ChatTurn = memo(function ChatTurn({
       hasMoreHistory={hasMoreHistory}
       onLoadHistory={hasMoreHistory ? loadHistory : undefined}
       persistentContent={conversationId && turn.asyncMessages?.length ? <div className="agent-loop-persistent-apps">
-        {turn.asyncMessages?.map(message => <AsyncUserMessage key={message.itemId} message={message} conversationId={conversationId} turnId={turn.turnId} readOnly={readOnly} />)}
+        {turn.asyncMessages?.map(message => <AsyncUserMessage key={message.itemId} message={message} conversationId={conversationId} turnId={turn.turnId} readOnly={readOnly} turnActive={turn.status === "streaming"} />)}
       </div> : undefined}
       collapsedContent={conversationId && mcpApps.length > 0 ? <div className="agent-loop-persistent-apps">
         {mcpApps.map(({ cell, record }) => <McpAppActivity key={record.mcpApp!.id} cell={cell} record={record}

@@ -41,7 +41,6 @@ import { programmaticScrollBehavior } from "../../stores/shared-helpers";
 import type { Citation } from "../../stores/types";
 import { pushToast } from "../../overlays/ToastContainer";
 import { isPreviewableHttpUrl } from "../openWebInBrowser";
-import { openWebInBrowser } from "../openWebInBrowser";
 import { openWebTarget } from "../openWebTarget";
 import { openArtifactPreview, openLocalFilePreview, openWorkspaceFileLink, openWorkspaceFilePreview } from "../openAttachmentPreview";
 import { artifactIdFromReference, artifactResourceUrl } from "../../lib/artifact-resource";
@@ -74,6 +73,7 @@ import { ImageViewCloseIcon, ImageViewDownloadIcon, ImageViewMinusIcon, ImageVie
 import { useImageViewWindowLayout } from "../../components/image-preview/image-view-dialog-window";
 import { computeFitZoomPercent, computeZoomRamp, pinchPoints, wheelZoomPoint, type ImageDimensions } from "../../components/image-preview/image-preview-zoom-core";
 import { registerImagePreviewZoomHandler, retainImagePreviewContext, type ImagePreviewZoomCommand } from "../../lib/image-preview-zoom";
+import { ImageViewDialog } from "../../components/image-preview/ImageViewDialog";
 import { useFocusTrap, useEscapeKey } from "../../hooks/useFocusTrap";
 import { Tip } from "../../components/Tooltip";
 import "../../components/image-preview/image-view-dialog.css";
@@ -2688,10 +2688,123 @@ const MarkdownImageConsent = ({ host, src, onClose, onConfirm, trigger }: {
   </div>, document.body);
 };
 
+const MarkdownLinkContext = createContext(false);
+
+interface MarkdownGalleryImageEntry {
+  src: string;
+  alt: string;
+  downloadFileName: string;
+  triggerRef: React.RefObject<HTMLButtonElement | null>;
+  onImageError: () => void;
+}
+
+interface MarkdownImageGalleryController {
+  register: (element: HTMLImageElement, entry: MarkdownGalleryImageEntry) => () => void;
+  open: (selectedElement: HTMLImageElement | null, fallback: MarkdownGalleryImageEntry) => void;
+}
+
+const MarkdownImageGalleryContext = createContext<MarkdownImageGalleryController | null>(null);
+
+const downloadFileNameFromImageSrc = (src: string, alt: string): string => {
+  try {
+    const pathname = new URL(src, "http://localhost").pathname;
+    const segment = pathname.split("/").filter(Boolean).pop();
+    if (segment) return decodeURIComponent(segment);
+  } catch {
+    // Fall back to alt text for non-URL or malformed image references.
+  }
+  return alt.trim() || "image";
+};
+
+const sortConnectedGalleryImages = (
+  entries: Iterable<[HTMLImageElement, MarkdownGalleryImageEntry]>,
+): Array<[HTMLImageElement, MarkdownGalleryImageEntry]> => Array.from(entries)
+  .filter(([element]) => element.isConnected)
+  .sort(([left], [right]) => {
+    if (left === right) return 0;
+    return (left.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0 ? -1 : 1;
+  });
+
+const MarkdownImageGalleryProvider = ({ children }: { children: React.ReactNode }) => {
+  const imagesRef = useRef(new Map<HTMLImageElement, MarkdownGalleryImageEntry>());
+  const [activeGallery, setActiveGallery] = useState<{
+    items: Array<MarkdownGalleryImageEntry & { key: string }>;
+    index: number;
+  } | null>(null);
+  const activeGalleryRef = useRef(activeGallery);
+  activeGalleryRef.current = activeGallery;
+
+  const controller = useMemo<MarkdownImageGalleryController>(() => ({
+    register: (element, entry) => {
+      imagesRef.current.set(element, entry);
+      return () => {
+        if (imagesRef.current.get(element) === entry) imagesRef.current.delete(element);
+      };
+    },
+    open: (selectedElement, fallback) => {
+      const ordered = sortConnectedGalleryImages(imagesRef.current.entries());
+      const selectedIndex = selectedElement ? ordered.findIndex(([element]) => element === selectedElement) : -1;
+      const items = selectedIndex >= 0 ? ordered.map(([, entry]) => entry) : [fallback];
+      const index = selectedIndex >= 0 ? selectedIndex : 0;
+      setActiveGallery({
+        items: items.map((item, position) => ({ ...item, key: `${position}:${item.src}` })),
+        index,
+      });
+    },
+  }), []);
+
+  const activeItem = activeGallery?.items[activeGallery.index] ?? null;
+
+  const closePreview = useCallback(() => {
+    const current = activeGalleryRef.current;
+    const target = current?.items[current.index]?.triggerRef.current ?? null;
+    setActiveGallery(null);
+    if (target?.isConnected) {
+      queueMicrotask(() => {
+        if (target.isConnected) target.focus({ preventScroll: true });
+      });
+    }
+  }, []);
+
+  const handleActiveImageError = useCallback(() => {
+    const current = activeGalleryRef.current;
+    const item = current?.items[current.index];
+    setActiveGallery(null);
+    if (item) queueMicrotask(() => item.onImageError());
+  }, []);
+
+  return (
+    <MarkdownImageGalleryContext.Provider value={controller}>
+      {children}
+      {activeGallery && activeItem && (
+        <ImageViewDialog
+          occurrenceKey={activeItem.key}
+          src={activeItem.src}
+          alt={activeItem.alt}
+          downloadFileName={activeItem.downloadFileName}
+          onClose={closePreview}
+          onImageError={handleActiveImageError}
+          onPreviousImage={activeGallery.index > 0
+            ? () => setActiveGallery(current => current ? { ...current, index: Math.max(0, current.index - 1) } : null)
+            : undefined}
+          onNextImage={activeGallery.index < activeGallery.items.length - 1
+            ? () => setActiveGallery(current => current ? { ...current, index: Math.min(activeGallery.items.length - 1, current.index + 1) } : null)
+            : undefined}
+        />
+      )}
+    </MarkdownImageGalleryContext.Provider>
+  );
+};
+
 const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, knownFilePaths: _knownFilePaths, openFileLinksInSidePanel: _openFileLinksInSidePanel, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
   const { t } = useI18n();
   const [remoteApproval, setRemoteApproval] = useState<{ key: string; approved: boolean } | null>(null);
+  const [failedRemoteSrc, setFailedRemoteSrc] = useState<string | null>(null);
   const loadTrigger = useRef<HTMLButtonElement>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
+  const previewTriggerRef = useRef<HTMLButtonElement>(null);
+  const isInsideLink = useContext(MarkdownLinkContext);
+  const imageGallery = useContext(MarkdownImageGalleryContext);
   const fallbackOwner = useAppStore(s => s.conversationId || s.activeConversationDraftId || "");
   const rawSrc = typeof props.src === "string" ? props.src : "";
   const alt = typeof props.alt === "string" ? props.alt : "image";
@@ -2722,7 +2835,26 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
   const remoteDomainAllowed = Boolean(remoteHostname) && allowedRemoteImageDomains.includes(remoteHostname);
   const remoteImageAllowed = remoteImagePolicy === "allow" || remoteDomainAllowed
     || (remoteApproval?.key === resourceKey && remoteApproval.approved);
-  const previewable = Boolean(src) && (isPreviewableHttpUrl(src) || isInlineImageDataUrl(src) || Boolean(workspaceLocalImage));
+  const remoteImageFailed = Boolean(remoteSrc) && failedRemoteSrc === remoteSrc;
+  const remotePreviewable = Boolean(remoteSrc && remoteImageAllowed && !remoteImageFailed);
+  const downloadFileName = useMemo(() => downloadFileNameFromImageSrc(src, alt), [alt, src]);
+  const markRemoteFailed = useCallback(() => {
+    if (remoteSrc) setFailedRemoteSrc(remoteSrc);
+  }, [remoteSrc]);
+
+  useEffect(() => {
+    if (!remotePreviewable || isInsideLink || !imageGallery || !imageRef.current) return;
+    return imageGallery.register(imageRef.current, {
+      src,
+      alt,
+      downloadFileName,
+      triggerRef: previewTriggerRef,
+      onImageError: markRemoteFailed,
+    });
+  }, [alt, downloadFileName, imageGallery, isInsideLink, markRemoteFailed, remotePreviewable, src]);
+
+  const previewable = Boolean(src) && !isInsideLink && !remoteImageFailed
+    && (Boolean(artifactId) || isPreviewableHttpUrl(src) || isInlineImageDataUrl(src) || Boolean(workspaceLocalImage));
 
   if (blockedLocalImage || !src) {
     return (
@@ -2767,6 +2899,19 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
     </>;
   }
 
+  if (remoteImageFailed) {
+    return (
+      <span
+        role="img"
+        aria-label={alt}
+        className="my-2 inline-flex max-w-full items-center rounded-[var(--radius-sm,6px)] border border-[var(--border-subtle)] bg-[var(--surface-soft)] px-3 py-2 text-[var(--text-sm)] text-[var(--text-muted)]"
+        title={t("图片加载失败")}
+      >
+        {alt || t("图片加载失败")}
+      </span>
+    );
+  }
+
   const openPreview = () => {
     if (artifactId) {
       openArtifactPreview({ artifactId, conversationId, name: alt, kind: "image" });
@@ -2781,7 +2926,13 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
       return;
     }
     if (isPreviewableHttpUrl(src)) {
-      openWebInBrowser(src);
+      imageGallery?.open(imageRef.current, {
+        src,
+        alt,
+        downloadFileName,
+        triggerRef: previewTriggerRef,
+        onImageError: markRemoteFailed,
+      });
       return;
     }
     const mediaType = /^data:([^;,]+)/i.exec(src)?.[1] || "image/png";
@@ -2798,30 +2949,37 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
     });
   };
 
-  // Remote http(s) images open in the right preview panel; local/inline images
-  // open in a lightbox. Distinguish the affordance so users don't expect a zoom
-  // lightbox when clicking a remote image.
-  const opensInPreviewPanel = isPreviewableHttpUrl(src);
-  const previewTitle = t("在预览面板中打开");
+  const previewTitle = remoteSrc ? t("图片预览") : t("在预览面板中打开");
 
   const image = (
     <img
       {...props}
+      ref={imageRef}
       src={src}
-      className={`md-content-image max-w-full max-h-[480px] rounded-[var(--radius-sm,6px)] border border-[var(--border-subtle)] my-2 block object-contain bg-[var(--surface-soft)]${previewable ? (opensInPreviewPanel ? " cursor-pointer" : " cursor-zoom-in") : ""}`}
+      referrerPolicy={props.referrerPolicy ?? (remoteSrc ? "no-referrer" : undefined)}
+      className={`md-content-image max-w-full max-h-[480px] rounded-[var(--radius-sm,6px)] border border-[var(--border-subtle)] my-2 block object-contain bg-[var(--surface-soft)]${previewable ? " cursor-zoom-in" : ""}`}
       loading="lazy"
       title={previewable ? previewTitle : props.title}
       onClick={props.onClick}
+      onError={(event) => {
+        props.onError?.(event);
+        if (remoteSrc) markRemoteFailed();
+      }}
     />
   );
 
   return previewable ? (
     <button
+      ref={previewTriggerRef}
       type="button"
       aria-label={t("在预览中打开 {name}", { name: alt })}
+      aria-haspopup={remoteSrc ? "dialog" : undefined}
+      data-message-image={remoteSrc ? "original" : undefined}
       className="block max-w-full border-0 bg-transparent p-0 text-left"
       onClick={(event) => {
-        if (!event.defaultPrevented) openPreview();
+        if (event.defaultPrevented) return;
+        event.currentTarget.focus({ preventScroll: true });
+        openPreview();
       }}
     >
       {image}
@@ -3078,85 +3236,88 @@ const markdownComponents: MarkdownComponents = {
     const { scopeId } = useContext(MarkdownRenderContext)!;
     const resourceScope = useContext(MarkdownResourceContext);
     const href = typeof props.href === "string" ? props.href : "";
-    if (href.startsWith("#")) {
-      const fragment = decodeMarkdownFragment(href.slice(1));
-      const footnote = fragment.startsWith(`${scopeId}-user-content-fn`);
-      const targetId = footnote ? fragment : `${scopeId}-${markdownHeadingSlug(fragment)}`;
+    const linkElement = (() => {
+      if (href.startsWith("#")) {
+        const fragment = decodeMarkdownFragment(href.slice(1));
+        const footnote = fragment.startsWith(`${scopeId}-user-content-fn`);
+        const targetId = footnote ? fragment : `${scopeId}-${markdownHeadingSlug(fragment)}`;
+        return (
+          <a
+            {...props}
+            href={`#${targetId}`}
+            className="md-text-link"
+            onClick={(event) => {
+              event.preventDefault();
+              if (footnote) {
+                const element = document.getElementById(targetId);
+                if (element && document.getElementById(scopeId)?.contains(element)) {
+                  element.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
+                  element.focus({ preventScroll: true });
+                }
+                return;
+              }
+              const slug = markdownHeadingSlug(decodeMarkdownFragment(href.slice(1)));
+              const headings = [...(document.getElementById(scopeId)?.querySelectorAll<HTMLElement>("[data-markdown-heading]") ?? [])];
+              const numbered = /^(.*)-(\d+)$/.exec(slug);
+              const element = document.getElementById(targetId)
+                ?? headings.find((heading) => heading.dataset.markdownHeading === slug)
+                ?? (numbered ? headings.filter((heading) => heading.dataset.markdownHeading === numbered[1])[Number(numbered[2]) - 1] : undefined);
+              element?.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
+              element?.focus({ preventScroll: true });
+            }}
+          >
+            {props.children}
+          </a>
+        );
+      }
+      const actionFilePath = actionFilePathFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
+      const parsedEditorTarget = actionFilePath
+        ? workspaceFileTargetFromHref(actionFilePath, resourceScope.workspaceRoot, resourceScope.documentDirectory)
+        : editorTargetFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
+      const editorTarget = href.startsWith("minicode-file-ref:") || actionFilePath
+        ? knownFileTarget(parsedEditorTarget, resourceScope)
+        : parsedEditorTarget;
+      const fileTarget = editorTarget
+        ? null
+        : actionFilePath
+          ? knownFileTarget(workspaceGenericFileTargetFromHref(actionFilePath, resourceScope.workspaceRoot, resourceScope.documentDirectory), resourceScope)
+          : workspaceGenericFileTargetFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
+      const folderTarget = editorTarget || fileTarget
+        ? null
+        : workspaceFolderTargetFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
+      const opensInApp = isPreviewableHttpUrl(href);
+      if (href.startsWith("minicode-file-ref:") && !editorTarget) {
+        return <span className="font-[var(--font-mono)] text-[0.9em]">{props.children}</span>;
+      }
+      if (editorTarget) {
+        return <FileReferenceChip target={editorTarget} {...resourceScope}>{props.children}</FileReferenceChip>;
+      }
+      if (fileTarget) {
+        return <GenericFileReferenceChip target={fileTarget} {...resourceScope}>{props.children}</GenericFileReferenceChip>;
+      }
+      if (folderTarget) {
+        return <FolderReferenceChip target={folderTarget} {...resourceScope}>{props.children}</FolderReferenceChip>;
+      }
+      if (opensInApp) {
+        return <WebsiteLink {...props} href={href} conversationId={resourceScope.conversationId} />;
+      }
       return (
         <a
           {...props}
-          href={`#${targetId}`}
+          target="_blank"
+          rel="noreferrer"
           className="md-text-link"
           onClick={(event) => {
-            event.preventDefault();
-            if (footnote) {
-              const element = document.getElementById(targetId);
-              if (element && document.getElementById(scopeId)?.contains(element)) {
-                element.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
-                element.focus({ preventScroll: true });
-              }
-              return;
-            }
-            const slug = markdownHeadingSlug(decodeMarkdownFragment(href.slice(1)));
-            const headings = [...(document.getElementById(scopeId)?.querySelectorAll<HTMLElement>("[data-markdown-heading]") ?? [])];
-            const numbered = /^(.*)-(\d+)$/.exec(slug);
-            const element = document.getElementById(targetId)
-              ?? headings.find((heading) => heading.dataset.markdownHeading === slug)
-              ?? (numbered ? headings.filter((heading) => heading.dataset.markdownHeading === numbered[1])[Number(numbered[2]) - 1] : undefined);
-            element?.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
-            element?.focus({ preventScroll: true });
+            props.onClick?.(event);
+            if (event.defaultPrevented) return;
+            if (openWebTarget(href)) event.preventDefault();
           }}
         >
           {props.children}
         </a>
       );
-    }
-    const actionFilePath = actionFilePathFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
-    const parsedEditorTarget = actionFilePath
-      ? workspaceFileTargetFromHref(actionFilePath, resourceScope.workspaceRoot, resourceScope.documentDirectory)
-      : editorTargetFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
-    const editorTarget = href.startsWith("minicode-file-ref:") || actionFilePath
-      ? knownFileTarget(parsedEditorTarget, resourceScope)
-      : parsedEditorTarget;
-    const fileTarget = editorTarget
-      ? null
-      : actionFilePath
-        ? knownFileTarget(workspaceGenericFileTargetFromHref(actionFilePath, resourceScope.workspaceRoot, resourceScope.documentDirectory), resourceScope)
-        : workspaceGenericFileTargetFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
-    const folderTarget = editorTarget || fileTarget
-      ? null
-      : workspaceFolderTargetFromHref(href, resourceScope.workspaceRoot, resourceScope.documentDirectory);
-    const opensInApp = isPreviewableHttpUrl(href);
-    if (href.startsWith("minicode-file-ref:") && !editorTarget) {
-      return <span className="font-[var(--font-mono)] text-[0.9em]">{props.children}</span>;
-    }
-    if (editorTarget) {
-      return <FileReferenceChip target={editorTarget} {...resourceScope}>{props.children}</FileReferenceChip>;
-    }
-    if (fileTarget) {
-      return <GenericFileReferenceChip target={fileTarget} {...resourceScope}>{props.children}</GenericFileReferenceChip>;
-    }
-    if (folderTarget) {
-      return <FolderReferenceChip target={folderTarget} {...resourceScope}>{props.children}</FolderReferenceChip>;
-    }
-    if (opensInApp) {
-      return <WebsiteLink {...props} href={href} conversationId={resourceScope.conversationId} />;
-    }
-    return (
-      <a
-        {...props}
-        target="_blank"
-        rel="noreferrer"
-        className="md-text-link"
-        onClick={(event) => {
-          props.onClick?.(event);
-          if (event.defaultPrevented) return;
-          if (openWebTarget(href)) event.preventDefault();
-        }}
-      >
-        {props.children}
-      </a>
-    );
+    })();
+    return <MarkdownLinkContext.Provider value={true}>{linkElement}</MarkdownLinkContext.Provider>;
   },
 
   pre: ({ children }) => <>{children}</>,
@@ -3501,11 +3662,11 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
     <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins}
       renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />),
   [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks]);
-  return <MarkdownResourceContext.Provider value={resources}><div id={scopeId} className="md-body">
+  return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider><div id={scopeId} className="md-body">
     {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
       streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins}
       renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} />]}
-  </div></MarkdownResourceContext.Provider>;
+  </div></MarkdownImageGalleryProvider></MarkdownResourceContext.Provider>;
 }
 
 MarkdownRenderer.displayName = "MarkdownRenderer";

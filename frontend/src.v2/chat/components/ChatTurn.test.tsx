@@ -21,6 +21,7 @@ vi.hoisted(() => {
 import type { ChatTurnState, HistoryCellState } from "../cells/cellTypes";
 import { ChatTurn, HistoryCellRenderer } from "./ChatTurn";
 import { useAppStore } from "../../stores";
+import { promptDraftKey } from "../../stores/prompt-drafts";
 import { projectChatTurnToAgentLoop } from "../../agent-loop/projection/project-turn";
 
 const previousReducedMotion = useAppStore.getState().reducedMotion;
@@ -54,24 +55,141 @@ it("shows the stopped state when a restored interrupted turn has no retained con
   expect(screen.getByRole("status").textContent).toContain("你已停止");
 });
 
-it("keeps async questions visible and retains the chosen answer across process folding and completion", () => {
-  const turn: ChatTurnState = {
-    id: "async-live", userCell: null, activeCell: null, status: "streaming", startedAt: 1,
-    committedCells: [{ kind: "thinking", id: "work", content: "Reading the workspace.", source: "model_preamble", isStreaming: false, createdAt: 1 }],
-    finalAnswerCell: null,
-    asyncMessages: [{ type: "text", itemId: "async:live", delivery: "async", content: "Which module?", status: "completed",
-      questions: [{ title: "Which module?", options: ["A", "B"] }] }],
-  };
-  const { rerender } = render(<ChatTurn turn={turn} conversationId="async-question-owner" allowCollapseBeforeFinal />);
-  expect(screen.getByText("Which module?")).toBeTruthy();
-  fireEvent.click(screen.getByRole("radio", { name: "B", exact: true }));
-  fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
-  expect((screen.getByRole("radio", { name: "B", exact: true }) as HTMLInputElement).checked).toBe(true);
-  rerender(<ChatTurn conversationId="async-question-owner" turn={{ ...turn, status: "completed", completedAt: 3,
-    finalAnswerCell: { kind: "assistant_markdown", id: "done", markdownSource: "Independent work finished.", phase: "final", copyable: true, createdAt: 3 },
-  }} />);
-  expect((screen.getByRole("radio", { name: "B", exact: true }) as HTMLInputElement).checked).toBe(true);
-  expect(screen.getByText("Independent work finished.")).toBeTruthy();
+it("keeps unanswered async questions visible across process folding while streaming and withdraws them on completion without losing drafts", () => {
+  vi.useFakeTimers();
+  const previousState = useAppStore.getState();
+  localStorage.removeItem("minicode.agentPromptDrafts");
+  useAppStore.setState({
+    conversationId: "async-question-owner",
+    draft: "KEEP_MAIN_COMPOSER_DRAFT",
+    promptDrafts: {},
+    messages: [],
+    conversationMessages: {},
+    sideChats: {},
+  });
+
+  try {
+    const turn: ChatTurnState = {
+      id: "async-live",
+      turnId: "async-live-turn",
+      userCell: null,
+      activeCell: null,
+      status: "streaming",
+      startedAt: 1,
+      committedCells: [{ kind: "thinking", id: "work", content: "Reading the workspace.", source: "model_preamble", isStreaming: false, createdAt: 1 }],
+      finalAnswerCell: null,
+      asyncMessages: [{
+        type: "text",
+        itemId: "async:live",
+        delivery: "async",
+        content: "Which module?",
+        status: "completed",
+        questions: [{ title: "Which module?", options: ["A", "B"] }],
+      }],
+    };
+    const ownerKey = promptDraftKey({
+      requestId: "async:live",
+      conversationId: "async-question-owner",
+      inputOwner: { turnId: "async-live-turn", messageId: "async:live" },
+    });
+
+    const { rerender } = render(<ChatTurn turn={turn} conversationId="async-question-owner" allowCollapseBeforeFinal />);
+    expect(screen.getByText("Which module?")).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "B" }));
+    fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+    expect(screen.getByRole("radio", { name: "B" }).getAttribute("aria-checked")).toBe("true");
+
+    rerender(<ChatTurn
+      conversationId="async-question-owner"
+      turn={{
+        ...turn,
+        status: "completed",
+        completedAt: 3,
+        finalAnswerCell: { kind: "assistant_markdown", id: "done", markdownSource: "Independent work finished.", phase: "final", copyable: true, createdAt: 3 },
+      }}
+    />);
+
+    expect(screen.queryByRole("radio", { name: "B" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "发送回答" })).toBeNull();
+    expect(screen.getByText("Independent work finished.")).toBeTruthy();
+    expect(useAppStore.getState().promptDrafts[ownerKey]?.userInputDraft?.answers[
+      JSON.stringify(["request_user_input_async", "async:live", 0])
+    ]).toEqual({ selectedOptionId: "B", freeformText: "" });
+    expect(useAppStore.getState().draft).toBe("KEEP_MAIN_COMPOSER_DRAFT");
+  } finally {
+    vi.useRealTimers();
+    localStorage.removeItem("minicode.agentPromptDrafts");
+    useAppStore.setState({
+      conversationId: previousState.conversationId,
+      draft: previousState.draft,
+      promptDrafts: previousState.promptDrafts,
+      messages: previousState.messages,
+      conversationMessages: previousState.conversationMessages,
+      sideChats: previousState.sideChats,
+    });
+  }
+});
+
+it("retains an already-answered async form in disabled state after the owning turn completes", () => {
+  const previousState = useAppStore.getState();
+  useAppStore.setState({
+    conversationId: "async-answered-owner",
+    draft: "KEEP_ANSWERED_MAIN_DRAFT",
+    promptDrafts: {},
+    messages: [
+      {
+        id: "answered-user-msg",
+        role: "user",
+        asyncRequestId: "async:answered",
+        content: "Which module?\nB",
+        artifacts: [],
+        timestamp: 2,
+        deliveryStatus: "sent",
+      },
+    ],
+    conversationMessages: {},
+    sideChats: {},
+  });
+
+  try {
+    render(
+      <ChatTurn
+        conversationId="async-answered-owner"
+        turn={{
+          id: "async-done",
+          turnId: "async-done-turn",
+          userCell: null,
+          activeCell: null,
+          status: "completed",
+          startedAt: 1,
+          completedAt: 3,
+          committedCells: [],
+          finalAnswerCell: { kind: "assistant_markdown", id: "done", markdownSource: "Completed with answer.", phase: "final", copyable: true, createdAt: 3 },
+          asyncMessages: [{
+            type: "text",
+            itemId: "async:answered",
+            delivery: "async",
+            content: "Which module?",
+            status: "completed",
+            questions: [{ title: "Which module?", options: ["A", "B"] }],
+          }],
+        }}
+      />,
+    );
+
+    expect((screen.getByRole("button", { name: "已回答" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText("Completed with answer.")).toBeTruthy();
+    expect(useAppStore.getState().draft).toBe("KEEP_ANSWERED_MAIN_DRAFT");
+  } finally {
+    useAppStore.setState({
+      conversationId: previousState.conversationId,
+      draft: previousState.draft,
+      promptDrafts: previousState.promptDrafts,
+      messages: previousState.messages,
+      conversationMessages: previousState.conversationMessages,
+      sideChats: previousState.sideChats,
+    });
+  }
 });
 
 describe("HistoryCellRenderer", () => {

@@ -1665,14 +1665,26 @@ describe("MarkdownRenderer", () => {
     unsubscribe();
   });
 
-  it("opens http images inside the Browser panel instead of a new browser window", () => {
+  it("opens loaded http images in the in-app image preview dialog instead of Browser or window.open", async () => {
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
-    useAppStore.setState({ conversationId: "conv-markdown-image" });
+    const boundsSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("mc-image-view-dialog-viewport")) return new DOMRect(0, 0, 800, 600);
+      if (this instanceof HTMLImageElement) {
+        return new DOMRect(0, 0, parseFloat(this.style.width) || 800, parseFloat(this.style.height) || 600);
+      }
+      return new DOMRect();
+    });
+    useAppStore.setState({
+      conversationId: "conv-markdown-image",
+      draft: "UNSENT_REMOTE_IMAGE_DRAFT_RETAIN",
+      rightPanelOpen: false,
+      rightStackTab: "files",
+    });
     const requests: string[] = [];
     const unsubscribe = subscribeBrowserRequests((request) => requests.push(request.url));
 
     try {
-      render(<MarkdownRenderer content={"![chart](https://assets.example/chart.png)"} />);
+      render(<MarkdownRenderer content={"![chart](https://assets.example/chart.png)"} conversationId="conv-markdown-image" />);
 
       expect(screen.queryByRole("img", { name: "chart" })).toBeNull();
       expect(screen.getByText("未验证的图片")).toBeTruthy();
@@ -1681,14 +1693,134 @@ describe("MarkdownRenderer", () => {
       expect(screen.queryByRole("img", { name: "chart" })).toBeNull();
       expect(within(confirmation).getByText("https://assets.example/chart.png")).toBeTruthy();
       fireEvent.click(within(confirmation).getByRole("button", { name: "加载图片" }));
-      fireEvent.click(screen.getByRole("img", { name: "chart" }));
+
+      const trigger = screen.getByRole("button", { name: "在预览中打开 chart" });
+      fireEvent.click(trigger);
 
       expect(openSpy).not.toHaveBeenCalled();
-      expect(useAppStore.getState().rightStackTab).toBe("browser");
-      expect(requests).toEqual(["https://assets.example/chart.png"]);
+      expect(requests).toEqual([]);
+      expect(useAppStore.getState().rightPanelOpen).toBe(false);
+      expect(useAppStore.getState().rightStackTab).toBe("files");
+      expect(useAppStore.getState().previewArtifact).toBeNull();
+
+      const previewDialog = screen.getByRole("dialog", { name: "图片预览" });
+      const previewImage = within(previewDialog).getByRole("img", { name: "chart" });
+      expect(previewImage.getAttribute("src")).toBe("https://assets.example/chart.png");
+      Object.defineProperties(previewImage, {
+        naturalWidth: { configurable: true, value: 1600 },
+        naturalHeight: { configurable: true, value: 1200 },
+      });
+      fireEvent.load(previewImage);
+      expect(previewDialog.textContent).toContain("50%");
+
+      fireEvent.click(within(previewDialog).getByRole("button", { name: "放大图片" }));
+      expect(previewDialog.textContent).toContain("67%");
+
+      fireEvent.click(within(previewDialog).getByRole("button", { name: "关闭图片预览" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+      expect(useAppStore.getState().conversationId).toBe("conv-markdown-image");
+      expect(useAppStore.getState().draft).toBe("UNSENT_REMOTE_IMAGE_DRAFT_RETAIN");
     } finally {
       unsubscribe();
+      boundsSpy.mockRestore();
       openSpy.mockRestore();
+      useAppStore.setState({ rightPanelOpen: false, rightStackTab: "files", draft: "" });
+    }
+  });
+
+  it("navigates between approved remote images in the same markdown message without browser targets", async () => {
+    useAppStore.setState({
+      conversationId: "conv-gallery",
+      remoteImagePolicy: "allow",
+      rightPanelOpen: false,
+      rightStackTab: "files",
+    });
+    const requests: string[] = [];
+    const unsubscribe = subscribeBrowserRequests((request) => requests.push(request.url));
+
+    try {
+      render(
+        <MarkdownRenderer
+          content={"![first](https://assets.example/first.png)\n\n![second](https://assets.example/second.png)"}
+          conversationId="conv-gallery"
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "在预览中打开 first" }));
+      const previewDialog = screen.getByRole("dialog", { name: "图片预览" });
+      expect(within(previewDialog).getByRole("img", { name: "first" }).getAttribute("src")).toBe("https://assets.example/first.png");
+      expect(within(previewDialog).queryByRole("button", { name: "上一张图片" })).toBeNull();
+
+      fireEvent.click(within(previewDialog).getByRole("button", { name: "下一张图片" }));
+      expect(within(previewDialog).getByRole("img", { name: "second" }).getAttribute("src")).toBe("https://assets.example/second.png");
+      expect(within(previewDialog).getByRole("button", { name: "上一张图片" })).toBeTruthy();
+
+      fireEvent.keyDown(previewDialog, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull());
+      expect(requests).toEqual([]);
+      expect(useAppStore.getState().rightPanelOpen).toBe(false);
+    } finally {
+      unsubscribe();
+      useAppStore.setState({ rightPanelOpen: false, rightStackTab: "files" });
+    }
+  });
+
+  it("opens side-chat remote markdown images in the lightbox while preserving active conversation and draft", () => {
+    useAppStore.setState({
+      conversationId: "main-conv",
+      draft: "MAIN_DRAFT_KEEP",
+      remoteImagePolicy: "allow",
+      rightPanelOpen: false,
+      rightStackTab: "files",
+    });
+    const requests: string[] = [];
+    const unsubscribe = subscribeBrowserRequests((request) => requests.push(request.url));
+
+    try {
+      render(
+        <MarkdownRenderer
+          content={"![side shot](https://assets.example/side.png)"}
+          conversationId="side-conv"
+          sourceThreadId="side-conv"
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "在预览中打开 side shot" }));
+      const dialog = screen.getByRole("dialog", { name: "图片预览" });
+      expect(within(dialog).getByRole("img", { name: "side shot" }).getAttribute("src")).toBe("https://assets.example/side.png");
+      expect(requests).toEqual([]);
+      expect(useAppStore.getState().conversationId).toBe("main-conv");
+      expect(useAppStore.getState().draft).toBe("MAIN_DRAFT_KEEP");
+    } finally {
+      unsubscribe();
+      useAppStore.setState({ rightPanelOpen: false, rightStackTab: "files", draft: "" });
+    }
+  });
+
+  it("keeps linked markdown images as links instead of wrapping a nested image preview button", () => {
+    useAppStore.setState({ conversationId: "conv-linked-image", remoteImagePolicy: "allow" });
+    render(<MarkdownRenderer content={"[![badge](https://assets.example/badge.png)](https://docs.example/guide)"} conversationId="conv-linked-image" />);
+
+    expect(screen.getByRole("img", { name: "badge" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "在预览中打开 badge" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull();
+  });
+
+  it("replaces failed approved remote images with a non-clickable placeholder instead of opening preview or browser", () => {
+    useAppStore.setState({ conversationId: "conv-failed-image", remoteImagePolicy: "allow" });
+    const requests: string[] = [];
+    const unsubscribe = subscribeBrowserRequests((request) => requests.push(request.url));
+
+    try {
+      render(<MarkdownRenderer content={"![broken](https://assets.example/broken.png)"} conversationId="conv-failed-image" />);
+      fireEvent.error(screen.getByRole("img", { name: "broken" }));
+
+      expect(screen.queryByRole("button", { name: "在预览中打开 broken" })).toBeNull();
+      expect(screen.getByRole("img", { name: "broken" }).textContent).toBe("broken");
+      expect(requests).toEqual([]);
+    } finally {
+      unsubscribe();
     }
   });
 

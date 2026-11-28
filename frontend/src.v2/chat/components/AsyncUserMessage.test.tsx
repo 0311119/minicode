@@ -2,28 +2,152 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../../stores";
-import { loadPromptDrafts } from "../../stores/prompt-drafts";
+import { loadPromptDrafts, promptDraftKey } from "../../stores/prompt-drafts";
 import type { TextContentBlock } from "../../stores/types";
 import { AsyncUserMessage } from "./AsyncUserMessage";
 import { sendChatMessage } from "../sendChatMessage";
 
 vi.mock("../sendChatMessage", () => ({ sendChatMessage: vi.fn(async () => false) }));
-beforeEach(() => { vi.clearAllMocks(); localStorage.removeItem("minicode.agentPromptDrafts"); useAppStore.setState({ promptDrafts: {}, conversationId: "question-owner", messages: [
-  { id: "new-answer", turnId: "new-unrelated-turn", role: "assistant", content: "new work", artifacts: [], timestamp: 2, isStreaming: true },
-], conversationMessages: {}, sideChats: {} }); });
-afterEach(() => { cleanup(); localStorage.removeItem("minicode.agentPromptDrafts"); });
 
-it("answers the question's original owning turn even when another turn is now visible", async () => {
-  render(<AsyncUserMessage conversationId="question-owner" turnId="question-original-turn" readOnly={false}
-    message={{ type: "text", itemId: "original-question", content: "Select a choice", delivery: "async", questions: [{ title: "Choice", options: ["Keep original"] }] }} />);
-  fireEvent.click(screen.getByRole("button", { name: "发送回答" }));
-  await waitFor(() => expect(sendChatMessage).toHaveBeenCalledWith(expect.objectContaining({ asyncRequestId: "original-question",
-    busyBehavior: "steer", expectedTurnId: "question-original-turn" })));
-  expect((screen.getByRole("radio", { name: "Keep original" }) as HTMLInputElement).checked).toBe(true);
+beforeEach(() => {
+  vi.clearAllMocks();
+  localStorage.removeItem("minicode.agentPromptDrafts");
+  useAppStore.setState({
+    promptDrafts: {},
+    draft: "",
+    conversationId: "question-owner",
+    messages: [
+      { id: "new-answer", turnId: "new-unrelated-turn", role: "assistant", content: "new work", artifacts: [], timestamp: 2, isStreaming: true },
+    ],
+    conversationMessages: {},
+    sideChats: {},
+  });
 });
 
-const questionMessage: TextContentBlock = { type: "text", itemId: "draft-question", content: "Select a choice", delivery: "async",
-  questions: [{ title: "Choice", options: ["Keep original", "Change scope"] }] };
+afterEach(() => {
+  vi.useRealTimers();
+  cleanup();
+  localStorage.removeItem("minicode.agentPromptDrafts");
+});
+
+const questionMessage: TextContentBlock = {
+  type: "text",
+  itemId: "draft-question",
+  content: "Select a choice",
+  delivery: "async",
+  questions: [{ title: "Choice", options: ["Keep original", "Change scope"] }],
+};
+
+it("confirms a single-question option after 180ms and steers only its original owning turn", async () => {
+  vi.useFakeTimers();
+  render(
+    <AsyncUserMessage
+      conversationId="question-owner"
+      turnId="question-original-turn"
+      readOnly={false}
+      message={{
+        type: "text",
+        itemId: "original-question",
+        content: "Select a choice",
+        delivery: "async",
+        questions: [{ title: "Choice", options: ["Keep original"] }],
+      }}
+    />,
+  );
+
+  const option = screen.getByRole("radio", { name: "Keep original" });
+  expect(option.getAttribute("aria-checked")).toBe("false");
+
+  fireEvent.click(option);
+  expect(option.getAttribute("aria-checked")).toBe("true");
+  expect(option.getAttribute("data-advancing")).toBe("true");
+
+  await act(async () => {
+    vi.advanceTimersByTime(179);
+  });
+  expect(sendChatMessage).not.toHaveBeenCalled();
+
+  await act(async () => {
+    vi.advanceTimersByTime(1);
+    await Promise.resolve();
+  });
+
+  expect(sendChatMessage).toHaveBeenCalledTimes(1);
+  const callArg = vi.mocked(sendChatMessage).mock.calls[0][0];
+  expect(callArg).toMatchObject({
+    asyncRequestId: "original-question",
+    allowWhileStreaming: true,
+    busyBehavior: "steer",
+    expectedTurnId: "question-original-turn",
+    awaitAdmission: true,
+    displayContent: "Choice\nKeep original",
+    backendContent: "Choice\nKeep original",
+  });
+  expect(callArg.active?.()).toBe(true);
+});
+
+it("advances step-by-step after 180ms on multi-question forms and submits once on the final question", async () => {
+  vi.useFakeTimers();
+  const threeQuestions: TextContentBlock = {
+    type: "text",
+    itemId: "multi-step-question",
+    content: "Answer three questions",
+    delivery: "async",
+    questions: [
+      { title: "Step one", options: ["Alpha", "Beta"] },
+      { title: "Step two", options: ["Gamma", "Delta"] },
+      { title: "Step three", options: ["Epsilon", "Zeta"] },
+    ],
+  };
+
+  render(<AsyncUserMessage conversationId="question-owner" turnId="question-original-turn" readOnly={false} message={threeQuestions} />);
+
+  expect(screen.getByText("Step one")).toBeTruthy();
+  expect(screen.getByText("第 1 题，共 3 题")).toBeTruthy();
+  expect(screen.queryByText("Step two")).toBeNull();
+  expect(screen.getByRole("button", { name: "下一步" })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("radio", { name: "Alpha" }));
+  await act(async () => {
+    vi.advanceTimersByTime(179);
+  });
+  expect(screen.getByText("Step one")).toBeTruthy();
+  expect(sendChatMessage).not.toHaveBeenCalled();
+
+  await act(async () => {
+    vi.advanceTimersByTime(1);
+  });
+  expect(screen.getByText("Step two")).toBeTruthy();
+  expect(screen.getByText("第 2 题，共 3 题")).toBeTruthy();
+  expect(sendChatMessage).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("radio", { name: "Delta" }));
+  await act(async () => {
+    vi.advanceTimersByTime(180);
+  });
+  expect(screen.getByText("Step three")).toBeTruthy();
+  expect(screen.getByText("第 3 题，共 3 题")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "发送回答" })).toBeTruthy();
+  expect(sendChatMessage).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("radio", { name: "Epsilon" }));
+  await act(async () => {
+    vi.advanceTimersByTime(179);
+  });
+  expect(sendChatMessage).not.toHaveBeenCalled();
+
+  await act(async () => {
+    vi.advanceTimersByTime(1);
+    await Promise.resolve();
+  });
+  expect(sendChatMessage).toHaveBeenCalledTimes(1);
+  expect(sendChatMessage).toHaveBeenCalledWith(expect.objectContaining({
+    asyncRequestId: "multi-step-question",
+    expectedTurnId: "question-original-turn",
+    displayContent: "Step one\nAlpha\n\nStep two\nDelta\n\nStep three\nEpsilon",
+    backendContent: "Step one\nAlpha\n\nStep two\nDelta\n\nStep three\nEpsilon",
+  }));
+});
 
 it("restores each question's saved draft after the message remounts", () => {
   const message: TextContentBlock = { ...questionMessage, questions: [...questionMessage.questions!, { title: "Timing" }] };
@@ -31,32 +155,119 @@ it("restores each question's saved draft after the message remounts", () => {
   const first = render(<AsyncUserMessage {...props} />);
   fireEvent.click(screen.getByRole("radio", { name: "其他" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Choice" }), { target: { value: "Keep the draft scope" } });
+  fireEvent.click(screen.getByRole("button", { name: "下一题" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Timing" }), { target: { value: "Next week" } });
   first.unmount();
+
   useAppStore.setState({ promptDrafts: loadPromptDrafts() });
   render(<AsyncUserMessage {...props} />);
 
-  expect((screen.getByRole("radio", { name: "其他" }) as HTMLInputElement).checked).toBe(true);
-  expect((screen.getByRole("textbox", { name: "Choice" }) as HTMLTextAreaElement).value).toBe("Keep the draft scope");
   expect((screen.getByRole("textbox", { name: "Timing" }) as HTMLTextAreaElement).value).toBe("Next week");
+  fireEvent.click(screen.getByRole("button", { name: "上一题" }));
+  expect(screen.getByRole("radio", { name: "其他" }).getAttribute("aria-checked")).toBe("true");
+  expect((screen.getByRole("textbox", { name: "Choice" }) as HTMLTextAreaElement).value).toBe("Keep the draft scope");
 });
 
-it("preserves freeform text while a suggested answer is selected and restores it on Other", async () => {
+it("does not auto-send on Other freeform input and preserves freeform text when switching options", async () => {
+  vi.useFakeTimers();
   const props = { conversationId: "question-owner", turnId: "question-original-turn", readOnly: false, message: questionMessage };
   const first = render(<AsyncUserMessage {...props} />);
   fireEvent.click(screen.getByRole("radio", { name: "其他" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Choice" }), { target: { value: "A retained custom answer" } });
+  await act(async () => {
+    vi.advanceTimersByTime(500);
+  });
+  expect(sendChatMessage).not.toHaveBeenCalled();
+
   fireEvent.click(screen.getByRole("radio", { name: "Change scope" }));
   expect(screen.queryByRole("textbox", { name: "Choice" })).toBeNull();
+  // Unmounting before 180ms cancels the pending choice confirm while keeping draft state.
   first.unmount();
+  await act(async () => {
+    vi.advanceTimersByTime(300);
+  });
+  expect(sendChatMessage).not.toHaveBeenCalled();
+
   render(<AsyncUserMessage {...props} />);
-  expect((screen.getByRole("radio", { name: "Change scope" }) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByRole("radio", { name: "Change scope" }).getAttribute("aria-checked")).toBe("true");
   fireEvent.click(screen.getByRole("radio", { name: "其他" }));
   expect((screen.getByRole("textbox", { name: "Choice" }) as HTMLTextAreaElement).value).toBe("A retained custom answer");
+
   fireEvent.click(screen.getByRole("button", { name: "发送回答" }));
-  await waitFor(() => expect(sendChatMessage).toHaveBeenCalledWith(expect.objectContaining({
-    displayContent: "Choice\nA retained custom answer", backendContent: "Choice\nA retained custom answer", expectedTurnId: "question-original-turn",
-  })));
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(sendChatMessage).toHaveBeenCalledTimes(1);
+  expect(sendChatMessage).toHaveBeenCalledWith(expect.objectContaining({
+    displayContent: "Choice\nA retained custom answer",
+    backendContent: "Choice\nA retained custom answer",
+    expectedTurnId: "question-original-turn",
+  }));
+});
+
+it("cancels pending 180ms confirm when rapid-clicked or when the owning turn ends mid-window", async () => {
+  vi.useFakeTimers();
+  useAppStore.setState({
+    messages: [
+      { id: "owner-assistant", turnId: "question-original-turn", role: "assistant", content: "working", artifacts: [], timestamp: 1, isStreaming: true },
+    ],
+  });
+  const view = render(<AsyncUserMessage conversationId="question-owner" turnId="question-original-turn" readOnly={false} message={questionMessage} />);
+
+  // Rapid clicks inside 180ms do not trigger duplicate sends once the first completes.
+  fireEvent.click(screen.getByRole("radio", { name: "Keep original" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Change scope" }));
+  expect(screen.getByRole("radio", { name: "Keep original" }).getAttribute("data-advancing")).toBe("true");
+
+  // If the owning turn stops streaming before 180ms elapses, the confirm timer is cancelled and form withdraws.
+  act(() => {
+    useAppStore.setState({
+      messages: [
+        { id: "owner-assistant", turnId: "question-original-turn", role: "assistant", content: "done", artifacts: [], timestamp: 1, isStreaming: false },
+      ],
+    });
+  });
+
+  await act(async () => {
+    vi.advanceTimersByTime(300);
+  });
+  expect(sendChatMessage).not.toHaveBeenCalled();
+  expect(view.container.textContent).toBe("");
+});
+
+it("withdraws unanswered questions when turnActive becomes false or turnId is missing without losing drafts", () => {
+  useAppStore.setState({ draft: "MAIN_COMPOSER_DRAFT" });
+  const props = { conversationId: "question-owner", turnId: "question-original-turn", readOnly: false, message: questionMessage };
+  const ownerKey = promptDraftKey({ requestId: questionMessage.itemId!, conversationId: "question-owner", inputOwner: { turnId: "question-original-turn", messageId: questionMessage.itemId } });
+
+  const view = render(<AsyncUserMessage {...props} turnActive />);
+  fireEvent.click(screen.getByRole("radio", { name: "其他" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Choice" }), { target: { value: "Saved async draft" } });
+
+  view.rerender(<AsyncUserMessage {...props} turnActive={false} />);
+  expect(screen.queryByRole("button", { name: "发送回答" })).toBeNull();
+  expect(screen.queryByRole("textbox", { name: "Choice" })).toBeNull();
+  expect(useAppStore.getState().promptDrafts[ownerKey]?.userInputDraft?.answers[JSON.stringify(["request_user_input_async", "draft-question", 0])]).toEqual({
+    selectedOptionId: null,
+    freeformText: "Saved async draft",
+  });
+  expect(useAppStore.getState().draft).toBe("MAIN_COMPOSER_DRAFT");
+
+  // Missing turnId cannot answer.
+  view.rerender(<AsyncUserMessage {...props} turnId={undefined} turnActive />);
+  expect(view.container.textContent).toBe("");
+
+  // Answered form remains visible in read-only state after turn completion.
+  act(() => {
+    useAppStore.setState(state => ({
+      messages: [
+        ...state.messages,
+        { id: "admitted-answer", role: "user", asyncRequestId: questionMessage.itemId, content: "Choice\nKeep original", artifacts: [], timestamp: 3, deliveryStatus: "sent" },
+      ],
+    }));
+  });
+  view.rerender(<AsyncUserMessage {...props} turnActive={false} />);
+  expect((screen.getByRole("button", { name: "已回答" }) as HTMLButtonElement).disabled).toBe(true);
 });
 
 it("keeps drafts isolated by their actual conversation and turn owners", () => {
@@ -66,13 +277,15 @@ it("keeps drafts isolated by their actual conversation and turn owners", () => {
   fireEvent.change(screen.getByRole("textbox", { name: "Choice" }), { target: { value: "Original owner draft" } });
 
   view.rerender(<AsyncUserMessage {...props} conversationId="another-conversation" />);
-  expect((screen.getByRole("radio", { name: "Keep original" }) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByRole("radio", { name: "Keep original" }).getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("radio", { name: "其他" }).getAttribute("aria-checked")).toBe("false");
   fireEvent.click(screen.getByRole("radio", { name: "其他" }));
   expect((screen.getByRole("textbox", { name: "Choice" }) as HTMLTextAreaElement).value).toBe("");
   fireEvent.change(screen.getByRole("textbox", { name: "Choice" }), { target: { value: "Other conversation draft" } });
 
   view.rerender(<AsyncUserMessage {...props} turnId="another-turn" />);
-  expect((screen.getByRole("radio", { name: "Keep original" }) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByRole("radio", { name: "Keep original" }).getAttribute("aria-checked")).toBe("false");
+  expect(screen.getByRole("radio", { name: "其他" }).getAttribute("aria-checked")).toBe("false");
   fireEvent.click(screen.getByRole("radio", { name: "其他" }));
   expect((screen.getByRole("textbox", { name: "Choice" }) as HTMLTextAreaElement).value).toBe("");
   fireEvent.change(screen.getByRole("textbox", { name: "Choice" }), { target: { value: "Other turn draft" } });
@@ -85,24 +298,40 @@ it("keeps drafts isolated by their actual conversation and turn owners", () => {
   expect((screen.getByRole("textbox", { name: "Choice" }) as HTMLTextAreaElement).value).toBe("Other turn draft");
 });
 
-it("keeps an unadmitted answer pending and restores the draft after rejection", () => {
+it("keeps an unadmitted answer pending and restores the draft after rejection", async () => {
   const props = { conversationId: "question-owner", turnId: "question-original-turn", readOnly: false, message: questionMessage };
   const view = render(<AsyncUserMessage {...props} />);
   fireEvent.click(screen.getByRole("radio", { name: "其他" }));
   fireEvent.change(screen.getByRole("textbox", { name: "Choice" }), { target: { value: "Keep my rejected answer" } });
-  act(() => useAppStore.setState(state => ({ messages: [...state.messages, {
-    id: "pending-answer", role: "user", asyncRequestId: questionMessage.itemId, content: "Keep my rejected answer",
-    artifacts: [], timestamp: 3, deliveryStatus: "sending",
-  }] })));
+  act(() => useAppStore.setState(state => ({
+    messages: [
+      ...state.messages,
+      {
+        id: "pending-answer",
+        role: "user",
+        asyncRequestId: questionMessage.itemId,
+        content: "Keep my rejected answer",
+        artifacts: [],
+        timestamp: 3,
+        deliveryStatus: "sending",
+      },
+    ],
+  })));
   expect((screen.getByRole("button", { name: "发送中…" }) as HTMLButtonElement).disabled).toBe(true);
   view.unmount();
   render(<AsyncUserMessage {...props} />);
   expect(screen.queryByRole("button", { name: "已回答" })).toBeNull();
-  act(() => useAppStore.setState(state => ({ messages: state.messages.map(item => item.id === "pending-answer"
-    ? { ...item, deliveryStatus: "failed" as const } : item) })));
+  act(() => useAppStore.setState(state => ({
+    messages: state.messages.map(item => item.id === "pending-answer"
+      ? { ...item, deliveryStatus: "failed" as const }
+      : item),
+  })));
   expect((screen.getByRole("button", { name: "发送回答" }) as HTMLButtonElement).disabled).toBe(false);
   expect((screen.getByRole("textbox", { name: "Choice" }) as HTMLTextAreaElement).value).toBe("Keep my rejected answer");
-  act(() => useAppStore.setState(state => ({ messages: state.messages.map(item => item.id === "pending-answer"
-    ? { ...item, deliveryStatus: "sent" as const } : item) })));
-  expect((screen.getByRole("button", { name: "已回答" }) as HTMLButtonElement).disabled).toBe(true);
+  act(() => useAppStore.setState(state => ({
+    messages: state.messages.map(item => item.id === "pending-answer"
+      ? { ...item, deliveryStatus: "sent" as const }
+      : item),
+  })));
+  await waitFor(() => expect((screen.getByRole("button", { name: "已回答" }) as HTMLButtonElement).disabled).toBe(true));
 });
