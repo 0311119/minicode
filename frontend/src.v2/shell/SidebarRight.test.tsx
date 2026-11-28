@@ -2747,4 +2747,45 @@ describe("SidebarRight diagnostics", () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it("FE-CODE-PRIMARY-CHAT-RIGHT-PANE: returns from Code mode tool tabs to right primary chat while preserving right sidebar width and tool state", async () => {
+    resetSidebarState();
+    useAppStore.setState({
+      isConnected: true,
+      appMode: "code",
+      workbenchLayout: "tabs",
+      conversationId: "conv-code-sidebar",
+      workingDirectory: "/workspace/code-sidebar",
+      draft: "Keep coding draft across tool tabs",
+      rightPanelOpen: true,
+      rightPanelExpanded: false,
+      rightStackTab: "diff",
+      rightSidebarWidth: 460,
+      panelSlots: [
+        { id: "main-chat", kind: "chat", label: "Chat", focused: false, size: 1 },
+        { id: "main-editor", kind: "editor", label: "app.ts", focused: true, size: 1.4 },
+      ],
+    });
+
+    const view = render(<SidebarRight />);
+    try {
+      const returnBtn = screen.getByRole("button", { name: "返回主聊天" });
+      expect(returnBtn.textContent).toContain("主聊天");
+
+      act(() => useAppStore.getState().setRightStackTab("terminal"));
+      expect(await screen.findByText("Terminal panel")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "返回主聊天" }));
+      expect(useAppStore.getState()).toMatchObject({
+        rightPanelOpen: false,
+        workbenchLayout: "split",
+        rightStackTab: "terminal",
+        rightSidebarWidth: 460,
+        draft: "Keep coding draft across tool tabs",
+      });
+      expect(useAppStore.getState().panelSlots.find((s) => s.focused)?.kind).toBe("chat");
+    } finally {
+      view.unmount();
+    }
+  });
 });

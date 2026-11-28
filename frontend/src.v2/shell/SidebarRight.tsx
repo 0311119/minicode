@@ -195,6 +195,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const { t: tr } = useI18n();
   const mainConversationTitle = useAppStore((s) => s.conversations.find((item) => item.id === s.conversationId)?.title || tr("主聊天"));
   const rightStackTab = useAppStore((s) => s.rightStackTab);
+  const appMode = useAppStore((s) => s.appMode);
+  const setWorkbenchLayout = useAppStore((s) => s.setWorkbenchLayout);
   const conversationId = useAppStore((s) => s.conversationId);
   const runtimeCapabilities = useAppStore((s) => s.runtimeCapabilities);
   const inspectorFocus = useAppStore((s) => s.inspectorFocus);
@@ -845,6 +847,17 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     toggleRightPanel();
   };
 
+  const returnToCodeMainChat = () => {
+    const state = useAppStore.getState();
+    setRightPanelExpanded(false);
+    const maximized = state.panelSlots.find((slot) => slot.maximized);
+    if (maximized) state.togglePanelMaximized(maximized.id);
+    if (state.workbenchLayout !== "split") setWorkbenchLayout("split");
+    const chat = state.panelSlots.find((slot) => slot.kind === "chat");
+    if (chat) state.focusPanel(chat.id);
+    if (state.rightPanelOpen) closeRightPanel();
+  };
+
   useLayoutEffect(() => {
     if (embedded || rightPanelOpen) return;
     const active = document.activeElement;
@@ -934,8 +947,13 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const panelHeader = (
       <div className="mc-sidebar-right-header" data-collapsed={titlebar && !ownerVisible || undefined}
         style={titlebar ? { width: ownerVisible ? `calc(${sidebarWidth}px - var(--titlebar-panel-toggle-space))` : 0 } : undefined}>
-        {expanded && <button type="button" className="mc-sidebar-return-chat" aria-label={tr("返回主聊天")} title={tr("返回主聊天")}
-          onClick={() => setRightPanelExpanded(false)}><MessageCircle size={15} /><span>{mainConversationTitle}</span></button>}
+        {(expanded || (appMode === "code" && !embedded && initialTab === undefined)) && <button
+          type="button"
+          className="mc-sidebar-return-chat"
+          aria-label={tr("返回主聊天")}
+          title={tr("返回主聊天")}
+          onClick={() => (expanded ? setRightPanelExpanded(false) : returnToCodeMainChat())}
+        ><MessageCircle size={15} /><span>{expanded ? mainConversationTitle : tr("主聊天")}</span></button>}
         <PanelTabStrip key={tabScopeKey} ref={tabListRef} scope={tabScopeKey} label={tr("右侧栏面板")}
           dragging={draggingTab} reducedMotion={reducedMotion} tabs={orderedTabs.map(({ panel: t, nativeId, key }) => ({
             key, active: t.id === activeTab && (!nativeId || Boolean(nativeTabActive({ key, panel: t, nativeId, label: t.label }))),

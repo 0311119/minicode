@@ -269,7 +269,7 @@ export const ensureCodePanelSlots = (slots: PanelSlot[]): PanelSlot[] => {
     id: "main-editor",
     kind: "editor",
     label: "File",
-    size: 1,
+    size: 1.4,
     focused: false,
   };
   const next: PanelSlot[] = [...codeSlots];
@@ -280,6 +280,25 @@ export const ensureCodePanelSlots = (slots: PanelSlot[]): PanelSlot[] => {
     label: slot.kind === "chat" ? (slot.label ?? "Chat") : (slot.label ?? "File"),
     focused: focusedSlotId ? slot.id === focusedSlotId : Boolean(slot.focused),
   })));
+};
+
+export const collapseLeftSidebarForCodeEntry = (
+  state: Pick<AppStore, "appMode" | "leftSidebarWidth" | "leftSidebarExpandedWidth" | "compactPanel">,
+): Partial<Pick<AppStore, "leftSidebarWidth" | "leftSidebarExpandedWidth" | "codeModeAutoCollapsedLeftSidebar" | "compactPanel">> => {
+  if (state.appMode === "code") return {};
+  const compactPatch: Pick<Partial<AppStore>, "compactPanel"> = state.compactPanel === "left" ? { compactPanel: null } : {};
+  if (state.leftSidebarWidth > 0) {
+    return {
+      leftSidebarWidth: 0,
+      leftSidebarExpandedWidth: state.leftSidebarWidth,
+      codeModeAutoCollapsedLeftSidebar: true,
+      ...compactPatch,
+    };
+  }
+  return {
+    codeModeAutoCollapsedLeftSidebar: false,
+    ...compactPatch,
+  };
 };
 
 export const persistPanelSlots = (slots: PanelSlot[]) => {

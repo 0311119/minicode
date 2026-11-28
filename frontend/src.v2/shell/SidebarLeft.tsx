@@ -173,9 +173,22 @@ export const SidebarLeft = ({
         onClose={() => setProfileMenu(null)}
       />}
       </div>
-      {isOpen && !skillsMarketplaceOpen && modeMenu && <SidebarModeMenu position={modeMenu} mode={appMode === "code" ? "code" : "cowork"} onClose={() => setModeMenu(null)} onRestoreFocus={() => modeTrigger.current!.focus()} onSelect={mode => navigate(() => {
-        leaveMarketplace(); const state = useAppStore.getState(); state.setAppMode(mode);
-        if (mode === "code") state.focusPanel(useAppStore.getState().panelSlots.find(slot => slot.kind === "editor")!.id);
+      {isOpen && !skillsMarketplaceOpen && modeMenu && <SidebarModeMenu position={modeMenu} mode={appMode === "code" ? "code" : "cowork"} onClose={() => setModeMenu(null)} onRestoreFocus={() => {
+        const stillOpen = embedded || useAppStore.getState().leftSidebarWidth > 0;
+        if (stillOpen) modeTrigger.current?.focus();
+        else document.querySelector<HTMLButtonElement>(".mc-header-start button")?.focus();
+      }} onSelect={mode => navigate(() => {
+        leaveMarketplace();
+        const state = useAppStore.getState();
+        const wasCode = state.appMode === "code";
+        state.setAppMode(mode);
+        if (mode === "code") {
+          const nextState = useAppStore.getState();
+          if (!wasCode || !nextState.panelSlots.some((slot) => slot.maximized)) {
+            const editor = nextState.panelSlots.find((slot) => slot.kind === "editor");
+            if (editor) nextState.focusPanel(editor.id);
+          }
+        }
       })} />}
       {!embedded && <LeftSidebarResizeHandle {...resizeHandleProps} insetIndicator={withGlobalRail && !skillsMarketplaceOpen} />}
 

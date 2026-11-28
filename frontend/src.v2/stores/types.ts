@@ -491,6 +491,7 @@ export interface UISlice {
   shortcutBindings: ShortcutBindings;
   shortcutKeymap: ShortcutKeymap;
   appMode: AppMode;
+  codeModeAutoCollapsedLeftSidebar: boolean;
   workbenchLayout: "tabs" | "split";
   rightStackTab: RightStackTab;
   rightStackTabLocked: boolean;

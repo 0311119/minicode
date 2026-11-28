@@ -12,6 +12,7 @@ import {
   RIGHT_SIDEBAR_DEFAULT_WIDTH,
   writeLS,
   readLS,
+  collapseLeftSidebarForCodeEntry,
   normalizePanelSlots,
   defaultPanelSlots,
   persistPanelSlots,
@@ -174,7 +175,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
           if (v > 0) writeLS(LS.layout.leftExpandedWidth, String(v));
         }
       }
-      set({ leftSidebarWidth, ...((persist || preserveCollapsed) && v > 0 ? { leftSidebarExpandedWidth: v } : {}) });
+      set({ leftSidebarWidth, codeModeAutoCollapsedLeftSidebar: false, ...((persist || preserveCollapsed) && v > 0 ? { leftSidebarExpandedWidth: v } : {}) });
     },
     setRightSidebarWidth: (w, options) => {
       const mainContentWidth = options?.mainContentWidth ?? window.innerWidth - get().leftSidebarWidth;
@@ -231,9 +232,10 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
           ? state.panelSlots.map((slot) => ({ ...slot, maximized: false }))
           : state.panelSlots;
         if (panelSlots !== state.panelSlots) persistPanelSlots(panelSlots);
+        const enteringCode = t !== "terminal" && state.appMode === "chat";
         return {
           activeBottomTab: t, dockCollapsed: false, rightPanelExpanded: false, panelSlots,
-          appMode: t !== "terminal" && state.appMode === "chat" ? "code" : state.appMode,
+          ...(enteringCode ? { appMode: "code" as const, ...collapseLeftSidebarForCodeEntry(state) } : {}),
         };
       });
     },
@@ -372,7 +374,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
         // The visible neighbour may not be the next slot: hidden file slots sit
         // between them in the full list.
         const neighborIndex = neighborId ? s.panelSlots.findIndex((p) => p.id === neighborId) : index + 1;
-        if (index < 0 || neighborIndex <= index || neighborIndex >= s.panelSlots.length) return s;
+        if (index < 0 || neighborIndex < 0 || neighborIndex === index || neighborIndex >= s.panelSlots.length) return s;
         const next = s.panelSlots.slice();
         const current = next[index];
         const neighbor = next[neighborIndex];
@@ -409,6 +411,7 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       set({
         panelSlots: next,
         leftSidebarWidth: LEFT_SIDEBAR_DEFAULT_WIDTH,
+        codeModeAutoCollapsedLeftSidebar: false,
         rightSidebarWidth: RIGHT_SIDEBAR_DEFAULT_WIDTH,
         rightSidebarWidthRatio: null,
         rightPanelOpen: false,
@@ -601,12 +604,13 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
           ? baseSlots.map((p) => p.kind === "editor" ? { ...p, label: editorLabel } : p)
           : [
               ...baseSlots,
-              { id: `editor-${Date.now().toString(36)}`, kind: "editor" as const, label: editorLabel, size: 1 },
+              { id: `editor-${Date.now().toString(36)}`, kind: "editor" as const, label: editorLabel, size: 1.4 },
             ];
         const normalizedSlots = normalizePanelSlots(nextSlots.map((p) => ({ ...p, focused: p.kind === "editor", maximized: false })));
         persistPanelSlots(normalizedSlots);
         return {
           panelSlots: normalizedSlots,
+          ...collapseLeftSidebarForCodeEntry(s),
           editorOpenRequests: [
             ...s.editorOpenRequests,
             {

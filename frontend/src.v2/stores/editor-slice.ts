@@ -5,6 +5,7 @@ import {
   editorPathComparisonKey,
   editorWorkspaceKey,
   cacheEditorStateForWorkspace,
+  collapseLeftSidebarForCodeEntry,
   editorStateForWorkspace,
   ensureCodePanelSlots,
   normalizeEditorPath,
@@ -30,12 +31,13 @@ const panelSlotsAfterClosingLastEditor = (state: AppStore) => {
   if (state.appMode !== "code") {
     return normalizePanelSlots(state.panelSlots.filter((slot) => slot.kind !== "editor"));
   }
+  const hasEditor = state.panelSlots.some((slot) => slot.kind === "editor");
+  const base = hasEditor ? state.panelSlots : ensureCodePanelSlots(state.panelSlots);
   return normalizePanelSlots(
-    ensureCodePanelSlots(state.panelSlots).map((slot) => ({
+    base.map((slot) => ({
       ...slot,
       label: slot.kind === "editor" ? "File" : slot.label,
-      focused: slot.kind === "chat",
-      maximized: false,
+      focused: slot.kind === "editor",
     })),
   );
 };
@@ -87,6 +89,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
       return {
         appMode: "code",
         panelSlots,
+        ...collapseLeftSidebarForCodeEntry(state),
         editorExplorerOpen: true,
         workspaceSearchOpen: true,
         workspaceSearchTarget: null,
@@ -209,7 +212,6 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         persistPanelSlots(panelSlots);
         return {
           editorTabs: next,
-          appMode: s.appMode === "code" ? "cowork" : s.appMode,
           activeTabPath,
           activeEditorPath,
           editorOpenRequests,
@@ -239,7 +241,6 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         persistPanelSlots(panelSlots);
         return {
           editorTabs: [],
-          appMode: s.appMode === "code" ? "cowork" : s.appMode,
           activeTabPath: null,
           activeEditorPath: null,
           editorOpenRequests: [],

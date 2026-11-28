@@ -260,17 +260,19 @@ describe("editor workspace isolation", () => {
     expect(useAppStore.getState().editorTabs[0]?.externalChanged).toBe(true);
   });
 
-  it("returns the main canvas to chat after closing the last editor tab", () => {
+  it("FE-CODE-LAST-FILE-EXITS-WORKSPACE: stays in empty Code mode with retained workspace panels when closing last or all tabs", () => {
     useAppStore.setState({
       appMode: "code",
+      conversationId: "conv-code-keep",
+      draft: "Keep coding draft",
       editorTabs: [
         { id: "editor-fixture-8", path: "README.md", content: "", original: "", loading: false, error: null },
       ],
       activeTabPath: "README.md",
       activeEditorPath: "README.md",
       panelSlots: [
-        { id: "main-chat", kind: "chat", label: "Chat", focused: false },
-        { id: "editor-readme", kind: "editor", label: "README.md", focused: true },
+        { id: "main-chat", kind: "chat", label: "Chat", focused: false, size: 0.85 },
+        { id: "editor-readme", kind: "editor", label: "README.md", focused: true, size: 1.55 },
       ],
     });
 
@@ -278,13 +280,84 @@ describe("editor workspace isolation", () => {
 
     const state = useAppStore.getState();
     expect(state.editorTabs).toEqual([]);
-    expect(state.appMode).toBe("cowork");
+    expect(state.appMode).toBe("code");
     expect(state.activeTabPath).toBeNull();
     expect(state.activeEditorPath).toBeNull();
+    expect(state.conversationId).toBe("conv-code-keep");
+    expect(state.draft).toBe("Keep coding draft");
     expect(state.panelSlots).toEqual([
-      expect.objectContaining({ id: "main-chat", kind: "chat", focused: true }),
-      expect.objectContaining({ kind: "editor", label: "File", focused: false }),
+      expect.objectContaining({ id: "main-chat", kind: "chat", focused: false, size: 0.85 }),
+      expect.objectContaining({ id: "editor-readme", kind: "editor", label: "File", focused: true, size: 1.55 }),
     ]);
+
+    useAppStore.getState().openEditorTab("a.ts");
+    useAppStore.getState().openEditorTab("b.ts");
+    useAppStore.getState().closeAllEditorTabs();
+    const cleared = useAppStore.getState();
+    expect(cleared.editorTabs).toEqual([]);
+    expect(cleared.appMode).toBe("code");
+    expect(cleared.activeTabPath).toBeNull();
+    expect(cleared.panelSlots).toEqual([
+      expect.objectContaining({ id: "main-chat", kind: "chat", focused: false, size: 0.85 }),
+      expect.objectContaining({ id: "editor-readme", kind: "editor", label: "File", focused: true, size: 1.55 }),
+    ]);
+  });
+
+  it("FE-CODE-ENTER-COLLAPSE-APP-SIDEBAR: collapses app left sidebar on Code entry while keeping expanded width and editor explorer", () => {
+    useAppStore.setState({
+      appMode: "cowork",
+      leftSidebarWidth: 412,
+      leftSidebarExpandedWidth: 412,
+      codeModeAutoCollapsedLeftSidebar: false,
+      editorExplorerOpen: true,
+      workbenchLayout: "split",
+      draft: "Unsent code entry draft",
+      editorTabs: [{ id: "keep-file", path: "src/app.ts", content: "unsaved", original: "disk", loading: false }],
+      activeTabPath: "src/app.ts",
+    });
+
+    useAppStore.getState().setAppMode("code");
+    expect(useAppStore.getState()).toMatchObject({
+      appMode: "code",
+      leftSidebarWidth: 0,
+      leftSidebarExpandedWidth: 412,
+      codeModeAutoCollapsedLeftSidebar: true,
+      editorExplorerOpen: true,
+      draft: "Unsent code entry draft",
+    });
+
+    // Returning directly to cowork automatically restores the prior expanded width.
+    useAppStore.getState().setAppMode("cowork");
+    expect(useAppStore.getState()).toMatchObject({
+      appMode: "cowork",
+      leftSidebarWidth: 412,
+      leftSidebarExpandedWidth: 412,
+      codeModeAutoCollapsedLeftSidebar: false,
+      editorTabs: [expect.objectContaining({ path: "src/app.ts", content: "unsaved" })],
+    });
+
+    // Manual expand in Code mode is preserved across repeat Code selections and cowork return.
+    useAppStore.getState().setAppMode("code");
+    useAppStore.getState().toggleLeftSidebar();
+    expect(useAppStore.getState()).toMatchObject({
+      leftSidebarWidth: 412,
+      codeModeAutoCollapsedLeftSidebar: false,
+    });
+    useAppStore.getState().setAppMode("code");
+    expect(useAppStore.getState().leftSidebarWidth).toBe(412);
+    useAppStore.getState().setLeftSidebarWidth(0);
+    useAppStore.getState().setAppMode("cowork");
+    expect(useAppStore.getState().leftSidebarWidth).toBe(0);
+
+    // Opening a file from cowork also auto-collapses the app left sidebar.
+    useAppStore.setState({ appMode: "cowork", leftSidebarWidth: 380, leftSidebarExpandedWidth: 380 });
+    useAppStore.getState().openEditorFile("src/opened.ts");
+    expect(useAppStore.getState()).toMatchObject({
+      appMode: "code",
+      leftSidebarWidth: 0,
+      leftSidebarExpandedWidth: 380,
+      codeModeAutoCollapsedLeftSidebar: true,
+    });
   });
 
   it("persists clamped right sidebar width for side panel resizing", () => {

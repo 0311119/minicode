@@ -113,7 +113,15 @@ const ChatModeShell = () => (
   </div>
 );
 
-const WorkbenchModeShell = ({ mode, titlebarActions }: { mode: "cowork" | "code"; titlebarActions?: HTMLDivElement | null }) => {
+const WorkbenchModeShell = ({
+  mode,
+  titlebarActions,
+  rightSidebarInline = false,
+}: {
+  mode: "cowork" | "code";
+  titlebarActions?: HTMLDivElement | null;
+  rightSidebarInline?: boolean;
+}) => {
   const ensureCodeLayout = useAppStore((s) => s.ensureCodeLayout);
   const workbenchLayout = useAppStore((s) => s.workbenchLayout);
   useEffect(() => {
@@ -125,7 +133,12 @@ const WorkbenchModeShell = ({ mode, titlebarActions }: { mode: "cowork" | "code"
         className="flex-1 flex overflow-hidden min-h-0"
         style={{ flex: 1, display: "flex", overflow: "hidden", minWidth: 0, minHeight: 0 }}
       >
-        <MainSlots mode={mode === "cowork" ? "tabs" : workbenchLayout} forceChat={mode === "cowork"} titlebarActions={titlebarActions} />
+        <MainSlots
+          mode={mode === "cowork" ? "tabs" : workbenchLayout}
+          forceChat={mode === "cowork"}
+          titlebarActions={titlebarActions}
+          rightSidebarInline={rightSidebarInline}
+        />
       </div>
     </>
   );
@@ -235,6 +248,8 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const setRightPanelExpanded = useAppStore((s) => s.setRightPanelExpanded);
   const editorOpenRequestId = useAppStore((s) => s.activeEditorOpenRequestId);
   const rightStackTab = useAppStore((s) => s.rightStackTab);
+  const workbenchLayout = useAppStore((s) => s.workbenchLayout);
+  const setWorkbenchLayout = useAppStore((s) => s.setWorkbenchLayout);
   const toggleLeftSidebar = useAppStore((s) => s.toggleLeftSidebar);
   const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
   const nativeTitlebar = isMacDesktop();
@@ -256,6 +271,8 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const leftPanelAvailable = skillsMarketplaceOpen || appMode === "cowork" || (appMode === "code" && !codePanelMaximized);
   const rightPanelAvailable = !automationsOpen && !projectsOpen && !skillsMarketplaceOpen && (rightPanelExpanded || sideChatOpen || appMode !== "code" || !codePanelMaximized);
   const expandedRight = rightPanelExpanded && rightPanelOpen && rightPanelAvailable;
+  const rightSidebarInline = !compact && !expandedRight && rightPanelOpen && rightPanelAvailable;
+  const codePrimaryChatOpen = !compact && appMode === "code" && !rightPanelOpen && !codePanelMaximized && workbenchLayout === "split";
   const bottomVisible = !automationsOpen && !codePanelMaximized && !settingsOpen && !projectsOpen && !skillsMarketplaceOpen && !expandedRight;
   const showConversationTitle = !automationsOpen && !settingsOpen && !projectsOpen && !skillsMarketplaceOpen && appMode !== "chat";
   const compactPageGutter = !settingsOpen && !compact && leftPanelAvailable && !automationsOpen && !projectsOpen && leftSidebarWidth > 0;
@@ -316,6 +333,26 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
 
   const toggleWorkbenchRightPanel = () => {
     if (expandedRight) { toggleRightPanel(); return; }
+    if (appMode === "code") {
+      if (compact) {
+        if (compactPanel !== "right" && !rightPanelOpen) toggleRightPanel();
+        setCompactPanel(compactPanel === "right" ? null : "right");
+        return;
+      }
+      if (rightPanelOpen) {
+        toggleRightPanel();
+        return;
+      }
+      if (workbenchLayout === "split") {
+        setWorkbenchLayout("tabs");
+      } else {
+        if (activeCodeSlot?.maximized) {
+          useAppStore.getState().togglePanelMaximized(activeCodeSlot.id);
+        }
+        setWorkbenchLayout("split");
+      }
+      return;
+    }
     if (nativeTitlebar && !rightPanelOpen && rightStackTab === "tasks") {
       openNewBrowserTab();
       return;
@@ -357,7 +394,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
         leftPanelOpen={leftPanelIsOpen}
         rightPanelControls={compact && !expandedRight ? "right-panel-drawer" : nativeTitlebar ? "workbench-right-sidebar" : undefined}
         rightPanelAvailable={!settingsOpen && rightPanelAvailable}
-        rightPanelOpen={expandedRight || (compact ? compactPanel === "right" : rightPanelOpen)}
+        rightPanelOpen={expandedRight || (compact ? compactPanel === "right" : rightPanelOpen || codePrimaryChatOpen)}
         onToggleLeftPanel={toggleLeftPanel}
         onToggleRightPanel={toggleWorkbenchRightPanel}
       />
@@ -375,6 +412,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
               <PanelVisibilityContext.Provider value={!settingsOpen && !automationsOpen && !skillsMarketplaceOpen && !projectsOpen}>
                 <div className="workbench-content" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
                   {appMode === "chat" ? <ChatModeShell /> : <WorkbenchModeShell mode={appMode === "code" ? "code" : "cowork"}
+                    rightSidebarInline={rightSidebarInline}
                     titlebarActions={nativeTitlebar ? showConversationTitle ? titlebarActions : null : undefined} />}
                 </div>
               </PanelVisibilityContext.Provider>

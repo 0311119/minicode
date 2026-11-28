@@ -150,6 +150,11 @@ html[data-theme="dark"] #root {
   background: var(--surface-base);
 }
 
+.mc-workbench-toolbar[data-code-workspace="true"] {
+  height: 36px;
+  min-height: 36px;
+}
+
 .mc-workbench-toolbar[data-home="true"] {
   position: absolute;
   inset: 0 0 auto auto;
@@ -300,7 +305,7 @@ html[data-theme="dark"] #root {
   min-width: 0;
 }
 .mc-header-right-tabs:empty { display: none; }
-.mc-header-chat-actions > .mc-icon-button,
+.mc-header-chat-actions .mc-icon-button,
 .mc-header-end > .mc-header-right-toggle { --mc-icon-button-size: 28px; --mc-icon-size: 16px; }
 .mc-header-project-accessible, .mc-connected-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .mc-sidebar-heading { display: flex; align-items: center; gap: 4px; height: var(--sidebar-navigation-header-height); min-height: var(--sidebar-navigation-header-height); padding-inline: 8px; }
@@ -1150,6 +1155,53 @@ html[data-theme="light"] .workbench-home {
   gap: 2px;
 }
 .mc-workbench-layout-actions button[aria-pressed="true"] {
+  color: var(--text-primary);
+  background: var(--surface-hover);
+}
+.mc-code-chat-header {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 32px;
+  min-height: 32px;
+  gap: 6px;
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-base);
+}
+.mc-code-chat-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--fw-semibold);
+}
+.mc-code-chat-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mc-code-chat-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-inline-start: auto;
+  flex-shrink: 0;
+}
+.mc-code-chat-actions .mc-icon-button {
+  --mc-icon-button-size: 24px;
+  --mc-icon-size: 14px;
+}
+.mc-code-chat-tool-return {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+.mc-code-chat-tool-return:hover {
   color: var(--text-primary);
   background: var(--surface-hover);
 }

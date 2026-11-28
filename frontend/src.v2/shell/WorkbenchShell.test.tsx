@@ -2,6 +2,7 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { __resetOpenWebInBrowserForTests, subscribeBrowserRequests } from "../chat/openWebInBrowser";
 
 vi.hoisted(() => {
   Object.defineProperty(globalThis, "matchMedia", {
@@ -107,6 +108,8 @@ describe("WorkbenchShell narrow navigation", () => {
 
   afterEach(() => {
     cleanup();
+    __resetOpenWebInBrowserForTests();
+    delete window.__MINICODE_RUNTIME__;
     vi.unstubAllGlobals();
   });
 
@@ -689,6 +692,94 @@ describe("WorkbenchShell narrow navigation", () => {
     expect(workspace().getAttribute("data-app-shell-compact-page-gutter")).toBeNull();
     act(() => useAppStore.setState({ projectsOpen: false }));
     expect(workspace().getAttribute("data-app-shell-compact-page-gutter")).toBe("true");
+  });
+
+  it("FE-CODE-ENTER-COLLAPSE-APP-SIDEBAR: collapses the app left sidebar when entering Code via mode menu, preserves expanded width, and restores cleanly", () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    useAppStore.setState({
+      appMode: "cowork",
+      leftSidebarWidth: 412,
+      leftSidebarExpandedWidth: 412,
+      codeModeAutoCollapsedLeftSidebar: false,
+      editorExplorerOpen: true,
+      draft: "Keep code sidebar draft",
+    });
+    render(<WorkbenchShell />);
+    const sidebar = leftSidebar()!;
+    expect(sidebar.style.width).toBe("calc(412px - var(--desktop-rail-width))");
+
+    chooseMode("代码");
+    expect(useAppStore.getState()).toMatchObject({
+      appMode: "code",
+      leftSidebarWidth: 0,
+      leftSidebarExpandedWidth: 412,
+      codeModeAutoCollapsedLeftSidebar: true,
+      editorExplorerOpen: true,
+      draft: "Keep code sidebar draft",
+    });
+    expect(sidebar.style.width).toBe("0px");
+    expect(sidebar.getAttribute("aria-hidden")).toBe("true");
+
+    // Manual reopen restores the exact prior non-default width.
+    fireEvent.click(screen.getByRole("button", { name: "打开左侧栏" }));
+    expect(useAppStore.getState().leftSidebarWidth).toBe(412);
+    expect(sidebar.style.width).toBe("calc(412px - var(--desktop-rail-width))");
+
+    // Repeat selecting Code does not re-collapse user's manually expanded sidebar.
+    chooseMode("代码");
+    expect(useAppStore.getState().leftSidebarWidth).toBe(412);
+
+    // Direct cowork -> code -> cowork round-trip auto-restores expanded width.
+    chooseMode("协作");
+    chooseMode("代码");
+    expect(useAppStore.getState().leftSidebarWidth).toBe(0);
+    chooseMode("协作");
+    expect(useAppStore.getState().leftSidebarWidth).toBe(412);
+    expect(useAppStore.getState().draft).toBe("Keep code sidebar draft");
+  });
+
+  it("FE-CODE-PRIMARY-CHAT-RIGHT-PANE: native titlebar right toggle in Code mode controls right primary chat without opening a blank browser tab", () => {
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    nativeDesktop = {
+      platformInfo: { platform: "darwin" },
+      windowControls: {
+        minimize: vi.fn(),
+        maximize: vi.fn(),
+        close: vi.fn(),
+        getState: vi.fn(async () => ({ isMaximized: false })),
+        onStateChanged: vi.fn(() => () => {}),
+      },
+    };
+    window.__MINICODE_RUNTIME__ = { runtimeToken: "test-token", desktop: nativeDesktop } as never;
+    const onBrowserRequest = vi.fn();
+    subscribeBrowserRequests(onBrowserRequest);
+
+    useAppStore.setState({
+      appMode: "code",
+      workbenchLayout: "tabs",
+      rightPanelOpen: false,
+      rightPanelExpanded: false,
+      rightStackTab: "tasks",
+      panelSlots: [
+        { id: "main-chat", kind: "chat", label: "Chat", focused: false },
+        { id: "main-editor", kind: "editor", label: "File", focused: true },
+      ],
+    });
+    render(<WorkbenchShell />);
+
+    const openBtn = screen.getByRole("button", { name: "打开右侧栏" });
+    fireEvent.click(openBtn);
+    expect(onBrowserRequest).not.toHaveBeenCalled();
+    expect(useAppStore.getState()).toMatchObject({
+      workbenchLayout: "split",
+      rightStackTab: "tasks",
+      rightPanelOpen: false,
+    });
+
+    const closeBtn = screen.getByRole("button", { name: "关闭右侧栏" });
+    fireEvent.click(closeBtn);
+    expect(onBrowserRequest).not.toHaveBeenCalled();
+    expect(useAppStore.getState().workbenchLayout).toBe("tabs");
   });
 
 });

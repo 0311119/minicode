@@ -42,6 +42,7 @@ import {
   applyTextScale,
   applyCodeTextScale,
   applyReducedMotion,
+  collapseLeftSidebarForCodeEntry,
   ensureCodePanelSlots,
   normalizePanelSlots,
   persistPanelSlots,
@@ -349,7 +350,8 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   shortcutKeymap,
   shortcutBindings: resolveShortcutKeymap(shortcutKeymap),
   appMode: "cowork" as const,
-  workbenchLayout: readLS(LS.layout.workbench) === "split" ? "split" : "tabs",
+  codeModeAutoCollapsedLeftSidebar: false,
+  workbenchLayout: readLS(LS.layout.workbench) === "tabs" ? "tabs" : "split",
   rightStackTab: "tasks" as const,
   rightStackTabLocked: false,
   focusedSubagentId: null,
@@ -556,13 +558,28 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
     set((s) => {
       if (m !== "code") {
         if (s.appMode === m) return s;
-        return { appMode: m };
+        const restoreSidebar =
+          s.appMode === "code"
+          && m === "cowork"
+          && s.codeModeAutoCollapsedLeftSidebar
+          && s.leftSidebarWidth === 0
+            ? { leftSidebarWidth: s.leftSidebarExpandedWidth }
+            : {};
+        return { appMode: m, codeModeAutoCollapsedLeftSidebar: false, ...restoreSidebar };
       }
-      const panelSlots = ensureCodePanelSlots(s.panelSlots);
+      const alreadyHasCodeSlots = s.appMode === "code"
+        && s.panelSlots.some((slot) => slot.kind === "chat")
+        && s.panelSlots.some((slot) => slot.kind === "editor");
+      const panelSlots = alreadyHasCodeSlots ? s.panelSlots : ensureCodePanelSlots(s.panelSlots);
       const layoutChanged = !panelSlotsEqual(s.panelSlots, panelSlots);
-      if (!layoutChanged && s.appMode === m) return s;
+      const sidebarPatch = s.appMode !== "code" ? collapseLeftSidebarForCodeEntry(s) : {};
+      if (!layoutChanged && s.appMode === m && Object.keys(sidebarPatch).length === 0) return s;
       if (layoutChanged) persistPanelSlots(panelSlots);
-      return layoutChanged ? { appMode: m, panelSlots } : { appMode: m };
+      return {
+        appMode: m,
+        ...(layoutChanged ? { panelSlots } : {}),
+        ...sidebarPatch,
+      };
     }),
   setWorkbenchLayout: (layout) => {
     writeLS(LS.layout.workbench, layout);
@@ -1129,6 +1146,7 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
       return {
         appMode: "code",
         panelSlots,
+        ...collapseLeftSidebarForCodeEntry(s),
         editorExplorerOpen: true,
         workspaceSearchOpen: false,
         rightPanelExpanded: false,

@@ -3059,4 +3059,71 @@ describe("EditorPanel", () => {
       useAppStore.setState({ conversations: [] });
     }
   });
+
+  it("FE-CODE-LAST-FILE-EXITS-WORKSPACE: stays in empty Code mode with retained file tree and chat draft when closing last or dirty-cancelled tabs", async () => {
+    vi.mocked(listWorkspaceTree).mockResolvedValue({
+      entries: [{ name: "single.py", path: "single.py", kind: "file" }],
+    } as never);
+    vi.mocked(readWorkspaceFile).mockResolvedValue({ path: "single.py", content: "print(1)", content_hash: "h1" });
+
+    useAppStore.setState({
+      appMode: "code",
+      workbenchLayout: "split",
+      conversationId: "code-keep-ui",
+      draft: "Keep code workspace UI draft",
+      editorExplorerOpen: true,
+      panelSlots: [
+        { id: "main-chat", kind: "chat", label: "Chat", focused: false, size: 1 },
+        { id: "main-editor", kind: "editor", label: "single.py", focused: true, size: 1.4 },
+      ],
+      editorTabs: [{ id: "tab-single", path: "single.py", content: "print(1)", original: "print(1)", contentHash: "h1", loading: false }],
+      activeTabPath: "single.py",
+      activeEditorPath: "single.py",
+    });
+
+    render(<EditorPanel />);
+    const closeBtn = await screen.findByRole("button", { name: "关闭 single.py" });
+    fireEvent.click(closeBtn);
+
+    expect(useAppStore.getState()).toMatchObject({
+      appMode: "code",
+      editorTabs: [],
+      activeTabPath: null,
+      activeEditorPath: null,
+      editorExplorerOpen: true,
+      conversationId: "code-keep-ui",
+      draft: "Keep code workspace UI draft",
+    });
+    expect(screen.getAllByText("未打开文件").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/从项目文件中选择文件/)).toBeTruthy();
+    expect(document.querySelector<HTMLElement>(".mc-editor-explorer")!.style.display).toBe("flex");
+
+    // Cancelling close on a dirty file keeps both the tab and Code mode intact.
+    editorMocks.showConfirm.mockResolvedValueOnce(false);
+    act(() => {
+      useAppStore.getState().openEditorTab("dirty.py");
+      useAppStore.getState().markTabLoaded("dirty.py", "clean", null, "h2");
+      useAppStore.getState().updateTabContent("dirty.py", "edited");
+    });
+    const dirtyCloseBtn = await screen.findByRole("button", { name: "关闭 dirty.py" });
+    await act(async () => { fireEvent.click(dirtyCloseBtn); });
+    expect(useAppStore.getState()).toMatchObject({
+      appMode: "code",
+      activeTabPath: "dirty.py",
+    });
+    expect(useAppStore.getState().editorTabs).toHaveLength(1);
+
+    // Context-menu "关闭所有标签页" clears tabs cleanly while staying in Code mode.
+    const dirtyTab = screen.getByRole("tab", { name: "dirty.py" });
+    fireEvent.contextMenu(dirtyTab, { clientX: 50, clientY: 50 });
+    editorMocks.showConfirm.mockResolvedValueOnce(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("menuitem", { name: "关闭所有标签页" }));
+    });
+    expect(useAppStore.getState()).toMatchObject({
+      appMode: "code",
+      editorTabs: [],
+      activeTabPath: null,
+    });
+  });
 });

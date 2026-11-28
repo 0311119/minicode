@@ -259,8 +259,12 @@ describe("MainSlots", () => {
 
     render(<MainSlots />);
 
-    expect(await screen.findByText("Editor pane")).toBeTruthy();
-    expect(screen.getByText("Chat pane")).toBeTruthy();
+    const editorPane = await screen.findByText("Editor pane");
+    const chatPane = screen.getByText("Chat pane");
+    expect(editorPane).toBeTruthy();
+    expect(chatPane).toBeTruthy();
+    expect(editorPane.closest<HTMLElement>('[data-panel-slot-kind="editor"]')!.style.order).toBe("0");
+    expect(chatPane.closest<HTMLElement>('[data-panel-slot-kind="chat"]')!.style.order).toBe("1");
     expect(screen.getByRole("separator", { name: "调整主面板宽度" })).toBeTruthy();
     expect(screen.queryByRole("tab", { name: "对话" })).toBeNull();
     expect(screen.queryByRole("tab", { name: "README.md" })).toBeNull();
@@ -268,7 +272,7 @@ describe("MainSlots", () => {
     const handle = screen.getByRole("separator", { name: "调整主面板宽度" });
     expect(handle.getAttribute("aria-valuenow")).toBe("50");
     fireEvent.keyDown(handle, { key: "ArrowRight" });
-    expect((useAppStore.getState().panelSlots[0].size ?? 0)).toBeGreaterThan(1);
+    expect((useAppStore.getState().panelSlots[1].size ?? 0)).toBeGreaterThan(1);
     fireEvent.keyDown(handle, { key: "Enter" });
     expect(useAppStore.getState().panelSlots[0].size).toBeCloseTo(useAppStore.getState().panelSlots[1].size ?? 0, 5);
   });
@@ -671,7 +675,7 @@ describe("MainSlots", () => {
     const handle = screen.getByRole("separator", { name: "调整主面板宽度" }) as HTMLDivElement;
     const beforeChat = useAppStore.getState().panelSlots.find(s => s.id === "main-chat")!.size!;
     const beforeEditor = useAppStore.getState().panelSlots.find(s => s.id === "main-editor")!.size!;
-    const initialBoundary = (beforeChat / (beforeChat + beforeEditor)) * viewportWidth;
+    const initialBoundary = (beforeEditor / (beforeChat + beforeEditor)) * viewportWidth;
 
     fireEvent.pointerDown(handle, { pointerId: 1, clientX: initialBoundary });
     expect(document.body.style.cursor).toBe("col-resize");
@@ -688,7 +692,7 @@ describe("MainSlots", () => {
 
     const afterChat = useAppStore.getState().panelSlots.find(s => s.id === "main-chat")!.size!;
     const afterEditor = useAppStore.getState().panelSlots.find(s => s.id === "main-editor")!.size!;
-    const finalBoundary = (afterChat / (afterChat + afterEditor)) * viewportWidth;
+    const finalBoundary = (afterEditor / (afterChat + afterEditor)) * viewportWidth;
     expect(finalBoundary - initialBoundary).toBeCloseTo(dragDelta, 2);
     expect(afterChat + afterEditor).toBeCloseTo(beforeChat + beforeEditor, 5);
     expect(useAppStore.getState().editorTabs[0].content).toBe("Unsaved code");
@@ -704,7 +708,7 @@ describe("MainSlots", () => {
     expect(document.body.style.userSelect).toBe("");
     const clampedChat = useAppStore.getState().panelSlots.find(s => s.id === "main-chat")!.size!;
     const clampedEditor = useAppStore.getState().panelSlots.find(s => s.id === "main-editor")!.size!;
-    expect(clampedChat).toBeCloseTo(0.45, 5);
+    expect(clampedEditor).toBeCloseTo(0.45, 5);
     expect(clampedChat + clampedEditor).toBeCloseTo(beforeChat + beforeEditor, 5);
     rafSpy.mockRestore();
     rectSpy.mockRestore();
@@ -724,4 +728,197 @@ it("retains the separate native overflow menu when the conversation title change
     act(() => useAppStore.setState({ conversations: [{ id: "blank-title", title: "Named chat", updatedAt: "today" }] }));
     expect(screen.getAllByRole("button", { name: "聊天操作" })).toHaveLength(1);
   } finally { view.unmount(); host.remove(); }
+});
+
+it("FE-CODE-WORKSPACE-EMPTY-TOOLBAR-70: eliminates the extra 70px toolbar under native titlebar across empty, open, focused, and split Code states", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 1280, 748));
+  vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+  useAppStore.setState({
+    appMode: "code",
+    workbenchLayout: "split",
+    conversationId: "native-toolbar-conv",
+    conversations: [{ id: "native-toolbar-conv", title: "Code session", updatedAt: "today" }],
+    panelSlots: [
+      { id: "main-chat", kind: "chat", label: "Chat", focused: false, size: 1 },
+      { id: "main-editor", kind: "editor", label: "File", focused: true, size: 1.4 },
+    ],
+    editorTabs: [],
+    activeTabPath: null,
+    rightPanelOpen: false,
+    rightPanelExpanded: false,
+    diffReview: {
+      requestId: "r-preview",
+      conversationId: "native-toolbar-conv",
+      diff: "",
+      files: [],
+      status: "viewing",
+      fileDecisions: {},
+      previewReturnTarget: { conversationId: "native-toolbar-conv", tab: "preview", url: "http://127.0.0.1:4100/" },
+    },
+  });
+  const portalHost = document.createElement("div");
+  portalHost.className = "mc-header-chat-actions";
+  document.body.append(portalHost);
+  const NativeFixture = () => {
+    const layout = useAppStore((s) => s.workbenchLayout);
+    return <MainSlots mode={layout} titlebarActions={portalHost} />;
+  };
+  const view = render(<NativeFixture />);
+  try {
+    await screen.findByText("Editor pane");
+    expect(view.container.querySelector(".mc-workbench-toolbar")).toBeNull();
+    expect(portalHost.querySelector('[aria-label="切换为单页显示"]')).toBeTruthy();
+    expect(portalHost.querySelector('[aria-label="专注当前面板"]')).toBeTruthy();
+    expect(portalHost.querySelector('[aria-label="返回预览"]')).toBeTruthy();
+
+    // Open file, maximize focus, restore, and switch single/split: 70px extra toolbar never appears.
+    act(() => useAppStore.setState({
+      editorTabs: [{ id: "e1", path: "app.ts", content: "export {}", original: "export {}", loading: false }],
+      activeTabPath: "app.ts",
+    }));
+    expect(view.container.querySelector(".mc-workbench-toolbar")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "专注当前面板" }));
+    expect(view.container.querySelector(".mc-workbench-toolbar")).toBeNull();
+    expect(portalHost.querySelector('[aria-label="退出专注模式"]')).toBeTruthy();
+    expect(portalHost.querySelector('[aria-label="打开工具面板"]')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "退出专注模式" }));
+    expect(view.container.querySelector(".mc-workbench-toolbar")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "切换为单页显示" }));
+    expect(view.container.querySelector(".mc-workbench-toolbar")).toBeNull();
+    expect(useAppStore.getState().workbenchLayout).toBe("tabs");
+    fireEvent.click(screen.getByRole("button", { name: "并排显示对话与文件" }));
+    expect(view.container.querySelector(".mc-workbench-toolbar")).toBeNull();
+    expect(useAppStore.getState().workbenchLayout).toBe("split");
+  } finally {
+    view.unmount();
+    portalHost.remove();
+  }
+
+  // Non-native fallback toolbar uses compact code-workspace height flag rather than the 70px chat band.
+  const nonNative = render(<MainSlots mode="split" />);
+  try {
+    await screen.findByText("Editor pane");
+    expect(nonNative.container.querySelector(".mc-workbench-toolbar")?.getAttribute("data-code-workspace")).toBe("true");
+  } finally {
+    nonNative.unmount();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("FE-CODE-PRIMARY-CHAT-RIGHT-PANE: places main chat to the right of editor, preserves chat across right tool tabs, and supports narrow switching", async () => {
+  const resizeListeners: Array<() => void> = [];
+  let surfaceWidth = 1280;
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, surfaceWidth, 740));
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(cb: () => void) { resizeListeners.push(cb); }
+    observe() {}
+    disconnect() {}
+  });
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: 1280 });
+
+  const messages = [{ id: "m1", role: "user" as const, content: "Fix layout", timestamp: 1, artifacts: [] }];
+  useAppStore.setState({
+    appMode: "code",
+    workbenchLayout: "split",
+    conversationId: "code-main-conv",
+    conversations: [{ id: "code-main-conv", title: "Coding Thread", updatedAt: "today" }],
+    messages,
+    draft: "Retain coding prompt draft",
+    rightPanelOpen: false,
+    rightPanelExpanded: false,
+    rightStackTab: "tasks",
+    panelSlots: [
+      { id: "main-chat", kind: "chat", label: "Chat", focused: false, size: 1 },
+      { id: "main-editor", kind: "editor", label: "app.ts", focused: true, size: 1.4 },
+    ],
+    editorTabs: [{ id: "tab-app", path: "app.ts", content: "const a = 1;", original: "const a = 1;", loading: false }],
+    activeTabPath: "app.ts",
+  });
+
+  const CodeMainFixture = () => {
+    const layout = useAppStore((s) => s.workbenchLayout);
+    const rightOpen = useAppStore((s) => s.rightPanelOpen);
+    return <MainSlots mode={layout} rightSidebarInline={rightOpen} />;
+  };
+
+  const view = render(<CodeMainFixture />);
+  try {
+    const editor = await screen.findByText("Editor pane");
+    const chat = screen.getByTestId("chat-owner-fixture");
+    const editorFrame = editor.closest<HTMLElement>('[data-panel-slot-kind="editor"]')!;
+    const chatFrame = chat.closest<HTMLElement>('[data-panel-slot-kind="chat"]')!;
+
+    // Editor on left (order 0), primary coding chat on right (order 1) with shared owner & draft.
+    expect(editorFrame.style.display).toBe("flex");
+    expect(editorFrame.style.order).toBe("0");
+    expect(chatFrame.style.display).toBe("flex");
+    expect(chatFrame.style.order).toBe("1");
+    expect(chat.getAttribute("data-conversation-owner")).toBe("code-main-conv");
+    expect(chatFrame.querySelector(".mc-code-chat-header")?.textContent).toContain("主聊天");
+
+    // Expand and restore primary chat without unmounting ChatPane.
+    fireEvent.click(screen.getByRole("button", { name: "扩大到主工作区" }));
+    expect(editorFrame.style.display).toBe("none");
+    expect(chatFrame.style.display).toBe("flex");
+    expect(screen.getByTestId("chat-owner-fixture")).toBe(chat);
+
+    fireEvent.click(screen.getByRole("button", { name: "还原到侧栏" }));
+    expect(editorFrame.style.display).toBe("flex");
+    expect(chatFrame.style.display).toBe("flex");
+
+    // Close and reopen primary chat via code chat header + layout button.
+    fireEvent.click(screen.getByRole("button", { name: "关闭主聊天" }));
+    expect(useAppStore.getState().workbenchLayout).toBe("tabs");
+    expect(chatFrame.style.display).toBe("none");
+    fireEvent.click(screen.getByRole("button", { name: "并排显示对话与文件" }));
+    expect(useAppStore.getState().workbenchLayout).toBe("split");
+    expect(chatFrame.style.display).toBe("flex");
+    expect(screen.getByTestId("chat-owner-fixture")).toBe(chat);
+
+    // Switching to right-side tool panel (diff) yields right space while retaining mounted chat,
+    // and closing tool panel restores right primary chat with quick-return badge.
+    act(() => useAppStore.getState().setRightStackTab("diff"));
+    expect(editorFrame.style.display).toBe("flex");
+    expect(chatFrame.style.display).toBe("none");
+    expect(chat.isConnected).toBe(true);
+
+    act(() => useAppStore.getState().toggleRightPanel());
+    expect(chatFrame.style.display).toBe("flex");
+    expect(chatFrame.style.order).toBe("1");
+    expect(screen.getByRole("button", { name: "变更" })).toBeTruthy();
+
+    // Below 900px compact breakpoint, user can explicitly toggle between editor and main chat.
+    act(() => {
+      surfaceWidth = 760;
+      resizeListeners.forEach((cb) => cb());
+    });
+    expect(editorFrame.style.display).toBe("flex");
+    expect(chatFrame.style.display).toBe("none");
+    fireEvent.click(screen.getByRole("button", { name: "切换到主聊天" }));
+    expect(chatFrame.style.display).toBe("flex");
+    expect(editorFrame.style.display).toBe("none");
+    expect(useAppStore.getState().workbenchLayout).toBe("split");
+
+    fireEvent.click(screen.getByRole("button", { name: "切换到编辑器" }));
+    expect(editorFrame.style.display).toBe("flex");
+    expect(chatFrame.style.display).toBe("none");
+
+    act(() => {
+      surfaceWidth = 1280;
+      resizeListeners.forEach((cb) => cb());
+    });
+    expect(editorFrame.style.display).toBe("flex");
+    expect(chatFrame.style.display).toBe("flex");
+    expect(screen.getByTestId("chat-owner-fixture")).toBe(chat);
+    expect(useAppStore.getState().draft).toBe("Retain coding prompt draft");
+  } finally {
+    view.unmount();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
 });

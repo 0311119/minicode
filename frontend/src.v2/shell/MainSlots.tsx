@@ -2,7 +2,7 @@ import { useI18n } from "../i18n";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
 import { createPortal } from "react-dom";
-import { ArrowLeft, Columns2, Folder, List, Maximize2, Minimize2, Search, SlidersHorizontal, PanelRightOpen } from "../lib/icons";
+import { ArrowLeft, Code2, Columns2, Folder, List, Maximize2, MessageCircle, Minimize2, Plus, Search, SlidersHorizontal, PanelRightOpen, X } from "../lib/icons";
 import { useAppStore } from "../stores";
 import type { PanelSlot } from "../stores/types";
 import { ChatPane } from "../chat/ChatPane";
@@ -14,6 +14,7 @@ import { ChunkErrorBoundary, SafeBoundary } from "./ChunkErrorBoundary";
 import { PanelErrorFallback } from "../components/PanelErrorFallback";
 import { ChatErrorFallback } from "../components/ChatErrorFallback";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
+import { isCompactWorkbenchViewport } from "../stores/shared-helpers";
 import { PanelVisibilityContext, usePanelVisible } from "./panelVisibility";
 
 const loadEditorPanel = () => import("../panels/EditorPanel").then((module) => ({ default: module.EditorPanel }));
@@ -30,9 +31,15 @@ interface MainSlotsProps {
   mode?: "split" | "tabs";
   forceChat?: boolean;
   titlebarActions?: HTMLDivElement | null;
+  rightSidebarInline?: boolean;
 }
 
-export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = false, titlebarActions }: MainSlotsProps) => {
+export const MainSlots = ({
+  mode = "split",
+  forceChat: requestedForceChat = false,
+  titlebarActions,
+  rightSidebarInline: rightSidebarInlineProp,
+}: MainSlotsProps) => {
   const { t: tr } = useI18n();
   const parentVisible = usePanelVisible();
   const nativeTitlebar = titlebarActions !== undefined;
@@ -58,14 +65,20 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
   const previewReturnTarget = useAppStore((s) => s.diffReview?.conversationId === s.conversationId
     && s.diffReview?.previewReturnTarget?.conversationId === s.conversationId ? s.diffReview.previewReturnTarget : undefined);
   const setRightStackTab = useAppStore((s) => s.setRightStackTab);
+  const rightStackTab = useAppStore((s) => s.rightStackTab);
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
+  const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
+  const activeEditorOpenRequestId = useAppStore((s) => s.activeEditorOpenRequestId);
   const contextCardCollapsed = useAppStore((s) => s.contextCardCollapsed);
   const contextCardPinned = useAppStore((s) => s.contextCardPinned);
   const toggleContextCard = useAppStore((s) => s.toggleContextCard);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(false);
+  const [compactCodePane, setCompactCodePane] = useState<"editor" | "chat">("editor");
   const [summaryDisplayMode, setSummaryDisplayMode] = useState(() => threadSummaryDisplayMode(window.innerWidth));
 
+  const rightSidebarInline = rightSidebarInlineProp ?? (rightPanelOpen && !floating && !isCompactWorkbenchViewport());
+  const rightToolSidebarInline = appMode === "code" && !forceChat && rightSidebarInline;
   const chatSlot = panelSlots.find((slot) => slot.kind === "chat") ?? { id: "main-chat", kind: "chat" as const, label: tr("对话") };
   const focusedSlot = panelSlots.find((slot) => slot.focused) ?? chatSlot;
   const editorSlot = panelSlots.find((slot) => slot.kind === "editor") ?? null;
@@ -77,14 +90,19 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
   const maximizedSlot = panelSlots.find((slot) => slot.maximized) ?? null;
   const effectiveMaximizedSlot = forceChat ? null : maximizedSlot;
   const tabbed = mode === "tabs";
-  const activeSlot = forceChat ? chatSlot : effectiveMaximizedSlot
-    ?? ((tabbed || compact) && auxiliarySlot ? auxiliarySlot : focusedSlot);
+  const effectiveCompactChat = compact && !effectiveMaximizedSlot && !rightToolSidebarInline && compactCodePane === "chat";
+  const activeSlot = forceChat
+    ? chatSlot
+    : effectiveMaximizedSlot
+      ?? (effectiveCompactChat
+        ? chatSlot
+        : ((tabbed || compact || rightToolSidebarInline) && auxiliarySlot ? auxiliarySlot : focusedSlot));
   const visibleSlots = useMemo(() => {
     if (forceChat) return [chatSlot];
     if (effectiveMaximizedSlot) return [effectiveMaximizedSlot];
-    if (tabbed || compact || !auxiliarySlot) return [activeSlot];
-    return [chatSlot, auxiliarySlot];
-  }, [activeSlot, chatSlot, compact, auxiliarySlot, effectiveMaximizedSlot, forceChat, tabbed]);
+    if (tabbed || compact || rightToolSidebarInline || !auxiliarySlot) return [activeSlot];
+    return [auxiliarySlot, chatSlot];
+  }, [activeSlot, auxiliarySlot, chatSlot, compact, effectiveMaximizedSlot, forceChat, rightToolSidebarInline, tabbed]);
   const editorVisited = useRef(false);
   if (visibleSlots.some((slot) => slot.kind === "editor")) editorVisited.current = true;
   const keepEditorMounted = hasOpenEditor || editorVisited.current;
@@ -95,6 +113,14 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
     return [chatSlot, ...editorSlot && keepEditorMounted ? [editorSlot] : [],
       ...allPanelSlots.filter(slot => slot.kind === "file")];
   }, [chatSlot, editorSlot, keepEditorMounted, allPanelSlots]);
+
+  useEffect(() => {
+    if (!compact || appMode !== "code") setCompactCodePane("editor");
+  }, [appMode, compact]);
+
+  useEffect(() => {
+    if (activeEditorOpenRequestId && compact) setCompactCodePane("editor");
+  }, [activeEditorOpenRequestId, compact]);
 
   useLayoutEffect(() => {
     const surface = surfaceRef.current!;
@@ -132,6 +158,93 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
     </Tip>}
   </>;
 
+  const toggleCodeSplitLayout = () => {
+    if (rightToolSidebarInline) {
+      if (effectiveMaximizedSlot) togglePanelMaximized(effectiveMaximizedSlot.id);
+      toggleRightPanel();
+      setWorkbenchLayout("split");
+      return;
+    }
+    if (effectiveMaximizedSlot) togglePanelMaximized(effectiveMaximizedSlot.id);
+    setWorkbenchLayout(tabbed || effectiveMaximizedSlot ? "split" : "tabs");
+  };
+  const toggleCompactCodePane = () => {
+    const nextPane = effectiveCompactChat ? "editor" : "chat";
+    if (effectiveMaximizedSlot) togglePanelMaximized(effectiveMaximizedSlot.id);
+    setCompactCodePane(nextPane);
+    const target = nextPane === "chat" ? chatSlot : auxiliarySlot;
+    if (target) focusPanel(target.id);
+  };
+  const layoutActions = showEditorLayout && (
+    <div className="mc-workbench-layout-actions" role="group" aria-label={tr("工作区布局")}>
+      {activeSlot.kind === "editor" && previewReturnTarget && <button
+        type="button"
+        className="btn-ghost mc-icon-button"
+        aria-label={tr("返回预览")}
+        title={previewReturnTarget.url ? tr("返回预览 · {url}", { url: previewReturnTarget.url }) : tr("返回预览")}
+        onClick={() => {
+          if (previewReturnTarget.tab === "browser" && previewReturnTarget.targetId && previewReturnTarget.url) {
+            returnToBrowserPage({ conversationId: previewReturnTarget.conversationId, targetId: previewReturnTarget.targetId, url: previewReturnTarget.url });
+          } else setRightStackTab(previewReturnTarget.tab);
+        }}
+      ><ArrowLeft size={15} /></button>}
+      {!compact ? <button
+        type="button"
+        className="btn-ghost mc-icon-button"
+        aria-label={tabbed || effectiveMaximizedSlot || rightToolSidebarInline ? tr("并排显示对话与文件") : tr("切换为单页显示")}
+        title={tabbed || effectiveMaximizedSlot || rightToolSidebarInline ? tr("并排显示对话与文件") : tr("切换为单页显示")}
+        aria-pressed={!tabbed && !effectiveMaximizedSlot && !rightToolSidebarInline}
+        onClick={toggleCodeSplitLayout}
+      ><Columns2 size={15} /></button> : !rightToolSidebarInline && <button
+        type="button"
+        className="btn-ghost mc-icon-button"
+        aria-label={effectiveCompactChat ? tr("切换到编辑器") : tr("切换到主聊天")}
+        title={effectiveCompactChat ? tr("切换到编辑器") : tr("切换到主聊天")}
+        aria-pressed={effectiveCompactChat}
+        onClick={toggleCompactCodePane}
+      >{effectiveCompactChat ? <Code2 size={15} /> : <MessageCircle size={15} />}</button>}
+      <button
+        type="button"
+        className="btn-ghost mc-icon-button"
+        aria-label={effectiveMaximizedSlot ? tr("退出专注模式") : tr("专注当前面板")}
+        title={effectiveMaximizedSlot ? tr("退出专注模式") : tr("专注当前面板")}
+        aria-pressed={Boolean(effectiveMaximizedSlot)}
+        onClick={() => togglePanelMaximized(activeSlot.id)}
+      >{effectiveMaximizedSlot ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>
+    </div>
+  );
+  const maximizedRightAction = effectiveMaximizedSlot && effectiveMaximizedSlot.kind !== "chat" && (
+    <button
+      type="button"
+      className="btn-ghost mc-icon-button"
+      aria-label={appMode === "code" ? tr("打开工具面板") : tr("新建标签页")}
+      title={appMode === "code" ? tr("打开工具面板") : tr("新建标签页")}
+      aria-controls="workbench-right-sidebar"
+      onClick={() => {
+        togglePanelMaximized(effectiveMaximizedSlot.id);
+        if (appMode === "code") setRightStackTab(rightStackTab === "tasks" ? "newtab" : rightStackTab);
+        else openNewBrowserTab();
+      }}
+    ><PanelRightOpen size={17} /></button>
+  );
+  const retainedToolLabel = rightStackTab !== "tasks" ? (
+    rightStackTab === "diff" ? tr("变更")
+      : rightStackTab === "terminal" ? tr("终端")
+        : rightStackTab === "browser" ? tr("浏览器")
+          : rightStackTab === "preview" ? tr("预览")
+            : rightStackTab === "files" ? tr("打开文件")
+              : rightStackTab === "artifacts" ? tr("产物")
+                : rightStackTab === "subagents" ? tr("子智能体")
+                  : rightStackTab === "sidechat" ? tr("侧边聊天")
+                    : rightStackTab === "goal" ? tr("编辑目标")
+                      : rightStackTab === "newtab" ? tr("新标签页")
+                        : rightStackTab === "inspector" ? tr("运行详情")
+                          : rightStackTab === "diagnostics" ? tr("运行状态")
+                            : rightStackTab.startsWith("sources:") ? tr("来源")
+                              : rightStackTab.startsWith("file:") ? tr("文件")
+                                : undefined
+  ) : undefined;
+
   return (
     <div
       ref={surfaceRef}
@@ -139,57 +252,19 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
       data-home={home || undefined}
       style={{ ...mainCanvasStyle, position: "relative", background: "var(--surface-base)" }}
     >
-      {titlebarActions && createPortal(<>{search}{taskActions}</>, titlebarActions)}
+      {titlebarActions && createPortal(<>{search}{layoutActions}{taskActions}{maximizedRightAction}</>, titlebarActions)}
       <main style={mainCanvasStyle}>
-        {(nativeTitlebar ? showEditorLayout : conversationTitle || showEditorLayout || activeSlot.kind === "chat") && (
-          <div className="mc-workbench-toolbar" data-home={home || undefined}>
-            {!nativeTitlebar && <>
-              {conversationTitle && <span className="mc-workbench-title" title={conversationTitle}><Folder size={17} aria-hidden="true" />{conversationTitle}</span>}
-              {search}
-            </>}
-            {showEditorLayout && (
-              <div className="mc-workbench-layout-actions" role="group" aria-label={tr("工作区布局")}>
-                {activeSlot.kind === "editor" && previewReturnTarget && <button
-                  type="button"
-                  className="btn-ghost mc-icon-button"
-                  aria-label={tr("返回预览")}
-                  title={previewReturnTarget.url ? tr("返回预览 · {url}", { url: previewReturnTarget.url }) : tr("返回预览")}
-                  onClick={() => {
-                    if (previewReturnTarget.tab === "browser" && previewReturnTarget.targetId && previewReturnTarget.url) {
-                      returnToBrowserPage({ conversationId: previewReturnTarget.conversationId, targetId: previewReturnTarget.targetId, url: previewReturnTarget.url });
-                    } else setRightStackTab(previewReturnTarget.tab);
-                  }}
-                ><ArrowLeft size={15} /></button>}
-                {!compact && <button
-                  type="button"
-                  className="btn-ghost mc-icon-button"
-                  aria-label={tabbed || effectiveMaximizedSlot ? tr("并排显示对话与文件") : tr("切换为单页显示")}
-                  title={tabbed || effectiveMaximizedSlot ? tr("并排显示对话与文件") : tr("切换为单页显示")}
-                  aria-pressed={!tabbed && !effectiveMaximizedSlot}
-                  onClick={() => {
-                    if (effectiveMaximizedSlot) togglePanelMaximized(effectiveMaximizedSlot.id);
-                    setWorkbenchLayout(tabbed || effectiveMaximizedSlot ? "split" : "tabs");
-                  }}
-                ><Columns2 size={15} /></button>}
-                <button
-                  type="button"
-                  className="btn-ghost mc-icon-button"
-                  aria-label={effectiveMaximizedSlot ? tr("退出专注模式") : tr("专注当前面板")}
-                  title={effectiveMaximizedSlot ? tr("退出专注模式") : tr("专注当前面板")}
-                  aria-pressed={Boolean(effectiveMaximizedSlot)}
-                  onClick={() => togglePanelMaximized(activeSlot.id)}
-                >{effectiveMaximizedSlot ? <Minimize2 size={15} /> : <Maximize2 size={15} />}</button>
-              </div>
-            )}
-            {(!nativeTitlebar || (effectiveMaximizedSlot && effectiveMaximizedSlot.kind !== "chat")) && <div className="mc-workbench-task-actions">
-              {!nativeTitlebar && taskActions}
-              {(!rightPanelOpen || (effectiveMaximizedSlot && effectiveMaximizedSlot.kind !== "chat")) && <button
+        {!nativeTitlebar && (conversationTitle || showEditorLayout || activeSlot.kind === "chat") && (
+          <div className="mc-workbench-toolbar" data-home={home || undefined} data-code-workspace={showEditorLayout || undefined}>
+            {conversationTitle && <span className="mc-workbench-title" title={conversationTitle}><Folder size={17} aria-hidden="true" />{conversationTitle}</span>}
+            {search}
+            {layoutActions}
+            <div className="mc-workbench-task-actions">
+              {taskActions}
+              {(!rightPanelOpen || Boolean(maximizedRightAction)) && (maximizedRightAction ?? <button
                 type="button" className="btn-ghost mc-icon-button" aria-label={tr("新建标签页")} title={tr("新建标签页")}
-                aria-controls="workbench-right-sidebar" onClick={() => {
-                  if (effectiveMaximizedSlot && effectiveMaximizedSlot.kind !== "chat") togglePanelMaximized(effectiveMaximizedSlot.id);
-                  openNewBrowserTab();
-                }}><PanelRightOpen size={17} /></button>}
-            </div>}
+                aria-controls="workbench-right-sidebar" onClick={() => openNewBrowserTab()}><PanelRightOpen size={17} /></button>)}
+            </div>
           </div>
         )}
         {fileSlots.length > 0 && !forceChat && (
@@ -214,6 +289,7 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
                 style={{
                   ...slotFrameStyle,
                   display: visible ? "flex" : "none",
+                  order: visible ? visibleIndex : mountedSlots.length,
                   flex: visibleSlots.length === 1
                     ? "1 1 0px"
                     : `${Math.max(slot.size ?? 1, 0.45)} 1 0px`,
@@ -224,6 +300,55 @@ export const MainSlots = ({ mode = "split", forceChat: requestedForceChat = fals
                 onMouseDown={focusSlot}
                 onFocusCapture={() => { if (!slot.focused) focusSlot(); }}
               >
+                {appMode === "code" && showEditorLayout && slot.kind === "chat" && (
+                  <div className="mc-code-chat-header">
+                    <span className="mc-code-chat-title" title={conversationTitle?.trim() || tr("主聊天")}>
+                      <MessageCircle size={14} aria-hidden="true" />
+                      <span>{tr("主聊天")}</span>
+                    </span>
+                    <div className="mc-code-chat-actions">
+                      {retainedToolLabel && (
+                        <button
+                          type="button"
+                          className="btn-ghost mc-code-chat-tool-return"
+                          aria-label={retainedToolLabel}
+                          title={retainedToolLabel}
+                          onClick={() => setRightStackTab(rightStackTab)}
+                        >{retainedToolLabel}</button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost mc-icon-button"
+                        aria-label={tr("打开工具面板")}
+                        title={tr("打开工具面板")}
+                        onClick={() => setRightStackTab("newtab")}
+                      ><Plus size={14} aria-hidden="true" /></button>
+                      {!compact && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-ghost mc-icon-button"
+                            aria-label={effectiveMaximizedSlot?.id === slot.id ? tr("还原到侧栏") : tr("扩大到主工作区")}
+                            title={effectiveMaximizedSlot?.id === slot.id ? tr("还原到侧栏") : tr("扩大到主工作区")}
+                            aria-pressed={effectiveMaximizedSlot?.id === slot.id}
+                            onClick={() => togglePanelMaximized(slot.id)}
+                          >{effectiveMaximizedSlot?.id === slot.id ? <Minimize2 size={14} aria-hidden="true" /> : <Maximize2 size={14} aria-hidden="true" />}</button>
+                          <button
+                            type="button"
+                            className="btn-ghost mc-icon-button"
+                            aria-label={tr("关闭主聊天")}
+                            title={tr("关闭主聊天")}
+                            onClick={() => {
+                              if (effectiveMaximizedSlot?.id === slot.id) togglePanelMaximized(slot.id);
+                              setWorkbenchLayout("tabs");
+                              if (auxiliarySlot) focusPanel(auxiliarySlot.id);
+                            }}
+                          ><X size={14} aria-hidden="true" /></button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
                 <PanelVisibilityContext.Provider value={parentVisible && visible}>
                   <PanelContent slot={slot} active={visible} />
                 </PanelVisibilityContext.Provider>
