@@ -259,7 +259,7 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
         }}
       >
         <div className="mc-new-tab-section-header">
-          <h3 id="mc-new-tab-open" className="mc-new-tab-heading">{customizing ? t("自定义") : t("打开")}</h3>
+          <h3 id="mc-new-tab-open" className="mc-new-tab-heading">{customizing ? t("newTab.customize") : t("打开")}</h3>
           {customizing
             ? <button type="button" className="btn-ghost mc-new-tab-done" onClick={() => exitCustomizing(true)}>{t("完成")}</button>
             : <button ref={trigger} type="button" className="btn-ghost mc-icon-button" aria-label={optionsLabel} title={optionsLabel}
@@ -324,7 +324,7 @@ export function NewTabPage({ actions, onSelect, artifacts = [], onOpenArtifact, 
           }
         </span> })),
         { label: "", separator: true },
-        { label: t("自定义"), icon: <Sliders size={16} />, onClick: () => { setMenu(null); setCustomizing(true); } },
+        { label: t("newTab.customize"), icon: <Sliders size={16} />, onClick: () => { setMenu(null); setCustomizing(true); } },
         { label: t("恢复默认"), disabled: prefs === null && recentClicks(now).length === 0,
           onClick: () => { localStorage.removeItem(CLICKS_KEY); savePrefs(null); setMenu(null); setNow(Date.now()); } },
       ]} />}

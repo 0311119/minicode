@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
-import { LanguageProvider } from "../i18n";
+import { LanguageProvider, translate } from "../i18n";
 import { NewTabPage, newTabShortcuts, type NewTabAction } from "./NewTabPage";
 
 const actions = (changes: boolean): NewTabAction[] => [
@@ -205,7 +205,7 @@ it("FE-NEWTAB-CUSTOMIZE-ESCAPE-NO-EXIT: exits customize mode and restores option
     for (const locale of ["zh-CN", "en-US"] as const) {
       localStorage.removeItem("minicode.newTab.pins");
       const optionsName = locale === "zh-CN" ? "更多工具和快捷方式选项" : "More tools and shortcut options";
-      const customMenuName = locale === "zh-CN" ? "自定义" : "Custom";
+      const customMenuName = locale === "zh-CN" ? "自定义" : "Customize";
       const doneName = locale === "zh-CN" ? "完成" : "Done";
       const pinCardName = locale === "zh-CN" ? "变更" : "变更";
       const moveName = locale === "zh-CN" ? "移动 聊天" : "Move 聊天";
@@ -431,4 +431,34 @@ it("FE-NEWTAB-RECENT-CLICK-EXPIRY-NOT-REFRESHED: schedules expiration refresh at
   // Cleanup clears active expiry timers
   view.unmount();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("FE-NEWTAB-CUSTOMIZE-ENGLISH-LABEL: uses Customize for NewTabPage menu action and heading in en-US while keeping zh-CN and global Custom intact", () => {
+  const view = render(
+    <LanguageProvider locale="en-US">
+      <NewTabPage actions={actions(false)} onSelect={vi.fn()} />
+    </LanguageProvider>,
+  );
+
+  fireEvent.click(screen.getByRole("button", { name: "More tools and shortcut options" }));
+  const customizeItem = screen.getByRole("menuitem", { name: "Customize" });
+  expect(customizeItem).toBeTruthy();
+  expect(screen.queryByRole("menuitem", { name: "Custom" })).toBeNull();
+
+  fireEvent.click(customizeItem);
+  expect(screen.getByRole("heading", { name: "Customize" })).toBeTruthy();
+
+  // Switching locale preserves active customize mode and renders localized heading and menu action
+  view.rerender(
+    <LanguageProvider locale="zh-CN">
+      <NewTabPage actions={actions(false)} onSelect={vi.fn()} />
+    </LanguageProvider>,
+  );
+  expect(screen.getByRole("heading", { name: "自定义" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "完成" }));
+  fireEvent.click(screen.getByRole("button", { name: "更多工具和快捷方式选项" }));
+  expect(screen.getByRole("menuitem", { name: "自定义" })).toBeTruthy();
+
+  // Global Custom copy for other controls remains unchanged in en-US
+  expect(translate("en-US", "自定义")).toBe("Custom");
 });
