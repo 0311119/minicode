@@ -127,7 +127,7 @@ describe("ChatContextCard", () => {
     });
   });
 
-  afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+  afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
   it("removes a closed browser target from the summary while retaining targets owned by this conversation", async () => {
     let onBrowserEvent!: (event: EmbeddedBrowserState) => void;
@@ -946,6 +946,135 @@ describe("ChatContextCard", () => {
       rightStackTab: "tasks",
       rightPanelOpen: true,
     });
+  });
+
+  it("FE-SUMMARY-LEGACY-SUBAGENTS-AUTO-COLLAPSE-MISSING: auto-collapses named legacy v1 subagents 30s after all finish done while respecting manual cancel, reactivation, owner switch, unmount, and non-eligible controls", () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    vi.setSystemTime(new Date("2026-11-28T12:00:00Z"));
+
+    const legacyAgent = {
+      id: "owned-auto-agent",
+      role: "reviewer",
+      status: "running" as const,
+      displayName: "Owned legacy agent",
+      sourceSpawnVersion: "v1" as const,
+      background: true,
+    };
+    const baseState = {
+      conversationId: "owned-auto-owner",
+      conversations: [
+        { id: "owned-auto-owner", title: "Owner A", updatedAt: "", workspaceRoot: "/owned-auto", executionCwd: "/owned-auto" },
+        { id: "other-auto-owner", title: "Owner B", updatedAt: "", workspaceRoot: "/owned-auto", executionCwd: "/owned-auto" },
+      ],
+      conversationHistoryPages: {},
+      workingDirectory: "/owned-auto",
+      draft: "UNSENT_AUTO_COLLAPSE",
+      contextCardCollapsed: false,
+      contextCardPinned: false,
+      reducedMotion: true,
+      appMode: "cowork" as const,
+      compactPanel: null,
+      messages: [],
+      workspaceGit: null,
+      turnDiffs: {},
+      gitChanges: { workingTree: [], staged: [], untracked: [], loading: false },
+      subagents: [legacyAgent],
+      backgroundTasks: [],
+      rightPanelOpen: false,
+      rightStackTab: "files" as const,
+      focusedSubagentId: null,
+      focusedBackgroundCommand: null,
+      isConnected: false,
+    };
+    useAppStore.setState(baseState);
+
+    const view = render(<ChatContextCard displayMode="overlay" />);
+    const subagentsSection = () => screen.getByRole("region", { name: "子智能体摘要" });
+    const subagentsHeader = () => subagentsSection().querySelector("button.mc-chat-context-section-title") as HTMLButtonElement;
+
+    // 1. Transitions running -> done: remains open at 29999ms, collapses at 30001ms without mutating storage/owner/draft
+    act(() => {
+      useAppStore.setState({ subagents: [{ ...legacyAgent, status: "done", completedAt: Date.now() }] });
+    });
+    act(() => { vi.advanceTimersByTime(29999); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+    expect(subagentsSection().querySelector(".mc-chat-context-section-content")).not.toBeNull();
+
+    act(() => { vi.advanceTimersByTime(2); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("false");
+    expect(subagentsSection().querySelector(".mc-chat-context-section-content")).toBeNull();
+    expect(subagentsHeader().querySelector(".mc-chat-context-section-count")?.textContent).toBe("·1");
+    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-subagents")).toBeNull();
+    expect(useAppStore.getState()).toMatchObject({
+      conversationId: "owned-auto-owner",
+      draft: "UNSENT_AUTO_COLLAPSE",
+      contextCardCollapsed: false,
+      rightPanelOpen: false,
+    });
+
+    // 2. Reactivating a running v1 subagent resets collapsed auto-state -> expands immediately and schedules fresh 30s when done again
+    act(() => {
+      useAppStore.setState({ subagents: [{ ...legacyAgent, status: "running" }] });
+    });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+    expect(subagentsSection().querySelector(".mc-chat-context-section-content")).not.toBeNull();
+
+    act(() => {
+      useAppStore.setState({ subagents: [{ ...legacyAgent, status: "done", completedAt: Date.now() }] });
+    });
+    // Manual click inside section before 30s cancels auto-collapse permanently for that cycle
+    fireEvent.click(screen.getByRole("button", { name: "打开子智能体：Owned legacy agent" }));
+    act(() => { useAppStore.getState().setContextCardCollapsed(false); });
+    act(() => { vi.advanceTimersByTime(35_000); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+    expect(subagentsSection().querySelector(".mc-chat-context-section-content")).not.toBeNull();
+
+    // 3. Re-mount -> auto-collapses -> clicking heading once expands and persists "true" while staying canceled
+    view.unmount();
+    const view2 = render(<ChatContextCard displayMode="overlay" />);
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(subagentsHeader());
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+    expect(localStorage.getItem("minicode.thread-summary-panel-section-expanded-background-subagents")).toBe("true");
+    act(() => { vi.advanceTimersByTime(35_000); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+
+    // 4. Switching conversationId resets owner auto-collapse state and clears previous owner's timer; unmount clears active timers
+    act(() => {
+      useAppStore.setState({
+        conversationId: "other-auto-owner",
+        subagents: [{ ...legacyAgent, id: "other-agent", status: "done", completedAt: Date.now() }],
+      });
+    });
+    act(() => { vi.advanceTimersByTime(29_999); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("true");
+    act(() => { vi.advanceTimersByTime(2); });
+    expect(subagentsHeader().getAttribute("aria-expanded")).toBe("false");
+
+    view2.unmount();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // 5. Negative controls: v1+error, v2+agentPath+done, and backgroundTasks must NOT auto-collapse after >30s
+    for (const control of [
+      { name: "v1-error", subagents: [{ ...legacyAgent, status: "error" as const }], backgroundTasks: [] },
+      { name: "v2-inline-done", subagents: [{ ...legacyAgent, sourceSpawnVersion: "v2" as const, agentPath: "/root/owned_auto", status: "done" as const }], backgroundTasks: [] },
+      { name: "bg-tasks", subagents: [], backgroundTasks: [{ id: "bg-only", command: "npm test", status: "running" as const, timestamp: 1, conversationId: "owned-auto-owner" }] },
+    ]) {
+      localStorage.clear();
+      useAppStore.setState({
+        ...baseState,
+        subagents: control.subagents,
+        backgroundTasks: control.backgroundTasks,
+      });
+      const ctrlView = render(<ChatContextCard displayMode="overlay" />);
+      act(() => { vi.advanceTimersByTime(35_000); });
+      const regionName = control.name === "bg-tasks" ? "后台任务摘要" : "子智能体摘要";
+      const ctrlSection = screen.getByRole("region", { name: regionName });
+      expect(ctrlSection.querySelector("button.mc-chat-context-section-title")?.getAttribute("aria-expanded")).toBe("true");
+      expect(ctrlSection.querySelector(".mc-chat-context-section-content")).not.toBeNull();
+      ctrlView.unmount();
+    }
   });
 
 });

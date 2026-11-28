@@ -21,10 +21,11 @@ import {
 } from "../desktop/runtime";
 import { ResourceSectionChevron } from "../lib/conversation-resource-icons";
 import { agentStatusSummary, projectAgentViews } from "../lib/agent-view-model";
+import { effectiveSubagentStatus } from "../lib/collaborationDisplay";
 import { pushToast } from "../overlays/ToastContainer";
 import { stopBackgroundCommand } from "../protocol/conversation-resources";
 import { useAppStore } from "../stores";
-import type { BackgroundTaskEntry } from "../stores/types";
+import type { BackgroundTaskEntry, SubagentState } from "../stores/types";
 import { useTurnChanges } from "./useTurnChanges";
 import { useConversationResources } from "./useConversationResources";
 import { ConversationResourcesSection } from "./ConversationResourcesSection";
@@ -92,15 +93,32 @@ const backgroundTaskStatusLabel = (tr: ReturnType<typeof useI18n>["t"], task: Ba
   }
 };
 
+const LEGACY_SUBAGENTS_AUTO_COLLAPSE_MS = 30_000;
+type AutoCollapseState = "pending" | "collapsed" | "canceled";
+
+function shouldAutoCollapseLegacySubagents(subagents: SubagentState[]): boolean {
+  const visible = subagents.filter((agent) => agent.role !== "message" && agent.role !== "workflow");
+  if (visible.length === 0) return false;
+  if (visible.some((agent) => agent.sourceSpawnVersion === "v2" || Boolean(agent.agentPath?.trim()))) {
+    return false;
+  }
+  return visible.every((agent) => (
+    agent.sourceSpawnVersion === "v1"
+    && String(agent.displayName || agent.teammateName || "").trim().length > 0
+    && effectiveSubagentStatus(agent) === "done"
+    && !agent.cleanupPending
+  ));
+}
+
 function useSectionExpanded(sectionKey: "background-subagents" | "background-tasks") {
   const preferenceKey = `minicode.thread-summary-panel-section-expanded-${sectionKey}`;
-  const [expanded, setExpanded] = useState(() => localStorage.getItem(preferenceKey) !== "false");
-  const toggle = () => setExpanded((value) => {
-    const next = !value;
-    localStorage.setItem(preferenceKey, String(next));
-    return next;
+  const [expanded, setExpandedState] = useState(() => localStorage.getItem(preferenceKey) !== "false");
+  const setExpanded = (next: boolean | ((current: boolean) => boolean)) => setExpandedState((value) => {
+    const resolved = typeof next === "function" ? next(value) : next;
+    localStorage.setItem(preferenceKey, String(resolved));
+    return resolved;
   });
-  return [expanded, toggle] as const;
+  return [expanded, setExpanded] as const;
 }
 
 function AnimatedSummarySectionBody({ children }: { children: ReactNode }) {
@@ -155,8 +173,37 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const setFocusedSubagentId = useAppStore((state) => state.setFocusedSubagentId);
   const openBackgroundCommand = useAppStore((state) => state.openBackgroundCommand);
   const addBackgroundTask = useAppStore((state) => state.addBackgroundTask);
-  const [subagentsExpanded, toggleSubagentsExpanded] = useSectionExpanded("background-subagents");
-  const [backgroundTasksExpanded, toggleBackgroundTasksExpanded] = useSectionExpanded("background-tasks");
+  const [subagentsPersistedExpanded, setSubagentsExpanded] = useSectionExpanded("background-subagents");
+  const [backgroundTasksExpanded, setBackgroundTasksExpanded] = useSectionExpanded("background-tasks");
+  const [autoCollapseRecord, setAutoCollapseRecord] = useState<{ owner: string | null; state: AutoCollapseState }>({
+    owner: conversationId,
+    state: "pending",
+  });
+  const subagentsAutoCollapseState: AutoCollapseState = autoCollapseRecord.owner === conversationId
+    ? autoCollapseRecord.state
+    : "pending";
+  const setSubagentsAutoCollapseState = (state: AutoCollapseState) => setAutoCollapseRecord({
+    owner: conversationId,
+    state,
+  });
+  const subagentsAutoCollapseEligible = shouldAutoCollapseLegacySubagents(subagents);
+  const subagentsAutoCollapseEnabled = subagentsAutoCollapseState !== "canceled";
+  const effectiveSubagentsExpanded = !(subagentsAutoCollapseEligible && subagentsAutoCollapseState === "collapsed")
+    && subagentsPersistedExpanded;
+  useEffect(() => {
+    if (!subagentsAutoCollapseEnabled) return;
+    if (!subagentsAutoCollapseEligible) {
+      if (subagentsAutoCollapseState === "collapsed") {
+        setAutoCollapseRecord({ owner: conversationId, state: "pending" });
+      }
+      return;
+    }
+    if (subagentsAutoCollapseState !== "pending") return;
+    const timer = window.setTimeout(() => {
+      setAutoCollapseRecord({ owner: conversationId, state: "collapsed" });
+    }, LEGACY_SUBAGENTS_AUTO_COLLAPSE_MS);
+    return () => window.clearTimeout(timer);
+  }, [subagentsAutoCollapseEnabled, subagentsAutoCollapseEligible, subagentsAutoCollapseState, conversationId]);
   const [browserTargets, setBrowserTargets] = useState<EmbeddedBrowserState[]>([]);
   const [stoppingConversationId, setStoppingConversationId] = useState<string | null>(null);
   const stopRequestTokenRef = useRef(0);
@@ -336,21 +383,31 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
           </button>}
           </div>
         </section>}
-        {agentViews.length > 0 && <section className="mc-chat-context-card-section" data-expanded={subagentsExpanded} aria-label={tr("子智能体摘要")}>
+        {agentViews.length > 0 && <section
+          className="mc-chat-context-card-section"
+          data-expanded={effectiveSubagentsExpanded}
+          aria-label={tr("子智能体摘要")}
+          onClick={subagentsAutoCollapseEnabled ? () => setSubagentsAutoCollapseState("canceled") : undefined}
+        >
           <header className="mc-chat-context-section-header">
-            <button type="button" className="mc-chat-context-section-title" aria-expanded={subagentsExpanded} onClick={toggleSubagentsExpanded}>
+            <button
+              type="button"
+              className="mc-chat-context-section-title"
+              aria-expanded={effectiveSubagentsExpanded}
+              onClick={() => setSubagentsExpanded(!effectiveSubagentsExpanded)}
+            >
               <span>{tr("子智能体")}</span>
-              {!subagentsExpanded && (
+              {!effectiveSubagentsExpanded && (
                 <span className="mc-chat-context-section-count">
                   <span aria-hidden="true">·</span>
                   <span>{new Intl.NumberFormat(locale).format(agentViews.length)}</span>
                 </span>
               )}
-              <ResourceSectionChevron size={14} className="mc-chat-context-source-disclosure" data-expanded={subagentsExpanded} aria-hidden="true" />
+              <ResourceSectionChevron size={14} className="mc-chat-context-source-disclosure" data-expanded={effectiveSubagentsExpanded} aria-hidden="true" />
             </button>
           </header>
           <CollapsibleSectionBody
-            expanded={subagentsExpanded}
+            expanded={effectiveSubagentsExpanded}
             reducedMotion={reducedMotion}
             content={
               <div className="mc-chat-context-section-content">
@@ -429,7 +486,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
         {hasBackgroundTasks && (
           <section className="mc-chat-context-card-section" data-expanded={backgroundTasksExpanded} aria-label={tr("后台任务摘要")}>
             <header className="mc-chat-context-section-header">
-              <button type="button" className="mc-chat-context-section-title" aria-expanded={backgroundTasksExpanded} onClick={toggleBackgroundTasksExpanded}>
+              <button type="button" className="mc-chat-context-section-title" aria-expanded={backgroundTasksExpanded} onClick={() => setBackgroundTasksExpanded(current => !current)}>
                 <span>{tr("后台任务")}</span>
                 {backgroundTaskSummary && <small>{backgroundTaskSummary}</small>}
                 {!backgroundTasksExpanded && (
