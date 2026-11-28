@@ -666,7 +666,7 @@ describe("ChatContextCard", () => {
     expect(screen.getByText("Layout guide")).toBeTruthy();
   });
 
-  it("renders scoped background command rows, opens direct command details, and stops all active conversation terminals with busy/failure handling", async () => {
+  it("renders only active scoped background command rows, opens direct command details, hides terminal history from summary while retaining ActivityTab history, and unmounts the section when all active terminals finish", async () => {
     const fetchSpy = vi.spyOn(conversationResources, "fetchBackgroundCommand").mockResolvedValue({
       command_id: "bg-2",
       command: "npm run dev",
@@ -702,17 +702,20 @@ describe("ChatContextCard", () => {
         { id: "bg-1", command: "npm test", status: "running", timestamp: 1, conversationId: "conv-active" },
         { id: "bg-2", command: "npm run dev", description: "本地开发服务", status: "stalled", timestamp: 2, conversationId: "conv-active" },
         { id: "bg-done", command: "npm run lint", status: "completed", timestamp: 3, conversationId: "conv-active" },
-        { id: "bg-other", command: "python -m http.server", status: "running", timestamp: 4, conversationId: "conv-other" },
+        { id: "bg-cancelled", command: "npm run cancelled-job", status: "cancelled", timestamp: 4, conversationId: "conv-active" },
+        { id: "bg-failed", command: "npm run failed-job", status: "failed", timestamp: 5, conversationId: "conv-active" },
+        { id: "bg-other", command: "python -m http.server", status: "running", timestamp: 6, conversationId: "conv-other" },
       ],
     });
 
     const summaryView = render(<ChatContextCard />);
-    const taskRows = summaryView.container.querySelectorAll(".mc-chat-context-task-row");
-    expect(taskRows).toHaveLength(3);
+    expect(summaryView.container.querySelectorAll(".mc-chat-context-task-row")).toHaveLength(2);
     expect(screen.getByRole("button", { name: "查看后台任务：npm test" })).toBeTruthy();
     const stalledRow = screen.getByRole("button", { name: "查看后台任务：本地开发服务" });
     expect(stalledRow.textContent).toContain("等待输入");
-    expect(screen.getByRole("button", { name: "查看后台任务：npm run lint" }).textContent).toContain("已完成");
+    expect(screen.queryByRole("button", { name: /npm run lint/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /cancelled-job/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /failed-job/ })).toBeNull();
     expect(screen.queryByRole("button", { name: /python -m http\.server/ })).toBeNull();
 
     fireEvent.click(stalledRow);
@@ -773,12 +776,40 @@ describe("ChatContextCard", () => {
     await waitFor(() => expect(toastSpy).toHaveBeenCalledWith("停止后台终端失败：SIGTERM failed", "error", 3500));
     await waitFor(() => expect(stopAllBtn.disabled).toBe(false));
     expect(stopAllBtn.getAttribute("aria-busy")).toBe("false");
-    expect(screen.getByRole("button", { name: "查看后台任务：npm test" }).textContent).toContain("已停止");
+    expect(screen.queryByRole("button", { name: "查看后台任务：npm test" })).toBeNull();
     expect(screen.getByRole("button", { name: "查看后台任务：本地开发服务" }).textContent).toContain("等待输入");
+    expect(useAppStore.getState().backgroundTasks.find((t) => t.id === "bg-1")?.status).toBe("cancelled");
     expect(useAppStore.getState().backgroundTasks.find((t) => t.id === "bg-other")?.status).toBe("running");
 
+    // cleanupPending: true keeps the terminal visible in summary until cleanup completes.
     fireEvent.click(stopAllBtn);
     expect(stopSpy).toHaveBeenCalledTimes(3);
+    await act(async () => {
+      deferredStops.get("bg-2")!.resolve({
+        command_id: "bg-2",
+        command: "npm run dev",
+        description: "本地开发服务",
+        cwd: "/project",
+        status: "cancelled",
+        exit_code: null,
+        started_at: 2,
+        completed_at: null,
+        conversation_id: "conv-active",
+        cleanup_pending: true,
+        cleanup_reason: "waiting for child",
+        cleanup_error: {},
+        managed: true,
+        output: "",
+        next_cursor: 0,
+        has_more: false,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "查看后台任务：本地开发服务" }).textContent).toContain("清理未完成");
+    expect(screen.getByRole("region", { name: "后台任务摘要" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "停止全部后台终端" }));
+    expect(stopSpy).toHaveBeenCalledTimes(4);
     expect(stopSpy).toHaveBeenLastCalledWith("conv-active", "bg-2");
 
     await act(async () => {
@@ -803,8 +834,23 @@ describe("ChatContextCard", () => {
       await Promise.resolve();
     });
 
-    await waitFor(() => expect(screen.queryByRole("button", { name: "停止全部后台终端" })).toBeNull());
-    expect(screen.getByRole("button", { name: "查看后台任务：本地开发服务" }).textContent).toContain("已停止");
+    await waitFor(() => expect(screen.queryByRole("region", { name: "后台任务摘要" })).toBeNull());
+    expect(screen.queryByRole("button", { name: "停止全部后台终端" })).toBeNull();
+    // Historical rows and foreign owner tasks remain intact in store and accessible from ActivityTab.
+    expect(useAppStore.getState().backgroundTasks).toHaveLength(6);
+    expect(useAppStore.getState().backgroundTasks.map((t) => [t.id, t.status])).toEqual(expect.arrayContaining([
+      ["bg-1", "cancelled"],
+      ["bg-2", "cancelled"],
+      ["bg-done", "completed"],
+      ["bg-cancelled", "cancelled"],
+      ["bg-failed", "failed"],
+      ["bg-other", "running"],
+    ]));
+    const retainedActivityView = render(<ActivityTab />);
+    fireEvent.click(screen.getByText("npm run dev"));
+    await screen.findByLabelText("后台进程详情");
+    expect(fetchSpy).toHaveBeenCalledWith("conv-active", "bg-2", 0, expect.any(AbortSignal));
+    retainedActivityView.unmount();
   });
 
 });

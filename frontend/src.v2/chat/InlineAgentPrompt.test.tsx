@@ -1187,6 +1187,10 @@ describe("InlineAgentPrompt control protocol responses", () => {
         return new Proxy(style, {
           get(target, prop, receiver) {
             if (prop === "maxHeight") return maxHeightValue;
+            if (prop === "lineHeight") return "19.5px";
+            if (prop === "fontSize") return "13px";
+            if (prop === "boxSizing") return "content-box";
+            if (prop === "paddingTop" || prop === "paddingBottom" || prop === "borderTopWidth" || prop === "borderBottomWidth") return "0px";
             const value = Reflect.get(target, prop, receiver);
             return typeof value === "function" ? value.bind(target) : value;
           },
@@ -1250,16 +1254,27 @@ describe("InlineAgentPrompt control protocol responses", () => {
     expect(otherInput().value).toBe(twoLines);
     expect(otherInput().style.height).toBe("47px");
 
-    // Resize to narrow viewport wrapping and overflowing 25dvh cap -> caps at maxHeight and enables vertical scroll.
-    scrollHeightValue = 260;
+    // Resize to narrow viewport wrapping and overflowing 25dvh cap -> floors down to integer lines (8 * 19.5 = 156px at 170px cap; 9 * 19.5 = 175.5px at 188px cap).
+    scrollHeightValue = 390;
     maxHeightValue = "170px";
     act(() => { resizeCallback?.([] as never, {} as never); });
-    expect(otherInput().style.height).toBe("170px");
+    expect(otherInput().style.height).toBe("156px");
+    expect(otherInput().style.overflowY).toBe("auto");
+    maxHeightValue = "188px";
+    act(() => { resizeCallback?.([] as never, {} as never); });
+    expect(otherInput().style.height).toBe("175.5px");
     expect(otherInput().style.overflowY).toBe("auto");
 
-    // Submit across Q2 -> Q3 and verify single control_response preserves the exact two lines.
+    // Shortening back to two lines restores exact content height and hides scrollbar.
+    scrollHeightValue = 39;
+    fireEvent.change(otherInput(), { target: { value: "两行短文本\n第二行" } });
+    expect(otherInput().style.height).toBe("39px");
+    expect(otherInput().style.overflowY).toBe("hidden");
+
+    // Restore original two lines and verify Enter advance + Shift+Enter newline + single control_response.
     scrollHeightValue = 47;
-    maxHeightValue = "188px";
+    fireEvent.change(otherInput(), { target: { value: twoLines } });
+    expect(otherInput().style.height).toBe("47px");
     expect(fireEvent.keyDown(otherInput(), { key: "Enter", shiftKey: true })).toBe(true);
     expect(screen.getByText("第 2 题，共 3 题")).toBeTruthy();
     expect(fireEvent.keyDown(otherInput(), { key: "Enter", isComposing: false })).toBe(false);

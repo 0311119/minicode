@@ -13,6 +13,13 @@ export interface RequestInputPanelQuestion {
   options: Array<{ id: string; label: string; description?: string }>;
 }
 
+function resolveTextareaLineHeight(style: CSSStyleDeclaration): number {
+  const explicitLineHeight = Number.parseFloat(style.lineHeight);
+  if (Number.isFinite(explicitLineHeight) && explicitLineHeight > 0) return explicitLineHeight;
+  const fontSize = Number.parseFloat(style.fontSize);
+  return Number.isFinite(fontSize) && fontSize > 0 ? fontSize * 1.5 : 0;
+}
+
 /** Request-input surface: one question at a time, inside the composer. */
 export function RequestInputPanel({ questions, initialDraft, responding, error, onDraftChange, onSubmit, onCancel }: {
   questions: RequestInputPanelQuestion[];
@@ -46,11 +53,22 @@ export function RequestInputPanel({ questions, initialDraft, responding, error, 
     const textarea = input.current;
     if (!textarea) return;
     textarea.style.height = "auto";
-    const maxHeight = Number.parseFloat(getComputedStyle(textarea).maxHeight);
-    const scrollHeight = textarea.scrollHeight;
-    const hasCap = Number.isFinite(maxHeight) && maxHeight > 0;
-    const capped = hasCap && scrollHeight > maxHeight;
-    const nextHeight = capped ? maxHeight : scrollHeight;
+    const computed = getComputedStyle(textarea);
+    const rawMaxHeight = Number.parseFloat(computed.maxHeight);
+    const lineHeight = resolveTextareaLineHeight(computed);
+    const paddingY = (Number.parseFloat(computed.paddingTop) || 0) + (Number.parseFloat(computed.paddingBottom) || 0);
+    const borderY = (Number.parseFloat(computed.borderTopWidth) || 0) + (Number.parseFloat(computed.borderBottomWidth) || 0);
+    const isBorderBox = computed.boxSizing === "border-box";
+    const chromeY = isBorderBox ? paddingY + borderY : 0;
+    const hasCap = Number.isFinite(rawMaxHeight) && rawMaxHeight > 0;
+    const contentCap = hasCap ? Math.max(0, rawMaxHeight - chromeY) : 0;
+    const flooredContentCap = hasCap && lineHeight > 0
+      ? Math.min(contentCap, Math.max(lineHeight, Math.floor((contentCap + 0.01) / lineHeight) * lineHeight))
+      : contentCap;
+    const contentScrollHeight = Math.max(0, textarea.scrollHeight - paddingY);
+    const capped = hasCap && contentScrollHeight > flooredContentCap + 0.5;
+    const targetContentHeight = capped ? flooredContentCap : contentScrollHeight;
+    const nextHeight = isBorderBox ? targetContentHeight + chromeY : targetContentHeight;
     textarea.style.height = nextHeight > 0 ? `${nextHeight}px` : "";
     textarea.style.overflowY = capped ? "auto" : "hidden";
   }, []);

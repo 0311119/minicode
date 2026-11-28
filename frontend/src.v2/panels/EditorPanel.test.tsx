@@ -23,6 +23,7 @@ import "./LiveMarkdownEditor";
 
 const editorMocks = vi.hoisted(() => ({
   actions: [] as Array<{ id: string; run: (editor: unknown) => void }>,
+  contentWidgets: [] as Array<{ getId: () => string; getDomNode: () => HTMLElement; getPosition: () => unknown }>,
   showConfirm: vi.fn(),
   editOperations: [] as string[],
   trigger: vi.fn(),
@@ -94,9 +95,13 @@ vi.mock("@monaco-editor/react", async () => {
         const testEditor = {
           getContribution: vi.fn(),
           trigger: editorMocks.trigger,
-          addContentWidget: vi.fn(),
+          addContentWidget: (widget: { getId: () => string; getDomNode: () => HTMLElement; getPosition: () => unknown }) => {
+            editorMocks.contentWidgets.push(widget);
+          },
           layoutContentWidget: vi.fn(),
-          removeContentWidget: vi.fn(),
+          removeContentWidget: (widget: { getId: () => string }) => {
+            editorMocks.contentWidgets = editorMocks.contentWidgets.filter((item) => item !== widget);
+          },
           saveViewState: () => {
             const input = inputRef.current;
             if (!input) return null;
@@ -126,7 +131,14 @@ vi.mock("@monaco-editor/react", async () => {
           getSelection: () => {
             const start = positionAt(mountedInput.selectionStart);
             const end = positionAt(mountedInput.selectionEnd);
-            return { startLineNumber: start.lineNumber, startColumn: start.column, endLineNumber: end.lineNumber, endColumn: end.column };
+            return {
+              startLineNumber: start.lineNumber,
+              startColumn: start.column,
+              endLineNumber: end.lineNumber,
+              endColumn: end.column,
+              isEmpty: () => mountedInput.selectionStart === mountedInput.selectionEnd,
+              getEndPosition: () => end,
+            };
           },
           setSelection: (range: CodeSelectionRange) => inputRef.current!.setSelectionRange(offsetAt(range.startLineNumber, range.startColumn), offsetAt(range.endLineNumber, range.endColumn)),
           setPosition: (position: { lineNumber: number; column: number }) => {
@@ -262,6 +274,7 @@ describe("EditorPanel", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     editorMocks.actions.length = 0;
+    editorMocks.contentWidgets.length = 0;
     editorMocks.editOperations.length = 0;
     editorMocks.indexState = null;
     editorMocks.indexRefresh.mockReset();
@@ -3125,5 +3138,57 @@ describe("EditorPanel", () => {
       editorTabs: [],
       activeTabPath: null,
     });
+  });
+
+  it("matches the Monaco selection ask content widget shortcut label to the platform toolbar hint on macOS and Windows", async () => {
+    const originalPlatform = Object.getOwnPropertyDescriptor(navigator, "platform");
+    const code = "const widgetCheck = 42;";
+    const setPlatform = (value: string) => Object.defineProperty(navigator, "platform", { configurable: true, value });
+
+    try {
+      setPlatform("MacIntel");
+      useAppStore.setState({
+        draft: "Keep main draft",
+        editorTabs: [{ id: "widget-mac", path: "src/widget.ts", content: code, original: code, loading: false }],
+        activeTabPath: "src/widget.ts",
+      });
+      const macView = render(<EditorPanel />);
+      const macEditor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      const macWidget = editorMocks.contentWidgets.find((widget) => widget.getId() === "minicode.selection.question")!;
+      expect(macWidget).toBeTruthy();
+      expect(macWidget.getPosition()).toBeNull();
+
+      act(() => macEditor.focus());
+      fireEvent.select(macEditor, { target: { selectionStart: 6, selectionEnd: 17 } });
+      expect(macWidget.getPosition()).toEqual({ position: { lineNumber: 1, column: 18 }, preference: [2, 1] });
+      expect(screen.getByRole("button", { name: "提问 · ⌘K" })).toBeTruthy();
+      expect(macWidget.getDomNode().textContent).toBe("提问 · ⌘K");
+
+      fireEvent.click(macWidget.getDomNode());
+      expect(useAppStore.getState().sideChatPendingContext).toEqual({
+        text: "widgetCheck",
+        source: "src/widget.ts",
+        workspaceRoot: "C:\\projects\\demo",
+        range: { startLineNumber: 1, startColumn: 7, endLineNumber: 1, endColumn: 18 },
+      });
+      expect(useAppStore.getState().draft).toBe("Keep main draft");
+      macView.unmount();
+
+      editorMocks.contentWidgets.length = 0;
+      setPlatform("Win32");
+      useAppStore.setState({ sideChatPendingContext: null });
+      render(<EditorPanel />);
+      const winEditor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      const winWidget = editorMocks.contentWidgets.find((widget) => widget.getId() === "minicode.selection.question")!;
+      expect(winWidget).toBeTruthy();
+      act(() => winEditor.focus());
+      fireEvent.select(winEditor, { target: { selectionStart: 6, selectionEnd: 17 } });
+      expect(winWidget.getPosition()).toEqual({ position: { lineNumber: 1, column: 18 }, preference: [2, 1] });
+      expect(screen.getByRole("button", { name: "提问 · Ctrl+K" })).toBeTruthy();
+      expect(winWidget.getDomNode().textContent).toBe("提问 · Ctrl+K");
+    } finally {
+      if (originalPlatform) Object.defineProperty(navigator, "platform", originalPlatform);
+      else Reflect.deleteProperty(navigator, "platform");
+    }
   });
 });

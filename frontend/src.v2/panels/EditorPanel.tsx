@@ -542,6 +542,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; workspaceRoot: string } | null>(null);
   const tabListRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<MonacoEditorInstance | null>(null);
+  const selectionAskWidgetButtonRef = useRef<HTMLButtonElement | null>(null);
   const persistReadingPositionRef = useRef(() => {});
   useEffect(() => {
     const persist = () => persistReadingPositionRef.current();
@@ -637,6 +638,11 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   }, [canRenderMarkdown, editorEpoch, activeTabPath, supportedActionsKey]);
   const askSelectionShortcut = formatShortcutForDisplay("Mod+K");
   const outlineShortcut = formatShortcutForDisplay("Mod+Shift+O");
+  useEffect(() => {
+    if (selectionAskWidgetButtonRef.current) {
+      selectionAskWidgetButtonRef.current.textContent = `${tr("提问")} · ${askSelectionShortcut}`;
+    }
+  }, [askSelectionShortcut, tr]);
   const runEditorAction = (action: EditorAction) => {
     const ids: Record<EditorAction, string> = {
       find: "actions.find", replace: "editor.action.startFindReplaceAction", gotoLine: "editor.action.gotoLine",
@@ -1229,8 +1235,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       const button = document.createElement("button");
       button.type = "button";
       button.className = "mc-editor-selection-trigger";
-      button.textContent = tr("提问 · Ctrl+K");
+      button.textContent = `${tr("提问")} · ${formatShortcutForDisplay("Mod+K")}`;
       button.onclick = () => askAboutSelection(mountedEditor);
+      selectionAskWidgetButtonRef.current = button;
       const widget = {
         getId: () => "minicode.selection.question",
         getDomNode: () => button,
@@ -1238,7 +1245,11 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       };
       native.addContentWidget(widget);
       const selectionChanged = native.onDidChangeCursorSelection(() => native.layoutContentWidget(widget));
-      native.onDidDispose(() => { selectionChanged.dispose(); native.removeContentWidget(widget); });
+      native.onDidDispose(() => {
+        if (selectionAskWidgetButtonRef.current === button) selectionAskWidgetButtonRef.current = null;
+        selectionChanged.dispose();
+        native.removeContentWidget(widget);
+      });
     }
     const mountedWorkspace = workingDirectory;
     let modelPath = activeTab!.path;

@@ -175,4 +175,119 @@ describe("preview services menu", () => {
     expect(useAppStore.getState().previewServiceManagerRequest).toBeNull();
     expect(commands.filter((command) => command.type === "preview.launch.config")).toHaveLength(0);
   });
+
+  it("keeps or restores focus inside the service menu across disabled async actions so Escape still closes without stealing external or switched-owner focus", async () => {
+    let releaseConfig!: () => void;
+    let releaseVerify!: () => void;
+    let blockConfig = false;
+    let blockVerify = false;
+    running = [{ ...config, id: "owned", pid: 123, status: "running", url: config.url, output_tail: [] }];
+    registerWebSocketSender((command) => {
+      commands.push(command);
+      if (command.type === "preview.launch.config" && blockConfig) {
+        releaseConfig = () => {
+          handlePreviewEvent({ type: "preview.launch.config", ...scope, configs: [config], running } as ServerEvent);
+          resolveClientCommandResult({ type: "command.result", command: command.type, level: "success", message: "", data: { client_command_id: command.client_command_id } } as CommandResultEvent);
+        };
+        return true;
+      }
+      if (command.type === "preview.verify" && blockVerify) {
+        releaseVerify = () => {
+          handlePreviewEvent({ type: "preview.verified", ...scope, url: command.url, ok: true, status_code: 200, elapsed_ms: 4 } as ServerEvent);
+          resolveClientCommandResult({ type: "command.result", command: command.type, level: "success", message: "", data: { client_command_id: command.client_command_id } } as CommandResultEvent);
+        };
+        return true;
+      }
+      queueMicrotask(() => {
+        if (command.type === "preview.launch.config") handlePreviewEvent({ type: "preview.launch.config", ...scope, configs: [config], running } as ServerEvent);
+        resolveClientCommandResult({ type: "command.result", command: command.type, level: "success", message: "", data: { client_command_id: command.client_command_id } } as CommandResultEvent);
+      });
+      return true;
+    });
+
+    render(<>
+      <input aria-label="外部输入框" />
+      <PreviewServerManager />
+    </>);
+    const trigger = screen.getByRole("button", { name: "管理预览服务" });
+    const externalInput = screen.getByLabelText("外部输入框") as HTMLInputElement;
+
+    // 1. Escape during pending reload (even if browser blurred disabled button) closes and restores trigger.
+    fireEvent.click(trigger);
+    await screen.findByRole("dialog", { name: "预览服务管理" });
+    const refreshBtn = () => screen.getByRole("button", { name: "刷新服务" }) as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn().disabled).toBe(false));
+    blockConfig = true;
+    refreshBtn().focus();
+    fireEvent.click(refreshBtn());
+    expect(refreshBtn().disabled).toBe(true);
+    expect(screen.getByRole("dialog", { name: "预览服务管理" }).contains(document.activeElement)).toBe(true);
+    // Simulate a browser dropping focus to body when button becomes disabled.
+    (document.activeElement as HTMLElement)?.blur();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    act(() => releaseConfig());
+    blockConfig = false;
+
+    // 2. Refresh finishes -> restores focus to menu/refresh button -> Escape closes and restores trigger.
+    fireEvent.click(trigger);
+    await screen.findByRole("dialog", { name: "预览服务管理" });
+    await waitFor(() => expect(refreshBtn().disabled).toBe(false));
+    blockConfig = true;
+    refreshBtn().focus();
+    fireEvent.click(refreshBtn());
+    expect(refreshBtn().disabled).toBe(true);
+    act(() => releaseConfig());
+    await waitFor(() => expect(refreshBtn().disabled).toBe(false));
+    expect(document.activeElement).toBe(refreshBtn());
+    fireEvent.keyDown(refreshBtn(), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    blockConfig = false;
+
+    // 3. HTTP check returns 200 -> restores focus -> Escape closes cleanly.
+    fireEvent.click(trigger);
+    await screen.findByRole("dialog", { name: "预览服务管理" });
+    const verifyBtn = () => screen.getByRole("button", { name: /^(?:检测 HTTP|检测中…)$/ }) as HTMLButtonElement;
+    await waitFor(() => expect(verifyBtn().disabled).toBe(false));
+    blockVerify = true;
+    verifyBtn().focus();
+    fireEvent.click(verifyBtn());
+    expect(verifyBtn().disabled).toBe(true);
+    (document.activeElement as HTMLElement)?.blur();
+    act(() => releaseVerify());
+    expect(await screen.findByText(/HTTP 已就绪 · 200/)).toBeTruthy();
+    await waitFor(() => expect(verifyBtn().disabled).toBe(false));
+    expect(document.activeElement).toBe(verifyBtn());
+    fireEvent.keyDown(verifyBtn(), { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    blockVerify = false;
+
+    // 4. External focus during pending refresh is never stolen on completion.
+    fireEvent.click(trigger);
+    await screen.findByRole("dialog", { name: "预览服务管理" });
+    await waitFor(() => expect(refreshBtn().disabled).toBe(false));
+    blockConfig = true;
+    refreshBtn().focus();
+    fireEvent.click(refreshBtn());
+    externalInput.focus();
+    expect(document.activeElement).toBe(externalInput);
+    act(() => releaseConfig());
+    await waitFor(() => expect(refreshBtn().disabled).toBe(false));
+    expect(document.activeElement).toBe(externalInput);
+    blockConfig = false;
+
+    // 5. Switching owner before completion closes the menu and late resolution does not steal focus.
+    blockConfig = true;
+    refreshBtn().focus();
+    fireEvent.click(refreshBtn());
+    act(() => useAppStore.setState({ conversationId: "B", workingDirectory: "C:/project-b" }));
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    externalInput.focus();
+    act(() => releaseConfig());
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    expect(document.activeElement).toBe(externalInput);
+  });
 });

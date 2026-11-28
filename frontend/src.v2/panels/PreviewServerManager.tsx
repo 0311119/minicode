@@ -88,19 +88,69 @@ const PreviewServicesMenu = ({ scope, connected, position, trigger, onClose }: {
   const [selectedName, setSelectedName] = useState("");
   const [stoppedLogs, setStoppedLogs] = useState<Record<string, PreviewLaunchProcessInfo>>({});
   const menuRef = useRef<HTMLElement>(null);
+  const pendingFocusTargetRef = useRef<HTMLElement | null>(null);
+  const hadMenuFocusRef = useRef(false);
   const scoped = Boolean(scope.conversation_id && scope.workspace_root);
+  const captureFocusBeforeDisable = useCallback(() => {
+    const menu = menuRef.current;
+    if (!menu) return;
+    const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!activeElement || !menu.contains(activeElement)) return;
+    if (activeElement !== menu) {
+      pendingFocusTargetRef.current = activeElement;
+      menu.focus({ preventScroll: true });
+    }
+    hadMenuFocusRef.current = true;
+  }, []);
   const reload = useCallback(async () => {
+    captureFocusBeforeDisable();
     setLoading(true); setError("");
     try { await runPreviewServiceCommand({ type: "preview.launch.config", ...scope }); }
     catch (failure) { if (previewServiceScopeIsCurrent(scope)) setError(failure instanceof Error ? failure.message : String(failure)); }
     finally { setLoading(false); }
-  }, [scope.conversation_id, scope.workspace_root]);
+  }, [scope.conversation_id, scope.workspace_root, captureFocusBeforeDisable]);
   useEffect(() => { if (scoped && connected) void reload(); }, [scoped, connected, reload]);
   useLayoutEffect(() => { menuRef.current!.focus(); }, []);
+  useLayoutEffect(() => {
+    if (!hadMenuFocusRef.current || !previewServiceScopeIsCurrent(scope)) return;
+    const menu = menuRef.current;
+    if (!menu) return;
+    const activeElement = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const lostFocus = !activeElement || activeElement === document.body || activeElement === document.documentElement;
+    if (loading || Boolean(busy)) {
+      if (lostFocus) menu.focus({ preventScroll: true });
+      return;
+    }
+    const target = pendingFocusTargetRef.current;
+    pendingFocusTargetRef.current = null;
+    hadMenuFocusRef.current = false;
+    if (!lostFocus && activeElement !== menu) return;
+    if (target && target.isConnected && menu.contains(target) && !(target as HTMLButtonElement).disabled) {
+      target.focus({ preventScroll: true });
+    } else {
+      menu.focus({ preventScroll: true });
+    }
+  }, [loading, busy, scope.conversation_id, scope.workspace_root]);
   useEffect(() => {
     const outside = (event: PointerEvent) => { if (!menuRef.current!.contains(event.target as Node) && !trigger.contains(event.target as Node)) onClose(); };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      const menu = menuRef.current;
+      if (!menu) return;
+      const activeElement = document.activeElement;
+      const inMenu = activeElement instanceof Node && menu.contains(activeElement);
+      const lostFocus = !activeElement || activeElement === document.body || activeElement === document.documentElement;
+      if (!inMenu && !lostFocus) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
     document.addEventListener("pointerdown", outside);
-    return () => document.removeEventListener("pointerdown", outside);
+    document.addEventListener("keydown", escape);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("keydown", escape);
+    };
   }, [trigger, onClose]);
   const rows = useMemo(() => [
     ...configs.map((config) => ({ config, process: processes.find((process) => process.name === config.name), name: config.name })),
@@ -111,6 +161,7 @@ const PreviewServicesMenu = ({ scope, connected, position, trigger, onClose }: {
   const logLines = logProcess?.output_tail?.length ? logProcess.output_tail : (logProcess?.stderr_tail || []).map((line) => ({ stream: "stderr" as const, line }));
   const rememberStopped = (stopped: PreviewLaunchProcessInfo[] = []) => setStoppedLogs((previous) => ({ ...previous, ...Object.fromEntries(stopped.map((process) => [process.name, process])) }));
   const act = async (action: "start" | "stop" | "restart" | "verify", name: string, process?: PreviewLaunchProcessInfo) => {
+    captureFocusBeforeDisable();
     setBusy(`${action}:${name}`); setError(""); setSelectedName(name);
     try {
       if (action === "restart") {

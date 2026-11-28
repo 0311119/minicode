@@ -41,7 +41,7 @@
 .inline-request-option-enter > svg { transform: rotate(180deg); }
 .inline-request-option[data-advancing="true"] { background: var(--surface-active); }
 .inline-request-footer { display: flex; align-items: flex-end; gap: 8px; margin-top: 4px; padding: 4px 8px 0; }
-.inline-request-other { box-sizing: border-box; flex: 1; min-width: 0; min-height: 30px; max-height: min(25dvh, var(--composer-editor-max-height, 25dvh)); overflow-x: hidden; overflow-y: hidden; resize: none; padding: 4px 0; border: 0; outline: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: var(--text-sm); line-height: 1.5; }
+.inline-request-other { --inline-request-other-cap: min(25dvh, var(--composer-editor-max-height, 25dvh)); box-sizing: content-box; flex: 1; min-width: 0; min-height: 1.5em; min-height: 1lh; max-height: var(--inline-request-other-cap); max-height: min(var(--inline-request-other-cap), max(1lh, round(down, var(--inline-request-other-cap), 1lh))); overflow-x: hidden; overflow-y: hidden; resize: none; margin: 4px 0; padding: 0; border: 0; outline: 0; background: transparent; color: var(--text-primary); font: inherit; font-size: var(--text-sm); line-height: 1.5; }
 .inline-request-other[data-secret="true"] { -webkit-text-security: disc; }
 .inline-request-submit { margin-left: auto; height: 28px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border-subtle); border-radius: var(--radius-full); color: var(--text-primary); background: transparent; font: inherit; font-size: var(--text-sm); line-height: 18px; font-weight: var(--fw-medium); cursor: pointer; }
 .inline-request-submit[data-has-answer="true"] { color: var(--text-on-accent); background: var(--accent-primary); border-color: transparent; }

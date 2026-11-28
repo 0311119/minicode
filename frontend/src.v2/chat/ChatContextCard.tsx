@@ -191,25 +191,18 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
   const scopedBackgroundTasks = backgroundTasks.filter((task) =>
     Boolean(conversationId) && task.conversationId === conversationId
   );
-  const stalledBackgroundTasks = scopedBackgroundTasks.filter((task) => task.status === "stalled").length;
-  const runningBackgroundTasks = scopedBackgroundTasks.filter((task) => task.status === "running").length;
-  const failedBackgroundTasks = scopedBackgroundTasks.filter((task) => task.status === "failed").length;
-  const cancelledBackgroundTasks = scopedBackgroundTasks.filter((task) => task.status === "cancelled").length;
+  const activeBackgroundTasks = scopedBackgroundTasks.filter(isActiveBackgroundTask);
+  const stalledBackgroundTasks = activeBackgroundTasks.filter((task) => task.status === "stalled").length;
+  const runningBackgroundTasks = activeBackgroundTasks.filter((task) => task.status === "running").length;
+  const cleanupPendingBackgroundTasks = activeBackgroundTasks.filter((task) => Boolean(task.cleanupPending)).length;
   const backgroundTaskSummary = stalledBackgroundTasks > 0
     ? tr("{v0} 个等待输入", { v0: stalledBackgroundTasks })
     : runningBackgroundTasks > 0
       ? tr("{v0} 个运行中", { v0: runningBackgroundTasks })
-      : failedBackgroundTasks > 0
-        ? tr("{v0} 个失败", { v0: failedBackgroundTasks })
-        : cancelledBackgroundTasks > 0
-          ? tr("已取消")
-          : tr("已完成");
-  const hasBackgroundTasks = scopedBackgroundTasks.length > 0;
-  const activeBackgroundTasks = scopedBackgroundTasks.filter(isActiveBackgroundTask);
-  const orderedBackgroundTasks = [
-    ...activeBackgroundTasks,
-    ...scopedBackgroundTasks.filter((task) => !isActiveBackgroundTask(task)),
-  ];
+      : cleanupPendingBackgroundTasks > 0
+        ? tr("清理未完成")
+        : "";
+  const hasBackgroundTasks = activeBackgroundTasks.length > 0;
   const stoppingAllBackground = Boolean(conversationId && stoppingConversationId === conversationId);
   const contextCount = outputs.length + sources.length + browserTargets.length + agentViews.length + (hasBackgroundTasks ? 1 : 0) + (changes ? 1 : 0);
   const hasEnvironment = Boolean(changes || workspaceGit?.branch || conversationId);
@@ -403,7 +396,7 @@ export const ChatContextCard = ({ displayMode = threadSummaryDisplayMode(window.
               )}
             </header>
             <div className="mc-chat-context-section-content">
-              {orderedBackgroundTasks.map((task) => {
+              {activeBackgroundTasks.map((task) => {
                 const commandLabel = task.description?.trim() || task.command;
                 const statusLabel = backgroundTaskStatusLabel(tr, task);
                 return (
