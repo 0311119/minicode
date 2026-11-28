@@ -595,7 +595,7 @@ body:has(.mc-connection-banner) .toast-container {
   top: calc(var(--header-height) + 42px);
 }
 
-body:has(.settings-workspace.settings-center) .toast-container {
+body:has(.settings-workspace.settings-center:not([hidden]):not([hidden] *)) .toast-container {
   top: auto;
   bottom: 16px;
 }
@@ -733,7 +733,7 @@ html[data-reduced-motion="true"] .mc-loading-indicator {
     top: calc(var(--header-height) + 58px);
   }
 
-  body:has(.settings-workspace.settings-center) .toast-container {
+  body:has(.settings-workspace.settings-center:not([hidden]):not([hidden] *)) .toast-container {
     top: auto;
     bottom: 10px;
   }

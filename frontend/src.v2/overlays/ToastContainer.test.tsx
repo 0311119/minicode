@@ -266,4 +266,26 @@ describe("ToastContainer", () => {
     act(() => vi.advanceTimersByTime(200));
     expect(screen.queryByText("已释放聊天存储空间：1.2 KB")).toBeNull();
   });
+
+  it("FE-TOAST-HIDDEN-SETTINGS-POSITION: excludes hidden settings nodes from bottom toast positioning across desktop and compact media rules while keeping explicit bottom placement", async () => {
+    const { readFileSync } = await import("node:fs");
+    const { resolve } = await import("node:path");
+    const css = readFileSync(resolve(__dirname, "../styles/components.css"), "utf8");
+
+    expect(css).not.toMatch(/body:has\(\.settings-workspace\.settings-center\)\s+\.toast-container/);
+    const guardedMatches = css.match(/body:has\(\.settings-workspace\.settings-center:not\(\[hidden\]\):not\(\[hidden\] \*\)\)\s+\.toast-container/g) ?? [];
+    expect(guardedMatches).toHaveLength(2);
+
+    const toastSource = readFileSync(resolve(__dirname, "./ToastContainer.tsx"), "utf8");
+    expect(toastSource).toContain('placement === "bottom" ? { top: "auto", bottom: "max(12px, env(safe-area-inset-bottom))" } : undefined');
+
+    const view = render(<ToastContainer placement="top" />);
+    act(() => pushToast("普通聊天通知", "info", 0));
+    const topContainer = screen.getByRole("status").closest(".toast-container") as HTMLElement;
+    expect(topContainer.getAttribute("style")).toBeNull();
+
+    view.rerender(<ToastContainer placement="bottom" />);
+    const bottomContainer = screen.getByRole("status").closest(".toast-container") as HTMLElement;
+    expect(bottomContainer.style.top).toBe("auto");
+  });
 });
