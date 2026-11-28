@@ -12,6 +12,13 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 from jsonschema import SchemaError
 from jsonschema.validators import validator_for
 
+from backend.tools.untrusted import (
+    defang_untrusted_close_marker,
+    extract_untrusted_source,
+    unwrap_host_untrusted_content,
+    wrap_untrusted_content,
+)
+
 if TYPE_CHECKING:
     from backend.tools.contracts import ToolSpec
     from backend.tools.streamed_input_preview import StreamedInputPreviewConsumer
@@ -143,6 +150,35 @@ class ToolResult:
     # from the handler; blocked nested calls reject before exposing that value.
     post_tool_use_output: PostToolUseOutput | None = field(default=None, repr=False)
 
+    def _preview_contained_in_content(self, preview: str) -> bool:
+        stripped = preview.strip()
+        if not stripped:
+            return True
+        if stripped in self.content:
+            return True
+        defanged = defang_untrusted_close_marker(stripped)
+        return defanged != stripped and defanged in self.content
+
+    def _untrusted_preview_source(self) -> str | None:
+        source = extract_untrusted_source(self.content)
+        if source:
+            return source
+        if self.result_kind == "search":
+            return "web_search"
+        if self.result_kind == "web" or self.evidence_type == "fetched":
+            return "web_fetch"
+        if self.result_kind == "terminal":
+            return "monitor"
+        return None
+
+    def _format_preview_for_context(self, preview: str) -> str:
+        if unwrap_host_untrusted_content(preview)[0] is not None:
+            return preview
+        source = self._untrusted_preview_source()
+        if source:
+            return wrap_untrusted_content(preview, source)
+        return preview
+
     def to_context_string(self) -> str:
         """Return the compact representation injected into model context.
 
@@ -174,10 +210,12 @@ class ToolResult:
             parts.append(f"[{', '.join(meta_parts)}]")
         if self.source_url and self.evidence_type == "fetched":
             parts.append(f"Source: {self.source_url}")
-        if self.content_preview and self.content_preview.strip() not in self.content:
-            parts.append(f"--- content preview ---\n{self.content_preview}")
-        elif self.artifact_preview and self.artifact_preview.strip() not in self.content:
-            parts.append(f"--- artifact preview ---\n{self.artifact_preview}")
+        if self.content_preview and not self._preview_contained_in_content(self.content_preview):
+            rendered_preview = self._format_preview_for_context(self.content_preview)
+            parts.append(f"--- content preview ---\n{rendered_preview}")
+        elif self.artifact_preview and not self._preview_contained_in_content(self.artifact_preview):
+            rendered_preview = self._format_preview_for_context(self.artifact_preview)
+            parts.append(f"--- artifact preview ---\n{rendered_preview}")
         if self.artifact_id:
             rendered = "\n".join(parts)
             if f"read_artifact('{self.artifact_id}')" not in rendered and f'read_artifact("{self.artifact_id}")' not in rendered:

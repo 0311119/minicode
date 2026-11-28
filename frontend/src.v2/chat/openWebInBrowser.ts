@@ -45,6 +45,10 @@ export function registerAddressBarFocusHandler(handler: AddressBarFocusHandler):
   };
 }
 
+export function createManualBrowserTabId(): string {
+  return `manual_${crypto.randomUUID()}`;
+}
+
 export function isPreviewableHttpUrl(value: string): boolean {
   return parseHttpUrl(value) !== null;
 }
@@ -70,7 +74,7 @@ function openBrowserUrl(parsedUrl: URL, conversationId: string, disposition?: Br
   const state = useAppStore.getState();
   if (conversationId === browserOwnerId(state)) state.setRightStackTab("browser");
   const request: BrowserRequest = { kind: "open", id: ++requestSequence, url: parsedUrl.toString(), conversationId,
-    ...(disposition === "new-tab" ? { targetId: `manual:${crypto.randomUUID()}` } : {}) };
+    ...(disposition === "new-tab" ? { targetId: createManualBrowserTabId() } : {}) };
   pendingRequests.set(request.id, request);
   listeners.forEach((listener) => listener(request));
   return true;
@@ -98,7 +102,7 @@ export function projectBrowserRequestEvent(event: EmbeddedBrowserState): void {
 
 function openBackgroundBrowserUrl(url: string, conversationId: string): boolean {
   if (!isDesktop()) return false;
-  const targetId = `manual:${crypto.randomUUID()}`;
+  const targetId = createManualBrowserTabId();
   const request: Extract<BrowserRequest, { kind: "background" }> = {
     kind: "background", id: ++requestSequence, url, conversationId, phase: "pending",
     target: { id: targetId, conversationId, type: "page", url, title: "新标签页", active: false,

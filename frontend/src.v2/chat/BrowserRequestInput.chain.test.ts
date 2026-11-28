@@ -1,7 +1,8 @@
 /* @vitest-environment jsdom */
+import { createRequire } from "node:module";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
-import { __resetOpenWebInBrowserForTests, openWebInBrowser, isPreviewableHttpUrl, isBackgroundBrowserPage,
+import { __resetOpenWebInBrowserForTests, createManualBrowserTabId, openWebInBrowser, isPreviewableHttpUrl, isBackgroundBrowserPage,
   projectBrowserRequestEvent, subscribeBrowserRequests, transferDraftBrowserRequests } from "./openWebInBrowser";
 import { readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
 import type { EmbeddedBrowserState } from "../desktop/runtime";
@@ -186,5 +187,40 @@ describe("actual browser request input owner", () => {
     const afterClose: unknown[] = [];
     subscribeBrowserRequests(request => afterClose.push(request));
     expect(afterClose).toEqual([]);
+  });
+
+  it("D-BROWSER-MODIFIER-TAB-ID-REJECTED: generates foreground/background tab IDs accepted by real desktop assertViewId", async () => {
+    const managerPath = decodeURIComponent(
+      new URL("../../../desktop/embedded-browser-manager.js", import.meta.url).pathname.replace(/^\/@fs/, ""),
+    );
+    const desktopRequire = createRequire(managerPath);
+    const desktopManager = desktopRequire(managerPath) as {
+      assertViewId: (value: unknown) => string;
+      ID_PATTERN: RegExp;
+    };
+
+    expect(desktopManager.ID_PATTERN.test(createManualBrowserTabId())).toBe(true);
+    expect(() => desktopManager.assertViewId(`manual:${crypto.randomUUID()}`)).toThrow("Invalid embedded browser tab id.");
+
+    const backgroundIds: string[] = [];
+    const foregroundIds: string[] = [];
+    const unsubscribe = subscribeBrowserRequests(request => {
+      if (request.kind === "background" && request.phase === "pending") backgroundIds.push(request.target.id);
+      if (request.kind === "open" && request.targetId) foregroundIds.push(request.targetId);
+    });
+    try {
+      expect(openWebInBrowser("https://example.test/page-b", { disposition: "new-background-tab" })).toBe(true);
+      await vi.waitFor(() => expect(native.navigate).toHaveBeenCalledTimes(1));
+      expect(openWebInBrowser("https://example.test/page-b", { disposition: "new-tab" })).toBe(true);
+      expect(backgroundIds).toHaveLength(1);
+      expect(foregroundIds).toHaveLength(1);
+      for (const id of [...backgroundIds, ...foregroundIds]) {
+        expect(desktopManager.ID_PATTERN.test(id)).toBe(true);
+        expect(desktopManager.assertViewId(id)).toBe(id);
+      }
+      expect(native.navigate).toHaveBeenCalledWith("owner", backgroundIds[0], "https://example.test/page-b");
+    } finally {
+      unsubscribe();
+    }
   });
 });

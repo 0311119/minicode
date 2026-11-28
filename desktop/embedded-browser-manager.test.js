@@ -501,3 +501,24 @@ test("clearBrowsingData filters history and downloads by timeRange, summarizes c
   assert.equal(personal.listPasswords().items.length, 1);
   assert.equal(manager.getSitePolicy().sites.length, 0);
 });
+
+test("D-BROWSER-MODIFIER-TAB-ID-REJECTED: embedded browser assertViewId and create enforce strict ID_PATTERN while accepting manual_<uuid>", async () => {
+  const manager = require("./embedded-browser-manager");
+  const windowInstanceId = "win-tab-id-contract";
+  manager.init({
+    getWindowByInstanceId: (id) => (id === windowInstanceId ? { isDestroyed: () => false } : null),
+    lookupHostAddresses: async () => [{ address: "93.184.216.34", family: 4 }],
+  });
+
+  const validId = `manual_${crypto.randomUUID()}`;
+  assert.equal(manager.ID_PATTERN.test(validId), true);
+  assert.equal(manager.assertViewId(validId), validId);
+
+  for (const legacyOrMalicious of [`manual:${crypto.randomUUID()}`, "bad:id", "../escape", "with space", ""]) {
+    assert.throws(() => manager.assertViewId(legacyOrMalicious), /Invalid embedded browser tab id\./);
+    await assert.rejects(
+      () => manager.create({ id: legacyOrMalicious, url: "https://example.com/", conversation_id: "conv-contract", window_instance_id: windowInstanceId }),
+      /Invalid embedded browser tab id\./,
+    );
+  }
+});

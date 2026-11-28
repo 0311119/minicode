@@ -82,8 +82,8 @@ it.each(["https://example.com/docs", "http://127.0.0.1:12345/"])("uses the nativ
   const event = new MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 });
   fireEvent(screen.getByRole("link", { name: "Native link" }), event);
   expect(event.defaultPrevented).toBe(true);
-  await waitFor(() => expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith("owner", expect.stringMatching(/^manual:/), url));
-  expect(requested[0]).toMatchObject({ kind: "background", url, targetId: expect.stringMatching(/^manual:/) });
+  await waitFor(() => expect(mocks.navigate).toHaveBeenCalledExactlyOnceWith("owner", expect.stringMatching(/^manual_[a-zA-Z0-9_-]+$/), url));
+  expect(requested[0]).toMatchObject({ kind: "background", url, targetId: expect.stringMatching(/^manual_[a-zA-Z0-9_-]+$/) });
   expect(mocks.openExternal).not.toHaveBeenCalled();
   expect(useAppStore.getState()).toMatchObject({ rightStackTab: "tasks", rightPanelOpen: false });
   unsubscribe();
@@ -97,7 +97,7 @@ it("routes Shift-middle to an independent foreground tab request without using t
   fireEvent(screen.getByRole("link", { name: "Native link" }), new MouseEvent("auxclick", {
     bubbles: true, cancelable: true, button: 1, shiftKey: true,
   }));
-  await waitFor(() => expect(requested).toEqual([{ kind: "open", targetId: expect.stringMatching(/^manual:/) }]));
+  await waitFor(() => expect(requested).toEqual([{ kind: "open", targetId: expect.stringMatching(/^manual_[a-zA-Z0-9_-]+$/) }]));
   expect(mocks.openExternal).not.toHaveBeenCalled();
   expect(mocks.navigate).not.toHaveBeenCalled();
   expect(useAppStore.getState()).toMatchObject({ rightStackTab: "browser", rightPanelOpen: true });

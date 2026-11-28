@@ -2786,4 +2786,6 @@ module.exports = {
   normalizeBrowserSettings,
   availableDownloadPathIn,
   requireConversationId,
+  assertViewId,
+  ID_PATTERN,
 };

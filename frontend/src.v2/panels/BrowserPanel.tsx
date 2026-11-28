@@ -383,6 +383,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const pageGenerationRef = useRef(0);
   const inspectorRequestRef = useRef(0);
   const navigationRequestsRef = useRef(new Map<string, number>());
+  const inFlightNavigationsRef = useRef(new Set<string>());
   const activeTab = useMemo(
     () => tabs.find((tab) => tab.id === activeId) ?? tabs[0],
     [activeId, tabs],
@@ -493,6 +494,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     createdIdsRef.current.clear();
     visibleIdsRef.current.clear();
     navigationRequestsRef.current.clear();
+    inFlightNavigationsRef.current.clear();
     activeIdRef.current = initialTab.id;
     setTabs(initialTabs);
     setActiveId(initialTab.id);
@@ -683,6 +685,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     const request = (navigationRequestsRef.current.get(tabId) ?? 0) + 1;
     savedPagesToRestoreRef.current.delete(tabId);
     navigationRequestsRef.current.set(tabId, request);
+    inFlightNavigationsRef.current.add(tabId);
     const isCurrent = () => ownerRef.current === owner
       && ownerGenerationRef.current === generation
       && navigationRequestsRef.current.get(tabId) === request;
@@ -721,6 +724,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           : tab
       )));
       return false;
+    } finally {
+      if (isCurrent()) inFlightNavigationsRef.current.delete(tabId);
     }
   }, [reconcileNativeTab, syncBounds]);
 
@@ -843,6 +848,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     createdIdsRef.current.delete(tabId);
     savedPagesToRestoreRef.current.delete(tabId);
     navigationRequestsRef.current.delete(tabId);
+    inFlightNavigationsRef.current.delete(tabId);
     const index = tabsRef.current.findIndex((tab) => tab.id === tabId);
     if (index < 0) return;
     const liveTabs = tabsRef.current.filter((tab) => tab.id !== tabId);
@@ -1027,6 +1033,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     if (!owner) return;
     const request = (navigationRequestsRef.current.get(tabId) ?? 0) + 1;
     navigationRequestsRef.current.set(tabId, request);
+    inFlightNavigationsRef.current.add(tabId);
     const isCurrent = () => ownerRef.current === owner
       && ownerGenerationRef.current === generation
       && navigationRequestsRef.current.get(tabId) === request;
@@ -1060,6 +1067,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
       setTabs((current) => current.map((tab) => tab.id === tabId
         ? { ...tab, loading: false, error: error instanceof Error ? error.message : "浏览器操作失败。" }
         : tab));
+    } finally {
+      if (isCurrent()) inFlightNavigationsRef.current.delete(tabId);
     }
   }, [reconcileNativeTab]);
 
@@ -1130,8 +1139,16 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           return;
         }
         // Present the existing native target. Explicit new tabs are created by
-        // the tab control; readiness events must not multiply the same page.
-        const existing = tabsRef.current.find((tab) => tab.url === request.url);
+        // the tab control; readiness events must not multiply the same page,
+        // and failed or unbacked tabs must not block opening a working page.
+        const existing = tabsRef.current.find((tab) => (
+          tab.url === request.url
+          && !tab.error
+          && (createdIdsRef.current.has(tab.id)
+            || inFlightNavigationsRef.current.has(tab.id)
+            || savedPagesToRestoreRef.current.has(tab.id)
+            || isBackgroundBrowserPage({ id: tab.id, conversationId: ownerRef.current }))
+        ));
         if (existing) {
           activeIdRef.current = existing.id;
           setActiveId(existing.id);
@@ -1174,14 +1191,19 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     const owner = ownerRef.current;
     const generation = ownerGenerationRef.current;
     if (!owner) return false;
-    if (createdIdsRef.current.has(tabId) || navigationRequestsRef.current.has(tabId)
+    if (createdIdsRef.current.has(tabId) || inFlightNavigationsRef.current.has(tabId)
       || isBackgroundBrowserPage({ id: tabId, conversationId: owner })) {
       try {
         const closed = await embeddedBrowserClose(owner, tabId);
         if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
         if (!closed) {
-          await reconcileNativeTab(tabId);
+          const stillNative = await reconcileNativeTab(tabId).catch(() => true);
           if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
+          if (!stillNative && !inFlightNavigationsRef.current.has(tabId)
+            && !isBackgroundBrowserPage({ id: tabId, conversationId: owner })) {
+            removeClosedTab(tabId);
+            return true;
+          }
           setTabs((current) => current.map((tab) => (
             tab.id === tabId ? { ...tab, error: "Desktop browser rejected the close request." } : tab
           )));
@@ -1189,8 +1211,13 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         }
       } catch (error) {
         if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
-        await reconcileNativeTab(tabId).catch(() => false);
+        const stillNative = await reconcileNativeTab(tabId).catch(() => true);
         if (ownerRef.current !== owner || ownerGenerationRef.current !== generation) return false;
+        if (!stillNative && !inFlightNavigationsRef.current.has(tabId)
+          && !isBackgroundBrowserPage({ id: tabId, conversationId: owner })) {
+          removeClosedTab(tabId);
+          return true;
+        }
         setTabs((current) => current.map((tab) => (
           tab.id === tabId
             ? { ...tab, error: error instanceof Error ? error.message : "关闭标签页失败。" }

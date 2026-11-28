@@ -1,5 +1,6 @@
 /* @vitest-environment jsdom */
 
+import { createRequire } from "node:module";
 import { sidebarWidthHost } from "../../test/sidebar-width-host";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -2232,5 +2233,111 @@ describe("BrowserPanel", () => {
     const stopReplay = subscribeBrowserRequests(request => replay.push(request));
     expect(replay).toEqual([]);
     stopReplay(); unsubscribe();
+  });
+
+  it("D-BROWSER-MODIFIER-TAB-ID-REJECTED: enforces real desktop assertViewId on foreground/background tabs and keeps failed tabs recoverable and closable", async () => {
+    const managerPath = decodeURIComponent(
+      new URL("../../../desktop/embedded-browser-manager.js", import.meta.url).pathname.replace(/^\/@fs/, ""),
+    );
+    const desktopRequire = createRequire(managerPath);
+    const desktopManager = desktopRequire(managerPath) as {
+      assertViewId: (value: unknown) => string;
+      ID_PATTERN: RegExp;
+    };
+
+    const nativeTargets = new Map<string, EmbeddedBrowserState>();
+    let failNextNavigate = false;
+    runtimeMocks.list.mockReset().mockImplementation(async () => Array.from(nativeTargets.values()));
+    runtimeMocks.navigate.mockReset().mockImplementation(async (owner: string, id: string, url: string) => {
+      desktopManager.assertViewId(id);
+      if (failNextNavigate) {
+        failNextNavigate = false;
+        throw new Error("Simulated desktop navigation failure");
+      }
+      const next = { ...page(id, `Title ${url}`, url), conversationId: owner };
+      nativeTargets.set(id, next);
+      return next;
+    });
+    runtimeMocks.close.mockReset().mockImplementation(async (_owner: string, id: string) => {
+      desktopManager.assertViewId(id);
+      return nativeTargets.delete(id);
+    });
+
+    const ref = createRef<BrowserPanelHandle>();
+    useAppStore.setState({ rightPanelOpen: true, rightStackTab: "tasks", draft: "KEEP_BROWSER_CHAT_DRAFT" });
+    render(<BrowserPanel ref={ref} />);
+    await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.tabs).toHaveLength(1));
+    const blankId = readBrowserWorkbench("conv-browser")!.activeId;
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    act(() => address.focus());
+    fireEvent.change(address, { target: { value: "UNSENT_EXISTING_ADDRESS" } });
+
+    // 1) Ordinary open A creates a working native page while keeping dirty blank tab -> navigate replaces dirty? Wait: blank is reusableBlank when !url!
+    // Open A first, then enter unsent address on A.
+    const openedForegroundIds: string[] = [];
+    const openedBackgroundIds: string[] = [];
+    const unsubscribe = subscribeBrowserRequests(request => {
+      if (request.kind === "background" && request.phase === "pending") openedBackgroundIds.push(request.target.id);
+      if (request.kind === "open" && request.targetId) openedForegroundIds.push(request.targetId);
+    });
+    try {
+      act(() => { openWebInBrowser("https://owned.example/page-a"); });
+      await waitFor(() => expect(nativeTargets.has(blankId)).toBe(true));
+      await waitFor(() => expect(screen.getByRole("tab", { name: "Title https://owned.example/page-a" })).toBeTruthy());
+      expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(blankId);
+
+      // Preserve unsent address draft on active tab A.
+      fireEvent.change(address, { target: { value: "UNSENT_EXISTING_ADDRESS" } });
+
+      // 2) Background open B uses desktop-valid manual_<uuid>, loads B in background, preserves A active + address draft + rightStackTab/chat draft.
+      useAppStore.getState().setRightStackTab("tasks");
+      act(() => { expect(openWebInBrowser("https://owned.example/page-b", { disposition: "new-background-tab" })).toBe(true); });
+      await waitFor(() => expect(openedBackgroundIds).toHaveLength(1));
+      const bgId = openedBackgroundIds[0];
+      expect(desktopManager.ID_PATTERN.test(bgId)).toBe(true);
+      await waitFor(() => expect(nativeTargets.has(bgId)).toBe(true));
+      expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(blankId);
+      expect(address.value).toBe("UNSENT_EXISTING_ADDRESS");
+      expect(useAppStore.getState()).toMatchObject({ rightStackTab: "tasks", draft: "KEEP_BROWSER_CHAT_DRAFT" });
+
+      // 3) Shift foreground new-tab B creates a second desktop-valid manual_<uuid> tab and activates it.
+      act(() => { expect(openWebInBrowser("https://owned.example/page-b", { disposition: "new-tab" })).toBe(true); });
+      await waitFor(() => expect(openedForegroundIds).toHaveLength(1));
+      const fgId = openedForegroundIds[0];
+      expect(desktopManager.ID_PATTERN.test(fgId)).toBe(true);
+      expect(fgId).not.toBe(bgId);
+      await waitFor(() => expect(nativeTargets.has(fgId)).toBe(true));
+      await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(fgId));
+      expect(useAppStore.getState()).toMatchObject({ rightStackTab: "browser", draft: "KEEP_BROWSER_CHAT_DRAFT" });
+
+      // 4) Ordinary click on B reuses a healthy native page instead of spawning another tab.
+      const countBeforeReuse = nativeTargets.size;
+      act(() => { openWebInBrowser("https://owned.example/page-b"); });
+      expect(nativeTargets.size).toBe(countBeforeReuse);
+      expect(screen.getAllByRole("tab")).toHaveLength(3);
+
+      // 5) Failed new-tab C must NOT be reused on subsequent ordinary click C and MUST be cleanly closable.
+      failNextNavigate = true;
+      act(() => { expect(openWebInBrowser("https://owned.example/page-c", { disposition: "new-tab" })).toBe(true); });
+      await waitFor(() => expect(openedForegroundIds).toHaveLength(2));
+      const failedId = openedForegroundIds[1];
+      await waitFor(() => expect(screen.getByText("Simulated desktop navigation failure")).toBeTruthy());
+      expect(nativeTargets.has(failedId)).toBe(false);
+
+      // Ordinary click on page-c creates a fresh working tab rather than selecting the failed tab.
+      act(() => { expect(openWebInBrowser("https://owned.example/page-c")).toBe(true); });
+      await waitFor(() => expect(Array.from(nativeTargets.values()).some(item => item.url === "https://owned.example/page-c")).toBe(true));
+      const workingC = Array.from(nativeTargets.values()).find(item => item.url === "https://owned.example/page-c")!;
+      expect(workingC.id).not.toBe(failedId);
+      await waitFor(() => expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(workingC.id));
+
+      // Closing the failed tab removes it cleanly without desktop close rejection.
+      await act(async () => { expect(await ref.current!.close(failedId)).toBe(true); });
+      expect(readBrowserWorkbench("conv-browser")?.tabs.some(tab => tab.id === failedId)).toBe(false);
+      expect(readBrowserWorkbench("conv-browser")?.activeId).toBe(workingC.id);
+      expect(useAppStore.getState().draft).toBe("KEEP_BROWSER_CHAT_DRAFT");
+    } finally {
+      unsubscribe();
+    }
   });
 });

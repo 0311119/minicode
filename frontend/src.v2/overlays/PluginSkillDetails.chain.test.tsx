@@ -361,6 +361,8 @@ it("FE-SKILL-PREVIEW-MARKDOWN-PROSE-SCOPE: scopes SkillDetailsDialog Markdown wi
   const skillMarkdown = [
     "# Review notes",
     "",
+    "# Body Title",
+    "",
     "## Skill Section",
     "",
     "Paragraph with `inlineSkillCode`.",
@@ -383,7 +385,8 @@ it("FE-SKILL-PREVIEW-MARKDOWN-PROSE-SCOPE: scopes SkillDetailsDialog Markdown wi
 
   try {
     const dialog = await openSkill();
-    const h2 = await within(dialog).findByRole("heading", { name: "Skill Section" });
+    const h1 = await within(dialog).findByRole("heading", { level: 1, name: "Body Title" });
+    const h2 = await within(dialog).findByRole("heading", { level: 2, name: "Skill Section" });
     const bodyContainer = h2.closest(".skill-details-body") as HTMLElement | null;
     expect(bodyContainer).toBeTruthy();
     expect(bodyContainer!.classList.contains("md-prose")).toBe(true);
@@ -397,11 +400,18 @@ it("FE-SKILL-PREVIEW-MARKDOWN-PROSE-SCOPE: scopes SkillDetailsDialog Markdown wi
     expect(quote.textContent).toContain("Skill quote block");
     expect(code.textContent).toBe("inlineSkillCode");
 
+    const h1Style = getComputedStyle(h1);
     const h2Style = getComputedStyle(h2);
     const ulStyle = getComputedStyle(ul);
     const thStyle = getComputedStyle(th);
-    // Uses skill-specific small heading scale (text-sm / 12px top / 6px bottom), not 17.5px chat heading.
+    // Aligns with Codex Electron heading-base (18px / 1.33) for h1 and text-sm (13px / calc(1.25 / 0.875)) for h2.
+    expect(h1Style.fontSize).toBe("18px");
+    expect(h1Style.lineHeight).toBe("1.33");
+    expect(h1Style.fontWeight).toBe("var(--fw-semibold)");
+    expect(h1Style.marginTop).toBe("16px");
+    expect(h1Style.marginBottom).toBe("8px");
     expect(h2Style.fontSize).toBe("var(--text-sm)");
+    expect(h2Style.lineHeight).toMatch(/^calc\((?:1\.25\s*\/\s*0?\.875|1\.42857\d*)\)$/);
     expect(h2Style.fontWeight).toBe("var(--fw-semibold)");
     expect(h2Style.marginTop).toBe("12px");
     expect(h2Style.marginBottom).toBe("6px");

@@ -1576,8 +1576,22 @@ describe("MessageList cell UI", () => {
     }
   });
 
-  function setupRealAnchorCollisionGeometry(turnCount: number, workTurnIndices: readonly number[] = [2]) {
-    const viewportHeight = 600;
+  function setupRealAnchorCollisionGeometry(
+    turnCount: number,
+    workTurnIndices: readonly number[] = [2],
+    options?: {
+      viewportHeight?: number;
+      tailInnerHeight?: number;
+      tailOuterHeight?: number;
+      scrollIntoViewMarkTop?: number;
+      exactTotalHeight?: boolean;
+      captureResizeObservers?: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }>;
+    },
+  ) {
+    const viewportHeight = options?.viewportHeight ?? 600;
+    const tailInnerHeight = options?.tailInnerHeight ?? 240;
+    const tailOuterHeight = options?.tailOuterHeight;
+    const scrollIntoViewMarkTop = options?.scrollIntoViewMarkTop ?? 329.75;
     const USER_ZONE_HEIGHT = 88.5;
     const WORK_EXPANDED_HEIGHT = 120;
     const WORK_COMMENTARY_HEIGHT = 80;
@@ -1601,7 +1615,12 @@ describe("MessageList cell UI", () => {
     };
     const turnHasExpandedWork = (idx: number, turnHost?: HTMLElement | null) =>
       resolveWorkZoneForTurn(idx, turnHost)?.dataset.collapsed === "false";
-    const baseTurnHeight = (idx: number) => (idx === turnCount - 1 ? 240 : 320);
+    const baseTurnHeight = (idx: number) => (idx === turnCount - 1 ? tailInnerHeight : 320);
+    const tailReservedHeight = () => {
+      if (tailOuterHeight === undefined) return tailInnerHeight;
+      const tailEl = scrollElRef?.querySelector<HTMLElement>('[data-testid="latest-turn-tail"]');
+      return tailEl?.dataset.replyViewport === "true" ? tailOuterHeight : tailInnerHeight;
+    };
     const workExtraForIndex = (idx: number, turnHost?: HTMLElement | null) =>
       turnHasExpandedWork(idx, turnHost) ? WORK_EXPANDED_HEIGHT : 0;
     const turnTopOffset = (idx: number) => {
@@ -1611,12 +1630,15 @@ describe("MessageList cell UI", () => {
         if (workIdx < clamped) top += workExtraForIndex(workIdx);
       }
       if (idx >= turnCount) {
-        top += 240 + workExtraForIndex(turnCount - 1) + 10;
+        top += tailInnerHeight + workExtraForIndex(turnCount - 1) + 10;
       }
       return top;
     };
     const totalRenderedHeight = () => {
       if (!scrollElRef) return viewportHeight;
+      if (options?.exactTotalHeight) {
+        return Math.max(turnTopOffset(turnCount - 1) + tailReservedHeight(), viewportHeight);
+      }
       const virtualEl = scrollElRef.querySelector<HTMLElement>('[data-testid="virtual-turn-list"]');
       const turnsInDom = Array.from(scrollElRef.querySelectorAll<HTMLElement>("[data-turn-id]"));
       if (virtualEl) {
@@ -1643,12 +1665,22 @@ describe("MessageList cell UI", () => {
     const nativeScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
     const nativeScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 
-    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+    vi.stubGlobal("ResizeObserver", class {
+      entry: { callback: ResizeObserverCallback; targets: Set<Element> };
+      constructor(callback: ResizeObserverCallback) {
+        this.entry = { callback, targets: new Set() };
+        options?.captureResizeObservers?.push(this.entry);
+      }
+      observe(target: Element) { this.entry.targets.add(target); }
+      unobserve(target: Element) { this.entry.targets.delete(target); }
+      disconnect() { this.entry.targets.clear(); }
+    });
     const widthSpy = vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
       return this.dataset?.testid === "message-list-scroll" ? 800 : 0;
     });
     const offsetHeightSpy = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
       if (this.dataset?.testid === "message-list-scroll") return viewportHeight;
+      if (this.dataset?.testid === "latest-turn-tail") return tailReservedHeight();
       if (this.hasAttribute("data-turn-id")) {
         const idx = turnIndexFromId(this.dataset.turnId);
         return baseTurnHeight(idx) + workExtraForIndex(idx, this);
@@ -1671,9 +1703,9 @@ describe("MessageList cell UI", () => {
     });
     Object.defineProperty(HTMLElement.prototype, "scrollTo", {
       configurable: true,
-      value: vi.fn(function (this: HTMLElement, options: ScrollToOptions | number, y?: number) {
-        if (typeof options === "number") this.scrollTop = y ?? 0;
-        else if (options?.top !== undefined) this.scrollTop = options.top;
+      value: vi.fn(function (this: HTMLElement, optionsArg: ScrollToOptions | number, y?: number) {
+        if (typeof optionsArg === "number") this.scrollTop = y ?? 0;
+        else if (optionsArg?.top !== undefined) this.scrollTop = optionsArg.top;
         queueMicrotask(() => {
           if (this.isConnected) this.dispatchEvent(new Event("scroll"));
         });
@@ -1692,8 +1724,13 @@ describe("MessageList cell UI", () => {
       if (turnHost) {
         const idx = turnIndexFromId(turnHost.dataset.turnId);
         const workExtra = workExtraForIndex(idx, turnHost);
-        const height = baseTurnHeight(idx) + workExtra;
+        const isTailWrapper = this.dataset?.testid === "latest-turn-tail";
+        const isTailContent = this.parentElement?.dataset?.testid === "latest-turn-tail";
+        const height = isTailWrapper ? tailReservedHeight() : baseTurnHeight(idx) + workExtra;
         const outerTop = turnTopOffset(idx) - scrollTop;
+        if (isTailWrapper || isTailContent) {
+          return { left: 0, top: outerTop, right: 800, bottom: outerTop + height, width: 800, height, x: 0, y: outerTop, toJSON() {} } as DOMRect;
+        }
         const cellWrap = this.classList.contains("assistant-cell-wrap")
           ? this
           : this.closest<HTMLElement>(".assistant-cell-wrap");
@@ -1720,7 +1757,7 @@ describe("MessageList cell UI", () => {
       value: vi.fn(function (this: HTMLElement) {
         if (!scrollElRef) return;
         const rect = this.getBoundingClientRect();
-        scrollElRef.scrollTop = Math.max(0, scrollElRef.scrollTop + rect.top - 329.75);
+        scrollElRef.scrollTop = Math.max(0, scrollElRef.scrollTop + rect.top - scrollIntoViewMarkTop);
         scrollElRef.dispatchEvent(new Event("scroll"));
       }),
     });
@@ -1967,6 +2004,165 @@ describe("MessageList cell UI", () => {
       expect(useAppStore.getState().draft).toBe("KEEP_WORK_VS_REPLY_DRAFT");
     } finally {
       surfaceProjectionHook.transformTurns = null;
+      view.unmount();
+      geometry.restore();
+      releaseConversationReadingState(convId);
+    }
+  });
+
+  it("FE-CHAT-FIND-CLOSE-RESUMES-BOTTOM-FOLLOW: keeps recent search match position across ResizeObserver and 112px spacer threshold until user returns to bottom", async () => {
+    const convId = "conv-find-close-bottom-follow";
+    releaseConversationReadingState(convId);
+    const messages: ChatMessage[] = Array.from({ length: 45 }, (_, index) => {
+      const answer = index === 0
+        ? "HISTORY_TARGET_00 earliest answer paragraph"
+        : index === 44
+          ? "HISTORY_TARGET_44 latest answer paragraph"
+          : `answer paragraph ${index}`;
+      return [
+        { id: `u-${index}`, role: "user" as const, content: `question ${index}`, artifacts: [], timestamp: index + 1 },
+        {
+          id: `a-${index}`,
+          role: "assistant" as const,
+          content: answer,
+          artifacts: [],
+          timestamp: index + 1,
+          terminalStatus: "completed" as const,
+          isStreaming: false,
+          blocks: [{ type: "text", itemId: `ans-${index}`, source: "model_final", status: "completed", isStreaming: false, content: answer }],
+        },
+      ];
+    }).flat();
+
+    useAppStore.setState({
+      conversationId: convId,
+      conversations: [{ id: convId, title: "Bottom follow guard", updatedAt: "2026-11-28" }],
+      messages,
+      reducedMotion: true,
+      draft: "UNSENT_CHAT_FIND_HISTORY",
+    });
+
+    const capturedObservers: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+    // Real layout: clientHeight=588, tailOuter=524, tailInner=473 (spacer=51px),
+    // mark at y=317.5 puts scrollTop=14322 (83px from search-mode bottom, 134px from close-mode bottom with 51px spacer).
+    const geometry = setupRealAnchorCollisionGeometry(45, [], {
+      viewportHeight: 588,
+      tailInnerHeight: 473,
+      tailOuterHeight: 524,
+      scrollIntoViewMarkTop: 317.5,
+      exactTotalHeight: true,
+      captureResizeObservers: capturedObservers,
+    });
+    const containerRef = createRef<HTMLDivElement>();
+    const listRef = createRef<MessageListHandle>();
+    const Harness = ({ open }: { open: boolean }) => {
+      const close = () => {
+        listRef.current?.captureSearchCloseAnchor();
+        view.rerender(<Harness open={false} />);
+      };
+      return (
+        <>
+          {open && <ChatSearch containerRef={containerRef} onClose={close} />}
+          <main ref={containerRef}>
+            <TranscriptSearchContext.Provider value={open}>
+              <MessageList ref={listRef} searchActive={open} />
+            </TranscriptSearchContext.Provider>
+          </main>
+        </>
+      );
+    };
+
+    const view = render(<Harness open />);
+    try {
+      await screen.findByText("HISTORY_TARGET_44 latest answer paragraph");
+      const scrollEl = view.getByTestId("message-list-scroll");
+      geometry.setScrollEl(scrollEl);
+      const flushFrames = async (count = 5) => {
+        for (let i = 0; i < count; i += 1) {
+          await act(async () => {
+            await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+          });
+        }
+      };
+      const triggerObservedResizes = () => {
+        act(() => {
+          for (const observer of capturedObservers) {
+            if (observer.targets.size === 0) continue;
+            observer.callback(
+              Array.from(observer.targets, (target) => ({
+                target,
+                contentRect: {
+                  width: 800,
+                  height: target === scrollEl ? geometry.viewportHeight : scrollEl.scrollHeight,
+                } as DOMRectReadOnly,
+              }) as ResizeObserverEntry),
+              {} as ResizeObserver,
+            );
+          }
+        });
+      };
+
+      // Initial resize callback seeds useReplyViewport with clientHeight=588.
+      triggerObservedResizes();
+
+      // 1) Search HISTORY_TARGET_44 -> close with X -> flush alignment & ResizeObserver + RAFs.
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_44" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preBtnTop44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+      const expectedScrollTop = scrollEl.scrollTop;
+      expect(scrollEl.scrollHeight - expectedScrollTop - geometry.viewportHeight).toBe(83);
+
+      fireEvent.click(view.getByRole("button", { name: "关闭搜索" }));
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      await flushFrames(6);
+      triggerObservedResizes();
+      await flushFrames(6);
+
+      const postBtnTop44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+      expect(Math.abs(postBtnTop44 - preBtnTop44)).toBeLessThanOrEqual(1);
+      expect(Math.abs(scrollEl.scrollTop - expectedScrollTop)).toBeLessThanOrEqual(1);
+      expect(scrollEl.scrollHeight - scrollEl.scrollTop - geometry.viewportHeight).toBe(134);
+      // Button is hidden because effective gap (134 - 51 = 83px) < 112px threshold, yet position must NOT jump to bottom.
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("data-visible")).toBe("false");
+
+      // 2) Reopen, search HISTORY_TARGET_44 -> close with Escape -> same position stability across ResizeObserver.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_44" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preEscTop44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      await flushFrames(6);
+      triggerObservedResizes();
+      await flushFrames(6);
+
+      const postEscTop44 = document.querySelector<HTMLElement>('[data-turn-id="a-44"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+      expect(Math.abs(postEscTop44 - preEscTop44)).toBeLessThanOrEqual(1);
+      expect(Math.abs(scrollEl.scrollTop - expectedScrollTop)).toBeLessThanOrEqual(1);
+
+      // 3) Earliest match (a-0) shows scroll-to-bottom button, and clicking it still scrolls cleanly to bottom.
+      view.rerender(<Harness open />);
+      fireEvent.change(view.getByLabelText("搜索对话内容"), { target: { value: "HISTORY_TARGET_00" } });
+      await waitFor(() => expect(view.getByText("1 个结果，共 1 个结果")).toBeTruthy());
+      const preEscTop00 = document.querySelector<HTMLElement>('[data-turn-id="a-0"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+
+      fireEvent.keyDown(view.getByLabelText("搜索对话内容"), { key: "Escape" });
+      await waitFor(() => expect(view.queryByRole("search")).toBeNull());
+      await flushFrames(6);
+      triggerObservedResizes();
+      await flushFrames(6);
+
+      const postEscTop00 = document.querySelector<HTMLElement>('[data-turn-id="a-0"] .assistant-cell-wrap')!.getBoundingClientRect().top;
+      expect(Math.abs(postEscTop00 - preEscTop00)).toBeLessThanOrEqual(1);
+      expect(screen.getByTestId("scroll-to-bottom-button").getAttribute("data-visible")).toBe("true");
+
+      fireEvent.click(screen.getByRole("button", { name: "回到底部" }));
+      await flushFrames(4);
+      expect(scrollEl.scrollTop).toBe(scrollEl.scrollHeight);
+      expect(useAppStore.getState().messages).toHaveLength(90);
+      expect(useAppStore.getState().draft).toBe("UNSENT_CHAT_FIND_HISTORY");
+    } finally {
       view.unmount();
       geometry.restore();
       releaseConversationReadingState(convId);

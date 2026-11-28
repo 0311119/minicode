@@ -771,6 +771,7 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
     }
     if (anchor.fromActiveMatch || !isNearBottom.current) {
       cancelBottomScroll();
+      navigationHoldRef.current = true;
       isNearBottom.current = false;
       setIsFollowing(false);
       setShowScrollBtn(true);
@@ -1008,7 +1009,18 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
         turnVirtualizer.getTotalSize() + (turnVirtualizer.options.scrollMargin ?? 0) - scrollEl.clientHeight,
       );
       if (currentScrollTop <= maxVirtualOffset) {
+        if (programmaticScrollRafRef.current !== null) {
+          cancelAnimationFrame(programmaticScrollRafRef.current);
+          programmaticScrollRafRef.current = null;
+        }
+        programmaticScrollRef.current = true;
+        lastScrollTopRef.current = scrollEl.scrollTop;
         turnVirtualizer.scrollToOffset(currentScrollTop, { align: "start", behavior: "auto" });
+        programmaticScrollRafRef.current = requestAnimationFrame(() => {
+          programmaticScrollRafRef.current = null;
+          programmaticScrollRef.current = false;
+          lastScrollTopRef.current = scrollEl.scrollTop;
+        });
       } else {
         const wasProgrammatic = programmaticScrollRef.current;
         programmaticScrollRef.current = true;
@@ -1085,10 +1097,8 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
       }
       const hasLayout = scrollEl.getBoundingClientRect().height > 0;
       if (hasLayout && pendingSearchAnchorRef.current === pendingSearchAnchor) {
-        if (scrollEl.clientHeight > 0 && !shouldShowScrollButton(scrollEl)) {
-          isNearBottom.current = true;
-          setIsFollowing(true);
-          setShowScrollBtn(false);
+        if (scrollEl.clientHeight > 0) {
+          setShowScrollBtn(shouldShowScrollButton(scrollEl));
         }
         pendingSearchAnchorRef.current = null;
         setPendingSearchAnchor((current) => (current === pendingSearchAnchor ? null : current));
@@ -1243,7 +1253,10 @@ export const MessageList = forwardRef<MessageListHandle, { searchActive?: boolea
         return;
       }
       showScrollbarBriefly();
-      if (navigationHoldRef.current) { setShowScrollBtn(shouldShowScrollButton(el)); return; }
+      if (navigationHoldRef.current || pendingSearchAnchorRef.current !== null) {
+        setShowScrollBtn(shouldShowScrollButton(el));
+        return;
+      }
       if (el.scrollTop <= 160) revealEarlierHistory();
       // Any user-driven upward scroll (wheel OR drag) disengages auto-follow —
       // the old 80px band yanked users back who scrolled up < 80px to read.

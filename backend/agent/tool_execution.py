@@ -610,11 +610,20 @@ def _force_artifact_for_oversized_tool_result(
             f"Call read_artifact with artifact_id='{artifact_id}' (offset/limit accepted) for the full output.",
         ]
     )
+    artifact_preview = result.artifact_preview
+    if artifact_preview is None:
+        from backend.tools.untrusted import unwrap_host_untrusted_content, wrap_untrusted_content
+
+        wrapped_source, inner_body = unwrap_host_untrusted_content(content)
+        if wrapped_source is not None:
+            artifact_preview = wrap_untrusted_content(truncate_tool_result(inner_body), wrapped_source)
+        else:
+            artifact_preview = truncate_tool_result(content)
     return replace(
         result,
         content=summary,
         artifact_id=artifact_id,
-        artifact_preview=result.artifact_preview or truncate_tool_result(content),
+        artifact_preview=artifact_preview,
         display_summary=result.display_summary
         or f"Stored large result from {tc.name} as artifact",
         limitation=result.limitation or "large result stored as artifact",
