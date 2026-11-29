@@ -55,9 +55,16 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
     url.searchParams.set("workspace_root", workspaceRoot); appendWorkspaceOwner(url, owner); return url;
   };
   useEffect(() => {
-    loaded.current = null; operation.current?.abort();
+    loaded.current = null;
+    const controller = operation.current;
+    operation.current = null;
+    controller?.abort();
     setStatus(null); setBusy(""); setError(""); setFeedback(""); setUrl("");
-    return () => operation.current?.abort();
+    return () => {
+      const current = operation.current;
+      operation.current = null;
+      current?.abort();
+    };
   }, [workspaceRoot, conversationId]);
   useEffect(() => {
     const refreshPreferences = () => setRevision((value) => value + 1);
@@ -73,7 +80,14 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       return response.json() as Promise<DeliveryStatus>;
     }).then((next) => { if (!controller.signal.aborted && useAppStore.getState().conversationId === conversationId && useAppStore.getState().workingDirectory === workspaceRoot) {
+      const previous = loaded.current;
       loaded.current = { value: next, owner, conversationId, root: workspaceRoot };
+      if (previous && !owns(previous)) {
+        const current = operation.current;
+        operation.current = null;
+        current?.abort();
+        setBusy("");
+      }
       setStatus(next); setRemote((value) => next.remotes?.includes(value) ? value : next.remotes?.[0] ?? "");
     } })
       .catch((reason) => { if (!controller.signal.aborted) { setStatus(null); setError(String(reason)); } })
@@ -109,7 +123,12 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
       if (action === "commit") setMessage("");
       setRevision((value) => value + 1); onChanged();
     } catch (reason) { if (owns(snapshot) && !controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
-    finally { if (owns(snapshot) && operation.current === controller) setBusy(""); }
+    finally {
+      if (operation.current === controller) {
+        operation.current = null;
+        setBusy("");
+      }
+    }
   };
   const generate = async (kind: "commit" | "pull_request") => {
     const snapshot = loaded.current;
@@ -132,7 +151,12 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         setBody((current) => current.trim() ? current : result.body);
       }
     } catch (reason) { if (owns(snapshot) && !controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
-    finally { if (owns(snapshot) && operation.current === controller) setBusy(""); }
+    finally {
+      if (operation.current === controller) {
+        operation.current = null;
+        setBusy("");
+      }
+    }
   };
   const github = status?.github;
   const draftPR = status ? status.preferences.create_draft_pull_requests : true;
