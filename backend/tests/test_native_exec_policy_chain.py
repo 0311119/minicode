@@ -91,7 +91,10 @@ def output_command(text):
     return shlex.join(arguments), arguments
 
 
-def test_actual_packaged_engine_identity_and_source_parser():
+def test_actual_packaged_engine_identity_and_source_parser(monkeypatch):
+    # This case verifies the default package location independently of a host
+    # selecting an explicit runtime bundle for other execution-policy tests.
+    monkeypatch.delenv("MINICODE_EXECPOLICY_DIR", raising=False)
     native = NativeExecPolicyRuntime()
     assert native.directory.parent == Path(__file__).resolve().parents[1] / "permissions/resources/execpolicy"
     assert native.identity()["source_commit"] == SOURCE_COMMIT

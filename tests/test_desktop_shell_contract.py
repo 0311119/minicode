@@ -70,8 +70,9 @@ def test_desktop_main_supports_dynamic_backend_port_and_narrow_windows() -> None
     assert "MINICODE_BACKEND_PORT" in main_source
     assert "MINICODE_API_BASE_URL" in main_source
     assert "MINICODE_WS_BASE_URL" in main_source
-    # minWidth can be in main.js or window-manager.js
-    assert "minWidth: 390" in (main_source + window_source)
+    # The standard window uses the shared Codex-aligned minimum bounds.
+    assert "minWidth: 480" in window_source
+    assert "minWidth: DEFAULT_WINDOW_STATE.minWidth" in window_source
     # additionalArguments is in window-manager.js
     assert "additionalArguments" in (main_source + window_source)
     assert "--minicode-api-base-url=" in (main_source + window_source)

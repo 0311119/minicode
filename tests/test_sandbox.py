@@ -494,6 +494,6 @@ def test_seatbelt_unreadable_globs_use_anchored_component_regex(tmp_path: Path) 
     assert _seatbelt_regex_for_unreadable_glob("/tmp/repo/**/*.env") == (
         r"^/tmp/repo/(.*/)?[^/]*\.env$"
     )
-    assert f'(deny file-read* (regex #"{regex}"))' in profile
-    assert f'(deny file-write-unlink (regex #"{regex}"))' in profile
+    # One combined denial protects contents, metadata and every write operation.
+    assert f'(deny file-read* file-read-metadata file-write* (regex #"{regex}"))' in profile
     assert _seatbelt_policy_supported(resolved) is True

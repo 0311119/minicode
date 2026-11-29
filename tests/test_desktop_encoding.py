@@ -1,5 +1,8 @@
 import json
+import os
 from pathlib import Path
+import shlex
+import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -10,10 +13,21 @@ def test_desktop_dev_scripts_force_utf8_console_and_python_output() -> None:
     scripts = package_json["scripts"]
 
     for script_name in ("dev", "start", "start:client", "start:client:devfrontend"):
-        script = scripts[script_name].lower()
-        assert "chcp 65001" in script
-        assert "pythonutf8=1" in script
-        assert "pythonioencoding=utf-8" in script
+        command = shlex.split(scripts[script_name])
+        assert command[:2] == ["node", "scripts/run-desktop.js"]
+        launch = json.loads(subprocess.check_output(
+            command,
+            cwd=ROOT / "desktop",
+            env={**os.environ, "MINICODE_DESKTOP_DRY_RUN": "1", "ELECTRON_RUN_AS_NODE": "1"},
+            text=True,
+        ))
+        assert launch["env"]["PYTHONUTF8"] == "1"
+        assert launch["env"]["PYTHONIOENCODING"] == "utf-8"
+        assert launch["env"]["ELECTRON_RUN_AS_NODE_PRESENT"] is False
+
+    launcher = (ROOT / "desktop" / "scripts" / "run-desktop.js").read_text(encoding="utf-8")
+    assert 'if (process.platform === "win32")' in launcher
+    assert 'spawnSync("chcp.com", ["65001"]' in launcher
 
 
 def test_desktop_manual_launchers_force_utf8() -> None:
