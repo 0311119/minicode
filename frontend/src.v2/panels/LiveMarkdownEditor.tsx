@@ -9,7 +9,7 @@ import { defaultKeymap, history, historyKeymap, indentWithTab, invertedEffects, 
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, indentUnit, syntaxTree } from "@codemirror/language";
 import { findNext, findPrevious, gotoLine, search, searchKeymap } from "@codemirror/search";
-import { decodeMarkdownFragment, markdownHeadingSlug } from "../lib/markdown";
+import { assignMarkdownHeadingSlug, decodeMarkdownFragment, markdownHeadingSlug } from "../lib/markdown";
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { WorkspaceBufferTransaction } from "./applyWorkspaceBufferEdits";
 import { markdownSearchFeedback, markdownSearchPanelState, markdownSearchPhrases, openMarkdownFind, openMarkdownReplace, type MarkdownSearchLanguage } from "./live-markdown-search";
@@ -211,10 +211,7 @@ function buildMarkdownDecorations(state: EditorState, props: LiveMarkdownEditorP
       if (/^(ATX|Setext)Heading[1-6]$/.test(name)) {
         const level = Number(name.at(-1));
         const label = markdownNodeText(node.node, state.doc).trim();
-        const slug = markdownHeadingSlug(label);
-        const ordinal = (headingOrdinals.get(slug) ?? 0) + 1;
-        headingOrdinals.set(slug, ordinal);
-        const id = `${props.scopeId}-${slug}${ordinal > 1 ? `-${ordinal}` : ""}`;
+        const id = `${props.scopeId}-${assignMarkdownHeadingSlug(headingOrdinals, label)}`;
         decorations.push(Decoration.line({ class: `live-md-heading live-md-h${level}`, attributes: { id, role: "heading", "aria-level": String(level), "aria-label": label } }).range(state.doc.lineAt(node.from).from));
         if (!active) {
           for (let child = node.node.firstChild; child; child = child.nextSibling) {
@@ -329,6 +326,14 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
         EditorView.domEventHandlers({
           focus: (_event, view) => { view.dispatch({ effects: focusChanged.of(true) }); return false; },
           blur: (_event, view) => { if (!view.composing) view.dispatch({ effects: focusChanged.of(false) }); return false; },
+          mousedown: (event) => {
+            const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a.live-md-link");
+            if (event.button !== 0 || !anchor?.getAttribute("href")?.startsWith("#")) return false;
+            // Keep the preview anchor until click. Native mouse selection
+            // would reveal its source and remove the target before navigation.
+            event.preventDefault();
+            return true;
+          },
           click: (event, view) => {
             const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a.live-md-link");
             if (!anchor) return false;
@@ -338,17 +343,17 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
               const slug = markdownHeadingSlug(decodeMarkdownFragment(href.replace(`#${propsRef.current.scopeId}-`, "")));
               let target: number | null = null;
               const ordinals = new Map<string, number>();
-              syntaxTree(view.state).iterate({ enter(node) {
+              const tree = ensureSyntaxTree(view.state, view.state.doc.length, 100) ?? syntaxTree(view.state);
+              tree.iterate({ enter(node) {
                 if (!/^(ATX|Setext)Heading[1-6]$/.test(node.name)) return;
                 const label = markdownNodeText(node.node, view.state.doc).trim();
-                const base = markdownHeadingSlug(label);
-                const ordinal = (ordinals.get(base) ?? 0) + 1;
-                ordinals.set(base, ordinal);
-                if (`${base}${ordinal > 1 ? `-${ordinal}` : ""}` === slug && target === null) target = node.from;
+                if (assignMarkdownHeadingSlug(ordinals, label) === slug && target === null) target = node.from;
               } });
               if (target === null) return true;
-              view.dispatch({ selection: { anchor: target }, effects: EditorView.scrollIntoView(target, { y: "center" }) });
+              // As with rendered blocks, establish DOM focus before writing
+              // the source caret so focus synchronization cannot restore it.
               view.focus();
+              view.dispatch({ selection: { anchor: target }, effects: EditorView.scrollIntoView(target, { y: "center" }) });
             } else if (!(event.ctrlKey || event.metaKey || propsRef.current.readOnly)) {
               event.preventDefault();
             }
