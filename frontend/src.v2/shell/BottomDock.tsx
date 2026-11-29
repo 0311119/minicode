@@ -89,22 +89,23 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
   };
   useEffect(() => {
     const route = (event: Event) => {
-      if (!terminalVisible || !dockRef.current?.contains(document.activeElement)) return;
+      if (!isOpen || !dockRef.current?.contains(document.activeElement)) return;
       event.stopImmediatePropagation();
       if (event.type === "close-tab") {
         const id = useAppStore.getState().activeTerminalSessionId;
-        if (id) void terminalPanelRef.current!.close(id);
+        if (terminalVisible && id && terminalPanelRef.current) void terminalPanelRef.current.close(id);
         else closeBottomDock();
         return;
       }
-      const buttons = Array.from(tabListRef.current!.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+      const buttons = Array.from(tabListRef.current?.querySelectorAll<HTMLButtonElement>('button[role="tab"]') ?? []);
+      if (!buttons.length) return;
       const current = buttons.findIndex(button => button.getAttribute("aria-selected") === "true");
       const next = (current + (event.type === "next-tab" ? 1 : -1) + buttons.length) % buttons.length;
       buttons[next].click(); buttons[next].focus();
     };
     for (const name of ["close-tab", "previous-tab", "next-tab"]) window.addEventListener(name, route, true);
     return () => { for (const name of ["close-tab", "previous-tab", "next-tab"]) window.removeEventListener(name, route, true); };
-  }, [terminalVisible, closeBottomDock]);
+  }, [isOpen, terminalVisible, closeBottomDock]);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   useEffect(() => () => resizeCleanupRef.current?.(), []);
 

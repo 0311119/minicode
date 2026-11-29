@@ -63,6 +63,7 @@ type TerminalView = {
   hydrated: boolean;
   output: string;
   cursor?: number;
+  requestedSize?: { cols: number; rows: number; pid?: number };
 };
 
 const DEV_SERVER_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+(?:[/?#][^\s'"<>]*)?/gi;
@@ -317,12 +318,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
 
   useEffect(() => {
     const resizeObserver = new ResizeObserver(() => {
-      if (!visibleRef.current) return;
       safeFit();
-      const sessionId = activeRef.current;
-      const term = termRef.current;
-      if (!sessionId || !term) return;
-      resizeSession(sessionId, term.cols, term.rows);
     });
     if (containerRef.current) resizeObserver.observe(containerRef.current);
     return () => resizeObserver.disconnect();
@@ -331,8 +327,6 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   useEffect(() => {
     if (!visible || !terminalReady) return;
     safeFit();
-    const term = termRef.current!;
-    if (activeRef.current) resizeSession(activeRef.current, term.cols, term.rows);
   }, [visible, terminalReady]);
 
   useEffect(() => {
@@ -667,9 +661,6 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         requestAnimationFrame(() => {
           safeFit();
           const term = termRef.current;
-          if (term && session.sessionId) {
-            resizeSession(session.sessionId, term.cols, term.rows);
-          }
           if (visibleRef.current) term?.focus?.();
         });
       } else {
@@ -1197,29 +1188,53 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   };
 
   const safeFit = () => {
-    if (visibleRef.current && containerRef.current?.clientWidth && containerRef.current.clientHeight) fitRef.current?.fit();
+    const container = containerRef.current;
+    if (!mountedRef.current || !visibleRef.current || !container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
+    const state = useAppStore.getState();
+    const sessionId = activeRef.current;
+    if (sessionId !== state.activeTerminalSessionId) return;
+    const owner = state.conversationId || "";
+    const view = terminalViewsRef.current.get(sessionId || `fallback:${owner}`);
+    if (!view || view.owner !== owner || view.term !== termRef.current || view.fit !== fitRef.current || view.host.hidden) return;
+    const session = state.terminalSessions.find(item => item.id === sessionId && item.conversationId === owner);
+    if (sessionId && (!session || state.terminatingTerminalSessions[sessionId])) return;
+    view.fit.fit();
+    if (session?.status === "running") resizeSession(session, view);
   };
 
-  const resizeSession = (sessionId: string, cols: number, rows: number) => {
-    if (isDesktop()) {
-      const session = useAppStore.getState().terminalSessions.find((item) => item.id === sessionId);
-      if (session?.conversationId) {
-        void Promise.resolve(ptyResize(sessionId, cols, rows, session.conversationId)).catch((error) => {
-          if (isCurrentConversation(session.conversationId)) {
-            setStatusNotice(keyNotice("terminal.status.resizeFailedWithError", { error: String(error) }));
-          }
-        });
-      }
-    } else {
+  const resizeSession = (session: TerminalSessionInfo, view: TerminalView) => {
+    const { cols, rows } = view.term;
+    if (!Number.isSafeInteger(cols) || !Number.isSafeInteger(rows) || cols <= 0 || rows <= 0) return;
+    const previous = view.requestedSize;
+    if (previous?.cols === cols && previous.rows === rows && previous.pid === session.pid) return;
+    // Cache requests, not acknowledgements: the native resize API returns void.
+    // A later grid supersedes an in-flight request, including its error handler.
+    const requested = { cols, rows, pid: session.pid };
+    view.requestedSize = requested;
+    const failed = (error: unknown) => {
+      if (terminalViewsRef.current.get(session.id) !== view || view.requestedSize !== requested) return;
+      view.requestedSize = undefined;
       const state = useAppStore.getState();
-      sendClientCommand({
+      const current = state.terminalSessions.find(item => item.id === session.id && item.conversationId === session.conversationId);
+      if (isCurrentConversation(session.conversationId) && visibleRef.current && state.activeTerminalSessionId === session.id
+        && activeRef.current === session.id && termRef.current === view.term && current?.pid === session.pid
+        && current?.status === "running" && !state.terminatingTerminalSessions[session.id]) {
+        setStatusNotice(keyNotice("terminal.status.resizeFailedWithError", { error: String(error) }));
+      }
+    };
+    try {
+      if (isDesktop()) {
+        void Promise.resolve(ptyResize(session.id, cols, rows, session.conversationId)).catch(failed);
+      } else if (!sendClientCommand({
         type: "terminal.resize",
-        session_id: sessionId,
+        session_id: session.id,
         cols,
         rows,
-        conversation_id: state.conversationId || undefined,
-        workspace_root: state.workingDirectory || undefined,
-      });
+        conversation_id: session.conversationId,
+        workspace_root: useAppStore.getState().workingDirectory || undefined,
+      })) view.requestedSize = undefined;
+    } catch (error) {
+      failed(error);
     }
   };
 

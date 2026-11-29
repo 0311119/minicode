@@ -32,7 +32,9 @@ const mocks = vi.hoisted(() => {
     viewport: { viewportY: 0, baseY: 0 },
     selection: undefined as { start: { x: number; y: number }; end: { x: number; y: number } } | undefined,
     selectText: vi.fn(), scrollToLine: vi.fn(), scrollToBottom: vi.fn(),
-    instances: [] as Array<{ input?: (data: string) => void; paste: ReturnType<typeof vi.fn>; clearSelection: ReturnType<typeof vi.fn>; focusCalls: number; selectionText: string; titleChanged?: (title: string) => void; keyHandler?: (event: KeyboardEvent) => boolean; host?: HTMLElement; content: string; disposed: boolean; options: { fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string; theme?: Record<string, string> }; buffer: { active: { viewportY: number; baseY: number } }; selection?: { start: { x: number; y: number }; end: { x: number; y: number } } }>,
+    fitGrid: null as { cols: number; rows: number } | null,
+    fits: [] as Array<{ cols: number; rows: number; sessionId?: string }>,
+    instances: [] as Array<{ cols: number; rows: number; input?: (data: string) => void; paste: ReturnType<typeof vi.fn>; clearSelection: ReturnType<typeof vi.fn>; focusCalls: number; selectionText: string; titleChanged?: (title: string) => void; keyHandler?: (event: KeyboardEvent) => boolean; host?: HTMLElement; content: string; disposed: boolean; options: { fontFamily?: string; fontSize?: number; lineHeight?: number; cursorStyle?: string; theme?: Record<string, string> }; buffer: { active: { viewportY: number; baseY: number } }; selection?: { start: { x: number; y: number }; end: { x: number; y: number } } }>,
   };
 });
 
@@ -86,7 +88,7 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   writeln(data: string) { this.write(`${data}\r\n`); }
   onData(callback: (data: string) => void) { this.input = callback; mocks.input = callback; }
   onTitleChange(callback: (title: string) => void) { this.titleChanged = callback; }
-  loadAddon() {}
+  loadAddon(addon: { activate?: (term: typeof mocks.instances[number]) => void }) { addon.activate?.(this); }
   open(host: HTMLElement) { this.host = host; this.screen = document.createElement("pre"); this.screen.tabIndex = 0; host.appendChild(this.screen); }
   dispose() { this.disposed = true; }
   focus() { this.focusCalls += 1; mocks.terminalOptions = this.options; this.screen?.focus(); }
@@ -98,7 +100,19 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   scrollToLine = mocks.scrollToLine;
   scrollToBottom = mocks.scrollToBottom;
 } }));
-vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
+vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {
+  term?: typeof mocks.instances[number];
+  activate(term: typeof mocks.instances[number]) { this.term = term; }
+  fit() {
+    if (!mocks.fitGrid || !this.term) return;
+    this.term.cols = mocks.fitGrid.cols;
+    this.term.rows = mocks.fitGrid.rows;
+    mocks.fits.push({ ...mocks.fitGrid, sessionId: this.term.host?.dataset.terminalSession });
+  }
+} }));
+
+vi.mock("./GitPanel", () => ({ GitPanel: () => <button type="button">Git fixture content</button> }));
+vi.mock("./ProblemsWorkspace", () => ({ ProblemsWorkspace: () => <button type="button">Problems fixture content</button> }));
 
 const pending = <T,>() => {
   let resolve!: (value: T) => void;
@@ -132,6 +146,31 @@ const terminalKey = (terminal: typeof mocks.instances[number], init: KeyboardEve
   return { event, result, stopPropagation };
 };
 
+const flushFitFrames = async () => {
+  await act(async () => {
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+  });
+};
+
+const installFitGeometry = () => {
+  const box = { width: 960, height: 400 };
+  const observers = new Set<() => void>();
+  const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => box.width);
+  const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(() => box.height);
+  vi.stubGlobal("ResizeObserver", class {
+    constructor(private callback: () => void) {}
+    observe() { observers.add(this.callback); }
+    disconnect() { observers.delete(this.callback); }
+  });
+  mocks.fitGrid = { cols: 80, rows: 24 };
+  return {
+    box,
+    resize: () => act(() => { for (const callback of observers) callback(); }),
+    restore: () => { width.mockRestore(); height.mockRestore(); mocks.fitGrid = null; },
+  };
+};
+
 describe("terminal lifecycle", () => {
   let removeThemeTokens: () => void;
   let clipboardDescriptor: PropertyDescriptor | undefined;
@@ -150,11 +189,13 @@ describe("terminal lifecycle", () => {
     mocks.output = null;
     mocks.terminalOptions = {};
     mocks.instances = [];
+    mocks.fitGrid = null;
+    mocks.fits = [];
     mocks.list.mockResolvedValue([]);
     mocks.snapshot.mockImplementation(async (id: string, owner: string) => pty(owner, id));
     mocks.spawn.mockImplementation(async (_cwd: string, owner: string) => pty(owner, `${owner}-new`));
     mocks.write.mockResolvedValue(true);
-    mocks.resize.mockResolvedValue(true);
+    mocks.resize.mockResolvedValue(undefined);
     mocks.send.mockReturnValue(true);
     mocks.awaitResult.mockImplementation(async ({ type }: { type: string }) => ({
       command: type, level: type === "terminal.create" ? "error" : "success",
@@ -182,6 +223,191 @@ describe("terminal lifecycle", () => {
     vi.unstubAllGlobals();
     document.documentElement.style.removeProperty("--font-mono");
   });
+
+  it("FE-TERMINAL-TAB-ACTIVATE-MISSES-PTY-RESIZE: fits and synchronizes each cached session when it becomes active", async () => {
+    const geometry = installFitGeometry();
+    mocks.list.mockResolvedValue([pty("conv-a", "term-a"), pty("conv-a", "term-b")]);
+    useAppStore.setState({ activeTerminalSessionId: "term-a", draft: "keep A/B resize draft" });
+    const view = render(<TerminalPanel />);
+    try {
+      const first = await terminalFor("term-a");
+      await flushFitFrames();
+      expect(mocks.resize).toHaveBeenCalledWith("term-a", 80, 24, "conv-a");
+      fireEvent.click(document.getElementById("terminal-tab-term-b")!);
+      const second = await terminalFor("term-b");
+      await flushFitFrames();
+      expect([first.cols, first.rows, second.cols, second.rows]).toEqual([80, 24, 80, 24]);
+      const output = first.content;
+      first.selection = { start: { x: 1, y: 0 }, end: { x: 5, y: 0 } };
+      first.selectionText = "kept selection";
+      mocks.resize.mockClear();
+      mocks.fitGrid = { cols: 100, rows: 36 };
+      geometry.resize();
+      await flushFitFrames();
+      expect([second.cols, second.rows]).toEqual([100, 36]);
+      expect(mocks.resize.mock.calls).toEqual([["term-b", 100, 36, "conv-a"]]);
+      mocks.resize.mockClear();
+      fireEvent.click(document.getElementById("terminal-tab-term-a")!);
+      await flushFitFrames();
+      expect([first.cols, first.rows]).toEqual([100, 36]);
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 100, 36, "conv-a"]]);
+      geometry.resize();
+      await flushFitFrames();
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 100, 36, "conv-a"]]);
+      expect(mocks.instances).toHaveLength(2);
+      expect(first.content).toBe(output);
+      expect(first.selectionText).toBe("kept selection");
+      expect(first.selection).toEqual({ start: { x: 1, y: 0 }, end: { x: 5, y: 0 } });
+      expect(mocks.instances.every(instance => !instance.disposed)).toBe(true);
+      expect(mocks.spawn).not.toHaveBeenCalled();
+      expect(useAppStore.getState().draft).toBe("keep A/B resize draft");
+    } finally { view.unmount(); geometry.restore(); }
+  });
+
+  it("FE-TERMINAL-TAB-ACTIVATE-MISSES-PTY-RESIZE: defers hidden fits and synchronizes show, font and code zoom changes once per grid", async () => {
+    const geometry = installFitGeometry();
+    mocks.list.mockResolvedValue([pty()]);
+    const view = render(<TerminalPanel />);
+    try {
+      const term = await terminalFor("term-a");
+      await flushFitFrames();
+      const output = term.content;
+      term.selectionText = "kept hidden selection";
+      mocks.resize.mockClear(); mocks.fits = [];
+      view.rerender(<TerminalPanel visible={false} />);
+      mocks.fitGrid = { cols: 100, rows: 40 };
+      geometry.resize(); await flushFitFrames();
+      expect(mocks.fits).toEqual([]);
+      expect(mocks.resize).not.toHaveBeenCalled();
+      expect([term.cols, term.rows]).toEqual([80, 24]);
+      view.rerender(<TerminalPanel visible />);
+      await flushFitFrames();
+      expect([term.cols, term.rows]).toEqual([100, 40]);
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 100, 40, "conv-a"]]);
+      geometry.resize(); await flushFitFrames();
+      expect(mocks.resize).toHaveBeenCalledTimes(1);
+      mocks.resize.mockClear(); mocks.fitGrid = { cols: 72, rows: 32 };
+      act(() => useAppStore.getState().setCodeTextScale(1.25));
+      await flushFitFrames();
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 72, 32, "conv-a"]]);
+      mocks.resize.mockClear(); mocks.fitGrid = { cols: 70, rows: 31 };
+      await act(async () => useAppStore.getState().importAppearanceTheme("dark", {
+        codeThemeId: "github", theme: { ...defaultThemePreferences("dark"), accent: "#2468ac", surface: "#101010", ink: "#d0d0d0", fonts: { ui: null, content: null, code: "Fixture Resize Mono" } },
+      }));
+      await flushFitFrames();
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 70, 31, "conv-a"]]);
+      expect(term.options.fontFamily).toContain("Fixture Resize Mono");
+      expect(term.content).toBe(output); expect(term.selectionText).toBe("kept hidden selection");
+      expect(mocks.instances).toHaveLength(1); expect(term.disposed).toBe(false);
+    } finally {
+      view.unmount(); geometry.restore();
+      useAppStore.setState({ appearanceColors: emptyAppearanceColors(), appearanceThemes: emptyAppearanceThemes() });
+      applyAppearanceColors("dark", emptyAppearanceColors());
+      localStorage.clear();
+    }
+  });
+
+  it("FE-TERMINAL-TAB-ACTIVATE-MISSES-PTY-RESIZE: keeps zero-size and terminating sessions untouched", async () => {
+    const geometry = installFitGeometry();
+    mocks.list.mockResolvedValue([pty()]);
+    const view = render(<TerminalPanel />);
+    try {
+      const term = await terminalFor("term-a"); await flushFitFrames();
+      mocks.resize.mockClear(); mocks.fits = []; mocks.fitGrid = { cols: 1, rows: 1 };
+      geometry.box.height = 0; geometry.resize(); await flushFitFrames();
+      expect(mocks.fits).toEqual([]); expect(mocks.resize).not.toHaveBeenCalled();
+      geometry.box.height = 400;
+      act(() => useAppStore.setState({ terminatingTerminalSessions: { "term-a": { conversationId: "conv-a" } } }));
+      geometry.resize(); await flushFitFrames();
+      expect(mocks.fits).toEqual([]); expect(mocks.resize).not.toHaveBeenCalled();
+      expect([term.cols, term.rows]).toEqual([80, 24]); expect(mocks.spawn).not.toHaveBeenCalled();
+    } finally { view.unmount(); geometry.restore(); }
+  });
+
+  it("FE-TERMINAL-TAB-ACTIVATE-MISSES-PTY-RESIZE: ignores stale resize rejection and retries a current rejected grid", async () => {
+    const geometry = installFitGeometry();
+    mocks.list.mockResolvedValue([pty()]);
+    const view = render(<TerminalPanel />);
+    try {
+      await terminalFor("term-a"); await flushFitFrames(); mocks.resize.mockClear();
+      const old = pending<void>(), current = pending<void>();
+      mocks.resize.mockReturnValueOnce(old.promise).mockReturnValueOnce(current.promise).mockResolvedValue(undefined);
+      mocks.fitGrid = { cols: 90, rows: 30 }; geometry.resize();
+      mocks.fitGrid = { cols: 100, rows: 36 }; geometry.resize();
+      await act(async () => old.reject(new Error("obsolete grid rejection")));
+      expect(screen.queryByText(/obsolete grid rejection/)).toBeNull();
+      geometry.resize(); await flushFitFrames();
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 90, 30, "conv-a"], ["term-a", 100, 36, "conv-a"]]);
+      await act(async () => current.reject(new Error("current grid rejection")));
+      expect(await screen.findByText(/current grid rejection/)).toBeTruthy();
+      geometry.resize(); await flushFitFrames();
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 90, 30, "conv-a"], ["term-a", 100, 36, "conv-a"], ["term-a", 100, 36, "conv-a"]]);
+    } finally { view.unmount(); geometry.restore(); }
+  });
+
+  it("FE-TERMINAL-TAB-ACTIVATE-MISSES-PTY-RESIZE: keeps an old owner's rejected request out of the active owner", async () => {
+    const geometry = installFitGeometry();
+    mocks.list.mockImplementation(async (owner: string) => [pty(owner, owner === "conv-a" ? "term-a" : "term-b")]);
+    const view = render(<TerminalPanel />);
+    try {
+      await terminalFor("term-a"); await flushFitFrames(); mocks.resize.mockClear();
+      const old = pending<void>();
+      mocks.resize.mockReturnValueOnce(old.promise).mockResolvedValue(undefined);
+      mocks.fitGrid = { cols: 100, rows: 36 }; geometry.resize();
+      await switchOwner("conv-b");
+      const current = await terminalFor("term-b"); await flushFitFrames();
+      expect(mocks.resize.mock.calls).toEqual([["term-a", 100, 36, "conv-a"], ["term-b", 100, 36, "conv-b"]]);
+      await act(async () => old.reject(new Error("old owner resize rejection")));
+      expect(screen.queryByText(/old owner resize rejection/)).toBeNull();
+      geometry.resize(); await flushFitFrames();
+      expect(mocks.resize).toHaveBeenCalledTimes(2);
+      expect(current.disposed).toBe(false);
+      expect(useAppStore.getState()).toMatchObject({ conversationId: "conv-b", activeTerminalSessionId: "term-b" });
+    } finally { view.unmount(); geometry.restore(); }
+  });
+
+  it.each((["problems", "git", "budget", "debug"] as const).flatMap(panel => [false, true].flatMap(hasEditor => [false, true].map(rightOpen => ({ panel, hasEditor, rightOpen })))))
+    ("FE-BOTTOMDOCK-TAB-SHORTCUT-ESCAPES-FOCUS: routes $panel with editor=$hasEditor right=$rightOpen through the focused dock", async ({ panel, hasEditor, rightOpen }) => {
+      const closeEditor = vi.fn(), closeWindow = vi.fn();
+      const priorRuntime = window.__MINICODE_RUNTIME__;
+      window.__MINICODE_RUNTIME__ = { desktop: { windowControls: { close: closeWindow } } } as never;
+      window.addEventListener("editor:close-tab", closeEditor);
+      mocks.list.mockResolvedValue([pty("conv-a", "term-a"), pty("conv-a", "term-b")]);
+      const editorTabs = hasEditor ? ["first", "second"].map(name => ({ id: name, path: `C:/conv-a/${name}.ts`, content: `${name} unsaved`, original: `${name} disk`, loading: false })) : [];
+      useAppStore.setState({
+        appMode: "code", defaultTerminalLocation: "bottom", activeBottomTab: "terminal", dockCollapsed: false,
+        rightPanelOpen: rightOpen, rightPanelExpanded: false, rightStackTab: "tasks", rightStackTabLocked: true,
+        settingsOpen: false, skillsMarketplaceOpen: false, projectsOpen: false,
+        panelSlots: [{ id: "chat", kind: "chat" }, { id: "editor", kind: "editor", focused: true }],
+        editorTabs, activeTabPath: editorTabs[0]?.path ?? null, activeEditorPath: editorTabs[0]?.path ?? null,
+        draft: "keep focused bottom draft", rightPanelWidth: 360,
+      });
+      const view = render(<><SidebarRight visible={rightOpen} /><BottomDock /></>);
+      try {
+        await terminalFor("term-a");
+        const lastTerminal = await screen.findByRole("tab", { name: "conv-a 2", exact: true });
+        fireEvent.click(lastTerminal); await terminalFor("term-b"); await flushFitFrames();
+        lastTerminal.focus(); fireEvent(window, new Event("next-tab"));
+        const problems = document.getElementById("bottom-dock-tab-problems")!;
+        expect(document.activeElement).toBe(problems);
+        expect(useAppStore.getState().activeBottomTab).toBe("problems");
+        const start = document.getElementById(`bottom-dock-tab-${panel}`)!;
+        fireEvent.click(start); start.focus();
+        const nextId = { problems: "bottom-dock-tab-git", git: "bottom-dock-tab-budget", budget: "bottom-dock-tab-debug", debug: "bottom-terminal-tab-term-a" }[panel]!;
+        fireEvent(window, new Event("next-tab"));
+        expect(document.activeElement?.id).toBe(nextId);
+        fireEvent(window, new Event("previous-tab"));
+        expect(document.activeElement).toBe(start);
+        fireEvent(window, new CustomEvent("close-tab", { detail: { source: "keyboard" } }));
+        expect(useAppStore.getState().dockCollapsed).toBe(true);
+        expect(useAppStore.getState()).toMatchObject({ activeTabPath: editorTabs[0]?.path ?? null, draft: "keep focused bottom draft", rightPanelOpen: rightOpen, rightPanelWidth: 360 });
+        expect(useAppStore.getState().editorTabs).toEqual(editorTabs);
+        expect(useAppStore.getState().terminalSessions.map(session => session.id)).toEqual(["term-a", "term-b"]);
+        expect(closeEditor).not.toHaveBeenCalled(); expect(closeWindow).not.toHaveBeenCalled(); expect(mocks.kill).not.toHaveBeenCalled();
+      } finally {
+        view.unmount(); window.removeEventListener("editor:close-tab", closeEditor); window.__MINICODE_RUNTIME__ = priorRuntime;
+      }
+    });
 
   it("uses the terminal default independently of editor and code CSS overrides", async () => {
     document.documentElement.style.setProperty("--font-mono", '"Unrelated Code Font"');
