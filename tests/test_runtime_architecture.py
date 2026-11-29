@@ -968,7 +968,8 @@ def test_run_command_tool_does_not_infer_background_mode_from_command_text(monke
     manager = _FakeBackgroundManager()
     tool = RunCommandTool(ArtifactStore(storage_dir=tmp_path / 'artifacts'))
 
-    async def fake_foreground(command, cwd, timeout, context, *, escalated=False, env_overrides=None, max_chars=None, shell=None, login=None, tty=False):
+    async def fake_foreground(command, cwd, timeout, context, *, escalated=False, env_overrides=None, max_chars=None, shell=None, login=None, tty=False, original_tool_args=None):
+        assert original_tool_args["command"] == command
         return ToolResult(content=f'foreground: {command}')
     monkeypatch.setattr(tool, '_execute_foreground', fake_foreground)
     result = asyncio.run(execute_command(tool, {'command': 'python backend\\server.py --port 8082', 'cwd': str(tmp_path)}, context=_native_command_context(tool, tmp_path, sandbox_policy=SandboxPolicy(workspace_root=tmp_path), background_manager=manager)))
@@ -995,7 +996,8 @@ def test_run_command_tool_does_not_rewrite_windows_start_b(monkeypatch, tmp_path
     tool = RunCommandTool(ArtifactStore(storage_dir=tmp_path / 'artifacts'))
     foreground: list[str] = []
 
-    async def fake_foreground(command, cwd, timeout, context, *, escalated=False, env_overrides=None, max_chars=None, shell=None, login=None, tty=False):
+    async def fake_foreground(command, cwd, timeout, context, *, escalated=False, env_overrides=None, max_chars=None, shell=None, login=None, tty=False, original_tool_args=None):
+        assert original_tool_args["command"] == command
         foreground.append(command)
         return ToolResult(content='foreground')
     monkeypatch.setattr(tool, '_execute_foreground', fake_foreground)

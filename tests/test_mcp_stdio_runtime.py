@@ -31,7 +31,11 @@ def test_stdio_mcp_delegates_transport_and_session_lifecycle_to_official_sdk(mon
             return self
 
         async def __aexit__(self, *_exc):
+            assert captured["server_requests_cancelled"] == "mcp_elicitation_connection_closed"
             captured["session_closed"] = True
+
+        async def cancel_all_server_requests(self, *, reason="mcp_elicitation_connection_closed"):
+            captured["server_requests_cancelled"] = reason
 
         async def initialize(self):
             return types.InitializeResult(
@@ -69,6 +73,7 @@ def test_original_mcp_close_error_is_not_a_successful_transport_acknowledgement(
     from mcp import types
 
     original = RuntimeError("original " + failure_phase + " close diagnostic")
+    close_order: list[str] = []
 
     @asynccontextmanager
     async def controlled_transport(_parameters):
@@ -84,8 +89,14 @@ def test_original_mcp_close_error_is_not_a_successful_transport_acknowledgement(
             return self
 
         async def __aexit__(self, *_exc):
+            assert close_order == ["cancel_server_requests"]
+            close_order.append("session_exit")
             if failure_phase == "session":
                 raise original
+
+        async def cancel_all_server_requests(self, *, reason="mcp_elicitation_connection_closed"):
+            assert reason == "mcp_elicitation_connection_closed"
+            close_order.append("cancel_server_requests")
 
         async def initialize(self):
             return types.InitializeResult(protocolVersion=types.LATEST_PROTOCOL_VERSION,
@@ -99,6 +110,7 @@ def test_original_mcp_close_error_is_not_a_successful_transport_acknowledgement(
         with pytest.raises(RuntimeError, match="original " + failure_phase + " close diagnostic") as raised:
             await client.close()
         assert raised.value is original
+        assert close_order == ["cancel_server_requests", "session_exit"]
         assert client._lifecycle_task.done() and client._lifecycle_task.exception() is original
         assert client._cleanup_completed_at is None
         assert client._lifecycle_task is not None and client._close_event is not None

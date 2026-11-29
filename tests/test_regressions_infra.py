@@ -244,7 +244,8 @@ def test_mcp_client_does_not_replay_timed_out_tool_call() -> None:
             self._read_only_tools.add("mcp__websearch__search")
             self.calls: list[tuple[str, dict[str, object] | None]] = []
 
-        async def _request(self, method: str, params: dict[str, object] | None = None):
+        async def _request(self, method: str, params: dict[str, object] | None = None, *, request_meta_sink: dict[str, object] | None = None):
+            assert isinstance(request_meta_sink, dict)
             self.calls.append((method, params))
             from mcp import types
             from mcp.shared.exceptions import McpError
@@ -673,7 +674,9 @@ def test_git_stage_commands_reject_absolute_or_parent_paths(monkeypatch, tmp_pat
     workspace.mkdir()
     calls: list[tuple[str, str]] = []
 
-    async def fake_stage_file(session, conversation_id, snapshot, workspace_root, service, *, action, paths):
+    async def fake_stage_file(session, conversation_id, snapshot, workspace_root, service, *, action, paths=None, hunk_index=None, hunk_header=None):
+        assert service is None
+        assert hunk_index is None and hunk_header is None
         calls.append((workspace_root, paths[0]))
         return {"ok": True, "status": "success"}
 
@@ -717,7 +720,9 @@ def test_git_revert_command_rejects_absolute_or_parent_paths(monkeypatch, tmp_pa
     workspace.mkdir()
     calls: list[tuple[str, str]] = []
 
-    async def fake_revert_file(session, conversation_id, snapshot, workspace_root, service, *, action, paths):
+    async def fake_revert_file(session, conversation_id, snapshot, workspace_root, service, *, action, paths=None, hunk_index=None, hunk_header=None):
+        assert service is None
+        assert hunk_index is None and hunk_header is None
         calls.append((workspace_root, paths[0]))
         return {"ok": True, "status": "success"}
 
@@ -763,7 +768,9 @@ def test_git_stage_all_commands_reject_workspace_outside_session(monkeypatch, tm
     outside.mkdir()
     calls: list[tuple[str, str]] = []
 
-    async def fake_stage_all(session, conversation_id, snapshot, workspace_root, service, *, action, paths):
+    async def fake_stage_all(session, conversation_id, snapshot, workspace_root, service, *, action, paths=None, hunk_index=None, hunk_header=None):
+        assert service is None
+        assert paths is None and hunk_index is None and hunk_header is None
         calls.append((action, workspace_root))
         return {"ok": True, "status": "success"}
 
