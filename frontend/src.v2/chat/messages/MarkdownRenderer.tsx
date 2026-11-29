@@ -3188,6 +3188,11 @@ const MarkdownRenderContext = createContext<{
   direction: "auto" | "ltr" | "rtl";
 } | null>(null);
 
+const MarkdownTablePreviewContext = createContext<{
+  idPrefix: string;
+  beforeNavigate: () => void;
+} | null>(null);
+
 type MarkdownContainerPrefix = { quote: true } | { indentation: number };
 const markdownContainerSource = (source: string, node?: MarkdownHtmlNode, prefixes: MarkdownContainerPrefix[] = [], trim = true): string => {
   const start = node?.position?.start.offset;
@@ -3295,6 +3300,13 @@ function MarkdownTablePreview({ children, triggerRef, onClose }: {
   const labels = useMarkdownTableLabels();
   const layout = useImageViewWindowLayout();
   const dialogRef = useFocusTrap(true, triggerRef);
+  const rawId = useId();
+  const previewContext = useMemo(() => ({
+    idPrefix: `md-table-preview-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`,
+    // Remove the modal and complete its focus restoration before the existing
+    // document anchor consumer focuses a destination in the original reply.
+    beforeNavigate: () => flushSync(onClose),
+  }), [rawId, onClose]);
   useEscapeKey(onClose, true, dialogRef);
   return createPortal(<div ref={dialogRef} role="dialog" aria-modal="true" aria-label={labels.preview}
     className="mc-image-view-dialog" tabIndex={-1} data-presentation="classic" data-markdown-copy="exclude"
@@ -3311,7 +3323,7 @@ function MarkdownTablePreview({ children, triggerRef, onClose }: {
       <div className="md-prose md-table-preview">
         <div className="md-table-scroller md-table-preview-scroller" role="region" aria-label={labels.scroll} tabIndex={0}>
           <div className="md-table-preview-content">
-            {children}
+            <MarkdownTablePreviewContext.Provider value={previewContext}>{children}</MarkdownTablePreviewContext.Provider>
             <div aria-hidden="true" className="md-table-preview-bottom" />
           </div>
           <div aria-hidden="true" className="md-table-preview-end" />
@@ -3424,6 +3436,7 @@ const markdownComponents: MarkdownComponents = {
   },
   a: ({ node: _node, ...props }: MarkdownElementProps<React.AnchorHTMLAttributes<HTMLAnchorElement>>) => {
     const { scopeId } = useContext(MarkdownRenderContext)!;
+    const tablePreview = useContext(MarkdownTablePreviewContext);
     const resourceScope = useContext(MarkdownResourceContext);
     const href = typeof props.href === "string" ? props.href : "";
     const linkElement = (() => {
@@ -3434,15 +3447,23 @@ const markdownComponents: MarkdownComponents = {
         return (
           <a
             {...props}
+            id={tablePreview && props.id?.startsWith(`${scopeId}-user-content-fnref-`)
+              ? `${tablePreview.idPrefix}-${props.id}` : props.id}
             href={`#${targetId}`}
             className="md-text-link"
             onClick={(event) => {
               event.preventDefault();
+              const navigate = (element: HTMLElement | null | undefined) => {
+                if (!element) return;
+                tablePreview?.beforeNavigate();
+                if (!element.isConnected) return;
+                element.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
+                element.focus({ preventScroll: true });
+              };
               if (footnote) {
                 const element = document.getElementById(targetId);
                 if (element && document.getElementById(scopeId)?.contains(element)) {
-                  element.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
-                  element.focus({ preventScroll: true });
+                  navigate(element);
                 }
                 return;
               }
@@ -3458,8 +3479,7 @@ const markdownComponents: MarkdownComponents = {
               const element = assignedMatch
                 ?? exactInScope
                 ?? headings.find((heading) => heading.dataset.markdownHeading === slug);
-              element?.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
-              element?.focus({ preventScroll: true });
+              navigate(element);
             }}
           >
             {props.children}
