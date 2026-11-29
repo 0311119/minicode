@@ -149,6 +149,9 @@ class ToolResult:
     # response. Execution, logging and accepted nested values keep the output
     # from the handler; blocked nested calls reject before exposing that value.
     post_tool_use_output: PostToolUseOutput | None = field(default=None, repr=False)
+    # The producer can retain a UI preview without injecting that projection
+    # into model text a second time. Other tools keep their existing contract.
+    content_preview_is_ui_only: bool = False
 
     def _preview_contained_in_content(self, preview: str) -> bool:
         stripped = preview.strip()
@@ -210,7 +213,7 @@ class ToolResult:
             parts.append(f"[{', '.join(meta_parts)}]")
         if self.source_url and self.evidence_type == "fetched":
             parts.append(f"Source: {self.source_url}")
-        if self.content_preview and not self._preview_contained_in_content(self.content_preview):
+        if self.content_preview and not self.content_preview_is_ui_only and not self._preview_contained_in_content(self.content_preview):
             rendered_preview = self._format_preview_for_context(self.content_preview)
             parts.append(f"--- content preview ---\n{rendered_preview}")
         elif self.artifact_preview and not self._preview_contained_in_content(self.artifact_preview):

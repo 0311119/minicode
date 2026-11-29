@@ -611,7 +611,19 @@ def _force_artifact_for_oversized_tool_result(
         ]
     )
     artifact_preview = result.artifact_preview
-    if artifact_preview is None:
+    if result.content_preview_is_ui_only:
+        from backend.tools.untrusted import defang_untrusted_close_marker, wrap_untrusted_content
+
+        # The monitor producer owns these projections. Keep command controls
+        # beside the artifact pointer and budget its actual stdout once.
+        header = str(result.runtime_metadata.get("_command_context_header") or "")
+        if header:
+            summary = f"{header}\n{summary}"
+        output = str(result.runtime_metadata.get("stdout_preview") or "")
+        artifact_preview = wrap_untrusted_content(
+            truncate_tool_result(defang_untrusted_close_marker(output), inline_limit), "monitor",
+        )
+    elif artifact_preview is None:
         from backend.tools.untrusted import unwrap_host_untrusted_content, wrap_untrusted_content
 
         wrapped_source, inner_body = unwrap_host_untrusted_content(content)

@@ -285,7 +285,7 @@ async def test_web_search_fetch_monitor_and_large_artifact_keep_untrusted_bounda
     assert fetched_no_model_ctx.count("</untrusted_tool_result>") == 1
     assert fetched_no_model_ctx.index('<untrusted_tool_result source="web_fetch">') < fetched_no_model_ctx.index(marker) < fetched_no_model_ctx.index("</untrusted_tool_result>")
 
-    # MonitorTool: header + preview differences still keep raw terminal markers defanged and wrapped.
+    # MonitorTool keeps one model projection with raw terminal markers defanged and wrapped.
     fake_command = SimpleNamespace(
         command_id="bg-1", status="running", command="echo test", cwd=str(tmp_path), exit_code=None,
         started_at="2026-11-28T00:00:00Z", completed_at=None, output_bytes=len(payload.encode("utf-8")),
@@ -306,7 +306,8 @@ async def test_web_search_fetch_monitor_and_large_artifact_keep_untrusted_bounda
         ),
     )
     monitor_ctx = monitor_res.to_context_string()
-    assert monitor_ctx.count('<untrusted_tool_result source="monitor">') == monitor_ctx.count("</untrusted_tool_result>") == 2
+    assert monitor_ctx.count('<untrusted_tool_result source="monitor">') == monitor_ctx.count("</untrusted_tool_result>") == 1
+    assert monitor_ctx.count(marker) == 1
     assert monitor_ctx.rindex(marker) < monitor_ctx.rindex("</untrusted_tool_result>")
 
     # Large promoted untrusted output preserves balanced wrapper without truncation breaking the closing tag.

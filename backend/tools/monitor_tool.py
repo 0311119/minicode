@@ -444,11 +444,13 @@ class MonitorTool(BaseTool):
                 + ("[Output is incomplete; more output is retained.]\n" if more or truncated else "")
                 + (output or "<no output captured yet>")
             ),
+            content_preview_is_ui_only=True,
             is_error=is_execution_error,
             status=status,
             result_kind="terminal",
             display_summary=f"Background command {command.command_id}: {command.status}",
-            runtime_metadata={"command_id": command.command_id, "next_cursor": next_cursor, "more_output": more,
+            runtime_metadata={"_command_context_header": header,
+                              "command_id": command.command_id, "next_cursor": next_cursor, "more_output": more,
                               "end_cursor": end_cursor,
                               "stdout_preview": output, "stderr_preview": "",
                               "execution_error": execution_error, "network_policy_decisions": list(command.network_audit),
