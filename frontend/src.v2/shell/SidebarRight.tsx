@@ -634,6 +634,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       const state = useAppStore.getState();
       const numbered = event.type === "select-numbered-tab" ? (event as CustomEvent<{ index: number; conversationId: string | null; surface?: "sidebar" }>).detail : null;
       if (numbered && numbered.conversationId !== state.conversationId) return;
+      // Native commands target Window, so an earlier sidebar listener can run
+      // before the dock's capture listener. Leave the focused dock its action.
+      if (!numbered && !state.dockCollapsed && document.activeElement?.closest('.mc-bottom-drawer[data-open="true"]')) return;
       const workspaceVisible = !state.settingsOpen && !state.skillsMarketplaceOpen && !state.projectsOpen;
       const inSidebar = sidebarRef.current?.contains(document.activeElement) || tabListRef.current?.contains(document.activeElement);
       const editorFocused = workspaceVisible && numbered?.surface !== "sidebar" && state.appMode === "code" && !inSidebar

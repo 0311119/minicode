@@ -598,6 +598,57 @@ describe("SidebarRight activity", () => {
     expect(useAppStore.getState()).toMatchObject({ appMode: "code", conversationId: "editor-owner", draft: "Keep code chat draft" });
   });
 
+  it.each((["terminal", "problems", "git", "budget", "debug"] as const).flatMap(bottomTab =>
+    [true, false].map(editorFocused => ({ bottomTab, editorFocused })),
+  ))("leaves $bottomTab native tab actions with the focused dock (editor focused=$editorFocused)", ({ bottomTab, editorFocused }) => {
+    const windowClose = vi.fn(async () => true), editorClose = vi.fn();
+    window.__MINICODE_RUNTIME__ = { desktop: { windowControls: { close: windowClose } } } as never;
+    window.addEventListener("editor:close-tab", editorClose);
+    const tabs = [
+      { id: "first.ts", path: "first.ts", content: "dirty first", original: "first", loading: false },
+      { id: "second.ts", path: "second.ts", content: "dirty second", original: "second", loading: false },
+    ];
+    useAppStore.setState({ appMode: "code", conversationId: "dock-command-owner", draft: "Keep dock owner draft",
+      rightPanelOpen: false, settingsOpen: false, projectsOpen: false, skillsMarketplaceOpen: false,
+      dockCollapsed: false, activeBottomTab: bottomTab,
+      panelSlots: [{ id: "editor", kind: "editor", label: "Editor", focused: editorFocused }],
+      activeTabPath: "first.ts", editorTabs: tabs });
+    try {
+      // This mounts the competing SidebarRight listener; BottomDock's own
+      // routing is verified separately and by the native application run.
+      render(<><SidebarRight visible={false} /><aside className="mc-bottom-drawer" data-open="true">
+        <button type="button" role="tab" aria-label="Focused bottom tab">{bottomTab}</button>
+      </aside></>);
+      screen.getByRole("tab", { name: "Focused bottom tab" }).focus();
+      for (const command of ["next-tab", "previous-tab", "close-tab"]) {
+        fireEvent(window, new CustomEvent(command, { detail: { source: "keyboard" } }));
+        expect(windowClose).not.toHaveBeenCalled();
+        expect(editorClose).not.toHaveBeenCalled();
+        expect(useAppStore.getState()).toMatchObject({ activeTabPath: "first.ts", editorTabs: tabs,
+          activeBottomTab: bottomTab, dockCollapsed: false, conversationId: "dock-command-owner", draft: "Keep dock owner draft" });
+      }
+    } finally { window.removeEventListener("editor:close-tab", editorClose); }
+  });
+
+  it.each([
+    { dockCollapsed: true, domOpen: true },
+    { dockCollapsed: false, domOpen: false },
+  ])("does not claim native editor close for a closed dock ($dockCollapsed/$domOpen)", ({ dockCollapsed, domOpen }) => {
+    const close = vi.fn();
+    window.addEventListener("editor:close-tab", close);
+    useAppStore.setState({ appMode: "code", rightPanelOpen: false, settingsOpen: false, projectsOpen: false, skillsMarketplaceOpen: false,
+      dockCollapsed, panelSlots: [{ id: "editor", kind: "editor", label: "Editor", focused: true }],
+      activeTabPath: "first.ts", editorTabs: [{ id: "first.ts", path: "first.ts", content: "dirty first", original: "first", loading: false }] });
+    try {
+      render(<><SidebarRight visible={false} /><aside className="mc-bottom-drawer" data-open={domOpen ? "true" : "false"}>
+        <button type="button" aria-label="Inactive dock focus">Inactive dock</button>
+      </aside></>);
+      screen.getByRole("button", { name: "Inactive dock focus" }).focus();
+      fireEvent(window, new CustomEvent("close-tab", { detail: { source: "keyboard" } }));
+      expect(close).toHaveBeenCalledOnce();
+    } finally { window.removeEventListener("editor:close-tab", close); }
+  });
+
   it("routes native tab actions to the focused Code editor without dropping dirty buffers", () => {
     const close = vi.fn();
     window.addEventListener("editor:close-tab", close);
