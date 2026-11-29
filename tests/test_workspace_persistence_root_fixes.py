@@ -277,6 +277,8 @@ def test_scheduler_claim_and_lifecycle_ignore_unrelated_publications(tmp_path, m
     async def scenario():
         fired = []
         scheduler = scheduler_module.TaskScheduler()
+        legacy = scheduler.add_task("Legacy", "prompt", "* * * * *")
+        assert scheduler.toggle_task(legacy.id, False)
         task = scheduler.add_task("A", "prompt", "* * * * *", workspace_root=str(tmp_path / "A"), recurring=recurring)
         other = scheduler.add_task("B", "prompt", "* * * * *", workspace_root=str(tmp_path / "B"))
         target = scheduler_module._project_schedule_file(task.workspace_root)

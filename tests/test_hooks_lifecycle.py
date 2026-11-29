@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from backend.agent.loop_preflight import prepare_turn_input
 from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
 from backend.hooks import manager as hook_manager_module
+from backend.hooks.discovery import discover_hook_snapshot
 from backend.hooks.runtime import run_session_end_hook
 from backend.hooks.models import HookContext
 from backend.hooks.manager import (
@@ -258,12 +259,33 @@ def test_trusted_workspace_includes_project_hooks(monkeypatch, tmp_path: Path) -
     workspace = tmp_path / "project"
     workspace.mkdir()
     monkeypatch.setattr(hook_manager_module, "is_workspace_trusted_for_hooks", lambda _root: True)
-    stack = ConfigLayerStack((ConfigLayer(
+    project_layer = ConfigLayer(
         ConfigLayerSource("project", project_config_folder=str(workspace / ".minicode")),
         {"hooks": {"pre_tool_use": [_hook("echo project")]}},
-    ),))
+    )
+    discovered = discover_hook_snapshot(
+        config_stack=ConfigLayerStack((project_layer,)),
+        workspace_root=workspace,
+        workspace_trusted=True,
+        plugin_sources=(),
+    )
+    assert len(discovered.entries) == 1
+    assert discovered.executable_entries == ()
+    approvals = {
+        entry.key: {"enabled": True, "trusted_hash": entry.current_hash}
+        for entry in discovered.entries
+    }
+    stack = ConfigLayerStack((
+        ConfigLayer(
+            ConfigLayerSource("user", file=str(tmp_path / "config.toml")),
+            {"hooks": {"state": approvals}},
+        ),
+        project_layer,
+    ))
 
-    manager = load_hook_manager_for_workspace(workspace, config_layer_stack=stack)
+    manager = load_hook_manager_for_workspace(
+        workspace, config_layer_stack=stack, plugin_sources=(),
+    )
 
     assert [entry.command for entry in manager.hooks[HookEvent.PRE_TOOL_USE]] == [
         "echo project",

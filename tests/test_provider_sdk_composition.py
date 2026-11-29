@@ -14,7 +14,11 @@ from backend.config import (
     LLMSettings,
     PermissionSettings,
     TokenBudget,
+    get_available_models,
+    get_llm_provider,
+    get_models_source,
 )
+from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
 from backend.llm.anthropic_adapter import AnthropicAdapter
 from backend.llm.base import LLMAdapter
 from backend.services import tool_registry_factory
@@ -237,20 +241,30 @@ def test_sdk_rejects_state_owner_rebinding(tmp_path) -> None:
 
 
 def test_ws_model_selection_uses_active_conversation_config(monkeypatch, tmp_path) -> None:
+    provider_id = "workspace-custom"
     settings_data = {
-        "provider": "custom",
-        "models": ["workspace-model"],
-        "models_source": "workspace",
+        "llm": {
+            "provider": provider_id,
+            "provider_profiles": {
+                provider_id: {
+                    "provider": "custom",
+                    "model": "workspace-model",
+                    "available_models": ["workspace-model"],
+                    "models_source": "workspace",
+                },
+            },
+        },
     }
     config = _config(
         llm=LLMSettings(
             api_key="",
-            provider="custom",
+            provider=provider_id,
             model="workspace-model",
         ),
-        config_layer_stack=SimpleNamespace(
-            effective_config=lambda: settings_data,
-        ),
+        config_layer_stack=ConfigLayerStack((ConfigLayer(
+            ConfigLayerSource("project", project_config_folder=str(tmp_path / ".minicode")),
+            settings_data,
+        ),)),
     )
     loaded: list[object] = []
 
@@ -272,17 +286,9 @@ def test_ws_model_selection_uses_active_conversation_config(monkeypatch, tmp_pat
         def _model_runtime_for_conversation(self, _conversation_id):
             return None
 
-        @staticmethod
-        def _resolve_llm_provider(settings):
-            return settings["provider"]
-
-        @staticmethod
-        def _resolve_available_models(_provider, settings):
-            return settings["models"]
-
-        @staticmethod
-        def _resolve_models_source(_provider, settings):
-            return settings["models_source"]
+        _resolve_llm_provider = staticmethod(get_llm_provider)
+        _resolve_available_models = staticmethod(get_available_models)
+        _resolve_models_source = staticmethod(get_models_source)
 
     monkeypatch.setattr(
         "backend.config.load_config",
@@ -294,7 +300,7 @@ def test_ws_model_selection_uses_active_conversation_config(monkeypatch, tmp_pat
 
     assert loaded == [tmp_path]
     assert session.config is config
-    assert session.provider == "custom"
+    assert session.provider == provider_id
     assert session.available_models == ["workspace-model"]
     assert session.selected_model == "workspace-model"
     assert session.models_source == "workspace"
@@ -304,7 +310,7 @@ def test_sdk_session_keeps_commands_across_turns_and_closes_them(tmp_path, monke
     import shlex
     import sys
     from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType, ToolCallEvent
-    from backend.permissions.context import PermissionContext
+    from backend.permissions.checker import PermissionChecker
     from backend.tools.command_tool import RunCommandTool
 
     code = "import time; print('SESSION_PROCESS', flush=True); time.sleep(30)"
@@ -336,13 +342,21 @@ def test_sdk_session_keeps_commands_across_turns_and_closes_them(tmp_path, monke
             return "Observed."
 
     async def scenario():
+        config = _config(
+            agent=AgentSettings(code_mode_only=False),
+            permissions=PermissionSettings(require_confirm=[], require_diff_review=[]),
+        )
+        permission = PermissionChecker(config.permissions, tmp_path).build_context(
+            mode="bypass", sandbox_mode="danger-full-access",
+        )
         async with sdk_module.SDKSession(
             session_id="sdk-command-owner", llm=FixtureLLM(),
-            config=_config(agent=AgentSettings(code_mode_only=False)), workspace_root=tmp_path,
+            config=config, workspace_root=tmp_path,
             artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"),
-            permission_context=PermissionContext(mode="bypass"),
+            permission_context=permission,
         ) as session:
-            await _collect(session.query("Start a command."))
+            started = await _collect(session.query("Start a command."))
+            assert any(event.type == "tool_result" and not event.data["is_error"] for event in started), started
             command_id = command_ids[0]
             assert session._commands.get_status(command_id, conversation_id="sdk-command-owner").status == "running"
             events = await _collect(session.query("Read the existing command."))
