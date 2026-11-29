@@ -51,12 +51,13 @@ const audioTime = (value: number) => {
 interface MarkdownAudioProps {
   sourcePath: string;
   src?: string;
+  loadOriginal?: () => Promise<Blob>;
   label: string;
   title?: string;
 }
 
 /** tfu1.ei → nAYi.Y; the caller has already applied workspace/media policy. */
-export function MarkdownAudio({ sourcePath, src, label, title }: MarkdownAudioProps) {
+export function MarkdownAudio({ sourcePath, src, loadOriginal, label, title }: MarkdownAudioProps) {
   const { t } = useI18n();
   const audio = useRef<HTMLAudioElement>(null);
   const more = useRef<HTMLButtonElement>(null);
@@ -79,9 +80,13 @@ export function MarkdownAudio({ sourcePath, src, label, title }: MarkdownAudioPr
   const saveCopy = async () => {
     if (!src) return;
     try {
-      const response = await fetch(src);
-      if (!response.ok) throw new Error("Audio resource unavailable");
-      const blob = await response.blob();
+      let blob: Blob;
+      if (loadOriginal) blob = await loadOriginal();
+      else {
+        const response = await fetch(src);
+        if (!response.ok) throw new Error("Audio resource unavailable");
+        blob = await response.blob();
+      }
       const extension = ({ "audio/aac": "aac", "audio/flac": "flac", "audio/mp4": "m4a", "audio/mpeg": "mp3",
         "audio/ogg": "ogg", "audio/wav": "wav", "audio/webm": "webm" } as Record<string, string>)[blob.type];
       const saveName = isData && extension && !/\.[a-z0-9]+$/i.test(name) ? `${name}.${extension}` : name;

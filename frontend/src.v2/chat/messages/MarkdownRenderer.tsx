@@ -51,10 +51,10 @@ import { artifactIdFromReference, artifactResourceUrl } from "../../lib/artifact
 import { getWebSocket } from "../../hooks/useWebSocket";
 import { removeCitationMarkers } from "./citationText";
 import { WebsiteLink } from "./WebsiteLink";
-import { apiBase, workspaceRawResourceUrlWithToken } from "../../protocol/api";
+import { apiBase, authHeaders, fetchWithTimeout, workspaceRawResourceUrlWithToken } from "../../protocol/api";
 import { workspaceRequestOwner } from "../../protocol/workspace-owner";
 import { workspaceRequestPath } from "../../protocol/workspace-request-path";
-import { conversationBrowserRawUrl } from "../../protocol/conversation-browser";
+import { conversationBrowserRawUrl, fetchConversationBrowserOriginal } from "../../protocol/conversation-browser";
 import { fileWorkspaceOwner, workspaceFileAbsolutePath } from "../../protocol/file-workspace";
 import type { WorkspaceFileOwner } from "../../stores/types";
 import { isDesktop, openPath, revealPath } from "../../desktop/runtime";
@@ -3128,6 +3128,21 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
   ) : image;
 };
 
+/** Download with the original owner at click time, keeping the playback URL stable. */
+const loadLocalAudioOriginal = async (src: string): Promise<Blob> => {
+  const resource = new URL(src);
+  if (resource.pathname.endsWith("/workspace/browser-raw")) {
+    return fetchConversationBrowserOriginal({ conversationId: resource.searchParams.get("conversation_id")!,
+      executionCwd: resource.searchParams.get("execution_cwd")!, environmentId: resource.searchParams.get("environment_id") || undefined },
+    resource.searchParams.get("path")!);
+  }
+  const freshSrc = artifactResourceUrl({ source: "workspace", originalUrl: src,
+    sessionId: getWebSocket()?.sessionId ?? workspaceRequestOwner()?.session_id, isConnected: useAppStore.getState().isConnected });
+  const response = await fetchWithTimeout(freshSrc, { headers: authHeaders() });
+  if (!response.ok) throw new Error("Audio resource unavailable");
+  return response.blob();
+};
+
 const MarkdownMedia = ({ allowPlayableMedia = true, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
   const { t } = useI18n();
   const fallbackOwner = useAppStore(s => s.conversationId || s.activeConversationDraftId || "");
@@ -3157,6 +3172,7 @@ const MarkdownMedia = ({ allowPlayableMedia = true, ...props }: React.ImgHTMLAtt
   const key = JSON.stringify([owner, workingDirectory, props.turnId, props.sourceThreadId, fileOwner,
     props.documentDirectory, sessionId, isConnected, allowPlayableMedia, src || rawSrc]);
   return <MarkdownAudio key={key} sourcePath={rawSrc} src={src || undefined}
+    loadOriginal={local?.src ? () => loadLocalAudioOriginal(local.src) : undefined}
     label={props.alt || t("音频")} title={props.title} />;
 };
 
