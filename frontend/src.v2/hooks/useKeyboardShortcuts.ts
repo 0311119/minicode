@@ -12,7 +12,7 @@ import { numberedShortcut } from "../lib/shortcut-navigation";
 import { SHORTCUT_DEFINITIONS } from "../lib/keyboard-shortcuts";
 import { queueHistoryShortcutIsStandard, routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { canExecuteThreadAction, captureThreadActionOwner, executeThreadAction, THREAD_ACTION_IDS, type ThreadActionId } from "../lib/thread-actions";
-import { isModalTarget, isTerminalClearShortcut, isTopLevelModalOpen, isVisibleTerminalFocused, shortcutBindingAllowedInContext } from "../lib/shortcut-context";
+import { isEditorTextFocused, isModalTarget, isTerminalClearShortcut, isTopLevelModalOpen, isVisibleTerminalFocused, shortcutBindingAllowedInContext } from "../lib/shortcut-context";
 import { cancelPendingCodeCopy } from "../chat/copyLastCodeBlock";
 import { focusBrowserAddressBar } from "../chat/openWebInBrowser";
 import { currentNewConversationOptions } from "../lib/new-conversation";
@@ -54,7 +54,7 @@ export const useKeyboardShortcuts = () => {
       const match = (action: ShortcutActionId) => (s.appMode === "code" || !isCodeShortcut(action))
         && (completedAction !== undefined ? completedAction === action
           : s.shortcutBindings[action].some(binding => matchesShortcut(e, binding) && shortcutBindingAllowedInContext(e, binding)));
-      const editorFocused = Boolean(document.activeElement?.closest(".monaco-editor"));
+      const editorFocused = isEditorTextFocused();
       if (editorFocused && (match("saveFile") || match("saveAllFiles"))) {
         e.preventDefault();
         window.dispatchEvent(new Event(match("saveAllFiles") ? "editor:save-all" : "editor:save"));

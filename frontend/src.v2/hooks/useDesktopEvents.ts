@@ -14,7 +14,7 @@ import { pushToast } from "../overlays/ToastContainer";
 import { routeQueuedMessageHistory } from "../composer/queued-message-undo";
 import { installDesktopVoiceControl } from "../desktop/voice-control";
 import { captureThreadActionOwner, executeThreadAction, THREAD_ACTION_EVENTS, THREAD_ACTION_IDS } from "../lib/thread-actions";
-import { bindingMatchesTerminalClear, isModalTarget, isTopLevelModalOpen, isVisibleTerminalFocused } from "../lib/shortcut-context";
+import { bindingMatchesTerminalClear, isEditorTextFocused, isModalTarget, isTopLevelModalOpen, isVisibleTerminalFocused } from "../lib/shortcut-context";
 import { browserOwnerId, readBrowserWorkbench, saveBrowserWorkbenchLayout } from "../stores/browser-workbench";
 import { automaticReadHolds, setThreadReadState } from "../chat/threadReadState";
 import { commandResultSucceeded } from "../protocol/ws-outbox";
@@ -297,7 +297,7 @@ export const useDesktopEvents = () => {
         terminalEnabled: workspaceVisible && state.isConnected && Boolean(state.conversationId) && !state.pendingConversationSwitchId,
         bottomPanelToggleEnabled: workspaceVisible,
         newProjectEnabled: !state.pendingConversationSwitchId,
-        editorFocused: Boolean(document.activeElement?.closest(".monaco-editor")),
+        editorFocused: isEditorTextFocused(),
         imagePreviewOpen: imagePreviewIsOpen(),
         accelerators: nativeMenuAccelerators(state.shortcutBindings),
         acceleratorBindings: nativeMenuBindings(state.shortcutBindings),

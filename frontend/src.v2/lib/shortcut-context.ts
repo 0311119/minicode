@@ -5,6 +5,9 @@ import { shortcutChords } from "./keyboard-shortcuts";
 const EDITABLE_SHORTCUT_TARGET = "input,textarea,select,[contenteditable='true'],[data-composer-input],.composer-container,[data-codex-composer],.xterm,[data-codex-terminal]";
 const TERMINAL_SHORTCUT_TARGET = ".xterm,[data-codex-terminal]";
 
+export const isEditorTextFocused = (): boolean =>
+  Boolean(document.activeElement?.closest(".monaco-editor, .live-markdown-editor .cm-content"));
+
 export const shortcutEventWithin = (event: Event, selector: string): boolean =>
   event.target instanceof Element && event.target.closest(selector) !== null
   || event.composedPath().some(target => target instanceof Element && target.closest(selector) !== null);

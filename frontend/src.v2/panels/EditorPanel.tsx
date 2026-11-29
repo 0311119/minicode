@@ -1688,7 +1688,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
           if (!direction || navigation.index + direction < 0 || navigation.index + direction >= navigation.entries.length) return;
           event.preventDefault(); event.stopPropagation(); navigateHistory(direction);
         }} onKeyDownCapture={(event) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && hasActiveSelection) {
+      if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229
+        && matchesShortcut(event.nativeEvent, "Mod+K") && hasActiveSelection) {
         event.preventDefault(); event.stopPropagation(); askAboutSelection(editorRef.current!);
       } else if ((event.ctrlKey || event.metaKey) && (event.key.toLowerCase() === "t" || (event.shiftKey && event.key.toLowerCase() === "o")) && !canRenderMarkdown) {
         event.preventDefault(); event.stopPropagation(); setSymbolMode(event.key.toLowerCase() === "t" ? "project" : "file");

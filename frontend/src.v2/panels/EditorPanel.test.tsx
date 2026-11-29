@@ -1257,7 +1257,7 @@ describe("EditorPanel", () => {
     editor.setSelectionRange(content.indexOf(selected), content.indexOf(selected) + selected.length);
     fireEvent.select(editor);
     if (entry === "button") fireEvent.click(editorMocks.contentWidgets.find(widget => widget.getId() === "minicode.selection.question")!.getDomNode());
-    else fireEvent.keyDown(editor, { key: "k", metaKey: true });
+    else fireEvent.keyDown(editor, { key: "k", metaKey: navigator.platform.startsWith("Mac"), ctrlKey: !navigator.platform.startsWith("Mac") });
 
     expect(useAppStore.getState().sideChats["side-A"]).toBe(first);
     expect(useAppStore.getState().sideChats["side-B"]).toMatchObject({ draft: "B unsent draft", parentConversationId: "main-B",
