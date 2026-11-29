@@ -69,6 +69,7 @@ describe("shell resource ownership", () => {
   it.each(["main", "sidebar", "dock"])("cleans the %s pointer drag on component unmount", (kind) => {
     document.body.style.cursor = "crosshair";
     document.body.style.userSelect = "text";
+    if (kind === "main") useAppStore.setState({ rightPanelOpen: false });
     const view = render(kind === "main" ? <MainSlots /> : kind === "sidebar" ? <SidebarRight /> : <BottomDock />);
     const label = kind === "main" ? "调整主面板宽度" : kind === "sidebar" ? "调整右侧栏宽度" : "调整底部工具高度";
     const handle = screen.getByRole("separator", { name: label });
@@ -86,6 +87,7 @@ describe("shell resource ownership", () => {
   });
 
   it("cleans the main divider when pointer capture is lost", () => {
+    useAppStore.setState({ rightPanelOpen: false });
     const view = render(<MainSlots />);
     const handle = view.getByRole("separator", { name: "调整主面板宽度" });
     fireEvent.pointerDown(handle, { pointerId: 8, clientX: 100 });

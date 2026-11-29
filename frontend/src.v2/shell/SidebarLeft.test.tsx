@@ -33,9 +33,13 @@ import type { ChatMessage } from "../stores/types";
 import { LEFT_SIDEBAR_MIN_WIDTH, LEFT_SIDEBAR_RAIL_MIN_WIDTH, LEFT_SIDEBAR_DEFAULT_WIDTH } from "../stores/shared-helpers";
 import { closeAutomations, getAutomationsPageState } from "../lib/automations-navigation";
 
+function SidebarShellHeader() {
+  const leftPanelOpen = useAppStore(state => state.leftSidebarWidth > 0);
+  return <HeaderBar leftPanelAvailable leftPanelOpen={leftPanelOpen} rightPanelAvailable={false} rightPanelOpen={false}
+    onToggleLeftPanel={() => useAppStore.getState().toggleLeftSidebar()} onToggleRightPanel={vi.fn()} />;
+}
 const renderSidebarShell = (props: { embedded?: boolean; onNavigate?: () => void } = {}) => render(<>
-  <HeaderBar leftPanelAvailable={false} leftPanelOpen={false} rightPanelAvailable={false} rightPanelOpen={false}
-    onToggleLeftPanel={vi.fn()} onToggleRightPanel={vi.fn()} />
+  <SidebarShellHeader />
   <SidebarLeft {...props} />
 </>);
 const chooseMode = (name: "代码" | "聊天") => {
@@ -651,6 +655,10 @@ describe("SidebarLeft session status", () => {
     list.scrollTop = 84;
     fireEvent.scroll(list);
     chooseMode("代码");
+    expect(useAppStore.getState()).toMatchObject({ leftSidebarWidth: 0, leftSidebarExpandedWidth: 280 });
+    expect(screen.queryByRole("region", { name: "工作区 MiniCode" })).toBeNull();
+    expect(project.isConnected).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "打开左侧栏" }));
     expect(screen.getByRole("region", { name: "工作区 MiniCode" })).toBe(project);
     expect(folder.getAttribute("aria-expanded")).toBe("false");
     expect(screen.getByTestId("conversation-list")).toBe(list);
@@ -692,6 +700,8 @@ describe("SidebarLeft session status", () => {
     expect(container.querySelector(".mc-sidebar-left")!.querySelector('[role="tablist"]')).toBeNull();
     chooseMode("代码");
     expect(useAppStore.getState().appMode).toBe("code");
+    expect(screen.queryByRole("button", { name: "切换工作模式" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "打开左侧栏" }));
     fireEvent.click(screen.getByRole("button", { name: "切换工作模式" }));
     expect(screen.getByRole("menuitem", { name: "代码", exact: true }).getAttribute("aria-current")).toBe("true");
     fireEvent.click(screen.getByRole("menuitem", { name: "协作", exact: true }));
@@ -716,8 +726,8 @@ describe("SidebarLeft session status", () => {
     expect(useAppStore.getState()).toMatchObject({ appMode: label === "代码" ? "code" : "cowork", draft: "Retain the mode-switch draft" });
   });
 
-  it.each(["Enter", " "])("restores the mode trigger after keyboard activation with %s following a pointer gesture", (key) => {
-    render(<SidebarLeft />);
+  it.each(["Enter", " "])("restores the header sidebar toggle after keyboard Code entry with %s following a pointer gesture", (key) => {
+    renderSidebarShell();
     const trigger = screen.getByRole("button", { name: "切换工作模式" });
     fireEvent.click(trigger);
     const option = screen.getByRole("menuitem", { name: "代码", exact: true });
@@ -728,7 +738,8 @@ describe("SidebarLeft session status", () => {
     fireEvent.keyUp(option, { key });
     fireEvent.click(option, { detail: 0 });
     expect(screen.queryByRole("menu", { name: "工作模式" })).toBeNull();
-    expect(document.activeElement).toBe(trigger);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "打开左侧栏" }));
+    expect(trigger.closest(".mc-sidebar-left")?.getAttribute("aria-hidden")).toBe("true");
     expect(useAppStore.getState().appMode).toBe("code");
   });
 

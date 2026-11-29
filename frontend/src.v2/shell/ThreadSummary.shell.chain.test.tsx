@@ -156,7 +156,7 @@ describe("thread summary through WorkbenchShell, MainSlots and ChatPane", () => 
     useAppStore.setState({ subagents: [{ id: "summary-audit", status: "done", role: "reviewer", objective: "Layout audit" }] });
     render(<WorkbenchShell />);
     fireEvent.click(toggle());
-    const openAgents = screen.getByRole("button", { name: "子智能体", exact: true });
+    const openAgents = screen.getByRole("button", { name: /^打开子智能体：/ });
     fireEvent.pointerDown(openAgents);
     fireEvent.click(openAgents);
     const right = await screen.findByRole("button", { name: "Agent work record" });
@@ -165,12 +165,13 @@ describe("thread summary through WorkbenchShell, MainSlots and ChatPane", () => 
     expect(document.activeElement).toBe(right);
     expect(summary()).toBeNull();
     expect(screen.getByRole("dialog", { name: "右侧面板" })).toBeTruthy();
-    expect(useAppStore.getState()).toMatchObject({ contextCardCollapsed: true, contextCardPinned: false, rightPanelOpen: true });
+    expect(useAppStore.getState()).toMatchObject({ contextCardCollapsed: true, contextCardPinned: false,
+      rightPanelOpen: true, focusedSubagentId: "summary-audit" });
     fireEvent.click(screen.getByRole("button", { name: "关闭右侧面板" }));
     expect(useAppStore.getState().rightPanelOpen).toBe(true);
     fireEvent.click(toggle());
     expect(summary()?.getAttribute("data-surface")).toBe("popover");
-    fireEvent.click(screen.getByRole("button", { name: "子智能体", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: /^打开子智能体：/ }));
     expect(summary()).toBeNull();
     expect(screen.getByRole("dialog", { name: "右侧面板" })).toBeTruthy();
     expect(useAppStore.getState()).toMatchObject({ compactPanel: "right", rightPanelOpen: true,

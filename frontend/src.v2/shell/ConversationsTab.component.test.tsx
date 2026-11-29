@@ -461,7 +461,7 @@ describe('ConversationsTab project navigation', () => {
   it('labels a registered MiniCode worktree by its project while keeping its actual action path', () => {
     const worktreePath = 'C:/Desktop/MiniCode/.minicode/worktrees/conv_5c136af99610'
     useAppStore.setState({
-      appMode: 'code', conversationId: 'isolated',
+      appMode: 'code', conversationId: 'isolated', draft: 'Keep active worktree draft',
       conversations: [{ id: 'isolated', title: 'Isolated MiniCode task', updatedAt: '2026-10-05', workspaceRoot: worktreePath, worktreePath }],
       recentWorkspaces: [{ path: worktreePath, name: 'conv_5c136af99610', projectType: 'python', lastOpened: 1_791_202_126 }],
     })
@@ -477,8 +477,8 @@ describe('ConversationsTab project navigation', () => {
       expect(within(project).getByText('Isolated MiniCode task')).toBeTruthy()
       expect(screen.queryByRole('region', { name: '工作区 Computer' })).toBeNull()
       fireEvent.click(within(project).getByText('Isolated MiniCode task').closest('button')!)
-      expect(useAppStore.getState().appMode).toBe('cowork')
-      expect(useAppStore.getState().conversationId).toBe('isolated')
+      expect(useAppStore.getState()).toMatchObject({ appMode: 'code', conversationId: 'isolated',
+        draft: 'Keep active worktree draft', pendingConversationSwitchId: null })
       expect(sendClientCommandMock).not.toHaveBeenCalled()
       act(() => useAppStore.setState({ appMode: 'code' }))
       fireEvent.click(within(project).getByRole('button', { name: '在 MiniCode 中新建任务' }))

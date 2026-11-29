@@ -128,7 +128,12 @@ it.each([false, true])("keeps all Worktrees refresh reads pending and retains an
   expect(refresh.getAttribute("aria-busy")).toBe("false");
   expect(root).toHaveProperty("value", "C:/unsaved-root-draft");
   if (firstFails) expect(screen.getByRole("alert").textContent).toContain("Actual prefs read failed");
-  else expect(screen.getByText("repo · feature")).toBeTruthy();
+  else {
+    expect(screen.getByRole("button", { name: /^repo\s*1 个工作树$/ }).getAttribute("aria-expanded")).toBe("true");
+    const tree = screen.getByRole("group", { name: "C:/managed/tree" });
+    expect(within(tree).getByText("feature")).toBeTruthy();
+    expect(within(tree).getByText("C:/managed/tree").getAttribute("title")).toBe("C:/managed/tree");
+  }
 });
 
 it("rechecks Storage snapshots through the authoritative delete command and reports skips separately", async () => {

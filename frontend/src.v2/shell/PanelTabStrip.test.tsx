@@ -8,9 +8,13 @@ let containerWidth = 400;
 let scrollWidth = 360;
 let blurWindow: (state: { isFocused: boolean }) => void;
 const unsubscribe = vi.fn();
-vi.mock("../desktop/runtime", () => ({ desktop: () => ({ windowControls: {
-  onStateChanged: (listener: typeof blurWindow) => { blurWindow = listener; return unsubscribe; },
-} }) }));
+vi.mock("../desktop/runtime", async load => ({ ...await load<typeof import("../desktop/runtime")>(),
+  isDesktop: () => false,
+  desktop: () => ({
+    preferences: { initializeSidebarWidth: (legacy?: number) => ({ width: legacy ?? 340 }) },
+    windowControls: { onStateChanged: (listener: typeof blurWindow) => { blurWindow = listener; return unsubscribe; } },
+  }),
+}));
 
 function items(keys: string[], active = keys[0]): PanelTabItem[] {
   return keys.map(key => ({ key, active: key === active, render: disabled => <div data-workspace-tab-key={key}>

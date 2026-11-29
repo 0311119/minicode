@@ -191,12 +191,14 @@ it("keeps a normal conversation visit inside its active Rail root", () => {
 });
 
 it("reselects Home from settings by restoring the recent Home target, then opens the draft landing from a chat", async () => {
-  const { back } = navigation();
+  const { back, forward } = navigation();
   act(() => useAppStore.getState().setDraft("original A draft"));
   act(() => useAppStore.getState().toggleSettings());
   fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
   expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, conversationId: "A", draft: "original A draft" });
-  fireEvent.click(back);
+  expect(back).toHaveProperty("disabled", true);
+  expect(forward).toHaveProperty("disabled", false);
+  fireEvent.click(forward);
   expect(useAppStore.getState().settingsOpen).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "首页", exact: true }));
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "首页", exact: true })); });

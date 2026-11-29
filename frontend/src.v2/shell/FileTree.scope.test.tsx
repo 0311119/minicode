@@ -181,7 +181,7 @@ describe("FileTree root-bound user actions", () => {
   it("dispatches unchanged rename paths/root through the real HTTP operation and scopes editor projection", async () => {
     renderFileMenu();
     fireEvent.click(screen.getByRole("menuitem", { name: "重命名…" }));
-    await waitFor(() => expect(projection).toHaveBeenCalledWith("same.txt", "renamed.txt", "C:/A"));
+    await waitFor(() => expect(projection).toHaveBeenCalledWith("same.txt", "renamed.txt", "C:/A", undefined));
     expect(requests).toEqual([{ method: "POST", root: "C:/A", path: "same.txt", newPath: "renamed.txt" }]);
     expect(roots.get("C:/A")?.has("renamed.txt")).toBe(true);
     expect(roots.get("C:/B")?.has("same.txt")).toBe(true);
