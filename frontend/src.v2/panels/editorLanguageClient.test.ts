@@ -210,7 +210,7 @@ describe("native C/C++ Monaco provider bridge", () => {
     expect(model.getValue()).toBe("value = 1");
   });
 
-  it("clears diagnostics markers when code navigation settings disable a language or project and tolerates empty rename result", async () => {
+  it("clears diagnostics markers when code navigation is disabled and reports disabled rename", async () => {
     await import("monaco-editor/languages/definitions/python/register.js");
     vi.useFakeTimers();
     try {
@@ -233,14 +233,14 @@ describe("native C/C++ Monaco provider bridge", () => {
       await vi.advanceTimersByTimeAsync(550);
       await vi.waitFor(() => expect(Monaco.editor.getModelMarkers({ resource: model.uri })).toHaveLength(0));
 
-      const renameResult = await requestEditorLanguage<{ changes?: Record<string, unknown[]>; documentChanges?: unknown[] }>(
+      const renameResult = requestEditorLanguage<{ changes?: Record<string, unknown[]>; documentChanges?: unknown[] }>(
         Monaco,
         model,
         "rename",
         { lineNumber: 1, column: 1 },
         { new_name: "y" },
       );
-      expect(renameResult).toEqual({});
+      await expect(renameResult).rejects.toMatchObject({ name: "EditorLanguageDisabledError", reason: "language_disabled" });
     } finally {
       vi.useRealTimers();
     }

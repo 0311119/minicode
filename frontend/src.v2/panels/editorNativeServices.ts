@@ -1,6 +1,7 @@
 import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices.js";
 import { ILanguageFeaturesService } from "monaco-editor/editor/common/services/languageFeatures.js";
+import { getEditorLanguageDisabled } from "./editorLanguageDisabled";
 
 interface ProviderRegistry<T> { ordered(model: Monaco.editor.ITextModel): T[] }
 interface LanguageFeatures {
@@ -10,6 +11,10 @@ interface LanguageFeatures {
 export async function documentSymbols(model: Monaco.editor.ITextModel, token: Monaco.CancellationToken) {
   const providers = StandaloneServices.get<LanguageFeatures>(ILanguageFeaturesService).documentSymbolProvider.ordered(model);
   const results = await Promise.all(providers.map((provider) => provider.provideDocumentSymbols(model, token)));
+  for (const result of results) {
+    const disabled = getEditorLanguageDisabled(result);
+    if (disabled) throw disabled;
+  }
   return results.flatMap((result) => result ?? []);
 }
 export async function formatEditorModel(monaco: typeof Monaco, model: Monaco.editor.ITextModel): Promise<void> {

@@ -302,5 +302,8 @@
   "管理内置浏览器下载目录、询问提示与下载历史。": "Manage download folder, prompt settings, and download history.",
   "登录系统时启动 MiniCode。": "Launch MiniCode when you log in.",
   "在输入框上方或底部显示当前上下文用量。": "Show context window usage in the composer.",
-  "已随上级项目「{parent}」禁用": "Disabled by parent project \"{parent}\""
+  "已随上级项目「{parent}」禁用": "Disabled by parent project \"{parent}\"",
+  "代码导航已全局关闭。请在代码导航设置中重新启用。": "Code navigation is disabled globally. Enable it in Code navigation settings.",
+  "当前项目的代码导航已关闭。请在代码导航设置中重新启用。": "Code navigation is disabled for this project. Enable it in Code navigation settings.",
+  "该语言服务已关闭。请在代码导航设置中重新启用。": "This language service is disabled. Enable it in Code navigation settings."
 }

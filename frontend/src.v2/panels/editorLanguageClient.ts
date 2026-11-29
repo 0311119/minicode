@@ -1,10 +1,11 @@
-import { appendWorkspaceOwner, workspaceRequestPath } from "../protocol/workspace-owner";
+import { appendWorkspaceOwner, workspaceRequestPath, workspaceRequestOwner } from "../protocol/workspace-owner";
 import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import { CancellationError, isCancellationError } from "monaco-editor/base/common/errors.js";
 import { useAppStore } from "../stores";
 import { apiBase, authHeaders, fetchWithTimeout, errorMessageFromResponseText } from "../protocol/api";
 import { workspacePathsEqual, workspacePathWithin } from "../lib/workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
+import { EditorLanguageDisabledError, attachEditorLanguageDisabled, getEditorLanguageDisabled } from "./editorLanguageDisabled";
 import {
   CODE_NAVIGATION_SETTINGS_CHANGED_EVENT,
   emitCodeNavigationStatusRefresh,
@@ -169,9 +170,10 @@ export const fromLspRange = (range: Range): Monaco.IRange => ({
   endLineNumber: range.end.line + 1, endColumn: range.end.character + 1,
 });
 
-export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Monaco.editor.ITextModel, method: string, position?: Monaco.IPosition, extra = {}, signal?: AbortSignal): Promise<T> {
+export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Monaco.editor.ITextModel, method: string, position?: Monaco.IPosition, extra = {}, signal?: AbortSignal, reportDisabled = true): Promise<T> {
   const owner = languageOwner(monaco);
   const root = useAppStore.getState().workingDirectory;
+  const requestOwner = workspaceRequestOwner();
   const documents = [model, ...monaco.editor.getModels().filter((candidate) => candidate !== model && (candidate.getLanguageId() === model.getLanguageId()
     || (isCpp(model.getLanguageId()) && isCpp(candidate.getLanguageId())))
     && candidate.uri.scheme === "file" && workspacePathWithin(candidate.uri.fsPath, root))];
@@ -194,7 +196,7 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
     const requestStopGeneration = currentLanguageStopGeneration(owner, primaryLanguage);
     const url = new URL("/api/workspace/language", apiBase());
     url.searchParams.set("workspace_root", root);
-  appendWorkspaceOwner(url);
+    appendWorkspaceOwner(url, requestOwner);
     const response = await fetchWithTimeout(url, { method: "POST", signal: controller.signal,
       headers: authHeaders({ "content-type": "application/json", "x-minicode-window-binding-token": owner.windowBindingToken }),
       body: JSON.stringify({ method, window_owner_id: owner.windowOwnerId, window_instance_id: owner.windowInstanceId,
@@ -206,8 +208,15 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
       if (response.status === 409 && JSON.parse(body).detail?.code === "editor.document_stale") throw new CancellationError();
       throw new Error(errorMessageFromResponseText(body, response.statusText));
     }
-    const payload = (await response.json()) as { result: T; disabled?: boolean };
-    if (controller.signal.aborted || records.some((record, index) => record.closed || record.model.getVersionId() !== snapshot[index].model_version)) throw new CancellationError();
+    const payload = (await response.json()) as { result: T; disabled?: boolean; disabled_reason?: string };
+    if (controller.signal.aborted || owner.released || !workspacePathsEqual(root, useAppStore.getState().workingDirectory)
+      || requestOwner?.session_id !== workspaceRequestOwner()?.session_id || requestOwner?.conversation_id !== workspaceRequestOwner()?.conversation_id
+      || records.some((record, index) => record.closed || record.model.getVersionId() !== snapshot[index].model_version)) throw new CancellationError();
+    if (payload.disabled === true && ["documentSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
+      const error = new EditorLanguageDisabledError(payload.disabled_reason ?? "language_disabled", primaryLanguage, root);
+      if (reportDisabled) throw error;
+      return attachEditorLanguageDisabled([], error) as T;
+    }
     if (
       payload.disabled !== true
       && currentLanguageStopGeneration(owner, primaryLanguage) === requestStopGeneration
@@ -231,7 +240,14 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     if (token.isCancellationRequested) throw new CancellationError();
     const controller = new AbortController();
     const subscription = token.onCancellationRequested(() => controller.abort(new CancellationError()));
-    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal); }
+    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal, method !== "documentSymbol" && method !== "formatting"); }
+    catch (error) {
+      if (error instanceof EditorLanguageDisabledError) {
+        pushToast(error.message, "info");
+        throw new CancellationError();
+      }
+      throw error;
+    }
     finally { subscription.dispose(); }
   };
   const asLocations = (value: Location | Location[] | null): Monaco.languages.Location[] => (value == null ? [] : Array.isArray(value) ? value : [value])
@@ -277,11 +293,21 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       }),
       monaco.languages.registerDocumentSymbolProvider(language, {
         displayName: language === "python" ? "Pyright" : language === "yaml" ? "YAML" : "clangd",
-        async provideDocumentSymbols(model, token) { return (await request<Array<DocumentSymbol | SymbolInformation> | null>(model, "documentSymbol", token) ?? []).map(documentSymbol); },
+        async provideDocumentSymbols(model, token) {
+          const result = await request<Array<DocumentSymbol | SymbolInformation> | null>(model, "documentSymbol", token);
+          const symbols = (result ?? []).map(documentSymbol);
+          const disabled = getEditorLanguageDisabled(result);
+          return disabled ? attachEditorLanguageDisabled(symbols, disabled) : symbols;
+        },
       }),
       monaco.languages.registerDocumentFormattingEditProvider(language, {
         async provideDocumentFormattingEdits(model, options, token) {
           const result = await request<TextEdit[] | { text: string } | null>(model, "formatting", token, undefined, { tab_size: options.tabSize, insert_spaces: options.insertSpaces });
+          const disabled = getEditorLanguageDisabled(result);
+          if (disabled) {
+            pushToast(disabled.message, "info");
+            return [];
+          }
           return result == null ? [] : Array.isArray(result) ? result.map((edit) => ({ range: fromLspRange(edit.range), text: edit.newText }))
             : [{ range: model.getFullModelRange(), text: result.text }];
         },

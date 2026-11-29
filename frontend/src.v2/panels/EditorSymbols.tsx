@@ -4,6 +4,8 @@ import { createPortal } from "react-dom";
 import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import { Braces, Search, X } from "../lib/icons";
 import { useAppStore } from "../stores";
+import { EditorLanguageDisabledError, editorLanguageDisabledMessage } from "./editorLanguageDisabled";
+import { openSettings } from "../lib/settings-navigation";
 import { workspaceFilePathsEqual, workspacePathWithin, workspacePathsEqual } from "../lib/workspace-path";
 import { isDependencyIndexPath } from "./workspaceModelIndex";
 import { documentSymbols } from "./editorNativeServices";
@@ -26,11 +28,14 @@ export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFile
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState<SymbolRow[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<unknown>(null);
   const [selected, setSelected] = useState(0);
   const dialog = useFocusTrap(true);
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    setRows([]);
+    setError(null);
+    setLoading(true);
     const cancellation = new monaco.CancellationTokenSource();
     const load = async () => {
       const models = monaco.editor.getModels().filter((model) => model.uri.scheme === "file" && workspacePathWithin(model.uri.fsPath, workspaceRoot)
@@ -55,7 +60,7 @@ export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFile
       }
       if (!cancellation.token.isCancellationRequested) setRows(result);
     };
-    void load().catch((reason) => { if (!cancellation.token.isCancellationRequested) setError(String(reason)); })
+    void load().catch((reason) => { if (!cancellation.token.isCancellationRequested) setError(reason); })
       .finally(() => { if (!cancellation.token.isCancellationRequested) setLoading(false); });
     return () => cancellation.dispose(true);
   }, [monaco, workspaceRoot, path, project, sourceFiles]);
@@ -77,7 +82,13 @@ export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFile
         {matches.map((row, index) => <button type="button" role="option" aria-selected={index === selected} key={row.path + ":" + row.line + ":" + index} onClick={() => open(row)} style={{ paddingLeft: 14 + (project ? 0 : row.depth * 14) }}>
           <Braces size={14} /><span><strong>{row.name}</strong><small>{project ? row.path.slice(workspaceRoot.length + 1) : row.detail}</small></span><small>{row.line}</small></button>)}
         {loading && <p role="status">{tr("读取语言服务符号…")}</p>}
-        {error && <p role="alert">{error}</p>}
+        {error instanceof EditorLanguageDisabledError ? <div role="status">
+          <p>{editorLanguageDisabledMessage(error, tr)}</p>
+          <button type="button" onClick={() => {
+            onClose();
+            openSettings("codeReview");
+          }}>{tr("代码导航")}</button>
+        </div> : Boolean(error) && <p role="alert">{String(error)}</p>}
         {!loading && !error && !matches.length && <p>{tr("没有匹配的符号。")}</p>}
       </div>
       <footer>{project ? tr("已索引源码与打开的文档") : tr("当前文件")}<span>{tr("↑↓ 选择 · Enter 跳转 · Esc 关闭")}</span></footer>
