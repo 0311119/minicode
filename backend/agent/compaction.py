@@ -53,9 +53,19 @@ def format_compaction_history(messages: list[LLMMessage]) -> str:
     parts: list[str] = []
     for message in messages:
         if message.role == "user":
-            content = str(message.content or "")
-            if content:
-                parts.append(f"[User]: {content}")
+            if message.input_origin == "agent" and message.provider_items:
+                for item in message.provider_items:
+                    if item["type"] != "agent_message":
+                        continue
+                    content = "\n".join(replace(message, provider_items=[item]).user_text_parts())
+                    if content:
+                        identity = json.dumps({"author": item["author"], "recipient": item["recipient"]},
+                            ensure_ascii=False, separators=(",", ":"))
+                        parts.append(f"[Agent input] {identity}: {content}")
+            else:
+                content = "".join(message.user_text_parts())
+                if content:
+                    parts.append(f"[User]: {content}")
         elif message.role == "assistant":
             content = str(message.content or "")
             if content:
