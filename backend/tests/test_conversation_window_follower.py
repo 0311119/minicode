@@ -790,3 +790,48 @@ async def test_retiring_original_producer_can_deliver_terminal_but_not_after_a_n
         replacement.cancel()
         with suppress(asyncio.CancelledError):
             await replacement
+
+
+@pytest.mark.asyncio
+async def test_restored_directory_conversation_projects_background_running_state_without_private_leaks(windows):
+    manager, owner, follower, conversation, other, start, _ = windows
+    follower.active_conversation_id = other.id
+    manager._conversation_observers.pop(follower, None)
+    follower._directory_known_ids = {conversation.id, other.id}
+    scheduled = 0
+
+    def record_schedule():
+        nonlocal scheduled
+        scheduled += 1
+
+    follower.session_lifecycle.schedule_task_runtime_update = record_schedule
+    owner.turn_wait_state.pending_approval_payloads["req-private"] = {
+        "type": "control_request",
+        "request_id": "req-private",
+        "conversation_id": conversation.id,
+        "request": {"subtype": "can_use_tool", "tool_name": "bash"},
+    }
+    task = start()
+    assert scheduled == 1
+    snapshot = follower.runtime_snapshot(include_capabilities=False)
+    assert snapshot["active_stream_conversation_ids"] == [conversation.id]
+    assert snapshot["active_conversation_id"] == other.id
+    assert snapshot["active_task_id"] is None
+    assert snapshot["pending_approval_count"] == 0
+    assert snapshot["pending_approvals"] == []
+    assert snapshot["pending_turn_inputs"] == []
+
+    # Even if owner's websocket transport disconnects, cleanup notifies directory windows.
+    manager._sessions.pop(owner.session_id, None)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    owner._cleanup_agent_run(
+        conversation_id=conversation.id,
+        task=task,
+        task_id="actual-task",
+        cancel_event=owner.run_manager.cancel_events[conversation.id],
+    )
+    assert scheduled == 2
+    settled = follower.runtime_snapshot(include_capabilities=False)
+    assert settled["active_stream_conversation_ids"] == []
+    owner.turn_wait_state.pending_approval_payloads.clear()

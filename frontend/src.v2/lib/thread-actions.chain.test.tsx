@@ -345,7 +345,7 @@ describe("new source chat action chains", () => {
       reason: "readStateConflict", readState: { firstUnread: { type: "threadStart" }, revision: "stale-read" },
     } });
     await executeThreadAction("markThreadUnread", captured);
-    expect(mocks.toast).toHaveBeenCalledWith("reader changed", "error");
+    expect(mocks.toast).toHaveBeenCalledWith("已读状态已变更，请先查看最新结果后再重试。", "error");
     expect(useAppStore.getState().conversations[0].readState).toEqual({ firstUnread: null, revision: "read-newer" });
     expect(automaticReadHolds.has("A")).toBe(true);
     mocks.send.mockRejectedValueOnce(new Error("reader connection lost"));

@@ -24,6 +24,8 @@ interface ConfirmOptions {
   cancelDisabled?: boolean;
   danger?: boolean;
   initialFocus?: "cancel" | "confirm";
+  subscribe?: (listener: () => void) => () => void;
+  resolveOptions?: () => ConfirmOptions;
 }
 
 interface PromptOptions {
@@ -114,20 +116,56 @@ const Backdrop = ({ children, label, wide, onDismiss }: { children: ReactNode; l
 };
 
 const ConfirmDialog = ({
-  title,
-  titleContent,
-  message,
-  preview,
-  titleIcon,
-  confirmLabel,
-  cancelLabel,
-  cancelDisabled,
-  danger,
-  initialFocus = danger ? "cancel" : "confirm",
+  subscribe,
+  resolveOptions,
   onResult,
   onDismiss,
+  ...initialOptions
 }: ConfirmOptions & { onResult: (ok: boolean) => void; onDismiss?: () => void }) => {
   const { t: tr } = useI18n();
+  const [liveOptions, setLiveOptions] = useState<ConfirmOptions>(initialOptions);
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const previousDangerRef = useRef(Boolean(liveOptions.danger));
+
+  useEffect(() => {
+    if (!subscribe || !resolveOptions) return;
+    const sync = () => setLiveOptions(resolveOptions());
+    sync();
+    return subscribe(sync);
+  }, [subscribe, resolveOptions]);
+
+  useEffect(() => {
+    const dangerNow = Boolean(liveOptions.danger);
+    if (dangerNow && !previousDangerRef.current && !liveOptions.cancelDisabled) {
+      cancelButtonRef.current?.focus({ preventScroll: true });
+    }
+    previousDangerRef.current = dangerNow;
+  }, [liveOptions.danger, liveOptions.cancelDisabled]);
+
+  const {
+    title,
+    titleContent,
+    message,
+    preview,
+    titleIcon,
+    confirmLabel,
+    cancelLabel,
+    cancelDisabled,
+    danger,
+    initialFocus = danger ? "cancel" : "confirm",
+  } = liveOptions;
+
+  const handleConfirm = () => {
+    if (resolveOptions) {
+      const latest = resolveOptions();
+      if (!danger && latest.danger) {
+        setLiveOptions(latest);
+        return;
+      }
+    }
+    onResult(true);
+  };
+
   return (
     <Backdrop label={title || tr("确认操作")} onDismiss={onDismiss ?? (() => onResult(false))}>
       {title && <div className="mc-service-dialog-title">{titleIcon}{titleContent ?? title}</div>}
@@ -135,6 +173,7 @@ const ConfirmDialog = ({
       {preview && <div className="mc-service-dialog-preview">{preview}</div>}
       <div className="mc-service-dialog-actions">
         <button
+          ref={cancelButtonRef}
           type="button"
           className="mc-dialog-btn"
           data-variant="ghost"
@@ -148,7 +187,7 @@ const ConfirmDialog = ({
           type="button"
           className="mc-dialog-btn"
           data-variant={danger ? "danger" : "primary"}
-          onClick={() => onResult(true)}
+          onClick={handleConfirm}
           autoFocus={initialFocus === "confirm"}
         >
           {confirmLabel ?? tr("确认")}

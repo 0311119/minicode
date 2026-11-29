@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from datetime import datetime, timezone
 import logging
 import threading
@@ -633,6 +633,12 @@ class WebSocketSession(
                     if item["conversation_id"] == conversation_id)
                 pending_approvals.extend(item for item in owner._pending_approval_runtime_items()
                     if item.get("conversation_id") == conversation_id)
+            active_stream_conversation_ids.update(
+                self.ws_manager.directory_running_conversation_ids(
+                    self,
+                    directory_ids=getattr(self, "_pending_directory_known_ids", None),
+                )
+            )
         active = self.conversation_repo.get_conversation_summary(self.active_conversation_id) if self.active_conversation_id else None
         if active is not None and (
             getattr(active, "archived", False)
@@ -1093,6 +1099,8 @@ class WebSocketSession(
         # advance the queue directly here.
         if not had_inflight_user_message and not queue_owned_run:
             self.schedule_next_queued_user_message(conversation_id)
+        if self.ws_manager is not None:
+            self.ws_manager.schedule_observer_runtime_updates(self, conversation_ids=(conversation_id,))
         self.run_manager.recheck_parent_notification_wake(conversation_id)
         if self.ws_manager is not None:
             self.ws_manager.note_execution_activity(conversation_id)
@@ -1857,7 +1865,13 @@ class WebSocketSession(
                     directory["conversations"].append(ConversationSummary.from_dict(active).to_dict())
                 # Inventory updates change sidebar metadata, not the tool
                 # catalog. Capability events own that more expensive projection.
-                runtime_snapshot = self.runtime_snapshot(include_capabilities=False)
+                self._pending_directory_known_ids = (
+                    set(self._directory_known_ids) | {item["id"] for item in directory["conversations"]}
+                ) - set(directory.get("removed_conversation_ids") or ())
+                try:
+                    runtime_snapshot = self.runtime_snapshot(include_capabilities=False)
+                finally:
+                    self._pending_directory_known_ids = None
                 if owner != self.active_conversation_id:
                     continue
                 payload = {

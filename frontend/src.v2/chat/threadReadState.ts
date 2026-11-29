@@ -33,3 +33,15 @@ export async function setThreadReadState(conversationId: string, unread: boolean
   if (data?.readState) applyThreadReadState(conversationId, data.readState, expectedRevision, data.revision);
   return result;
 }
+
+export function formatThreadReadStateError(
+  result: { message?: string; data?: unknown },
+  t: (key: "已读状态已变更，请先查看最新结果后再重试。") => string,
+  fallback = "",
+): string {
+  const reason = (result.data as { reason?: string } | undefined)?.reason;
+  if (reason === "readStateConflict") {
+    return t("已读状态已变更，请先查看最新结果后再重试。");
+  }
+  return result.message || fallback;
+}

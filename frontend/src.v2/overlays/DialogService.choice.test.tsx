@@ -50,4 +50,40 @@ describe("permission choice dialogs", () => {
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(await result).toBe(false);
   });
+
+  it("upgrades an idle confirmation to danger when state changes and requires explicit danger confirmation", async () => {
+    let running = false;
+    const listeners = new Set<() => void>();
+    const optionsFor = (isRunning: boolean) => (isRunning
+      ? { title: "停止并归档 1 个聊天？", message: "归档会停止所有正在进行的工作。", confirmLabel: "停止并归档", danger: true }
+      : { title: "要归档 1 个优先聊天吗？", message: "最近的聊天不会被归档", confirmLabel: "归档" });
+    let result!: Promise<boolean>;
+    act(() => {
+      result = showConfirm({
+        ...optionsFor(false),
+        subscribe: listener => {
+          listeners.add(listener);
+          return () => { listeners.delete(listener); };
+        },
+        resolveOptions: () => optionsFor(running),
+      });
+    });
+
+    const initialConfirm = screen.getByRole("button", { name: "归档" });
+    expect(initialConfirm.getAttribute("data-variant")).toBe("primary");
+    expect(document.activeElement).toBe(initialConfirm);
+
+    // Clicking confirm when running became true synchronously before subscribe fires must upgrade instead of resolving true.
+    running = true;
+    fireEvent.click(initialConfirm);
+    expect(screen.getByRole("dialog", { name: "停止并归档 1 个聊天？" })).toBeTruthy();
+    const cancelBtn = screen.getByRole("button", { name: "取消" });
+    const dangerConfirm = screen.getByRole("button", { name: "停止并归档" });
+    expect(dangerConfirm.getAttribute("data-variant")).toBe("danger");
+    expect(document.activeElement).toBe(cancelBtn);
+
+    fireEvent.click(dangerConfirm);
+    expect(await result).toBe(true);
+    expect(listeners.size).toBe(0);
+  });
 });

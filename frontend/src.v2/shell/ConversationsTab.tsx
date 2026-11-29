@@ -45,7 +45,7 @@ import { SidebarSectionFrame, SidebarSections } from "./SidebarSections";
 import { SidebarMarqueeText } from "./SidebarMarqueeText";
 import { handoffConversationWorktree } from "../lib/handoff-worktree";
 import { fetchConversationDirectory, publishDirectoryPage } from "../protocol/conversation-directory";
-import { setThreadReadState } from "../chat/threadReadState";
+import { formatThreadReadStateError, setThreadReadState } from "../chat/threadReadState";
 import { toConversationMeta } from "../chat/sessionEvents";
 
 // The menu invocation owns its reply even after the reader changes chats.
@@ -492,13 +492,49 @@ export const ConversationsTab = memo(function ConversationsTab({
   const activityPriority = activityGroups.find(group => group.key === "priority")?.items ?? [];
   const hasReadPriority = activityPriority.some(conversation => !needsPriority(conversation));
   const archivePriorityChats = async () => {
-    const count = activityPriority.length;
-    const running = activityPriority.some(conversation => conversation.sessionStatus !== "idle");
-    if (!count || !await showConfirm(running
+    const targetIds = activityPriority.map(conversation => conversation.id);
+    const count = targetIds.length;
+    if (!count) return;
+    const hasRunningPriorityTargets = () => {
+      const live = useAppStore.getState();
+      const activePromptIds = new Set<string>();
+      for (const prompt of [live.pendingAskUser, ...live.askUserQueue, live.pendingDiffReview, ...live.diffReviewQueue, live.pendingApproval, ...live.approvalQueue]) {
+        const id = prompt?.conversationId?.trim();
+        if (id) activePromptIds.add(id);
+      }
+      for (const item of live.runtimeSession?.pending_approvals ?? []) {
+        const id = String(item?.conversation_id || "").trim();
+        if (id) activePromptIds.add(id);
+      }
+      return targetIds.some(id => activePromptIds.has(id) || isConversationRunning({
+        conversationId: id,
+        activeConversationId: live.conversationId,
+        activeIsStreaming: live.isStreaming,
+        conversationStreaming: live.conversationStreaming,
+      }));
+    };
+    const confirmOptionsFor = (runningNow: boolean) => (runningNow
       ? { title: tr("停止并归档 {count} 个聊天？", { count }), message: tr("归档会停止所有正在进行的工作。你可以稍后在设置中恢复已归档的聊天。"),
         confirmLabel: tr("停止并归档"), danger: true }
-      : { title: tr("要归档 {count} 个优先聊天吗？", { count }), message: tr("最近的聊天不会被归档"), confirmLabel: tr("归档") })) return;
-    const results = await Promise.all(activityPriority.map(conversation => setConversationArchived(conversation.id, true)
+      : { title: tr("要归档 {count} 个优先聊天吗？", { count }), message: tr("最近的聊天不会被归档"), confirmLabel: tr("归档") });
+    let confirmedRunning = hasRunningPriorityTargets();
+    while (true) {
+      const confirmed = await showConfirm({
+        ...confirmOptionsFor(confirmedRunning),
+        subscribe: listener => useAppStore.subscribe(listener),
+        resolveOptions: () => {
+          if (hasRunningPriorityTargets()) confirmedRunning = true;
+          return confirmOptionsFor(confirmedRunning);
+        },
+      });
+      if (!confirmed) return;
+      if (!confirmedRunning && hasRunningPriorityTargets()) {
+        confirmedRunning = true;
+        continue;
+      }
+      break;
+    }
+    const results = await Promise.all(targetIds.map(id => setConversationArchived(id, true)
       .then(result => wsOutbox.commandResultSucceeded(result), () => false)));
     const archived = results.filter(Boolean).length;
     if (archived === count) pushToast(tr("已归档 {count} 个优先聊天", { count: archived }), "success");
@@ -754,9 +790,9 @@ export const ConversationsTab = memo(function ConversationsTab({
   }, []);
   const setReadState = useCallback((id: string, hasUnreadTurn: boolean, expectedRevision: string) => {
     void setThreadReadState(id, hasUnreadTurn, expectedRevision).then(result => {
-      if (!wsOutbox.commandResultSucceeded(result)) pushToast(result.message, "error");
+      if (!wsOutbox.commandResultSucceeded(result)) pushToast(formatThreadReadStateError(result, tr), "error");
     }).catch(error => pushToast(error instanceof Error ? error.message : String(error), "error"));
-  }, []);
+  }, [tr]);
   const setProject = useCallback((id: string, projectId: string) => {
     void runMenuCommand({ type: "conversation.project.set", conversation_id: id, project_id: projectId });
   }, []);

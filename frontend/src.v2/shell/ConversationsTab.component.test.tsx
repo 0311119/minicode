@@ -34,6 +34,7 @@ import { ConversationsTab } from './ConversationsTab'
 import { LONG_COMMAND_RESULT_TIMEOUT_MS, sendClientCommandAwaitResult, sendConversationDeleteCommand } from '../protocol/ws-outbox'
 import { pushToast } from '../overlays/ToastContainer'
 import { handleRuntimeEvent } from '../chat/runtimeEvents'
+import { LanguageProvider } from '../i18n'
 
 describe('ConversationsTab project navigation', () => {
   beforeEach(() => {
@@ -654,7 +655,7 @@ describe('ConversationsTab project navigation', () => {
     expect(screen.queryByRole('region', { name: '优先事项' })).toBeNull()
     expect(within(screen.getByRole('region', { name: '今天' })).getByText('Running chat')).toBeTruthy()
     fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
-    fireEvent.click(screen.getByRole('button', { name: '恢复默认设置' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '恢复默认设置' }))
     expect(within(screen.getByRole('region', { name: '优先事项' })).getByText('Running chat')).toBeTruthy()
     expect(JSON.parse(localStorage.getItem('minicode.sidebar.activityOptions')!)).toEqual({ priority: true, pinned: false, scheduled: false })
     localStorage.removeItem('minicode.sidebar.activityOptions')
@@ -828,5 +829,108 @@ describe('ConversationsTab project navigation', () => {
     })
     expect(useAppStore.getState()).toMatchObject({ conversationId: 'conv-b', draft: 'Unsent draft' })
     expect(useAppStore.getState().conversations.find(item => item.id === 'conv-b')?.title).toBe('Chat B')
+  })
+
+  it('re-prompts with stop-and-archive danger confirmation if an idle priority chat starts running while confirming', async () => {
+    localStorage.removeItem('minicode.sidebar.activityOptions')
+    const outbox = await import('../protocol/ws-outbox')
+    const awaitResult = vi.mocked(outbox.sendClientCommandAwaitResult)
+    awaitResult.mockClear()
+    const today = new Date().toISOString()
+    useAppStore.setState({
+      conversationId: 'conv-c',
+      conversationStreaming: {},
+      conversations: [
+        { id: 'conv-a', title: 'Idle Priority', updatedAt: today, hasUnreadTurn: true },
+        { id: 'conv-c', title: 'Current Chat', updatedAt: today },
+      ],
+    })
+    render(<ConversationsTab conversationId="conv-c" activityView onSetConfirmDialog={vi.fn()} />)
+
+    // First attempt: idle confirm opens, target becomes running before user clicks Confirm -> cancel on second prompt stops zero archives.
+    showConfirmMock
+      .mockImplementationOnce(async () => {
+        useAppStore.setState({ conversationStreaming: { 'conv-a': true } })
+        return true
+      })
+      .mockResolvedValueOnce(false)
+    fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '归档聊天' }))
+    await waitFor(() => expect(showConfirmMock).toHaveBeenCalledTimes(2))
+    expect(showConfirmMock).toHaveBeenNthCalledWith(1, expect.objectContaining({ title: '要归档 1 个优先聊天吗？', confirmLabel: '归档' }))
+    expect(showConfirmMock).toHaveBeenNthCalledWith(2, expect.objectContaining({ title: '停止并归档 1 个聊天？', confirmLabel: '停止并归档', danger: true }))
+    expect(awaitResult).not.toHaveBeenCalled()
+
+    // Second attempt: confirm the danger re-prompt -> archive proceeds.
+    showConfirmMock.mockClear().mockResolvedValueOnce(true)
+    fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '归档聊天' }))
+    await waitFor(() => expect(awaitResult).toHaveBeenCalledWith(expect.objectContaining({ type: 'conversation.archive', conversation_id: 'conv-a' }), 'conversation.archive'))
+  })
+
+  it('localizes readStateConflict toasts according to active UI locale while preserving raw non-conflict errors', async () => {
+    localStorage.removeItem('minicode.sidebar.activityOptions')
+    const outbox = await import('../protocol/ws-outbox')
+    const awaitResult = vi.mocked(outbox.sendClientCommandAwaitResult)
+    awaitResult.mockClear()
+    const today = new Date().toISOString()
+    useAppStore.setState({
+      conversationId: 'conv-c',
+      conversationStreaming: {},
+      conversations: [
+        { id: 'conv-b', title: 'Unread B', updatedAt: today, hasUnreadTurn: true, readState: { revision: 'r1' } as never },
+      ],
+    })
+
+    const mounted = render(
+      <LanguageProvider locale="zh-CN">
+        <ConversationsTab conversationId="conv-c" activityView onSetConfirmDialog={vi.fn()} />
+      </LanguageProvider>,
+    )
+
+    awaitResult.mockResolvedValueOnce({
+      type: 'command.result',
+      command: 'conversation.read_state.set',
+      level: 'error',
+      message: 'Read state changed; review the current result before marking it again.',
+      data: { conversation_id: 'conv-b', reason: 'readStateConflict', readState: { firstUnread: { type: 'threadStart' }, revision: 'r2' }, revision: 2 },
+    } as never)
+    fireEvent.click(screen.getByRole('button', { name: '活动视图选项' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: '全部标为已读' }))
+    await waitFor(() => expect(pushToast).toHaveBeenCalledWith('已读状态已变更，请先查看最新结果后再重试。', 'error'))
+
+    vi.mocked(pushToast).mockClear()
+    mounted.rerender(
+      <LanguageProvider locale="en-US">
+        <ConversationsTab conversationId="conv-c" activityView onSetConfirmDialog={vi.fn()} />
+      </LanguageProvider>,
+    )
+    useAppStore.setState({
+      conversations: [
+        { id: 'conv-b', title: 'Unread B', updatedAt: today, hasUnreadTurn: true, readState: { revision: 'r2' } as never },
+      ],
+    })
+    awaitResult.mockResolvedValueOnce({
+      type: 'command.result',
+      command: 'conversation.read_state.set',
+      level: 'error',
+      message: 'Read state changed; review the current result before marking it again.',
+      data: { conversation_id: 'conv-b', reason: 'readStateConflict', readState: { firstUnread: { type: 'threadStart' }, revision: 'r3' }, revision: 3 },
+    } as never)
+    fireEvent.click(screen.getByRole('button', { name: 'Activity view options' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Mark all as read' }))
+    await waitFor(() => expect(pushToast).toHaveBeenCalledWith('Read state changed; review the current result before marking it again.', 'error'))
+
+    vi.mocked(pushToast).mockClear()
+    awaitResult.mockResolvedValueOnce({
+      type: 'command.result',
+      command: 'conversation.read_state.set',
+      level: 'error',
+      message: 'Unexpected server error',
+      data: { conversation_id: 'conv-b' },
+    } as never)
+    fireEvent.click(screen.getByRole('button', { name: 'Activity view options' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Mark all as read' }))
+    await waitFor(() => expect(pushToast).toHaveBeenCalledWith('Unexpected server error', 'error'))
   })
 })

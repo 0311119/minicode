@@ -11,7 +11,7 @@ import { useSidebarSections, type SidebarSection } from "../protocol/thread-meta
 import { threadMenuIcon } from "../shell/sidebarComponents";
 import { MenuSourceIcon } from "../lib/menu-source-icons";
 import { desktop, isDesktop } from "../desktop/runtime";
-import { setThreadReadState } from "../chat/threadReadState";
+import { formatThreadReadStateError, setThreadReadState } from "../chat/threadReadState";
 
 export function ProjectContextMenu({ path, chats, position, anchor, onClose, onEdit }: { path: string; chats: readonly ConversationMeta[]; position: { x: number; y: number }; anchor?: HTMLElement; onClose: () => void; onEdit?: () => void }) {
   const { t } = useI18n();
@@ -37,7 +37,7 @@ export function ProjectContextMenu({ path, chats, position, anchor, onClose, onE
     try {
       await Promise.all(unreadChats.map(async chat => {
         const result = await setThreadReadState(chat.id, false, chat.readState!.revision);
-        if (!commandResultSucceeded(result)) throw new Error(result.message);
+        if (!commandResultSucceeded(result)) throw new Error(formatThreadReadStateError(result, t));
       }));
     } catch (reason) { pushToast(String(reason), "error"); }
   };

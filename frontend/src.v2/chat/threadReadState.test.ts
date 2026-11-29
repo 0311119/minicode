@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { beforeEach, expect, it, vi } from "vitest";
 import { useAppStore } from "../stores";
-import { applyThreadReadState, automaticReadHolds, setThreadReadState } from "./threadReadState";
+import { applyThreadReadState, automaticReadHolds, formatThreadReadStateError, setThreadReadState } from "./threadReadState";
 
 const { send } = vi.hoisted(() => ({ send: vi.fn() }));
 vi.mock("../protocol/ws-outbox", () => ({ sendClientCommandAwaitResult: send }));
@@ -48,4 +48,13 @@ it("applies the current acknowledgement once and keeps explicit marks held for a
   await setThreadReadState("owner", false, marked.revision);
   expect(useAppStore.getState().conversations[0]).toMatchObject({ hasUnreadTurn: false, readState: read, revision: 6 });
   expect(automaticReadHolds.has("owner")).toBe(false);
+});
+
+it("maps readStateConflict using the provided translator while preserving non-conflict messages", () => {
+  const translator = (key: string) => key === "已读状态已变更，请先查看最新结果后再重试。" ? "ZH_CONFLICT" : key;
+  expect(formatThreadReadStateError({
+    message: "Read state changed; review the current result before marking it again.",
+    data: { reason: "readStateConflict" },
+  }, translator)).toBe("ZH_CONFLICT");
+  expect(formatThreadReadStateError({ message: "Network failed", data: {} }, translator)).toBe("Network failed");
 });

@@ -6,7 +6,7 @@ import { commandResultSucceeded, sendClientCommandAwaitResult, sendConversationD
 import { setConversationArchived } from "../chat/archiveConversation";
 import { openNewSideChat } from "../chat/openSideChat";
 import { copyLastCodeBlock } from "../chat/copyLastCodeBlock";
-import { setThreadReadState } from "../chat/threadReadState";
+import { formatThreadReadStateError, setThreadReadState } from "../chat/threadReadState";
 import { canOpenThreadWindow, openThreadWindow } from "../shell/threadWindowActions";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { showConfirm, showPrompt } from "../overlays/DialogService";
@@ -134,7 +134,7 @@ export async function executeThreadAction(action: ThreadActionId, owner: ThreadA
         return;
       case "markThreadUnread": {
         const result = await setThreadReadState(owner.id, true, owner.readStateRevision!);
-        if (!commandResultSucceeded(result)) pushToast(result.message || tr("聊天操作未完成，请重试。"), "error");
+        if (!commandResultSucceeded(result)) pushToast(formatThreadReadStateError(result, tr, tr("聊天操作未完成，请重试。")), "error");
         return;
       }
       case "openThreadInNewWindow":

@@ -9,7 +9,7 @@ import time
 import uuid
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Iterable
 from weakref import ReferenceType, WeakKeyDictionary, WeakValueDictionary, ref
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -136,6 +136,7 @@ class WebSocketManager:
         self._execution_host_shutdown_tasks: dict[str, asyncio.Task[None]] = {}
         self._shutting_down = False
         self._conversation_observers: WeakKeyDictionary[WebSocketSession, set[str]] = WeakKeyDictionary()
+        self._last_runtime_update_cids: WeakKeyDictionary[WebSocketSession, set[str]] = WeakKeyDictionary()
         self._conversation_stream_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._heartbeat_renderer_states: dict[str, tuple[ReferenceType, int, bool, str | None, float]] = {}
         self._heartbeat_renderer_requests: dict[tuple[str, int], set[str]] = {}
@@ -454,10 +455,54 @@ class WebSocketManager:
         return {conversation_id: owner for conversation_id in conversation_ids
             if (owner := self.execution_session_for_conversation(conversation_id)) is not None and owner is not session}
 
-    def schedule_observer_runtime_updates(self, source: WebSocketSession) -> None:
+    def directory_running_conversation_ids(
+        self,
+        session: WebSocketSession,
+        *,
+        directory_ids: Iterable[str] | None = None,
+    ) -> set[str]:
+        known = set(session._directory_known_ids) if directory_ids is None else set(directory_ids)
+        running: set[str] = set()
+        for conversation_id in known:
+            if not conversation_id:
+                continue
+            owner = self.running_session_for_conversation(conversation_id)
+            if owner is None or owner is session:
+                continue
+            task = owner.run_manager.running_task_for(conversation_id)
+            state = owner._conversation_streams.get(conversation_id, {})
+            if task is not None and not task.done() and not state.get("terminal_fenced"):
+                running.add(conversation_id)
+        return running
+
+    def schedule_observer_runtime_updates(
+        self,
+        source: WebSocketSession,
+        *,
+        conversation_ids: Iterable[str] | None = None,
+    ) -> None:
+        running_cids = {
+            str(cid)
+            for cid, task in source.run_manager.run_tasks.items()
+            if cid and task is not None and not task.done()
+            and not source._conversation_streams.get(cid, {}).get("terminal_fenced")
+        }
+        previous_cids = self._last_runtime_update_cids.get(source, set())
+        affected_cids = set(running_cids) | previous_cids
+        if conversation_ids is not None:
+            affected_cids.update(str(cid) for cid in conversation_ids if cid)
+        self._last_runtime_update_cids[source] = running_cids
+        notified: set[WebSocketSession] = set()
         for observer, subscriptions in tuple(self._conversation_observers.items()):
             if observer is not source and any(self.execution_session_for_conversation(cid) is source for cid in subscriptions):
-                observer.session_lifecycle.schedule_task_runtime_update()
+                notified.add(observer)
+        if affected_cids:
+            for observer in tuple(self._sessions.values()):
+                if (observer is not source and observer.is_connected
+                        and bool(affected_cids & observer._directory_known_ids)):
+                    notified.add(observer)
+        for observer in notified:
+            observer.session_lifecycle.schedule_task_runtime_update()
 
     async def observe_conversation_stream(self, session: WebSocketSession, conversation_id: str) -> None:
         """Order the public history/current turn snapshot and subscription together."""
@@ -1233,6 +1278,7 @@ class WebSocketManager:
         self._conversation_delete_release_tasks.clear()
         self._conversation_delete_cleanup_tasks.clear()
         self._conversation_observers.clear()
+        self._last_runtime_update_cids.clear()
         with self._conversation_resource_lock:
             self._attachment_upload_owners.clear()
             self._conversation_delete_fences.clear()
