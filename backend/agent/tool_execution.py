@@ -1546,6 +1546,9 @@ async def _apply_pre_tool_hook_owned(
                 if tc.name == "run_command":
                     if "command" in pre.updated_input:
                         tc.arguments = {**tc.arguments, "command": pre.updated_input["command"]}
+                elif tc.name == "apply_patch":
+                    if "command" in pre.updated_input:
+                        tc.arguments = {**tc.arguments, "patch": pre.updated_input["command"]}
                 else:
                     tc.arguments = dict(pre.updated_input)
         except Exception as exc:
@@ -1611,6 +1614,8 @@ def _tool_hook_request(tc: ToolCallEvent) -> tuple[str, dict[str, Any]]:
     # shell/login/tty and permission arguments remain owned by the executor.
     if tc.name == "run_command":
         return "Bash", {"command": tc.arguments.get("command")}
+    if tc.name == "apply_patch":
+        return tc.name, {"command": tc.arguments.get("patch")}
     return tc.name, dict(tc.arguments)
 
 
