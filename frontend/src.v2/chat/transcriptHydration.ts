@@ -1,4 +1,5 @@
 import { normalizeUserMessageFormat } from "./localUserMessageFormats";
+import { normalizeSourceImageMetadata } from "../components/image-preview/image-preview-source-metadata";
 import { isGuardianAssessment } from "../protocol/guardian-types";
 import { isMcpAppReceipt } from "../protocol/mcp-app-types";
 import { isMcpToolSource } from "../protocol/mcp-tool-source";
@@ -773,6 +774,7 @@ export const normalizeTranscriptAttachmentRefs = (value: unknown): MessageAttach
         ? "pasted_text"
         : "upload",
       sourceCharCount: Number(item.source_char_count ?? item.sourceCharCount ?? 0) || undefined,
+      sourceImage: normalizeSourceImageMetadata(item.sourceImage),
     }];
   });
 };

@@ -80,6 +80,7 @@ export function UserImageAttachments({ attachments, conversationId, sessionId, i
           alt: attachment.name,
           title: attachment.name,
           attachmentId: attachment.artifactId,
+          sourceImage: attachment.sourceImage,
           conversationId,
           source: "attachment",
           referrerPolicy: "no-referrer",

@@ -388,23 +388,25 @@ def _sanitize_attachment_refs(raw_refs: Any) -> list[dict[str, Any]]:
         artifact_id = str(raw.get("artifact_id") or "").strip()
         if not artifact_id:
             continue
-        refs.append(
-            {
-                key: raw[key]
-                for key in (
-                    "artifact_id",
-                    "file_name",
-                    "media_type",
-                    "kind",
-                    "size_bytes",
-                    "input_source",
-                    "parse_error",
-                    "parse_warning",
-                    "page_count",
-                )
-                if key in raw
-            }
-        )
+        ref = {
+            key: raw[key]
+            for key in (
+                "artifact_id",
+                "file_name",
+                "media_type",
+                "kind",
+                "size_bytes",
+                "input_source",
+                "parse_error",
+                "parse_warning",
+                "page_count",
+            )
+            if key in raw
+        }
+        source_image = raw.get("sourceImage")
+        if isinstance(source_image, dict) and isinstance(source_image.get("transparentBackground"), bool):
+            ref["sourceImage"] = {"transparentBackground": source_image["transparentBackground"]}
+        refs.append(ref)
     return refs
 
 
@@ -1538,31 +1540,7 @@ class ContextBuilder:
     def _snapshot_attachment_refs(
         attachments: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
-        refs: list[dict[str, Any]] = []
-        for attachment in attachments:
-            if not isinstance(attachment, dict):
-                continue
-            artifact_id = str(attachment.get("artifact_id") or "").strip()
-            if not artifact_id:
-                continue
-            refs.append(
-                {
-                    key: attachment[key]
-                    for key in (
-                        "artifact_id",
-                        "file_name",
-                        "media_type",
-                        "kind",
-                        "size_bytes",
-                        "input_source",
-                        "parse_error",
-                        "parse_warning",
-                        "page_count",
-                    )
-                    if key in attachment
-                }
-            )
-        return refs
+        return _sanitize_attachment_refs(attachments)
 
     def append_user_context(self, content: str) -> None:
         """Append user-configured hook feedback without claiming system authorship."""

@@ -7,6 +7,7 @@ import type { ClientCommand, CommandResultEvent, ServerEvent } from "../protocol
 import { handleRuntimeEvent } from "./runtimeEvents";
 import { handleSessionEvent } from "./sessionEvents";
 import { hydrateMessages } from "./transcriptHydration";
+import { userMessageAttachmentsForTransport } from "./userMessageInput";
 import { latestProjectionCommandIds } from "../protocol/command-projection";
 import { composerWorkspaceKey } from "../stores/composer-drafts";
 import { captureSteerTurnId } from "../lib/steer-command";
@@ -451,6 +452,50 @@ describe("sendChatMessage attachment feedback", () => {
         artifactId: "artifact-1",
       }],
     });
+  });
+
+  it.each([true, false])("preserves image transparency=%s through live send, history hydration and retry", async transparentBackground => {
+    const sourceImage = { transparentBackground };
+    expect(sendChatMessage({
+      displayContent: "inspect this image",
+      attachments: [{
+        id: "att-image", artifact_id: "artifact-image", file_name: "transparent.png",
+        kind: "image", media_type: "image/png", size_bytes: 68,
+        sourceImage: { ...sourceImage, ignored: "unrelated" }, data: "raw-pixels",
+      }],
+      userMessageId: "image-user",
+    })).toBe(true);
+    const command = JSON.parse(JSON.stringify(sent[0])) as { attachments: Record<string, unknown>[] };
+    expect(command.attachments[0].sourceImage).toEqual(sourceImage);
+    expect(command.attachments[0]).not.toHaveProperty("data");
+    expect(useAppStore.getState().messages[0].attachmentRefs?.[0].sourceImage).toEqual(sourceImage);
+
+    const [hydrated] = hydrateMessages([{ id: "image-user", role: "user", content: "inspect this image", attachments: command.attachments }]);
+    expect(hydrated.attachmentRefs?.[0].sourceImage).toEqual(sourceImage);
+    const retryAttachments = userMessageAttachmentsForTransport(hydrated);
+    expect(retryAttachments[0].sourceImage).toEqual(sourceImage);
+    expect(await sendChatMessage({
+      displayContent: hydrated.content, attachments: retryAttachments,
+      attachmentRefs: hydrated.attachmentRefs, retryFromMessageId: hydrated.id, skipLocalAppend: true,
+    })).toBe(true);
+    const retryCommand = JSON.parse(JSON.stringify(sent[1])) as { attachments: Record<string, unknown>[] };
+    expect(retryCommand.attachments[0]).toMatchObject({ artifact_id: "artifact-image", sourceImage });
+    expect(retryCommand.attachments[0]).not.toHaveProperty("data");
+  });
+
+  it.each([
+    { sourceImage: null }, { sourceImage: "true" }, { sourceImage: 1 }, { sourceImage: [] },
+    { sourceImage: { transparentBackground: "true" } }, { sourceImage: { transparentBackground: 1 } },
+    { sourceImage: { transparentBackground: null } }, { sourceImage: { unrelated: true } },
+  ])("omits an invalid image descriptor through live send and old-history retry: $sourceImage", ({ sourceImage }) => {
+    const attachment = { artifact_id: "artifact-image", file_name: "transparent.png", kind: "image", media_type: "image/png", sourceImage };
+    expect(sendChatMessage({ displayContent: "inspect this image", attachments: [attachment] })).toBe(true);
+    const command = JSON.parse(JSON.stringify(sent[0])) as { attachments: Record<string, unknown>[] };
+    expect(command.attachments[0]).not.toHaveProperty("sourceImage");
+    expect(useAppStore.getState().messages[0].attachmentRefs?.[0].sourceImage).toBeUndefined();
+    const [hydrated] = hydrateMessages([{ id: "old-image-user", role: "user", content: "inspect", attachments: [attachment] }]);
+    expect(hydrated.attachmentRefs?.[0].sourceImage).toBeUndefined();
+    expect(userMessageAttachmentsForTransport(hydrated)[0].sourceImage).toBeUndefined();
   });
 
   it("does not deduplicate the same text when the selected plugin changes", () => {

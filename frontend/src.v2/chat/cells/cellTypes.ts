@@ -38,6 +38,7 @@ export interface UserMessageCellState {
     type: string;
     size?: number;
     dataUrl?: string;
+    sourceImage?: { transparentBackground?: boolean };
   }[];
   createdAt: number;
   queueState?: "queued" | "cancelled";

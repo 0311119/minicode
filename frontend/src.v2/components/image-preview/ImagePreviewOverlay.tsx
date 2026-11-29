@@ -83,7 +83,7 @@ export function ImagePreviewOverlay() {
     <div
       ref={dialogRef}
       className="mc-image-preview-backdrop"
-      data-theme="dark"
+      data-transparent-image={activeItem.sourceImage?.transparentBackground === true ? "true" : undefined}
       role="dialog"
       aria-modal="true"
       aria-label={snapshot.ariaLabel || tr("图片预览")}

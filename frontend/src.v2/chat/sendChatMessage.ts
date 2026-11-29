@@ -1,4 +1,5 @@
 import { getWebSocket } from "../hooks/useWebSocket";
+import { normalizeSourceImageMetadata } from "../components/image-preview/image-preview-source-metadata";
 import { pushToast } from "../overlays/ToastContainer";
 import type { CommandResultEvent, UserMessageCommand, UserMessageQueueUpdatedEvent } from "../protocol/events";
 import { toBackendPermissionMode } from "../protocol/permissions";
@@ -127,6 +128,7 @@ export const attachmentRefFromPayload = (payload: Record<string, unknown>): Mess
       ? "pasted_text"
       : "upload",
     sourceCharCount: Number(payload.source_char_count ?? payload.sourceCharCount ?? 0) || undefined,
+    sourceImage: normalizeSourceImageMetadata(payload.sourceImage),
   };
 };
 
@@ -152,6 +154,7 @@ const attachmentTransportRef = (payload: Record<string, unknown>): Record<string
     parse_error: String(payload.parse_error ?? ""),
     input_source: String(payload.input_source ?? payload.inputSource ?? ""),
     source_char_count: Number(payload.source_char_count ?? payload.sourceCharCount ?? 0),
+    sourceImage: normalizeSourceImageMetadata(payload.sourceImage),
   };
 };
 

@@ -8,6 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 import { createPortal } from "react-dom";
+import { useAppStore } from "../../stores";
 import { useImagePreviewI18n } from "./image-preview-i18n";
 import { isImeComposingEvent, useEscapeKey, useFocusTrap } from "../../hooks/useFocusTrap";
 import { pushToast } from "../../overlays/ToastContainer";
@@ -311,6 +312,7 @@ export function ImageMarkupEditor({
   registerRequestCancel,
 }: ImageMarkupEditorProps) {
   const { t: tr } = useImagePreviewI18n();
+  const reducedMotion = useAppStore((state) => state.reducedMotion);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const shapesBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1161,7 +1163,7 @@ export function ImageMarkupEditor({
       {confirmingDiscard && createPortal(
         <div
           className="mc-image-discard-backdrop"
-          data-theme="dark"
+          data-reduced-motion={reducedMotion ? "true" : "false"}
           onClick={(event) => {
             if (event.target === event.currentTarget) {
               event.stopPropagation();

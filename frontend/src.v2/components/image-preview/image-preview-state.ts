@@ -43,6 +43,7 @@ export interface ImagePreviewItem {
   alt: string;
   title?: string;
   mediaType?: string;
+  sourceImage?: { transparentBackground?: boolean };
   filePath?: string;
   workspaceRoot?: string;
   conversationId?: string;
@@ -158,6 +159,7 @@ function itemsEqual(a: ImagePreviewItem[], b: ImagePreviewItem[]): boolean {
       || a[i].title !== b[i].title
       || a[i].filePath !== b[i].filePath
       || a[i].mediaType !== b[i].mediaType
+      || a[i].sourceImage?.transparentBackground !== b[i].sourceImage?.transparentBackground
     ) {
       return false;
     }

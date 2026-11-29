@@ -1364,6 +1364,8 @@ describe("image preview batch 83 reliability fixes", () => {
   });
 
   it("FE-IMAGE-MARKUP-DISCARD-CONFIRM: shows Keep editing / Discard changes dialog when dirty and preserves clean Cancel & Done", async () => {
+    const originalReducedMotion = useAppStore.getState().reducedMotion;
+    useAppStore.setState({ reducedMotion: false });
     const item = { id: "mk-discard", alt: "discard.png", src: "data:image/png;base64,iVBORw0KGgo=" };
     render(<ImagePreviewOverlay />);
     act(() => {
@@ -1388,6 +1390,12 @@ describe("image preview batch 83 reliability fixes", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     const discardDialog = await screen.findByRole("dialog", { name: "Discard changes?" });
+    const discardBackdrop = discardDialog.closest(".mc-image-discard-backdrop")!;
+    expect(discardBackdrop.hasAttribute("data-theme")).toBe(false);
+    expect(discardBackdrop.getAttribute("data-reduced-motion")).toBe("false");
+    act(() => { useAppStore.setState({ reducedMotion: true }); });
+    expect(discardBackdrop.getAttribute("data-reduced-motion")).toBe("true");
+    act(() => { useAppStore.setState({ reducedMotion: originalReducedMotion }); });
     expect(screen.getByText("Your changes won't be saved")).toBeTruthy();
     const keepBtn = screen.getByRole("button", { name: "Keep editing" });
     expect(document.activeElement).toBe(keepBtn);

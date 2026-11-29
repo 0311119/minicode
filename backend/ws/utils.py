@@ -204,6 +204,9 @@ def normalize_attachment_payloads(raw_attachments: Any) -> list[dict[str, Any]]:
             "input_source": str(item.get("input_source", "")).strip(),
             "source_char_count": item.get("source_char_count", 0),
         }
+        source_image = item.get("sourceImage")
+        if isinstance(source_image, dict) and isinstance(source_image.get("transparentBackground"), bool):
+            entry["sourceImage"] = {"transparentBackground": source_image["transparentBackground"]}
         # Uploaded media is resolved from AttachmentStore by artifact_id. Raw
         # base64 is deliberately not accepted on the WebSocket boundary.
         parse_error = str(item.get("parse_error", "")).strip()

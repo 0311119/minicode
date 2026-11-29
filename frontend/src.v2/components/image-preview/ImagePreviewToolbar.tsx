@@ -2,13 +2,17 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type CSSProperties,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
+import { appearanceColorTokens, defaultAppearanceColors } from "../../lib/appearance-colors";
+import { useAppStore } from "../../stores";
 import { useImagePreviewI18n } from "./image-preview-i18n";
 import {
   CloseIcon,
@@ -107,6 +111,11 @@ export function ImagePreviewToolbar({
   portalTargetRef,
 }: ImagePreviewToolbarProps) {
   const { t: tr } = useImagePreviewI18n();
+  const darkColors = useAppStore((state) => state.appearanceColors.dark);
+  const darkTheme = useAppStore((state) => state.appearanceThemes.dark);
+  const darkStyle = useMemo(() => appearanceColorTokens(
+    darkColors ?? defaultAppearanceColors.dark, "dark", darkTheme,
+  ) as CSSProperties, [darkColors, darkTheme]);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const pillRef = useRef<HTMLDivElement | null>(null);
   const resizeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -346,7 +355,7 @@ export function ImagePreviewToolbar({
         data-theme="dark"
         role="toolbar"
         aria-label={tr("图片编辑工具")}
-        style={{ transform: `translate(${translate.x}px, ${translate.y}px)` }}
+        style={{ ...darkStyle, colorScheme: "dark", transform: `translate(${translate.x}px, ${translate.y}px)` }}
         onPointerDown={(event) => event.stopPropagation()}
       >
         <button
@@ -462,7 +471,6 @@ export function ImagePreviewToolbar({
         <div
           ref={resizeMenuRef}
           className="mc-image-preview-menu mc-image-preview-resize-menu"
-          data-theme="dark"
           role="menu"
           aria-label={tr("调整大小")}
           style={{

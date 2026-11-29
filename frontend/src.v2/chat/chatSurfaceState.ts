@@ -679,6 +679,7 @@ const userCell = (message: ChatMessage | null): UserMessageCellState | null => m
         type: attachment.mediaType,
         size: attachment.sizeBytes,
         dataUrl: attachment.dataUrl,
+        sourceImage: attachment.sourceImage,
       })),
       createdAt: message.timestamp,
       queueState: message.queueState,

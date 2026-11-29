@@ -1,4 +1,5 @@
 import type { ChatMessage } from "../stores/types";
+import { normalizeSourceImageMetadata } from "../components/image-preview/image-preview-source-metadata";
 
 export const userMessageAttachmentsForTransport = (message: ChatMessage): Record<string, unknown>[] =>
   (message.attachmentRefs ?? []).map(attachment => ({
@@ -11,6 +12,7 @@ export const userMessageAttachmentsForTransport = (message: ChatMessage): Record
     size_bytes: attachment.sizeBytes ?? 0,
     input_source: attachment.inputSource,
     source_char_count: attachment.sourceCharCount ?? 0,
+    sourceImage: normalizeSourceImageMetadata(attachment.sourceImage),
   }));
 
 export function replaceAuthoredUserMessage(message: ChatMessage, replacement: string): string {

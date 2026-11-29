@@ -1105,6 +1105,7 @@ export interface MessageAttachmentRef {
   dataUrl?: string;
   inputSource?: "pasted_text" | "upload";
   sourceCharCount?: number;
+  sourceImage?: { transparentBackground?: boolean };
 }
 
 /** Origin metadata for a transcript message supplied by the backend. */

@@ -5,6 +5,7 @@ import { pendingPlanImplementation, PlanImplementationPrompt } from "../chat/Pla
 import { promptDraftKey } from "../stores/prompt-drafts";
 import { deriveSendState } from "../lib/send-state";
 import { sendChatMessage } from "../chat/sendChatMessage";
+import { normalizeSourceImageMetadata } from "../components/image-preview/image-preview-source-metadata";
 import type { LocalUserMessageFormat } from "../chat/localUserMessageFormats";
 import { captureSteerTurnId } from "../lib/steer-command";
 import type { AppStore, ChatMessage, ComposerQuote, FollowUpBehavior, MessageAttachmentRef } from "../stores/types";
@@ -894,6 +895,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
           ? "pasted_text" as const
           : "upload" as const,
         sourceCharCount: Number(payload.source_char_count ?? a.sourceCharCount ?? 0) || undefined,
+        sourceImage: normalizeSourceImageMetadata(payload.sourceImage),
       };
     });
 
