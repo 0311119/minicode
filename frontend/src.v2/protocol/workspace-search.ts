@@ -46,12 +46,37 @@ export async function searchWorkspaceText(workspaceRoot: string, options: Worksp
   return response.json();
 }
 
-export function replacementText(template: string, match: WorkspaceSearchMatch, regex: boolean, content: string): string {
-  if (!regex) return template;
+// VS Code base/common/search.ts: preserve whole-word case, then first-letter
+// case; split matching hyphen/underscore segments only when exactly one applies.
+function preserveReplacementCase(text: string, pattern: string): string {
+  if (!text) return pattern;
+  const segmented = (separator: string) => text.includes(separator) && pattern.includes(separator)
+    && text.split(separator).length === pattern.split(separator).length;
+  const hyphens = segmented("-"), underscores = segmented("_");
+  if (hyphens !== underscores) {
+    const separator = hyphens ? "-" : "_", parts = text.split(separator);
+    return pattern.split(separator).map((part, index) => preserveReplacementCase(parts[index], part)).join(separator);
+  }
+  if (text.toUpperCase() === text) return pattern.toUpperCase();
+  if (text.toLowerCase() === text) return pattern.toLowerCase();
+  if (text[0].toLowerCase() !== text[0] && pattern) return pattern[0].toUpperCase() + pattern.slice(1);
+  if (text[0].toUpperCase() !== text[0] && pattern) return pattern[0].toLowerCase() + pattern.slice(1);
+  return pattern;
+}
+
+export function replacementText(template: string, match: WorkspaceSearchMatch, regex: boolean, content: string, preserveCase = false): string {
+  if (!regex) return preserveCase ? preserveReplacementCase(content.slice(match.offset, match.offset + match.length), template) : template;
+  // Consume backslash pairs before considering n/r/t. Captured text is never
+  // parsed again as a replacement template.
+  let pattern = template.replace(/\\([\\nrt])/g, (_, escape: string) => ({ "\\": "\\", n: "\n", r: "\r", t: "\t" } as Record<string, string>)[escape]);
+  const captures = Array.from(pattern.matchAll(/\$(\$|&|0|[1-9]\d?|<[^>]+>)/g), match => match[1]);
+  if (preserveCase) pattern = preserveReplacementCase(content.slice(match.offset, match.offset + match.length), pattern);
+  let captureIndex = 0;
   const captureText = (capture: WorkspaceSearchCapture | null | undefined) => capture
     ? content.slice(capture.offset, capture.offset + capture.length) : "";
-  return template.replace(/\\([nrt])|\$(\$|&|0|[1-9]\d?|<[^>]+>)/g, (token, escape: string, capture: string) => {
-    if (escape) return ({ n: "\n", r: "\r", t: "\t" } as Record<string, string>)[escape];
+  return pattern.replace(/\$(\$|&|0|[1-9]\d?|<[^>]+>)/g, (token) => {
+    // Preserve original parameter identity when the literal pattern changes case.
+    const capture = captures[captureIndex++];
     if (capture === "$") return "$";
     if (capture === "&" || capture === "0") return captureText(match);
     if (capture.startsWith("<")) return captureText(match.named_groups[capture.slice(1, -1)]);
@@ -59,11 +84,11 @@ export function replacementText(template: string, match: WorkspaceSearchMatch, r
   });
 }
 
-export function selectedReplacementFiles(files: WorkspaceSearchFile[], selected: Set<string>, replacement: string, regex: boolean): Array<WorkspaceBufferEdit & { after: string }> {
+export function selectedReplacementFiles(files: WorkspaceSearchFile[], selected: Set<string>, replacement: string, regex: boolean, preserveCase = false): Array<WorkspaceBufferEdit & { after: string }> {
   return files.filter((file) => !file.read_only).flatMap((file) => {
     const eol = file.content.match(/\r\n|\r|\n/)?.[0] ?? "\n";
     const edits = file.matches.filter((match) => selected.has(match.id)).map((match) => ({ offset: match.offset, length: match.length,
-      text: replacementText(replacement, match, regex, file.content).replace(/\r\n|\r|\n/g, eol) }));
+      text: replacementText(replacement, match, regex, file.content, preserveCase).replace(/\r\n|\r|\n/g, eol) }));
     if (!edits.length) return [];
     return [{ path: file.path, before: file.content, original: file.original, contentHash: file.content_hash, sizeBytes: file.size_bytes, edits, after: applyOffsetEdits(file.content, edits) }];
   });

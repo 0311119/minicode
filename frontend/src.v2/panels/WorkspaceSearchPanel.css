@@ -6,7 +6,11 @@
 .workspace-search-input input { flex:1; }
 .workspace-search-options { display:flex; align-items:center; gap:4px; }
 .workspace-search-options button, .workspace-search-replace button, .workspace-replacement-dialog footer button { padding:5px 8px; border:1px solid var(--border-subtle); background:var(--surface-soft); color:var(--text-primary); border-radius:var(--radius-sm); font:inherit; cursor:pointer; }
-.workspace-search-options button[aria-pressed=true] { color:var(--accent-primary); background:var(--accent-soft); }
+.workspace-search-options button[aria-pressed=true], .workspace-search-replace button[aria-pressed=true] { color:var(--accent-primary); background:var(--accent-soft); }
+.workspace-search-replacement-input { display:flex; align-items:center; gap:4px; }
+.workspace-search-replacement-input input { flex:1; }
+.workspace-search-replacement-input button { flex-shrink:0; }
+.workspace-search-replacement-input .codicon-preserve-case::before { content:var(--vscode-icon-preserve-case-content); }
 .workspace-search-options button[type=submit] { margin-left:auto; }
 .workspace-search-replace[open] { display:grid; gap:7px; }
 .workspace-search-replace summary { cursor:pointer; padding:2px 0; }
