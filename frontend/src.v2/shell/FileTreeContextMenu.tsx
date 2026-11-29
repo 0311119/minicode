@@ -16,6 +16,7 @@ import { useAppStore } from "../stores";
 import { reconcileRestoredEditorTabs, restoreWorkspaceEditorDrafts } from "../stores/shared-helpers";
 import { isDesktop, desktop, revealPath } from "../desktop/runtime";
 import { workspaceRootsEqual } from "../lib/workspace-path";
+import { isTextMediaType } from "../lib/media-types";
 import { pushToast } from "../overlays/ToastContainer";
 import { copyText } from "../lib/clipboard";
 import { openWorkspaceFilePreview } from "../chat/openAttachmentPreview";
@@ -35,10 +36,6 @@ import {
   parentTreePath,
   normalizeChangePath,
 } from "./fileTreeHelpers";
-
-const editableFilePattern = /\.(?:c|cc|cpp|cs|css|go|h|hpp|html?|java|js|jsx|json|kt|md|mjs|py|rb|rs|scss|sh|sql|swift|toml|ts|tsx|vue|yaml|yml|txt)$/i;
-
-const isEditableFile = (path: string): boolean => editableFilePattern.test(path);
 
 export const FileContextMenu = ({
   menu,
@@ -189,7 +186,7 @@ export const FileContextMenu = ({
   };
 
   const items = [
-    ...(!menu.isDir && isEditableFile(menu.path)
+    ...(!menu.isDir && isTextMediaType("", menu.path)
       ? [{ label: tr("在编辑器中打开"), action: openInEditor, icon: <FilePenLine size={14} /> }]
       : []),
     ...(!menu.isDir && isPreviewableFile(menu.path) ? [{ label: tr("在预览面板中打开"), action: openPreview, icon: <Eye size={14} /> }] : []),
