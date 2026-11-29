@@ -42,10 +42,15 @@ def test_durable_idle_claims_skip_queue_prefix_and_reopen_without_losing_mail(tm
     try:
         messages = restored.list_swarm_messages(participant_id="worker", conversation_id="conv", limit=100)
         assert messages[-1].delivery_mode == "trigger_turn"
-        claims = restored.claim_swarm_messages(participant_id="worker", mailbox_epoch=child.mailbox_epoch, conversation_id="conv")
+        # Cold recovery fences the interrupted incarnation and carries its
+        # unacknowledged mail to the next explicitly started incarnation.
+        assert restored.claim_swarm_messages(participant_id="worker", mailbox_epoch=child.mailbox_epoch, conversation_id="conv") == []
+        resumed = restored.start_subagent(subagent_id="worker", parent_run_id="parent", agent_type="general-purpose")
+        assert resumed.mailbox_epoch == child.mailbox_epoch + 1
+        claims = restored.claim_swarm_messages(participant_id="worker", mailbox_epoch=resumed.mailbox_epoch, conversation_id="conv")
         assert len(claims) == 100 and all(claim.message.delivery_mode == "queue_only" for claim in claims)
         restored.ack_swarm_message_claims(claims)
-        remaining = restored.claim_swarm_messages(participant_id="worker", mailbox_epoch=child.mailbox_epoch, conversation_id="conv")
+        remaining = restored.claim_swarm_messages(participant_id="worker", mailbox_epoch=resumed.mailbox_epoch, conversation_id="conv")
         assert len(remaining) == 10
     finally:
         restored.close(release_lease=True)
