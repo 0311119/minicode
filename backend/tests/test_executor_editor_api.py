@@ -117,6 +117,12 @@ async def test_http_editor_bytes_hash_rename_preview_and_dirty_search_use_accept
     preview = await server.client.get("/api/workspace/preview", params={**server.params, "path": "same.txt"})
     assert preview.status_code == 200 and "saved executor" in preview.json()["content"], preview.text
     completed = []
+    current_config = replace(server.session.config)
+    config_cwds = []
+    def current_editor_config(*, cwd):
+        config_cwds.append(cwd)
+        return current_config
+    monkeypatch.setattr("backend.config.load_config", current_editor_config)
     class CompletionAdapter:
         async def side_query(self, messages, *, options, turn_context):
             assert options.operation == "editor_inline_complete"
@@ -126,7 +132,7 @@ async def test_http_editor_bytes_hash_rename_preview_and_dirty_search_use_accept
         async def aclose(self):
             completed.append("closed")
     def completion_factory(config, *_args, **_kwargs):
-        assert config is server.session.config
+        assert config is current_config
         return CompletionAdapter()
     monkeypatch.setattr("backend.llm.model_registry.create_session_llm", completion_factory)
     inline = await server.client.post("/api/workspace/inline-completion", params=server.params,
@@ -134,6 +140,7 @@ async def test_http_editor_bytes_hash_rename_preview_and_dirty_search_use_accept
     assert inline.status_code == 200 and inline.json()["text"] == "owned completion", inline.text
     assert inline.json()["path_uri"] == file["path_uri"] and inline.json()["environment_id"] == server.params["environment_id"]
     assert completed == ["closed"]
+    assert config_cwds == [server.view.resolve()]
     (server.host.workspace / ".minicode").mkdir()
     (server.host.workspace / ".minicode/launch.json").write_text('{"configurations": []}', encoding="utf-8")
     launch_tree = await server.client.get("/api/workspace/tree", params={**server.params, "path": ".minicode"})

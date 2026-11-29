@@ -188,7 +188,12 @@ def create_workspace_router() -> APIRouter:
                         raise HTTPException(403, "Workspace folder is not trusted.")
                     if editor_root is None and browser and not conversation.workspace_root and not conversation.worktree_path and conversation.projectless_browser_root:
                         editor_root = ExecutorPath.parse(_browser_service(session_id, conversation_id, root).workspace_root_path().as_uri())
-                service = ExecutorEditorService(context, application_config=session.config, editor_root=editor_root)
+                application_config = session.config
+                if request.url.path == "/api/workspace/inline-completion":
+                    from backend.config import load_config
+                    workspace_root = session.session_lifecycle.workspace_root_for_conversation(conversation)
+                    application_config = await to_thread_cancel_safe(load_config, cwd=workspace_root)
+                service = ExecutorEditorService(context, application_config=application_config, editor_root=editor_root)
                 try:
                     yield service
                 except SandboxUnavailableError as error:
