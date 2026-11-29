@@ -153,6 +153,60 @@ test("pty snapshots expose monotonic cursors for lossless renderer hydration", (
   assert.equal(manager.snapshotSession(spawned.session_id, undefined, conversationId, "fixture-window"), null);
 });
 
+for (const [name, nativeExit, exitCode, exitSignal] of [
+  ["TERM with node-pty's default zero code", { exitCode: 0, signal: 15 }, null, 15],
+  ["KILL with node-pty's default zero code", { exitCode: 0, signal: 9 }, null, 9],
+  ["named signal with a zero code", { exitCode: 0, signal: "SIGTERM" }, null, "SIGTERM"],
+  ["normal success", { exitCode: 0, signal: 0 }, 0, null],
+  ["normal failure", { exitCode: 7, signal: 0 }, 7, null],
+  ["signal without a code", { exitCode: null, signal: 15 }, null, 15],
+  ["missing native reason", {}, null, "unknown"],
+  ["non-finite native code", { exitCode: NaN, signal: 0 }, null, "unknown"],
+]) {
+  test(`native PTY exit preserves ${name} in output, event and snapshot`, () => {
+    let onExit;
+    const sent = [];
+    const managerBox = { exports: {} };
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, "pty-manager.js"), "utf8"), {
+      module: managerBox, process, console, setTimeout, clearTimeout,
+      require(name) {
+        return name === "./preferences"
+          ? { resolveTerminalShell: () => ({ executable: "/fixture/shell", args: [] }) }
+          : require(name);
+      },
+    });
+    const isolated = managerBox.exports;
+    isolated.init({
+      pty: { spawn: () => ({ pid: 0, process: "fixture", onData() {}, onExit(callback) { onExit = callback; } }) },
+      assertTrustedPath: value => value,
+      sanitizedPtyEnv: () => ({}),
+      getWindowByInstanceId: () => ({ isDestroyed: () => false, webContents: {
+        send(channel, payload) { sent.push({ channel, payload }); },
+      } }),
+    });
+    const session = isolated.spawnSession(__dirname, "signal-owner", "signal-window");
+    onExit(nativeExit);
+    const snapshot = isolated.snapshotSession(session.session_id, 1000, "signal-owner", "signal-window");
+    const event = sent.find(entry => entry.channel === "minicode:pty:exit").payload;
+    const label = exitCode === null ? `signal ${exitSignal}` : `code ${exitCode}`;
+    assert.equal(snapshot.is_alive, false);
+    assert.equal(snapshot.exit_code, exitCode);
+    assert.equal(snapshot.exit_signal, exitSignal);
+    assert.equal(snapshot.output, `\r\n[Process exited with ${label}]\r\n`);
+    assert.equal(event.exitCode, exitCode);
+    assert.equal(event.exitSignal, exitSignal);
+    assert.equal(event.sessionId, session.session_id);
+    assert.equal(event.conversationId, "signal-owner");
+    assert.equal(event.exitedAt, snapshot.exited_at);
+    onExit({ exitCode: 0, signal: 0 });
+    assert.equal(sent.filter(entry => entry.channel === "minicode:pty:exit").length, 1);
+    assert.equal(isolated.snapshotSession(session.session_id, 1000, "wrong-owner", "signal-window"), null);
+    assert.equal(isolated.acknowledgeExitedSession(session.session_id, "signal-owner", "wrong-window"), false);
+    assert.equal(isolated.acknowledgeExitedSession(session.session_id, "signal-owner", "signal-window"), true);
+    assert.equal(isolated.snapshotSession(session.session_id, 1000, "signal-owner", "signal-window"), null);
+  });
+}
+
 test("pty tombstones expire and stay bounded", () => {
   const exits = [];
   const originalNow = Date.now;

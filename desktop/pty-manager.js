@@ -216,7 +216,7 @@ function spawnSession(cwd, conversationId, windowInstanceId) {
   ptyProcess.onExit(({ exitCode, signal }) => {
     if (ptySessions.get(sessionId) !== session || session.exitSettled) return;
     // Never normalize a signal/unknown termination into a fake code 0.
-    const hasRealExitCode = Number.isFinite(exitCode);
+    const hasRealExitCode = Number.isFinite(exitCode) && !signal;
     const exitLabel = hasRealExitCode
       ? `code ${exitCode}`
       : `signal ${signal || "unknown"}`;
