@@ -668,8 +668,11 @@ def _side_chat_source_fields(session: "WebSocketSession", request: Any, data: di
 
     existing = session.conversation_repo.get_conversation(request.conversation_id) if request.conversation_id else None
     if existing is not None:
+        execution_cwd = str(existing.execution_cwd or existing.worktree_path or existing.workspace_root or "")
+        if request.workspace_root and canonical_workspace_root(request.workspace_root) != canonical_workspace_root(execution_cwd):
+            raise ValueError("Side chat workspace does not match its source conversation")
         return {
-            "workspace_root": request.workspace_root or existing.workspace_root,
+            "workspace_root": existing.workspace_root,
             "parent_conversation_id": request.source_conversation_id,
         }, None
     source = session.conversation_repo.get_conversation(request.source_conversation_id)
@@ -699,8 +702,10 @@ def _side_chat_source_fields(session: "WebSocketSession", request: Any, data: di
     _, copied_plan_path = copy_plan_for_fork(snapshot, snapshot, workspace or None)
     return {
         "transcript": copy.deepcopy(source.transcript), "context_snapshot": snapshot,
-        "summary": source.summary, "workspace_root": workspace, "execution_cwd": workspace,
+        "summary": source.summary, "workspace_root": workspace if source.workspace_root else "", "execution_cwd": workspace,
         "projectless_base": "",
+        "projectless_output_dir": source.projectless_output_dir if not source.workspace_root else "",
+        "projectless_browser_root": source.projectless_browser_root if not source.workspace_root else "",
         "git_branch": source.git_branch, "git_isolated": False, "worktree_path": "",
         "parent_conversation_id": source.id, "branch_kind": "side_chat",
         "parent_message_index": len(source.transcript) - 1 if source.transcript else None,
