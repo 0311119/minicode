@@ -727,6 +727,7 @@ class ContextBuilder:
         if isinstance(skill_manager, SkillManager):
             self.bind_skill_manager(skill_manager, workspace_root)
         self._memory_manager = memory_manager
+        self._prompt_memory_context = ""
         self._llm = llm
         self._llm_turn_context: Any | None = None
         self._async_compaction = None
@@ -988,7 +989,7 @@ class ContextBuilder:
         window = self._context_window_state
         if window.prefill_input_tokens is not None and not window.prefill_server_observed:
             prefix_tokens = estimate_llm_context_tokens(
-                self._render_prompt_messages(state, self._workspace_root_for_state(state))) + self._request_tool_schema_tokens
+                self._render_budget_messages(state, self._workspace_root_for_state(state))) + self._request_tool_schema_tokens
             window.prefill_input_tokens = prefix_tokens
             window.last_response_total_tokens = prefix_tokens
 
@@ -1200,7 +1201,10 @@ class ContextBuilder:
     async def prepare_system_prompt(self, state: AgentState) -> str:
         await self._ensure_environment_project_instructions()
         await self._ensure_worktree_preference_context(self._workspace_root_for_state(state))
-        return self.base_system_prompt(state)
+        parts = await self._build_prompt_parts_async(
+            state, self._workspace_root_for_state(state), freeze_conditional_baseline=False,
+        )
+        return parts.render_system()
 
     def _get_project_guidelines(
         self,
@@ -1406,6 +1410,20 @@ class ContextBuilder:
             return ""
         return str(self._memory_manager.load_context() or "").strip()
 
+    async def _build_prompt_parts_async(
+        self, state: AgentState, workspace_root: Path | None, *,
+        freeze_conditional_baseline: bool = True,
+    ) -> PromptParts:
+        from backend.async_cleanup import to_thread_cancel_safe
+
+        memory = self._memory_manager
+        memory_context = str(await to_thread_cancel_safe(memory.load_context) or "").strip() if memory else ""
+        # Synchronous budget projections reuse this request's captured memory.
+        # Async prompt preparation reads again under the native memory lock.
+        self._prompt_memory_context = memory_context
+        return self._build_prompt_parts(state, workspace_root,
+            freeze_conditional_baseline=freeze_conditional_baseline, memory_context=memory_context)
+
     def record_memory_citation_usage(self, rollout_ids: list[str]) -> int:
         if not self._memory_manager:
             return 0
@@ -1434,7 +1452,7 @@ class ContextBuilder:
         await self._ensure_environment_project_instructions()
         self._sync_realtime_world_state()
         self._sync_model_catalog(state)
-        prompt_parts = self._build_prompt_parts(state, self._workspace_root_for_state(state))
+        prompt_parts = await self._build_prompt_parts_async(state, self._workspace_root_for_state(state))
         for message in passive_context_messages(context):
             self._history_store.append(message, raw_content=message.content)
         self._prepared_prompt_parts = prompt_parts
@@ -1449,7 +1467,7 @@ class ContextBuilder:
         agent_inputs = state.prompt_context.get("agent_input_messages")
         if agent_inputs:
             workspace_root = self._workspace_root_for_state(state)
-            prompt_parts = self._build_prompt_parts(state, workspace_root)
+            prompt_parts = await self._build_prompt_parts_async(state, workspace_root)
             admitted_message = self.append_agent_input_messages(agent_inputs)
             self._record_reference_context_item(state)
             state.prompt_context.pop("agent_input_messages")
@@ -1462,7 +1480,7 @@ class ContextBuilder:
         invoked_paths = []
         skill_injections = self._consume_skill_injections(state, invoked_paths=invoked_paths)
         workspace_root = self._workspace_root_for_state(state)
-        prompt_parts = self._build_prompt_parts(state, workspace_root)
+        prompt_parts = await self._build_prompt_parts_async(state, workspace_root)
         attachment_plan = build_attachment_input_plan(
             state.attachments,
             llm=self._llm,
@@ -1592,7 +1610,7 @@ class ContextBuilder:
         ):
             prompt_parts = self._prepared_prompt_parts
         else:
-            prompt_parts = self._build_prompt_parts(active_state, workspace_root)
+            prompt_parts = await self._build_prompt_parts_async(active_state, workspace_root)
         self._prepared_prompt_parts = None
         self._prepared_prompt_state = None
         self._pending_runtime_context_update = ""
@@ -1657,6 +1675,11 @@ class ContextBuilder:
         self._history_store.append(LLMMessage(role="user", content=content,
             content_kind="realtime_conversation.delegation", answer_source=source,
             private_model_only=True, is_user_input=False), raw_content=content)
+
+    def _render_budget_messages(self, state: AgentState, workspace_root: Path | None) -> list[LLMMessage]:
+        parts = self._build_prompt_parts(state, workspace_root,
+            memory_context=self._prompt_memory_context if self._memory_manager else "")
+        return self._render_prompt_messages(state, workspace_root, parts)
 
     def _render_prompt_messages(
         self, state: AgentState, workspace_root: Path | None,
@@ -2310,6 +2333,7 @@ class ContextBuilder:
         workspace_root: Path | None,
         *,
         freeze_conditional_baseline: bool = True,
+        memory_context: str | None = None,
     ) -> PromptParts:
         self._workspace_root = workspace_root
         if self._source_agent_role:
@@ -2352,7 +2376,7 @@ class ContextBuilder:
             project_guidelines=project_guidelines,
             conditional_rules=baseline_rules,
             skill_context=self._build_skill_catalog(),
-            memory_context=self._build_memory_context(),
+            memory_context=self._build_memory_context() if memory_context is None else memory_context,
             persistent_context=self._build_persistent_context(),
             model_slug=self._llm.model_id() if isinstance(self._llm, LLMAdapter) else "",
             personality=self._role_personality,
@@ -3876,7 +3900,7 @@ class ContextBuilder:
     ) -> dict[str, Any]:
         if messages is None:
             workspace_root = self._workspace_root_for_state(state)
-            messages = self._render_prompt_messages(state, workspace_root)
+            messages = self._render_budget_messages(state, workspace_root)
         plugin_instructions = self._build_plugin_instructions(state).strip()
         # History mutations already update their accounting. Reuse estimates
         # only for the exact retained messages; media projections, repaired
@@ -3981,7 +4005,7 @@ class ContextBuilder:
         # restoration below Source's inclusive model-window boundaries.
         rendered_tokens = sum(
             self._estimate_history_message(message)
-            for message in self._render_prompt_messages(state, self._workspace_root_for_state(state))
+            for message in self._render_budget_messages(state, self._workspace_root_for_state(state))
         ) + self._request_tool_schema_tokens
         context_available_tokens = max(0, self._budget.history_budget - self._history_tokens_total)
         tokens_left = self.context_window_status(state, snapshot={"used": rendered_tokens})["tokens_left"]
@@ -4497,7 +4521,7 @@ class ContextBuilder:
         self._history_store.ensure_timestamps()
         self._context_sampling_usage = None
         self._history_store.rebuild_token_cache()
-        initial_tokens = estimate_llm_context_tokens(self._render_prompt_messages(state, self._workspace_root_for_state(state))) + self._request_tool_schema_tokens
+        initial_tokens = estimate_llm_context_tokens(self._render_budget_messages(state, self._workspace_root_for_state(state))) + self._request_tool_schema_tokens
         self._turn_context_items.clear()
         self._reference_context_item = None
         self._record_reference_context_item(state)
@@ -4551,7 +4575,9 @@ class ContextBuilder:
             compact_builder._history = compact_builder._history[:recent_start]
             compact_builder._history_store.rebuild_token_cache()
         await compact_builder._ensure_environment_project_instructions()
-        messages = compact_builder._render_prompt_messages(state, self._workspace_root_for_state(state))
+        workspace_root = self._workspace_root_for_state(state)
+        parts = await compact_builder._build_prompt_parts_async(state, workspace_root)
+        messages = compact_builder._render_prompt_messages(state, workspace_root, parts)
         if focus:
             messages.append(LLMMessage(role="user", content=f"Compaction focus requested by the user: {focus}"))
         if isinstance(self._llm, LLMAdapter) and self._llm.remote_compaction_v2:

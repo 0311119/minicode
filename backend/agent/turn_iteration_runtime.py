@@ -469,7 +469,8 @@ class TurnIterationRuntime:
             request_metadata = build_provider_attempt_metadata(request_metadata, context_builder=self.context,
                 run_context=run_context, run_record=self.run_record)
             if self.llm.session_prewarm_needed(request_metadata):
-                prompt = self.context._render_prompt_messages(self.state, self.workspace_root)
+                parts = await self.context._build_prompt_parts_async(self.state, self.workspace_root)
+                prompt = self.context._render_prompt_messages(self.state, self.workspace_root, parts)
                 warmup = self.llm.schedule_session_prewarm(prompt, tool_schemas, request_metadata)
                 if warmup is not None:
                     retain_cleanup_task(warmup, run_context.lifecycle_cleanup_tasks)

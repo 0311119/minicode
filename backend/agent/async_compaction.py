@@ -99,7 +99,7 @@ class AsyncCompaction:
         if self.current is not None and self.current.matches(context, execution):
             return
         if messages is None:
-            messages = context._render_prompt_messages(state, context._workspace_root_for_state(state))
+            messages = context._render_budget_messages(state, context._workspace_root_for_state(state))
         captured = deepcopy({"prefix": context._history, "messages": messages, "tools": tools})
         from backend.llm.compaction_v2 import prepare_request
 
