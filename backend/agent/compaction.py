@@ -66,6 +66,14 @@ def format_compaction_history(messages: list[LLMMessage]) -> str:
                 content = "".join(message.user_text_parts())
                 if content:
                     parts.append(f"[User]: {content}")
+        elif message.role == "developer" and message.content_kind == "hooks.additional_context":
+            content = str(message.content or "")
+            if content:
+                identity = json.dumps({
+                    "content_kind": message.content_kind,
+                    "metadata": message.content_metadata,
+                }, ensure_ascii=False, separators=(",", ":"))
+                parts.append(f"[Developer context] {identity}: {content}")
         elif message.role == "assistant":
             content = str(message.content or "")
             if content:
