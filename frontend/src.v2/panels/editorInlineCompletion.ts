@@ -3,11 +3,14 @@ import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import { useAppStore } from "../stores";
 import { apiBase, authHeaders, errorMessageFromResponseText } from "../protocol/api";
 import { workspacePathWithin } from "../lib/workspace-path";
+import type { CodeSelectionRange } from "../stores/types";
+
+type EditorSelectionRange = Partial<CodeSelectionRange> & { isEmpty?: () => boolean };
 
 type InlinePredictionTarget = {
   getModel?: () => { isDisposed?: () => boolean } | null;
-  getSelections?: () => Array<{ isEmpty: () => boolean }> | null;
-  getSelection?: () => { isEmpty: () => boolean } | null;
+  getSelections?: () => EditorSelectionRange[] | null;
+  getSelection?: () => EditorSelectionRange | null;
   getContribution?: (id: string) => unknown;
   trigger: (source: string | null, handlerId: string, payload: unknown) => void;
 };
@@ -25,15 +28,22 @@ const activePredictions = new Set<{ model: Monaco.editor.ITextModel; controller:
 let pendingRequestCount = 0;
 
 export function hasNonEmptyEditorSelection(target: {
-  getSelections?: () => Array<{ isEmpty: () => boolean }> | null;
-  getSelection?: () => { isEmpty: () => boolean } | null;
+  getSelections?: () => EditorSelectionRange[] | null;
+  getSelection?: () => EditorSelectionRange | null;
 }): boolean {
+  const nonEmpty = (selection: EditorSelectionRange | null | undefined) => {
+    if (!selection) return false;
+    if (typeof selection.isEmpty === "function") return !selection.isEmpty();
+    const { startLineNumber, startColumn, endLineNumber, endColumn } = selection;
+    return [startLineNumber, startColumn, endLineNumber, endColumn].every(value => typeof value === "number" && Number.isSafeInteger(value) && value > 0)
+      && (startLineNumber !== endLineNumber || startColumn !== endColumn);
+  };
   const selections = target.getSelections?.();
   if (Array.isArray(selections) && selections.length > 0) {
-    return selections.some((selection) => !selection.isEmpty());
+    return selections.some(nonEmpty);
   }
   const selection = target.getSelection?.();
-  return Boolean(selection && !selection.isEmpty());
+  return nonEmpty(selection);
 }
 
 function hasNonEmptySelectionForModel(monaco: typeof Monaco, model: Monaco.editor.ITextModel): boolean {

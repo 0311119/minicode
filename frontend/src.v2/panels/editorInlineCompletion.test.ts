@@ -9,7 +9,7 @@ import { StandaloneServices } from "monaco-editor/editor/standalone/browser/stan
 import { IAccessibilitySignalService } from "monaco-editor/platform/accessibilitySignal/browser/accessibilitySignalService.js";
 import { useAppStore } from "../stores";
 import { loadMiniCodeEditorFeatures, miniCodeCodeEditingOptions } from "./monacoEditorFeatures";
-import { registerInlinePrediction, registerInlinePredictionTabAcceptance, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
+import { hasNonEmptyEditorSelection, registerInlinePrediction, registerInlinePredictionTabAcceptance, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
 
 vi.hoisted(() => {
   Object.defineProperty(document, "queryCommandSupported", { configurable: true, value: () => false });
@@ -67,6 +67,33 @@ function respond(text: string) {
 function createModel(text: string) {
   return monaco.editor.createModel(text, "plaintext", monaco.Uri.file(workspace + "/sample.txt"));
 }
+
+describe("Markdown adapter selection", () => {
+  it.each([
+    { name: "collapsed cursor", range: { startLineNumber: 3, startColumn: 1, endLineNumber: 3, endColumn: 1 }, expected: false },
+    { name: "same-line text", range: { startLineNumber: 3, startColumn: 1, endLineNumber: 3, endColumn: 21 }, expected: true },
+    { name: "multiline text", range: { startLineNumber: 2, startColumn: 5, endLineNumber: 3, endColumn: 1 }, expected: true },
+  ])("checks a plain $name range without requiring a Monaco method", ({ range, expected }) => {
+    expect(hasNonEmptyEditorSelection({ getSelection: () => range })).toBe(expected);
+  });
+
+  it("detects nonempty secondary ranges from the actual adapter shape", () => {
+    expect(hasNonEmptyEditorSelection({ getSelections: () => [
+      { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 1 },
+      { startLineNumber: 3, startColumn: 1, endLineNumber: 3, endColumn: 21 },
+    ] })).toBe(true);
+  });
+
+  it("uses a plain primary range when the adapter does not expose multiple selections", () => {
+    expect(hasNonEmptyEditorSelection({ getSelections: () => [], getSelection: () => ({ startLineNumber: 1, startColumn: 2, endLineNumber: 1, endColumn: 3 }) })).toBe(true);
+  });
+
+  it("retains native Monaco Selection behavior and the empty-adapter control", () => {
+    expect(hasNonEmptyEditorSelection({ getSelections: () => [new monaco.Selection(1, 1, 1, 1)] })).toBe(false);
+    expect(hasNonEmptyEditorSelection({ getSelections: () => [new monaco.Selection(1, 1, 1, 2)] })).toBe(true);
+    expect(hasNonEmptyEditorSelection({ getSelection: () => null })).toBe(false);
+  });
+});
 async function completion(model: monaco.editor.ITextModel, position: monaco.Position, text: string) {
   respond(text);
   const cancellation = new monaco.CancellationTokenSource();
