@@ -3129,17 +3129,31 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
 const MarkdownMedia = ({ allowPlayableMedia = true, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
   const { t } = useI18n();
   const fallbackOwner = useAppStore(s => s.conversationId || s.activeConversationDraftId || "");
+  const workingDirectory = useAppStore(s => props.workspaceRoot ?? s.workingDirectory);
   const isConnected = useAppStore(s => s.isConnected);
+  const sessionId = useAppStore(() => getWebSocket()?.sessionId ?? workspaceRequestOwner()?.session_id ?? "");
+  const { scopeId, conversationId: fileConversationId, executionCwd, browserRoot, environmentId } = props.fileOwner ?? {};
+  const fileOwner = useMemo<WorkspaceFileOwner | undefined>(() => {
+    if (scopeId === undefined || executionCwd === undefined || browserRoot === undefined) return undefined;
+    return { scopeId, conversationId: fileConversationId ?? null, executionCwd, browserRoot, environmentId };
+  }, [scopeId, fileConversationId, executionCwd, browserRoot, environmentId]);
   const rawSrc = typeof props.src === "string" ? props.src : "";
   // SqqO.sJ classifies playable MIME only for data media or absolute paths.
   // In particular, an ordinary HTTPS .mp3 remains in the image/consent path.
   const dataAudio = isInlineAudioDataUrl(rawSrc);
   const absolutePath = windowsAbsolutePathPattern.test(rawSrc) || (rawSrc.startsWith("/") && !rawSrc.startsWith("//"));
-  if (!dataAudio && !(absolutePath && mediaTypeForPath(rawSrc).startsWith("audio/"))) return <MarkdownImage {...props} />;
-  const local = dataAudio ? null : localImageWithinWorkspace(rawSrc, props.workspaceRoot, props.conversationId, props.fileOwner, props.documentDirectory);
-  const src = allowPlayableMedia ? dataAudio ? rawSrc : local?.src : undefined;
+  const audioMedia = dataAudio || absolutePath && mediaTypeForPath(rawSrc).startsWith("audio/");
   const owner = props.conversationId ?? props.fileOwner?.conversationId ?? fallbackOwner;
-  const key = JSON.stringify([owner, props.workspaceRoot, props.turnId, props.sourceThreadId, props.fileOwner, getWebSocket()?.sessionId, isConnected, src || rawSrc]);
+  // Signed URLs include an expiry second. Preserve the resource through locale
+  // and theme renders, while renewing authorization when its scope changes.
+  const local = useMemo(() => !audioMedia || dataAudio || !allowPlayableMedia ? null
+    : localImageWithinWorkspace(rawSrc, workingDirectory, props.conversationId, fileOwner, props.documentDirectory),
+  [audioMedia, dataAudio, allowPlayableMedia, rawSrc, workingDirectory, props.conversationId, fileOwner,
+    props.documentDirectory, owner, sessionId, isConnected]);
+  if (!audioMedia) return <MarkdownImage {...props} />;
+  const src = allowPlayableMedia ? dataAudio ? rawSrc : local?.src : undefined;
+  const key = JSON.stringify([owner, workingDirectory, props.turnId, props.sourceThreadId, fileOwner,
+    props.documentDirectory, sessionId, isConnected, allowPlayableMedia, src || rawSrc]);
   return <MarkdownAudio key={key} sourcePath={rawSrc} src={src || undefined}
     label={props.alt || t("音频")} title={props.title} />;
 };
