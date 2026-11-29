@@ -56,9 +56,9 @@ from backend.agent.terminal_projection import (
     terminal_boundary_events,
     terminal_failure_event,
     terminal_status_and_reason,
+    finish_loop_resources,
 )
 from backend.artifact.store import ArtifactStore
-from backend.atomic_io import await_task_despite_cancellation
 from backend.config import AgentSettings, TokenBudget
 from backend.llm.base import LLMAdapter, LLMTurnContext
 from backend.permissions.checker import PermissionChecker
@@ -494,13 +494,4 @@ async def run_agent_loop(
                 yield event
     finally:
         bootstrap.tool_context.permission_grants.end_turn(bootstrap.tool_context.turn_id)
-        if state.terminal_status != "completed" and (
-            state.stopped_reason in {"user_interrupted", "interrupted", "user_regenerated"}
-            or getattr(run_context, "cancel_reason", "") in {"user_interrupted", "user_regenerated"}
-        ) and getattr(run_context, "code_store", None) is not None:
-            await await_task_despite_cancellation(asyncio.ensure_future(run_context.code_store.interrupt_active_cells()))
-        if run_context.code_execution is not None:
-            if state.terminal_status == "completed":
-                run_context.code_execution.finish_turn()
-            else:
-                await run_context.code_execution.aclose()
+        await finish_loop_resources(state, run_context)

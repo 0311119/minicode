@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from contextvars import Context
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,6 +16,16 @@ from backend.agent.response_utils import append_assistant_history
 from backend.agent.stream_sanitizer import ThinkingStreamSanitizer, scrub_thinking_tags
 from backend.agent.provider_text_projection import finish_provider_text_item
 from backend.agent.tool_events import abandoned_tool_announcement_events, cancelled_pending_tool_events
+
+
+async def intercept_response_capture(capture: Any, stream: Any, read_context: Context) -> None:
+    """Hold upstream capture until its owner cancels the provider request.
+
+    This precedes event dispatch and streaming tool execution. EOF recovery
+    and normal completion must never run while capture owns the stream.
+    """
+    if capture is not None:
+        await asyncio.create_task(capture.intercept(stream), context=read_context)
 
 
 @dataclass(frozen=True, slots=True)

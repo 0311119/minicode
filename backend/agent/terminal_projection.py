@@ -165,6 +165,20 @@ def terminal_status_and_reason(
     return status, "" if reason == "completed" else reason
 
 
+async def finish_loop_resources(state: Any, run_context: Any) -> None:
+    """Release the loop's code resources after its terminal boundary settles."""
+    if state.terminal_status != "completed" and (
+        state.stopped_reason in {"user_interrupted", "interrupted", "user_regenerated"}
+        or getattr(run_context, "cancel_reason", "") in {"user_interrupted", "user_regenerated"}
+    ) and getattr(run_context, "code_store", None) is not None:
+        await await_task_despite_cancellation(asyncio.ensure_future(run_context.code_store.interrupt_active_cells()))
+    if run_context.code_execution is not None:
+        if state.terminal_status == "completed":
+            run_context.code_execution.finish_turn()
+        else:
+            await run_context.code_execution.aclose()
+
+
 async def terminal_boundary_events(
     *,
     turn_kernel: Any,

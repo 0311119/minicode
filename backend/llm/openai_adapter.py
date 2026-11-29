@@ -137,7 +137,7 @@ from backend.llm.openai_usage import (
 )
 from backend.tools.catalog import canonicalize_tool_schemas
 from backend.secret_redaction import redact_secrets
-from backend.llm.reasoning_effort import normalize_reasoning_effort, reasoning_effort_wire_value
+from backend.llm.reasoning_effort import normalize_reasoning_effort, reasoning_effort_wire_value, reasoning_effort_levels
 from backend.llm.provider_contracts import ReasoningPolicy
 from backend.permissions.network import (
     actual_peer_network_error,
