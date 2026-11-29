@@ -1133,7 +1133,7 @@ function executeApplicationMenuAction(window, action) {
   if (!item) throw new TypeError("Unknown native menu command: " + action);
   if (!item.enabled) return false;
   if (item.role === "quit") app.quit();
-  else item.click(item, window, action === "closeTab" ? { triggeredByAccelerator: true } : {});
+  else item.click(action === "closeTab" ? { triggeredByAccelerator: true } : {}, window, window.webContents);
   return true;
 }
 

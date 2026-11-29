@@ -6,6 +6,19 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
+function wrapMenuItems(items, clicks = []) {
+  for (const item of items) {
+    item.enabled ??= true;
+    if (item.submenu) wrapMenuItems(item.submenu, clicks);
+    const callback = item.click;
+    if (callback) item.click = (event, focusedWindow, focusedWebContents) => {
+      clicks.push({ item, event, focusedWindow, focusedWebContents });
+      return callback(item, focusedWindow, event);
+    };
+  }
+  return items;
+}
+
 function applicationMenuHarness(locale = "en-US", platform = "win32") {
   const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8");
   const start = source.indexOf("const applicationMenuStates = new WeakMap();");
@@ -16,6 +29,7 @@ function applicationMenuHarness(locale = "en-US", platform = "win32") {
   const links = [];
   const native = [];
   const publishedWindows = [];
+  const menuClicks = [];
   let handleBrowser = false;
   let browserVisible = false;
   let zoomFactor = 1;
@@ -49,10 +63,7 @@ function applicationMenuHarness(locale = "en-US", platform = "win32") {
       canReloadVisiblePage: () => browserVisible,
       runMenuCommand: (window, contents, action) => { native.push({ window, contents, action }); return handleBrowser; },
     },
-    Menu: { buildFromTemplate: (template) => {
-      const defaults = items => { for (const item of items) { item.enabled ??= true; if (item.submenu) defaults(item.submenu); } };
-      defaults(template); return template;
-    }, setApplicationMenu: (value) => { menu = value; },
+    Menu: { buildFromTemplate: (template) => wrapMenuItems(template, menuClicks), setApplicationMenu: (value) => { menu = value; },
       getApplicationMenu: () => ({ getMenuItemById(id) { const find = items => { for (const item of items) { if (item.id === id) return item; const nested = item.submenu && find(item.submenu); if (nested) return nested; } }; return find(menu); } }) },
     shell: { openExternal: (url) => { links.push(url); } },
     updater: { isAvailable: () => updaterAvailable, check: () => { updateChecks++; }, download: () => { updateDownloads++; },
@@ -60,7 +71,7 @@ function applicationMenuHarness(locale = "en-US", platform = "win32") {
   });
   moduleValue.exports.buildApplicationMenu(owner);
   return {
-    ...moduleValue.exports, owner, events, links, native, focusedContents, publishedWindows,
+    ...moduleValue.exports, owner, events, links, native, focusedContents, publishedWindows, menuClicks,
     get menu() { return menu; },
     get about() { return about; },
     get zoomFactor() { return zoomFactor; },
@@ -393,6 +404,11 @@ test("close shortcut propagates keyboard source across main, preload close-tab, 
   const h = applicationMenuHarness("en-US", "darwin");
   const closeItem = submenu(h, "file").find(item => item.id === "minicode-shortcut-closeTab");
   assert.equal(closeItem.accelerator, "CommandOrControl+W");
+  h.executeApplicationMenuAction(h.owner, "closeTab");
+  assert.equal(h.menuClicks.at(-1).event.triggeredByAccelerator, true);
+  assert.deepEqual(Object.keys(h.menuClicks.at(-1).event), ["triggeredByAccelerator"]);
+  assert.equal(h.menuClicks.at(-1).focusedWindow, h.owner);
+  assert.equal(h.menuClicks.at(-1).focusedWebContents, h.owner.webContents);
 
   const invoked = [];
   const listeners = new Map();
@@ -449,11 +465,7 @@ test("close shortcut propagates keyboard source across main, preload close-tab, 
     },
     embeddedBrowserManager: { canReloadVisiblePage: () => false, runMenuCommand: () => false },
     Menu: {
-      buildFromTemplate: template => {
-        const defaults = items => { for (const item of items) { item.enabled ??= true; if (item.submenu) defaults(item.submenu); } };
-        defaults(template);
-        return template;
-      },
+      buildFromTemplate: template => wrapMenuItems(template),
       setApplicationMenu: value => { menu = value; },
       getApplicationMenu: () => ({
         getMenuItemById(id) {
@@ -468,7 +480,7 @@ test("close shortcut propagates keyboard source across main, preload close-tab, 
   moduleValue.exports.buildApplicationMenu(win);
   const fileMenu = menu.find(item => item.id === "minicode-menu-file").submenu;
   const nativeCloseItem = fileMenu.find(item => item.id === "minicode-shortcut-closeTab");
-  nativeCloseItem.click(nativeCloseItem, win, { triggeredByAccelerator: true });
+  nativeCloseItem.click({ triggeredByAccelerator: true }, win, win.webContents);
   assert.equal(sendCalls.at(-1).channel, "minicode:menu:close-tab");
   assert.equal(sendCalls.at(-1).target, win);
   assert.deepEqual(structuredClone(sendCalls.at(-1).payload), { source: "keyboard" });
@@ -479,12 +491,12 @@ test("close shortcut propagates keyboard source across main, preload close-tab, 
   moduleValue.exports.executeApplicationMenuAction(win, "closeTab");
   assert.deepEqual(structuredClone(sendCalls.at(-1).payload), { source: "keyboard" });
 
-  nativeCloseItem.click(nativeCloseItem, win, {});
+  nativeCloseItem.click({}, win, win.webContents);
   assert.deepEqual(structuredClone(sendCalls.at(-1).payload), { source: "button" });
 
   sendResult = false;
-  nativeCloseItem.click(nativeCloseItem, win, { triggeredByAccelerator: true });
-  nativeCloseItem.click(nativeCloseItem, win, {});
+  nativeCloseItem.click({ triggeredByAccelerator: true }, win, win.webContents);
+  nativeCloseItem.click({}, win, win.webContents);
   assert.deepEqual(closeRequests, [[win, "keyboard"], [win, "button"]]);
 });
 
