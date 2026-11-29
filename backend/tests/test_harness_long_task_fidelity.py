@@ -19,6 +19,9 @@ from backend.services.llm_config_service import llm_model_updated_payload
 from backend.ws.command_handlers import SessionCommandHandlersMixin
 
 
+PNG_DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+
 def test_compaction_keeps_command_handle_error_tail_and_call_identity():
     messages = [
         LLMMessage(role="assistant", tool_calls=[
@@ -47,7 +50,7 @@ def test_two_compactions_and_restore_keep_attachment_originals(tmp_path, monkeyp
     refs = []
     for kind, media_type in [("image", "image/png"), ("document", "application/pdf"), ("file", "text/plain")]:
         ref = {"artifact_id": f"audit-{kind}", "file_name": f"audit-{kind}", "kind": kind, "media_type": media_type}
-        store.save(artifact_id=ref["artifact_id"], content="original constraint", native_data="aGVsbG8=",
+        store.save(artifact_id=ref["artifact_id"], content="original constraint", native_data=PNG_DATA if kind == "image" else "aGVsbG8=",
                    metadata={"conversation_id": "audit", "workspace_root": str(tmp_path), "attachment": ref})
         refs.append(ref)
     llm = SimpleNamespace(capabilities=ProviderCapabilities(vision=True, native_pdf=True, wire_api="responses"))

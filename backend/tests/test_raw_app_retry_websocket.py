@@ -7,11 +7,15 @@ from fastapi.testclient import TestClient
 
 from backend.api import _state
 from backend.main import app
-from backend.tests.test_untrusted_app_input import IMAGE, raw_attachment
+from backend.tests.test_untrusted_app_input import raw_attachment
 from backend.tests.test_visualization_passive_context_websocket import (
     live_context_probe, live_websocket, passive_items, receive_done, send_user, wait_idle,
 )
 from tests.test_conversations import _receive_until_event
+
+
+PNG_DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+IMAGE = f"data:image/png;base64,{PNG_DATA}"
 
 
 def newest_user_input(probe):
@@ -41,7 +45,7 @@ def test_real_retry_failure_preserves_saved_app_input_and_successful_edit_keeps_
             original_pairs = deepcopy([message.provider_items for message in passive_items(probe.messages[-1])])
             original_images = deepcopy(newest_user_input(probe).images)
             assert original_items[1:] == [{"type": "image", "url": IMAGE}]
-            assert original_images == [{"media_type": "image/png", "data": "AQID"}]
+            assert original_images == [{"media_type": "image/png", "data": PNG_DATA}]
             assert before.context_snapshot["turn_admissions"]["original-user"]["history_start"] >= 2
             journal = probe.journals[-1]
             before_failure_sequence = journal.read_events()[-1].seq

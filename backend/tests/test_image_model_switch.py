@@ -18,6 +18,9 @@ from backend.ws.command_dispatcher import SessionCommandDispatcher
 from backend.ws.handlers.session import emit_session_usage_snapshot
 
 
+PNG_DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+
 @pytest.mark.parametrize("command_type", ["llm.model.set", "llm.config.set"])
 def test_model_selection_finishes_before_following_image_message(command_type):
     async def scenario():
@@ -63,7 +66,7 @@ def test_image_survives_model_switches_without_stale_capability_hints(tmp_path, 
         owner = "image-owner"
         store = AttachmentStore(tmp_path / "attachments")
         attachment = {"artifact_id":"image-1", "kind":"image", "file_name":"image.png", "media_type":"image/png"}
-        store.save(artifact_id="image-1", content="Original image", native_data="UElYRUxT", metadata={
+        store.save(artifact_id="image-1", content="Original image", native_data=PNG_DATA, metadata={
             "conversation_id":owner, "workspace_root":str(root), "attachment":attachment,
         })
         text_model = SimpleNamespace(capabilities=ProviderCapabilities(provider="test", model="text-only", vision=False))
@@ -87,12 +90,12 @@ def test_image_survives_model_switches_without_stale_capability_hints(tmp_path, 
             image_turn = next(message for message in result if message.attachment_refs)
             assert bool(image_turn.images) is vision
             assert ("does not support native image input" in image_turn.content) is not vision
-            assert builder._history[-1].images[0]["data"] == "UElYRUxT"
+            assert builder._history[-1].images[0]["data"] == PNG_DATA
     asyncio.run(scenario())
 
 
 def test_chat_tool_images_follow_the_complete_parallel_tool_result_batch():
-    pixels = {"media_type":"image/png", "data":"UElYRUxT"}
+    pixels = {"media_type":"image/png", "data":PNG_DATA}
     history = [
         LLMMessage(role="assistant", tool_calls=[ToolCallEvent(id="read-1", name="read_file", arguments={}), ToolCallEvent(id="read-2", name="read_file", arguments={})]),
         LLMMessage(role="tool", tool_call_id="read-1", name="read_file", content="Image loaded", images=[pixels]),
@@ -101,7 +104,7 @@ def test_chat_tool_images_follow_the_complete_parallel_tool_result_batch():
     for trailing in [[], [LLMMessage(role="assistant", content="I see it.")]]:
         wire = _openai_chat_messages(history + trailing)
         assert [item["role"] for item in wire[:4]] == ["assistant", "tool", "tool", "user"]
-        assert wire[3]["content"][1] == {"type":"image_url", "image_url":{"url":"data:image/png;base64,UElYRUxT"}}
+        assert wire[3]["content"][1] == {"type":"image_url", "image_url":{"url":f"data:image/png;base64,{PNG_DATA}"}}
         assert history[1].images == [pixels]
 
 
@@ -113,7 +116,7 @@ def test_mixed_pdf_image_text_and_code_keep_originals_across_model_switches(tmp_
         owner = "mixed-owner"
         store = AttachmentStore(tmp_path / "attachments")
         entries = [
-            ("image", "image.png", "image/png", "pixels", "UElYRUxT"),
+            ("image", "image.png", "image/png", "pixels", PNG_DATA),
             ("document", "paper.pdf", "application/pdf", "PDF_BODY_UNIQUE", "JVBERi0xLjQ="),
             ("document", "notes.txt", "text/plain", "NOTES_BODY_UNIQUE", "Tk9URVM="),
             ("code", "main.py", "text/x-python", "print('CODE_BODY_UNIQUE')", "Q09ERQ=="),
@@ -158,7 +161,7 @@ def test_cold_image_usage_is_read_only_and_model_build_restores_owned_pixels(tmp
         owner = "cold-image-owner"
         store = AttachmentStore(tmp_path / "attachments")
         ref = {"artifact_id": "cold-image", "kind": "image", "file_name": "image.png", "media_type": "image/png"}
-        pixels = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aOioAAAAASUVORK5CYII="
+        pixels = PNG_DATA
         store.save(artifact_id=ref["artifact_id"], content="", native_data=pixels, metadata={
             "conversation_id": owner, "workspace_root": str(root), "attachment": ref,
         })

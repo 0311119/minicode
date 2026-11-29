@@ -20,6 +20,10 @@ from backend.llm.errors import (
 )
 
 
+PNG_DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+OTHER_PNG_DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+
+
 def test_classification_uses_typed_wire_compatible_categories() -> None:
     classification = classify_llm_error("HTTP 429 rate limit exceeded")
 
@@ -85,7 +89,7 @@ def test_strip_historical_media_keeps_recent_user_attachments() -> None:
         LLMMessage(
             role="user",
             content="old question",
-            images=[{"media_type": "image/png", "data": "AAA"}],
+            images=[{"media_type": "image/png", "data": PNG_DATA}],
             documents=[{"media_type": "application/pdf", "data": "BBB", "file_name": "a.pdf"}],
         )
     )
@@ -94,7 +98,7 @@ def test_strip_historical_media_keeps_recent_user_attachments() -> None:
         LLMMessage(
             role="user",
             content="new question",
-            images=[{"media_type": "image/png", "data": "CCC"}],
+            images=[{"media_type": "image/png", "data": OTHER_PNG_DATA}],
         )
     )
 
@@ -109,7 +113,7 @@ def test_strip_historical_media_keeps_recent_user_attachments() -> None:
     assert not rendered_users[0].documents
     assert "media-size recovery" not in str(builder._history[0].content)
     assert "media-size recovery" in rendered_users[0].content
-    assert builder._history[2].images and builder._history[2].images[0]["data"] == "CCC"
+    assert builder._history[2].images and builder._history[2].images[0]["data"] == OTHER_PNG_DATA
 
 
 def test_media_size_withholding_strips_before_compact() -> None:
@@ -118,14 +122,14 @@ def test_media_size_withholding_strips_before_compact() -> None:
         LLMMessage(
             role="user",
             content="old",
-            images=[{"media_type": "image/png", "data": "OLDIMG"}],
+            images=[{"media_type": "image/png", "data": PNG_DATA}],
         )
     )
     builder._history_store.append(
         LLMMessage(
             role="user",
             content="latest",
-            images=[{"media_type": "image/png", "data": "NEWIMG"}],
+            images=[{"media_type": "image/png", "data": OTHER_PNG_DATA}],
         )
     )
     state = AgentState(user_message="latest")
@@ -153,7 +157,7 @@ def test_media_size_withholding_strips_before_compact() -> None:
     assert recovered is True
     assert builder._history[0].images
     assert not builder._render_prompt_messages(AgentState(user_message=""), None)[1].images
-    assert builder._history[1].images and builder._history[1].images[0]["data"] == "NEWIMG"
+    assert builder._history[1].images and builder._history[1].images[0]["data"] == OTHER_PNG_DATA
     assert compact_calls["n"] == 0
 
 
@@ -263,7 +267,7 @@ def test_strip_historical_media_preserves_only_user_input() -> None:
         LLMMessage(
             role="user",
             content="only turn",
-            images=[{"media_type": "image/png", "data": "ONLY"}],
+            images=[{"media_type": "image/png", "data": PNG_DATA}],
         )
     )
     stats = builder.strip_historical_media(keep_recent_user_turns=1)

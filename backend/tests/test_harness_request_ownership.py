@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from types import SimpleNamespace
 
 from backend.agent.context import ContextBuilder
@@ -14,15 +15,19 @@ from backend.skills.loader import SkillLoader
 from backend.skills.manager import SkillManager
 
 
+PNG_DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+
 def _adapter(*, pdf=False, window=272_000):
     return SimpleNamespace(capabilities=ProviderCapabilities(vision=True, native_pdf=pdf, wire_api="responses" if pdf else "chat",
         context_window=window, context_window_source="declared-fixture", context_window_verified=True))
 
 
 def _attachment(store, workspace, *, kind, content=""):
+    native_data = PNG_DATA if kind == "image" else "aGVsbG8="
     ref = {"artifact_id": f"audit-{kind}", "file_name": f"audit.{kind}", "kind": kind,
-           "media_type": "image/png" if kind == "image" else "application/pdf", "size_bytes": 5}
-    store.save(artifact_id=ref["artifact_id"], content=content, native_data="aGVsbG8=",
+           "media_type": "image/png" if kind == "image" else "application/pdf", "size_bytes": len(base64.b64decode(native_data))}
+    store.save(artifact_id=ref["artifact_id"], content=content, native_data=native_data,
                metadata={"conversation_id": "audit", "workspace_root": str(workspace), "attachment": ref})
     return ref
 
