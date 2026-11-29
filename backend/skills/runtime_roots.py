@@ -104,7 +104,7 @@ class RuntimeSkillRoots:
         return True
 
     def _on_watch_event(self, invalidated_paths: Iterable[Path] = ()) -> None:
-        if self._closed:
+        if self._closed or not self._all_watched_roots():
             return
         self._rebuild_observer(invalidated_paths=invalidated_paths)
         self._changed()
@@ -229,6 +229,11 @@ class RuntimeSkillRoots:
         removed_covered = self._owner_covered_parents.pop(owner_id, None) is not None
         if removed_roots or removed_covered:
             self._rebuild_observer()
+            if not self._all_watched_roots():
+                self._dirty = False
+                if self._pending is not None and not self._pending.done():
+                    self._pending.cancel()
+                self._pending = None
 
     def notify_watched_path_changed(
         self,

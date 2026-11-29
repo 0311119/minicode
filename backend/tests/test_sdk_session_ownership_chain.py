@@ -2888,6 +2888,12 @@ def test_app_server_skills_extra_roots_contract_and_discovery(
     from backend.app_server.protocol import INVALID_PARAMS
     from backend.app_server.service import AppServerService
     from backend.conversations.repository import ConversationRepository
+    from backend.skills.runtime_roots import RuntimeSkillRoots
+
+    # This contract counts notifications from extraRoots/set. Native watchers
+    # can also report the fixture's earlier file creation asynchronously;
+    # their real filesystem notification chain is covered in test_runtime_skill_roots.
+    monkeypatch.setattr(RuntimeSkillRoots, "_rebuild_observer", lambda self, **kwargs: None)
 
     state_dir = tmp_path / "state"
     home_dir = tmp_path / "home"

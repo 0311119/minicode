@@ -436,6 +436,10 @@ async def test_project_skill_roots_watch_invalidates_catalog_through_real_filesy
         assert session_a.snapshot(nested_a).get_meta("r17-created") is None
 
         # Clear watched roots -> further edits in that directory do not leak notifications.
+        # One filesystem operation may produce several native watch batches.
+        # Consume preceding delete notifications before measuring edits after clear.
+        while not notices.empty():
+            notices.get_nowait()
         rev_before_clear = roots.revision
         roots.clear_watched_roots("session:a")
         minicode_skill = nested_a / ".minicode" / "skills" / "after-clear" / "SKILL.md"
@@ -598,3 +602,51 @@ async def test_existing_extra_root_rename_away_recreation_and_subsequent_edit_ke
     finally:
         await roots.aclose()
     assert not roots._observer.is_alive()
+
+
+@pytest.mark.asyncio
+async def test_clearing_last_project_root_retires_queued_native_notification(tmp_path, monkeypatch):
+    changed = AsyncMock()
+    roots = RuntimeSkillRoots(changed)
+    monkeypatch.setattr(roots, "_rebuild_observer", lambda **kwargs: None)
+    try:
+        roots.set_watched_roots("owner", [tmp_path / ".agents/skills"])
+        # A native observer has already posted onto the event loop when the
+        # owner leaves its workspace. The queued callback must see retirement.
+        asyncio.get_running_loop().call_soon(roots._on_watch_event)
+        roots.clear_watched_roots("owner")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        changed.assert_not_awaited()
+        assert roots.revision == 0 and roots._pending is None
+    finally:
+        await roots.aclose()
+
+
+@pytest.mark.asyncio
+async def test_clearing_last_project_root_cancels_pending_batch_but_keeps_other_owners(tmp_path, monkeypatch):
+    waits, release, _ = _controlled_cooldown(monkeypatch)
+    changed = AsyncMock()
+    roots = RuntimeSkillRoots(changed)
+    monkeypatch.setattr(roots, "_rebuild_observer", lambda **kwargs: None)
+    try:
+        roots.set_watched_roots("owner", [tmp_path / ".agents/skills"])
+        roots._changed()
+        await roots._pending
+        assert changed.await_count == 1
+        roots._changed()
+        await asyncio.wait_for(waits.get(), 1)
+        pending = roots._pending
+        roots.clear_watched_roots("owner")
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        assert roots._pending is None and not roots._dirty
+        release.set()
+        roots.set_watched_roots("remaining", [tmp_path / "other/.agents/skills"])
+        roots.set_watched_roots("owner", [tmp_path / ".agents/skills"])
+        roots.clear_watched_roots("owner")
+        roots._on_watch_event()
+        await roots._pending
+        assert changed.await_count == 2
+    finally:
+        await roots.aclose()
