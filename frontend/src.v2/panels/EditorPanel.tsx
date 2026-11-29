@@ -7,7 +7,7 @@ import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
 import type { CodeSelectionRange, EditorOpenRequest, EditorTab } from "../stores/types";
-import { editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, loadEditorViewState, persistEditorViewState, programmaticScrollBehavior, restoreWorkspaceEditorDrafts, mergeRestoredEditorTabs } from "../stores/shared-helpers";
+import { editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, loadEditorViewState, persistEditorViewState, programmaticScrollBehavior, restoreWorkspaceEditorDrafts, mergeRestoredEditorTabs, registerTrackedEditModelRenameListener, normalizeEditorPath } from "../stores/shared-helpers";
 import { workspaceRawResourceUrlWithToken } from "../protocol/api";
 import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner, workspaceViewRoot, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
@@ -603,6 +603,11 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const historyForwardShortcut = formatShortcutForDisplay(historyShortcuts.forward);
   const navigating = useRef(false);
   const [, refreshNavigation] = useState(0);
+  useEffect(() => registerTrackedEditModelRenameListener(({ workspaceRoot, oldPath, newPath }) => {
+    if (!workspaceRootsEqual(workspaceRoot, workingDirectory)) return;
+    navigation.renamePath(oldPath, newPath, workspaceRoot);
+    refreshNavigation((version) => version + 1);
+  }), [navigation, workingDirectory]);
   const [symbolMode, setSymbolMode] = useState<"file" | "project" | null>(null);
   const [predictionReady, setPredictionReady] = useState(false);
   useEffect(() => { setSymbolMode(null); }, [workingDirectory, activeTabPath]);
@@ -1460,6 +1465,18 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     let releaseSurface = registerWorkspaceEditorSurface(mountedWorkspace, modelPath, mountedEditor);
     let modelResource = mountedEditor.getModel()?.uri.path;
     let restoringReading = false;
+    const releaseModelRenameListener = registerTrackedEditModelRenameListener(({ workspaceRoot, oldPath, newPath }) => {
+      if (!workspaceRootsEqual(workspaceRoot, mountedWorkspace)) return;
+      const source = normalizeEditorPath(oldPath, mountedWorkspace);
+      const path = normalizeEditorPath(modelPath, mountedWorkspace);
+      const sourceKey = editorPathComparisonKey(source, mountedWorkspace);
+      const pathKey = editorPathComparisonKey(path, mountedWorkspace);
+      if (pathKey === sourceKey || pathKey.startsWith(`${sourceKey}/`)) {
+        // The layout status refresh can precede the wrapper's model switch.
+        // Its cursor still belongs to this renamed buffer during that interval.
+        modelPath = `${normalizeEditorPath(newPath, mountedWorkspace)}${path.slice(source.length)}`;
+      }
+    });
     const persistReadingPosition = () => {
       if (restoringReading || mountedEditor.getModel()?.uri.path !== modelResource) return;
       const reading = mountedEditor.saveViewState?.();
@@ -1495,6 +1512,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       cancelInlinePrediction({ getModel: () => activePredictionModel });
     });
     editor.onDidDispose(() => {
+      releaseModelRenameListener();
       activePredictionModelDispose?.dispose();
       cancelInlinePrediction({ getModel: () => activePredictionModel });
       releaseSurface();

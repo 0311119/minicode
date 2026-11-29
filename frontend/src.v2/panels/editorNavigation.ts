@@ -1,3 +1,5 @@
+import { editorPathComparisonKey, normalizeEditorPath } from "../stores/shared-helpers";
+
 export interface EditorLocation { path: string; line: number; column: number }
 
 // Workbench history keys differ from the editor's native word-navigation keys.
@@ -21,5 +23,17 @@ export class EditorNavigation {
     if (next < 0 || next >= this.entries.length) return null;
     this.index = next;
     return this.entries[next];
+  }
+  renamePath(oldPath: string, newPath: string, workspaceRoot: string) {
+    const source = normalizeEditorPath(oldPath, workspaceRoot);
+    const destination = normalizeEditorPath(newPath, workspaceRoot);
+    const sourceKey = editorPathComparisonKey(source, workspaceRoot);
+    this.entries = this.entries.map(location => {
+      const path = normalizeEditorPath(location.path, workspaceRoot);
+      const key = editorPathComparisonKey(path, workspaceRoot);
+      return key === sourceKey || key.startsWith(`${sourceKey}/`)
+        ? { ...location, path: `${destination}${path.slice(source.length)}` }
+        : location;
+    });
   }
 }
