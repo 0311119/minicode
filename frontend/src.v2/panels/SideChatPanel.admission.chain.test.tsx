@@ -13,7 +13,7 @@ import { UserMessageCell } from "../chat/cells/UserMessageCell";
 import { currentSettingsHost } from "../protocol/settings-host";
 import { handleCommandResultEvent } from "../chat/commandResultEvents";
 import { handleRuntimeEvent } from "../chat/runtimeEvents";
-import { applyUserMessageQueueUpdate } from "../chat/sessionEvents";
+import { applyUserMessageQueueUpdate, handleSessionEvent } from "../chat/sessionEvents";
 import type { ClientCommand, CommandResultEvent, ServerEvent, UserMessageCommand } from "../protocol/events";
 import type { CodeSelectionContext, ComposerAttachment, MessageContextRef } from "../stores/types";
 
@@ -93,6 +93,67 @@ afterEach(async () => {
   registerWebSocketSender(null); resetPendingUserMessagesForTests();
   await flushComposerDrafts(); await resetComposerDraftStorageForTests(true);
   vi.restoreAllMocks(); vi.unstubAllGlobals();
+});
+
+it.each(["plan", "build"] as const)("keeps server-inherited %s for a new side owner missing from the main-only inventory", async mode => {
+  const creates: ClientCommand[] = [];
+  const buffers = { textStreamBuffer: { destroy: vi.fn(), flush: vi.fn(), push: vi.fn() },
+    thinkingStreamBuffer: { destroy: vi.fn(), flush: vi.fn(), push: vi.fn() } } as never;
+  useAppStore.setState({ agentMode: mode, permissionMode: "confirm", sideChatPendingContext: selection,
+    conversations: [{ id: "main", title: "Main", workspaceRoot: root, agentMode: mode }],
+    conversationInventoryInstanceId: null, conversationInventoryRevision: 0 });
+  registerWebSocketSender(command => {
+    if (command.type === "conversation.create") {
+      creates.push(command);
+      queueMicrotask(() => {
+        handleSessionEvent({ type: "conversation.list", active_conversation_id: "main",
+          inventory_instance_id: `side-mode-${mode}`, inventory_revision: 1,
+          conversations: [{ id: "main", title: "Main", workspace_root: root, execution_cwd: root,
+            agent_mode: mode, permission_mode: "confirm", revision: 1 }] } as ServerEvent, buffers);
+        handleCommandResultEvent({ type: "command.result", command: "conversation.create",
+          client_command_id: command.client_command_id, level: "success", message: "Conversation created.",
+          data: { conversation_id: command.conversation_id, conversation_type: "side_chat",
+            workspace_root: root, execution_cwd: root, source_conversation_id: "main", parent_conversation_id: "main",
+            parent_message_index: null, side_chat_transcript: [], revision: 1, created: true, activated: false } });
+      });
+    }
+    return true;
+  });
+  render(<SideChatPanel />);
+  await waitFor(() => expect(creates).toHaveLength(1));
+  const sideId = creates[0].conversation_id!;
+  expect(creates[0]).toMatchObject({ conversation_type: "side_chat", source_conversation_id: "main",
+    workspace_root: root, permission_mode: "confirm", activate: false });
+  expect(creates[0]).not.toHaveProperty("agent_mode");
+  act(() => useAppStore.getState().setSideChatDraft(sideId, "first side input"));
+  await waitFor(() => expect((screen.getByRole("button", { name: "发送", exact: true }) as HTMLButtonElement).disabled).toBe(false));
+  expect(useAppStore.getState().conversationWorkbenchStates[sideId]).toBeUndefined();
+  expect(useAppStore.getState().conversations.some(item => item.id === sideId)).toBe(false);
+  submit();
+  await waitFor(() => expect(wire.commands).toHaveLength(1));
+  const first = wire.commands[0];
+  expect(first).toMatchObject({ conversation_id: sideId, workspace_root: root, content: expect.stringContaining("first side input") });
+  expect(first).not.toHaveProperty("agent_mode");
+  await act(async () => {
+    handleCommandResultEvent(result(first, { conversation_id: sideId, admitted: true }));
+    handleRuntimeEvent({ type: "agent.run.started", role: "main", run_id: "side-mode-running", conversation_id: sideId,
+      message_id: first.assistant_message_id, turn_id: "side-mode-running" } as ServerEvent);
+  });
+  expect(useAppStore.getState().sideChats[sideId].isStreaming).toBe(true);
+  const changedParentMode = mode === "plan" ? "build" : "plan";
+  act(() => {
+    useAppStore.setState({ agentMode: changedParentMode,
+      conversations: [{ id: "main", title: "Main", workspaceRoot: root, agentMode: changedParentMode }] });
+    useAppStore.getState().setSideChatDraft(sideId, "second side input");
+  });
+  await waitFor(() => expect((screen.getByRole("button", { name: "将消息加入队列", exact: true }) as HTMLButtonElement).disabled).toBe(false));
+  submit();
+  await waitFor(() => expect(wire.commands).toHaveLength(2));
+  expect(wire.commands[1]).toMatchObject({ conversation_id: sideId, workspace_root: root, queue_if_busy: true, streaming_behavior: "follow_up" });
+  expect(wire.commands[1]).not.toHaveProperty("agent_mode");
+  await act(async () => handleCommandResultEvent(result(wire.commands[1], { conversation_id: sideId, admitted: false, queued: true })));
+  expect(useAppStore.getState()).toMatchObject({ conversationId: "main", agentMode: changedParentMode, permissionMode: "confirm", draft: "untouched main draft" });
+  expect(useAppStore.getState().sideChats[sideId]).toMatchObject({ workspaceRoot: root, parentConversationId: "main", draft: "" });
 });
 
 it("consumes a late accepted side input after unmount while preserving every newer authored field", async () => {

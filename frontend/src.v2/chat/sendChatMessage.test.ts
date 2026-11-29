@@ -414,6 +414,44 @@ describe("sendChatMessage attachment feedback", () => {
     expect(sent[0]).not.toHaveProperty("active_tab_path");
   });
 
+  it.each(["plan", "build"] as const)("sends a known side owner's own %s independently of the foreground mode", mode => {
+    useAppStore.setState({ agentMode: mode === "plan" ? "build" : "plan", permissionMode: "confirm",
+      conversations: [{ id: "conv-test", title: "Main" }, { id: "mode-side", title: "Side", workspaceRoot: "C:/side", agentMode: mode }],
+      conversationWorkbenchStates: {}, sideChats: { "mode-side": { id: "mode-side", draft: "", workspaceRoot: "C:/side", messages: [], isStreaming: false } } });
+    expect(sendChatMessage({ displayContent: "owned side mode", conversationId: "mode-side" })).toBe(true);
+    expect(sent[0]).toMatchObject({ conversation_id: "mode-side", agent_mode: mode });
+    expect(useAppStore.getState().agentMode).toBe(mode === "plan" ? "build" : "plan");
+  });
+
+  it("sends an explicit caller mode for a side missing from mode projections", () => {
+    useAppStore.setState({ agentMode: "plan", permissionMode: "confirm", conversationWorkbenchStates: {},
+      conversations: [{ id: "conv-test", title: "Main", agentMode: "plan" }],
+      sideChats: { "mode-side": { id: "mode-side", draft: "", workspaceRoot: "C:/side", messages: [], isStreaming: false } } });
+    expect(sendChatMessage({ displayContent: "explicit side review", conversationId: "mode-side", agentMode: "review" })).toBe(true);
+    expect(sent[0]).toMatchObject({ conversation_id: "mode-side", agent_mode: "review" });
+    expect(useAppStore.getState().agentMode).toBe("plan");
+  });
+
+  it.each(["queue", "steer"] as const)("keeps an unprojected side mode omitted for %s while another owner is Plan", behavior => {
+    useAppStore.setState({ agentMode: "plan", permissionMode: "confirm", conversationWorkbenchStates: {},
+      conversations: [{ id: "conv-test", title: "Main", agentMode: "plan" }, { id: "other-side", title: "Other", agentMode: "build" }],
+      sideChats: { "mode-side": { id: "mode-side", draft: "", workspaceRoot: "C:/side", isStreaming: true,
+        messages: [{ id: "running-mode-side", role: "assistant", content: "running", isStreaming: true, timestamp: 1, artifacts: [] }] } } });
+    expect(sendChatMessage({ displayContent: "owned follow up", conversationId: "mode-side", allowWhileStreaming: true,
+      busyBehavior: behavior, ...(behavior === "steer" ? { expectedTurnId: "owned-side-turn" } : {}) })).toBe(true);
+    expect(sent[0]).toMatchObject({ conversation_id: "mode-side", queue_if_busy: true,
+      streaming_behavior: behavior === "steer" ? "steer" : "follow_up" });
+    expect(sent[0]).not.toHaveProperty("agent_mode");
+    if (behavior === "steer") expect(sent[0]).toHaveProperty("expected_turn_id", "owned-side-turn");
+  });
+
+  it.each(["plan", "build"] as const)("retains the foreground %s mode on ordinary main-chat sends", mode => {
+    useAppStore.setState({ agentMode: mode, conversationWorkbenchStates: {},
+      conversations: [{ id: "conv-test", title: "Main", agentMode: mode === "plan" ? "build" : "plan" }] });
+    expect(sendChatMessage({ displayContent: "foreground owns its selected mode" })).toBe(true);
+    expect(sent[0]).toMatchObject({ conversation_id: "conv-test", agent_mode: mode });
+  });
+
   it("keeps uploaded file refs on the local user message", () => {
     const ok = sendChatMessage({
       displayContent: "please inspect this",

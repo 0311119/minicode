@@ -508,8 +508,10 @@ const dispatchChatMessage = ({
   const targetPermissionMode = !targetConversationId
     ? state.permissionMode
     : undefined;
+  // Newly created side chats can be absent from the main-only inventory.
+  // Without an owned mode projection, let the server use its durable mode.
   const targetAgentMode = agentMode ?? (isMainConversation ? state.agentMode
-    : state.conversationWorkbenchStates[targetConversationId]?.agentMode ?? targetConversation?.agentMode ?? "build");
+    : state.conversationWorkbenchStates[targetConversationId]?.agentMode ?? targetConversation?.agentMode);
 
   const assistantMessageId = requestedAssistantMessageId
     || (skipLocalAppend && !awaitAdmission ? "" : uniqueMessageId("a"));
@@ -536,7 +538,7 @@ const dispatchChatMessage = ({
     ...(targetPrimaryFile ? { primary_file: targetPrimaryFile } : {}),
     ...(isMainConversation && targetWorkspaceRoot && state.activeTabPath ? { active_tab_path: state.activeTabPath } : {}),
     ...(targetPermissionMode ? { permission_mode: toBackendPermissionMode(targetPermissionMode) } : {}),
-    ...(codeReview ? { code_review: codeReview } : { agent_mode: targetAgentMode }),
+    ...(codeReview ? { code_review: codeReview } : targetAgentMode ? { agent_mode: targetAgentMode } : {}),
     ...(targetConversationId ? { conversation_id: targetConversationId } : {}),
     ...(transportAttachments.length > 0 ? { attachments: transportAttachments } : {}),
     ...(untrustedAppMessage !== undefined ? { untrusted_app_message: untrustedAppMessage } : {}),
