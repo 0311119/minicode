@@ -1807,7 +1807,7 @@ describe("MarkdownRenderer", () => {
     expect(screen.queryByRole("dialog", { name: "图片预览" })).toBeNull();
   });
 
-  it("replaces failed approved remote images with a non-clickable placeholder instead of opening preview or browser", () => {
+  it("retains the original source link and native photo placeholder when an approved remote image fails", () => {
     useAppStore.setState({ conversationId: "conv-failed-image", remoteImagePolicy: "allow" });
     const requests: string[] = [];
     const unsubscribe = subscribeBrowserRequests((request) => requests.push(request.url));
@@ -1817,8 +1817,13 @@ describe("MarkdownRenderer", () => {
       fireEvent.error(screen.getByRole("img", { name: "broken" }));
 
       expect(screen.queryByRole("button", { name: "在预览中打开 broken" })).toBeNull();
-      expect(screen.getByRole("img", { name: "broken" }).textContent).toBe("broken");
+      const source = screen.getByRole("link", { name: "broken" });
+      expect(source.getAttribute("href")).toBe("https://assets.example/broken.png");
+      expect(source.querySelector("svg")?.getAttribute("data-source-icon")).toBe("photo-light-28");
+      expect(source.textContent?.trim()).toBe("");
       expect(requests).toEqual([]);
+      fireEvent.click(source);
+      expect(requests).toEqual(["https://assets.example/broken.png"]);
     } finally {
       unsubscribe();
     }

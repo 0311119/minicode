@@ -82,6 +82,11 @@ const artwork = {
     "viewBox": "0 0 20 20",
     "body": "<path d=\"M14.5292 7.86274C14.7889 7.60304 15.211 7.60304 15.4707 7.86274C15.7304 8.12244 15.7304 8.54445 15.4707 8.80415L10.7646 13.5092C10.3422 13.9314 9.65767 13.9314 9.2353 13.5092L4.52925 8.80415C4.26955 8.54445 4.26955 8.12244 4.52925 7.86274C4.78895 7.60304 5.21095 7.60304 5.47065 7.86274L9.99995 12.392L14.5292 7.86274Z\" fill=\"currentColor\"/>"
   },
+  // NzWk.ei → UxN3.bF CompactSource → lCMb.A (desktop details).
+  "chevron-right-compact-20": {
+    "viewBox": "0 0 20 20",
+    "body": "<path d=\"M7.52925 3.7793C7.75652 3.55203 8.10803 3.52383 8.36616 3.69434L8.47065 3.7793L14.2207 9.5293C14.4804 9.789 14.4804 10.211 14.2207 10.4707L8.47065 16.2207C8.21095 16.4804 7.78895 16.4804 7.52925 16.2207C7.26955 15.961 7.26955 15.539 7.52925 15.2793L12.8085 10L7.52925 4.7207L7.44429 4.61621C7.27378 4.35808 7.30198 4.00657 7.52925 3.7793Z\" fill=\"currentColor\"/>"
+  },
   "chevron-right-md-light-16": {
     "viewBox": "0 0 16 16",
     "body": "<path d=\"M5.96236 11.6289C5.75734 11.8339 5.75734 12.166 5.96236 12.3711C6.16739 12.5761 6.49953 12.5761 6.70455 12.3711L10.4692 8.60641C10.8039 8.27129 10.8039 7.72863 10.4692 7.39351L6.70455 3.62887C6.49952 3.42384 6.16739 3.42384 5.96236 3.62887C5.75734 3.83389 5.75734 4.16603 5.96236 4.37105L9.59127 7.99996L5.96236 11.6289Z\" fill=\"currentColor\"/>"
@@ -273,6 +278,7 @@ export const Check = sourceIcon(["checkmark-lg-light-16", "checkmark-lg-light-20
 export const ChevronDown = sourceIcon(["chevron-down-md-light-16", "chevron-down-md-light-20"], false, false);
 export const ChevronUp = sourceIcon(["chevron-down-md-light-16", "chevron-down-md-light-20"], false, true);
 export const ChevronRight = sourceIcon(["chevron-right-md-light-16"], false, false);
+export const ChevronRightCompact = sourceIcon(["chevron-right-compact-20"], false, false);
 export const ChevronLeft = sourceIcon(["chevron-right-md-light-16"], true, false);
 export const Clock3 = sourceIcon(["clock-arrow-rotate-counterclockwise-light-20"], false, false);
 export const FileDiff = sourceIcon(["square-plus-minus-light-16"], false, false);

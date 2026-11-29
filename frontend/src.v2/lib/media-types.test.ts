@@ -29,4 +29,12 @@ describe("workspace media classification", () => {
     expect(isImagePath("assets/plot%23version#2.webp")).toBe(true);
     expect(mediaTypeForPath("https://example.test/image.png#report.pdf")).toBe("image/png");
   });
+
+  it("classifies local audio MIME without widening the image/PDF preview helpers", () => {
+    expect(mediaTypeForPath("/workspace/sample.WAV")).toBe("audio/wave");
+    expect(mediaTypeForPath("C:\\workspace\\sample#take2.mp3")).toBe("audio/mpeg");
+    expect(mediaTypeForPath("/workspace/audio%20take.m4a")).toBe("audio/mp4");
+    expect(isImagePath("/workspace/sample.wav")).toBe(false);
+    expect(isPreviewableMediaPath("/workspace/sample.wav")).toBe(false);
+  });
 });

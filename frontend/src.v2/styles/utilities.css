@@ -326,8 +326,8 @@ pre[data-code-highlight="markdown"] .hljs-link { text-decoration: underline; }
 .md-details-summary::marker { display: none; }
 .md-details-summary::-webkit-details-marker { display: none; }
 .md-details-chevron {
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   flex-shrink: 0;
   transition: transform 150ms cubic-bezier(.4, 0, .2, 1);
 }

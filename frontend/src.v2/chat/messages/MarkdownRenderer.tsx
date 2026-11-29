@@ -24,6 +24,7 @@ import {
 import { getCodeBlockStyle, useMarkdownCodeBlockWordWrap, codeBlockLanguageLabel } from "./code-block-presentation";
 import { promptFileReference, type PromptPathReference } from "./prompt-file-reference";
 import { CodeBlockContent } from "./CodeBlockContent";
+import { MarkdownAudio } from "./MarkdownAudio";
 import CodeThemeHighlighter from "./CodeThemeHighlighter";
 import { useMeasuredMarkdownBlock } from "./useMeasuredMarkdownBlock";
 import rehypeKatex from "rehype-katex";
@@ -34,6 +35,7 @@ import remarkDirective from "remark-directive";
 import "katex/dist/katex.min.css";
 import "../cells/cells.css";
 import { fileIcon } from "../../lib/file-icons";
+import { mediaTypeForPath } from "../../lib/media-types";
 import { userAttachmentFileIcon } from "../components/user-attachment-icons";
 import { createSourceIconFactory } from "../../lib/source-icon";
 import { useAppStore } from "../../stores";
@@ -56,10 +58,11 @@ import type { WorkspaceFileOwner } from "../../stores/types";
 import { isDesktop, openPath, revealPath } from "../../desktop/runtime";
 import { useContextMenu } from "../../components/useContextMenu";
 import { ContextMenu } from "../../components/ContextMenu";
-import { ChevronRight, MoreHorizontal } from "../../lib/codex-source-icons";
+import { ChevronRightCompact, MoreHorizontal } from "../../lib/codex-source-icons";
 import { saveBlobFile } from "../../lib/save-blob";
 import { copyText } from "../../lib/clipboard";
-import { openPreferredFile } from "../../lib/open-preferred-target";
+import { openPreferredFile, openPreferredWebLink } from "../../lib/open-preferred-target";
+import { resolveWebLinkClickDisposition } from "../../lib/shortcut-navigation";
 import { useI18n } from "../../i18n";
 import { copyContent } from "../../lib/clipboard";
 import { readMarkdownClipboard } from "../../lib/markdown-clipboard";
@@ -110,6 +113,7 @@ interface Props {
   knownFilePaths?: string[];
   openFileLinksInSidePanel?: boolean;
   allowWideBlocks?: boolean;
+  allowPlayableMedia?: boolean;
   allowBracketMath?: boolean;
   serializedParagraphs?: boolean;
   direction?: "auto" | "ltr" | "rtl";
@@ -578,6 +582,9 @@ const isLocalImageUrl = (url: string): boolean => (
 
 const isInlineImageDataUrl = (url: string): boolean =>
   /^data:image\/(?:png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=\s]+$/i.test(url.trim());
+
+const isInlineAudioDataUrl = (url: string): boolean =>
+  /^data:audio\/[a-z0-9.+-]+;base64,[a-z0-9+/=\s]+$/i.test(url.trim());
 
 const isSafeSvgReference = (value: string): boolean => {
   const trimmed = value.trim();
@@ -2463,7 +2470,7 @@ const absoluteReferencePath = (path: string, workspaceRoot: string, conversation
   workspaceFileAbsolutePath(fileOwner ? { ...fileOwner, browserRoot: workspaceRoot }
     : fileWorkspaceOwner(useAppStore.getState(), conversationId ?? null, workspaceRoot), path);
 
-type MessageResourceScope = { workspaceRoot?: string; documentDirectory?: string; conversationId?: string; turnId?: string; sourceThreadId?: string; knownFilePaths?: string[]; fileOwner?: WorkspaceFileOwner; openFileLinksInSidePanel?: boolean };
+type MessageResourceScope = { workspaceRoot?: string; documentDirectory?: string; conversationId?: string; turnId?: string; sourceThreadId?: string; knownFilePaths?: string[]; fileOwner?: WorkspaceFileOwner; openFileLinksInSidePanel?: boolean; allowPlayableMedia?: boolean };
 
 const filePreviewScope = (workspaceRoot: string, conversationId: string | undefined, fileOwner: WorkspaceFileOwner | undefined) =>
   fileOwner ? { fileOwner, pathRoot: workspaceRoot } : { workspaceRoot, conversationId };
@@ -3018,15 +3025,29 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
   }
 
   if (remoteImageFailed) {
+    const activate = (event: React.MouseEvent<HTMLAnchorElement>) => {
+      if (isDesktop()) {
+        event.preventDefault();
+        const modifiers = { ctrlKey: event.ctrlKey, metaKey: event.metaKey, altKey: event.altKey, shiftKey: event.shiftKey };
+        const disposition = resolveWebLinkClickDisposition(event);
+        if (disposition) void openPreferredWebLink(remoteSrc, conversationId, modifiers, { disposition });
+        else void openPreferredWebLink(remoteSrc, conversationId, modifiers);
+      } else if (openWebTarget(remoteSrc)) event.preventDefault();
+    };
     return (
-      <span
-        role="img"
-        aria-label={alt}
-        className="my-2 inline-flex max-w-full items-center rounded-[var(--radius-sm,6px)] border border-[var(--border-subtle)] bg-[var(--surface-soft)] px-3 py-2 text-[var(--text-sm)] text-[var(--text-muted)]"
-        title={t("图片加载失败")}
+      <a
+        href={remoteSrc}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={alt || t("图片加载失败")}
+        className="md-failed-image-placeholder"
+        data-remote-image-failed={remoteSrc}
+        title={props.title || t("图片加载失败")}
+        onClick={activate}
+        onAuxClick={event => { if (event.button === 1) activate(event); }}
       >
-        {alt || t("图片加载失败")}
-      </span>
+        <UnverifiedImageIcon size={28} aria-hidden="false" />
+      </a>
     );
   }
 
@@ -3103,6 +3124,24 @@ const MarkdownImage = ({ workspaceRoot, documentDirectory, conversationId, turnI
       {image}
     </button>
   ) : image;
+};
+
+const MarkdownMedia = ({ allowPlayableMedia = true, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & MessageResourceScope) => {
+  const { t } = useI18n();
+  const fallbackOwner = useAppStore(s => s.conversationId || s.activeConversationDraftId || "");
+  const isConnected = useAppStore(s => s.isConnected);
+  const rawSrc = typeof props.src === "string" ? props.src : "";
+  // SqqO.sJ classifies playable MIME only for data media or absolute paths.
+  // In particular, an ordinary HTTPS .mp3 remains in the image/consent path.
+  const dataAudio = isInlineAudioDataUrl(rawSrc);
+  const absolutePath = windowsAbsolutePathPattern.test(rawSrc) || (rawSrc.startsWith("/") && !rawSrc.startsWith("//"));
+  if (!dataAudio && !(absolutePath && mediaTypeForPath(rawSrc).startsWith("audio/"))) return <MarkdownImage {...props} />;
+  const local = dataAudio ? null : localImageWithinWorkspace(rawSrc, props.workspaceRoot, props.conversationId, props.fileOwner, props.documentDirectory);
+  const src = allowPlayableMedia ? dataAudio ? rawSrc : local?.src : undefined;
+  const owner = props.conversationId ?? props.fileOwner?.conversationId ?? fallbackOwner;
+  const key = JSON.stringify([owner, props.workspaceRoot, props.turnId, props.sourceThreadId, props.fileOwner, getWebSocket()?.sessionId, isConnected, src || rawSrc]);
+  return <MarkdownAudio key={key} sourcePath={rawSrc} src={src || undefined}
+    label={props.alt || t("音频")} title={props.title} />;
 };
 
 const MarkdownResourceContext = createContext<MessageResourceScope>({});
@@ -3319,7 +3358,7 @@ const MarkdownDetails = ({ node: _node, children, open, "data-md-summary": summa
   const owner = JSON.stringify([resources.conversationId, resources.sourceThreadId, resources.turnId]);
   return <details {...props} key={owner} open={open} className="md-details">
     <summary className="md-details-summary">
-      <ChevronRight size={16} className="md-details-chevron" aria-hidden="false" />{summary}
+      <ChevronRightCompact size={14} className="md-details-chevron" aria-hidden="false" />{summary}
     </summary>
     <div className="md-details-content">{children}</div>
   </details>;
@@ -3501,7 +3540,7 @@ const markdownComponents: MarkdownComponents = {
   h6: heading(6),
   img: ({ node: _node, ...props }: MarkdownElementProps<React.ImgHTMLAttributes<HTMLImageElement>>) => {
     const resourceScope = useContext(MarkdownResourceContext);
-    return <MarkdownImage {...props} {...resourceScope} />;
+    return <MarkdownMedia {...props} {...resourceScope} />;
   },
   div: ({ node: _node, "data-minicode-visualization": id, ...props }: MarkdownElementProps<React.HTMLAttributes<HTMLDivElement>> & { "data-minicode-visualization"?: string }) =>
     id ? <OrdinaryVisualizationElement id={id} /> : <div {...props} />,
@@ -3576,6 +3615,7 @@ const rehypePlugins: MarkdownRehypePlugins = [
 
 const markdownUrlTransform = (url: string, key: string, scope: MessageResourceScope) => {
   if (key === "src" && artifactIdFromReference(url)) return url;
+  if (key === "src" && isInlineAudioDataUrl(url)) return url;
   if (url.startsWith("minicode-file-ref:") || url.startsWith("minicode-local-file:") || isInlineImageDataUrl(url) || isExplicitLocalImageUrl(url)) return url;
   const fileTarget = workspaceFileTargetFromHref(url, scope.workspaceRoot, scope.documentDirectory);
   // A basename followed by :line is a file location, not a URL protocol.
@@ -3796,7 +3836,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
 });
 
 function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId,
-  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false, allowBracketMath = true, serializedParagraphs = false, direction = "auto" }: Props) {
+  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false, allowPlayableMedia = true, allowBracketMath = true, serializedParagraphs = false, direction = "auto" }: Props) {
   content = withoutCodeCommentDirectives(content);
   const resolved = useResolvedTheme();
   const rawId = useId();
@@ -3811,8 +3851,8 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   const deferredTail = useDeferredValue(view.tail);
   const tail = isStreaming && view.tail.content.length > 8192 ? deferredTail : view.tail;
   const pathsKey = JSON.stringify(knownFilePaths);
-  const resources = useMemo(() => ({ workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel,
-    knownFilePaths: pathsKey ? JSON.parse(pathsKey) : undefined }), [workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel, pathsKey]);
+  const resources = useMemo(() => ({ workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel, allowPlayableMedia,
+    knownFilePaths: pathsKey ? JSON.parse(pathsKey) : undefined }), [workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel, allowPlayableMedia, pathsKey]);
   const boundCitationIndexes = useMemo(() => new Set(
     (citations ?? []).flatMap((citation, index) => citation.source || citation.url ? [index + 1] : []),
   ), [citations]);
