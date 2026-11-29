@@ -22,6 +22,7 @@ export interface WorkspaceBufferEdit {
 }
 
 const surfaces = new Map<string, EditorTextSurface>();
+const surfaceListeners = new Set<() => void>();
 const surfaceKey = (workspace: string, path: string) => JSON.stringify([editorWorkspaceKey(workspace), editorPathComparisonKey(path, workspace)]);
 type TrackedModelState = {
   workspaceRoot: string;
@@ -71,7 +72,21 @@ registerTrackedEditModelRenameListener(({ workspaceRoot, oldPath, newPath }) => 
 export function registerWorkspaceEditorSurface(workspace: string, path: string, editor: EditorTextSurface): () => void {
   const key = surfaceKey(workspace, path);
   surfaces.set(key, editor);
-  return () => { if (surfaces.get(key) === editor) surfaces.delete(key); };
+  surfaceListeners.forEach(listener => listener());
+  return () => {
+    if (surfaces.get(key) !== editor) return;
+    surfaces.delete(key);
+    surfaceListeners.forEach(listener => listener());
+  };
+}
+
+export function getWorkspaceEditorSurface(workspace: string, path: string): EditorTextSurface | undefined {
+  return surfaces.get(surfaceKey(workspace, path));
+}
+
+export function subscribeWorkspaceEditorSurfaces(listener: () => void): () => void {
+  surfaceListeners.add(listener);
+  return () => { surfaceListeners.delete(listener); };
 }
 
 export function applyOffsetEdits(before: string, edits: WorkspaceOffsetEdit[]): string {

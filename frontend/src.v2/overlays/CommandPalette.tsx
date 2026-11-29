@@ -8,7 +8,7 @@ import { buildRuntimeSlashPaletteItems, executeRuntimeSlashCommand } from "../li
 import { buildInterruptCommand } from "../lib/interrupt-command";
 import { openSettings } from "../lib/settings-navigation";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
-import { useFocusTrap } from "../hooks/useFocusTrap";
+import { hasActiveFocusTrap, useFocusTrap } from "../hooks/useFocusTrap";
 import { openPreviewServiceManager } from "../lib/preview-server-actions";
 import { openNewBrowserTab } from "../chat/openWebInBrowser";
 import { formatShortcut, matchesShortcut } from "../lib/keyboard-shortcuts";
@@ -22,6 +22,8 @@ import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
 import type { WorkspaceFileSearchTarget } from "../stores/types";
 import { currentNewConversationOptions } from "../lib/new-conversation";
+import { setCodeMainChatVisible } from "../shell/code-main-chat";
+import { cancelEditorTextFocus, requestEditorTextFocus } from "../panels/editorTextFocus";
 import "./CommandPalette.css";
 import "./UnifiedSearchDialog.css";
 
@@ -65,13 +67,22 @@ function isImeComposing(event: ReactKeyboardEvent<HTMLElement>): boolean {
   );
 }
 
-function CommandMenuSurface({ label, close, onKeyDown, children }: {
+function CommandMenuSurface({ label, close, onKeyDown, onAfterClose, children }: {
   label: string;
   close: () => void;
   onKeyDown?: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
+  onAfterClose?: () => void;
   children: ReactNode;
 }) {
   const dialogRef = useFocusTrap(true);
+  const afterCloseRef = useRef(onAfterClose);
+  afterCloseRef.current = onAfterClose;
+  useEffect(() => () => {
+    // The trap's earlier cleanup restores its trigger first. Explicit pane
+    // navigation then completes against the newly committed shell layout.
+    const afterClose = afterCloseRef.current;
+    if (afterClose) queueMicrotask(afterClose);
+  }, []);
   return <div className="overlay-backdrop unified-search-backdrop" onClick={close}>
     <div ref={dialogRef} className="modal-content command-palette-surface unified-search-dialog" role="dialog" aria-modal="true" aria-label={label} tabIndex={-1}
       onClick={event => event.stopPropagation()} onKeyDown={event => {
@@ -121,7 +132,6 @@ const CommandPaletteActions = () => {
   const setThemeMode = useAppStore((s) => s.setThemeMode);
   const addPanel = useAppStore((s) => s.addPanel);
   const openLivePreview = useAppStore((s) => s.openLivePreview);
-  const focusPanel = useAppStore((s) => s.focusPanel);
   const togglePanelMaximized = useAppStore((s) => s.togglePanelMaximized);
   const removePanel = useAppStore((s) => s.removePanel);
   const resetPanelLayout = useAppStore((s) => s.resetPanelLayout);
@@ -142,6 +152,7 @@ const CommandPaletteActions = () => {
   const selectionSourceRef = useRef<"keyboard" | "reset" | "pointer">("reset");
   const keyboardNavigatingRef = useRef(false);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
+  const paneFocusRef = useRef<{ kind: "chat" | "editor"; slotId: string; scope: string } | null>(null);
   const bodySearch = useConversationSearch({ query, enabled: commandPaletteOpen && globalSearchEnabled });
   // Closing the palette never dismisses a pending approval; the approval lives
   // in the composer. Esc and outside clicks must return to it.
@@ -151,6 +162,7 @@ const CommandPaletteActions = () => {
 
   useEffect(() => {
     if (commandPaletteOpen) {
+      paneFocusRef.current = null;
       selectionSourceRef.current = "reset";
       keyboardNavigatingRef.current = false;
       lastPointerRef.current = null;
@@ -161,6 +173,46 @@ const CommandPaletteActions = () => {
   }, [commandPaletteOpen]);
 
   const focusedPane = panelSlots.find((slot) => slot.focused) ?? panelSlots[0];
+  const requestPaneFocus = (kind: "chat" | "editor") => {
+    let state = useAppStore.getState();
+    let slot = state.panelSlots.find(panel => panel.kind === kind);
+    if (!slot && kind === "editor") {
+      state.addPanel({ id: `editor-${Date.now()}`, kind: "editor", label: "Editor" });
+      state = useAppStore.getState();
+      slot = state.panelSlots.find(panel => panel.kind === kind);
+    }
+    if (!slot) return;
+    paneFocusRef.current = { kind, slotId: slot.id, scope: fileWorkspaceScope(state) };
+    state.focusPanel(slot.id);
+  };
+  const completePaneFocus = () => {
+    const request = paneFocusRef.current;
+    paneFocusRef.current = null;
+    if (!request) return;
+    const state = useAppStore.getState();
+    if (state.commandPaletteOpen || state.pendingConversationSwitchId || hasActiveFocusTrap() || fileWorkspaceScope(state) !== request.scope
+      || !state.panelSlots.some(slot => slot.id === request.slotId && slot.kind === request.kind)) return;
+    if (request.kind === "editor") {
+      if (state.appMode !== "code") return;
+      state.focusPanel(request.slotId);
+      requestEditorTextFocus(request.slotId);
+      return;
+    }
+    cancelEditorTextFocus();
+    if (state.appMode === "code") {
+      // Use the existing return-to-main-chat layout path when a tool pane or
+      // the single-page editor has hidden the primary composer.
+      if (state.rightPanelOpen) state.setRightPanelOpen(false);
+      setCodeMainChatVisible(true);
+    } else state.focusPanel(request.slotId);
+    requestAnimationFrame(() => {
+      const current = useAppStore.getState();
+      if (!current.commandPaletteOpen && !current.pendingConversationSwitchId && !hasActiveFocusTrap() && fileWorkspaceScope(current) === request.scope
+        && current.panelSlots.some(slot => slot.id === request.slotId && slot.focused)) {
+        window.dispatchEvent(new Event("composer:focus"));
+      }
+    });
+  };
   const runRuntimeSlashCommand = async (commandLine: string) => {
     await executeRuntimeSlashCommand(commandLine, {
       getState: useAppStore.getState,
@@ -388,10 +440,7 @@ const CommandPaletteActions = () => {
       label: tr("聚焦对话"),
       hint: tr("工作区"),
       group: "工作区",
-      run: () => {
-        const slot = useAppStore.getState().panelSlots.find((p) => p.kind === "chat");
-        if (slot) focusPanel(slot.id);
-      },
+      run: () => requestPaneFocus("chat"),
     },
     {
       id: "pane.focus.editor",
@@ -399,11 +448,7 @@ const CommandPaletteActions = () => {
       label: tr("聚焦编辑器"),
       hint: tr("工作区"),
       group: "工作区",
-      run: () => {
-        const slot = useAppStore.getState().panelSlots.find((p) => p.kind === "editor");
-        if (slot) focusPanel(slot.id);
-        else addPanel({ id: `editor-${Date.now()}`, kind: "editor", label: "Editor" });
-      },
+      run: () => requestPaneFocus("editor"),
     },
     {
       id: "pane.maximize",
@@ -569,7 +614,7 @@ const CommandPaletteActions = () => {
   };
 
   return (
-    <CommandMenuSurface label={tr("命令面板")} close={closePaletteIfIdle} onKeyDown={handleSurfaceKeyDown}>
+    <CommandMenuSurface label={tr("命令面板")} close={closePaletteIfIdle} onKeyDown={handleSurfaceKeyDown} onAfterClose={completePaneFocus}>
         <input
           className="command-palette-input"
           role="combobox"
