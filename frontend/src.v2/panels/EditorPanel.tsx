@@ -147,7 +147,10 @@ const readEditorSelectionStatus = (editor: StatusTextSurface, tabSize: number) =
 };
 
 type EditorInsertEvent = CustomEvent<{ text: string; handled?: boolean }>;
-type EditorTarget = Pick<EditorOpenRequest, "id" | "path" | "line" | "column" | "endLine" | "endColumn" | "preserveFocus">;
+type EditorTarget = Pick<EditorOpenRequest, "id" | "path" | "line" | "column" | "endLine" | "endColumn" | "preserveFocus"> & {
+  tabId?: string;
+  focusOwner?: HTMLElement;
+};
 type PendingEditorTarget = EditorTarget & {
   workspaceRoot: string;
   conversationId: string | null;
@@ -979,13 +982,19 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       || target.sessionId !== workspaceRequestOwner()?.session_id
       || !workspaceRootsEqual(target.workspaceRoot, currentState.workingDirectory)
       || !editorPathsEqual(target.path, currentState.activeTabPath, currentState.workingDirectory)
+      || (target.focusOwner && (!target.focusOwner.isConnected || document.activeElement !== target.focusOwner))
       || (currentState.activeEditorOpenRequestId !== null && currentState.activeEditorOpenRequestId !== target.id)) {
       pendingRevealRef.current = null;
       navigating.current = false;
       return false;
     }
     const tab = currentState.editorTabs.find((item) => editorPathsEqual(item.path, target.path, currentState.workingDirectory));
-    if (!tab || tab.loading || tab.error || tab.largeFile) return false;
+    if (!tab || (target.tabId && tab.id !== target.tabId)) {
+      pendingRevealRef.current = null;
+      navigating.current = false;
+      return false;
+    }
+    if (tab.loading || tab.error || tab.largeFile) return false;
     const editor = editorRef.current;
     if (!editor) return false;
     const model = editor.getModel();
@@ -1740,7 +1749,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   aria-label={basename(tab.path)}
                   aria-description={tabDirty ? tr("{v0}，未保存", { v0: tab.path }) : tab.path}
                   tabIndex={active ? 0 : -1}
-                  onClick={() => handleSetActive(tab.path)}
+                  onClick={(event) => handleSetActive(tab.path, { id: tab.id, path: tab.path, tabId: tab.id, focusOwner: event.currentTarget })}
                   onKeyDown={(event) => {
                     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
                     const nextIndex = event.key === "ArrowRight" ? (tabIndex + 1) % tabs.length
