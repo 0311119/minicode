@@ -1,8 +1,11 @@
+@import "../../node_modules/monaco-editor/esm/vs/base/browser/ui/codicons/codicon/codicon.css";
+
 .live-markdown-editor {
   min-width: 0;
   overflow: hidden;
   color: var(--text-primary);
   background: transparent;
+  container-type: inline-size;
 }
 
 .live-markdown-editor .cm-editor {
@@ -33,16 +36,169 @@
 .live-markdown-editor .cm-content ::selection { background: color-mix(in srgb, var(--text-primary) 14%, transparent) !important; }
 .live-markdown-editor .cm-cursor { border-left-color: var(--text-primary); border-left-width: 2px; }
 .live-markdown-editor .cm-activeLine { background: transparent; }
-.live-markdown-editor .cm-panels {
-  background: var(--surface-sidebar);
-  color: var(--text-secondary);
-  border-color: var(--border-subtle);
+.live-markdown-editor .cm-panels-top {
+  position: absolute;
+  inset: 0 0 auto auto;
+  max-width: 100%;
+  border: 0;
+  background: transparent;
+  z-index: 35;
   font-family: var(--font-ui);
 }
-.live-markdown-editor .cm-textfield { background: var(--surface-base); border: 1px solid var(--border-subtle); border-radius: 4px; }
-.live-markdown-editor .cm-button { background: var(--surface-raised); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: 4px; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget {
+  position: relative;
+  box-sizing: border-box;
+  width: 419px;
+  max-width: 100cqi;
+  margin-top: 4px;
+  padding: 0 4px 3px 9px;
+  color: var(--vscode-editorWidget-foreground, var(--editor-foreground));
+  background: var(--vscode-editorWidget-background, var(--editor-widget));
+  border: 1px solid var(--vscode-widget-border, var(--editor-border));
+  border-radius: var(--vscode-cornerRadius-large, 8px);
+  box-shadow: var(--vscode-shadow-lg, var(--shadow-lg));
+  font-size: 12px;
+  line-height: 19px;
+}
+.live-markdown-editor .live-md-find-part,
+.live-markdown-editor .live-md-replace-part {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 3px;
+  margin: 3px 0 0 17px;
+  height: 25px;
+}
+.live-markdown-editor .live-md-replace-part[hidden] { display: none; }
+.live-markdown-editor .live-md-find-input {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  height: 25px;
+  background: var(--vscode-input-background, var(--surface-base));
+  border: 1px solid var(--vscode-input-border, var(--editor-border));
+  border-radius: var(--vscode-cornerRadius-small, 4px);
+  box-sizing: border-box;
+}
+.live-markdown-editor .live-md-find-input:focus-within,
+.live-markdown-editor .live-md-replace-part .cm-textfield:focus {
+  outline: 1px solid var(--vscode-focusBorder, var(--accent-primary));
+  outline-offset: -1px;
+}
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .cm-textfield {
+  min-width: 0;
+  width: 100%;
+  min-height: 23px;
+  margin: 0;
+  padding: 2px 4px;
+  box-sizing: border-box;
+  color: var(--vscode-input-foreground, var(--editor-foreground));
+  font: inherit;
+  font-size: 13px;
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-replace-part > .cm-textfield {
+  flex: 1;
+  background: var(--vscode-input-background, var(--surface-base));
+  border: 1px solid var(--vscode-input-border, var(--editor-border));
+  border-radius: var(--vscode-cornerRadius-small, 4px);
+}
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-find-options,
+.live-markdown-editor .live-md-find-actions,
+.live-markdown-editor .live-md-replace-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-find-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  cursor: pointer;
+}
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-find-option input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: inherit;
+}
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-find-option:has(input:checked) {
+  color: var(--vscode-inputOption-activeForeground, var(--text-primary));
+  background: var(--vscode-inputOption-activeBackground, var(--accent-soft));
+  border-color: var(--vscode-inputOption-activeBorder, var(--accent-primary));
+}
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-find-option:focus-within,
+.live-markdown-editor .live-md-icon-button:focus-visible { outline: 1px solid var(--vscode-focusBorder, var(--accent-primary)); outline-offset: -1px; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-icon-button {
+  position: static;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 3px;
+  margin: 0 0 0 3px;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.live-markdown-editor .live-md-icon-button:hover { background: var(--vscode-toolbar-hoverBackground, var(--hover-bg)); }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-toggle-replace {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 18px;
+  height: auto;
+  margin: 0;
+  border-radius: var(--vscode-cornerRadius-small, 4px);
+}
+.live-markdown-editor .live-md-toggle-replace[hidden] { display: none; }
+.live-markdown-editor .live-md-control-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+/* Monaco 0.56 creates these codiconsLibrary glyph rules in its theme service.
+   Markdown can open before that service, so share its locked font/mappings here. */
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-arrow-up::before { content: "\eaa1"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-arrow-down::before { content: "\ea9a"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-close::before { content: "\ea76"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-chevron-right::before { content: "\eab6"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-chevron-down::before { content: "\eab4"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-case-sensitive::before { content: "\eab1"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-whole-word::before { content: "\eb7e"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-regex::before { content: "\eb38"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-selection::before { content: "\eb85"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-replace::before { content: "\eb3d"; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .codicon-replace-all::before { content: "\eb3c"; }
 .live-markdown-editor .live-md-find-results { display: inline-block; margin-inline: 4px; white-space: nowrap; }
-.live-markdown-editor .cm-search .cm-button:disabled { opacity: 0.5; cursor: default; }
+.live-markdown-editor .cm-panel.cm-search.live-md-find-widget .live-md-icon-button:disabled { color: var(--vscode-disabledForeground, var(--text-tertiary)); cursor: default; opacity: 0.5; }
+@container (max-width: 419px) {
+  .live-markdown-editor .live-md-find-results { display: none; }
+}
+@container (max-width: 300px) {
+  .live-markdown-editor .cm-panel.cm-search.live-md-find-widget button[name="select"] { display: none; }
+}
 .live-markdown-editor .live-md-heading { font-weight: 500; color: var(--text-primary); }
 .live-markdown-editor .live-md-h1 { font-size: var(--text-heading-lg, 24px); }
 .live-markdown-editor .live-md-h2 { font-size: var(--text-heading-md, 20px); }

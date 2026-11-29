@@ -31,7 +31,7 @@ function fixture(source = "needle one\nneedle two") {
 }
 function native(container: HTMLElement) { return EditorView.findFromDOM(container.querySelector<HTMLElement>(".cm-editor")!)!; }
 function input(container: HTMLElement, name: string) { return container.querySelector<HTMLInputElement>(`.cm-search input[name="${name}"]`)!; }
-function find(editor: EditorTextSurface) { act(() => { void editor.getAction!("actions.find")!.run(); }); }
+function find(editor: EditorTextSurface) { act(() => { void editor.getAction!("actions.find")!.run(); void editor.getAction!("editor.action.startFindReplaceAction")?.run(); }); }
 const labels = {
   "zh-CN": { search: "查找", replace: "替换", next: "下一个匹配项", prev: "上一个匹配项", select: "选择所有匹配项", case: "区分大小写", re: "正则表达式", word: "全词匹配", replaceAll: "全部替换", close: "关闭搜索" },
   "en-US": { search: "Find", replace: "Replace", next: "Next match", prev: "Previous match", select: "Select all matches", case: "Match case", re: "Regular expression", word: "Match whole word", replaceAll: "Replace all", close: "Close search" },

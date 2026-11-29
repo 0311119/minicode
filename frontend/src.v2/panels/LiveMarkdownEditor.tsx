@@ -8,11 +8,11 @@ import { Decoration, EditorView, keymap, placeholder, WidgetType, type Decoratio
 import { defaultKeymap, history, historyKeymap, indentWithTab, invertedEffects, isolateHistory, redo, undo } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, indentUnit, syntaxTree } from "@codemirror/language";
-import { findNext, findPrevious, gotoLine, openSearchPanel, search, searchKeymap } from "@codemirror/search";
+import { findNext, findPrevious, gotoLine, search, searchKeymap } from "@codemirror/search";
 import { decodeMarkdownFragment, markdownHeadingSlug } from "../lib/markdown";
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { WorkspaceBufferTransaction } from "./applyWorkspaceBufferEdits";
-import { markdownSearchFeedback, markdownSearchPhrases, openMarkdownReplace, type MarkdownSearchLanguage } from "./live-markdown-search";
+import { markdownSearchFeedback, markdownSearchPanelState, markdownSearchPhrases, openMarkdownFind, openMarkdownReplace, type MarkdownSearchLanguage } from "./live-markdown-search";
 import { THEME_FONTS_READY, type ThemeFonts } from "../lib/theme-fonts";
 import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
 import "./LiveMarkdownEditor.css";
@@ -359,7 +359,7 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
     const createState = () => EditorState.create({
       doc: props.bufferTransactions?.[0]?.before ?? props.value,
       extensions: [
-        markdown({ base: markdownLanguage }), history(), search(), focused, reviewLines,
+        markdown({ base: markdownLanguage }), history(), search({ top: true }), markdownSearchPanelState, focused, reviewLines,
         lineConfig.current.of(EditorState.lineSeparator.of(sourceLineSeparator(props.bufferTransactions?.[0]?.before ?? props.value))),
         EditorState.transactionExtender.of((transaction) => {
           const eol = transaction.effects.find((effect) => effect.is(sourceEolChanged));
@@ -367,7 +367,7 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
         }),
         invertedEffects.of((transaction) => transaction.effects.filter((effect) => effect.is(sourceEolChanged))
           .map(() => sourceEolChanged.of(transaction.startState.lineBreak))),
-        keymap.of([...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab]),
+        keymap.of([{ key: "Mod-f", run: openMarkdownFind, scope: "editor search-panel" }, ...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab]),
         languageConfig.current.of(languageExtensions()),
         indentConfig.current.of(indentExtensions()),
         liveConfig.current.of(liveMarkdown(props, tr)),
@@ -431,7 +431,7 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
       getAction: (id) => {
         if (id === "editor.action.startFindReplaceAction" && view.state.readOnly) return null;
         const commands: Record<string, (editor: EditorView) => boolean> = {
-          "actions.find": openSearchPanel, "editor.action.startFindReplaceAction": openMarkdownReplace,
+          "actions.find": openMarkdownFind, "editor.action.startFindReplaceAction": openMarkdownReplace,
           "editor.action.nextMatchFindAction": findNext, "editor.action.previousMatchFindAction": findPrevious,
           "editor.action.gotoLine": gotoLine, undo, redo,
         };
