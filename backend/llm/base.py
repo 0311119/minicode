@@ -21,7 +21,7 @@ from copy import deepcopy
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, AsyncIterator, TypeVar, cast
 
@@ -761,6 +761,35 @@ class LLMMessage:
     content_kind: str = ""
     content_metadata: dict[str, Any] = field(default_factory=dict)
 
+    def has_image_inputs(self) -> bool:
+        """Recognize ordinary pixels and provider-native tool image blocks."""
+        return bool(self.images) or any(
+            isinstance(output, list) and any(
+                isinstance(item, dict) and item.get("type") == "input_image" for item in output
+            )
+            for output in (self.code_mode_output, self.mcp_output, self.history_notes_output, self.native_tool_output)
+        )
+
+    def without_image_inputs(self, *, image_hints: list[str] | None = None) -> LLMMessage:
+        """Project this request without changing canonical media or typed bodies."""
+        if not self.has_image_inputs():
+            return self
+        updates: dict[str, Any] = {"images": []}
+        if self.images and image_hints:
+            updates["content"] = self.content + "\n\n" + "\n".join(image_hints)
+        for name in ("code_mode_output", "mcp_output", "history_notes_output", "native_tool_output"):
+            output = getattr(self, name)
+            if isinstance(output, list) and any(
+                isinstance(item, dict) and item.get("type") == "input_image" for item in output
+            ):
+                # Source context/unsupported_media.rs replaces each image in order.
+                updates[name] = [
+                    {"type": "input_text", "text": "image content omitted because you do not support image input"}
+                    if isinstance(item, dict) and item.get("type") == "input_image" else deepcopy(item)
+                    for item in output
+                ]
+        return replace(self, **updates)
+
     def user_text_parts(self) -> list[str]:
         """Keep admitted runtime context and the user's text in separate wire blocks.
 
@@ -1227,7 +1256,7 @@ class LLMAdapter(ABC):
 
     def validate_media_input(self, messages: list[LLMMessage]) -> None:
         from backend.llm.capabilities import capabilities_for_adapter
-        if capabilities_for_adapter(self).vision is False and any(message.images for message in messages):
+        if capabilities_for_adapter(self).vision is False and any(message.has_image_inputs() for message in messages):
             raise ValueError("The selected model declares text-only input and cannot receive image payloads.")
 
     async def _run_auxiliary_call(

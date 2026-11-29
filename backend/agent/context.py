@@ -1833,14 +1833,14 @@ class ContextBuilder:
                         images=valid_images,
                         content=(message.content + "\n\n" + note) if message.content else note,
                     )
-            if message.images and not supports_images:
-                # Keep canonical pixels/refs in history. Like Codex for_prompt,
-                # unsupported media is omitted only from this model's request.
-                hints = [
+            if not supports_images and message.has_image_inputs():
+                # Keep canonical pixels/refs and typed blocks in history. Like
+                # Codex for_prompt, omit unsupported media only for this request.
+                hints = ([
                     unsupported_image_hint(str(ref.get("file_name") or "Image"), str(ref.get("artifact_id") or ""))
                     for ref in message.attachment_refs if ref.get("kind") == "image"
-                ] or [unsupported_image_hint("Image")]
-                message = replace(message, images=[], content=message.content + "\n\n" + "\n".join(hints))
+                ] or [unsupported_image_hint("Image")]) if message.images else []
+                message = message.without_image_inputs(image_hints=hints)
             messages.append(message)
         if plugin_instructions.strip():
             # Emit turn-scoped plugin selection after history so it enters API
