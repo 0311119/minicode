@@ -2771,7 +2771,7 @@ button.diff-cell-file-path:hover {
   --markdown-font-size: var(--mc-font-reading);
   --markdown-line-height: calc(var(--markdown-font-size) * 1.625);
   --markdown-space: calc(var(--markdown-font-size) / 4);
-  --border-medium: var(--color-border-strong, light-dark(color-mix(in oklab, var(--codex-base-ink) 12%, transparent), color-mix(in oklab, var(--codex-base-ink) 16%, transparent)));
+  --border-medium: var(--codex-border-strong);
 }
 
 .md-prose h1 {

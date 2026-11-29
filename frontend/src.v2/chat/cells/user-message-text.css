@@ -26,7 +26,6 @@
 .user-cell-content.user-cell-markdown-content ul,
 .user-cell-content.user-cell-markdown-content ol,
 .user-cell-content.user-cell-markdown-content .md-task-list {
-  padding-left: calc(var(--spacing, 0.25rem) * 6);
   padding-inline-start: calc(var(--spacing, 0.25rem) * 6);
 }
 

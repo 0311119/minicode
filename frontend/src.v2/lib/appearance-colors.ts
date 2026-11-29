@@ -277,6 +277,7 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
   const border = alpha(ink, .06 + contrast * .04);
   const borderHeavy = alpha(ink, light ? .09 + contrast * .06 : .12 + contrast * .06);
   const borderLight = alpha(ink, light ? .04 + contrast * .02 : .03 + contrast * .02);
+  const secondaryHover = alpha(ink, light ? .04 + contrast * .03 : .06 + contrast * .03);
   const focus = light ? colors.accent : alpha(mix(accent, white, .3 + contrast * .15), .7 + contrast * .1);
   const muted = alpha(ink, light ? .45 + contrast * .1 : .42 + contrast * .13);
   const semantic = theme?.semanticColors;
@@ -293,11 +294,13 @@ export function appearanceColorTokens(colors: AppearanceColorValues, variant: Ap
     "--surface-page": colors.surface,
     "--surface-soft": soft,
     "--surface-selected": selected,
-    "--codex-surface-secondary": colors.surface === original.surface && authoredContrast === baseline
-      ? light ? "#f9f9f9" : "#000000" : under,
-    "--codex-background-secondary-ghost-hover": alpha(ink, light ? .05 : .08),
+    "--codex-surface-secondary": under,
+    "--codex-border-subtle": borderLight,
+    "--codex-border-default": border,
+    "--codex-border-strong": borderHeavy,
+    "--codex-background-secondary-ghost-hover": secondaryHover,
     "--codex-background-text-selection": textSelection,
-    "--codex-background-secondary-soft-alpha": alpha(ink, light ? .04 + contrast * .03 : .06 + contrast * .03),
+    "--codex-background-secondary-soft-alpha": secondaryHover,
     "--codex-background-neutral-soft-alpha": neutralSoft,
     "--codex-background-control": alpha(controlColor, .96),
     "--codex-background-control-opaque": control,

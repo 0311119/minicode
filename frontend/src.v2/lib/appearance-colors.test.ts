@@ -59,6 +59,23 @@ describe("Codex chrome color contracts", () => {
     expect(tokens["--editor-foreground"]).toBe("#ffffff");
   });
 
+  it.each([
+    { variant: "light", under: "rgb(246, 246, 246)", border: "rgba(26, 28, 31, 0.078)",
+      heavy: "rgba(26, 28, 31, 0.117)", subtle: "rgba(26, 28, 31, 0.049)", hover: "rgba(26, 28, 31, 0.053)" },
+    { variant: "dark", under: "rgb(20, 20, 20)", border: "rgba(255, 255, 255, 0.084)",
+      heavy: "rgba(255, 255, 255, 0.156)", subtle: "rgba(255, 255, 255, 0.042)", hover: "rgba(255, 255, 255, 0.078)" },
+  ] as const)("projects the native desktop Markdown color roles for $variant", ({ variant, under, border, heavy, subtle, hover }) => {
+    // Installed qBrZ/F5h5 desktop defaults, independently recorded in the theme audit.
+    const tokens = appearanceColorTokens(defaultAppearanceColors[variant], variant);
+    expect(tokens).toMatchObject({
+      "--codex-surface-secondary": under,
+      "--codex-border-default": border,
+      "--codex-border-strong": heavy,
+      "--codex-border-subtle": subtle,
+      "--codex-background-secondary-ghost-hover": hover,
+    });
+  });
+
   it("keeps ChatGPT switch blue separate from authored accent and applies the actual named preset accent", () => {
     const colors = { ...defaultAppearanceColors.dark, accent: "#2468ac" };
     expect(appearanceColorTokens(colors, "dark", darkDefaults)["--codex-switch-track-checked"]).toBe("#0285ff");
