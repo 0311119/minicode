@@ -155,6 +155,22 @@ export function triggerInlinePrediction(target: InlinePredictionTarget) {
   });
 }
 
+export function registerInlinePredictionTabAcceptance(
+  monaco: typeof Monaco,
+  target: Pick<Monaco.editor.IStandaloneCodeEditor, "addAction">,
+  label: string,
+) {
+  // Monaco's default Tab binding inserts indentation when a visible prediction
+  // starts with a full tab stop. Accept that prediction through its native
+  // command so the promised Tab action preserves the model's original bytes.
+  return target.addAction({
+    id: "minicode.acceptInlinePrediction", label,
+    keybindings: [monaco.KeyCode.Tab],
+    precondition: "editorTextFocus && !editorReadonly && inlineSuggestionVisible && !editorTabMovesFocus && !suggestWidgetVisible && !editorHoverFocused && !editor.hasSelection",
+    run: (editor) => editor.trigger("keyboard", "editor.action.inlineSuggest.commit", null),
+  });
+}
+
 export function registerInlinePrediction(monaco: typeof Monaco) {
   return monaco.languages.registerInlineCompletionsProvider({ pattern: "**" }, {
     displayName: "MiniCode", debounceDelayMs: 650,

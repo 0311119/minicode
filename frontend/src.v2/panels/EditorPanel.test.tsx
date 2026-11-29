@@ -118,7 +118,10 @@ vi.mock("@monaco-editor/react", async () => {
             inputRef.current!.scrollTop = saved.scrollTop;
             listeners.current.selection();
           },
-          addAction: (action: { id: string; run: (editor: unknown) => void }) => editorMocks.actions.push(action),
+          addAction: (action: { id: string; run: (editor: unknown) => void }) => {
+            editorMocks.actions.push(action);
+            return { dispose() {} };
+          },
           getAction: (id: string) => ({ run: () => editorMocks.actions.find((action) => action.id === id)!.run(testEditor) }),
           focus: () => {
             editorMocks.focus(propsRef.current.path);

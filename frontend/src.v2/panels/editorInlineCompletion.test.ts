@@ -9,7 +9,7 @@ import { StandaloneServices } from "monaco-editor/editor/standalone/browser/stan
 import { IAccessibilitySignalService } from "monaco-editor/platform/accessibilitySignal/browser/accessibilitySignalService.js";
 import { useAppStore } from "../stores";
 import { loadMiniCodeEditorFeatures, miniCodeCodeEditingOptions } from "./monacoEditorFeatures";
-import { registerInlinePrediction, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
+import { registerInlinePrediction, registerInlinePredictionTabAcceptance, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
 
 vi.hoisted(() => {
   Object.defineProperty(document, "queryCommandSupported", { configurable: true, value: () => false });
@@ -133,6 +133,7 @@ describe("line-start prediction through Monaco's real reshape, visibility and gh
     });
     disposables.push(editor);
     editor.getContribution("editor.contrib.inlineCompletionsController");
+    disposables.push(registerInlinePredictionTabAcceptance(monaco, editor, "Accept Inline Prediction"));
     const signalService = StandaloneServices.get<{ playSignal(signal: unknown): Promise<void> }>(IAccessibilitySignalService);
     const shownSignal = vi.spyOn(signalService, "playSignal");
     editor.setPosition({ lineNumber: 3, column: 1 });
@@ -146,8 +147,10 @@ describe("line-start prediction through Monaco's real reshape, visibility and gh
     expect(model.getValue()).toBe(source);
     const offset = model.getOffsetAt(editor.getPosition()!);
     const expected = source.slice(0, offset) + rawPrediction + source.slice(offset);
-    // Commit runs the installed editor command and its actual undo stack.
-    editor.trigger("keyboard", "editor.action.inlineSuggest.commit", null);
+    // Dispatch Tab through the editor's keybinding resolver and native commit.
+    editor.getDomNode()!.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Tab", code: "Tab", keyCode: 9, which: 9, bubbles: true, cancelable: true,
+    }));
     await waitFor(() => expect(model.getValue()).toBe(expected));
     useAppStore.setState({ workbenchPreferences: { ...useAppStore.getState().workbenchPreferences, aiEnabled: false } });
     await model.undo();

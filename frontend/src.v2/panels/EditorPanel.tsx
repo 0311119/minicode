@@ -56,7 +56,7 @@ import { codeFontFamily, THEME_FONTS_READY } from "../lib/theme-fonts";
 import "./EditorChrome.css";
 import { EditorNavigation } from "./editorNavigation";
 import { formatEditorModel } from "./editorNativeServices";
-import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, triggerInlinePrediction } from "./editorInlineCompletion";
+import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePredictionTabAcceptance, triggerInlinePrediction } from "./editorInlineCompletion";
 const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => ({ default: module.EditorSymbols })));
 
 const LazyMonacoEditor = lazy(async () => {
@@ -1706,6 +1706,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                 onMount={(editor) => {
                   editor.getContribution("editor.contrib.inlineCompletionsController");
                   mountTextSurface(editor as MonacoEditorInstance);
+                  const tabAcceptance = registerInlinePredictionTabAcceptance(monacoRef.current!, editor, tr("接受代码预测"));
                   setPredictionReady(true);
                   const keyDownSubscription = editor.onKeyDown?.((event) => {
                     if ((event.browserEvent?.key === "Escape" || event.keyCode === monacoRef.current?.KeyCode.Escape)
@@ -1715,6 +1716,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                     }
                   });
                   editor.onDidDispose(() => {
+                    tabAcceptance?.dispose();
                     keyDownSubscription?.dispose();
                     setPredictionReady(false);
                   });

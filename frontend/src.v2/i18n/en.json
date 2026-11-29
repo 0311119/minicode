@@ -1417,6 +1417,7 @@
   "更改文件语言模式；纯文本不会显示语法颜色": "Change the file language mode; plain text has no syntax highlighting",
   "自动 ·": "Auto ·",
   "触发代码预测": "Trigger code prediction",
+  "接受代码预测": "Accept code prediction",
   "开启代码预测": "Enable code prediction",
   "暂停输入自动预测。Alt +  手动触发，Tab 接受，Esc 取消。": "Pause automatic predictions. Press Alt +  to trigger, Tab to accept, and Esc to cancel.",
   "正在预测…": "Predicting…",
