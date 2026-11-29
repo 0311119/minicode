@@ -429,7 +429,8 @@ async def test_child_private_commands_remain_owned_until_child_thread_closes(tmp
     artifacts = ArtifactStore(storage_dir=tmp_path / "artifacts")
     runtime = AgentRuntime(metrics_file=tmp_path / "runtime/metrics.jsonl", swarm_store_dir=tmp_path / "runtime/swarm", enable_lease_heartbeat=False)
     runtime.start_run(run_id="parent", conversation_id="child-command", session_id="parent-session")
-    checker = PermissionChecker(PermissionSettings(), tmp_path)
+    checker = PermissionChecker(PermissionSettings(
+        builtin_approval_routing=frozenset({"require_confirm", "require_diff_review"})), tmp_path)
     task_tool = TaskTool(llm_provider=model, tool_registry_provider=registry, artifact_store=artifacts,
         permission_checker_provider=checker, agent_settings_provider=AgentSettings(max_iterations=4, code_mode_only=False),
         token_budget_provider=TokenBudget())

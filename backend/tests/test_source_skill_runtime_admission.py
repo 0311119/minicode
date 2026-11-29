@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import os
+import shlex
+import sys
 
 import pytest
 
@@ -132,7 +135,8 @@ async def test_real_failed_skill_command_was_admitted_before_execution_and_survi
     from backend.agent.runtime import AgentRuntime
 
     skills, path, script = _owned_skill(tmp_path, monkeypatch)
-    command = f'python "{script}"'
+    command = (f'& "{sys.executable}" "{script}"' if os.name == "nt"
+        else shlex.join([sys.executable, str(script)]))
     model = ScriptModel("", first_call=ToolCallEvent("actual-failed-command", "run_command", {"command": command}))
     registry = ToolRegistry()
     budget = TokenBudget(total=96000)

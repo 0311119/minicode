@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import replace
 import asyncio
 import json
-import os
 from pathlib import Path
 import shlex
 import sys
@@ -61,7 +60,8 @@ def setup(tmp_path, *, approval_policy="untrusted", rules="", ignored=False, mod
     permission = PermissionContext(mode="confirm", approval_policy=approval_policy,
         workspace_root=workspace, conversation_id="source-owner")
     run = RunContext(model_execution=snapshot, exec_policy_owner=owner, active_tool_registry=registry)
-    checker = PermissionChecker(PermissionSettings(), workspace)
+    checker = PermissionChecker(PermissionSettings(
+        builtin_approval_routing=frozenset({"require_confirm", "require_diff_review"})), workspace)
     context = ToolExecutionContext(permission=permission, run_context=run, model_execution=snapshot,
         workspace_root=workspace, sandbox_policy=SandboxPolicy(permission_profile=PermissionProfile.disabled(), workspace_root=workspace),
         permission_checker=checker, tool_registry=registry, artifact_store=store, emit_event=emit,
@@ -82,19 +82,12 @@ async def authorize(host, *, ident="exec-call", command='Write-Output "SOURCE_NA
     return call, result
 
 
-@pytest.fixture(autouse=True)
-def resolve_test_interpreter(monkeypatch):
-    if sys.platform != "win32":
-        monkeypatch.setenv("PATH", str(Path(sys.executable).parent), prepend=os.pathsep)
-
-
 def output_command(text):
     if sys.platform == "win32":
         return f'Write-Output "{text}"', ["Write-Output"]
-    # Source's plain-command parser requires a word command name. Resolve
-    # the project interpreter through PATH so a checkout path with spaces
-    # does not turn this into a test of the shell-level amendment.
-    arguments = [Path(sys.executable).name, "-c", f"print({text!r})"]
+    # The marker needs no interpreter. A shell builtin also works for callers
+    # importing this helper without this module's pytest fixtures.
+    arguments = ["printf", "%s\n", text]
     return shlex.join(arguments), arguments
 
 
