@@ -22,5 +22,6 @@
   "选择 {v0}": "Select {v0}",
   "Mini 仅可在桌面端使用。": "Mini is only available in the desktop app.",
   "正在加载宠物…": "Loading pets…",
-  "无法更新宠物状态：{v0}": "Unable to update pet state: {v0}"
+  "无法更新宠物状态：{v0}": "Unable to update pet state: {v0}",
+  "无法保存虚拟宠物大小，请重试。": "Could not save pet size. Try again."
 }

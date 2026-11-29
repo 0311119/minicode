@@ -19,15 +19,24 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState("");
   const [customizing, setCustomizing] = useState(false);
+  const [sizeDraft, setSizeDraft] = useState<number | null>(null);
+  const [sizeError, setSizeError] = useState(false);
+  const sizeWriteRevision = useRef(0);
+  const sizeWrites = useRef(Promise.resolve());
+  const sizePending = useRef(false);
   const subscriptionVersion = useRef(0);
   const broadcastVersion = useRef(0);
   const selected = state?.pets.find(pet => pet.id === state.selectedPetId);
+  const displayedSize = sizeDraft ?? state?.size ?? 112;
   useEffect(() => {
     if (!selected) setCustomizing(false);
   }, [selected?.id]);
   useEffect(() => {
     subscriptionVersion.current += 1;
     setBusy(false);
+    sizeWriteRevision.current += 1;
+    sizePending.current = false;
+    setSizeDraft(null); setSizeError(false);
     if (!active || !api) return;
     let current = true;
     let receivedState = false;
@@ -37,6 +46,7 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
       receivedState = true;
       broadcastVersion.current += 1;
       setState(next);
+      if (!sizePending.current) { setSizeDraft(null); setSizeError(false); }
     });
     void api.getState().then(next => { if (current && !receivedState) setState(next); }).catch(reason => { if (current) setError(String(reason)); }).finally(() => { if (current) setLoading(false); });
     return () => { current = false; subscriptionVersion.current += 1; unsubscribe(); };
@@ -52,6 +62,30 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
     }
     catch (reason) { if (subscription === subscriptionVersion.current) setError(String(reason)); }
     finally { if (subscription === subscriptionVersion.current) setBusy(false); }
+  };
+  const updateSize = (requestedSize: number) => {
+    if (!active || !api) return;
+    const size = Math.min(224, Math.max(80, Math.round(requestedSize)));
+    const subscription = subscriptionVersion.current;
+    const revision = ++sizeWriteRevision.current;
+    sizePending.current = true;
+    setSizeDraft(size); setSizeError(false);
+    // Keep accepting input while serializing the actual persisted writes.
+    // An earlier request cannot finish after a later size has been saved.
+    sizeWrites.current = sizeWrites.current.then(async () => {
+      const broadcast = broadcastVersion.current;
+      try {
+        const next = await api.update({ size });
+        if (subscription === subscriptionVersion.current && revision === sizeWriteRevision.current) {
+          if (broadcast === broadcastVersion.current) setState(next);
+          setSizeDraft(null); setSizeError(false);
+        }
+      } catch {
+        if (subscription === subscriptionVersion.current && revision === sizeWriteRevision.current) setSizeError(true);
+      } finally {
+        if (subscription === subscriptionVersion.current && revision === sizeWriteRevision.current) sizePending.current = false;
+      }
+    });
   };
   const create = async () => {
     setCreating(true); setError("");
@@ -70,8 +104,8 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
   return <>
     {toolbarHost ? (active && createPortal(showMiniButton, toolbarHost)) : <div className="settings-pets-intro"><p className="settings-page-note">{t("Mini 管理聊天并显示需要关注的事项")}</p>{showMiniButton}</div>}
     {state && selected && <div className="settings-card settings-pet-preview">
-      <div className="settings-pet-preview-scene" aria-hidden="true" style={{ height: Math.ceil(state.size * 208 / 192) + 56 }}>
-        <PetSprite pet={selected} size={state.size} active={active} reducedMotion={state.reducedMotion} />
+      <div className="settings-pet-preview-scene" aria-hidden="true" style={{ height: Math.ceil(displayedSize * 208 / 192) + 56 }}>
+        <PetSprite pet={selected} size={displayedSize} active={active} reducedMotion={state.reducedMotion} />
         <PetMiniBar />
       </div>
       <button type="button" className="settings-action-button settings-pet-customize" onClick={() => setCustomizing(true)}>{t("自定义")}</button>
@@ -96,7 +130,7 @@ export function SourcePetsTab({ active = true, onCreatePet, isCreatingPet = fals
         {state.issues.map(issue => <p className="settings-pets-issue" key={issue} role="alert">{issue}</p>)}
       </>}
     </section>
-    {active && customizing && state && selected && <PetCustomizeDialog size={state.size} busy={busy} onClose={() => setCustomizing(false)} onSize={size => void run(() => api.update({ size }))} />}
+    {active && customizing && state && selected && <PetCustomizeDialog size={displayedSize} error={sizeError} onClose={() => setCustomizing(false)} onSize={updateSize} />}
   </>;
 }
 
@@ -104,7 +138,7 @@ function PetMiniBar({ compact = false }: { compact?: boolean }) {
   return <span className={`settings-pet-mini-bar${compact ? " is-compact" : ""}`} aria-hidden="true"><SourcePetIcon active={false} /><span>Mini</span><MoreHorizontal size={16} /></span>;
 }
 
-function PetCustomizeDialog({ size, busy, onClose, onSize }: { size: number; busy: boolean; onClose(): void; onSize(size: number): void }) {
+function PetCustomizeDialog({ size, error, onClose, onSize }: { size: number; error: boolean; onClose(): void; onSize(size: number): void }) {
   const { t } = useI18n();
   const focus = useFocusTrap(true);
   return createPortal(<div className="settings-pet-customize-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
@@ -112,11 +146,11 @@ function PetCustomizeDialog({ size, busy, onClose, onSize }: { size: number; bus
       onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); } }}>
       <header><h3 id="pet-customize-title">{t("自定义虚拟宠物")}</h3><button type="button" className="mc-icon-btn" aria-label={t("关闭")} onClick={onClose}><X size={18} /></button></header>
       <div className="settings-pet-size-row">
-        <div className="settings-pet-size-copy"><label htmlFor="minicode-pet-size">{t("虚拟宠物大小")}</label><span>{t("调整虚拟宠物大小")}</span></div>
+        <div className="settings-pet-size-copy"><label htmlFor="minicode-pet-size">{t("虚拟宠物大小")}</label><span role={error ? "alert" : undefined} className={error ? "settings-pet-size-error" : undefined}>{t(error ? "无法保存虚拟宠物大小，请重试。" : "调整虚拟宠物大小")}</span></div>
         <div className="settings-pet-size-control"><input id="minicode-pet-size" className="settings-pet-size" type="range" min={80} max={224} step={1} value={size} aria-label={t("虚拟宠物大小")}
           style={{ background: `linear-gradient(to right, var(--accent-primary) ${(size - 80) / 144 * 100}%, var(--border-subtle) ${(size - 80) / 144 * 100}%)` }}
-          disabled={busy} onChange={event => onSize(Number(event.currentTarget.value))} />
-          <button type="button" className="settings-action-button" disabled={busy || size === 112} onClick={() => onSize(112)}>{t("重置")}</button>
+          onChange={event => onSize(Number(event.currentTarget.value))} />
+          <button type="button" className="settings-action-button" disabled={size === 112} onClick={() => onSize(112)}>{t("重置")}</button>
         </div>
       </div>
     </section>
