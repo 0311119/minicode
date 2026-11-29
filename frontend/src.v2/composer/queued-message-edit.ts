@@ -17,6 +17,27 @@ import { restoreComposerDocument, richDocumentState } from "./rich-composer-docu
 
 // The captured original stays stable while uploads replace the mutable backup.
 const editUndoActions = new WeakMap<ChatMessage, ReturnType<typeof recordQueuedMessageUndo>>();
+const pendingCancelEdits = new WeakSet<ChatMessage>();
+
+const hasOwnerDraftChanged = (before: ComposerDraft, after: ComposerDraft) => (
+  after.draft !== before.draft
+  || after.richDraft !== before.richDraft
+  || after.attachments !== before.attachments
+  || after.selectedMentions !== before.selectedMentions
+  || after.selectedSkills !== before.selectedSkills
+  || after.quotedMessage !== before.quotedMessage
+  || after.goalMode !== before.goalMode
+  || after.retainedInputEdit !== before.retainedInputEdit
+  || after.queuedEdit?.original !== before.queuedEdit?.original
+  || after.agentMode !== before.agentMode
+  || after.allowedRemoteImageDomains !== before.allowedRemoteImageDomains
+);
+
+const isOwnerDraftEmpty = (draft: ComposerDraft, edit: QueuedMessageEdit) => (
+  !draft.goalMode && !draft.draft && !draft.attachments.length && !draft.quotedMessage
+  && !draft.selectedMentions.length && !draft.selectedSkills.length
+  && !readDiffCommentState(commentScope(edit)).comments.length
+);
 
 const ownerDraft = (ownerId: string): ComposerDraft => {
   const state = useAppStore.getState();
@@ -179,18 +200,33 @@ export const beginQueuedMessageEdit = async (ownerId: string, message: ChatMessa
 export const cancelQueuedMessageEdit = async () => {
   const state = useAppStore.getState();
   const edit = state.queuedEdit;
-  if (!edit || !state.conversationId) return false;
+  if (!edit || edit.completed || !state.conversationId || pendingCancelEdits.has(edit.original)) return false;
+  pendingCancelEdits.add(edit.original);
+  const initialDraft = ownerDraft(edit.ownerId);
+  const initialComments = readDiffCommentState(commentScope(edit)).comments;
+  let ownerChanged = false;
+  const unsubscribe = useAppStore.subscribe(() => {
+    if (hasOwnerDraftChanged(initialDraft, ownerDraft(edit.ownerId))) ownerChanged = true;
+  });
+  const unsubscribeComments = subscribeDiffComments(() => {
+    if (readDiffCommentState(commentScope(edit)).comments !== initialComments) ownerChanged = true;
+  });
   try {
-    if (!edit.completed) {
-      await restoreQueuedMessage(edit);
-    }
+    await restoreQueuedMessage(edit);
     editUndoActions.get(edit.original)?.invalidate();
-    const current = ownerDraft(edit.ownerId).queuedEdit;
-    if (current?.original === edit.original) restoreBackup(current);
+    const current = ownerDraft(edit.ownerId);
+    if (current.queuedEdit?.original === edit.original) {
+      if (!ownerChanged || isOwnerDraftEmpty(current, edit)) restoreBackup(current.queuedEdit);
+      else writeOwnerDraft(edit.ownerId, { ...current, queuedEdit: { ...current.queuedEdit, completed: true } });
+    }
     return true;
   } catch (error) {
     pushToast(error instanceof Error ? error.message : String(error), "error");
     return false;
+  } finally {
+    pendingCancelEdits.delete(edit.original);
+    unsubscribe();
+    unsubscribeComments();
   }
 };
 

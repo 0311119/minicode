@@ -457,3 +457,76 @@ it("exposes the verified queue undo consumer in the command menu and updates its
   fireEvent.change(screen.getByPlaceholderText("搜索命令或会话…"), { target: { value: "重做" } });
   expect(screen.getByRole("option", { name: /重做/ })).toBeTruthy();
 });
+
+it("retains new input typed while cancelQueuedMessageEdit awaits ack and restores backup once cleared", async () => {
+  const disposeRecovery = installQueuedEditRecovery();
+  try {
+    useAppStore.setState({ draft: "pre-edit backup" });
+    await beginQueuedMessageEdit(owner, first);
+    hold = true;
+    const addCountBefore = wire.commands.filter(c => c.type === "user_message.queue.add").length;
+    const cancelPromise = cancelQueuedMessageEdit();
+
+    // Repeated Escape/cancel while restore is in-flight is ignored without duplicating queue.add.
+    expect(await cancelQueuedMessageEdit()).toBe(false);
+    useAppStore.setState({ draft: "fresh draft typed during cancel", attachments: [], quotedMessage: null, selectedSkills: [] });
+
+    let settled = false;
+    void cancelPromise.then(() => { settled = true; });
+    while (!settled) {
+      if (pending.length) pending.shift()!();
+      else await Promise.resolve();
+    }
+    expect(await cancelPromise).toBe(true);
+    expect(wire.commands.filter(c => c.type === "user_message.queue.add")).toHaveLength(addCountBefore + 1);
+    expect(queue.some(message => message.id === first.id)).toBe(true);
+    expect(useAppStore.getState().draft).toBe("fresh draft typed during cancel");
+    expect(useAppStore.getState().queuedEdit?.completed).toBe(true);
+
+    // Post-ack cancel is a no-op so it does not wipe the newly typed draft.
+    expect(await cancelQueuedMessageEdit()).toBe(false);
+    expect(useAppStore.getState().draft).toBe("fresh draft typed during cancel");
+
+    useAppStore.setState({ draft: "" });
+    await waitFor(() => expect(useAppStore.getState().draft).toBe("pre-edit backup"));
+    expect(useAppStore.getState().queuedEdit).toBeUndefined();
+  } finally {
+    disposeRecovery();
+  }
+});
+
+it("isolates queued edit cancel backup restoration when another conversation is edited during flight", async () => {
+  const other = "queue-edit-other";
+  useAppStore.setState({ draft: "owner pre-edit backup" });
+  await beginQueuedMessageEdit(owner, first);
+  hold = true;
+  const cancelPromise = cancelQueuedMessageEdit();
+
+  // Switching to another conversation and typing there does not mark owner as dirty.
+  useAppStore.setState({ conversationId: other, draft: "other conversation text" });
+  let settled = false;
+  void cancelPromise.then(() => { settled = true; });
+  while (!settled) {
+    if (pending.length) pending.shift()!();
+    else await Promise.resolve();
+  }
+  expect(await cancelPromise).toBe(true);
+  expect(useAppStore.getState().draft).toBe("other conversation text");
+  expect(useAppStore.getState().conversationWorkbenchStates[owner].draft).toBe("owner pre-edit backup");
+  expect(useAppStore.getState().conversationWorkbenchStates[owner].queuedEdit).toBeUndefined();
+});
+
+it("keeps queued edit draft when queue restore during cancel fails", async () => {
+  useAppStore.setState({ draft: "backup draft" });
+  await beginQueuedMessageEdit(owner, first);
+  useAppStore.getState().setDraft("unsaved queued edit");
+  hold = true;
+  const cancelPromise = cancelQueuedMessageEdit();
+  await waitFor(() => expect(wire.commands.some(c => c.type === "user_message.queue.add")).toBe(true));
+  const addCommand = wire.commands.filter(c => c.type === "user_message.queue.add").at(-1)!;
+  pending.length = 0;
+  acknowledge(addCommand, { queued: false }, "error");
+  expect(await cancelPromise).toBe(false);
+  expect(useAppStore.getState().draft).toBe("unsaved queued edit");
+  expect(useAppStore.getState().queuedEdit?.original.id).toBe(first.id);
+});

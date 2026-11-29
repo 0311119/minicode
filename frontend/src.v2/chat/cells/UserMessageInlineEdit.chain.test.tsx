@@ -15,6 +15,7 @@ import type { ComposerQuote, MessageContextRef } from "../../stores/types";
 import { parseComposerMarkdown, richDocumentState } from "../../composer/rich-composer-document";
 import { formatDiffCommentsPrompt, type DiffComment } from "../../lib/diff-comments";
 import { handleUserMessageAdmission, resetPendingUserMessagesForTests } from "../sendChatMessage";
+import { resetPendingUserMessageEditsForTests } from "../editUserMessage";
 import { hydrateMessages, type BackendTranscriptMessage } from "../transcriptHydration";
 import { projectMessagesToTurns } from "../chatSurfaceState";
 import { readLocalUserMessageFormat, saveLocalUserMessageFormat, type LocalUserMessageFormat } from "../localUserMessageFormats";
@@ -193,7 +194,7 @@ async function expectProtectedInputs(fixture: Fixture) {
 
 beforeEach(async () => {
   await waitComposerDraftRecovery();
-  resetPendingUserMessagesForTests(); resetPendingCommandResultsForTests();
+  resetPendingUserMessagesForTests(); resetPendingUserMessageEditsForTests(); resetPendingCommandResultsForTests();
   previousRuntime = window.__MINICODE_RUNTIME__;
   window.__MINICODE_RUNTIME__ = { windowOwnerId: "inline-edit-test-window", remoteHost: { id: HOST_ID, displayName: "Connected test host",
     kind: "ssh", platform: "linux", home: "/home/test", generation: "test-generation" } };
@@ -235,7 +236,7 @@ afterEach(async () => {
   cleanup();
   resetPendingCommandResultsForTests();
   await Promise.resolve();
-  resetPendingUserMessagesForTests(); registerWebSocketSender(null);
+  resetPendingUserMessagesForTests(); resetPendingUserMessageEditsForTests(); registerWebSocketSender(null);
   await flushComposerDrafts();
   for (const db of openedDatabases) db.close();
   openedDatabases.clear();
@@ -614,5 +615,63 @@ describe("ordinary user-message inline edit through the real input and admission
     if (kind === "review request") expect(admitted.codeReview).toEqual(codeReview);
     expect(f.preferences.has(f.editKey)).toBe(false);
     await expectProtectedInputs(f);
+  });
+
+  it("preserves pending edit state across remounts and blocks duplicate submit or cancel until admission settles", async () => {
+    const f = await fixture(), mounted = mount(f), input = await beginEdit();
+    replaceText(input, "submitted once before switch");
+    fireEvent.click(screen.getByRole("button", { name: "发送", exact: true }));
+    const sent = await packet();
+    expect((screen.getByRole("button", { name: "发送", exact: true }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("button", { name: "发送", exact: true }).getAttribute("aria-busy")).toBe("true");
+    expect((screen.getByRole("button", { name: "取消", exact: true }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Switching away unmounts the pending editor; the other conversation's editor stays interactive.
+    mounted.rerender(<Transcript conversationId={f.otherOwner} workspaceRoot={f.otherRoot} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "编辑消息" })).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "编辑消息" }));
+    const otherInput = await waitFor(() => screen.getByRole("textbox", { name: "编辑消息" }));
+    expect((screen.getByRole("button", { name: "发送", exact: true }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByRole("button", { name: "发送", exact: true }).getAttribute("aria-busy")).toBeNull();
+    expect(otherInput).toBeTruthy();
+
+    // Returning remounts the original editor with its pending state intact and blocks duplicate sends/cancels.
+    mounted.rerender(<Transcript conversationId={f.owner} workspaceRoot={f.root} />);
+    const remountedInput = await waitFor(() => screen.getByRole("textbox", { name: "编辑消息" }));
+    const remountedSend = screen.getByRole("button", { name: "发送", exact: true }) as HTMLButtonElement;
+    const remountedCancel = screen.getByRole("button", { name: "取消", exact: true }) as HTMLButtonElement;
+    expect(remountedSend.disabled).toBe(true);
+    expect(remountedSend.getAttribute("aria-busy")).toBe("true");
+    expect(remountedCancel.disabled).toBe(true);
+
+    fireEvent.click(remountedSend);
+    enter(remountedInput);
+    await Promise.resolve();
+    expect(packets).toHaveLength(1);
+    expect(f.preferences.has(f.editKey)).toBe(true);
+
+    expect(await deliver(sent.command, { admitted: true })).toBe(true);
+    expect(packets).toHaveLength(1);
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "编辑消息" })).toBeNull());
+    await expectProtectedInputs(f);
+  });
+
+  it("re-enables a remounted inline edit when admission is rejected", async () => {
+    const f = await fixture(), mounted = mount(f), input = await beginEdit();
+    replaceText(input, "rejected after remount");
+    enter(input);
+    const sent = await packet();
+
+    mounted.rerender(<Transcript conversationId={f.otherOwner} workspaceRoot={f.otherRoot} />);
+    mounted.rerender(<Transcript conversationId={f.owner} workspaceRoot={f.root} />);
+    const remountedSend = await waitFor(() => screen.getByRole("button", { name: "发送", exact: true }) as HTMLButtonElement);
+    expect(remountedSend.disabled).toBe(true);
+
+    expect(await deliver(sent.command, { error: "rejected" }, "error", "edit rejected")).toBe(true);
+    await waitFor(() => {
+      expect((screen.getByRole("button", { name: "发送", exact: true }) as HTMLButtonElement).disabled).toBe(false);
+      expect((screen.getByRole("button", { name: "取消", exact: true }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    expect(screen.getByRole("button", { name: "发送", exact: true }).getAttribute("aria-busy")).toBeNull();
   });
 });

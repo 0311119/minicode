@@ -233,7 +233,7 @@ export function UserMessageCell({
       <DiffCommentAttachments comments={diffComments} />
       {cell.quotedMessage && <div className="user-cell-quote"><MessageQuote message={cell.quotedMessage} /></div>}
       {(visibleContent || cell.queueState || !isTranscriptMode) && <div className="user-cell-text-group">
-      {editing ? <UserMessageEditor draft={editDraft} conversationId={ownerConversationId} workspaceRoot={workspaceRoot}
+      {editing ? <UserMessageEditor draft={editDraft} conversationId={ownerConversationId} messageId={cell.id} workspaceRoot={workspaceRoot}
         allowEmptyMessage={Boolean(cell.attachments?.length || cell.contextRefs?.length || cell.quotedMessage)}
         onDraftChange={changeEditDraft} onCancel={() => clearEditDraft(null)} onSubmit={submitEdit} />
       : (visibleContent || cell.queueState) && <div className="edit-bubble-wrap">

@@ -5,6 +5,7 @@ import type { RichComposerDocument } from "../../composer/rich-composer-document
 import { useI18n } from "../../i18n";
 import { pushToast } from "../../overlays/ToastContainer";
 import { useAppStore } from "../../stores";
+import { useUserMessageEditPending } from "../editUserMessage";
 import type { LocalUserMessageFormat } from "../localUserMessageFormats";
 import "./user-message-editor.css";
 
@@ -15,9 +16,10 @@ export type UserMessageEditDraft = {
   document?: RichComposerDocument;
 };
 
-export function UserMessageEditor({ draft, conversationId, workspaceRoot, allowEmptyMessage, onDraftChange, onCancel, onSubmit }: {
+export function UserMessageEditor({ draft, conversationId, messageId, workspaceRoot, allowEmptyMessage, onDraftChange, onCancel, onSubmit }: {
   draft: UserMessageEditDraft;
   conversationId: string;
+  messageId: string;
   workspaceRoot?: string;
   allowEmptyMessage: boolean;
   onDraftChange(draft: UserMessageEditDraft): void;
@@ -28,9 +30,11 @@ export function UserMessageEditor({ draft, conversationId, workspaceRoot, allowE
   const draftsReady = useAppStore(state => state.composerDraftsReady);
   const sendShortcut = useAppStore(state => state.sendShortcut);
   const [submitting, setSubmitting] = useState(false);
+  const pendingRemounted = useUserMessageEditPending(conversationId, messageId);
+  const isSubmitting = submitting || pendingRemounted;
   const composing = useRef(false);
   const submit = async () => {
-    if (submitting || !draftsReady || (!draft.message.trim() && !allowEmptyMessage)) return;
+    if (isSubmitting || !draftsReady || (!draft.message.trim() && !allowEmptyMessage)) return;
     setSubmitting(true);
     try {
       await onSubmit(draft);
@@ -69,11 +73,11 @@ export function UserMessageEditor({ draft, conversationId, workspaceRoot, allowE
           onCompositionChange={value => { composing.current = value; }} />
       </div>
       <div className="user-cell-editor-actions">
-        <button type="button" className="user-cell-editor-button user-cell-editor-cancel" disabled={submitting}
-          onClick={onCancel}>{t("取消")}</button>
-        <button type="submit" className="user-cell-editor-button user-cell-editor-send" aria-busy={submitting || undefined}
-          disabled={submitting || !draftsReady || (!draft.message.trim() && !allowEmptyMessage)}>
-          {submitting ? <EditorSpinner /> : null}{t("发送")}
+        <button type="button" className="user-cell-editor-button user-cell-editor-cancel" disabled={isSubmitting}
+          onClick={() => { if (!isSubmitting) onCancel(); }}>{t("取消")}</button>
+        <button type="submit" className="user-cell-editor-button user-cell-editor-send" aria-busy={isSubmitting || undefined}
+          disabled={isSubmitting || !draftsReady || (!draft.message.trim() && !allowEmptyMessage)}>
+          {isSubmitting ? <EditorSpinner /> : null}{t("发送")}
         </button>
       </div>
     </form>
