@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, ChevronRight, Cookie, LockKeyhole, Minus, Plus, RotateCcw, Settings2, X } from "../lib/icons";
 import { ContextMenu } from "../components/ContextMenu";
 import { desktop, embeddedBrowserClearSiteData, embeddedBrowserGetSettings, embeddedBrowserSetSettings, onEmbeddedBrowserEvent, onEmbeddedBrowserSettingsChanged, type BrowserSiteCategory, type BrowserSiteDecision, type BrowserSitePolicy } from "../desktop/runtime";
@@ -150,7 +150,7 @@ export function BrowserDeviceToolbar({ conversationId, tabId, viewport, onChange
   </div>;
 }
 
-export function BrowserSiteInfo({ conversationId, tabId, url, onClose }: { conversationId: string; tabId: string; url: string; onClose: () => void }) {
+export function BrowserSiteInfo({ conversationId, tabId, url, anchor, onClose }: { conversationId: string; tabId: string; url: string; anchor?: HTMLElement; onClose: () => void }) {
   const { t } = useI18n();
   const root = useRef<HTMLElement>(null);
   const [page, setPage] = useState<"home" | "connection" | "cookies" | "permissions">("home");
@@ -159,6 +159,23 @@ export function BrowserSiteInfo({ conversationId, tabId, url, onClose }: { conve
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const settingsRevision = useRef(0);
+  const [anchorTop, setAnchorTop] = useState<number>();
+  useLayoutEffect(() => {
+    const surface = root.current;
+    if (!anchor || !surface) { setAnchorTop(undefined); return; }
+    const place = () => {
+      const parent = surface.offsetParent;
+      if (!(parent instanceof HTMLElement)) { setAnchorTop(undefined); return; }
+      setAnchorTop(anchor.getBoundingClientRect().bottom - parent.getBoundingClientRect().top - parent.clientTop + parent.scrollTop + 4);
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(anchor);
+    if (surface.offsetParent instanceof HTMLElement) observer.observe(surface.offsetParent);
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", place, true);
+    return () => { observer.disconnect(); window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [anchor]);
   useEffect(() => {
     let active = true;
     const revision = settingsRevision.current;
@@ -169,11 +186,11 @@ export function BrowserSiteInfo({ conversationId, tabId, url, onClose }: { conve
       const current = ++settingsRevision.current;
       void desktop()!.embeddedBrowser.getSitePolicy().then(next => { if (active && settingsRevision.current === current) setPolicy(next); }).catch(reason => { if (active) setError(String(reason)); });
     });
-    const outside = (event: PointerEvent) => { if (!root.current!.contains(event.target as Node) && !(event.target as Element).closest('[role="listbox"]')) onClose(); };
+    const outside = (event: PointerEvent) => { if (!root.current!.contains(event.target as Node) && !anchor?.contains(event.target as Node) && !(event.target as Element).closest('[role="listbox"]')) onClose(); };
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape") onClose(); };
     document.addEventListener("pointerdown", outside); document.addEventListener("keydown", escape);
     return () => { active = false; unsubscribe?.(); document.removeEventListener("pointerdown", outside); document.removeEventListener("keydown", escape); };
-  }, [conversationId, tabId, url]);
+  }, [conversationId, tabId, url, anchor]);
   const updatePermission = async (category: BrowserSiteCategory, setting: BrowserSiteDecision | "default") => {
     setSaving(true); setError("");
     const revision = settingsRevision.current;
@@ -188,7 +205,7 @@ export function BrowserSiteInfo({ conversationId, tabId, url, onClose }: { conve
     finally { setSaving(false); }
   };
   const title = page === "home" ? site?.hostname || new URL(url).hostname : page === "connection" ? t("连接") : page === "cookies" ? t("Cookie 和网站数据") : t("网站设置");
-  return <section ref={root} role="dialog" aria-label={t("站点信息")} className="mc-browser-site-info">
+  return <section ref={root} role="dialog" aria-label={t("站点信息")} className="mc-browser-site-info" style={anchorTop === undefined ? undefined : { top: anchorTop }}>
     <header>{page !== "home" && <button type="button" aria-label={t("返回")} onClick={() => setPage("home")}><ArrowLeft size={16} /></button>}<strong>{title}</strong><button type="button" aria-label={t("关闭")} onClick={onClose}><X size={16} /></button></header>
     {error && <p role="alert">{error}</p>}
     {site && page === "home" && <>

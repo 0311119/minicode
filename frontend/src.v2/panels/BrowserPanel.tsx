@@ -387,6 +387,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const panelRef = useRef<HTMLDivElement>(null);
   const restoreFocusFrameRef = useRef<number | null>(null);
   const addressRef = useRef<HTMLInputElement>(null);
+  const siteInfoButtonRef = useRef<HTMLButtonElement>(null);
   const moreMenuButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const focusAddress = () => {
@@ -1627,7 +1628,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           }}
         >
           {activeTab.url
-            ? <button type="button" aria-label={t("站点信息")} onClick={() => setSettingsPage(settingsOpen ? null : pageKey)}><Settings2 size={15} /></button>
+            ? <button ref={siteInfoButtonRef} type="button" aria-label={t("站点信息")} onClick={() => setSettingsPage(settingsOpen ? null : pageKey)}><Settings2 size={15} /></button>
             : <Search size={15} className="mc-browser-address-search" aria-hidden="true" />}
           <input
             ref={addressRef}
@@ -1684,7 +1685,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         onRestorePageFocus={() => restorePageFocus(conversationId, activeTab.id)}
       />
 
-      {settingsOpen && activeTab.url && <BrowserSiteInfo key={`site:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url} onClose={() => setSettingsPage(null)} />}
+      {settingsOpen && activeTab.url && <BrowserSiteInfo key={`site:${pageKey}`} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url} anchor={siteInfoButtonRef.current ?? undefined} onClose={() => setSettingsPage(null)} />}
 
       {inspectorOpen && activeTab.url && (
         <section className="mc-browser-inspector" aria-label={t("页面诊断")}>
