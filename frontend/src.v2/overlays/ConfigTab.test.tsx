@@ -214,10 +214,10 @@ it("localizes the real User/Admin scope and managed origin in English without an
     source: { type: "session_flags", display: "session-flags" }, values: {} });
   mocks.fetch.mockResolvedValue(Response.json(config));
   render(<LanguageProvider locale="en-US"><ConfigTab active /></LanguageProvider>);
-  fireEvent.click(await screen.findByRole("button", { name: "Configuration scope，当前：User config" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Configuration scope, current: User config" }));
   fireEvent.click(screen.getByRole("option", { name: "Admin config", exact: true }));
   expect(screen.getAllByText("This config source cannot be edited here.").length).toBeGreaterThan(0);
-  expect(within(button("Approval policy")).getByText("On request")).toBeTruthy();
+  expect(within(screen.getByRole("button", { name: "Approval policy, current: On request" })).getByText("On request")).toBeTruthy();
   expect(mocks.fetch).toHaveBeenCalledTimes(1);
 });
 

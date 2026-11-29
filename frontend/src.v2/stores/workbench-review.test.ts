@@ -98,7 +98,7 @@ describe("workbench review and expanded surface ownership", () => {
     expect(useAppStore.getState()).toMatchObject({ editorExplorerOpen: true, workspaceSearchOpen: false });
   });
 
-  it("routes folder links to the visible editor tree without replacing queued owner-scoped paths", () => {
+  it("routes folder links to the editor tree and collapses the application sidebar without replacing queued owner-scoped paths", () => {
     const previous = { id: "earlier", path: "docs", kind: "folder" as const, workspaceRoot: "C:/previous" };
     const path = "C:/A/下载/打开《项目内容概览.md》";
     useAppStore.setState({ appMode: "cowork", leftSidebarWidth: 280, editorExplorerOpen: false, workspaceSearchOpen: true,
@@ -108,7 +108,8 @@ describe("workbench review and expanded surface ownership", () => {
 
     useAppStore.getState().requestFileTreeReveal(path, "folder");
 
-    expect(useAppStore.getState()).toMatchObject({ appMode: "code", leftSidebarWidth: 280,
+    expect(useAppStore.getState()).toMatchObject({ appMode: "code", leftSidebarWidth: 0,
+      leftSidebarExpandedWidth: 280, codeModeAutoCollapsedLeftSidebar: true,
       editorExplorerOpen: true, workspaceSearchOpen: false, rightPanelExpanded: false,
       settingsOpen: false, skillsMarketplaceOpen: false });
     expect(useAppStore.getState().panelSlots.find((slot) => slot.focused)?.id).toBe("editor");

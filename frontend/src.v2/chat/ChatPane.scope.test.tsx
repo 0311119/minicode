@@ -21,9 +21,14 @@ describe("chat search owner", () => {
     render(<ChatPane />);
     act(() => window.dispatchEvent(new Event("chat:request-search")));
     expect(screen.getByRole("search")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("搜索对话内容"), { target: { value: "owned" } });
+    expect(document.querySelectorAll("mark[data-search-match]")).toHaveLength(1);
     act(() => useAppStore.setState({ conversationId: "B" }));
     expect(screen.queryByRole("search")).toBeNull();
-    expect(window.getSelection()?.rangeCount).toBe(0);
+    expect(document.querySelectorAll("mark[data-search-match]")).toHaveLength(0);
+    expect(window.getSelection()?.toString()).toBe("");
+    act(() => window.dispatchEvent(new Event("chat:request-search")));
+    expect(screen.getByLabelText("搜索对话内容")).toHaveProperty("value", "");
   });
 
   it("leaves the editor's find shortcut available while the editor panel owns focus", () => {

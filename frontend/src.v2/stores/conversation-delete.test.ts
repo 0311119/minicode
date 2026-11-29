@@ -423,7 +423,7 @@ describe("conversation deletion store behavior", () => {
     expect(useAppStore.getState().pendingConversationSwitchId).toBeNull();
   });
 
-  it("returns to chat when reselecting the canonical active conversation without requesting a switch", () => {
+  it("preserves the current workspace when reselecting the canonical active conversation without requesting a switch", () => {
     const editorTabs = [{ id: "kept-editor", path: "README.md", content: "unsaved code", original: "", loading: false, error: null }];
     const panelSlots = [{ id: "main-chat", kind: "chat" as const, label: "Chat", focused: false }, { id: "main-editor", kind: "editor" as const, label: "File", focused: true }];
     useAppStore.setState({
@@ -432,7 +432,7 @@ describe("conversation deletion store behavior", () => {
     });
     useAppStore.getState().requestConversationSwitch("conv-active");
     const state = useAppStore.getState();
-    expect(state).toMatchObject({ appMode: "cowork", conversationId: "conv-active", pendingConversationSwitchId: null, draft: "unfinished prompt" });
+    expect(state).toMatchObject({ appMode: "code", conversationId: "conv-active", pendingConversationSwitchId: null, draft: "unfinished prompt" });
     expect(state.editorTabs).toBe(editorTabs);
     expect(state.panelSlots).toBe(panelSlots);
     expect(sendClientCommand).not.toHaveBeenCalled();
