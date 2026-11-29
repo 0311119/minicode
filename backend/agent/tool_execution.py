@@ -2241,6 +2241,10 @@ def store_result(
         if owner.goal_accounting.conversation_id == tool_ctx.conversation_id:
             owner.goal_accounting.record_activity()
     final_status = status_for_result(result, status)
+    # Source's native search call completes with an empty tool list on failure.
+    # Keep its wire type at the execution boundary, independently of UI status.
+    if tc.native_type == "tool_search_call" and result.tool_search_output is None:
+        result = replace(result, tool_search_output=[])
     diff = tool_result_diff(result, diff, status=final_status)
     result_kind = result.result_kind or result_kind_for_tool(tc.name, tool_registry)
     limitation = result.limitation or ""
@@ -2481,6 +2485,8 @@ def store_result(
         committed_record.result_payload["code_mode_raw_output"] = deepcopy(truncated.runtime_metadata["code_mode_raw_output"])
     if truncated.history_notes_output is not None:
         committed_record.result_payload["history_notes_output"] = deepcopy(truncated.history_notes_output)
+    if truncated.tool_search_output is not None:
+        committed_record.result_payload["tool_search_output"] = deepcopy(truncated.tool_search_output)
     if truncated.native_tool_output is not None:
         committed_record.result_payload["native_tool_output"] = deepcopy(truncated.native_tool_output)
     return result_event
