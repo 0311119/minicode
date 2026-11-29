@@ -39,6 +39,8 @@ export const QuickOpen = () => {
   const [emptyReason, setEmptyReason] = useState<string | null>(null);
   const [retryNonce, setRetryNonce] = useState(0);
   const immediateSearchRef = useRef(false);
+  const keyboardNavigatingRef = useRef(false);
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const resultsRef = useRef<HTMLDivElement>(null);
   const dialogRef = useFocusTrap(visible && enabled);
@@ -50,6 +52,8 @@ export const QuickOpen = () => {
     }
     if (visible) {
       immediateSearchRef.current = false;
+      keyboardNavigatingRef.current = false;
+      lastPointerRef.current = null;
       setQuery("");
       setActiveIdx(0);
       setSearchError("");
@@ -146,6 +150,14 @@ export const QuickOpen = () => {
     resultsRef.current?.querySelector<HTMLElement>(`#qo-${activeIdx}`)?.scrollIntoView({ block: "nearest" });
   }, [activeIdx, results]);
 
+  const handlePointerMoveOnList = (clientX: number, clientY: number): boolean => {
+    const previous = lastPointerRef.current;
+    const moved = previous !== null && (clientX !== previous.x || clientY !== previous.y);
+    lastPointerRef.current = { x: clientX, y: clientY };
+    if (moved) keyboardNavigatingRef.current = false;
+    return moved;
+  };
+
   if (!visible || !enabled) return null;
 
   return (
@@ -175,7 +187,7 @@ export const QuickOpen = () => {
           ref={inputRef}
           className="quick-open-input"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => { keyboardNavigatingRef.current = false; setQuery(e.target.value); }}
           role="combobox"
           aria-label={tr("搜索文件")}
           aria-expanded={results.length > 0 || hasRetryOption}
@@ -185,9 +197,11 @@ export const QuickOpen = () => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "ArrowDown") {
               e.preventDefault();
+              keyboardNavigatingRef.current = true;
               setActiveIdx((i) => Math.max(0, Math.min(i + 1, results.length - 1)));
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
+              keyboardNavigatingRef.current = true;
               setActiveIdx((i) => Math.max(0, Math.min(i - 1, results.length - 1)));
             } else if (e.key === "Enter") {
               e.preventDefault();
@@ -207,7 +221,8 @@ export const QuickOpen = () => {
           <X size={16} />
         </button>
         </div>
-        <div ref={resultsRef} id="quick-open-results" className="quick-open-results" role="listbox">
+        <div ref={resultsRef} id="quick-open-results" className="quick-open-results" role="listbox"
+          onMouseMove={(event) => { handlePointerMoveOnList(event.clientX, event.clientY); }}>
           {storeLoading && (
             <div className="quick-open-state">
               {tr("正在搜索…")}</div>
@@ -257,7 +272,17 @@ export const QuickOpen = () => {
               tabIndex={-1}
               aria-selected={i === activeIdx}
               onClick={() => openFile(file)}
-              onMouseEnter={() => setActiveIdx(i)}
+              onMouseMove={(event) => {
+                if (handlePointerMoveOnList(event.clientX, event.clientY) || !keyboardNavigatingRef.current) setActiveIdx(i);
+              }}
+              onMouseEnter={(event) => {
+                const previous = lastPointerRef.current;
+                const movedFromKnown = previous !== null && (event.clientX !== previous.x || event.clientY !== previous.y);
+                if (keyboardNavigatingRef.current && !movedFromKnown) return;
+                lastPointerRef.current = { x: event.clientX, y: event.clientY };
+                keyboardNavigatingRef.current = false;
+                setActiveIdx(i);
+              }}
             >
               {fileIcon(file.path, { size: 18, className: "quick-open-file-icon" })}
               <span title={file.path} style={{ flex: 1, minWidth: 0 }}>
