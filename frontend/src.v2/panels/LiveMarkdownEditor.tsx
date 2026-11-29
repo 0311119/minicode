@@ -3,13 +3,15 @@ import { useEffect, useLayoutEffect, useRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { toMarkdown } from "mdast-util-to-markdown";
+import type { Definition, LinkReference, Root as MarkdownTreeRoot, RootContent } from "mdast";
 import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, StateField, Text, Transaction, type Range } from "@codemirror/state";
 import { Decoration, EditorView, keymap, placeholder, WidgetType, type DecorationSet } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab, invertedEffects, isolateHistory, redo, undo } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, indentUnit, syntaxTree } from "@codemirror/language";
 import { findNext, findPrevious, gotoLine, search, searchKeymap } from "@codemirror/search";
-import { assignMarkdownHeadingSlug, decodeMarkdownFragment, markdownHeadingSlug } from "../lib/markdown";
+import { assignMarkdownHeadingSlug, decodeMarkdownFragment, fromMarkdown, markdownHeadingSlug } from "../lib/markdown";
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { WorkspaceBufferTransaction } from "./applyWorkspaceBufferEdits";
 import { markdownSearchFeedback, markdownSearchPanelState, markdownSearchPhrases, openMarkdownFind, openMarkdownReplace, type MarkdownSearchLanguage } from "./live-markdown-search";
@@ -118,16 +120,52 @@ const markdownNodeText = (node: ReturnType<typeof syntaxTree>["topNode"], doc: T
   return `${text}${doc.sliceString(offset, node.to)}`;
 };
 
-function MarkdownBlock({ source, props, measure }: { source: string; props: LiveMarkdownEditorProps; measure: () => void }) {
-  useLayoutEffect(measure, [source, measure]);
-  return <ReactMarkdown remarkPlugins={[remarkGfm]} components={props.components} urlTransform={props.urlTransform}>{source}</ReactMarkdown>;
+type MarkdownReferences = {
+  source: string;
+  links: Map<number, { to: number; url: string; title: string | null }>;
+};
+const markdownReferences = new WeakMap<Text, MarkdownReferences>();
+function documentMarkdownReferences(doc: Text): MarkdownReferences {
+  const cached = markdownReferences.get(doc);
+  if (cached) return cached;
+  const definitions = new Map<string, Definition>();
+  const links: LinkReference[] = [];
+  const pending: Array<MarkdownTreeRoot | RootContent> = [fromMarkdown(doc.toString())];
+  while (pending.length) {
+    const node = pending.pop()!;
+    if (node.type === "definition" && !definitions.has(node.identifier)) definitions.set(node.identifier, node);
+    if (node.type === "linkReference") links.push(node);
+    if ("children" in node) {
+      for (let index = node.children.length - 1; index >= 0; index -= 1) pending.push(node.children[index]);
+    }
+  }
+  const result: MarkdownReferences = {
+    source: definitions.size ? toMarkdown({ type: "root", children: [...definitions.values()] }) : "",
+    links: new Map(),
+  };
+  for (const link of links) {
+    const definition = definitions.get(link.identifier);
+    const from = link.position?.start.offset, to = link.position?.end.offset;
+    if (definition && from !== undefined && to !== undefined) {
+      result.links.set(from, { to, url: definition.url, title: definition.title ?? null });
+    }
+  }
+  markdownReferences.set(doc, result);
+  return result;
+}
+
+function MarkdownBlock({ source, references, props, measure }: { source: string; references: string; props: LiveMarkdownEditorProps; measure: () => void }) {
+  useLayoutEffect(measure, [source, references, measure]);
+  // Reparse the fragment with the document's canonical definitions so the
+  // existing Markdown parser recognizes full, collapsed and shortcut links.
+  return <ReactMarkdown remarkPlugins={[remarkGfm]} components={props.components} urlTransform={props.urlTransform}>{references ? `${source}\n\n${references}` : source}</ReactMarkdown>;
 }
 
 class RenderedMarkdown extends WidgetType {
   private root: Root | null = null;
-  constructor(readonly source: string, readonly from: number, readonly props: LiveMarkdownEditorProps, readonly block: boolean, readonly kind?: MarkdownBlockKind) { super(); }
+  constructor(readonly source: string, readonly from: number, readonly props: LiveMarkdownEditorProps, readonly block: boolean, readonly kind?: MarkdownBlockKind, readonly references = "") { super(); }
   eq(other: RenderedMarkdown) {
-    return this.source === other.source && this.from === other.from && this.kind === other.kind
+    return this.source === other.source && this.from === other.from && this.kind === other.kind && this.references === other.references
       && this.props.components === other.props.components
       && this.props.resolveUrl === other.props.resolveUrl
       && this.props.urlTransform === other.props.urlTransform
@@ -149,7 +187,7 @@ class RenderedMarkdown extends WidgetType {
     });
     element.addEventListener("load", () => view.requestMeasure(), true);
     this.root = createRoot(element);
-    this.root.render(<AppLanguageBridge><MarkdownBlock source={this.source} props={this.props} measure={() => view.requestMeasure()} /></AppLanguageBridge>);
+    this.root.render(<AppLanguageBridge><MarkdownBlock source={this.source} references={this.references} props={this.props} measure={() => view.requestMeasure()} /></AppLanguageBridge>);
     return element;
   }
   destroy() { const root = this.root; queueMicrotask(() => root?.unmount()); }
@@ -193,6 +231,7 @@ function liveMarkdown(props: LiveMarkdownEditorProps, tr: Translate) {
 
 function buildMarkdownDecorations(state: EditorState, props: LiveMarkdownEditorProps, tr: Translate): DecorationSet {
   const decorations: Range<Decoration>[] = [];
+  const references = documentMarkdownReferences(state.doc);
   const tree = ensureSyntaxTree(state, state.doc.length, 100) ?? syntaxTree(state);
   const editing = (from: number, to: number) => !props.readOnly && state.field(focused)
     && state.selection.ranges.some((range) => range.from <= to && range.to >= from);
@@ -221,7 +260,7 @@ function buildMarkdownDecorations(state: EditorState, props: LiveMarkdownEditorP
       } else if (name === "Table" || name === "FencedCode" || name === "CodeBlock" || name === "HorizontalRule") {
         const kind: MarkdownBlockKind = name === "Table" ? "table" : name === "HorizontalRule" ? "horizontal-rule" : "code";
         if (!active) {
-          decorations.push(Decoration.replace({ widget: new RenderedMarkdown(text, node.from, props, true, kind), block: true }).range(node.from, node.to));
+          decorations.push(Decoration.replace({ widget: new RenderedMarkdown(text, node.from, props, true, kind, kind === "table" ? references.source : ""), block: true }).range(node.from, node.to));
           return false;
         }
         const first = state.doc.lineAt(node.from).number;
@@ -234,7 +273,7 @@ function buildMarkdownDecorations(state: EditorState, props: LiveMarkdownEditorP
         }
       } else if (name === "Image") {
         if (!active) {
-          decorations.push(Decoration.replace({ widget: new RenderedMarkdown(text, node.from, props, false) }).range(node.from, node.to));
+          decorations.push(Decoration.replace({ widget: new RenderedMarkdown(text, node.from, props, false, undefined, node.node.getChild("URL") ? "" : references.source) }).range(node.from, node.to));
           return false;
         }
       } else if (["StrongEmphasis", "Emphasis", "Strikethrough", "InlineCode"].includes(name)) {
@@ -247,9 +286,11 @@ function buildMarkdownDecorations(state: EditorState, props: LiveMarkdownEditorP
         }
       } else if (name === "Link" || name === "Autolink") {
         const urlNode = node.node.getChild("URL");
-        if (urlNode && !active) {
-          const raw = props.urlTransform(state.doc.sliceString(urlNode.from, urlNode.to));
-          decorations.push(Decoration.mark({ tagName: "a", class: "live-md-link", attributes: { href: raw ? props.resolveUrl(raw) : "", target: raw.startsWith("#") ? "_self" : "_blank", rel: "noreferrer" } }).range(node.from, node.to));
+        const reference = references.links.get(node.from);
+        const url = urlNode ? state.doc.sliceString(urlNode.from, urlNode.to) : reference?.to === node.to ? reference.url : undefined;
+        if (url !== undefined && !active) {
+          const raw = props.urlTransform(url);
+          decorations.push(Decoration.mark({ tagName: "a", class: "live-md-link", attributes: { href: raw ? props.resolveUrl(raw) : "", target: raw.startsWith("#") ? "_self" : "_blank", rel: "noreferrer", contenteditable: "false", ...(reference?.title ? { title: reference.title } : {}) } }).range(node.from, node.to));
           if (name === "Link") {
             const marks = node.node.getChildren("LinkMark");
             hide(marks[0].from, marks[0].to);
@@ -328,7 +369,9 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
           blur: (_event, view) => { if (!view.composing) view.dispatch({ effects: focusChanged.of(false) }); return false; },
           mousedown: (event) => {
             const anchor = (event.target as HTMLElement).closest<HTMLAnchorElement>("a.live-md-link");
-            if (event.button !== 0 || !anchor?.getAttribute("href")?.startsWith("#")) return false;
+            if (event.button !== 0 || !anchor) return false;
+            const href = anchor.getAttribute("href") ?? "";
+            if (!href.startsWith("#") && !(event.ctrlKey || event.metaKey || propsRef.current.readOnly)) return false;
             // Keep the preview anchor until click. Native mouse selection
             // would reveal its source and remove the target before navigation.
             event.preventDefault();
@@ -356,6 +399,10 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
               view.dispatch({ selection: { anchor: target }, effects: EditorView.scrollIntoView(target, { y: "center" }) });
             } else if (!(event.ctrlKey || event.metaKey || propsRef.current.readOnly)) {
               event.preventDefault();
+            } else {
+              // CodeMirror prevents the browser default for handlers that
+              // return true. Allowed resource links keep native navigation.
+              return false;
             }
             return true;
           },
