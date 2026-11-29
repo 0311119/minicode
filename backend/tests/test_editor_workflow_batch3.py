@@ -530,3 +530,143 @@ async def test_environment_setup_disconnect_kills_sigterm_resistant_tree_and_blo
         server.should_exit = True
         await asyncio.wait_for(serving, 8.0)
         listener.close()
+
+
+@pytest.mark.asyncio
+async def test_editor_completion_preserves_code_whitespace_and_returns_readable_timeout_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from backend.config import AppConfig, LLMSettings
+    from backend.llm.anthropic_adapter import AnthropicAdapter
+    from backend.llm.base import LLMAdapter, LLMMessage, LLMSideCallContext, LLMTurnContext, SideQueryOptions, StreamEvent, StreamEventType
+    from backend.llm.openai_adapter import OpenAIAdapter
+    from backend.workspace.editor_ai import EditorCompletionRequest, _completion_response
+
+    sample_file = tmp_path / "main.c"
+    sample_file.write_text("void a() {}\n", encoding="utf-8")
+    cfg = AppConfig(llm=LLMSettings(api_key="test", provider="openai", model="gpt-test"))
+
+    async def _collect(response) -> dict:
+        chunks = [part.decode("utf-8") if isinstance(part, bytes) else part async for part in response.body_iterator]
+        return json.loads("".join(chunks))
+
+    class _FakeInlineAdapter(LLMAdapter):
+        def __init__(self, outcome):
+            self._outcome = outcome
+            self.seen_options: list[SideQueryOptions] = []
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            yield StreamEvent(type=StreamEventType.DONE)
+
+        async def simple_chat(self, messages) -> str:
+            return ""
+
+        def model_id(self) -> str:
+            return "gpt-test"
+
+        async def aclose(self) -> None:
+            return None
+
+        async def side_query(self, messages, *, options: SideQueryOptions, turn_context: LLMTurnContext | None = None) -> str:
+            self.seen_options.append(options)
+            if isinstance(self._outcome, Exception):
+                raise self._outcome
+            if turn_context is not None:
+                turn_context.usage.input_tokens = 12
+                turn_context.usage.output_tokens = 4
+            return self._outcome
+
+    # 1. Empty TimeoutError and empty non-timeout RuntimeError produce non-empty readable errors.
+    for exc, fragment in ((TimeoutError(), "超时"), (RuntimeError(), "RuntimeError")):
+        adapter = _FakeInlineAdapter(exc)
+        monkeypatch.setattr("backend.llm.model_registry.create_session_llm", lambda *_a, **_kw: adapter)
+        payload = await _collect(
+            _completion_response(EditorCompletionRequest(path="main.c", prefix="int x = ", suffix="void a() {}"), cfg, "main.c")
+        )
+        assert isinstance(payload["error"], str) and fragment in payload["error"]
+
+    # 2. Trailing newline, leading indentation, and trailing spaces are preserved end-to-end.
+    raw_code = "    int owned_prediction = 2;\n"
+    code_adapter = _FakeInlineAdapter(raw_code)
+    monkeypatch.setattr("backend.llm.model_registry.create_session_llm", lambda *_a, **_kw: code_adapter)
+    ok_payload = await _collect(
+        _completion_response(EditorCompletionRequest(path="main.c", prefix="void f() {\n", suffix="}\n"), cfg, "main.c")
+    )
+    assert code_adapter.seen_options[0].preserve_whitespace is True
+    assert ok_payload["text"] == raw_code
+    assert ok_payload["usage"]["input_tokens"] == 12
+
+    # 3. Fenced wrapper stripping keeps inner indentation and newline without stripping code body.
+    fenced_adapter = _FakeInlineAdapter("```c\n    return 1;\n\n```")
+    monkeypatch.setattr("backend.llm.model_registry.create_session_llm", lambda *_a, **_kw: fenced_adapter)
+    fenced_payload = await _collect(
+        _completion_response(EditorCompletionRequest(path="main.c", prefix="", suffix=""), cfg, "main.c")
+    )
+    assert fenced_payload["text"] == "    return 1;\n\n"
+
+    # 4. Concrete OpenAI Chat, OpenAI Responses, and Anthropic adapters preserve whitespace only when opted in.
+    openai_adapter = OpenAIAdapter(
+        LLMSettings(
+            api_key="test",
+            provider="openai",
+            base_url="https://inline.invalid/v1",
+            model="gpt-test",
+            wire_api="chat_completions",
+        )
+    )
+    try:
+        async def _fake_chat_stream(*_args, **_kwargs):
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=raw_code)
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="stop")
+
+        monkeypatch.setattr(openai_adapter, "_stream_chat_completions", _fake_chat_stream)
+        assert await openai_adapter.side_query(
+            [LLMMessage(role="user", content="complete")],
+            options=SideQueryOptions(operation="editor_inline_complete", preserve_whitespace=True, max_retries=0),
+        ) == raw_code
+        assert await openai_adapter.side_query(
+            [LLMMessage(role="user", content="summarize")],
+            options=SideQueryOptions(operation="summary", preserve_whitespace=False, max_retries=0),
+        ) == raw_code.strip()
+
+        async def _fake_responses_stream():
+            yield {"type": "response.output_text.delta", "delta": raw_code}
+            yield {"type": "response.completed", "response": {"id": "resp-1", "usage": {"input_tokens": 5, "output_tokens": 3}}}
+
+        assert await openai_adapter._collect_simple_responses_stream(
+            _fake_responses_stream(),
+            model="gpt-test",
+            context=LLMSideCallContext(options=SideQueryOptions(operation="editor_inline_complete", preserve_whitespace=True), record={}),
+        ) == raw_code
+        assert await openai_adapter._collect_simple_responses_stream(
+            _fake_responses_stream(),
+            model="gpt-test",
+            context=LLMSideCallContext(options=SideQueryOptions(operation="summary", preserve_whitespace=False), record={}),
+        ) == raw_code.strip()
+    finally:
+        await openai_adapter.aclose()
+
+    anthropic_adapter = AnthropicAdapter(
+        api_key="test",
+        model="claude-test",
+        base_url="https://inline.invalid",
+        provider_id="anthropic",
+    )
+    try:
+        async def _fake_anthropic_stream(*_args, **_kwargs):
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=raw_code)
+            yield StreamEvent(type=StreamEventType.DONE, finish_reason="end_turn")
+
+        monkeypatch.setattr(anthropic_adapter, "_stream_chat_with_context", _fake_anthropic_stream)
+        assert await anthropic_adapter.side_query(
+            [LLMMessage(role="user", content="complete")],
+            options=SideQueryOptions(operation="editor_inline_complete", preserve_whitespace=True, max_retries=0),
+        ) == raw_code
+        assert await anthropic_adapter.side_query(
+            [LLMMessage(role="user", content="summarize")],
+            options=SideQueryOptions(operation="summary", preserve_whitespace=False, max_retries=0),
+        ) == raw_code.strip()
+    finally:
+        await anthropic_adapter.aclose()

@@ -561,6 +561,7 @@ class SideQueryOptions:
     use_small_fast_model: bool = False
     disable_reasoning: bool = False
     enable_prompt_cache: bool = True
+    preserve_whitespace: bool = False
     hosted_web_search: bool = False
     web_search_external_web_access: bool = True
     web_search_indexed_web_access: bool | None = None

@@ -56,6 +56,7 @@ import { codeFontFamily, THEME_FONTS_READY } from "../lib/theme-fonts";
 import "./EditorChrome.css";
 import { EditorNavigation } from "./editorNavigation";
 import { formatEditorModel } from "./editorNativeServices";
+import { triggerInlinePrediction } from "./editorInlineCompletion";
 const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => ({ default: module.EditorSymbols })));
 
 const LazyMonacoEditor = lazy(async () => {
@@ -1682,14 +1683,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   editor.onDidDispose(() => setPredictionReady(false));
                   editor.addAction({ id: "minicode.predict", label: tr("代码预测"),
                     keybindings: [monacoRef.current!.KeyMod.Alt | monacoRef.current!.KeyCode.Backslash],
-                    run: (target) => {
-                      const store = useAppStore.getState();
-                      if (!store.workbenchPreferences.aiEnabled) store.setWorkbenchPreferences({ aiEnabled: true });
-                      requestAnimationFrame(() => {
-                        target.trigger("minicode", "hideSuggestWidget", null);
-                        target.trigger("minicode", "editor.action.inlineSuggest.trigger", null);
-                      });
-                    },
+                    run: (target) => { triggerInlinePrediction(target); },
                   });
                 }}
                 options={{

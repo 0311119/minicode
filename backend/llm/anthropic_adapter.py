@@ -1615,13 +1615,15 @@ class AnthropicAdapter(LLMAdapter):
                 model_cost=getattr(self, '_request_model_costs', {}).get(model),
             )
 
-        text = "".join(text_parts).strip()
+        raw_text = "".join(text_parts)
+        preserve_whitespace = bool(side_options is not None and side_options.preserve_whitespace)
+        text = raw_text if preserve_whitespace else raw_text.strip()
         if search_sources:
             source_lines = ["Sources:"]
             source_lines.extend(
                 f"- {title or url}: {url}" for title, url in search_sources
             )
-            text = f"{text}\n\n{chr(10).join(source_lines)}".strip()
+            text = f"{text}\n\n{chr(10).join(source_lines)}" if preserve_whitespace else f"{text}\n\n{chr(10).join(source_lines)}".strip()
 
         if not text:
             if hosted_search:

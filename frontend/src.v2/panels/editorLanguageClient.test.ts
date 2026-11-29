@@ -533,3 +533,90 @@ describe("native C/C++ Monaco provider bridge", () => {
     }
   });
 });
+
+describe("inline prediction timeout error, retry cache clearing, and whitespace fidelity", () => {
+  it("guards against empty error strings or missing usage without mutating tokens, then clears on retry", async () => {
+    const { generateEditorCode, registerInlinePrediction, triggerInlinePrediction } = await import("./editorInlineCompletion");
+    useAppStore.setState({
+      workingDirectory: "/cpp-editor-test",
+      workbenchPreferences: { ...useAppStore.getState().workbenchPreferences, aiEnabled: true },
+      inlineCompletionUsage: { requests: 0, inputTokens: 0, outputTokens: 0, pending: false, lastError: "" },
+    });
+
+    // 1. 200 {"error": ""} must fail with a non-empty message rather than dereferencing missing usage.
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ error: "" }), { status: 200 })));
+    await expect(
+      generateEditorCode("/cpp-editor-test", { path: "/cpp-editor-test/a.c", prefix: "int x =", suffix: "" }, new AbortController().signal),
+    ).rejects.toThrow(/重试|失败/);
+    expect(useAppStore.getState().inlineCompletionUsage).toMatchObject({ pending: false, inputTokens: 0, outputTokens: 0 });
+
+    // 2. Malformed 200 payload missing text/usage must fail cleanly without TypeError.
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({}), { status: 200 })));
+    await expect(
+      generateEditorCode("/cpp-editor-test", { path: "/cpp-editor-test/a.c", prefix: "int x =", suffix: "" }, new AbortController().signal),
+    ).rejects.toThrow(/无效响应/);
+    expect(useAppStore.getState().inlineCompletionUsage).toMatchObject({ pending: false, inputTokens: 0, outputTokens: 0 });
+
+    // 3. Preserves leading indent and trailing newline inside Monaco inline prediction insertText.
+    const rawPrediction = "    int owned_prediction = 2;\n";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ text: rawPrediction, usage: { input_tokens: 15, output_tokens: 5 }, model: "gpt-test" }), { status: 200 })),
+    );
+    let capturedProvider!: Monaco.languages.InlineCompletionsProvider;
+    const origRegister = Monaco.languages.registerInlineCompletionsProvider;
+    vi.spyOn(Monaco.languages, "registerInlineCompletionsProvider").mockImplementation((selector, provider) => {
+      capturedProvider = provider;
+      return origRegister(selector, provider);
+    });
+    const disposable = registerInlinePrediction(Monaco);
+    try {
+      const model = Monaco.editor.createModel("void f() {\n\n}\n", "c", Monaco.Uri.parse("file:///cpp-editor-test/main.c"));
+      const cts = new Monaco.CancellationTokenSource();
+      const result = await capturedProvider.provideInlineCompletions(
+        model,
+        new Monaco.Position(2, 1),
+        { triggerKind: Monaco.languages.InlineCompletionTriggerKind.Explicit, selectedSuggestionInfo: undefined },
+        cts.token,
+      );
+      cts.dispose();
+      expect(result?.items?.[0]).toMatchObject({ insertText: rawPrediction });
+      expect(useAppStore.getState().inlineCompletionUsage).toMatchObject({
+        pending: false,
+        inputTokens: 15,
+        outputTokens: 5,
+        lastError: "",
+      });
+    } finally {
+      disposable.dispose();
+    }
+
+    // 4. Retry clears cached empty inline completions via model.stop("automatic") before triggering again, and no-ops while pending.
+    const calls: string[] = [];
+    const target = {
+      getModel: () => ({ isDisposed: () => false }),
+      getContribution: (id: string) =>
+        id === "editor.contrib.inlineCompletionsController"
+          ? { model: { get: () => ({ stop: (reason?: string) => calls.push(`stop:${reason}`) }) } }
+          : null,
+      trigger: (_source: string | null, handlerId: string) => calls.push(`trigger:${handlerId}`),
+    };
+    const origRaf = window.requestAnimationFrame;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => { cb(0); return 1; });
+    try {
+      triggerInlinePrediction(target);
+      expect(calls).toEqual([
+        "trigger:hideSuggestWidget",
+        "stop:automatic",
+        "trigger:editor.action.inlineSuggest.trigger",
+      ]);
+
+      calls.length = 0;
+      useAppStore.setState({ inlineCompletionUsage: { ...useAppStore.getState().inlineCompletionUsage, pending: true } });
+      triggerInlinePrediction(target);
+      expect(calls).toEqual([]);
+    } finally {
+      vi.stubGlobal("requestAnimationFrame", origRaf);
+    }
+  });
+});

@@ -82,6 +82,7 @@ def _completion_response(request, config, file, *, identity=None):
                     max_tokens=request.max_tokens,
                     disable_reasoning=True,
                     enable_prompt_cache=False,
+                    preserve_whitespace=True,
                     attempt_timeout_seconds=30,
                     max_retries=0,
                 ),
@@ -101,7 +102,11 @@ def _completion_response(request, config, file, *, identity=None):
                 ensure_ascii=False,
             )
         except Exception as exc:
-            yield json.dumps({"error": str(exc)}, ensure_ascii=False)
+            if isinstance(exc, TimeoutError):
+                message = str(exc).strip() or "代码预测请求超时（30 秒未收到模型响应），请重试。"
+            else:
+                message = str(exc).strip() or f"{type(exc).__name__}: 代码预测失败，请重试。"
+            yield json.dumps({"error": message}, ensure_ascii=False)
         finally:
             await adapter.aclose()
 

@@ -5819,14 +5819,16 @@ class OpenAIAdapter(LLMAdapter):
                 model_cost=getattr(self, '_request_model_costs', {}).get(model),
             )
 
-        text = (completed_text or "".join(delta_parts) or "".join(done_parts)).strip()
+        raw_text = completed_text or "".join(delta_parts) or "".join(done_parts)
+        preserve_whitespace = bool(context is not None and context.options.preserve_whitespace)
+        text = raw_text if preserve_whitespace else raw_text.strip()
         if citations:
             source_lines = ["Sources:"]
             source_lines.extend(
                 f"- {citation.get('title') or citation['url']}: {citation['url']}"
                 for citation in citations
             )
-            text = f"{text}\n\n{chr(10).join(source_lines)}".strip()
+            text = f"{text}\n\n{chr(10).join(source_lines)}" if preserve_whitespace else f"{text}\n\n{chr(10).join(source_lines)}".strip()
         if not text:
             if hosted_search:
                 return "Search completed with no results."
@@ -6698,7 +6700,8 @@ class OpenAIAdapter(LLMAdapter):
                 model_cost=getattr(self, '_request_model_costs', {}).get(model),
             )
 
-        text = "".join(text_parts).strip()
+        raw_text = "".join(text_parts)
+        text = raw_text if (side_options is not None and side_options.preserve_whitespace) else raw_text.strip()
         if text:
             return text
         raise RuntimeError("LLM 返回空内容")

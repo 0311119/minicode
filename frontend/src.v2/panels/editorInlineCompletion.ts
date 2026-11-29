@@ -17,15 +17,47 @@ export async function generateEditorCode(workspaceRoot: string, data: { path: st
       body: JSON.stringify({ ...data, path: workspaceRequestPath(data.path, workspaceRoot), prefix: data.prefix.slice(-16000), suffix: data.suffix.slice(0, 8000), max_tokens: data.mode === "edit" ? 4096 : preferences.aiMaxTokens,
         model: preferences.aiModel || state.currentModel, provider: preferences.aiProvider || state.currentProviderId || state.currentProvider }) });
     if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-    const result = await response.json() as { text: string; error?: string; usage: { input_tokens: number; output_tokens: number }; model: string };
-    if (result.error) throw new Error(result.error);
+    const result = await response.json() as { text?: unknown; error?: unknown; usage?: { input_tokens?: unknown; output_tokens?: unknown } | null; model?: unknown } | null;
+    if (result && typeof result === "object" && "error" in result && result.error !== undefined && result.error !== null) {
+      const message = typeof result.error === "string" && result.error.trim() ? result.error.trim() : "代码预测请求失败，请重试。";
+      throw new Error(message);
+    }
+    if (!result || typeof result !== "object" || typeof result.text !== "string") {
+      throw new Error("代码预测返回了无效响应，请重试。");
+    }
+    const rawUsage = result.usage && typeof result.usage === "object" ? result.usage : null;
+    const inputTokens = typeof rawUsage?.input_tokens === "number" && Number.isFinite(rawUsage.input_tokens) ? rawUsage.input_tokens : 0;
+    const outputTokens = typeof rawUsage?.output_tokens === "number" && Number.isFinite(rawUsage.output_tokens) ? rawUsage.output_tokens : 0;
     useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage,
-      inputTokens: current.inlineCompletionUsage.inputTokens + result.usage.input_tokens,
-      outputTokens: current.inlineCompletionUsage.outputTokens + result.usage.output_tokens, lastError: "" } }));
-    return result;
+      inputTokens: current.inlineCompletionUsage.inputTokens + inputTokens,
+      outputTokens: current.inlineCompletionUsage.outputTokens + outputTokens, lastError: "" } }));
+    return { text: result.text, usage: { input_tokens: inputTokens, output_tokens: outputTokens }, model: typeof result.model === "string" ? result.model : "" };
   } finally {
     useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage, pending: false } }));
   }
+}
+
+export function triggerInlinePrediction(target: {
+  getModel?: () => { isDisposed?: () => boolean } | null;
+  getContribution?: (id: string) => unknown;
+  trigger: (source: string | null, handlerId: string, payload: unknown) => void;
+}) {
+  const store = useAppStore.getState();
+  if (store.inlineCompletionUsage.pending) return;
+  if (!store.workbenchPreferences.aiEnabled) store.setWorkbenchPreferences({ aiEnabled: true });
+  requestAnimationFrame(() => {
+    if (useAppStore.getState().inlineCompletionUsage.pending) return;
+    if (target.getModel?.()?.isDisposed?.()) return;
+    target.trigger("minicode", "hideSuggestWidget", null);
+    const controller = target.getContribution?.("editor.contrib.inlineCompletionsController") as
+      | { model?: { get?: () => { stop?: (reason?: string) => void } | undefined } }
+      | null
+      | undefined;
+    const inlineModel = controller?.model?.get?.();
+    if (typeof inlineModel?.stop === "function") inlineModel.stop("automatic");
+    else target.trigger("minicode", "editor.action.inlineSuggest.hide", null);
+    target.trigger("minicode", "editor.action.inlineSuggest.trigger", null);
+  });
 }
 
 export function registerInlinePrediction(monaco: typeof Monaco) {
