@@ -192,7 +192,7 @@ export const MainSlots = ({
         title={chatVisible ? tr("切换到编辑器") : tr("切换到主聊天")}
         aria-pressed={chatVisible}
         onClick={toggleCompactCodePane}
-      >{effectiveCompactChat ? <Code2 size={15} /> : <MessageCircle size={15} />}</button>}
+      >{chatVisible ? <Code2 size={15} /> : <MessageCircle size={15} />}</button>}
       <button
         type="button"
         className="btn-ghost mc-icon-button"

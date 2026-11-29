@@ -98,6 +98,15 @@ const expectChatVisible = (visible: boolean) => {
   expect(headerToggle().getAttribute("aria-expanded")).toBe(String(visible));
   expect(headerToggle().getAttribute("aria-label")).toBe(visible ? "关闭右侧栏" : "打开右侧栏");
 };
+const expectCompactSwitch = (chatVisible: boolean) => {
+  const target = chatVisible ? "切换到编辑器" : "切换到主聊天";
+  const button = screen.getByRole("button", { name: target });
+  expect(button.getAttribute("title")).toBe(target);
+  expect(button.getAttribute("aria-pressed")).toBe(String(chatVisible));
+  expect(button.querySelector(chatVisible ? "svg.lucide-code-xml" : "svg.lucide-message-circle")).not.toBeNull();
+  expect(button.querySelector(chatVisible ? "svg.lucide-message-circle" : "svg.lucide-code-xml")).toBeNull();
+  return button;
+};
 
 beforeEach(() => {
   closeAutomations();
@@ -228,16 +237,20 @@ describe("Code main chat visibility across the real shell", () => {
     dimensions(1200, 900);
     expectChatVisible(true);
     expect(frame("editor").style.display).toBe("flex");
+    expect(screen.queryByRole("button", { name: "切换到编辑器" })).toBeNull();
+    expect(screen.getByRole("button", { name: "切换为单页显示" })).toBeTruthy();
     dimensions(1200, 899);
     expectChatVisible(false);
-    fireEvent.click(screen.getByRole("button", { name: "切换到主聊天" }));
+    fireEvent.click(expectCompactSwitch(false));
     expectChatVisible(true);
+    expectCompactSwitch(true);
     fireEvent.click(headerToggle());
     expectChatVisible(false);
     fireEvent.click(headerToggle());
     expectChatVisible(true);
-    fireEvent.click(screen.getByRole("button", { name: "切换到编辑器" }));
+    fireEvent.click(expectCompactSwitch(true));
     expectChatVisible(false);
+    expectCompactSwitch(false);
     dimensions(840, 788);
     expectChatVisible(false);
     dimensions(841, 789);
@@ -275,17 +288,67 @@ describe("Code main chat visibility across the real shell", () => {
       rightStackTab: "diff", rightSidebarWidth: 430, draft: "Unsent main draft A" });
   });
 
-  it("closes a chat that remains maximized after entering a compact main pane", async () => {
+  it("closes a chat that remains maximized after entering a compact main pane with its target icon", async () => {
     render(<WorkbenchShell />);
     await screen.findByRole("textbox", { name: "Retained editor buffer" });
     fireEvent.click(screen.getByRole("button", { name: "扩大到主工作区" }));
-    dimensions(900, 848);
+    dimensions(1200, 899);
     expectChatVisible(true);
-    expect(screen.getByRole("button", { name: "切换到编辑器" }).getAttribute("aria-pressed")).toBe("true");
+    expectCompactSwitch(true);
     fireEvent.click(headerToggle());
     expectChatVisible(false);
     expect(frame("editor").style.display).toBe("flex");
     expect(useAppStore.getState().panelSlots.some(slot => slot.maximized)).toBe(false);
+  });
+
+  it("keeps the compact switch target and icon aligned through both titlebar focus modes", async () => {
+    dimensions(1200, 899);
+    render(<WorkbenchShell />);
+    const editor = await screen.findByRole("textbox", { name: "Retained editor buffer" }) as HTMLTextAreaElement;
+    const chat = screen.getByTestId("main-chat");
+    const composer = chat.querySelector<HTMLTextAreaElement>("textarea")!;
+    editor.setSelectionRange(6, 12);
+    composer.setSelectionRange(3, 8);
+    expectCompactSwitch(false);
+    fireEvent.click(screen.getByRole("button", { name: "专注当前面板" }));
+    expect(useAppStore.getState().panelSlots.find(slot => slot.maximized)?.kind).toBe("editor");
+    fireEvent.click(expectCompactSwitch(false));
+    expectChatVisible(true);
+    expect(useAppStore.getState().panelSlots.some(slot => slot.maximized)).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "专注当前面板" }));
+    expect(useAppStore.getState().panelSlots.find(slot => slot.maximized)?.kind).toBe("chat");
+    fireEvent.click(expectCompactSwitch(true));
+    expectChatVisible(false);
+    expectCompactSwitch(false);
+    expect(frame("editor").style.display).toBe("flex");
+    expect(useAppStore.getState().panelSlots.some(slot => slot.maximized)).toBe(false);
+    expect(screen.getByRole("textbox", { name: "Retained editor buffer" })).toBe(editor);
+    expect(screen.getByTestId("main-chat")).toBe(chat);
+    expect(chat.querySelector("textarea")).toBe(composer);
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([6, 12]);
+    expect([composer.selectionStart, composer.selectionEnd]).toEqual([3, 8]);
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "A", workingDirectory: "/workspace/A", activeTabPath: "shared.ts",
+      editorTabs: [{ content: "const dirtyA = 2;", original: "const dirtyA = 1;" }], draft: "Unsent main draft A", rightPanelOpen: false });
+  });
+
+  it("hides the compact switch with inline tools and preserves the wide split control", async () => {
+    dimensions(1200, 899);
+    render(<WorkbenchShell />);
+    const editor = await screen.findByRole("textbox", { name: "Retained editor buffer" });
+    fireEvent.click(expectCompactSwitch(false));
+    await openTools();
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
+    expect(screen.queryByRole("button", { name: "切换到编辑器" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "切换到主聊天" })).toBeNull();
+    dimensions(1200, 900);
+    const split = screen.getByRole("button", { name: "并排显示对话与文件" });
+    expect(split.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(split);
+    expect(useAppStore.getState().rightPanelOpen).toBe(false);
+    expectChatVisible(true);
+    expect(frame("editor").style.display).toBe("flex");
+    expect(screen.getByRole("textbox", { name: "Retained editor buffer" })).toBe(editor);
+    expect(screen.getByRole("button", { name: "切换为单页显示" }).getAttribute("aria-pressed")).toBe("true");
   });
 
   it("returns from Files opened through the visible main-chat + after narrowing, using the original composer", async () => {
