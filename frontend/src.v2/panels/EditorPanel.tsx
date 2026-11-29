@@ -6,7 +6,7 @@ import { ArrowLeft, ArrowRight, Braces, Circle, FileCode2, FileWarning, FolderTr
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
-import type { EditorOpenRequest, EditorTab } from "../stores/types";
+import type { CodeSelectionRange, EditorOpenRequest, EditorTab } from "../stores/types";
 import { editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, loadEditorViewState, persistEditorViewState, programmaticScrollBehavior, restoreWorkspaceEditorDrafts, mergeRestoredEditorTabs } from "../stores/shared-helpers";
 import { workspaceRawResourceUrlWithToken } from "../protocol/api";
 import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner, workspaceViewRoot, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
@@ -45,6 +45,7 @@ import { openImagePreviewOverlay } from "../components/image-preview/image-previ
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { MarkdownEditorSession } from "./LiveMarkdownEditor";
 import { EditorActions, type EditorAction } from "./EditorActions";
+import { EditorBreadcrumbs } from "./EditorBreadcrumbs";
 import { FileTree } from "../shell/FileTree";
 import { defineMiniCodeMonacoTheme, miniCodeMonacoThemeName } from "./monacoTheme";
 import { configureMiniCodeMonacoWorkers, editorModelUri, loadMiniCodeLanguageServices, registerMiniCodeEditorOpener } from "./monacoLanguageServices";
@@ -87,6 +88,63 @@ const LazyPdfPreview = lazy(() => import("./PdfAttachmentPreview").then((module)
 const LazyLiveMarkdownEditor = lazy(() => import("./LiveMarkdownEditor").then((module) => ({ default: module.LiveMarkdownEditor })));
 
 type MonacoEditorInstance = EditorTextSurface;
+
+type StatusTextModel = NonNullable<ReturnType<EditorTextSurface["getModel"]>> & {
+  getCharacterCountInRange?: (range: CodeSelectionRange) => number;
+  getLineContent?: (line: number) => string;
+  getOptions?: () => { tabSize: number };
+};
+type StatusTextSurface = EditorTextSurface & {
+  getSelections?: () => CodeSelectionRange[] | null;
+  onDidChangeModelOptions?: (listener: () => void) => { dispose: () => void };
+};
+
+const countSelectedCharacters = (model: StatusTextModel, range: CodeSelectionRange): number => {
+  if (model.getCharacterCountInRange) return model.getCharacterCountInRange(range);
+  const text = model.getValueInRange(range);
+  // Match the native model: surrogate pairs count once, while source EOLs
+  // retain their actual length. Markdown exposes the same source ranges.
+  let count = (text.match(/\r\n|\r|\n/g) ?? []).reduce((sum, eol) => sum + eol.length, 0);
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    for (let offset = 0; offset < line.length; offset++) {
+      count += 1;
+      const code = line.charCodeAt(offset);
+      if (code >= 0xd800 && code <= 0xdbff) offset += 1;
+    }
+  }
+  return count;
+};
+
+const editorStatusColumn = (model: StatusTextModel, position: { lineNumber: number; column: number }, fallbackTabSize: number): number => {
+  const line = model.getLineContent?.(position.lineNumber) ?? model.getValueInRange({
+    startLineNumber: position.lineNumber, startColumn: 1,
+    endLineNumber: position.lineNumber, endColumn: model.getLineMaxColumn(position.lineNumber),
+  });
+  const tabSize = model.getOptions?.().tabSize ?? fallbackTabSize;
+  let column = 0;
+  // VS Code CursorColumns.toStatusbarColumn uses code points, rather than
+  // graphemes or glyph widths. The model's positions remain UTF-16 offsets.
+  for (const character of line.substring(0, Math.min(position.column - 1, line.length))) {
+    column = character === "\t" ? column + tabSize - column % tabSize : column + 1;
+  }
+  return column + 1;
+};
+
+const readEditorSelectionStatus = (editor: StatusTextSurface, tabSize: number) => {
+  const model = editor.getModel() as StatusTextModel | null;
+  const selection = editor.getSelection();
+  const selections = editor.getSelections?.() ?? (selection ? [selection] : []);
+  const position = editor.getPosition();
+  return {
+    selection: {
+      modelPath: model?.uri.path ?? "",
+      hasText: Boolean(model && selection && model.getValueInRange(selection).trim()),
+      count: selections.length,
+      characters: model ? selections.reduce((sum, range) => sum + countSelectedCharacters(model, range), 0) : 0,
+    },
+    cursor: { line: position?.lineNumber ?? 1, column: model && position ? editorStatusColumn(model, position, tabSize) : 1 },
+  };
+};
 
 type EditorInsertEvent = CustomEvent<{ text: string; handled?: boolean }>;
 type EditorTarget = Pick<EditorOpenRequest, "id" | "path" | "line" | "column" | "endLine" | "endColumn">;
@@ -429,6 +487,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const { t: tr } = useI18n();
   const explorerId = useId();
   const editorExplorerOpen = useAppStore((s) => s.editorExplorerOpen);
+  const isCodeWorkbench = useAppStore((s) => s.appMode === "code");
   const setEditorExplorerOpen = useAppStore((s) => s.setEditorExplorerOpen);
   const resolvedTheme = useAppStore((s) => s.resolvedTheme);
   const appearanceColors = useAppStore((s) => s.appearanceColors);
@@ -548,7 +607,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     useAppStore.getState().openEditorFile(location.path, undefined, { ...location, exact: true });
     refreshNavigation((version) => version + 1);
   };
-  const [editorSelection, setEditorSelection] = useState({ modelPath: "", hasText: false });
+  const [editorSelection, setEditorSelection] = useState({ modelPath: "", hasText: false, count: 0, characters: 0 });
+  const [selectionAskWidget, setSelectionAskWidget] = useState({ modelPath: "", visible: false });
+  const refreshSelectionStatusRef = useRef<(() => void) | null>(null);
   const savingPathsRef = useRef(new Map<string, Promise<SaveResult>>());
   const [saveStatus, setSaveStatus] = useState<"idle" | "saved" | "error">("idle");
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; workspaceRoot: string } | null>(null);
@@ -606,10 +667,21 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     && !isPreviewableMediaPath(activeTab.path));
   const showEditorToolbar = canRenderMarkdown || canAskAboutSelection;
   const activeDisplayPath = activeTab ? toWorkspaceDisplayPath(activeTab.path, workingDirectory) : "";
-  const activePathSegments = activeDisplayPath.split("/");
   const activeMonacoUri = activeTab ? editorModelUri(activeTab.path, workingDirectory) : "";
   const activeModelPath = canRenderMarkdown ? `/${activeTab?.id}` : activeMonacoUri ? decodeURIComponent(new URL(activeMonacoUri).pathname) : "";
   const hasActiveSelection = canAskAboutSelection && editorSelection.hasText && editorSelection.modelPath === activeModelPath;
+  const hasInPlaceSelectionAsk = !canRenderMarkdown && selectionAskWidget.visible && selectionAskWidget.modelPath === activeModelPath;
+  const showSelectionAskFallback = hasActiveSelection && !hasInPlaceSelectionAsk;
+  const selectionStatus = editorSelection.count > 1
+    ? editorSelection.characters
+      ? tr("{v0} 个选区（已选择 {v1} 个字符）", { v0: editorSelection.count, v1: editorSelection.characters })
+      : tr("{v0} 个选区", { v0: editorSelection.count })
+    : editorSelection.characters
+      ? tr("第 {v0} 行，第 {v1} 列（已选择 {v2} 个字符）", { v0: cursor.line, v1: cursor.column, v2: editorSelection.characters })
+      : tr("第 {v0} 行，第 {v1} 列", { v0: cursor.line, v1: cursor.column });
+  const statusEditor = editorSelection.modelPath === activeModelPath ? editorRef.current : null;
+  const gotoLineAction = statusEditor?.getAction?.("editor.action.gotoLine") as { run: () => void; isSupported?: () => boolean } | null | undefined;
+  const canGoToLine = showEditorToolbar && Boolean(gotoLineAction && (gotoLineAction.isSupported?.() ?? true));
   const markdownPreviewComponents = useMemo(
     () => createMarkdownPreviewComponents(activeTab?.path ?? "", workingDirectory, markdownScopeId, markdownHeadingId),
     [activeTab?.path, workingDirectory, markdownScopeId, markdownHeadingId],
@@ -660,14 +732,14 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     observer.observe(el);
     return () => observer.disconnect();
   }, [showEditorToolbar, editorExplorerOpen, activeTabPath]);
-  const compactToolbar = toolbarWidth > 0 && toolbarWidth < (hasActiveSelection ? 430 : 360);
-  const veryCompactToolbar = toolbarWidth > 0 && toolbarWidth < (hasActiveSelection ? 300 : 250);
+  const compactToolbar = toolbarWidth > 0 && toolbarWidth < (showSelectionAskFallback ? 430 : 360);
+  const veryCompactToolbar = toolbarWidth > 0 && toolbarWidth < (showSelectionAskFallback ? 300 : 250);
   const toolbarOverflowItems: ContextMenuItem[] = [
-    ...(veryCompactToolbar ? [
+    ...(isCodeWorkbench || veryCompactToolbar ? [
       { label: tr("返回上一位置"), icon: <ArrowLeft size={14} />, shortcut: "Alt+←", disabled: navigation.index <= 0, onClick: () => navigateHistory(-1) },
       { label: tr("前进到下一位置"), icon: <ArrowRight size={14} />, shortcut: "Alt+→", disabled: navigation.index >= navigation.entries.length - 1, onClick: () => navigateHistory(1) },
     ] : []),
-    ...(compactToolbar && !canRenderMarkdown ? [
+    ...((isCodeWorkbench || compactToolbar) && !canRenderMarkdown ? [
       { label: tr("文件大纲"), icon: <Braces size={15} />, shortcut: outlineShortcut || undefined, onClick: () => setSymbolMode("file") },
       { label: tr("项目符号"), icon: <Braces size={15} />, shortcut: formatShortcutForDisplay("Mod+T") || undefined, onClick: () => setSymbolMode("project") },
     ] : []),
@@ -677,6 +749,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       selectionAskWidgetButtonRef.current.textContent = `${tr("提问")} · ${askSelectionShortcut}`;
     }
   }, [askSelectionShortcut, tr]);
+  useLayoutEffect(() => { refreshSelectionStatusRef.current?.(); }, [preferences.tabSize, editorEpoch, activeTabPath]);
   const runEditorAction = (action: EditorAction) => {
     const ids: Record<EditorAction, string> = {
       find: "actions.find", replace: "editor.action.startFindReplaceAction", gotoLine: "editor.action.gotoLine",
@@ -901,8 +974,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       editor.revealLineInCenter?.(lineNumber);
     }
     editor.focus();
-    const position = editor.getPosition();
-    if (position) setCursor({ line: position.lineNumber, column: position.column });
+    refreshSelectionStatusRef.current?.();
     if (pendingRevealRef.current === target) {
       pendingRevealRef.current = null;
       navigating.current = false;
@@ -1266,24 +1338,33 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     const mountedEditor = editor;
     if (!isMarkdownPath(activeTab!.path)) {
       const native = editor as unknown as import("monaco-editor").editor.IStandaloneCodeEditor;
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "mc-editor-selection-trigger";
-      button.textContent = `${tr("提问")} · ${formatShortcutForDisplay("Mod+K")}`;
-      button.onclick = () => askAboutSelection(mountedEditor);
-      selectionAskWidgetButtonRef.current = button;
-      const widget = {
-        getId: () => "minicode.selection.question",
-        getDomNode: () => button,
-        getPosition: () => { const selection = native.getSelection(); return selection && !selection.isEmpty() ? { position: selection.getEndPosition(), preference: [2, 1] } : null; },
-      };
-      native.addContentWidget(widget);
-      const selectionChanged = native.onDidChangeCursorSelection(() => native.layoutContentWidget(widget));
-      native.onDidDispose(() => {
-        if (selectionAskWidgetButtonRef.current === button) selectionAskWidgetButtonRef.current = null;
-        selectionChanged.dispose();
-        native.removeContentWidget(widget);
-      });
+      if (typeof native.addContentWidget === "function" && typeof native.layoutContentWidget === "function" && typeof native.removeContentWidget === "function") {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "mc-editor-selection-trigger";
+        button.textContent = `${tr("提问")} · ${formatShortcutForDisplay("Mod+K")}`;
+        button.onclick = () => askAboutSelection(mountedEditor);
+        selectionAskWidgetButtonRef.current = button;
+        const widget: import("monaco-editor").editor.IContentWidget = {
+          getId: () => "minicode.selection.question",
+          getDomNode: () => button,
+          getPosition: () => { const selection = native.getSelection(); return selection && !selection.isEmpty() ? { position: selection.getEndPosition(), preference: [2, 1] } : null; },
+          afterRender: (position) => {
+            if (editorRef.current !== mountedEditor) return;
+            const modelPath = native.getModel()?.uri.path ?? "";
+            const visible = position !== null;
+            setSelectionAskWidget((current) => current.modelPath === modelPath && current.visible === visible ? current : { modelPath, visible });
+          },
+        };
+        native.addContentWidget(widget);
+        const selectionChanged = native.onDidChangeCursorSelection(() => native.layoutContentWidget(widget));
+        native.onDidDispose(() => {
+          if (selectionAskWidgetButtonRef.current === button) selectionAskWidgetButtonRef.current = null;
+          if (editorRef.current === mountedEditor) setSelectionAskWidget({ modelPath: "", visible: false });
+          selectionChanged.dispose();
+          native.removeContentWidget(widget);
+        });
+      }
     }
     const mountedWorkspace = workingDirectory;
     let modelPath = activeTab!.path;
@@ -1331,19 +1412,18 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       persistReadingPosition();
       if (editorRef.current === editor) {
         editorRef.current = null;
-        setEditorSelection({ modelPath: "", hasText: false });
+        refreshSelectionStatusRef.current = null;
+        setEditorSelection({ modelPath: "", hasText: false, count: 0, characters: 0 });
       }
     });
     const syncSelection = () => {
+      if (editorRef.current !== mountedEditor) return;
       const model = mountedEditor.getModel();
-      const selection = mountedEditor.getSelection();
-      setEditorSelection({
-        modelPath: model?.uri.path ?? "",
-        hasText: Boolean(model && selection && model.getValueInRange(selection).trim()),
-      });
+      const status = readEditorSelectionStatus(mountedEditor, useAppStore.getState().workbenchPreferences.tabSize);
+      setEditorSelection(status.selection);
+      setCursor(status.cursor);
       const position = mountedEditor.getPosition();
       if (position) {
-        setCursor({ line: position.lineNumber, column: position.column });
         if (!restoringReading && !navigating.current && modelResource === model?.uri.path) {
           navigation.record({ path: modelPath, line: position.lineNumber, column: position.column });
           refreshNavigation((version) => version + 1);
@@ -1351,6 +1431,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         agentEditReview.onCursorLine(position.lineNumber);
       }
     };
+    refreshSelectionStatusRef.current = syncSelection;
+    const modelOptionsChanged = (mountedEditor as StatusTextSurface).onDidChangeModelOptions?.(syncSelection);
+    mountedEditor.onDidDispose(() => modelOptionsChanged?.dispose());
     mountedEditor.onDidChangeCursorSelection(() => {
       if (hasNonEmptyEditorSelection(mountedEditor as { getSelections?: () => Array<{ isEmpty: () => boolean }> | null; getSelection?: () => { isEmpty: () => boolean } | null })) {
         cancelInlinePrediction(mountedEditor as unknown as Parameters<typeof cancelInlinePrediction>[0]);
@@ -1393,10 +1476,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       contextMenuOrder: 1.5,
       run: askAboutSelection,
     });
-    editor.onDidChangeCursorPosition((event) => {
-      setCursor({ line: event.position.lineNumber, column: event.position.column });
-      agentEditReview.onCursorLine(event.position.lineNumber);
-    });
+    editor.onDidChangeCursorPosition(syncSelection);
     window.setTimeout(() => { revealEditorTarget(); syncSelection(); }, 0);
   };
 
@@ -1454,8 +1534,36 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     };
   }, [activeTabPath]);
 
+  const editorToolbarActions = <>
+    {showSelectionAskFallback && <button
+      type="button"
+      onClick={() => askAboutSelection(editorRef.current!)}
+      title={`${tr("将当前所选代码带入侧边对话")} · ${askSelectionShortcut}`}
+      className="mc-editor-selection-action"
+    >
+      <MessageSquare size={14} />
+      {compactToolbar ? tr("提问") : `${tr("提问")} · ${askSelectionShortcut}`}
+    </button>}
+    <EditorActions
+      onAction={runEditorAction}
+      onSaveAll={() => void saveAll()}
+      dirtyCount={tabs.filter((tab) => !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original).length}
+      supportedActions={supportedEditorActions}
+      actionShortcuts={monacoActionShortcuts}
+      wordWrap={wordWrap}
+      onToggleWordWrap={() => setWordWrap((value) => !value)}
+      minimap={minimap}
+      onToggleMinimap={() => setMinimap((value) => !value)}
+      showMinimap={!canRenderMarkdown}
+      readOnly={Boolean(activeTab?.readOnly)}
+      compact={isCodeWorkbench || compactToolbar}
+      overflowItems={toolbarOverflowItems}
+    />
+    {!isCodeWorkbench && !canRenderMarkdown && !compactToolbar && <button type="button" className="mc-editor-symbol-button" aria-label={tr("文件大纲")} title={tr("文件大纲 · {v0}（Shift 点击：项目符号）", { v0: outlineShortcut })} onClick={(event) => setSymbolMode(event.shiftKey ? "project" : "file")}><Braces size={15} /></button>}
+  </>;
+
   return (
-    <div className="mc-editor-panel flex-1 min-h-0 flex flex-col">
+    <div className="mc-editor-panel flex-1 min-h-0 flex flex-col" data-workbench={isCodeWorkbench ? "code" : undefined}>
       <div className="mc-editor-workspace">
         <aside id={explorerId} className="mc-editor-explorer" aria-label={tr("项目文件")} style={{ display: editorExplorerOpen ? "flex" : "none" }}>
           <FileTree />
@@ -1473,7 +1581,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         setWordWrap((value) => !value);
       }
         }}>
-        <div className="mc-editor-tabbar">
+        <div ref={isCodeWorkbench ? toolbarRef : undefined} className="mc-editor-tabbar">
           <button
             type="button"
             className="mc-editor-explorer-toggle"
@@ -1556,55 +1664,19 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
           })}
         </div>
       )}
+          {isCodeWorkbench && showEditorToolbar && <div className="mc-editor-title-actions" data-compact={compactToolbar ? (veryCompactToolbar ? "tight" : "true") : undefined}>{editorToolbarActions}</div>}
         </div>
       {showEditorToolbar && (
-        <div ref={toolbarRef} className="mc-editor-toolbar" data-compact={compactToolbar ? (veryCompactToolbar ? "tight" : "true") : undefined}>
-          {!veryCompactToolbar && (
+        <div ref={isCodeWorkbench ? undefined : toolbarRef} className="mc-editor-toolbar" data-compact={compactToolbar ? (veryCompactToolbar ? "tight" : "true") : undefined}>
+          {!isCodeWorkbench && !veryCompactToolbar && (
             <div className="mc-editor-actions" role="toolbar" aria-label={tr("代码导航")}>
               <button type="button" aria-label={tr("返回上一位置")} title={tr("返回 · Alt+←")} disabled={navigation.index <= 0} onClick={() => navigateHistory(-1)}><ArrowLeft size={14} /></button>
               <button type="button" aria-label={tr("前进到下一位置")} title={tr("前进 · Alt+→")} disabled={navigation.index >= navigation.entries.length - 1} onClick={() => navigateHistory(1)}><ArrowRight size={14} /></button>
             </div>
           )}
-          <nav aria-label={tr("文件路径")} title={activeDisplayPath} className="mc-editor-breadcrumbs">
-            <div className="mc-editor-breadcrumb-capsule">
-              <div className="mc-editor-breadcrumb-content">
-                <ol className="flex items-center min-w-0 overflow-hidden">
-                  {activePathSegments.map((segment, index) => (
-                    <li key={index} className="inline-flex items-center min-w-0">
-                      {index > 0 && <span className="mc-editor-breadcrumb-separator shrink-0" aria-hidden="true">/</span>}
-                      <span className="overflow-hidden text-ellipsis whitespace-nowrap">{segment}</span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            </div>
-          </nav>
-          {hasActiveSelection && (
-            <button
-              type="button"
-              onClick={() => askAboutSelection(editorRef.current!)}
-              title={`${tr("将当前所选代码带入侧边对话")} · ${askSelectionShortcut}`}
-              className="mc-editor-selection-action"
-            >
-              <MessageSquare size={14} />
-              {compactToolbar ? tr("提问") : `${tr("提问")} · ${askSelectionShortcut}`}</button>
-          )}
-          <EditorActions
-            onAction={runEditorAction}
-            onSaveAll={() => void saveAll()}
-            dirtyCount={tabs.filter((tab) => !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original).length}
-            supportedActions={supportedEditorActions}
-            actionShortcuts={monacoActionShortcuts}
-            wordWrap={wordWrap}
-            onToggleWordWrap={() => setWordWrap((value) => !value)}
-            minimap={minimap}
-            onToggleMinimap={() => setMinimap((value) => !value)}
-            showMinimap={!canRenderMarkdown}
-            readOnly={Boolean(activeTab?.readOnly)}
-            compact={compactToolbar}
-            overflowItems={toolbarOverflowItems}
-          />
-          {!canRenderMarkdown && !compactToolbar && <button type="button" className="mc-editor-symbol-button" aria-label={tr("文件大纲")} title={tr("文件大纲 · {v0}（Shift 点击：项目符号）", { v0: outlineShortcut })} onClick={(event) => setSymbolMode(event.shiftKey ? "project" : "file")}><Braces size={15} /></button>}
+          <EditorBreadcrumbs path={activeTab!.path} displayPath={activeDisplayPath} workspaceRoot={workingDirectory}
+            owner={resolveEditorWorkspaceOwner(activeTab!.workspaceOwner, activeTab!.path, workingDirectory)} interactive={isCodeWorkbench} />
+          {!isCodeWorkbench && editorToolbarActions}
         </div>
       )}
 
@@ -1886,7 +1958,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   <MoreHorizontal size={14} aria-hidden="true" />
                 </button>
               )}
-              {showEditorToolbar && <span className="mc-editor-status-cursor">{tr("第 {v0} 行，第 {v1} 列", { v0: cursor.line, v1: cursor.column })}</span>}
+              {showEditorToolbar && (canGoToLine ? <button type="button" className="mc-editor-status-cursor"
+                title={`${selectionStatus} · ${tr("跳转到行/列")} · ${monacoActionShortcuts.gotoLine || formatShortcutForDisplay("Ctrl+G")}`}
+                aria-label={`${selectionStatus} · ${tr("跳转到行/列")}`} onClick={() => runEditorAction("gotoLine")}>{selectionStatus}</button>
+                : <span className="mc-editor-status-cursor" title={selectionStatus}>{selectionStatus}</span>)}
             </div>
           </div>
         );

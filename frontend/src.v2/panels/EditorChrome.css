@@ -251,7 +251,22 @@
 .mc-editor-status-file[data-dirty] { color: var(--state-warning); }
 .mc-editor-status-size { font-variant-numeric: tabular-nums; }
 .mc-editor-status-save { flex: 0 0 auto; }
-.mc-editor-status-cursor { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.mc-editor-status-cursor { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+button.mc-editor-status-cursor {
+  display: block;
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+}
+button.mc-editor-status-cursor:hover { background: var(--surface-hover); color: var(--text-primary); }
+button.mc-editor-status-cursor:focus-visible { outline: 1px solid var(--accent-primary); outline-offset: -1px; }
 .mc-editor-status-more {
   display: inline-flex;
   flex: 0 0 auto;
@@ -342,3 +357,71 @@
 }
 .mc-editor-selection-trigger { padding: 5px 9px; white-space: nowrap; color: var(--text-secondary); background: var(--surface-raised); border: 1px solid var(--border-subtle); border-radius: 6px; box-shadow: var(--shadow-sm); cursor: pointer; font: var(--text-xs) var(--font-ui); }
 .mc-editor-selection-trigger:hover { background: var(--surface-hover); color: var(--text-primary); }
+
+/* Cursor's published editor uses connected tabs and a flat path row. The
+ * dimensions below follow the pinned VS Code normal tabs/breadcrumb source. */
+.mc-editor-panel[data-workbench="code"] .mc-editor-tabbar,
+.mc-editor-panel[data-workbench="code"] .mc-editor-tabs { min-height: 35px; background: var(--surface-sidebar); }
+.mc-editor-panel[data-workbench="code"] .editor-tab {
+  height: 35px;
+  border-right: 1px solid var(--border-subtle);
+  border-radius: 0;
+  background: var(--surface-sidebar);
+}
+.mc-editor-panel[data-workbench="code"] .editor-tab::before { border-radius: 0; }
+.mc-editor-panel[data-workbench="code"] .editor-tab > [role="tab"] { border-radius: 0; }
+.mc-editor-panel[data-workbench="code"] .editor-tab[data-active],
+.mc-editor-panel[data-workbench="code"] .editor-tab[data-active]::before { background: var(--editor-background); }
+.mc-editor-panel[data-workbench="code"] .editor-tab:not([data-active]):hover::before { background: var(--surface-hover); }
+.mc-editor-panel[data-workbench="code"] .editor-tab > [role="tab"]:focus-visible { outline: 1px solid var(--accent-primary); outline-offset: -1px; }
+.mc-editor-title-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; padding-inline: 4px; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-toolbar { height: 22px; min-height: 22px; padding: 0; background: var(--editor-background); }
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumbs { overflow: hidden; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumb-capsule {
+  display: flex;
+  width: 100%;
+  height: 22px;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumb-content { flex: 1; overflow-x: auto; padding-inline: 8px; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumb-content::-webkit-scrollbar { height: 0; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumbs ol { flex: 0 0 auto; min-width: min-content; height: 22px; line-height: 22px; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumbs li { flex: 0 0 auto; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumbs li:last-child { font-weight: inherit; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-breadcrumb-separator { display: inline-flex; align-items: center; margin-inline: 2px; }
+.mc-editor-breadcrumb-item {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mc-editor-breadcrumb-item:hover { color: var(--text-primary); }
+.mc-editor-breadcrumb-item:focus-visible,
+.mc-editor-breadcrumb-item[aria-expanded="true"] { color: var(--text-primary); text-decoration: underline; outline: none; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-actions { gap: 2px; }
+.mc-editor-panel[data-workbench="code"] .mc-editor-actions button,
+.mc-editor-panel[data-workbench="code"] .mc-editor-selection-action,
+.mc-editor-panel[data-workbench="code"] .editor-tab-close { border-radius: 4px; }
+.mc-editor-breadcrumb-picker { position: fixed; z-index: var(--z-context-menu); outline: none; color: var(--text-primary); font: var(--text-sm) var(--font-ui); }
+.mc-editor-breadcrumb-picker-arrow { position: absolute; top: -8px; width: 0; border: 8px solid transparent; border-top: 0; border-bottom-color: var(--surface-raised); }
+.mc-editor-breadcrumb-tree { padding-block: 2px; overflow: auto; background: var(--surface-raised); border: 1px solid var(--border-subtle); border-radius: 3px; box-shadow: var(--shadow-strong-overlay); }
+.mc-editor-breadcrumb-treeitem { display: flex; align-items: center; gap: 4px; height: 22px; padding-inline-end: 8px; white-space: nowrap; cursor: pointer; outline: none; }
+.mc-editor-breadcrumb-treeitem:hover { background: var(--surface-hover); }
+.mc-editor-breadcrumb-treeitem[aria-selected="true"] { background: var(--surface-active); }
+.mc-editor-breadcrumb-treeitem:focus-visible { outline: 1px solid var(--accent-primary); outline-offset: -1px; }
+.mc-editor-breadcrumb-twisty,
+.mc-editor-breadcrumb-file-icon { display: inline-flex; flex: 0 0 16px; align-items: center; justify-content: center; }
+.mc-editor-breadcrumb-tree-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 22px; }
+.mc-editor-breadcrumb-message { padding: 4px 8px; color: var(--text-secondary); white-space: normal; }

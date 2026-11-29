@@ -26,7 +26,9 @@ import "./LiveMarkdownEditor";
 
 const editorMocks = vi.hoisted(() => ({
   actions: [] as Array<{ id: string; run: (editor: unknown) => void }>,
-  contentWidgets: [] as Array<{ getId: () => string; getDomNode: () => HTMLElement; getPosition: () => unknown }>,
+  contentWidgets: [] as Array<{ getId: () => string; getDomNode: () => HTMLElement; getPosition: () => unknown; afterRender?: (position: number | null, coordinate: unknown) => void }>,
+  selectionRanges: null as CodeSelectionRange[] | null,
+  gotoLineSupported: true,
   showConfirm: vi.fn(),
   editOperations: [] as string[],
   trigger: vi.fn(),
@@ -122,7 +124,7 @@ vi.mock("@monaco-editor/react", async () => {
             editorMocks.actions.push(action);
             return { dispose() {} };
           },
-          getAction: (id: string) => ({ run: () => editorMocks.actions.find((action) => action.id === id)!.run(testEditor) }),
+          getAction: (id: string) => ({ isSupported: () => id !== "editor.action.gotoLine" || editorMocks.gotoLineSupported, run: () => editorMocks.actions.find((action) => action.id === id)!.run(testEditor) }),
           focus: () => {
             editorMocks.focus(propsRef.current.path);
             mountedInput.focus();
@@ -146,6 +148,7 @@ vi.mock("@monaco-editor/react", async () => {
               getEndPosition: () => end,
             };
           },
+          getSelections: () => editorMocks.selectionRanges?.map((range) => ({ ...range, isEmpty: () => range.startLineNumber === range.endLineNumber && range.startColumn === range.endColumn })) ?? [testEditor.getSelection()],
           setSelection: (range: CodeSelectionRange) => inputRef.current!.setSelectionRange(offsetAt(range.startLineNumber, range.startColumn), offsetAt(range.endLineNumber, range.endColumn)),
           setPosition: (position: { lineNumber: number; column: number }) => {
             const offset = offsetAt(position.lineNumber, position.column);
@@ -281,6 +284,8 @@ describe("EditorPanel", () => {
     vi.resetAllMocks();
     editorMocks.actions.length = 0;
     editorMocks.contentWidgets.length = 0;
+    editorMocks.selectionRanges = null;
+    editorMocks.gotoLineSupported = true;
     editorMocks.editOperations.length = 0;
     editorMocks.indexState = null;
     editorMocks.indexRefresh.mockReset();
@@ -293,11 +298,14 @@ describe("EditorPanel", () => {
     vi.mocked(listWorkspaceTree).mockResolvedValue({ name: "demo", path: ".", is_dir: true, children: [] });
     Object.defineProperty(HTMLElement.prototype, "scrollIntoView", { configurable: true, value: vi.fn() });
     useAppStore.setState({
+      appMode: "chat",
       themeMode: "dark",
       codeFontBase: 12,
       codeTextScale: 1,
       textScale: 1,
       conversationId: null,
+      pendingConversationSwitchId: null,
+      pendingConversationCreateId: null,
       workingDirectory: "C:\\projects\\demo",
       editorOpenRequests: [],
       activeEditorOpenRequestId: null,
@@ -3319,7 +3327,7 @@ describe("EditorPanel", () => {
     }
   });
 
-  it("FE-CODE-SIDECHAT-DEFAULT-WIDTH-CLIPS-EDITOR-ACTIONS: folds secondary toolbar controls into 更多编辑器操作 at narrow widths and restores inline at 495px", async () => {
+  it("FE-CODE-SIDECHAT-DEFAULT-WIDTH-CLIPS-EDITOR-ACTIONS: keeps secondary commands accessible in the Code title menu across widths", async () => {
     const originalResizeObserver = globalThis.ResizeObserver;
     const previousPreferences = useAppStore.getState().workbenchPreferences;
     let currentToolbarWidth = 495;
@@ -3330,7 +3338,7 @@ describe("EditorPanel", () => {
         this.callback = callback;
       }
       observe(target: Element) {
-        if (target instanceof HTMLElement && target.classList.contains("mc-editor-toolbar")) {
+        if (target instanceof HTMLElement && target.classList.contains("mc-editor-tabbar")) {
           Object.defineProperty(target, "clientWidth", {
             configurable: true,
             get: () => currentToolbarWidth,
@@ -3346,6 +3354,7 @@ describe("EditorPanel", () => {
     try {
       const code = "const firstLine = 1;\nconst secondLine = 2;\n";
       useAppStore.setState({
+        appMode: "code",
         editorExplorerOpen: true,
         workbenchPreferences: { ...previousPreferences, wordWrap: true },
         editorTabs: [{
@@ -3363,7 +3372,7 @@ describe("EditorPanel", () => {
       act(() => editor.focus());
       fireEvent.select(editor, { target: { selectionStart: 6, selectionEnd: 15 } });
 
-      const toolbar = container.querySelector(".mc-editor-toolbar") as HTMLElement;
+      const toolbar = container.querySelector(".mc-editor-title-actions") as HTMLElement;
       expect(toolbar).toBeTruthy();
 
       const emitToolbarWidth = (width: number) => {
@@ -3375,19 +3384,21 @@ describe("EditorPanel", () => {
         }
       };
 
-      // Wide toolbar: all actions remain inline.
+      // The Code title keeps primary commands inline and secondary commands in its menu.
       act(() => emitToolbarWidth(495));
       expect(toolbar.hasAttribute("data-compact")).toBe(false);
       expect(within(toolbar).getByRole("button", { name: "提问 · Ctrl+K" })).toBeTruthy();
-      expect(within(toolbar).getByRole("button", { name: "返回上一位置" })).toBeTruthy();
-      expect(within(toolbar).getByRole("button", { name: "跳转到行" })).toBeTruthy();
-      expect(within(toolbar).getByRole("button", { name: "自动换行" })).toBeTruthy();
-      expect(within(toolbar).getByRole("button", { name: "文件大纲" })).toBeTruthy();
+      expect(within(toolbar).getByRole("button", { name: "查找" })).toBeTruthy();
+      expect(within(toolbar).queryByRole("button", { name: "返回上一位置" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "跳转到行" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "自动换行" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "文件大纲" })).toBeNull();
+      expect(container.querySelector(".mc-editor-toolbar .mc-editor-actions")).toBeNull();
 
       // Compact toolbar (340px with active selection): secondary actions move into 更多编辑器操作.
       act(() => emitToolbarWidth(340));
       await waitFor(() => expect(toolbar.getAttribute("data-compact")).toBe("true"));
-      expect(within(toolbar).getByRole("button", { name: "返回上一位置" })).toBeTruthy();
+      expect(within(toolbar).queryByRole("button", { name: "返回上一位置" })).toBeNull();
       expect(within(toolbar).getByRole("button", { name: "提问" }).getAttribute("title")).toBe("将当前所选代码带入侧边对话 · Ctrl+K");
       expect(within(toolbar).getByRole("button", { name: "查找" })).toBeTruthy();
       expect(within(toolbar).queryByRole("button", { name: "跳转到行" })).toBeNull();
@@ -3419,13 +3430,13 @@ describe("EditorPanel", () => {
       expect(await screen.findByRole("dialog", { name: "文件大纲" })).toBeTruthy();
       fireEvent.keyDown(screen.getByRole("dialog", { name: "文件大纲" }), { key: "Escape" });
 
-      // Restoring width brings back the full inline toolbar.
+      // Restoring width keeps the same command grouping and restores the full fallback label.
       act(() => emitToolbarWidth(495));
       await waitFor(() => expect(toolbar.hasAttribute("data-compact")).toBe(false));
       expect(within(toolbar).getByRole("button", { name: "提问 · Ctrl+K" })).toBeTruthy();
-      expect(within(toolbar).getByRole("button", { name: "跳转到行" })).toBeTruthy();
-      expect(within(toolbar).getByRole("button", { name: "自动换行" })).toBeTruthy();
-      expect(within(toolbar).getByRole("button", { name: "文件大纲" })).toBeTruthy();
+      expect(within(toolbar).queryByRole("button", { name: "跳转到行" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "自动换行" })).toBeNull();
+      expect(within(toolbar).queryByRole("button", { name: "文件大纲" })).toBeNull();
     } finally {
       globalThis.ResizeObserver = originalResizeObserver;
       useAppStore.setState({ workbenchPreferences: previousPreferences });
@@ -3618,5 +3629,181 @@ describe("EditorPanel", () => {
       globalThis.fetch = previousFetch;
       useAppStore.setState(previousState, true);
     }
+  });
+
+  it.each([
+    ["ASCII", "01234567890123456789", 20],
+    ["whitespace", " \t ", 3],
+    ["cross-line", "ab\n cd", 6],
+    ["surrogate pairs", "😀e\u0301", 3],
+  ])("projects %s selections into the existing status item without dropping source characters", async (_label, source, characters) => {
+    useAppStore.setState({
+      editorTabs: [{ id: "status-source", path: "src/status.txt", content: source, original: source, loading: false }],
+      activeTabPath: "src/status.txt",
+    });
+    const { container } = render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    fireEvent.select(editor, { target: { selectionStart: 0, selectionEnd: source.length } });
+    expect(container.querySelector(".mc-editor-status-cursor")?.textContent).toContain(`已选择 ${characters} 个字符`);
+    fireEvent.select(editor, { target: { selectionStart: 0, selectionEnd: 0 } });
+    expect(container.querySelector(".mc-editor-status-cursor")?.textContent).toBe("第 1 行，第 1 列");
+    expect(useAppStore.getState().editorTabs[0].content).toBe(source);
+  });
+
+  it("reads all native selections and refreshes their total after content changes", async () => {
+    const source = "a😀b  c";
+    useAppStore.setState({ editorTabs: [{ id: "status-multiple", path: "multi.txt", content: source, original: source, loading: false }], activeTabPath: "multi.txt" });
+    const { container } = render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    editorMocks.selectionRanges = [
+      { startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 1 },
+      { startLineNumber: 1, startColumn: 5, endLineNumber: 1, endColumn: 5 },
+    ];
+    fireEvent.select(editor, { target: { selectionStart: 0, selectionEnd: 0 } });
+    expect(container.querySelector(".mc-editor-status-cursor")?.textContent).toBe("2 个选区");
+    editorMocks.selectionRanges = [
+      { startLineNumber: 1, startColumn: 2, endLineNumber: 1, endColumn: 4 },
+      { startLineNumber: 1, startColumn: 5, endLineNumber: 1, endColumn: 7 },
+    ];
+    fireEvent.select(editor, { target: { selectionStart: 1, selectionEnd: 3 } });
+    expect(container.querySelector(".mc-editor-status-cursor")?.textContent).toBe("2 个选区（已选择 3 个字符）");
+    fireEvent.change(editor, { target: { value: "aZb   c" } });
+    await waitFor(() => expect(container.querySelector(".mc-editor-status-cursor")?.textContent).toBe("2 个选区（已选择 4 个字符）"));
+    expect(useAppStore.getState().editorTabs[0].original).toBe(source);
+  });
+
+  it.each([2, 4, 8])("uses source code points and tabSize=%s for status columns while retaining model offsets", async (tabSize) => {
+    const previousPreferences = useAppStore.getState().workbenchPreferences;
+    const source = "\tX\n\t\tX\na\tX\n漢\tX\n😀\tX\ne\u0301\tX";
+    useAppStore.setState({ workbenchPreferences: { ...previousPreferences, tabSize }, editorTabs: [{ id: "status-tabs", path: "tabs.txt", content: source, original: source, loading: false }], activeTabPath: "tabs.txt" });
+    try {
+      const { container } = render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      for (const [offset, line, column] of [[1, 1, tabSize + 1], [5, 2, tabSize * 2 + 1], [9, 3, tabSize + 1], [13, 4, tabSize + 1], [17, 5, 2], [18, 5, tabSize + 1], [23, 6, (tabSize === 2 ? 4 : tabSize) + 1]]) {
+        fireEvent.select(editor, { target: { selectionStart: offset, selectionEnd: offset } });
+        expect(container.querySelector(".mc-editor-status-cursor")?.textContent).toBe(`第 ${line} 行，第 ${column} 列`);
+        expect(editor.selectionEnd).toBe(offset);
+      }
+      fireEvent.select(editor, { target: { selectionStart: 1, selectionEnd: 1 } });
+      act(() => useAppStore.getState().setWorkbenchPreferences({ tabSize: tabSize === 8 ? 2 : 8 }));
+      expect(container.querySelector(".mc-editor-status-cursor")?.textContent).toBe(`第 1 行，第 ${tabSize === 8 ? 3 : 9} 列`);
+      expect(editor.selectionEnd).toBe(1);
+      expect(useAppStore.getState().editorTabs[0].content).toBe(source);
+    } finally { useAppStore.setState({ workbenchPreferences: previousPreferences }); }
+  });
+
+  it("shows the toolbar Ask fallback only when the native widget reports that it is not rendered", async () => {
+    useAppStore.setState({ editorTabs: [{ id: "ask-widget", path: "ask.ts", content: "const answer = 42;", original: "const answer = 42;", loading: false }], activeTabPath: "ask.ts" });
+    const { container } = render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    fireEvent.select(editor, { target: { selectionStart: 6, selectionEnd: 12 } });
+    const widget = editorMocks.contentWidgets.find((item) => item.getId() === "minicode.selection.question")!;
+    expect(container.querySelector(".mc-editor-selection-action")).toBeTruthy();
+    act(() => widget.afterRender?.(2, { top: 10, left: 10 }));
+    expect(container.querySelector(".mc-editor-selection-action")).toBeNull();
+    act(() => widget.afterRender?.(null, null));
+    expect(container.querySelector(".mc-editor-selection-action")).toBeTruthy();
+    expect(widget.getDomNode().textContent).toBe("提问 · Ctrl+K");
+  });
+
+  it("activates the existing gotoLine command from the status and suppresses unsupported actions", async () => {
+    const source = "dirty first\nsecond";
+    useAppStore.setState({ editorTabs: [{ id: "status-goto", path: "goto.txt", content: source, original: "original", loading: false }], activeTabPath: "goto.txt" });
+    const { container } = render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    fireEvent.click(screen.getByRole("button", { name: /跳转到行\/列/ }));
+    expect(editorMocks.trigger).toHaveBeenCalledOnce();
+    expect(editorMocks.trigger).toHaveBeenCalledWith("minicode.editor-action", "editor.action.gotoLine", {});
+    expect(document.activeElement).toBe(editor);
+    editorMocks.gotoLineSupported = false;
+    fireEvent.select(editor, { target: { selectionStart: 1, selectionEnd: 1 } });
+    expect(screen.queryByRole("button", { name: /跳转到行\/列/ })).toBeNull();
+    expect(container.querySelector("span.mc-editor-status-cursor")).toBeTruthy();
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: source, original: "original" });
+  });
+
+  it("opens sibling folders and files from breadcrumbs, restores Escape focus, and preserves a dirty buffer and selection", async () => {
+    const root = "/workspace/breadcrumb";
+    const source = "dirty App buffer";
+    const owner = { session_id: "breadcrumb-session", conversation_id: "breadcrumb-owner", environment_id: "breadcrumb-environment", path_uri: `file://${root}/src/components/App.tsx` };
+    vi.mocked(listWorkspaceTree).mockImplementation(async (_root, directory) => ({ name: directory ?? ".", path: directory ?? ".", is_dir: true, children: directory === "src" ? [{ name: "components", path: "src/components", is_dir: true }] : directory === "src/components" ? [
+      { name: "App.tsx", path: "src/components/App.tsx", is_dir: false },
+      { name: "Button.tsx", path: "src/components/Button.tsx", is_dir: false },
+    ] : [] }));
+    vi.mocked(readWorkspaceFile).mockResolvedValue({ path: "src/components/Button.tsx", content: "export const Button = 1;", content_hash: "button-source" });
+    useAppStore.setState({ appMode: "code", workingDirectory: root, editorTabs: [{ id: "breadcrumb-app", path: "src/components/App.tsx", content: source, original: "original App", workspaceOwner: owner, loading: false }], activeTabPath: "src/components/App.tsx" });
+    render(<EditorPanel />);
+    let editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 7 } });
+    const segment = within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "components", exact: true });
+    act(() => segment.focus());
+    fireEvent.keyDown(segment, { key: "Enter" });
+    const directory = await screen.findByRole("treeitem", { name: "components", exact: true });
+    fireEvent.keyDown(directory, { key: "Escape" });
+    expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+    expect(document.activeElement).toBe(segment);
+    fireEvent.keyDown(segment, { key: "Enter" });
+    fireEvent.keyDown(await screen.findByRole("treeitem", { name: "components", exact: true }), { key: "ArrowRight" });
+    await screen.findByRole("treeitem", { name: "Button.tsx", exact: true });
+    expect(vi.mocked(listWorkspaceTree)).toHaveBeenCalledWith(root, "src/components", { session_id: owner.session_id, conversation_id: owner.conversation_id, environment_id: owner.environment_id });
+    fireEvent.keyDown(screen.getByRole("tree", { name: "文件路径" }), { key: "End" });
+    fireEvent.keyDown(screen.getByRole("treeitem", { name: "Button.tsx", exact: true }), { key: "Enter" });
+    await waitFor(() => expect(useAppStore.getState().activeTabPath).toBe("src/components/Button.tsx"));
+    expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+    expect(useAppStore.getState().editorTabs.find((tab) => tab.id === "breadcrumb-app")).toMatchObject({ content: source, original: "original App" });
+    fireEvent.click(screen.getByRole("tab", { name: "App.tsx", exact: true }));
+    editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    await waitFor(() => expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 7]));
+  });
+
+  it("discards an in-flight breadcrumb directory result after its workspace or owner changes", async () => {
+    let resolveDirectory!: (tree: Awaited<ReturnType<typeof listWorkspaceTree>>) => void;
+    vi.mocked(listWorkspaceTree).mockImplementation(async (_root, directory) => directory === "src"
+      ? new Promise((resolve) => { resolveDirectory = resolve; })
+      : { name: "root", path: ".", is_dir: true, children: [] });
+    useAppStore.setState({ appMode: "code", workingDirectory: "/workspace/owner-A", conversationId: "owner-A", editorTabs: [{ id: "owner-A-file", path: "src/App.tsx", content: "A dirty", original: "A", loading: false }], activeTabPath: "src/App.tsx" });
+    render(<EditorPanel />);
+    await screen.findByTestId("monaco-editor");
+    fireEvent.click(within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "App.tsx", exact: true }));
+    await waitFor(() => expect(resolveDirectory).toBeTypeOf("function"));
+    act(() => useAppStore.setState({ workingDirectory: "/workspace/owner-B", conversationId: "owner-B", editorTabs: [{ id: "owner-B-file", path: "src/App.tsx", content: "B dirty", original: "B", loading: false }], activeTabPath: "src/App.tsx" }));
+    await act(async () => { resolveDirectory({ name: "src", path: "src", is_dir: true, children: [{ name: "A-only.ts", path: "src/A-only.ts", is_dir: false }] }); });
+    expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+    expect(screen.queryByText("A-only.ts")).toBeNull();
+    expect(useAppStore.getState().editorTabs[0].content).toBe("B dirty");
+  });
+
+  it("keeps paths outside the current workspace and registered settings files display-only", async () => {
+    useAppStore.setState({ appMode: "code", workingDirectory: "/workspace/safe-root", editorTabs: [{ id: "outside-file", path: "/outside/private.txt", content: "private", original: "private", loading: false }], activeTabPath: "/outside/private.txt" });
+    const { rerender } = render(<EditorPanel />);
+    await screen.findByTestId("monaco-editor");
+    expect(within(screen.getByRole("navigation", { name: "文件路径" })).queryAllByRole("button")).toHaveLength(0);
+    vi.mocked(registeredSettingsEditorOwner).mockReturnValue({ session_id: "settings-session", conversation_id: "", path_uri: "file:///workspace/safe-root/config.toml" });
+    act(() => useAppStore.setState({ editorTabs: [{ id: "settings-file", path: "config.toml", content: "config", original: "config", loading: false }], activeTabPath: "config.toml" }));
+    rerender(<EditorPanel />);
+    expect(within(screen.getByRole("navigation", { name: "文件路径" })).queryAllByRole("button")).toHaveLength(0);
+    expect(vi.mocked(listWorkspaceTree).mock.calls.every(([root, directory]) => root === "/workspace/safe-root" && directory === ".")).toBe(true);
+  });
+
+  it("uses connected tabs and the pinned compact path row only in the Code workbench", async () => {
+    const style = document.createElement("style");
+    style.textContent = readFileSync(resolve(process.cwd(), "src.v2/panels/EditorChrome.css"), "utf8");
+    document.head.appendChild(style);
+    try {
+      useAppStore.setState({ appMode: "code", editorTabs: [{ id: "code-chrome", path: "src/App.tsx", content: "const App = 1;", original: "original", loading: false }], activeTabPath: "src/App.tsx" });
+      const { container } = render(<EditorPanel />);
+      await screen.findByTestId("monaco-editor");
+      const tab = container.querySelector<HTMLElement>(".editor-tab")!;
+      const toolbar = container.querySelector<HTMLElement>(".mc-editor-toolbar")!;
+      const capsule = container.querySelector<HTMLElement>(".mc-editor-breadcrumb-capsule")!;
+      expect([getComputedStyle(tab).height, getComputedStyle(tab).borderRadius]).toEqual(["35px", "0px"]);
+      expect([getComputedStyle(toolbar).height, getComputedStyle(toolbar).padding]).toEqual(["22px", "0px"]);
+      expect([getComputedStyle(capsule).height, getComputedStyle(capsule).borderRadius, getComputedStyle(capsule).boxShadow, getComputedStyle(capsule).backdropFilter]).toEqual(["22px", "0px", "none", "none"]);
+      expect(container.querySelector(".mc-editor-title-actions .mc-editor-actions")).toBeTruthy();
+      act(() => useAppStore.setState({ appMode: "chat" }));
+      expect([getComputedStyle(tab).height, getComputedStyle(tab).borderRadius]).toEqual(["32px", "10px"]);
+      expect([getComputedStyle(capsule).height, getComputedStyle(capsule).borderRadius]).toEqual(["32px", "9999px"]);
+      expect(container.querySelector(".mc-editor-title-actions")).toBeNull();
+    } finally { style.remove(); }
   });
 });
