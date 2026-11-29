@@ -13,6 +13,8 @@ import { ensureSyntaxTree, indentUnit, syntaxTree } from "@codemirror/language";
 import { findNext, findPrevious, gotoLine, search, searchKeymap } from "@codemirror/search";
 import { assignMarkdownHeadingSlug, decodeMarkdownFragment, fromMarkdown, markdownHeadingSlug } from "../lib/markdown";
 import type { EditorTextSurface } from "./editor-text-surface";
+import type { EditorAction } from "./EditorActions";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import type { WorkspaceBufferTransaction } from "./applyWorkspaceBufferEdits";
 import { markdownSearchFeedback, markdownSearchPanelState, markdownSearchPhrases, openMarkdownFind, openMarkdownReplace, type MarkdownSearchLanguage } from "./live-markdown-search";
 import { THEME_FONTS_READY, type ThemeFonts } from "../lib/theme-fonts";
@@ -36,6 +38,7 @@ interface LiveMarkdownEditorProps {
   scopeId: string;
   onChange: (value: string) => void;
   onMount: (editor: EditorTextSurface) => void;
+  onActionShortcuts?: (shortcuts: Partial<Record<EditorAction, string>> | null) => void;
   bufferTransactions?: WorkspaceBufferTransaction[];
   onConsumeBufferTransactions?: () => void;
 }
@@ -544,8 +547,19 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
     }
     if (props.bufferTransactions?.length) props.onConsumeBufferTransactions?.();
     propsRef.current.onMount(handle);
+    const bindings = view.state.facet(keymap).flat();
+    const platform = navigator.platform.startsWith("Mac") ? "mac" : navigator.platform.startsWith("Win") ? "win" : "linux";
+    const actionShortcuts: Partial<Record<EditorAction, string>> = {};
+    for (const [action, command] of [["gotoLine", gotoLine], ["replace", openMarkdownReplace]] as const) {
+      const binding = bindings.find((binding) => binding.run === command);
+      const key = binding?.[platform] || binding?.key;
+      actionShortcuts[action] = key ? formatShortcutForDisplay(key.split(" ").map((chord) => chord.split("-")
+        .map((token) => token.length === 1 ? token.toUpperCase() : token).join("+")).join(" ")) : "";
+    }
+    propsRef.current.onActionShortcuts?.(actionShortcuts);
     notifyPosition(view);
     return () => {
+      props.onActionShortcuts?.(null);
       props.sessions.set(props.documentId, { state: view.state, scrollTop: view.scrollDOM.scrollTop, liveConfig: liveConfig.current, editConfig: editConfig.current, wrapConfig: wrapConfig.current, eventConfig: eventConfig.current, lineConfig: lineConfig.current, languageConfig: languageConfig.current, indentConfig: indentConfig.current, searchLanguage: searchLanguage.current });
       viewRef.current = null;
       for (const listener of disposeListeners) listener();

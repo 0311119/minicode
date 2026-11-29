@@ -738,8 +738,13 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     ? ["find", "replace", "gotoLine"]
     : ["find", "replace", "gotoLine", "foldAll", "unfoldAll", ...(["typescript", "javascript", "json", "html", "css", "scss", "less", "python", "yaml", "c", "cpp"].includes(language) ? ["format" as const] : []), ...(["typescript", "javascript", "python", "c", "cpp"].includes(language) ? ["definition", "references", "rename"] as const : [])];
   const supportedActionsKey = supportedEditorActions.join(",");
-  const monacoActionShortcuts = useMemo<Partial<Record<EditorAction, string>>>(() => {
-    if (canRenderMarkdown) return {};
+  const [markdownActionShortcuts, setMarkdownActionShortcuts] = useState<{
+    tabId: string; workspaceRoot: string; shortcuts: Partial<Record<EditorAction, string>>;
+  } | null>(null);
+  const editorActionShortcuts = useMemo<Partial<Record<EditorAction, string>>>(() => {
+    if (canRenderMarkdown) return markdownActionShortcuts && markdownActionShortcuts.tabId === activeTab?.id
+      && workspaceRootsEqual(markdownActionShortcuts.workspaceRoot, workingDirectory)
+      ? markdownActionShortcuts.shortcuts : { gotoLine: "", replace: "" };
     const service = (editorRef.current as unknown as {
       _standaloneKeybindingService?: { lookupKeybinding?: (commandId: string) => { getLabel?: () => string | null } | null | undefined };
     } | null)?._standaloneKeybindingService;
@@ -759,7 +764,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       next[action] = binding?.getLabel?.() || "";
     }
     return next;
-  }, [canRenderMarkdown, editorEpoch, activeTabPath, supportedActionsKey]);
+  }, [canRenderMarkdown, editorEpoch, activeTabPath, activeTab?.id, workingDirectory, supportedActionsKey, markdownActionShortcuts]);
+  const gotoLineShortcut = editorActionShortcuts.gotoLine ?? formatShortcutForDisplay("Ctrl+G");
   const askSelectionShortcut = formatShortcutForDisplay("Mod+K");
   const outlineShortcut = formatShortcutForDisplay("Mod+Shift+O");
   useEffect(() => {
@@ -1656,7 +1662,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       onSaveAll={() => void saveAll()}
       dirtyCount={tabs.filter((tab) => !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original).length}
       supportedActions={supportedEditorActions}
-      actionShortcuts={monacoActionShortcuts}
+      actionShortcuts={editorActionShortcuts}
       wordWrap={wordWrap}
       onToggleWordWrap={() => setWordWrap((value) => !value)}
       minimap={minimap}
@@ -1770,10 +1776,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   onClick={(event) => handleSetActive(tab.path, { id: tab.id, path: tab.path, tabId: tab.id, focusOwner: event.currentTarget })}
                   onKeyDown={(event) => {
                     if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
-                    const nextIndex = event.key === "ArrowRight" ? (tabIndex + 1) % tabs.length
-                      : event.key === "ArrowLeft" ? (tabIndex - 1 + tabs.length) % tabs.length
+                    const nextIndex = event.key === "ArrowRight" ? tabIndex + 1
+                      : event.key === "ArrowLeft" ? tabIndex - 1
                       : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
-                    if (nextIndex < 0) return;
+                    if (nextIndex < 0 || nextIndex >= tabs.length) return;
                     event.preventDefault();
                     handleSetActive(tabs[nextIndex].path);
                     tabListRef.current!.querySelectorAll<HTMLButtonElement>('[role="tab"]')[nextIndex].focus();
@@ -1884,6 +1890,18 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   resolveUrl={resolveMarkdownUrl}
                   onChange={(value) => updateTabContent(activeTab.path, value)}
                   onMount={mountTextSurface}
+                  onActionShortcuts={(shortcuts) => {
+                    if (!shortcuts) {
+                      setMarkdownActionShortcuts((current) => current?.tabId === activeTab.id
+                        && workspaceRootsEqual(current.workspaceRoot, workingDirectory) ? null : current);
+                      return;
+                    }
+                    const current = useAppStore.getState();
+                    const tab = current.editorTabs.find((tab) => tab.id === activeTab.id);
+                    if (!workspaceRootsEqual(current.workingDirectory, workingDirectory) || !tab
+                      || !editorPathsEqual(tab.path, current.activeTabPath, workingDirectory)) return;
+                    setMarkdownActionShortcuts({ tabId: activeTab.id, workspaceRoot: workingDirectory, shortcuts });
+                  }}
                   bufferTransactions={activeTab.pendingBufferTransactions}
                   onConsumeBufferTransactions={() => useAppStore.getState().consumeEditorBufferTransactions(activeTab.path, workingDirectory)}
                 />
@@ -2107,7 +2125,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                 </button>
               )}
               {showEditorToolbar && (canGoToLine ? <button type="button" className="mc-editor-status-cursor"
-                title={`${selectionStatus} · ${tr("跳转到行/列")} · ${monacoActionShortcuts.gotoLine || formatShortcutForDisplay("Ctrl+G")}`}
+                title={`${selectionStatus} · ${tr("跳转到行/列")}${gotoLineShortcut ? ` · ${gotoLineShortcut}` : ""}`}
                 aria-label={`${selectionStatus} · ${tr("跳转到行/列")}`} onClick={() => runEditorAction("gotoLine")}>{selectionStatus}</button>
                 : <span className="mc-editor-status-cursor" title={selectionStatus}>{selectionStatus}</span>)}
             </div>

@@ -1639,17 +1639,19 @@ describe("EditorPanel", () => {
     expect(tab(0).getAttribute("tabindex")).toBe("0");
     expect(tab(1).getAttribute("tabindex")).toBe("-1");
 
+    tab(0).focus();
     fireEvent.keyDown(tab(0), { key: "ArrowLeft" });
-    expect(useAppStore.getState().activeTabPath).toBe(paths[2]);
-    expect(document.activeElement).toBe(tab(2));
-    await settleEditorTimers();
-    expect(document.activeElement).toBe(tab(2));
-    fireEvent.keyDown(tab(2), { key: "ArrowRight" });
+    expect(useAppStore.getState().activeTabPath).toBe(paths[0]);
     expect(document.activeElement).toBe(tab(0));
     await settleEditorTimers();
     expect(document.activeElement).toBe(tab(0));
     fireEvent.keyDown(tab(0), { key: "End" });
     expect(tab(2).getAttribute("aria-selected")).toBe("true");
+    await settleEditorTimers();
+    expect(document.activeElement).toBe(tab(2));
+    fireEvent.keyDown(tab(2), { key: "ArrowRight" });
+    expect(useAppStore.getState().activeTabPath).toBe(paths[2]);
+    expect(document.activeElement).toBe(tab(2));
     await settleEditorTimers();
     expect(document.activeElement).toBe(tab(2));
     fireEvent.keyDown(tab(2), { key: "Home" });
