@@ -4,7 +4,7 @@ from __future__ import annotations
 import base64
 import codecs
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import regex
 from pathspec.gitignore import GitIgnoreSpec
 from io import IncrementalNewlineDecoder, StringIO
@@ -169,11 +169,13 @@ async def _current_text(service, path) -> str | None:
 
 
 async def executor_write_file(tool, args: dict, context) -> ToolResult:
+    from backend.environments.manager import LocalEnvironment
+
     try:
         async with ExecutorWorkspaceService(context) as service:
             path = service.resolve(args.get("file_path") or args.get("path") or "")
             content = args["content"]
-            if not getattr(service, "is_remote", False):
+            if isinstance(service.environment, LocalEnvironment):
                 from backend.agent.plans import is_current_plan_file
 
                 local_target = Path(path.native)
