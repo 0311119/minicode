@@ -948,6 +948,7 @@ export interface WorkspaceSlice {
   setLeftSidebarWidth: (w: number, options?: { persist?: boolean; preserveCollapsed?: boolean }) => void;
   toggleLeftSidebar: () => void;
   setRightSidebarWidth: (w: number, options?: { mainContentWidth?: number; persist?: boolean }) => void;
+  setRightPanelOpen: (open: boolean) => void;
   toggleRightPanel: () => void;
   setRightPanelExpanded: (expanded: boolean) => void;
   openGitReview: (request: Omit<GitReviewRequest, "id">) => void;

@@ -8,8 +8,9 @@ import { FileBrowserControls, FileBrowserFrame, OpenFileEmptyState } from "./Fil
 import { useFileBrowserShell } from "./file-browser-state";
 
 /** A selected directory changes the browser, while the task retains its execution owner. */
-export function FilesPanel({ active = true }: { active?: boolean }) {
+export function FilesPanel({ active = true, reuseCodeExplorer = false }: { active?: boolean; reuseCodeExplorer?: boolean }) {
   const { t } = useI18n();
+  const appMode = useAppStore(state => state.appMode);
   const conversationId = useAppStore(state => state.conversationId);
   const conversation = useAppStore(state => state.conversations.find(item => item.id === state.conversationId));
   const connected = useAppStore(state => state.isConnected);
@@ -25,11 +26,13 @@ export function FilesPanel({ active = true }: { active?: boolean }) {
   const treeVisible = useFileBrowserShell(state => state.treeVisible);
   const opened = useRef(false);
   useEffect(() => {
-    if (active && !pendingSwitch && !opened.current) {
+    if (active && !reuseCodeExplorer && !pendingSwitch && !opened.current) {
       opened.current = true;
       useFileBrowserShell.getState().setTreeVisible(true, { animate: false });
     }
-  }, [active, pendingSwitch]);
+  }, [active, pendingSwitch, reuseCodeExplorer]);
+
+  if (reuseCodeExplorer) return null;
 
   return <div className="mc-files-panel">
     {pendingSwitch ? <div className="mc-files-panel-loading" role="status" aria-label={t("正在加载文件…")}><LoaderCircle size={18} className="animate-spin" /></div>
@@ -38,7 +41,7 @@ export function FilesPanel({ active = true }: { active?: boolean }) {
       <ConversationFilesTree key={`${owner.scopeId}:${owner.executionCwd}:${browserRoot}`}
         owner={owner} browserRoot={browserRoot} rootSelected={Boolean(selectedRoot)} onRootChange={path => useAppStore.getState().setFileBrowserRoot(owner.scopeId, path)}
         connected={active && connected && !pendingSwitch && treeVisible} version={version} navigationPosition="header"
-        renderFrame={(tree) => <FileBrowserFrame navigation={<nav className="mc-file-browser-empty-nav" aria-label={t("文件路径")}><span className="mc-file-browser-empty-path">{workspaceFileSystemRoot(browserRoot)}</span></nav>} tree={tree} treeAvailable={Boolean(browserRoot)}
+        renderFrame={(tree, rootNavigation) => <FileBrowserFrame navigation={appMode === "code" ? rootNavigation : <nav className="mc-file-browser-empty-nav" aria-label={t("文件路径")}><span className="mc-file-browser-empty-path">{workspaceFileSystemRoot(browserRoot)}</span></nav>} tree={tree} treeAvailable={Boolean(browserRoot)}
           controls={<FileBrowserControls onSearch={() => useAppStore.getState().openWorkspaceSearch({ owner, root: browserRoot,
             initialQuery: window.getSelection()?.toString() || undefined })} />}><OpenFileEmptyState /></FileBrowserFrame>} />
     </div>

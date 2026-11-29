@@ -16,6 +16,7 @@ import { ChatErrorFallback } from "../components/ChatErrorFallback";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
 import { isCompactWorkbenchViewport } from "../stores/shared-helpers";
 import { PanelVisibilityContext, usePanelVisible } from "./panelVisibility";
+import { setCodeMainChatVisible, type CodeMainChatVisibility } from "./code-main-chat";
 
 const loadEditorPanel = () => import("../panels/EditorPanel").then((module) => ({ default: module.EditorPanel }));
 
@@ -32,6 +33,7 @@ interface MainSlotsProps {
   forceChat?: boolean;
   titlebarActions?: HTMLDivElement | null;
   rightSidebarInline?: boolean;
+  onCodeChatVisibilityChange?: (visibility: CodeMainChatVisibility) => void;
 }
 
 export const MainSlots = ({
@@ -39,6 +41,7 @@ export const MainSlots = ({
   forceChat: requestedForceChat = false,
   titlebarActions,
   rightSidebarInline: rightSidebarInlineProp,
+  onCodeChatVisibilityChange,
 }: MainSlotsProps) => {
   const { t: tr } = useI18n();
   const parentVisible = usePanelVisible();
@@ -57,7 +60,6 @@ export const MainSlots = ({
   const focusPanel = useAppStore((s) => s.focusPanel);
   const togglePanelMaximized = useAppStore((s) => s.togglePanelMaximized);
   const resizePanel = useAppStore((s) => s.resizePanel);
-  const setWorkbenchLayout = useAppStore((s) => s.setWorkbenchLayout);
   const hasOpenEditor = useAppStore((s) => s.editorTabs.length > 0);
   const conversationId = useAppStore((s) => s.conversationId);
   const pendingConversationSwitchId = useAppStore((s) => s.pendingConversationSwitchId);
@@ -68,13 +70,11 @@ export const MainSlots = ({
   const rightStackTab = useAppStore((s) => s.rightStackTab);
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
   const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
-  const activeEditorOpenRequestId = useAppStore((s) => s.activeEditorOpenRequestId);
   const contextCardCollapsed = useAppStore((s) => s.contextCardCollapsed);
   const contextCardPinned = useAppStore((s) => s.contextCardPinned);
   const toggleContextCard = useAppStore((s) => s.toggleContextCard);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const [compact, setCompact] = useState(false);
-  const [compactCodePane, setCompactCodePane] = useState<"editor" | "chat">("editor");
   const [summaryDisplayMode, setSummaryDisplayMode] = useState(() => threadSummaryDisplayMode(window.innerWidth));
 
   const rightSidebarInline = rightSidebarInlineProp ?? (rightPanelOpen && !floating && !isCompactWorkbenchViewport());
@@ -90,7 +90,7 @@ export const MainSlots = ({
   const maximizedSlot = panelSlots.find((slot) => slot.maximized) ?? null;
   const effectiveMaximizedSlot = forceChat ? null : maximizedSlot;
   const tabbed = mode === "tabs";
-  const effectiveCompactChat = compact && !effectiveMaximizedSlot && !rightToolSidebarInline && compactCodePane === "chat";
+  const effectiveCompactChat = compact && !tabbed && !effectiveMaximizedSlot && !rightToolSidebarInline && focusedSlot.kind === "chat";
   const activeSlot = forceChat
     ? chatSlot
     : effectiveMaximizedSlot
@@ -103,6 +103,10 @@ export const MainSlots = ({
     if (tabbed || compact || rightToolSidebarInline || !auxiliarySlot) return [activeSlot];
     return [auxiliarySlot, chatSlot];
   }, [activeSlot, auxiliarySlot, chatSlot, compact, effectiveMaximizedSlot, forceChat, rightToolSidebarInline, tabbed]);
+  const chatVisible = visibleSlots.some(slot => slot.kind === "chat");
+  useLayoutEffect(() => {
+    onCodeChatVisibilityChange?.({ visible: chatVisible, auxiliarySlotId: auxiliarySlot?.id });
+  }, [auxiliarySlot?.id, chatVisible, onCodeChatVisibilityChange]);
   const editorVisited = useRef(false);
   if (visibleSlots.some((slot) => slot.kind === "editor")) editorVisited.current = true;
   const keepEditorMounted = hasOpenEditor || editorVisited.current;
@@ -113,14 +117,6 @@ export const MainSlots = ({
     return [chatSlot, ...editorSlot && keepEditorMounted ? [editorSlot] : [],
       ...allPanelSlots.filter(slot => slot.kind === "file")];
   }, [chatSlot, editorSlot, keepEditorMounted, allPanelSlots]);
-
-  useEffect(() => {
-    if (!compact || appMode !== "code") setCompactCodePane("editor");
-  }, [appMode, compact]);
-
-  useEffect(() => {
-    if (activeEditorOpenRequestId && compact) setCompactCodePane("editor");
-  }, [activeEditorOpenRequestId, compact]);
 
   useLayoutEffect(() => {
     const surface = surfaceRef.current!;
@@ -160,20 +156,14 @@ export const MainSlots = ({
 
   const toggleCodeSplitLayout = () => {
     if (rightToolSidebarInline) {
-      if (effectiveMaximizedSlot) togglePanelMaximized(effectiveMaximizedSlot.id);
       toggleRightPanel();
-      setWorkbenchLayout("split");
+      setCodeMainChatVisible(true, { auxiliarySlotId: auxiliarySlot?.id, preserveFocus: true });
       return;
     }
-    if (effectiveMaximizedSlot) togglePanelMaximized(effectiveMaximizedSlot.id);
-    setWorkbenchLayout(tabbed || effectiveMaximizedSlot ? "split" : "tabs");
+    setCodeMainChatVisible(tabbed || Boolean(effectiveMaximizedSlot), { auxiliarySlotId: auxiliarySlot?.id, preserveFocus: true });
   };
   const toggleCompactCodePane = () => {
-    const nextPane = effectiveCompactChat ? "editor" : "chat";
-    if (effectiveMaximizedSlot) togglePanelMaximized(effectiveMaximizedSlot.id);
-    setCompactCodePane(nextPane);
-    const target = nextPane === "chat" ? chatSlot : auxiliarySlot;
-    if (target) focusPanel(target.id);
+    setCodeMainChatVisible(!chatVisible, { auxiliarySlotId: auxiliarySlot?.id, preserveSplitLayout: true });
   };
   const layoutActions = showEditorLayout && (
     <div className="mc-workbench-layout-actions" role="group" aria-label={tr("工作区布局")}>
@@ -198,9 +188,9 @@ export const MainSlots = ({
       ><Columns2 size={15} /></button> : !rightToolSidebarInline && <button
         type="button"
         className="btn-ghost mc-icon-button"
-        aria-label={effectiveCompactChat ? tr("切换到编辑器") : tr("切换到主聊天")}
-        title={effectiveCompactChat ? tr("切换到编辑器") : tr("切换到主聊天")}
-        aria-pressed={effectiveCompactChat}
+        aria-label={chatVisible ? tr("切换到编辑器") : tr("切换到主聊天")}
+        title={chatVisible ? tr("切换到编辑器") : tr("切换到主聊天")}
+        aria-pressed={chatVisible}
         onClick={toggleCompactCodePane}
       >{effectiveCompactChat ? <Code2 size={15} /> : <MessageCircle size={15} />}</button>}
       <button
@@ -284,6 +274,7 @@ export const MainSlots = ({
               <div
                 key={slot.id}
                 className="mc-main-slot-frame"
+                id={slot.kind === "chat" ? "workbench-main-chat" : undefined}
                 data-panel-slot-id={slot.id}
                 data-panel-slot-kind={slot.kind}
                 style={{
@@ -338,11 +329,7 @@ export const MainSlots = ({
                             className="btn-ghost mc-icon-button"
                             aria-label={tr("关闭主聊天")}
                             title={tr("关闭主聊天")}
-                            onClick={() => {
-                              if (effectiveMaximizedSlot?.id === slot.id) togglePanelMaximized(slot.id);
-                              setWorkbenchLayout("tabs");
-                              if (auxiliarySlot) focusPanel(auxiliarySlot.id);
-                            }}
+                            onClick={() => setCodeMainChatVisible(false, { auxiliarySlotId: auxiliarySlot?.id })}
                           ><X size={14} aria-hidden="true" /></button>
                         </>
                       )}

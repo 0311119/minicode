@@ -387,7 +387,9 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
 
   const scrollToTreePath = useCallback((path: string) => {
     const rows = Array.from(listRef.current?.querySelectorAll<HTMLElement>("[data-tree-path]") ?? []);
-    const row = rows.find((item) => isSameTreePath(item.dataset.treePath, path, workingDirectory));
+    const row = rows.find((item) => isSameTreePath(item.dataset.treePath, path, workingDirectory))
+      ?? (isSameTreePath(path, workingDirectory, workingDirectory)
+        ? rows.find(item => item.tabIndex === 0) ?? rows[0] : undefined);
     if (!row) return;
     row.scrollIntoView({ block: "center" });
     row.focus({ preventScroll: true });

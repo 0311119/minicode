@@ -349,8 +349,8 @@ describe("MainSlots", () => {
     expect(useAppStore.getState().workbenchLayout).toBe("split");
 
     act(() => useAppStore.getState().focusPanel("main-chat"));
-    expect(chatFrame.style.display).toBe("none");
-    expect(editor.closest<HTMLElement>('[data-panel-slot-kind="editor"]')?.style.display).toBe("flex");
+    expect(chatFrame.style.display).toBe("flex");
+    expect(editor.closest<HTMLElement>('[data-panel-slot-kind="editor"]')?.style.display).toBe("none");
     act(() => { surfaceWidth = 1000; notifySurfaceResize(); });
     expect(chatFrame.style.display).toBe("flex");
     expect(screen.getByRole("separator", { name: "调整主面板宽度" })).toBeTruthy();

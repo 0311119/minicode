@@ -1,5 +1,5 @@
 import { useI18n, type Translate } from "../i18n";
-import { lazy, memo, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { RefreshCw, X } from "../lib/icons";
 import { getWebSocket } from "../hooks/useWebSocket";
@@ -23,6 +23,7 @@ import { useEscapeKey, useFocusTrap } from "../hooks/useFocusTrap";
 import { getConnectionPresentation } from "./connectionPresentation";
 import { toggleAutomationsSidebar, useAutomationsPageState } from "../lib/automations-navigation";
 import { PanelVisibilityContext } from "./panelVisibility";
+import { setCodeMainChatVisible, type CodeMainChatVisibility } from "./code-main-chat";
 
 const SkillsMarketplace = lazy(() => import("../overlays/SkillsMarketplace").then((m) => ({ default: m.SkillsMarketplace })));
 const ProjectsPage = lazy(() => import("./ProjectsPage").then((m) => ({ default: m.ProjectsPage })));
@@ -117,10 +118,12 @@ const WorkbenchModeShell = ({
   mode,
   titlebarActions,
   rightSidebarInline = false,
+  onCodeChatVisibilityChange,
 }: {
   mode: "cowork" | "code";
   titlebarActions?: HTMLDivElement | null;
   rightSidebarInline?: boolean;
+  onCodeChatVisibilityChange?: (visibility: CodeMainChatVisibility) => void;
 }) => {
   const ensureCodeLayout = useAppStore((s) => s.ensureCodeLayout);
   const workbenchLayout = useAppStore((s) => s.workbenchLayout);
@@ -138,6 +141,7 @@ const WorkbenchModeShell = ({
           forceChat={mode === "cowork"}
           titlebarActions={titlebarActions}
           rightSidebarInline={rightSidebarInline}
+          onCodeChatVisibilityChange={onCodeChatVisibilityChange}
         />
       </div>
     </>
@@ -248,8 +252,6 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const setRightPanelExpanded = useAppStore((s) => s.setRightPanelExpanded);
   const editorOpenRequestId = useAppStore((s) => s.activeEditorOpenRequestId);
   const rightStackTab = useAppStore((s) => s.rightStackTab);
-  const workbenchLayout = useAppStore((s) => s.workbenchLayout);
-  const setWorkbenchLayout = useAppStore((s) => s.setWorkbenchLayout);
   const toggleLeftSidebar = useAppStore((s) => s.toggleLeftSidebar);
   const toggleRightPanel = useAppStore((s) => s.toggleRightPanel);
   const nativeTitlebar = isMacDesktop();
@@ -272,7 +274,11 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const rightPanelAvailable = !automationsOpen && !projectsOpen && !skillsMarketplaceOpen && (rightPanelExpanded || sideChatOpen || appMode !== "code" || !codePanelMaximized);
   const expandedRight = rightPanelExpanded && rightPanelOpen && rightPanelAvailable;
   const rightSidebarInline = !compact && !expandedRight && rightPanelOpen && rightPanelAvailable;
-  const codePrimaryChatOpen = !compact && appMode === "code" && !rightPanelOpen && !codePanelMaximized && workbenchLayout === "split";
+  const [codeChatVisibility, setCodeChatVisibility] = useState<CodeMainChatVisibility>({ visible: false });
+  const onCodeChatVisibilityChange = useCallback((next: CodeMainChatVisibility) => {
+    setCodeChatVisibility(current => current.visible === next.visible && current.auxiliarySlotId === next.auxiliarySlotId ? current : next);
+  }, []);
+  const codePrimaryChatOpen = appMode === "code" && !rightPanelOpen && codeChatVisibility.visible;
   const bottomVisible = !automationsOpen && !codePanelMaximized && !settingsOpen && !projectsOpen && !skillsMarketplaceOpen && !expandedRight;
   const showConversationTitle = !automationsOpen && !settingsOpen && !projectsOpen && !skillsMarketplaceOpen && appMode !== "chat";
   const compactPageGutter = !settingsOpen && !compact && leftPanelAvailable && !automationsOpen && !projectsOpen && leftSidebarWidth > 0;
@@ -334,8 +340,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
   const toggleWorkbenchRightPanel = () => {
     if (expandedRight) { toggleRightPanel(); return; }
     if (appMode === "code") {
-      if (compact) {
-        if (compactPanel !== "right" && !rightPanelOpen) toggleRightPanel();
+      if (compact && rightPanelOpen) {
         setCompactPanel(compactPanel === "right" ? null : "right");
         return;
       }
@@ -343,14 +348,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
         toggleRightPanel();
         return;
       }
-      if (workbenchLayout === "split") {
-        setWorkbenchLayout("tabs");
-      } else {
-        if (activeCodeSlot?.maximized) {
-          useAppStore.getState().togglePanelMaximized(activeCodeSlot.id);
-        }
-        setWorkbenchLayout("split");
-      }
+      setCodeMainChatVisible(!codePrimaryChatOpen, { auxiliarySlotId: codeChatVisibility.auxiliarySlotId });
       return;
     }
     if (nativeTitlebar && !rightPanelOpen && rightStackTab === "tasks") {
@@ -392,9 +390,10 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
         leftPanelControls={compact && !automationsOpen ? "left-sidebar-drawer" : undefined}
         leftPanelAvailable={leftPanelControlsAvailable}
         leftPanelOpen={leftPanelIsOpen}
-        rightPanelControls={compact && !expandedRight ? "right-panel-drawer" : nativeTitlebar ? "workbench-right-sidebar" : undefined}
+        rightPanelControls={appMode === "code" && !rightPanelOpen ? "workbench-main-chat"
+          : compact && !expandedRight ? "right-panel-drawer" : nativeTitlebar ? "workbench-right-sidebar" : undefined}
         rightPanelAvailable={!settingsOpen && rightPanelAvailable}
-        rightPanelOpen={expandedRight || (compact ? compactPanel === "right" : rightPanelOpen || codePrimaryChatOpen)}
+        rightPanelOpen={expandedRight || codePrimaryChatOpen || (compact ? compactPanel === "right" : rightPanelOpen)}
         onToggleLeftPanel={toggleLeftPanel}
         onToggleRightPanel={toggleWorkbenchRightPanel}
       />
@@ -413,6 +412,7 @@ export const WorkbenchShell = memo(function WorkbenchShell() {
                 <div className="workbench-content" style={{ flex: 1, minWidth: 0, minHeight: 0, display: "flex", overflow: "hidden" }}>
                   {appMode === "chat" ? <ChatModeShell /> : <WorkbenchModeShell mode={appMode === "code" ? "code" : "cowork"}
                     rightSidebarInline={rightSidebarInline}
+                    onCodeChatVisibilityChange={onCodeChatVisibilityChange}
                     titlebarActions={nativeTitlebar ? showConversationTitle ? titlebarActions : null : undefined} />}
                 </div>
               </PanelVisibilityContext.Provider>

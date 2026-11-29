@@ -188,15 +188,19 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       }
       set({ rightSidebarWidth: v, rightSidebarWidthRatio: ratio });
     },
-    toggleRightPanel: () =>
-      set((s) => {
+    setRightPanelOpen: (rightPanelOpen) =>
+      set(() => {
         const compact = isCompactWorkbenchViewport();
-        const rightPanelOpen = compact && !s.rightPanelExpanded ? s.compactPanel !== "right" : !s.rightPanelOpen;
         writeLS(LS.layout.rightOpen, rightPanelOpen ? "1" : "0");
         return { rightPanelOpen, rightPanelExpanded: false,
           ...(compact ? { compactPanel: rightPanelOpen ? "right" as const : null } : {}),
           ...(!rightPanelOpen ? { rightStackTabLocked: true } : {}) };
       }),
+    toggleRightPanel: () => {
+      const state = get();
+      const open = isCompactWorkbenchViewport() && !state.rightPanelExpanded ? state.compactPanel !== "right" : !state.rightPanelOpen;
+      state.setRightPanelOpen(open);
+    },
     setRightPanelExpanded: (expanded) => set({ rightPanelExpanded: expanded }),
     openGitReview: (request) => {
       if (get().appMode === "chat") get().setAppMode("code");

@@ -35,6 +35,10 @@ import { fileIcon } from "../lib/file-icons";
 import { workspaceFileTabMenuItems } from "./WorkspaceFileTabs";
 import { ContextMenu } from "../components/ContextMenu";
 import { PanelTabStrip } from "./PanelTabStrip";
+import { setCodeMainChatVisible } from "./code-main-chat";
+import { pickFilesBrowserDirectory, reuseCodeExplorerForFiles, shouldReuseCodeExplorerForFiles } from "./code-files-navigation";
+import { getActiveComposerPromptInput } from "../composer/composer-prompt-input";
+import { pushToast } from "../overlays/ToastContainer";
 import { NewTabPage, type NewTabAction, type NewTabArtifact } from "./NewTabPage";
 import { openArtifactPreview } from "../chat/openAttachmentPreview";
 import { BrowserTab } from "../panels/BrowserTab";
@@ -199,7 +203,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const mainConversationTitle = useAppStore((s) => s.conversations.find((item) => item.id === s.conversationId)?.title || tr("主聊天"));
   const rightStackTab = useAppStore((s) => s.rightStackTab);
   const appMode = useAppStore((s) => s.appMode);
-  const setWorkbenchLayout = useAppStore((s) => s.setWorkbenchLayout);
+  const reuseCodeExplorer = useAppStore(shouldReuseCodeExplorerForFiles);
   const conversationId = useAppStore((s) => s.conversationId);
   const chatMessages = useAppStore((s) => s.messages);
   const inspectorEntries = useAppStore((s) => s.inspectorEntries);
@@ -798,6 +802,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     { id: "diff", title: tr("变更"), keyboardShortcut: formatShortcutForDisplay(shortcutBindings.toggleDiff), icon: <FileDiff {...sidebarIconProps} /> },
     { id: "terminal", title: tr("终端"), keyboardShortcut: formatShortcutForDisplay(shortcutBindings.terminal), icon: <TerminalSquare {...sidebarIconProps} /> },
     { id: "files", title: tr("文件"), keyboardShortcut: formatShortcutForDisplay(shortcutBindings.globalSearch), icon: <NewTabFilesIcon {...sidebarIconProps} /> },
+    ...(appMode === "code" && initialTab === undefined ? [{ id: "browse-directory", title: tr("浏览另一目录…"), menuOnly: true,
+      icon: <NewTabFilesIcon {...sidebarIconProps} /> }] : []),
     { id: "browser", title: tr("浏览器"), isDefaultShortcut: false, icon: <Globe2 {...sidebarIconProps} /> },
     { id: "bottom-terminal", title: tr("打开底部终端"), menuOnly: true, keyboardShortcut: formatShortcutForDisplay(shortcutBindings.bottomPanel), icon: <TerminalSquare {...sidebarIconProps} /> },
   ];
@@ -836,6 +842,11 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     setOpenTabIds(current => current.filter(value => value !== "newtab"));
   };
   const chooseNewTabAction = (id: string) => {
+    if (id === "browse-directory") {
+      void pickFilesBrowserDirectory().then(accepted => { if (accepted) chooseNewTabAction("files"); })
+        .catch(error => pushToast(String(error), "error"));
+      return;
+    }
     if (id === "bottom-terminal") {
       const state = useAppStore.getState();
       state.setRightPanelExpanded(false);
@@ -875,26 +886,35 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     setActiveTab("browser");
   };
 
-  const closeRightPanel = () => {
+  const blurRightPanelFocus = () => {
     // The close control lives inside the panel. Blur it before the next render
     // marks the aside aria-hidden; otherwise Chromium retains focus in a
     // hidden subtree and reports a real accessibility violation.
     const active = document.activeElement;
-    if (active instanceof HTMLElement && sidebarRef.current?.contains(active)) {
+    if (active instanceof HTMLElement && (sidebarRef.current?.contains(active) || titlebar?.contains(active))) {
       active.blur();
     }
-    toggleRightPanel();
+  };
+  const closeRightPanel = () => {
+    blurRightPanelFocus();
+    useAppStore.getState().setRightPanelOpen(false);
   };
 
+  useLayoutEffect(() => {
+    if (initialTab !== undefined || activeTab !== "files" || !ownerVisible || !rightPanelOpen || !reuseCodeExplorer) return;
+    blurRightPanelFocus();
+    reuseCodeExplorerForFiles();
+  }, [activeTab, initialTab, ownerVisible, reuseCodeExplorer, rightPanelOpen]);
+
   const returnToCodeMainChat = () => {
-    const state = useAppStore.getState();
-    setRightPanelExpanded(false);
-    const maximized = state.panelSlots.find((slot) => slot.maximized);
-    if (maximized) state.togglePanelMaximized(maximized.id);
-    if (state.workbenchLayout !== "split") setWorkbenchLayout("split");
-    const chat = state.panelSlots.find((slot) => slot.kind === "chat");
-    if (chat) state.focusPanel(chat.id);
-    if (state.rightPanelOpen) closeRightPanel();
+    closeRightPanel();
+    setCodeMainChatVisible(true);
+    const scope = fileWorkspaceScope(useAppStore.getState());
+    requestAnimationFrame(() => {
+      if (fileWorkspaceScope(useAppStore.getState()) !== scope) return;
+      const composer = getActiveComposerPromptInput();
+      if (composer?.isPrimaryComposer) composer.input.focus({ preventScroll: true });
+    });
   };
 
   useLayoutEffect(() => {
@@ -991,7 +1011,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
           className="mc-sidebar-return-chat"
           aria-label={tr("返回主聊天")}
           title={tr("返回主聊天")}
-          onClick={() => (expanded ? setRightPanelExpanded(false) : returnToCodeMainChat())}
+          onClick={() => appMode === "code" && initialTab === undefined ? returnToCodeMainChat() : setRightPanelExpanded(false)}
         ><MessageCircle size={15} /><span>{expanded ? mainConversationTitle : tr("主聊天")}</span></button>}
         <PanelTabStrip key={tabScopeKey} ref={tabListRef} scope={tabScopeKey} label={tr("右侧栏面板")}
           dragging={draggingTab} reducedMotion={reducedMotion} tabs={orderedTabs.map(({ panel: t, nativeId, key }) => ({
@@ -1230,7 +1250,8 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
               onTabsChanged={setTerminalTabs} onActivateTab={() => activateTab("terminal")}
               onTabClosed={(id, active) => nativeTabClosed("terminal", id, active)} onLastTabClosed={() => closeOpenTab("terminal")} />
           </Suspense>}
-          {panelTab === "files" && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyFilesPanel active={ownerVisible && activeTab === "files"} /></Suspense>}
+          {panelTab === "files" && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyFilesPanel active={ownerVisible && activeTab === "files"}
+            reuseCodeExplorer={initialTab === undefined && reuseCodeExplorer} /></Suspense>}
           {panelTab === "newtab" && <NewTabPage actions={newTabActions} onSelect={chooseNewTabAction} artifacts={newTabArtifacts} onOpenArtifact={openNewTabArtifact}
             active={ownerVisible && activeTab === "newtab"} onOpenFile={openNewTabFile} onOpenUrl={openNewTabUrl} />}
           {panelTab === "goal" && goalsEnabled && <Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyGoalPanel key={conversationId || ""}

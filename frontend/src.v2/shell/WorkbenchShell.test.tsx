@@ -2,6 +2,8 @@
 
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useLayoutEffect } from "react";
+import type { CodeMainChatVisibility } from "./code-main-chat";
 import { __resetOpenWebInBrowserForTests, subscribeBrowserRequests } from "../chat/openWebInBrowser";
 
 vi.hoisted(() => {
@@ -36,8 +38,15 @@ vi.mock("./SidebarRight", () => ({
 }));
 
 vi.mock("./MainSlots", () => ({
-  MainSlots: ({ forceChat }: { forceChat?: boolean }) => {
+  MainSlots: ({ forceChat, mode, rightSidebarInline, onCodeChatVisibilityChange }: {
+    forceChat?: boolean; mode?: "split" | "tabs"; rightSidebarInline?: boolean;
+    onCodeChatVisibilityChange?: (visibility: CodeMainChatVisibility) => void;
+  }) => {
     workspaceRenders();
+    useLayoutEffect(() => {
+      onCodeChatVisibilityChange?.({ visible: Boolean(forceChat || mode === "split" && !rightSidebarInline),
+        auxiliarySlotId: useAppStore.getState().panelSlots.find(slot => slot.kind === "editor")?.id });
+    }, [forceChat, mode, onCodeChatVisibilityChange, rightSidebarInline]);
     return <main>{forceChat ? "Chat" : "Code workspace"}<textarea data-composer-input aria-label="主对话输入" /></main>;
   },
 }));
