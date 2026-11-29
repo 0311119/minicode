@@ -56,6 +56,9 @@ export const SearchResultRow = ({
       data-tree-path={result.path}
       title={result.path}
       onClick={openResult}
+      onDoubleClick={() => {
+        if (!isDir) useAppStore.getState().openEditorFile(result.path, result.name, { exact: true, preview: false });
+      }}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();

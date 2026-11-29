@@ -16,6 +16,7 @@ import {
   type WorkspaceTreeNode,
 } from "../protocol/workspace";
 import { useAppStore } from "../stores";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
 import type { FileTreeRevealRequest } from "../stores/types";
@@ -73,6 +74,8 @@ import {
 export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const { t: tr } = useI18n();
   const globalSearchEnabled = useAppStore(s => capabilityFeatureEnabled(s.runtimeCapabilities, "global_search", true));
+  const workspaceSearchBindings = useAppStore(s => s.shortcutBindings.workspaceSearch);
+  const workspaceSearchShortcut = formatShortcutForDisplay(workspaceSearchBindings.filter(Boolean));
   const workspaceSearchOpen = useAppStore((state) => state.workspaceSearchOpen);
   const [tree, setTree] = useState<WorkspaceTreeNode | null>(null);
   const [isListScrolling, setIsListScrolling] = useState(false);
@@ -689,7 +692,7 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
       </div>
       {workspaceMenu && workspaceRootsEqual(workspaceMenu.path, workingDirectory) && <WorkspaceContextMenu path={workspaceMenu.path} position={workspaceMenu} onClose={() => setWorkspaceMenu(null)} />}
       <div style={fileTreeToolbarStyle}>
-        <button type="button" className="mc-icon-button mc-icon-button-compact file-tree-action" aria-label={tr("搜索项目内容")} title={tr("搜索项目内容 · Ctrl+Shift+F")} disabled={!globalSearchEnabled} onClick={() => useAppStore.getState().openWorkspaceSearch()}><Search size={14} /></button>
+        <button type="button" className="mc-icon-button mc-icon-button-compact file-tree-action" aria-label={tr("搜索项目内容")} title={workspaceSearchShortcut ? `${tr("搜索项目内容")} · ${workspaceSearchShortcut}` : tr("搜索项目内容")} disabled={!globalSearchEnabled} onClick={() => useAppStore.getState().openWorkspaceSearch()}><Search size={14} /></button>
         <div style={fileTreeSearchStyle}>
           <Search size={14} aria-hidden="true" />
           <input aria-label={tr("搜索工作区文件")} value={query} onChange={(event) => setQuery(event.target.value)} placeholder={tr("搜索文件")} style={fileTreeSearchInputStyle} />
