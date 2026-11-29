@@ -268,7 +268,7 @@ async def test_protocol_start_restore_catalogs_and_files_do_not_bind_a_model(
                 assert capabilities["vision"] is True and capabilities["parallel_tool_calls"] is False
             assert sampling_calls == []
             assert all(call["model_override"] == selected_model for call in adapter_calls)
-            assert not any(event["type"] == "error" for event in socket.sent)
+            assert not any(event["type"] == "error" for event in socket.sent), [event for event in socket.sent if event["type"] == "error"]
         finally:
             await socket.finish(task)
         reconnect = ProtocolSocket(socket.query_params["session_id"])

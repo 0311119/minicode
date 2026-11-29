@@ -3011,6 +3011,13 @@ def test_runner_persists_external_tool_pollution_immediately_before_next_llm_or_
         "backend.memory.generation.schedule_memory_forgetting",
         lambda **_kwargs: None,
     )
+    # This direct foreground-run fixture has no registered run task for the
+    # maintenance worker to await. Keep background startup out of the immediate
+    # eviction/queued-revision assertion, just like the forgetting worker.
+    monkeypatch.setattr(
+        "backend.memory.generation.schedule_memory_startup",
+        lambda **_kwargs: None,
+    )
 
     try:
         _run_session_scenario(
