@@ -397,8 +397,14 @@ def _extract_transcript_turns(
             if turn["id"] not in active_set:
                 if terminal in {"interrupted", "cancelled"}:
                     turn["status"] = "interrupted"
+                    turn["error"] = None
                 elif terminal == "failed":
                     turn["status"] = "failed"
+                    raw_turn_error = msg.get("turn_error")
+                    if isinstance(raw_turn_error, dict) and raw_turn_error:
+                        turn["error"] = copy.deepcopy(raw_turn_error)
+                    elif str(msg.get("failure_message") or "").strip():
+                        turn["error"] = {"message": str(msg["failure_message"])}
 
             reasoning_emitted = False
             blocks = msg.get("blocks")

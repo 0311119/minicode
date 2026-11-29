@@ -2963,3 +2963,242 @@ def test_app_server_skills_extra_roots_contract_and_discovery(
         assert service.runtime_skill_roots is not None and service.runtime_skill_roots._closed is True
 
     asyncio.run(scenario())
+
+
+def test_app_server_empty_and_partial_failed_or_interrupted_turns_persist_status_and_error_across_cold_read(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import json
+    from unittest.mock import patch
+    from backend.app_server.service import AppServerService
+    from backend.conversations.repository import ConversationRepository
+    from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType
+
+    class _TurnScenarioLLM(LLMAdapter):
+        def __init__(self) -> None:
+            self._settings = LLMSettings(api_key="test", provider="custom", model="mock-model")
+            self.mode = "ok"
+            self.stream_started = asyncio.Event()
+            self.release_cancel = asyncio.Event()
+
+        def model_id(self) -> str:
+            return "mock-model"
+
+        async def simple_chat(self, messages) -> str:
+            return "OK"
+
+        async def stream_chat(self, messages, tools=None, metadata=None):
+            if self.mode == "partial_fail":
+                yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="OWNED_PARTIAL_FAIL")
+                yield StreamEvent(
+                    type=StreamEventType.ERROR,
+                    content="HTTP 400: OWNED_PROVIDER_TERMINAL_FAILURE",
+                    raw={"codexErrorInfo": "badRequest", "additionalDetails": {"status": 400}},
+                )
+                return
+            if self.mode == "empty_cancel":
+                self.stream_started.set()
+                await self.release_cancel.wait()
+                yield StreamEvent(type=StreamEventType.DONE)
+                return
+            if self.mode == "partial_cancel":
+                yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="OWNED_PARTIAL_CANCEL")
+                self.stream_started.set()
+                await self.release_cancel.wait()
+                yield StreamEvent(type=StreamEventType.DONE)
+                return
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="OWNED_OK_RESPONSE")
+            yield StreamEvent(type=StreamEventType.DONE)
+
+    async def _wait_for_turn(service: AppServerService, thread_id: str, turn_id: str) -> None:
+        active = service._active_turns.get((thread_id, turn_id))
+        if active is not None:
+            await asyncio.wait_for(active.task, 5)
+
+    async def _read_turn_across_endpoints(service: AppServerService, thread_id: str, turn_id: str, rpc: _RpcSessionRecorder):
+        read_res = await service.handle_thread_read({"threadId": thread_id, "includeTurns": True}, rpc)
+        resume_res = await service.handle_thread_resume({"threadId": thread_id}, rpc)
+        listed_res = await service.handle_thread_turns_list({"threadId": thread_id, "limit": 20, "itemsView": "full"}, rpc)
+        read_turn = next(t for t in read_res["thread"]["turns"] if t["id"] == turn_id)
+        resume_turn = next(t for t in resume_res["thread"]["turns"] if t["id"] == turn_id)
+        listed_turn = next(t for t in listed_res["data"] if t["id"] == turn_id)
+        return read_turn, resume_turn, listed_turn
+
+    async def scenario() -> None:
+        rt = _isolated_app_runtime(monkeypatch, tmp_path)
+        try:
+            workspace = tmp_path / "ws"
+            workspace.mkdir()
+            repo = ConversationRepository(base_dir=tmp_path / "repos")
+            llm = _TurnScenarioLLM()
+
+            service = AppServerService(repository=repo, default_workspace=workspace, llm_factory=lambda _: llm)
+            rpc = _RpcSessionRecorder()
+            thread_a = (await service.handle_thread_start({"cwd": str(workspace)}, rpc))["thread"]["id"]
+            thread_b = (await service.handle_thread_start({"cwd": str(workspace)}, rpc))["thread"]["id"]
+            rpc.events.clear()
+
+            # 1. Empty failed turn before first model byte (prep/session failure after user prompt append).
+            def failing_create_session(*_args, **_kwargs):
+                raise RuntimeError("Pre-model preparation failure")
+
+            with patch("backend.sdk.create_session", side_effect=failing_create_session), patch(
+                "backend.config.load_config",
+                return_value=AppConfig(llm=LLMSettings(api_key="test", provider="custom", model="mock-model")),
+            ):
+                started_empty_fail = await service.handle_turn_start(
+                    {"threadId": thread_a, "input": [{"type": "text", "text": "Prompt before prep failure"}]},
+                    rpc,
+                )
+                empty_fail_tid = started_empty_fail["turn"]["id"]
+                await _wait_for_turn(service, thread_a, empty_fail_tid)
+
+            empty_fail_live = [
+                e["params"]["turn"]
+                for e in rpc.events
+                if e["method"] == "turn/completed" and e["params"]["turn"]["id"] == empty_fail_tid
+            ]
+            assert len(empty_fail_live) == 1
+            assert empty_fail_live[0]["status"] == "failed"
+            live_empty_fail_error = empty_fail_live[0]["error"]
+            assert live_empty_fail_error and live_empty_fail_error["message"]
+
+            for view in await _read_turn_across_endpoints(service, thread_a, empty_fail_tid, rpc):
+                assert view["status"] == "failed"
+                assert view["error"] == live_empty_fail_error
+                assert [item["type"] for item in view["items"]] == ["userMessage"]
+                assert all(item["type"] != "agentMessage" for item in view["items"])
+
+            # 2. Empty interrupted/cancelled turn (before any assistant text/tool/thinking).
+            llm.mode = "empty_cancel"
+            llm.stream_started.clear()
+            llm.release_cancel.clear()
+            rpc.events.clear()
+            with patch(
+                "backend.config.load_config",
+                return_value=AppConfig(llm=LLMSettings(api_key="test", provider="custom", model="mock-model")),
+            ):
+                started_empty_cancel = await service.handle_turn_start(
+                    {"threadId": thread_a, "input": [{"type": "text", "text": "Prompt before empty cancel"}]},
+                    rpc,
+                )
+                empty_cancel_tid = started_empty_cancel["turn"]["id"]
+                await asyncio.wait_for(llm.stream_started.wait(), 5)
+                await service.handle_turn_interrupt({"threadId": thread_a, "turnId": empty_cancel_tid}, rpc)
+                llm.release_cancel.set()
+                await _wait_for_turn(service, thread_a, empty_cancel_tid)
+
+            empty_cancel_live = [
+                e["params"]["turn"]
+                for e in rpc.events
+                if e["method"] == "turn/completed" and e["params"]["turn"]["id"] == empty_cancel_tid
+            ]
+            assert len(empty_cancel_live) == 1
+            assert empty_cancel_live[0]["status"] == "interrupted"
+            assert empty_cancel_live[0].get("error") is None
+
+            for view in await _read_turn_across_endpoints(service, thread_a, empty_cancel_tid, rpc):
+                assert view["status"] == "interrupted"
+                assert view["error"] is None
+                assert [item["type"] for item in view["items"]] == ["userMessage"]
+                assert all(item["type"] != "agentMessage" for item in view["items"])
+
+            # 3. Partial text followed by structured provider error.
+            llm.mode = "partial_fail"
+            rpc.events.clear()
+            with patch(
+                "backend.config.load_config",
+                return_value=AppConfig(llm=LLMSettings(api_key="test", provider="custom", model="mock-model")),
+            ):
+                started_partial_fail = await service.handle_turn_start(
+                    {"threadId": thread_a, "input": [{"type": "text", "text": "Prompt partial then fail"}]},
+                    rpc,
+                )
+                partial_fail_tid = started_partial_fail["turn"]["id"]
+                await _wait_for_turn(service, thread_a, partial_fail_tid)
+
+            partial_fail_live = [
+                e["params"]["turn"]
+                for e in rpc.events
+                if e["method"] == "turn/completed" and e["params"]["turn"]["id"] == partial_fail_tid
+            ]
+            assert len(partial_fail_live) == 1
+            assert partial_fail_live[0]["status"] == "failed"
+            live_partial_fail_error = partial_fail_live[0]["error"]
+            assert "OWNED_PROVIDER_TERMINAL_FAILURE" in live_partial_fail_error["message"]
+
+            for view in await _read_turn_across_endpoints(service, thread_a, partial_fail_tid, rpc):
+                assert view["status"] == "failed"
+                assert view["error"] == live_partial_fail_error
+                agent_items = [item for item in view["items"] if item["type"] == "agentMessage"]
+                assert len(agent_items) == 1 and agent_items[0]["text"] == "OWNED_PARTIAL_FAIL"
+
+            # 4. Partial cancel & normal completed controls on thread A, plus isolation on thread B.
+            llm.mode = "partial_cancel"
+            llm.stream_started.clear()
+            llm.release_cancel.clear()
+            with patch(
+                "backend.config.load_config",
+                return_value=AppConfig(llm=LLMSettings(api_key="test", provider="custom", model="mock-model")),
+            ):
+                started_partial_cancel = await service.handle_turn_start(
+                    {"threadId": thread_a, "input": [{"type": "text", "text": "Prompt partial cancel"}]},
+                    rpc,
+                )
+                partial_cancel_tid = started_partial_cancel["turn"]["id"]
+                await asyncio.wait_for(llm.stream_started.wait(), 5)
+                await service.handle_turn_interrupt({"threadId": thread_a, "turnId": partial_cancel_tid}, rpc)
+                llm.release_cancel.set()
+                await _wait_for_turn(service, thread_a, partial_cancel_tid)
+
+            llm.mode = "ok"
+            with patch(
+                "backend.config.load_config",
+                return_value=AppConfig(llm=LLMSettings(api_key="test", provider="custom", model="mock-model")),
+            ):
+                ok_a = (await service.handle_turn_start(
+                    {"threadId": thread_a, "input": [{"type": "text", "text": "Prompt success A"}]},
+                    rpc,
+                ))["turn"]["id"]
+                await _wait_for_turn(service, thread_a, ok_a)
+                ok_b = (await service.handle_turn_start(
+                    {"threadId": thread_b, "input": [{"type": "text", "text": "Prompt success B"}]},
+                    rpc,
+                ))["turn"]["id"]
+                await _wait_for_turn(service, thread_b, ok_b)
+
+            await service.shutdown()
+
+            # 5. Cold restart with a fresh ConversationRepository and AppServerService.
+            cold_repo = ConversationRepository(base_dir=tmp_path / "repos")
+            cold_service = AppServerService(repository=cold_repo, default_workspace=workspace, llm_factory=lambda _: llm)
+            cold_rpc = _RpcSessionRecorder()
+            try:
+                for view in await _read_turn_across_endpoints(cold_service, thread_a, empty_fail_tid, cold_rpc):
+                    assert view["status"] == "failed"
+                    assert view["error"] == live_empty_fail_error
+                    assert [item["type"] for item in view["items"]] == ["userMessage"]
+                for view in await _read_turn_across_endpoints(cold_service, thread_a, empty_cancel_tid, cold_rpc):
+                    assert view["status"] == "interrupted"
+                    assert view["error"] is None
+                    assert [item["type"] for item in view["items"]] == ["userMessage"]
+                for view in await _read_turn_across_endpoints(cold_service, thread_a, partial_fail_tid, cold_rpc):
+                    assert view["status"] == "failed"
+                    assert view["error"] == live_partial_fail_error
+                    assert any(item["type"] == "agentMessage" and item["text"] == "OWNED_PARTIAL_FAIL" for item in view["items"])
+                for view in await _read_turn_across_endpoints(cold_service, thread_a, partial_cancel_tid, cold_rpc):
+                    assert view["status"] == "interrupted"
+                    assert view["error"] is None
+                    assert any(item["type"] == "agentMessage" and item["text"] == "OWNED_PARTIAL_CANCEL" for item in view["items"])
+                for view in await _read_turn_across_endpoints(cold_service, thread_a, ok_a, cold_rpc):
+                    assert view["status"] == "completed" and view["error"] is None
+                    assert any(item["type"] == "agentMessage" and item["text"] == "OWNED_OK_RESPONSE" for item in view["items"])
+                for view in await _read_turn_across_endpoints(cold_service, thread_b, ok_b, cold_rpc):
+                    assert view["status"] == "completed" and view["error"] is None
+            finally:
+                await cold_service.shutdown()
+        finally:
+            rt.close(release_lease=True)
+
+    asyncio.run(scenario())

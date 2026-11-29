@@ -1032,6 +1032,31 @@ def project_public_transcript_message(value: Any, *, defer_turn_diff: bool = Fal
     usage = project_public_usage(source.get("usage"))
     if usage:
         projected["usage"] = usage
+    raw_turn_error = source.get("turn_error")
+    if isinstance(raw_turn_error, Mapping):
+        projected_error: dict[str, Any] = {}
+        err_message = public_text(raw_turn_error.get("message"), max_chars=12_000)
+        if err_message:
+            projected_error["message"] = err_message
+        if raw_turn_error.get("codexErrorInfo") is not None:
+            codex_error_info = _public_json(
+                raw_turn_error["codexErrorInfo"],
+                max_depth=4,
+                text_budget=[4_096],
+            )
+            if codex_error_info is not None:
+                projected_error["codexErrorInfo"] = codex_error_info
+        if raw_turn_error.get("additionalDetails") is not None:
+            raw_details = raw_turn_error["additionalDetails"]
+            details = (
+                public_text(raw_details, max_chars=4_096)
+                if isinstance(raw_details, str)
+                else _public_json(raw_details, max_depth=4, text_budget=[4_096])
+            )
+            if details:
+                projected_error["additionalDetails"] = details
+        if projected_error:
+            projected["turn_error"] = projected_error
     raw_blocks = source.get("blocks")
     if isinstance(raw_blocks, list):
         blocks = []

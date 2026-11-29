@@ -1011,7 +1011,7 @@ async def run_thread_turn(
             except Exception:
                 can_persist_turn = False
 
-        if can_persist_turn and (assistant_text or turn_tool_calls or reasoning_text):
+        if can_persist_turn and (assistant_text or turn_tool_calls or reasoning_text or status != "completed" or bool(error_payload)):
             blocks: list[dict[str, Any]] = []
             if reasoning_text:
                 blocks.append({
@@ -1037,6 +1037,11 @@ async def run_thread_turn(
                 "timestamp": int(time.time() * 1000),
                 "terminal_status": status,
             }
+            if status == "failed" and isinstance(error_payload, dict) and error_payload:
+                assistant_msg["turn_error"] = copy.deepcopy(error_payload)
+                err_message = str(error_payload.get("message") or "").strip()
+                if err_message:
+                    assistant_msg["failure_message"] = err_message
             if reasoning_text:
                 assistant_msg["thinking"] = reasoning_text
             if turn_tool_calls:
