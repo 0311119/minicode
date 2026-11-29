@@ -57,6 +57,9 @@
 .md-audio-player .md-audio-more {
   --mc-icon-button-size: 28px;
   --mc-icon-size: 18px;
+  /* tfu1.ea → Sm6l: uniform cancels inline padding, retaining 4px vertically. */
+  width: 20px;
+  min-width: 20px;
   border-radius: calc(.5rem * var(--corner-radius-scale, 1));
   color: var(--text-tertiary);
 }
