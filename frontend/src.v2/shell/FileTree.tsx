@@ -480,10 +480,9 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
     const toolbarMenu = toolbarMenuRef.current;
     const close = () => {
       setToolbarMenuOpen(false);
-      toolbarTriggerRef.current?.focus();
     };
     const closeOnEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") close();
+      if (event.key === "Escape") { close(); toolbarTriggerRef.current?.focus(); }
     };
     const focusFirst = () => {
       window.setTimeout(() => toolbarMenu?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus(), 0);

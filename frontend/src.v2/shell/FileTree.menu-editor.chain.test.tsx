@@ -92,3 +92,48 @@ describe("real file tree menu → exact open request → actual EditorPanel tab/
     });
   }
 });
+
+describe("toolbar dismissal preserves the clicked input's focus", () => {
+  it.each([false, true])("types into the actual file search after a click with toolbar menu open=%s", async open => {
+    await ready(false);
+    const input = screen.getByRole("textbox", { name: "搜索工作区文件" });
+    if (open) {
+      fireEvent.click(screen.getByRole("button", { name: "更多文件操作" }));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole("menuitem")[0]));
+    }
+    fireEvent.pointerDown(input, { button: 0 }); fireEvent.mouseDown(input, { button: 0 });
+    // JSDOM does not perform native mousedown focus. Chromium performs this
+    // default action itself; here it supplies the state before bubbling click.
+    input.focus();
+    fireEvent.pointerUp(input, { button: 0 }); fireEvent.mouseUp(input, { button: 0 }); fireEvent.click(input);
+    expect(screen.queryByRole("menu")).toBeNull(); expect(document.activeElement).toBe(input);
+    fireEvent.change(input, { target: { value: "TOOLBAR_FOCUS_SENTINEL" } });
+    await waitFor(() => expect(io.search).toHaveBeenCalledWith(root, "TOOLBAR_FOCUS_SENTINEL", 60, "all"));
+    expect((input as HTMLInputElement).value).toBe("TOOLBAR_FOCUS_SENTINEL"); retained();
+  });
+
+  it("retains the original menu arrows, Home/End and Escape return to the toolbar trigger", async () => {
+    await ready(false);
+    const trigger = screen.getByRole("button", { name: "更多文件操作" });
+    fireEvent.click(trigger);
+    const items = screen.getAllByRole("menuitem"), menu = screen.getByRole("menu");
+    await waitFor(() => expect(document.activeElement).toBe(items[0]));
+    fireEvent.keyDown(menu, { key: "End" }); expect(document.activeElement).toBe(items.at(-1));
+    fireEvent.keyDown(menu, { key: "Home" }); expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(menu, { key: "ArrowDown" }); expect(document.activeElement).toBe(items[1]);
+    fireEvent.keyDown(menu, { key: "ArrowUp" }); expect(document.activeElement).toBe(items[0]);
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull(); expect(document.activeElement).toBe(trigger); retained();
+  });
+
+  it("respects another clicked focusable control without changing owner or existing drafts", async () => {
+    await ready(false);
+    const external = document.createElement("button"); external.textContent = "Declared external focus control"; document.body.append(external);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "更多文件操作" }));
+      await waitFor(() => expect(document.activeElement).toBe(screen.getAllByRole("menuitem")[0]));
+      external.focus(); fireEvent.click(external);
+      expect(screen.queryByRole("menu")).toBeNull(); expect(document.activeElement).toBe(external); retained();
+    } finally { external.remove(); }
+  });
+});
