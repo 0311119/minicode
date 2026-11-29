@@ -1705,10 +1705,25 @@ class SessionCommandDispatcher:
 
     async def _handle_command_inner(self, command: UserCommand) -> None:
         if command.type in _FORWARDED_CONVERSATION_COMMAND_TYPES:
+            local_pending = False
+            if command.type in {"control_response", "control_cancel_request"}:
+                request_key = (
+                    self._session._normalize_control_response(command.data)[0]
+                    if command.type == "control_response"
+                    else str(command.data.get("request_id") or "").strip()
+                )
+                wait_state = self._session.turn_wait_state
+                local_pending = bool(
+                    request_key
+                    and (
+                        request_key in wait_state.pending_approval_payloads
+                        or request_key in wait_state.provider_oauth_pending
+                    )
+                )
             conversation_id = str(command.data.get("conversation_id") or (
                 "" if command.type in {"user_message.queue.start", "user_message.queue.steer"}
                 else self._session.active_conversation_id) or "")
-            if await self._forward_conversation_command(command, conversation_id):
+            if not local_pending and await self._forward_conversation_command(command, conversation_id):
                 return
         if self._session._extension_shutdown_requested and command.type not in {
             "control_response",
