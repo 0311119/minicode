@@ -10,6 +10,7 @@ import { useI18n } from "../../i18n";
 import { useTranscriptSearch } from "../../chat/TranscriptSearchContext";
 import { latestReasoningSummary } from "../../lib/reasoning-summary";
 import { ProcessDetailReadingContext, useProcessDetailReading, useTranscriptReadingPreference } from "../../chat/transcriptReadingState";
+import { useProcessDisclosure } from "./useProcessDisclosure";
 
 const isStandaloneErrorCell = (cell: AgentLoopProcessCell): boolean =>
   cell.kind === "error" || isStreamErrorActivityCell(cell);
@@ -23,6 +24,16 @@ export type RenderAgentCellArgs = {
 };
 
 export type RenderAgentCell = (args: RenderAgentCellArgs) => React.ReactNode;
+
+function ProcessTimelineBody({ expanded, manualExit, children }: {
+  expanded: boolean;
+  manualExit: number;
+  children: React.ReactNode;
+}) {
+  const { mounted, element } = useProcessDisclosure(expanded, false, manualExit);
+  return mounted ? <div ref={element} className="agent-loop-turn-process-body"
+    data-closing={!expanded ? "true" : undefined} aria-hidden={!expanded || undefined}>{children}</div> : null;
+}
 
 export const AgentTurn = memo(function AgentTurn({
   turn,
@@ -57,6 +68,7 @@ export const AgentTurn = memo(function AgentTurn({
     complete: finalBoundaryReached,
     expanded: initialProcessExpanded,
   });
+  const manualExit = useRef(0);
   const searching = useTranscriptSearch();
   const [openingUserItems, workItems] = useMemo(() => {
     const items = turn.workItems;
@@ -117,10 +129,6 @@ export const AgentTurn = memo(function AgentTurn({
     () => turn.processCells.filter((cell) => cell.kind !== "diff" && !isStandaloneErrorCell(cell)),
     [turn.processCells],
   );
-  const visibleTimelineCells = useMemo(
-    () => processExpanded ? timelineCells : [],
-    [processExpanded, timelineCells],
-  );
   const partitionedWorkItems = useMemo(() => {
     if (!workItems) return undefined;
     return workItems.map((item) => {
@@ -133,7 +141,7 @@ export const AgentTurn = memo(function AgentTurn({
   const lastWorkItem = partitionedWorkItems?.at(-1);
   const trailingProcessCells = partitionedWorkItems
     ? (lastWorkItem?.kind === "process" ? lastWorkItem.visible : [])
-    : visibleTimelineCells;
+    : timelineCells;
   const hasVisibleAnswer = Boolean(
     turn.answerCell
     && (
@@ -169,7 +177,7 @@ export const AgentTurn = memo(function AgentTurn({
   }, [workItemErrors, turn.status, turn.failureMessage, turn.id, turn.startedAt, t]);
   const showProcessStack =
     turn.hasProcessContent &&
-    processExpanded && (visibleTimelineCells.length > 0 || hasMoreHistory);
+    (timelineCells.length > 0 || hasMoreHistory);
   const firstProcessItemId = partitionedWorkItems?.find((entry) => entry.kind === "process")?.item.id;
   const showProcessSummary = canShowProcessDisclosure
     && (hasTimelineItems || (turn.status !== "running" && turn.hasProcessContent));
@@ -183,6 +191,7 @@ export const AgentTurn = memo(function AgentTurn({
       position="top"
       onToggle={() => {
         userToggled.current = true;
+        if (processExpanded) manualExit.current += 1;
         setProcessExpanded(!processExpanded);
       }}
     />
@@ -226,7 +235,8 @@ export const AgentTurn = memo(function AgentTurn({
                 ? renderCell({ key: entry.item.id, cell: entry.item.cell, className: "chat-turn-user-cell agent-loop-user-cell" })
                 : (
                   <div key={entry.item.id} className="agent-loop-work-item">
-                    {processExpanded && entry.visible.length > 0 && (
+                    {entry.visible.length > 0 && (
+                      <ProcessTimelineBody expanded={processExpanded} manualExit={manualExit.current}>
                       <AgentTimeline
                         cells={entry.visible}
                         renderCell={renderCell}
@@ -235,6 +245,7 @@ export const AgentTurn = memo(function AgentTurn({
                         showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
                         onHistoryStartReached={entry.item.id === firstProcessItemId ? onLoadHistory : undefined}
                       />
+                      </ProcessTimelineBody>
                     )}
                     {entry.errors.map((cell) => renderCell({
                       key: cell.id,
@@ -252,14 +263,16 @@ export const AgentTurn = memo(function AgentTurn({
           ) : (
               <>
                 {showProcessStack && (
+                  <ProcessTimelineBody expanded={processExpanded} manualExit={manualExit.current}>
                   <AgentTimeline
-                    cells={visibleTimelineCells}
+                    cells={timelineCells}
                     renderCell={renderCell}
                     isRunning={turn.status === "running"}
                     expandWorkGroups={false}
                     showAllOpenWork={turn.status !== "running" && !turn.hasCompleteFinalAnswer}
                     onHistoryStartReached={onLoadHistory}
                   />
+                  </ProcessTimelineBody>
                 )}
                 {standaloneErrors.map((cell) => renderCell({
                   key: cell.id,

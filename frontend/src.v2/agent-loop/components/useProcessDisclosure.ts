@@ -8,11 +8,12 @@ function parseDurationMs(raw: string): number {
   return trimmed.endsWith("ms") || !trimmed.endsWith("s") ? value : value * 1_000;
 }
 
-/** The activity disclosure retains its body through the closing motion. */
-export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
+/** A manual exit trigger retains a turn body without animating automatic folds. */
+export function useProcessDisclosure(expanded: boolean, retainMounted = false, manualExit?: number) {
   const [mounted, setMounted] = useState(expanded);
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   const previousExpanded = useRef(expanded);
+  const previousManualExit = useRef(manualExit);
   const interrupted = useRef<{ height: number; opacity: number } | null>(null);
   const reducedMotion = useAppStore(state => state.reducedMotion);
 
@@ -26,7 +27,9 @@ export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
     if (!mounted || body === null) return;
     const changed = previousExpanded.current !== expanded;
     previousExpanded.current = expanded;
-    const currentFrame = interrupted.current;
+    const manualClose = manualExit !== undefined && previousManualExit.current !== manualExit && !expanded;
+    previousManualExit.current = manualExit;
+    const currentFrame = manualExit === undefined ? interrupted.current : null;
     interrupted.current = null;
     body.inert = !expanded;
     if (retainMounted && expanded) {
@@ -35,7 +38,10 @@ export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
     }
     const style = getComputedStyle(body);
     const duration = parseDurationMs(style.getPropertyValue("--duration-base"));
-    if (reducedMotion || !changed || typeof body.animate !== "function" || duration <= 0) {
+    const rect = body.getBoundingClientRect();
+    const manualExitVisible = !document.hidden && rect.height > 0 && rect.bottom > 0 && rect.top < window.innerHeight;
+    if (reducedMotion || !changed || typeof body.animate !== "function" || duration <= 0
+      || manualExit !== undefined && (!manualClose || !manualExitVisible)) {
       if (!expanded) {
         if (retainMounted) {
           body.style.height = "0px";
@@ -43,6 +49,40 @@ export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
         } else setMounted(false);
       }
       return;
+    }
+    if (manualClose) {
+      // Codex keeps a closing body inert: fade over 150ms, then finish the
+      // 150ms height transition after its 50ms delay (200ms in total).
+      const basic = parseDurationMs(style.getPropertyValue("--duration-fast")) || 150;
+      const heightMotion = body.animate([
+        { height: `${rect.height}px` }, { height: "0px" },
+      ], { duration: basic, delay: Math.max(0, duration - basic),
+        easing: style.getPropertyValue("--easing-enter-snappy").trim() || "ease", fill: "both" });
+      const fadeMotion = body.animate([
+        { opacity: 1, transform: "translateY(0px)", filter: "blur(0px)" },
+        { opacity: 0, transform: "translateY(-8px)", filter: "blur(1px)" },
+      ], { duration: basic, easing: "ease-in", fill: "both" });
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        heightMotion.onfinish = null;
+        fadeMotion.onfinish = null;
+        heightMotion.cancel();
+        fadeMotion.cancel();
+        setMounted(false);
+      };
+      const onVisibilityChange = () => { if (document.hidden) finish(); };
+      heightMotion.onfinish = finish;
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      return () => {
+        settled = true;
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+        heightMotion.onfinish = null;
+        fadeMotion.onfinish = null;
+        heightMotion.cancel();
+        fadeMotion.cancel();
+      };
     }
     const height = body.getBoundingClientRect().height;
     if (retainMounted && !expanded) {
@@ -68,7 +108,7 @@ export function useProcessDisclosure(expanded: boolean, retainMounted = false) {
       motion.onfinish = null;
       motion.cancel();
     };
-  }, [expanded, mounted, reducedMotion, body, retainMounted]);
+  }, [expanded, mounted, reducedMotion, body, retainMounted, manualExit]);
 
   return { mounted, element: setBody };
 }

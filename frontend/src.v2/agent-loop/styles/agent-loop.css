@@ -256,8 +256,13 @@
   box-shadow: none;
 }
 
-.agent-loop-process[data-collapsed="true"] .agent-loop-timeline {
-  display: none;
+.agent-loop-turn-process-body {
+  min-width: 0;
+}
+
+.agent-loop-turn-process-body[data-closing="true"] {
+  overflow: hidden;
+  pointer-events: none;
 }
 
 /* ── Process-cell 对 cells 类的 scoped 覆盖（拉平时间线 / 统一表面）─────
