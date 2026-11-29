@@ -1363,7 +1363,7 @@ async def _run_authorized_tool(
     hook_name, hook_input = _tool_hook_request(tc)
     hook_call_id = tc.id
     hook_output = result.runtime_metadata.get("hook_output", result.content or "")
-    hook_ready = tc.name != "tool_wait"
+    hook_ready = tc.name != "tool_wait" and tc.native_type != "tool_search_call"
     hook_success = not result.is_error
     if terminal_hook is not None and hook_ready:
         hook_ready = terminal_hook["ready"]
@@ -1510,7 +1510,9 @@ async def _apply_pre_tool_hook_owned(
     hook_mgr = _tool_hook_manager(tool_ctx)
     terminal_interaction = tc.name == "monitor" and tc.arguments.get("action", "status") in {"status", "write_stdin"}
     runtime_control = tc.name == "tool_wait"
-    if hook_mgr is not None and tc.name != "exit_plan_mode" and not terminal_interaction and not runtime_control:
+    # Native ToolSearch has no Function payload for ordinary tool hooks.
+    # Same-named Function calls, including Code Mode searches, keep their hooks.
+    if hook_mgr is not None and tc.native_type != "tool_search_call" and tc.name != "exit_plan_mode" and not terminal_interaction and not runtime_control:
         try:
             hook_name, hook_input = _tool_hook_request(tc)
             pre = await hook_mgr.run_pre_tool(
