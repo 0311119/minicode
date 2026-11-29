@@ -41,6 +41,8 @@
 }
 .live-markdown-editor .cm-textfield { background: var(--surface-base); border: 1px solid var(--border-subtle); border-radius: 4px; }
 .live-markdown-editor .cm-button { background: var(--surface-raised); color: var(--text-primary); border: 1px solid var(--border-subtle); border-radius: 4px; }
+.live-markdown-editor .live-md-find-results { display: inline-block; margin-inline: 4px; white-space: nowrap; }
+.live-markdown-editor .cm-search .cm-button:disabled { opacity: 0.5; cursor: default; }
 .live-markdown-editor .live-md-heading { font-weight: 500; color: var(--text-primary); }
 .live-markdown-editor .live-md-h1 { font-size: var(--text-heading-lg, 24px); }
 .live-markdown-editor .live-md-h2 { font-size: var(--text-heading-md, 20px); }

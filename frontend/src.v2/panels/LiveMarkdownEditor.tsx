@@ -8,10 +8,11 @@ import { Decoration, EditorView, keymap, placeholder, WidgetType, type Decoratio
 import { defaultKeymap, history, historyKeymap, indentWithTab, invertedEffects, isolateHistory, redo, undo } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
-import { gotoLine, openSearchPanel, search, searchKeymap } from "@codemirror/search";
+import { findNext, findPrevious, gotoLine, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { decodeMarkdownFragment, markdownHeadingSlug } from "../lib/markdown";
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { WorkspaceBufferTransaction } from "./applyWorkspaceBufferEdits";
+import { markdownSearchFeedback, openMarkdownReplace } from "./live-markdown-search";
 import { THEME_FONTS_READY, type ThemeFonts } from "../lib/theme-fonts";
 import "./LiveMarkdownEditor.css";
 
@@ -283,7 +284,7 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
   const eventConfig = useRef(new Compartment());
   const lineConfig = useRef(new Compartment());
   const languageConfig = useRef(new Compartment());
-  const languageExtensions = () => [placeholder(tr("开始写 Markdown…")), EditorView.contentAttributes.of({ "aria-label": tr("Markdown 实时编辑器"), "aria-multiline": "true", spellcheck: "false" })];
+  const languageExtensions = () => [placeholder(tr("开始写 Markdown…")), EditorView.contentAttributes.of({ "aria-label": tr("Markdown 实时编辑器"), "aria-multiline": "true", spellcheck: "false" }), markdownSearchFeedback(tr)];
 
   useEffect(() => {
     const selectionListeners = new Set<() => void>();
@@ -406,7 +407,12 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
         getEOL: () => view.state.lineBreak,
       }),
       getAction: (id) => {
-        const commands: Record<string, (editor: EditorView) => boolean> = { "actions.find": openSearchPanel, "editor.action.startFindReplaceAction": openSearchPanel, "editor.action.gotoLine": gotoLine, undo, redo };
+        if (id === "editor.action.startFindReplaceAction" && view.state.readOnly) return null;
+        const commands: Record<string, (editor: EditorView) => boolean> = {
+          "actions.find": openSearchPanel, "editor.action.startFindReplaceAction": openMarkdownReplace,
+          "editor.action.nextMatchFindAction": findNext, "editor.action.previousMatchFindAction": findPrevious,
+          "editor.action.gotoLine": gotoLine, undo, redo,
+        };
         return commands[id] ? { run: () => { commands[id](view); } } : null;
       },
       focus: () => view.focus(),
