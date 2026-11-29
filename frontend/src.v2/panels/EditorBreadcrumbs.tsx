@@ -218,7 +218,7 @@ export function EditorBreadcrumbs({ path, displayPath, workspaceRoot, owner, int
               if (next >= 0) { event.preventDefault(); buttons[next]?.focus(); buttons[next]?.scrollIntoView({ inline: "nearest", block: "nearest" }); }
               else if (event.key === "ArrowDown" || event.key === "Enter" || event.key === " ") { event.preventDefault(); returnFocusRef.current = event.currentTarget; open(item, event.currentTarget); }
               else if (event.key === "Escape" && currentPicker) { event.preventDefault(); close(true); }
-            }}><span>{item.name}</span></button> : <span className="overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>}
+            }}>{index === breadcrumbs.length - 1 && <span className="mc-editor-breadcrumb-file-icon" style={{ color: fileGlyphColor(path) }} aria-hidden="true">{fileIcon(path, { size: 16 })}</span>}<span>{item.name}</span></button> : <span className="overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>}
         </li>)}
       </ol>
     </div></div>
