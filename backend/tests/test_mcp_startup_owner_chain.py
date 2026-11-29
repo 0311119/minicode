@@ -43,6 +43,7 @@ class GatePeer:
     server_capabilities = {}
     server_info = {}
     has_valid_token = False
+    is_http_recovering = False
 
     def __init__(self, *, fail=None, cacheable=True, tools=None, ready=False):
         self.entered, self.release, self.listed = asyncio.Event(), asyncio.Event(), asyncio.Event()

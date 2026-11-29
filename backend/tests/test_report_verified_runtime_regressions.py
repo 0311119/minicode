@@ -82,7 +82,9 @@ async def test_cancelled_queue_waiter_releases_ownership_and_starts_the_next_inp
         running_agent_task_for=lambda _: None,
         session_lifecycle=SimpleNamespace(is_shutting_down=False, workspace_root_for_conversation=lambda _: "",
                                           recovered_input_workspace_ready=lambda _: True),
-        conversation_repo=SimpleNamespace(get_conversation_summary=lambda _: None),
+        conversation_repo=SimpleNamespace(
+            get_conversation_summary=lambda _: SimpleNamespace(id="parent", archived=False),
+            get_conversation=lambda _: SimpleNamespace(id="parent", archived=False, goal={})),
         event_outbox=SimpleNamespace(bind_connection_generation=lambda _: nullcontext(),
             bind_client_command=lambda *args, **kwargs: nullcontext()))
     manager = session.run_manager = SessionRunManager(session)

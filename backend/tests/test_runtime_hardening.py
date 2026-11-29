@@ -605,6 +605,7 @@ def test_interrupt_does_not_emit_done_before_run_cleanup_finishes() -> None:
 def test_stale_turn_interrupt_does_not_cancel_the_current_run() -> None:
     class Session:
         def __init__(self) -> None:
+            self.ws_manager = None
             self.active_conversation_id = "conv-cancel"
             self._conversation_streams = {
                 "conv-cancel": {
@@ -838,6 +839,7 @@ def test_control_approval_payload_omits_timeout_when_wait_is_unbounded() -> None
 def test_interrupt_requires_current_identity_for_live_and_idle_sessions() -> None:
     class LiveSession:
         def __init__(self) -> None:
+            self.ws_manager = None
             self.active_conversation_id = "conv-stop"
             self._conversation_streams = {"conv-stop": {}}
             self.run_manager = SimpleNamespace(

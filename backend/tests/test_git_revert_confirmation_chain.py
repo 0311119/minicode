@@ -20,7 +20,7 @@ async def test_git_revert_requires_the_actual_confirmed_boolean(monkeypatch, tmp
     assert await diff.handle_diff_git_revert_file(session, {"path": "fixture.txt", "confirmed": confirmed,
         "source": "unstaged", "snapshot_generation": "displayed-generation"})
     if confirmed is True:
-        revert.assert_awaited_once_with(session, "owner", snapshot, str(tmp_path), None, action="revert", paths=["fixture.txt"])
+        revert.assert_awaited_once_with(session, "owner", snapshot, str(tmp_path), None, action="revert", paths=["fixture.txt"], hunk_index=None, hunk_header=None)
         session.emit_command_result.assert_awaited_once()
     else:
         revert.assert_not_awaited()
