@@ -151,16 +151,18 @@ def test_runtime_close_waits_for_heartbeat_before_releasing_its_connection(tmp_p
     import backend.agent.runtime as module
 
     monkeypatch.setattr(module, "RUNTIME_HEARTBEAT_INTERVAL_MS", 10)
+    runtime = AgentRuntime(metrics_file=tmp_path / "metrics.jsonl", enable_lease_heartbeat=False)
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
-    heartbeat = AgentRuntime._refresh_runtime_lease
+    heartbeat = runtime._refresh_runtime_lease
 
-    def delayed(runtime):
+    def delayed():
+        assert threading.current_thread() is runtime._lease_thread
         entered.set()
         assert release.wait(5)
-        return heartbeat(runtime)
+        return heartbeat()
 
-    monkeypatch.setattr(AgentRuntime, "_refresh_runtime_lease", delayed)
-    runtime = AgentRuntime(metrics_file=tmp_path / "metrics.jsonl", enable_lease_heartbeat=True)
+    monkeypatch.setattr(runtime, "_refresh_runtime_lease", delayed)
+    runtime._start_lease_heartbeat()
     thread = runtime._lease_thread
 
     def close():
