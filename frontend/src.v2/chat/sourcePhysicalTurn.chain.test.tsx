@@ -80,6 +80,9 @@ describe("Source execution time provenance", () => {
     chat({ ...base, snapshot_part: 1, snapshot_complete: true, content_blocks: [] });
     expect(rows()[1].runStartedAt).toBe(95_000.25);
     const view = render(<ChatTurn turn={projectMessagesToTurns(rows(), true)[0]} conversationId={owner} />);
+    expect(screen.queryByRole("button", { name: /^(?:展开|收起)处理步骤$/ })).toBeNull();
+    expect(screen.queryByText("已处理 24秒")).toBeNull();
+    view.rerender(<ChatTurn turn={projectMessagesToTurns(rows(), true)[0]} conversationId={owner} allowCollapseBeforeFinal />);
     expect(screen.getByText("已处理 24秒")).toBeTruthy();
     act(() => vi.advanceTimersByTime(1_000));
     expect(screen.getByText("已处理 25秒")).toBeTruthy();
@@ -96,7 +99,10 @@ describe("Source execution time provenance", () => {
       timestamp: "2026-10-15T12:00:05.000Z", stream_status: "running", content_blocks: [read("unknown-clock")], tool_calls_pending: [] });
     const turn = projectMessagesToTurns(rows(), true)[0];
     expect(turn.startedAt).toBeUndefined();
-    render(<ChatTurn turn={turn} conversationId={owner} />);
+    const view = render(<ChatTurn turn={turn} conversationId={owner} />);
+    expect(screen.queryByRole("button", { name: /^(?:展开|收起)处理步骤$/ })).toBeNull();
+    expect(screen.queryByText("处理中")).toBeNull();
+    view.rerender(<ChatTurn turn={turn} conversationId={owner} allowCollapseBeforeFinal />);
     expect(screen.getByText("处理中")).toBeTruthy();
     act(() => vi.advanceTimersByTime(5_000));
     expect(screen.getByText("处理中")).toBeTruthy();

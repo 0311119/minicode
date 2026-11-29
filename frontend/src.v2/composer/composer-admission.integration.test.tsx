@@ -1305,7 +1305,12 @@ describe("actual composer durable admission boundary", () => {
     await act(async () => handleCommandResultEvent(receipt(wire.commands[0], { admitted: true })));
     expect(useAppStore.getState().sideChats.side).toMatchObject({ draft: "", selectedContext: undefined });
     expect(useAppStore.getState().draft).toBe("main untouched");
-    expect((await coldRecords()).some(record => record.owner.kind === "side")).toBe(false);
+    expect(useAppStore.getState().retainedComposerInputs).toEqual({});
+    const sideRecords = (await coldRecords()).filter(record => record.owner.kind === "side" && record.owner.id === "side");
+    expect(sideRecords).toHaveLength(1);
+    expect(sideRecords[0]).toMatchObject({ draft: { draft: "", attachments: [] }, side: { hasHistory: true } });
+    expect(sideRecords[0].side?.selectedContext).toBeUndefined();
+    expect(sideRecords[0].retainedInput).toBeUndefined();
   });
 
   it.each(["refused", "disconnect-during-preparation"] as const)("retains a side owner's original file and selection through cold recovery after %s", async mode => {

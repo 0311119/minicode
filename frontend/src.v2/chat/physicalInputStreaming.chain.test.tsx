@@ -65,6 +65,11 @@ it.each(["model_final", "pending"])("streams %s store text into ChatTurn without
   expect(await screen.findByText("admitted-user")).toBeTruthy();
   expect(workCells(latest)).toHaveLength(128);
   expect(workCells(latest).map(cell => cell.id)).toEqual(initial.committedCells.map(cell => cell.id));
+  if (source === "model_final") {
+    const process = screen.getByRole("button", { name: "展开处理步骤" });
+    expect(process.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(process);
+  } else expect(screen.queryByRole("button", { name: "展开处理步骤" })).toBeNull();
   const disclosures = screen.getAllByRole("button", { name: /^(?:已读取文件|正在读取 after-63\.ts)$/ });
   expect(disclosures).toHaveLength(2);
   for (const button of disclosures) {
@@ -88,11 +93,12 @@ it("updates confirmed commentary only in its actual process section", () => {
   expect(next).toEqual(cold());
 });
 
-it.each([true, false])("applies batched progress, tool output and text with input loaded=%s", admitted => {
+it.each([true, false].flatMap(admitted => ["pending", "model_final"].map(source => ({ admitted, source }))))(
+  "applies batched progress, tool output and $source text with input loaded=$admitted", ({ admitted, source }) => {
   seed(assistant([read("before"), input(), read("after"),
     { type: "progress", id: "progress", stage: "tool", status: "running", message: "working", timestamp: 1 },
     { type: "tool_call", record: { id: "command", name: "run_command", args: { command: "inspect" }, status: "running", startedAt: 2 } },
-    text(),
+    text(source),
   ]), admitted);
   const initial = project();
   const fullProjection = vi.spyOn(turnProjection, "projectTurn");
@@ -100,14 +106,20 @@ it.each([true, false])("applies batched progress, tool output and text with inpu
   useAppStore.getState().updateToolCall("command", { stdoutPreview: "actual stdout", seq: 1 }, owner, undefined, "physical-answer");
   useAppStore.getState().appendAgentMessageDelta("live-text", " continued", owner, "physical-answer");
   const next = project();
-  expect(fullProjection).not.toHaveBeenCalled();
-  expect(next.workItems![0]).toBe(initial.workItems![0]);
+  if (source === "pending") {
+    expect(fullProjection).not.toHaveBeenCalled();
+    expect(next.workItems![0]).toBe(initial.workItems![0]);
+  } else {
+    expect(fullProjection).toHaveBeenCalledTimes(1);
+    expect(next.workItems![0]).toEqual(initial.workItems![0]);
+  }
   expect(workCells(next).find(cell => cell.id === "progress")).toMatchObject({ progress: { text: "actual progress" } });
   expect(workCells(next).find(cell => cell.id === "command")).toMatchObject({ kind: "exec", stdoutFull: "actual stdout" });
   expect(next).toEqual(cold());
   useAppStore.getState().updateToolCall("before", { outputPreview: "older operation completed", seq: 1 }, owner, undefined, "physical-answer");
   const earlier = project();
-  expect(earlier.workItems!.at(-1)).toBe(next.workItems!.at(-1));
+  if (source === "pending") expect(earlier.workItems!.at(-1)).toBe(next.workItems!.at(-1));
+  else expect(earlier.workItems!.at(-1)).toEqual(next.workItems!.at(-1));
   expect(workCells(earlier)[0]).toMatchObject({ toolCallRecords: [expect.objectContaining({ outputPreview: "older operation completed" })] });
   expect(earlier).toEqual(cold());
 });

@@ -1,5 +1,5 @@
 /* @vitest-environment jsdom */
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { LanguageProvider } from "../../i18n";
 import { useAppStore } from "../../stores";
@@ -63,7 +63,7 @@ afterEach(() => {
   releaseConversationReadingState(otherOwner);
 });
 
-it.each([false, true])("keeps explicitly read retry errors through live updates, final completion and owner remount, child=%s", async child => {
+it.each([false, true])("keeps the latest retry detail and explicit reading choice through live updates, completion and owner remount, child=%s", async child => {
   const firstError = "rate limit exceeded: token rate limit in eastus2";
   const nextError = "Second actual gateway interruption";
   retry(1, firstError);
@@ -79,46 +79,55 @@ it.each([false, true])("keeps explicitly read retry errors through live updates,
   rendered.rerender(view(owner, child));
   expect(screen.getByRole("button", { name: /正在重新连接 2\/5/ })).toBe(summary);
   expect(summary.getAttribute("aria-expanded")).toBe("true");
-  expect(screen.getByText(firstError)).toBeTruthy();
+  expect(screen.queryByText(firstError)).toBeNull();
   expect(screen.getByText(nextError)).toBeTruthy();
+  const errors = useAppStore.getState().messages[1].blocks!.filter(block => block.type === "progress");
+  expect(errors.map(block => block.errorMessage)).toEqual([firstError, nextError]);
 
   act(complete);
   rendered.rerender(view(owner, child));
-  expect(screen.getByRole("button", { name: "收起处理步骤" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /处理步骤/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /正在重新连接 2\/5/ })).toBe(summary);
   expect(screen.getByText("已完成验证。")).toBeTruthy();
-  expect(screen.getByText(firstError)).toBeTruthy();
+  expect(screen.queryByText(firstError)).toBeNull();
   expect(screen.getByText(nextError)).toBeTruthy();
   expect(rendered.container.querySelector(".user-cell-wrap") !== null).toBe(!child);
   rendered.unmount();
   rendered = render(view(otherOwner, child));
-  expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
-  expect(screen.queryByText(firstError)).toBeNull();
+  expect(screen.getByRole("button", { name: /正在重新连接 2\/5/ }).getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByText(nextError)).toBeNull();
   rendered.unmount();
   rendered = render(view(owner, child));
-  expect(screen.getByText(firstError)).toBeTruthy();
+  expect(screen.getByRole("button", { name: /正在重新连接 2\/5/ }).getAttribute("aria-expanded")).toBe("true");
+  expect(screen.queryByText(firstError)).toBeNull();
   expect(screen.getByText(nextError)).toBeTruthy();
 
-  fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
-  expect(screen.queryByText(firstError)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /正在重新连接 2\/5/ }));
+  await waitFor(() => expect(screen.queryByText(nextError)).toBeNull());
   rendered.unmount();
   render(view(owner, child));
-  expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
-  expect(screen.getByRole("button", { name: /正在重新连接 2\/5/ }).getAttribute("aria-expanded")).toBe("true");
-  expect(screen.getByText(firstError)).toBeTruthy();
+  const reopened = screen.getByRole("button", { name: /正在重新连接 2\/5/ });
+  expect(reopened.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(reopened);
+  expect(reopened.getAttribute("aria-expanded")).toBe("true");
+  expect(screen.getByText(nextError)).toBeTruthy();
+  expect(screen.queryByText(firstError)).toBeNull();
   expect(useAppStore.getState().draft).toBe("保留的主聊天草稿");
 });
 
-it("folds an unread retry when the complete final item arrives and keeps its original evidence on reopen", () => {
+it("keeps an unread retry visible beside the completed final answer and discloses its original detail", () => {
   const originalError = "Actual disconnected response stream";
   retry(1, originalError);
   const rendered = render(view());
-  expect(screen.getByRole("button", { name: /正在重新连接 1\/5/ })).toBeTruthy();
+  const summary = screen.getByRole("button", { name: /正在重新连接 1\/5/ });
+  expect(summary.getAttribute("aria-expanded")).toBe("false");
   act(complete);
   rendered.rerender(view());
-  expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
-  expect(screen.queryByRole("button", { name: /正在重新连接 1\/5/ })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
-  fireEvent.click(screen.getByRole("button", { name: /正在重新连接 1\/5/ }));
+  expect(screen.getByText("已完成验证。")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /处理步骤/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /正在重新连接 1\/5/ })).toBe(summary);
+  expect(summary.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByText(originalError)).toBeNull();
+  fireEvent.click(summary);
   expect(screen.getByText(originalError)).toBeTruthy();
 });

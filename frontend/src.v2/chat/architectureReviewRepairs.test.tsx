@@ -6,6 +6,7 @@ import { projectMessagesToTurns } from "./chatSurfaceState";
 import { useAppStore } from "../stores";
 import type { ChatMessage, ContentBlock } from "../stores/types";
 import { AgentTimeline } from "../agent-loop/components/AgentTimeline";
+import { knownFilePathsForCell } from "./cells/activityCellHelpers";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -28,6 +29,7 @@ it("keeps interleaved progress, output and text equivalent to an uncached projec
   useAppStore.setState({ conversationId: "conv", messages: [message], conversationMessages: {}, conversationStreaming: {}, isStreaming: true });
   const originalProjection = projectMessagesToTurns([message], true)[0];
   const firstCell = originalProjection.committedCells[0];
+  const originalPaths = originalProjection.committedCells.flatMap(knownFilePathsForCell);
   for (let index = 0; index < 12; index++) {
     useAppStore.getState().upsertMessageProgress({ id: "progress", stage: "tool", status: "running", message: `work ${index}` }, "conv", "assistant");
     useAppStore.getState().updateToolCall("command", { stdoutPreview: `out ${index}`, stderrPreview: `err ${index}`, seq: index + 1 }, "conv", undefined, "assistant");
@@ -36,7 +38,9 @@ it("keeps interleaved progress, output and text equivalent to an uncached projec
     const projected = projectMessagesToTurns([current], true)[0];
     expect(projected).toEqual(projectMessagesToTurns([{ ...current }], true)[0]);
     expect(projected.committedCells[0]).toBe(firstCell);
-    expect(projected.resourceKey).toBe(originalProjection.resourceKey);
+    // Explicit final text plus other activity takes the guarded full projection;
+    // resources retain their meaning even when its cache key is refreshed.
+    expect(projected.committedCells.flatMap(knownFilePathsForCell)).toEqual(originalPaths);
   }
   useAppStore.getState().updateToolCall("command", { status: "failed", finishedAt: 10, seq: 20 }, "conv", undefined, "assistant");
   const current = useAppStore.getState().messages[0];
