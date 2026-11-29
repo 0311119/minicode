@@ -56,7 +56,7 @@ import { codeFontFamily, THEME_FONTS_READY } from "../lib/theme-fonts";
 import "./EditorChrome.css";
 import { EditorNavigation } from "./editorNavigation";
 import { formatEditorModel } from "./editorNativeServices";
-import { triggerInlinePrediction } from "./editorInlineCompletion";
+import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, triggerInlinePrediction } from "./editorInlineCompletion";
 const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => ({ default: module.EditorSymbols })));
 
 const LazyMonacoEditor = lazy(async () => {
@@ -501,6 +501,15 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      const wrap = statusWrapRef.current;
+      const target = event.target instanceof Element ? event.target : null;
+      const active = document.activeElement instanceof Element ? document.activeElement : null;
+      const inWrap = (el: Element | null) => Boolean(el && wrap?.contains(el));
+      const inExternalEditable = (el: Element | null) => Boolean(
+        el && !inWrap(el)
+        && el.closest(".monaco-editor, .agent-edit-editor-host, [data-testid='monaco-editor'], input, textarea, select, [contenteditable='true']"),
+      );
+      if (!inWrap(target) && (inExternalEditable(target) || inExternalEditable(active))) return;
       event.preventDefault();
       setStatusOverflowOpen(false);
       queueMicrotask(() => statusOverflowBtnRef.current?.focus({ preventScroll: true }));
@@ -1311,7 +1320,13 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     persistReadingPositionRef.current = persistReadingPosition;
     editorRef.current = mountedEditor;
     setEditorEpoch((epoch) => epoch + 1);
+    let activePredictionModel = mountedEditor.getModel() as ({ isDisposed?: () => boolean; onWillDispose?: (cb: () => void) => { dispose: () => void } } | null | undefined);
+    let activePredictionModelDispose = activePredictionModel?.onWillDispose?.(() => {
+      cancelInlinePrediction({ getModel: () => activePredictionModel });
+    });
     editor.onDidDispose(() => {
+      activePredictionModelDispose?.dispose();
+      cancelInlinePrediction({ getModel: () => activePredictionModel });
       releaseSurface();
       persistReadingPosition();
       if (editorRef.current === editor) {
@@ -1336,9 +1351,21 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         agentEditReview.onCursorLine(position.lineNumber);
       }
     };
-    mountedEditor.onDidChangeCursorSelection(() => { syncSelection(); persistReadingPosition(); });
+    mountedEditor.onDidChangeCursorSelection(() => {
+      if (hasNonEmptyEditorSelection(mountedEditor as { getSelections?: () => Array<{ isEmpty: () => boolean }> | null; getSelection?: () => { isEmpty: () => boolean } | null })) {
+        cancelInlinePrediction(mountedEditor as unknown as Parameters<typeof cancelInlinePrediction>[0]);
+      }
+      syncSelection();
+      persistReadingPosition();
+    });
     mountedEditor.onDidScrollChange?.(persistReadingPosition);
     mountedEditor.onDidChangeModel(() => {
+      activePredictionModelDispose?.dispose();
+      cancelInlinePrediction({ getModel: () => activePredictionModel });
+      activePredictionModel = mountedEditor.getModel() as typeof activePredictionModel;
+      activePredictionModelDispose = activePredictionModel?.onWillDispose?.(() => {
+        cancelInlinePrediction({ getModel: () => activePredictionModel });
+      });
       const pending = pendingModelRename.current;
       if (pending && mountedEditor.getModel() === pending.renamed) {
         pendingModelRename.current = null;
@@ -1680,7 +1707,17 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   editor.getContribution("editor.contrib.inlineCompletionsController");
                   mountTextSurface(editor as MonacoEditorInstance);
                   setPredictionReady(true);
-                  editor.onDidDispose(() => setPredictionReady(false));
+                  const keyDownSubscription = editor.onKeyDown?.((event) => {
+                    if ((event.browserEvent?.key === "Escape" || event.keyCode === monacoRef.current?.KeyCode.Escape)
+                      && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+                      && hasPendingInlinePrediction(editor.getModel?.())) {
+                      cancelInlinePrediction(editor);
+                    }
+                  });
+                  editor.onDidDispose(() => {
+                    keyDownSubscription?.dispose();
+                    setPredictionReady(false);
+                  });
                   editor.addAction({ id: "minicode.predict", label: tr("代码预测"),
                     keybindings: [monacoRef.current!.KeyMod.Alt | monacoRef.current!.KeyCode.Backslash],
                     run: (target) => { triggerInlinePrediction(target); },
@@ -1781,6 +1818,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
               title={predictionUsage.lastError || tr("暂停输入自动预测。Alt + \\ 手动触发，Tab 接受，Esc 取消。")}
               disabled={!predictionReady || predictionUsage.pending}
               onClick={() => {
+                setStatusOverflowOpen(false);
                 const target = editorRef.current as unknown as import("monaco-editor").editor.IStandaloneCodeEditor;
                 target.focus();
                 void target.getAction("minicode.predict")!.run();

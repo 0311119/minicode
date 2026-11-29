@@ -12,6 +12,7 @@ import { useAppStore } from "../stores";
 import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices.js";
 import { ILanguageFeaturesService } from "monaco-editor/editor/common/services/languageFeatures.js";
 import { IAccessibilitySignalService } from "monaco-editor/platform/accessibilitySignal/browser/accessibilitySignalService.js";
+import { cancelInlinePrediction, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
 
 vi.hoisted(() => {
   Object.defineProperty(document, "queryCommandSupported", { configurable: true, value: () => false });
@@ -319,4 +320,68 @@ it("keeps cancellation attached after response headers while the prediction body
     controller.abort();
     await cancelled;
   } finally { globalThis.fetch = previousFetch; }
+});
+
+it("enables fixedOverflowWidgets, skips prediction on non-empty selections, and cancels pending predictions cleanly in real Monaco", async () => {
+  expect(miniCodeCodeEditingOptions.fixedOverflowWidgets).toBe(true);
+  resetInlinePredictionStateForTests();
+  const previousFetch = globalThis.fetch;
+  const previous = useAppStore.getState();
+  const request = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => new Response(JSON.stringify({
+    text: "42;",
+    usage: { input_tokens: 4, output_tokens: 2 },
+    model: "test",
+  }), { status: 200, headers: init ? undefined : undefined }));
+  globalThis.fetch = request;
+  useAppStore.setState({
+    workingDirectory: "/completion-test",
+    workbenchPreferences: { ...previous.workbenchPreferences, aiEnabled: true },
+  });
+  const model = textModel("let answer = \n", "typescript", "selection-guard.ts");
+  const editor = editorFor(model);
+
+  try {
+    expect(editor.getOption(monaco.editor.EditorOption.fixedOverflowWidgets)).toBe(true);
+
+    // Non-empty selection suppresses trigger and sends zero prediction requests.
+    editor.setSelection(new monaco.Range(1, 5, 1, 11));
+    triggerInlinePrediction(editor);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(request).toHaveBeenCalledTimes(0);
+
+    // Empty cursor prediction still triggers normally, accepts, and undoes.
+    const signalService = StandaloneServices.get<{ playSignal(signal: unknown): Promise<void> }>(IAccessibilitySignalService);
+    const playSignal = vi.spyOn(signalService, "playSignal");
+    editor.setPosition({ lineNumber: 1, column: 14 });
+    triggerInlinePrediction(editor);
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1), { timeout: 4000 });
+    await waitFor(() => expect(document.querySelector(".ghost-text-decoration, .ghost-text")?.textContent).toContain("42;"), { timeout: 4000 });
+    await waitFor(() => expect(playSignal).toHaveBeenCalled());
+    editor.trigger("keyboard", "editor.action.inlineSuggest.commit", null);
+    await waitFor(() => expect(model.getValue()).toBe("let answer = 42;\n"));
+    await model.undo();
+    expect(model.getValue()).toBe("let answer = \n");
+    playSignal.mockRestore();
+
+    // In-flight prediction cancelled via cancelInlinePrediction aborts fetch and discards late response.
+    let resolveLate!: (response: Response) => void;
+    let capturedSignal: AbortSignal | undefined;
+    globalThis.fetch = vi.fn((_url, init) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((done) => { resolveLate = done; });
+    });
+    editor.setPosition({ lineNumber: 1, column: 14 });
+    triggerInlinePrediction(editor);
+    await waitFor(() => expect(capturedSignal).toBeDefined(), { timeout: 4000 });
+    expect(cancelInlinePrediction(editor)).toBe(true);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(useAppStore.getState().inlineCompletionUsage.pending).toBe(false);
+    resolveLate(new Response(JSON.stringify({ text: "late;", usage: { input_tokens: 1, output_tokens: 1 }, model: "test" }), { status: 200 }));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(document.querySelector(".ghost-text-decoration, .ghost-text")?.textContent ?? "").not.toContain("late;");
+  } finally {
+    resetInlinePredictionStateForTests();
+    globalThis.fetch = previousFetch;
+    useAppStore.setState(previous, true);
+  }
 });

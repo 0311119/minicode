@@ -4,12 +4,98 @@ import { useAppStore } from "../stores";
 import { apiBase, authHeaders, errorMessageFromResponseText } from "../protocol/api";
 import { workspacePathWithin } from "../lib/workspace-path";
 
+type InlinePredictionTarget = {
+  getModel?: () => { isDisposed?: () => boolean } | null;
+  getSelections?: () => Array<{ isEmpty: () => boolean }> | null;
+  getSelection?: () => { isEmpty: () => boolean } | null;
+  getContribution?: (id: string) => unknown;
+  trigger: (source: string | null, handlerId: string, payload: unknown) => void;
+};
+
+type InlinePredictionController = {
+  model?: {
+    get?: () => {
+      stop?: (reason?: string) => void;
+      triggerExplicitly?: () => Promise<void> | void;
+    } | undefined;
+  };
+};
+
+const activePredictions = new Set<{ model: Monaco.editor.ITextModel; controller: AbortController }>();
+let pendingRequestCount = 0;
+
+export function hasNonEmptyEditorSelection(target: {
+  getSelections?: () => Array<{ isEmpty: () => boolean }> | null;
+  getSelection?: () => { isEmpty: () => boolean } | null;
+}): boolean {
+  const selections = target.getSelections?.();
+  if (Array.isArray(selections) && selections.length > 0) {
+    return selections.some((selection) => !selection.isEmpty());
+  }
+  const selection = target.getSelection?.();
+  return Boolean(selection && !selection.isEmpty());
+}
+
+function hasNonEmptySelectionForModel(monaco: typeof Monaco, model: Monaco.editor.ITextModel): boolean {
+  const editors = monaco.editor.getEditors?.() ?? [];
+  return editors.some((editor) => editor.getModel?.() === model && hasNonEmptyEditorSelection(editor));
+}
+
+export function hasPendingInlinePrediction(model?: unknown): boolean {
+  for (const entry of activePredictions) {
+    if (!entry.controller.signal.aborted && (!model || entry.model === model)) return true;
+  }
+  return false;
+}
+
+export function cancelInlinePrediction(target?: {
+  getModel?: () => { isDisposed?: () => boolean } | null | undefined;
+  getContribution?: (id: string) => unknown;
+  trigger?: (source: string | null, handlerId: string, payload: unknown) => void;
+}): boolean {
+  const targetModel = target?.getModel?.();
+  let cancelled = false;
+  for (const entry of [...activePredictions]) {
+    if (!targetModel || entry.model === targetModel) {
+      if (!entry.controller.signal.aborted) cancelled = true;
+      entry.controller.abort();
+      activePredictions.delete(entry);
+    }
+  }
+  if (!hasPendingInlinePrediction() && useAppStore.getState().inlineCompletionUsage.pending) {
+    useAppStore.setState((current) => ({
+      inlineCompletionUsage: { ...current.inlineCompletionUsage, pending: false },
+    }));
+  }
+  if (target && !targetModel?.isDisposed?.()) {
+    try {
+      const controller = target.getContribution?.("editor.contrib.inlineCompletionsController") as InlinePredictionController | null | undefined;
+      const inlineModel = controller?.model?.get?.();
+      if (typeof inlineModel?.stop === "function") inlineModel.stop("explicitCancel");
+      else target.trigger?.("minicode", "editor.action.inlineSuggest.hide", null);
+    } catch {
+      // Do not surface widget cleanup errors after model disposal/navigation.
+    }
+  }
+  return cancelled;
+}
+
+export function resetInlinePredictionStateForTests(): void {
+  for (const entry of activePredictions) entry.controller.abort();
+  activePredictions.clear();
+  pendingRequestCount = 0;
+  useAppStore.setState((current) => ({
+    inlineCompletionUsage: { ...current.inlineCompletionUsage, pending: false },
+  }));
+}
+
 export async function generateEditorCode(workspaceRoot: string, data: { path: string; prefix: string; suffix: string; selected?: string; instruction?: string; mode?: "complete" | "edit" }, signal: AbortSignal) {
   const state = useAppStore.getState();
   const preferences = state.workbenchPreferences;
   const url = new URL("/api/workspace/inline-completion", apiBase());
   url.searchParams.set("workspace_root", workspaceRoot);
   appendWorkspaceOwner(url);
+  pendingRequestCount += 1;
   useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage,
     requests: current.inlineCompletionUsage.requests + 1, pending: true, lastError: "" } }));
   try {
@@ -33,30 +119,39 @@ export async function generateEditorCode(workspaceRoot: string, data: { path: st
       outputTokens: current.inlineCompletionUsage.outputTokens + outputTokens, lastError: "" } }));
     return { text: result.text, usage: { input_tokens: inputTokens, output_tokens: outputTokens }, model: typeof result.model === "string" ? result.model : "" };
   } finally {
-    useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage, pending: false } }));
+    pendingRequestCount = Math.max(0, pendingRequestCount - 1);
+    const hasLiveRequest = pendingRequestCount > 0 && (activePredictions.size === 0 || hasPendingInlinePrediction());
+    if (!hasLiveRequest) {
+      useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage, pending: false } }));
+    }
   }
 }
 
-export function triggerInlinePrediction(target: {
-  getModel?: () => { isDisposed?: () => boolean } | null;
-  getContribution?: (id: string) => unknown;
-  trigger: (source: string | null, handlerId: string, payload: unknown) => void;
-}) {
+export function triggerInlinePrediction(target: InlinePredictionTarget) {
+  if (hasNonEmptyEditorSelection(target)) {
+    cancelInlinePrediction(target);
+    return;
+  }
   const store = useAppStore.getState();
   if (store.inlineCompletionUsage.pending) return;
   if (!store.workbenchPreferences.aiEnabled) store.setWorkbenchPreferences({ aiEnabled: true });
   requestAnimationFrame(() => {
     if (useAppStore.getState().inlineCompletionUsage.pending) return;
     if (target.getModel?.()?.isDisposed?.()) return;
+    if (hasNonEmptyEditorSelection(target)) {
+      cancelInlinePrediction(target);
+      return;
+    }
     target.trigger("minicode", "hideSuggestWidget", null);
-    const controller = target.getContribution?.("editor.contrib.inlineCompletionsController") as
-      | { model?: { get?: () => { stop?: (reason?: string) => void } | undefined } }
-      | null
-      | undefined;
+    const controller = target.getContribution?.("editor.contrib.inlineCompletionsController") as InlinePredictionController | null | undefined;
     const inlineModel = controller?.model?.get?.();
     if (typeof inlineModel?.stop === "function") inlineModel.stop("automatic");
     else target.trigger("minicode", "editor.action.inlineSuggest.hide", null);
-    target.trigger("minicode", "editor.action.inlineSuggest.trigger", null);
+    if (typeof inlineModel?.triggerExplicitly === "function") {
+      Promise.resolve(inlineModel.triggerExplicitly()).catch(() => {});
+    } else {
+      target.trigger("minicode", "editor.action.inlineSuggest.trigger", null);
+    }
   });
 }
 
@@ -65,10 +160,27 @@ export function registerInlinePrediction(monaco: typeof Monaco) {
     displayName: "MiniCode", debounceDelayMs: 650,
     async provideInlineCompletions(model, position, context, token) {
       const state = useAppStore.getState();
-      if (!state.workbenchPreferences.aiEnabled || model.uri.scheme !== "file" || !workspacePathWithin(model.uri.fsPath, state.workingDirectory)) return { items: [] };
+      if (!state.workbenchPreferences.aiEnabled || model.isDisposed() || model.uri.scheme !== "file"
+        || !workspacePathWithin(model.uri.fsPath, state.workingDirectory) || hasNonEmptySelectionForModel(monaco, model)) {
+        return { items: [] };
+      }
       const version = model.getVersionId();
       const controller = new AbortController();
-      const cancellation = token.onCancellationRequested(() => controller.abort());
+      const entry = { model, controller };
+      activePredictions.add(entry);
+      const cancellation = token.onCancellationRequested(() => {
+        controller.abort();
+        activePredictions.delete(entry);
+      });
+      const modelDispose = model.onWillDispose?.(() => {
+        controller.abort();
+        activePredictions.delete(entry);
+        if (!hasPendingInlinePrediction()) {
+          useAppStore.setState((current) => ({
+            inlineCompletionUsage: { ...current.inlineCompletionUsage, pending: false },
+          }));
+        }
+      });
       const unsubscribe = useAppStore.subscribe((next) => {
         if (next.workingDirectory !== state.workingDirectory || !next.workbenchPreferences.aiEnabled) controller.abort();
       });
@@ -80,14 +192,22 @@ export function registerInlinePrediction(monaco: typeof Monaco) {
         const end = suggestion ? model.getOffsetAt({ lineNumber: suggestion.range.endLineNumber, column: suggestion.range.endColumn }) : offset;
         const result = await generateEditorCode(state.workingDirectory, { path: model.uri.fsPath,
           prefix: content.slice(0, start) + (suggestion?.text ?? ""), suffix: content.slice(end) }, controller.signal);
-        if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== version) return { items: [] };
+        if (controller.signal.aborted || token.isCancellationRequested || model.isDisposed()
+          || model.getVersionId() !== version || hasNonEmptySelectionForModel(monaco, model)) {
+          return { items: [] };
+        }
         const text = (suggestion?.text ?? "") + result.text;
         return { items: result.text ? [{ insertText: suggestion?.isSnippetText ? { snippet: text } : text,
           range: suggestion?.range ?? new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column) }] : [] };
       } catch (error) {
         if (!controller.signal.aborted) useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage, lastError: error instanceof Error ? error.message : String(error) } }));
         return { items: [] };
-      } finally { cancellation.dispose(); unsubscribe(); }
+      } finally {
+        activePredictions.delete(entry);
+        cancellation.dispose();
+        modelDispose?.dispose();
+        unsubscribe();
+      }
     },
     disposeInlineCompletions() {},
   });

@@ -15,6 +15,7 @@ import { clearEditorWorkspaceBufferCacheForTests, editorStateForWorkspace, loadE
 import { EditorPanel } from "./EditorPanel";
 import type { CodeSelectionRange } from "../stores/types";
 import { defineMiniCodeMonacoTheme } from "./monacoTheme";
+import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePrediction, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
 import { applyAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
 // Preload the actual Markdown fixture with the module graph, outside hook and
@@ -3302,6 +3303,194 @@ describe("EditorPanel", () => {
     } finally {
       globalThis.ResizeObserver = originalResizeObserver;
       useAppStore.setState({ workbenchPreferences: previousPreferences });
+    }
+  });
+
+  it("closes the compact status overflow popover on prediction trigger and ignores Escape while focus is in the editor", async () => {
+    const previousPreferences = useAppStore.getState().workbenchPreferences;
+    const originalResizeObserver = globalThis.ResizeObserver;
+    const observedStatusBars: Array<{ element: HTMLElement; callback: ResizeObserverCallback }> = [];
+    class StatusResizeObserver {
+      private callback: ResizeObserverCallback;
+      constructor(callback: ResizeObserverCallback) { this.callback = callback; }
+      observe(target: Element) {
+        if (target instanceof HTMLElement && target.classList.contains("mc-editor-status")) {
+          Object.defineProperty(target, "clientWidth", { configurable: true, get: () => 320 });
+          observedStatusBars.push({ element: target, callback: this.callback });
+        }
+      }
+      unobserve() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", StatusResizeObserver);
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    try {
+      useAppStore.setState({
+        workbenchPreferences: { ...previousPreferences, aiEnabled: true },
+        editorTabs: [{
+          id: "compact-status-tab",
+          path: "src/compact.ts",
+          content: "let answer = \n",
+          original: "let answer = \n",
+          loading: false,
+        }],
+        activeTabPath: "src/compact.ts",
+      });
+
+      render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      act(() => {
+        for (const entry of observedStatusBars) {
+          if (entry.element.isConnected) entry.callback([{ target: entry.element } as unknown as ResizeObserverEntry], {} as ResizeObserver);
+        }
+      });
+      const moreButton = await screen.findByRole("button", { name: "更多编辑器状态选项" });
+
+      // Focusing inside the popover and pressing Escape closes it and restores button focus.
+      fireEvent.click(moreButton);
+      const popover = screen.getByRole("dialog", { name: "编辑器状态选项" });
+      const predictBtn = within(popover).getByRole("button", { name: "触发代码预测" });
+      act(() => predictBtn.focus());
+      fireEvent.keyDown(predictBtn, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "编辑器状态选项" })).toBeNull();
+      await waitFor(() => expect(document.activeElement).toBe(moreButton));
+
+      // Clicking predict closes the popover and moves focus to the editor.
+      fireEvent.click(moreButton);
+      fireEvent.click(within(screen.getByRole("dialog", { name: "编辑器状态选项" })).getByRole("button", { name: "触发代码预测" }));
+      expect(screen.queryByRole("dialog", { name: "编辑器状态选项" })).toBeNull();
+      expect(document.activeElement).toBe(editor);
+
+      // Even if the popover is open while focus is inside the editor, Escape must not steal focus back to the status button.
+      fireEvent.click(moreButton);
+      expect(screen.getByRole("dialog", { name: "编辑器状态选项" })).toBeTruthy();
+      act(() => editor.focus());
+      expect(document.activeElement).toBe(editor);
+      fireEvent.keyDown(editor, { key: "Escape" });
+      expect(document.activeElement).toBe(editor);
+      expect(screen.getByRole("dialog", { name: "编辑器状态选项" })).toBeTruthy();
+    } finally {
+      rafSpy.mockRestore();
+      globalThis.ResizeObserver = originalResizeObserver;
+      useAppStore.setState({ workbenchPreferences: previousPreferences });
+    }
+  });
+
+  it("blocks inline predictions on non-empty selections, cancels pending requests on Escape/dispose, and prefers triggerExplicitly", async () => {
+    resetInlinePredictionStateForTests();
+    const previousState = useAppStore.getState();
+    const previousFetch = globalThis.fetch;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      cb(0);
+      return 1;
+    });
+
+    try {
+      // 1. Non-empty selection suppresses triggering and triggers explicit cancel instead of prediction.
+      const stopSpy = vi.fn();
+      const triggerExplicitlySpy = vi.fn(async () => {});
+      const fallbackTriggerSpy = vi.fn();
+      const nonEmptyTarget = {
+        getSelections: () => [{ isEmpty: () => false }],
+        getModel: () => ({ isDisposed: () => false }),
+        getContribution: () => ({ model: { get: () => ({ stop: stopSpy, triggerExplicitly: triggerExplicitlySpy }) } }),
+        trigger: fallbackTriggerSpy,
+      };
+      expect(hasNonEmptyEditorSelection(nonEmptyTarget)).toBe(true);
+      triggerInlinePrediction(nonEmptyTarget);
+      expect(stopSpy).toHaveBeenCalledWith("explicitCancel");
+      expect(triggerExplicitlySpy).not.toHaveBeenCalled();
+      expect(fallbackTriggerSpy).not.toHaveBeenCalled();
+
+      // 2. Empty multi-cursor allows triggering via triggerExplicitly without calling async inlineSuggest command.
+      const emptyMultiTarget = {
+        getSelections: () => [{ isEmpty: () => true }, { isEmpty: () => true }],
+        getModel: () => ({ isDisposed: () => false }),
+        getContribution: () => ({ model: { get: () => ({ stop: stopSpy, triggerExplicitly: triggerExplicitlySpy }) } }),
+        trigger: fallbackTriggerSpy,
+      };
+      expect(hasNonEmptyEditorSelection(emptyMultiTarget)).toBe(false);
+      triggerInlinePrediction(emptyMultiTarget);
+      expect(triggerExplicitlySpy).toHaveBeenCalledTimes(1);
+      expect(fallbackTriggerSpy).toHaveBeenCalledTimes(1); // hideSuggestWidget only
+
+      // 3. Pending request registered via provider aborts immediately on cancelInlinePrediction / model.onWillDispose and drops late responses.
+      useAppStore.setState({
+        workingDirectory: "/inline-completion-test",
+        workbenchPreferences: { ...previousState.workbenchPreferences, aiEnabled: true },
+        inlineCompletionUsage: { requests: 0, inputTokens: 0, outputTokens: 0, pending: false, lastError: "" },
+      });
+      let capturedProvider: { provideInlineCompletions: (...args: unknown[]) => Promise<{ items: unknown[] }> } | undefined;
+      const monacoMock = {
+        Range: class { constructor(public a: number, public b: number, public c: number, public d: number) {} },
+        editor: { getEditors: () => [] },
+        languages: {
+          registerInlineCompletionsProvider: (_selector: unknown, provider: typeof capturedProvider) => {
+            capturedProvider = provider;
+            return { dispose() {} };
+          },
+        },
+      } as unknown as typeof import("monaco-editor/editor/editor.api.js");
+      registerInlinePrediction(monacoMock);
+      let resolveResponse!: (res: Response) => void;
+      let abortedSignal: AbortSignal | undefined;
+      globalThis.fetch = vi.fn((_url, init) => {
+        abortedSignal = init?.signal ?? undefined;
+        return new Promise<Response>((done) => { resolveResponse = done; });
+      });
+
+      const willDisposeListeners: Array<() => void> = [];
+      let disposed = false;
+      const fakeModel = {
+        uri: { scheme: "file", fsPath: "/inline-completion-test/main.ts" },
+        isDisposed: () => disposed,
+        getVersionId: () => 1,
+        getValue: () => "let x = ",
+        getOffsetAt: () => 8,
+        onWillDispose: (cb: () => void) => {
+          willDisposeListeners.push(cb);
+          return { dispose: () => {} };
+        },
+      };
+      const pendingPromise = capturedProvider!.provideInlineCompletions(
+        fakeModel,
+        { lineNumber: 1, column: 9 },
+        {},
+        { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) },
+      );
+      expect(hasPendingInlinePrediction(fakeModel)).toBe(true);
+      expect(useAppStore.getState().inlineCompletionUsage.pending).toBe(true);
+
+      // Cancel in-flight request cleanly (simulating Escape during pending).
+      expect(cancelInlinePrediction({ getModel: () => fakeModel, getContribution: () => null })).toBe(true);
+      expect(abortedSignal?.aborted).toBe(true);
+      expect(hasPendingInlinePrediction(fakeModel)).toBe(false);
+      expect(useAppStore.getState().inlineCompletionUsage.pending).toBe(false);
+
+      resolveResponse(new Response(JSON.stringify({ text: "lateGhost;", usage: { input_tokens: 1, output_tokens: 1 }, model: "test" }), { status: 200 }));
+      expect((await pendingPromise).items).toEqual([]);
+
+      // 4. Model disposal via onWillDispose cancels safely without throwing even when isDisposed() flips true.
+      const pendingBeforeDispose = capturedProvider!.provideInlineCompletions(
+        fakeModel,
+        { lineNumber: 1, column: 9 },
+        {},
+        { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) },
+      );
+      disposed = true;
+      for (const listener of willDisposeListeners) listener();
+      expect(hasPendingInlinePrediction(fakeModel)).toBe(false);
+      resolveResponse(new Response(JSON.stringify({ text: "staleAfterDispose;", usage: { input_tokens: 1, output_tokens: 1 }, model: "test" }), { status: 200 }));
+      expect((await pendingBeforeDispose).items).toEqual([]);
+    } finally {
+      rafSpy.mockRestore();
+      resetInlinePredictionStateForTests();
+      globalThis.fetch = previousFetch;
+      useAppStore.setState(previousState, true);
     }
   });
 });

@@ -44,4 +44,5 @@ export const miniCodeCodeEditingOptions = {
   parameterHints: { enabled: true },
   hover: { enabled: "on", delay: 350 },
   suggest: { showStatusBar: true },
+  fixedOverflowWidgets: true,
 } satisfies Monaco.editor.IStandaloneEditorConstructionOptions;
