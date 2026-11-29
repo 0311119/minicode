@@ -178,6 +178,7 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
   const pressedRef = useRef<{ key: string; element: HTMLButtonElement } | null>(null);
   const rejectedClickRef = useRef<string | null>(null);
   const keyboardActivatingRef = useRef<HTMLElement | null>(null);
+  const hadFocusInsideRef = useRef(false);
 
   const entries = (() => {
     const counts = new Map<string, number>();
@@ -457,6 +458,16 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
     }
   }, [anchor, focusFirst, loopTab, focusFirst ? items : null]);
 
+  useLayoutEffect(() => {
+    const surface = ref.current;
+    if (!surface || submenu) return;
+    const active = document.activeElement;
+    const orphaned = !active || active === document.body || active === document.documentElement;
+    if (orphaned && hadFocusInsideRef.current) {
+      (interactiveButtons(surface)[0] ?? surface).focus({ preventScroll: true });
+    }
+  }, [items, submenu, loopTab]);
+
   return <>
     <div
       ref={ref}
@@ -465,6 +476,12 @@ function MenuSurface({ items, position, anchor, trigger, side, align = "end", al
       tabIndex={-1}
       role="menu"
       data-side={anchor ? adjusted.side : side}
+      onFocusCapture={() => { hadFocusInsideRef.current = true; }}
+      onBlurCapture={event => {
+        if (event.relatedTarget instanceof Node && !ref.current?.contains(event.relatedTarget)) {
+          hadFocusInsideRef.current = false;
+        }
+      }}
       onKeyDown={handleKeyDown}
       onPointerMoveCapture={event => recordPointerMove(event.clientX, event.clientY)}
       onMouseMoveCapture={event => {

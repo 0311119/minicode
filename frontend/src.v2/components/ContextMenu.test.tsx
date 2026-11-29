@@ -523,4 +523,118 @@ describe("ContextMenu keyboard navigation", () => {
       vi.stubGlobal("ResizeObserver", OriginalResizeObserver);
     }
   });
+
+  it("includes ActivityViewOptions restore-defaults in menu keyboard navigation and recovers focus when reset unmounts it", async () => {
+    const { LanguageProvider } = await import("../i18n");
+    const {
+      ActivityViewOptions,
+      DEFAULT_ACTIVITY_VIEW_OPTIONS,
+      readActivityViewOptions,
+      writeActivityViewOptions,
+    } = await import("../shell/ActivityViewOptions");
+
+    localStorage.clear();
+    const changes: Array<typeof DEFAULT_ACTIVITY_VIEW_OPTIONS> = [];
+    const Harness = () => {
+      const [options, setOptions] = useState(() => readActivityViewOptions());
+      return (
+        <LanguageProvider locale="zh-CN">
+          <button type="button">Before sentinel</button>
+          <ActivityViewOptions
+            options={options}
+            onChange={(next) => {
+              changes.push(next);
+              writeActivityViewOptions(next);
+              setOptions(next);
+            }}
+            canMarkAllRead
+            canArchive
+            onMarkAllRead={vi.fn()}
+            onArchive={vi.fn()}
+          />
+        </LanguageProvider>
+      );
+    };
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "活动视图选项" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    // Enable "已置顶" to customize options, then reopen the menu as a user does to inspect customized controls.
+    const pinnedItem = screen.getByRole("menuitemcheckbox", { name: "已置顶" });
+    fireEvent.click(pinnedItem);
+    expect(readActivityViewOptions()).toEqual({ priority: true, pinned: true, scheduled: false });
+    fireEvent.click(trigger);
+
+    // Keyboard navigation (Home / ArrowUp) reaches the "恢复默认设置" menuitem, and Tab stays trapped inside the menu.
+    const menu = screen.getByRole("menu");
+    fireEvent.keyDown(menu, { key: "Home" });
+    const resetButton = screen.getByRole("menuitem", { name: "恢复默认设置" });
+    expect(document.activeElement).toBe(resetButton);
+    expect(fireEvent.keyDown(resetButton, { key: "Tab" })).toBe(false);
+    expect(fireEvent.keyDown(resetButton, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(resetButton);
+
+    // Keyboard activation resets defaults once, keeps menu open, and moves focus onto a live item instead of document.body.
+    changes.length = 0;
+    fireEvent.keyDown(resetButton, { key: "Enter" });
+    fireEvent.click(resetButton);
+    expect(changes).toEqual([DEFAULT_ACTIVITY_VIEW_OPTIONS]);
+    expect(readActivityViewOptions()).toEqual({ priority: true, pinned: false, scheduled: false });
+    expect(screen.queryByRole("menuitem", { name: "恢复默认设置" })).toBeNull();
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(menu.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).toBe(screen.getByRole("menuitemcheckbox", { name: "优先事项部分" }));
+
+    // Escape closes the open menu cleanly and returns focus to the trigger.
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("recovers focus into menu after pointer-clicking restore-defaults so Escape still closes the menu", async () => {
+    const { LanguageProvider } = await import("../i18n");
+    const {
+      ActivityViewOptions,
+      DEFAULT_ACTIVITY_VIEW_OPTIONS,
+    } = await import("../shell/ActivityViewOptions");
+
+    const Harness = () => {
+      const [options, setOptions] = useState({ ...DEFAULT_ACTIVITY_VIEW_OPTIONS, pinned: true });
+      return (
+        <LanguageProvider locale="zh-CN">
+          <ActivityViewOptions
+            options={options}
+            onChange={setOptions}
+            canMarkAllRead={false}
+            canArchive={false}
+            onMarkAllRead={vi.fn()}
+            onArchive={vi.fn()}
+          />
+        </LanguageProvider>
+      );
+    };
+
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "活动视图选项" });
+    fireEvent.click(trigger);
+
+    const resetButton = screen.getByRole("menuitem", { name: "恢复默认设置" });
+    fireEvent.pointerDown(resetButton);
+    resetButton.focus();
+    fireEvent.click(resetButton);
+
+    const menu = screen.getByRole("menu");
+    expect(document.activeElement).not.toBe(document.body);
+    expect(menu.contains(document.activeElement)).toBe(true);
+
+    // Arrow navigation continues working and Escape closes the menu returning focus to trigger.
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitemcheckbox", { name: "已置顶" }));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
 });

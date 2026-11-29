@@ -48,7 +48,7 @@ export function ActivityViewOptions({ options, onChange, canMarkAllRead, canArch
       returnFocusTo={trigger.current!} onClose={() => setPosition(null)} items={[
         // Codex section label "显示" carries the restore-defaults icon when the choices are customised.
         { label: t("显示"), content: <span className="mc-activity-options-section"><span>{t("显示")}</span>
-          {customized && <button type="button" className="btn-ghost mc-icon-button" aria-label={t("恢复默认设置")} title={t("恢复默认设置")}
+          {customized && <button type="button" role="menuitem" tabIndex={-1} className="btn-ghost mc-icon-button" aria-label={t("恢复默认设置")} title={t("恢复默认设置")}
             onClick={() => onChange(DEFAULT_ACTIVITY_VIEW_OPTIONS)}><RotateCounterclockwise size={16} aria-hidden="true" /></button>}</span> },
         { label: t("优先事项部分"), checkType: "checkbox", checked: options.priority, onClick: () => toggle("priority") },
         { label: t("已置顶"), checkType: "checkbox", checked: options.pinned, onClick: () => toggle("pinned") },
