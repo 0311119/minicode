@@ -3045,7 +3045,7 @@ button.diff-cell-file-path:hover {
   border-spacing: 0;
   table-layout: auto;
   text-align: start;
-  font-family: var(--font-content, var(--font-ui));
+  font-family: var(--font-prose, var(--font-content, var(--font-ui)));
   font-size: max(var(--font-code-size, var(--code-font-size, 12px)), calc(var(--markdown-font-size) * .875));
   line-height: var(--markdown-line-height);
 }
@@ -3181,6 +3181,13 @@ button.diff-cell-file-path:hover {
 .md-measured-block[data-measured="true"] {
   content-visibility: auto;
   contain-intrinsic-block-size: auto var(--markdown-block-height);
+}
+
+.code-block-source[data-word-wrap="false"] > code,
+.code-block-source[data-word-wrap="false"] .code-line-group {
+  display: block;
+  width: max-content;
+  min-width: 100%;
 }
 
 .md-measured-block[data-measured="true"]:focus-within,

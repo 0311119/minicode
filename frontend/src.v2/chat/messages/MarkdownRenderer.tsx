@@ -86,6 +86,7 @@ import {
   workspaceFilePathComparisonKey,
 } from "../../lib/workspace-path";
 import {
+  assignMarkdownHeadingSlug,
   createMarkdownHeadingIdAssigner,
   decodeMarkdownFragment,
   markdownHeadingSlug,
@@ -1103,6 +1104,7 @@ const PlainCodeBlock = ({ text }: { text: string }) => {
     <pre
       style={getCodeBlockStyle(wordWrap)}
       className="code-block-source overflow-x-auto"
+      data-word-wrap={wordWrap ? "true" : "false"}
       dir="ltr"
       data-markdown-copy="code-block"
       data-markdown-copy-text={text}
@@ -3373,11 +3375,17 @@ const markdownComponents: MarkdownComponents = {
                 return;
               }
               const slug = markdownHeadingSlug(decodeMarkdownFragment(href.slice(1)));
-              const headings = [...(document.getElementById(scopeId)?.querySelectorAll<HTMLElement>("[data-markdown-heading]") ?? [])];
-              const numbered = /^(.*)-(\d+)$/.exec(slug);
-              const element = document.getElementById(targetId)
-                ?? headings.find((heading) => heading.dataset.markdownHeading === slug)
-                ?? (numbered ? headings.filter((heading) => heading.dataset.markdownHeading === numbered[1])[Number(numbered[2]) - 1] : undefined);
+              const root = document.getElementById(scopeId);
+              const headings = [...(root?.querySelectorAll<HTMLElement>("[data-markdown-heading]") ?? [])];
+              const assignments = new Map<string, number>();
+              const assignedMatch = headings.find(
+                (heading) => assignMarkdownHeadingSlug(assignments, heading.dataset.markdownHeading || "") === slug,
+              );
+              const exact = document.getElementById(targetId);
+              const exactInScope = exact && root?.contains(exact) ? exact : undefined;
+              const element = assignedMatch
+                ?? exactInScope
+                ?? headings.find((heading) => heading.dataset.markdownHeading === slug);
               element?.scrollIntoView({ behavior: programmaticScrollBehavior(useAppStore.getState()), block: "start" });
               element?.focus({ preventScroll: true });
             }}

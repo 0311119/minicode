@@ -501,3 +501,53 @@ English ending.`;
   expect((view.container.querySelector("p") as HTMLElement).getAttribute("dir")).toBe("ltr");
   expect((view.container.querySelector("ol") as HTMLElement).getAttribute("dir")).toBe("ltr");
 });
+
+it("resolves heading links accurately across suffix-collision orders and scopes per message", () => {
+  const scrollCalls: HTMLElement[] = [];
+  const origScroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = function () { scrollCalls.push(this); };
+  try {
+    // 1. Alpha -> Alpha-2 -> Alpha: 3rd heading receives alpha-3 and #alpha-3 must hit it.
+    const orderA = `[Go 1](#alpha) · [Go 2](#alpha-2) · [Go 3](#alpha-3)\n\n## Alpha\n\nFirst\n\n## Alpha-2\n\nSecond\n\n## Alpha\n\nThird`;
+    // 2. Alpha -> Alpha -> Alpha-2: 2nd hits alpha-2, 3rd receives alpha-2-2 and #alpha-2-2 must hit it.
+    const orderB = `[Go B1](#alpha) · [Go B2](#alpha-2) · [Go B3](#alpha-2-2)\n\n## Alpha\n\nB First\n\n## Alpha\n\nB Second\n\n## Alpha-2\n\nB Third`;
+
+    const view = render(
+      <>
+        <div data-testid="msg-a"><MarkdownRenderer content={orderA} /></div>
+        <div data-testid="msg-b"><MarkdownRenderer content={orderB} /></div>
+      </>,
+    );
+
+    const msgA = view.getByTestId("msg-a");
+    const headingsA = [...msgA.querySelectorAll<HTMLElement>("h2")];
+    expect(headingsA.map((h) => h.id.replace(/^md-[^-]+-p\d+-/, ""))).toEqual(["alpha", "alpha-2", "alpha-3"]);
+
+    for (const [label, target] of [["Go 1", headingsA[0]], ["Go 2", headingsA[1]], ["Go 3", headingsA[2]]] as const) {
+      fireEvent.click(view.getByRole("link", { name: label }));
+      expect(document.activeElement).toBe(target);
+      expect(scrollCalls.at(-1)).toBe(target);
+    }
+
+    const msgB = view.getByTestId("msg-b");
+    const headingsB = [...msgB.querySelectorAll<HTMLElement>("h2")];
+    expect(headingsB.map((h) => h.id.replace(/^md-[^-]+-p\d+-/, ""))).toEqual(["alpha", "alpha-2", "alpha-2-2"]);
+
+    for (const [label, target] of [["Go B1", headingsB[0]], ["Go B2", headingsB[1]], ["Go B3", headingsB[2]]] as const) {
+      fireEvent.click(view.getByRole("link", { name: label }));
+      expect(document.activeElement).toBe(target);
+      expect(scrollCalls.at(-1)).toBe(target);
+    }
+  } finally {
+    HTMLElement.prototype.scrollIntoView = origScroll;
+  }
+});
+
+it("wires content font variables into markdown tables and ordinary web links", () => {
+  const { readFileSync } = require("node:fs") as typeof import("node:fs");
+  const { resolve } = require("node:path") as typeof import("node:path");
+  const cellsCss = readFileSync(resolve(__dirname, "../cells/cells.css"), "utf-8");
+  const utilitiesCss = readFileSync(resolve(__dirname, "../../styles/utilities.css"), "utf-8");
+  expect(cellsCss).toMatch(/\.md-prose \.md-table\s*\{[^}]*font-family:\s*var\(--font-prose,\s*var\(--font-content,\s*var\(--font-ui\)\)\)/s);
+  expect(utilitiesCss).toMatch(/\.md-body \.md-web-link,\s*\.md-body a\.md-text-link\s*\{[^}]*font-family:\s*var\(--font-prose,\s*var\(--font-content,\s*var\(--font-ui\)\)\)/s);
+});

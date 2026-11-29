@@ -139,6 +139,19 @@ export type MarkdownHeadingIdAssigner = ((base: string, line?: number) => string
   reset: () => void;
 };
 
+export const assignMarkdownHeadingSlug = (assignments: Map<string, number>, rawBase: string): string => {
+  const base = markdownHeadingSlug(rawBase);
+  let ordinal = (assignments.get(base) ?? 0) + 1;
+  let candidate = `${base}${ordinal > 1 ? `-${ordinal}` : ""}`;
+  while (assignments.has(candidate)) {
+    ordinal += 1;
+    candidate = `${base}-${ordinal}`;
+  }
+  assignments.set(base, ordinal);
+  if (candidate !== base) assignments.set(candidate, 1);
+  return candidate;
+};
+
 /**
  * Assign scoped, distinct heading IDs.
  *
@@ -151,16 +164,7 @@ export const createMarkdownHeadingIdAssigner = (scopeId: string): MarkdownHeadin
   const assignments = new Map<string, number>();
 
   const assigner = ((rawBase: string, _line?: number) => {
-    const base = markdownHeadingSlug(rawBase);
-    let ordinal = (assignments.get(base) ?? 0) + 1;
-    let candidate = `${base}${ordinal > 1 ? `-${ordinal}` : ""}`;
-    while (assignments.has(candidate)) {
-      ordinal += 1;
-      candidate = `${base}-${ordinal}`;
-    }
-    assignments.set(base, ordinal);
-    if (candidate !== base) assignments.set(candidate, 1);
-    return `${scopeId}-${candidate}`;
+    return `${scopeId}-${assignMarkdownHeadingSlug(assignments, rawBase)}`;
   }) as MarkdownHeadingIdAssigner;
 
   assigner.reset = () => {

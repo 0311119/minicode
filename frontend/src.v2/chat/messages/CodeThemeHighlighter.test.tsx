@@ -124,3 +124,31 @@ it.each([
   expect(view.container.querySelector("code")!.textContent).toBe(source);
   expect(view.container.querySelector("pre")!.getAttribute("data-markdown-copy-text")).toBe(source);
 });
+
+it("marks word-wrap state on code-block-source so unwrapped line groups expand horizontally without containment clipping", () => {
+  const { readFileSync } = require("node:fs") as typeof import("node:fs");
+  const { resolve } = require("node:path") as typeof import("node:path");
+  const cellsCss = readFileSync(resolve(__dirname, "../cells/cells.css"), "utf-8");
+  expect(cellsCss).toMatch(/\.code-block-source\[data-word-wrap="false"\]\s*>\s*code,\s*\.code-block-source\[data-word-wrap="false"\]\s*\.code-line-group\s*\{[^}]*width:\s*max-content;\s*min-width:\s*100%/s);
+
+  const longLine = "const payload = '" + "x".repeat(300) + "';";
+  localStorage.removeItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY);
+  window.dispatchEvent(new StorageEvent("storage", { key: null }));
+
+  const view = render(<CodeThemeHighlighter language="typescript" resolvedTheme="light">{longLine}</CodeThemeHighlighter>);
+  const pre = view.container.querySelector("pre")!;
+  expect(pre.className).toContain("code-block-source");
+  expect(pre.getAttribute("data-word-wrap")).toBe("false");
+  expect(pre.getAttribute("data-markdown-copy-text")).toBe(longLine);
+
+  act(() => {
+    localStorage.setItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY, "true");
+    window.dispatchEvent(new StorageEvent("storage", { key: MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY, newValue: "true" }));
+  });
+  expect(pre.getAttribute("data-word-wrap")).toBe("true");
+  act(() => {
+    localStorage.removeItem(MARKDOWN_CODE_BLOCK_WORD_WRAP_KEY);
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+  });
+  expect(pre.getAttribute("data-word-wrap")).toBe("false");
+});

@@ -56,7 +56,8 @@ export default function CodeThemeHighlighter({ children, language, resolvedTheme
   // An open fence retains its highlighted prefix while the latest request
   // runs. Source outside that prefix remains literal, including newlines.
   const matching = result && result.language === language && children.startsWith(result.code) ? result : undefined;
-  return <pre className="code-block-source overflow-x-auto" dir="ltr" style={getCodeBlockStyle(shouldWrapCode ?? wordWrap)}
+  const wrapped = shouldWrapCode ?? wordWrap;
+  return <pre className="code-block-source overflow-x-auto" data-word-wrap={wrapped ? "true" : "false"} dir="ltr" style={getCodeBlockStyle(wrapped)}
     data-code-highlight="markdown" data-code-highlight-theme={resolvedTheme} data-markdown-copy="code-block" data-markdown-copy-text={children}>
     <code data-markdown-copy-content="" style={{ font: "inherit", whiteSpace: "inherit" }}>
       <CodeBlockContent text={children} highlightedLines={matching?.lines} highlightedText={matching?.code} />

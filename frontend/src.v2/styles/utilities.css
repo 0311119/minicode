@@ -571,7 +571,7 @@ pre[data-code-highlight="markdown"] .hljs-link { text-decoration: underline; }
 .md-body .md-web-link,
 .md-body a.md-text-link {
   color: var(--codex-link-primary-text);
-  font-family: var(--font-ui);
+  font-family: var(--font-prose, var(--font-content, var(--font-ui)));
   font-weight: var(--fw-medium);
   text-decoration: none;
   text-underline-offset: 2px;
