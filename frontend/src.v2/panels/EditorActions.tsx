@@ -1,6 +1,6 @@
 import { useI18n } from "../i18n";
 import { useState } from "react";
-import { Check, FoldVertical, ListOrdered, MoreHorizontal, SaveAll, Search, UnfoldVertical, WrapText } from "../lib/icons";
+import { FoldVertical, ListOrdered, MoreHorizontal, SaveAll, Search, UnfoldVertical, WrapText } from "../lib/icons";
 import { ContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { useAppStore } from "../stores";
 import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
@@ -72,7 +72,7 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
       ...(supports("replace") && !readOnly ? [{ label: tr("查找并替换"), shortcut: replaceShortcut || undefined, onClick: () => onAction("replace") }] : []),
       ...(supports("foldAll") ? [{ label: tr("折叠所有区域"), icon: <FoldVertical size={15} />, onClick: () => onAction("foldAll") }, { label: tr("展开所有区域"), icon: <UnfoldVertical size={15} />, onClick: () => onAction("unfoldAll") }] : []),
       ...(supports("format") && !readOnly ? [{ label: tr("格式化文档"), shortcut: formatShortcut || undefined, onClick: () => onAction("format") }] : []),
-      ...(showMinimap ? [{ label: tr("显示代码缩略图"), icon: minimap ? <Check size={15} /> : undefined, onClick: onToggleMinimap }] : []),
+      ...(showMinimap ? [{ label: tr("显示代码缩略图"), checked: minimap, checkType: "checkbox" as const, onClick: onToggleMinimap }] : []),
     ]} />}
   </div>;
 }

@@ -1,6 +1,7 @@
 /* @vitest-environment jsdom */
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { useState } from "react";
 import { EditorActions } from "./EditorActions";
 import { PanelVisibilityContext } from "../shell/panelVisibility";
 import { useAppStore } from "../stores";
@@ -15,6 +16,52 @@ const props = {
   onAction: vi.fn(), supportedActions: [], wordWrap: true, onToggleWordWrap: vi.fn(),
   minimap: false, onToggleMinimap: vi.fn(), showMinimap: false, readOnly: false,
 };
+
+describe("FE-EDITOR minimap checkbox contract", () => {
+  it.each([
+    [false, "click"], [true, "click"],
+    [false, "Enter"], [true, "Enter"],
+    [false, " "], [true, " "],
+  ] as const)("exposes the current checked state and toggles exactly once from %s through %s", (initial, action) => {
+    const toggle = vi.fn();
+    function Host() {
+      const [minimap, setMinimap] = useState(initial);
+      return <EditorActions {...props} showMinimap minimap={minimap} onToggleMinimap={() => {
+        toggle(); setMinimap(current => !current);
+      }} onSaveAll={vi.fn()} dirtyCount={0} />;
+    }
+    render(<Host />);
+    const trigger = screen.getByRole("button", { name: "更多编辑器操作" });
+    fireEvent.click(trigger);
+    const item = screen.getByRole("menuitemcheckbox", { name: "显示代码缩略图", checked: initial });
+    expect(item.getAttribute("aria-checked")).toBe(String(initial));
+    expect(item.querySelector(".mc-menu-leading-icon svg")).toBeNull();
+    if (action === "click") fireEvent.click(item);
+    else {
+      item.focus(); fireEvent.keyDown(item, { key: action });
+      // JSDOM does not generate the native button click from keyboard input.
+      fireEvent.click(item, { detail: 0 });
+    }
+    expect(toggle).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menuitemcheckbox", { name: "显示代码缩略图", checked: !initial })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(document.activeElement).toBe(trigger);
+    expect(toggle).toHaveBeenCalledOnce();
+  });
+
+  it("keeps minimap display preferences available for read-only code and omits the item when no minimap surface exists", () => {
+    const view = render(<EditorActions {...props} showMinimap readOnly minimap onSaveAll={vi.fn()} dirtyCount={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    expect((screen.getByRole("menuitemcheckbox", { name: "显示代码缩略图", checked: true }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    view.rerender(<EditorActions {...props} showMinimap={false} onSaveAll={vi.fn()} dirtyCount={0} />);
+    fireEvent.click(screen.getByRole("button", { name: "更多编辑器操作" }));
+    expect(screen.queryByRole("menuitemcheckbox", { name: "显示代码缩略图" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "显示代码缩略图" })).toBeNull();
+  });
+});
 
 describe("editor Save All action", () => {
   it("uses compact grouped ghost controls and keeps the live wrap and search actions", async () => {
