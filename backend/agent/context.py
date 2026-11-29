@@ -3443,7 +3443,8 @@ class ContextBuilder:
 
         def candidate(index: int) -> _ToolResultBudgetCandidate | None:
             message = self._history[index]
-            if message.name == "request_user_input" or message.mcp_output is not None or message.code_mode_output is not None or message.history_notes_output is not None or message.native_tool_output is not None:
+            # Native discovery schemas must remain paired with tool_search_call.
+            if message.name == "request_user_input" or message.mcp_output is not None or message.code_mode_output is not None or message.history_notes_output is not None or message.native_tool_output is not None or message.tool_search_output is not None:
                 return None
             tool_call_id = str(message.tool_call_id or "").strip()
             if not tool_call_id:
