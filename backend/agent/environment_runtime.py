@@ -92,7 +92,9 @@ async def prepare_thread_environments(*, manager, defaults, cwd_uri: str,
     if owner is None:
         owner = ThreadEnvironments(manager, defaults, resolve_config=resolve_environment_config,
             inherited=inherited, manager_lease=manager_lease.clone() if manager_lease is not None else None,
-            selected_capability_roots=selected_capability_roots)
+            selected_capability_roots=selected_capability_roots,
+            inherited_cwd_uri=cwd_uri,
+            inherited_workspace_root_uris=workspace_root_uris)
         if inherited is None and requests is None:
             requests = default_thread_environment_requests(manager, cwd_uri, workspace_root_uris)
     else:

@@ -21,6 +21,7 @@ from backend.environments.manager import Environment, EnvironmentLease, Environm
 from backend.permissions.environment_scope import EnvironmentPermissionScope, executor_windows_sandbox_selection
 from backend.runtime_env import ShellEnvironmentPolicy
 from backend.sandbox.policy import PermissionProfile, SandboxEnforcement
+from backend.workspace.executor_paths import ExecutorPath
 
 
 EnvironmentConfigKind = Literal["FromThread", "Pending", "Ready", "Failed"]
@@ -625,7 +626,9 @@ class ThreadEnvironments:
             non_blocking_snapshots: bool = False, manager_lease: EnvironmentManagerLease | None = None,
             selected_capability_roots: tuple[dict[str, Any], ...] = (),
             runtime_workspace_roots: tuple[str, ...] = (),
-            unavailable_runtime_workspace_roots: tuple[str, ...] = ()):
+            unavailable_runtime_workspace_roots: tuple[str, ...] = (),
+            inherited_cwd_uri: str | None = None,
+            inherited_workspace_root_uris: tuple[str, ...] = ()):
         self.manager = manager
         self.defaults = defaults
         self.resolve_config = resolve_config
@@ -654,15 +657,36 @@ class ThreadEnvironments:
                 source = (state.input_selection() if isinstance(state, TurnEnvironment)
                     else _input_selection(state.selection, captured.config_origin))
                 local = isinstance(captured.lease.environment, LocalEnvironment)
+                retargeted_local_cwd = False
+                if local and inherited_cwd_uri and source.cwd != inherited_cwd_uri:
+                    retargeted_local_cwd = True
+                    target_path = ExecutorPath.parse(inherited_cwd_uri)
+                    inside_parent_roots = any(
+                        target_path.is_relative_to(ExecutorPath.parse(root))
+                        for root in source.workspace_roots
+                    )
+                    target_workspace_roots = (
+                        source.workspace_roots
+                        if inside_parent_roots
+                        else (inherited_workspace_root_uris or (inherited_cwd_uri,))
+                    )
+                    source = replace(source, cwd=inherited_cwd_uri, workspace_roots=target_workspace_roots)
+                    if source.config.kind == "Ready" and target_workspace_roots != source.config.value.workspace_roots:
+                        source = replace(
+                            source,
+                            config=EnvironmentConfigState.ready(
+                                replace(source.config.value, workspace_roots=target_workspace_roots)
+                            ),
+                        )
                 selection, origin = _normalize(source, defaults,
                     runtime_workspace_roots=self.runtime_workspace_roots if local else (),
                     unavailable_runtime_workspace_roots=(
                         self.unavailable_runtime_workspace_roots if local else ()))
                 cached_info = state.peer_info if isinstance(state, TurnEnvironment) else None
                 binding = self._start(selection, origin, captured.lease.clone(), cached_info=cached_info,
-                    owner_config_result=captured.owner_config_result)
+                    owner_config_result=None if retargeted_local_cwd else captured.owner_config_result)
                 bindings.append(binding)
-                if isinstance(state, StartingTurnEnvironment) and state.owner_configuration() is not None:
+                if not retargeted_local_cwd and isinstance(state, StartingTurnEnvironment) and state.owner_configuration() is not None:
                     self._follow_configuration(binding, state.owner_configuration())
             self._bindings = tuple(bindings)
 

@@ -386,3 +386,229 @@ async def test_task_uses_source_role_developer_and_real_hidden_tool_surface(tmp_
         assert "shell_tool" not in config.feature_flags.flags
     finally:
         runtime.close(release_lease=True)
+
+
+def test_agent_editor_saved_project_role_exposed_in_model_schema_and_revision(tmp_path, monkeypatch):
+    from backend.services.agent_editor_service import AgentUpsertPayload, list_agents, upsert_agent
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("MINICODE_CONFIG_DIR", str(tmp_path / "user-config"))
+    saved = upsert_agent(
+        AgentUpsertPayload(
+            name="owned-audit-reader",
+            description="Read-only project audit specialist",
+            prompt="Inspect files strictly inside the delegated folder.",
+            tools=["read_file"],
+            source="project",
+        ),
+        workspace_root=workspace,
+    )
+    assert saved["agent"]["active"] is True
+    assert any(item["name"] == "owned-audit-reader" and item["active"] for item in list_agents(workspace_root=workspace)["agents"])
+
+    config = role_stack(tmp_path / "config", {"worker": {"description": "Overridden TOML worker", "config_file": "missing.toml"}})
+    task = TaskTool(artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts"), workspace_root=workspace, config_snapshot=config)
+    schema = task.model_schema()
+    enum = schema.parameters["properties"]["agent_type"]["enum"]
+    desc = schema.parameters["properties"]["agent_type"]["description"]
+    assert "owned-audit-reader" in enum
+    assert "owned-audit-reader: Read-only project audit specialist" in desc
+    assert "general-purpose" not in enum and "explore" not in enum and "plan" not in enum
+
+    rev_before = task.model_schema_revision()
+    upsert_agent(
+        AgentUpsertPayload(
+            name="owned-audit-reader",
+            description="Updated audit specialist",
+            prompt="Updated instructions.",
+            tools=["read_file"],
+            source="project",
+            source_path=saved["agent"]["source_path"],
+        ),
+        workspace_root=workspace,
+    )
+    rev_after = task.model_schema_revision()
+    assert rev_after != rev_before
+    assert "owned-audit-reader: Updated audit specialist" in task.model_schema().parameters["properties"]["agent_type"]["description"]
+
+    # TOML SourceAgentRole retains precedence over a markdown definition with the same name.
+    toml_role = tmp_path / "config" / "custom-toml.toml"
+    toml_role.write_text('developer_instructions="TOML owns custom-shared"\n', encoding="utf-8")
+    upsert_agent(
+        AgentUpsertPayload(
+            name="custom-shared",
+            description="Markdown shadowed description",
+            prompt="Markdown instructions",
+            source="project",
+        ),
+        workspace_root=workspace,
+    )
+    toml_config = role_stack(tmp_path / "config", {"custom-shared": {"description": "TOML source description", "config_file": "custom-toml.toml"}})
+    toml_task = TaskTool(artifact_store=ArtifactStore(storage_dir=tmp_path / "artifacts2"), workspace_root=workspace, config_snapshot=toml_config)
+    toml_desc = toml_task.model_schema().parameters["properties"]["agent_type"]["description"]
+    assert "custom-shared: TOML source description" in toml_desc
+    assert "Markdown shadowed description" not in toml_desc
+
+
+class _SequencedChildReadModel(LLMAdapter):
+    def __init__(self):
+        self.calls = []
+        self._settings = LLMSettings(api_key="test", provider="custom", model="source-model")
+        self._turn = 0
+
+    async def stream_chat(self, messages, tools=None, metadata=None):
+        from backend.llm.base import ToolCallEvent
+
+        self.calls.append((messages, tools, metadata))
+        self._turn += 1
+        if self._turn == 1:
+            yield StreamEvent(
+                type=StreamEventType.TOOL_CALL,
+                tool_calls=[ToolCallEvent(id="read-first", name="read_file", arguments={"file_path": "first.txt"})],
+            )
+            yield StreamEvent(type=StreamEventType.DONE)
+            return
+        if self._turn == 2:
+            tool_result = next(msg.content for msg in messages if msg.role == "tool" and getattr(msg, "tool_call_id", "") == "read-first")
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=f"FIRST={tool_result}")
+            yield StreamEvent(type=StreamEventType.DONE)
+            return
+        if self._turn == 3:
+            yield StreamEvent(
+                type=StreamEventType.TOOL_CALL,
+                tool_calls=[ToolCallEvent(id="read-followup", name="read_file", arguments={"file_path": "followup.txt"})],
+            )
+            yield StreamEvent(type=StreamEventType.DONE)
+            return
+        tool_result = next(msg.content for msg in messages if msg.role == "tool" and getattr(msg, "tool_call_id", "") == "read-followup")
+        yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=f"FOLLOWUP={tool_result}")
+        yield StreamEvent(type=StreamEventType.DONE)
+
+    async def simple_chat(self, messages):
+        return "Done"
+
+    def model_id(self):
+        return "source-model"
+
+
+@pytest.mark.asyncio
+async def test_subagent_child_cwd_and_followup_use_child_executor_scope_while_parent_keeps_parent_cwd(tmp_path):
+    import asyncio
+    from backend.agent.environment_runtime import prepare_run_environments
+    from backend.environments.manager import EnvironmentManager
+    from backend.tools.file_tools import ReadFileTool as FileToolsReadFileTool
+    from backend.tools.swarm_tools import FollowupTaskTool
+    from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+
+    workspace = tmp_path / "workspace"
+    child_dir = workspace / "child"
+    child_dir.mkdir(parents=True)
+    (workspace / "first.txt").write_text("PARENT_FIRST_BYTES", encoding="utf-8")
+    (child_dir / "first.txt").write_text("CHILD_FIRST_BYTES", encoding="utf-8")
+    (workspace / "followup.txt").write_text("PARENT_FOLLOWUP_BYTES", encoding="utf-8")
+    (child_dir / "followup.txt").write_text("CHILD_FOLLOWUP_BYTES", encoding="utf-8")
+
+    config = role_stack(tmp_path / "cfg", {})
+    config.agent = replace(config.agent, code_mode_only=False)
+    model = _SequencedChildReadModel()
+    runtime = AgentRuntime(metrics_file=tmp_path / "metrics.jsonl", swarm_store_dir=tmp_path / "swarm", enable_lease_heartbeat=False)
+    runtime.start_run(run_id="parent", conversation_id="conversation")
+    registry = ToolRegistry()
+    artifacts = ArtifactStore(storage_dir=tmp_path / "artifacts")
+    read_tool = FileToolsReadFileTool(artifacts)
+    registry.register(read_tool)
+    task = TaskTool(artifact_store=artifacts, workspace_root=workspace, config_snapshot=config)
+    registry.register(task)
+    snapshot = ModelExecutionSnapshot(config=config, llm=model, provider="custom", model="source-model")
+    checker = PermissionChecker(PermissionSettings(), workspace_root=workspace)
+    env_manager = EnvironmentManager(tmp_path / "env-cfg", local_backend=LocalExecutionEnvironmentBackend(), environ={})
+    parent_run_context = RunContext(
+        agent_runtime=runtime,
+        model_execution=snapshot,
+        environment_manager=env_manager,
+    )
+    parent_permission = checker.build_context(mode="bypass")
+    try:
+        parent_env = await prepare_run_environments(
+            parent_run_context,
+            agent_session=None,
+            permission_context=parent_permission,
+            config_stack=config.config_layer_stack,
+            workspace_root=workspace,
+            conversation_id="conversation",
+        )
+        parent_ready = parent_env.primary()
+        assert parent_ready is not None and parent_ready.selection.cwd == workspace.as_uri()
+        parent_exec_permission = replace(parent_permission, environment_scope=parent_ready.permission_scope)
+        parent = ToolExecutionContext(
+            permission=parent_exec_permission,
+            workspace_root=workspace,
+            conversation_id="conversation",
+            session_id="session",
+            metadata={"run_id": "parent", "turn_id": "parent-turn"},
+            tool_registry=registry,
+            permission_checker=checker,
+            llm=model,
+            model_execution=snapshot,
+            run_context=parent_run_context,
+            turn_environment=parent_ready,
+        )
+
+        # Parent direct read keeps parent cwd bytes.
+        parent_read = await read_tool.execute({"file_path": "first.txt"}, parent)
+        assert not parent_read.is_error and "PARENT_FIRST_BYTES" in parent_read.content
+
+        result = await task.execute(
+            {
+                "description": "Child CWD reader",
+                "prompt": "Read first.txt relative to child dir",
+                "cwd": str(child_dir),
+                "fork_turns": "none",
+                "read_only": True,
+            },
+            parent,
+        )
+        assert not result.is_error, result.content
+        assert "CHILD_FIRST_BYTES" in result.content
+        assert "PARENT_FIRST_BYTES" not in result.content
+        assert model.calls
+        first_messages = model.calls[0][0]
+        assert any(f"<cwd>{child_dir}</cwd>" in msg.content for msg in first_messages if isinstance(msg.content, str))
+
+        subagent_id = result.runtime_metadata["subagent_id"]
+        followup = await FollowupTaskTool().execute(
+            {"target": subagent_id, "message": "Now read followup.txt relative to child dir"},
+            parent,
+        )
+        assert not followup.is_error, followup.content
+        async with asyncio.timeout(5):
+            while len(model.calls) < 4 or runtime.has_live_subagent_task(subagent_id):
+                await asyncio.sleep(0.01)
+        followup_task = runtime._subagent_mailbox_turns.get(subagent_id, (None,))[0]
+        if followup_task is not None:
+            await asyncio.wait_for(asyncio.shield(followup_task), timeout=5)
+        assert any(
+            any(f"<cwd>{child_dir}</cwd>" in msg.content for msg in msgs if isinstance(msg.content, str))
+            for msgs, _tools, _meta in model.calls[2:]
+        )
+        assert any(
+            any("CHILD_FOLLOWUP_BYTES" in str(msg.content) for msg in msgs)
+            for msgs, _tools, _meta in model.calls[2:]
+        )
+        assert not any(
+            any("PARENT_FOLLOWUP_BYTES" in str(msg.content) for msg in msgs)
+            for msgs, _tools, _meta in model.calls[2:]
+        )
+        assert runtime.get_subagent(subagent_id).status == "completed"
+        # Parent executor remains anchored to the parent workspace.
+        assert parent_run_context.turn_environments.primary().selection.cwd == workspace.as_uri()
+        parent_read_after = await read_tool.execute({"file_path": "first.txt"}, parent)
+        assert not parent_read_after.is_error and "PARENT_FIRST_BYTES" in parent_read_after.content
+    finally:
+        await runtime.close_subagent_session(result.runtime_metadata["subagent_id"]) if "result" in locals() and not result.is_error else None
+        await parent_run_context.close_environment_snapshots()
+        if parent_run_context.environment_retirement_tasks:
+            await asyncio.gather(*tuple(parent_run_context.environment_retirement_tasks), return_exceptions=True)
+        await env_manager.close()
+        runtime.close(release_lease=True)

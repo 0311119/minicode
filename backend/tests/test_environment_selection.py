@@ -559,3 +559,101 @@ async def test_turn_iteration_runtime_refreshes_same_turn_when_pending_environme
                 await run_context.close_environment_snapshots()
                 if run_context.environment_retirement_tasks:
                     await asyncio.gather(*tuple(run_context.environment_retirement_tasks), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_inherited_local_retargets_child_cwd_and_worktree_while_remote_keeps_executor_cwd(tmp_path):
+    from backend.agent.environment_runtime import prepare_thread_environments
+    from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+
+    parent_ws = tmp_path / "parent"
+    child_subdir = parent_ws / "nested" / "child"
+    outside_worktree = tmp_path / "worktree-isolated"
+    parent_ws.mkdir(parents=True)
+    child_subdir.mkdir(parents=True)
+    outside_worktree.mkdir(parents=True)
+
+    # LocalEnvironment manager (configured with no remote servers -> only "local" executor).
+    local_manager = EnvironmentManager(tmp_path / "local-env-cfg", local_backend=LocalExecutionEnvironmentBackend(), environ={})
+    defaults = ThreadEnvironmentDefaults(
+        EnvironmentConfig(PermissionProfile.disabled(), (parent_ws.as_uri(),), sandbox_mode="danger-full-access"),
+        "disabled",
+    )
+    try:
+        parent_owner = await prepare_thread_environments(
+            manager=local_manager,
+            defaults=defaults,
+            cwd_uri=parent_ws.as_uri(),
+            workspace_root_uris=(parent_ws.as_uri(),),
+        )
+        parent_snapshot = await parent_owner.snapshot()
+        try:
+            assert parent_snapshot.primary().selection.cwd == parent_ws.as_uri()
+            child_owner = await prepare_thread_environments(
+                manager=local_manager,
+                defaults=defaults,
+                cwd_uri=child_subdir.as_uri(),
+                workspace_root_uris=(child_subdir.as_uri(),),
+                inherited=parent_snapshot,
+            )
+            child_snap = await child_owner.snapshot()
+            try:
+                assert child_snap.primary().selection.cwd == child_subdir.as_uri()
+                # Inside parent workspace: retain parent workspace_roots authority boundary.
+                assert child_snap.primary().selection.workspace_roots == (parent_ws.as_uri(),)
+                assert parent_snapshot.primary().selection.cwd == parent_ws.as_uri()
+            finally:
+                await child_snap.aclose()
+                await child_owner.aclose()
+
+            wt_owner = await prepare_thread_environments(
+                manager=local_manager,
+                defaults=defaults,
+                cwd_uri=outside_worktree.as_uri(),
+                workspace_root_uris=(outside_worktree.as_uri(),),
+                inherited=parent_snapshot,
+            )
+            wt_snap = await wt_owner.snapshot()
+            try:
+                assert wt_snap.primary().selection.cwd == outside_worktree.as_uri()
+                assert wt_snap.primary().selection.workspace_roots == (outside_worktree.as_uri(),)
+            finally:
+                await wt_snap.aclose()
+                await wt_owner.aclose()
+        finally:
+            await parent_snapshot.aclose()
+            await parent_owner.aclose()
+    finally:
+        await local_manager.close()
+
+    # Remote Environment does NOT overwrite remote executor cwd with local inherited_cwd_uri.
+    entries = [{"id": "remote", "program": sys.executable, "args": [str(PEER)], "cwd": str(parent_ws)}]
+    configure(tmp_path, entries, default="remote")
+    remote_manager = EnvironmentManager(tmp_path, local_backend=LocalExecutionEnvironmentBackend(), environ={})
+    try:
+        remote_owner = await prepare_thread_environments(
+            manager=remote_manager,
+            defaults=defaults,
+            cwd_uri="file:///remote/repo",
+            workspace_root_uris=("file:///remote/repo",),
+        )
+        remote_snap = await remote_owner.snapshot()
+        try:
+            child_remote = await prepare_thread_environments(
+                manager=remote_manager,
+                defaults=defaults,
+                cwd_uri=child_subdir.as_uri(),
+                workspace_root_uris=(child_subdir.as_uri(),),
+                inherited=remote_snap,
+            )
+            child_remote_snap = await child_remote.snapshot()
+            try:
+                assert child_remote_snap.primary().selection.cwd == "file:///remote/repo"
+            finally:
+                await child_remote_snap.aclose()
+                await child_remote.aclose()
+        finally:
+            await remote_snap.aclose()
+            await remote_owner.aclose()
+    finally:
+        await remote_manager.close()

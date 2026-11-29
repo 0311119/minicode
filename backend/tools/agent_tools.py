@@ -43,6 +43,7 @@ from backend.agent.execution_journal import (
     ExecutionJournal,
 )
 from backend.agent.state import AgentState
+from backend.agents.loader import AgentDefinition
 from backend.agents.source_roles import (
     SourceAgentRole,
     discover_execution_agents as discover_agents,
@@ -417,13 +418,42 @@ class TaskTool(BaseTool):
             for task in tasks
         )
 
-    def model_schema(self) -> ToolSchema:
+    def _model_visible_definitions(self) -> dict[str, Any]:
         definitions = discover_agents(self._schema_workspace_root, config=self._schema_config) if self._schema_config is not None else discover_agents(self._schema_workspace_root)
-        source_definitions = {name: role for name, role in definitions.items() if isinstance(role, SourceAgentRole)}
-        agent_types = available_agent_types(lambda: source_definitions, include_legacy=False)
+        visible: dict[str, Any] = {}
+        for name, role in definitions.items():
+            if not name:
+                continue
+            if isinstance(role, SourceAgentRole):
+                visible[name] = role
+            elif (
+                isinstance(role, AgentDefinition)
+                and not name.startswith("legacy:")
+                and name not in {"general-purpose", "explore", "plan"}
+                and getattr(role, "source", "unknown") in {"user", "project", "policy"}
+            ):
+                visible[name] = role
+        return visible
+
+    def model_schema_revision(self) -> tuple[tuple[str, str, str, str], ...]:
+        return tuple(
+            sorted(
+                (
+                    name,
+                    str(getattr(role, "description", "") or ""),
+                    str(getattr(role, "model", "") or ""),
+                    str(getattr(role, "effort", "") or ""),
+                )
+                for name, role in self._model_visible_definitions().items()
+            )
+        )
+
+    def model_schema(self) -> ToolSchema:
+        visible_definitions = self._model_visible_definitions()
+        agent_types = available_agent_types(lambda: visible_definitions, include_legacy=False)
         agent_type_help = agent_type_description(
             agent_types,
-            get_custom_agent=source_definitions.get,
+            get_custom_agent=visible_definitions.get,
         )
         return ToolSchema(
             name=self.name,
