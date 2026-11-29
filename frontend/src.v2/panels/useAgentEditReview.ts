@@ -21,11 +21,12 @@ import {
   previousAgentEditBlockIndex,
 } from "../lib/agent-edit-review-placement";
 import { summarizeTurnDiff } from "../lib/turn-diff";
-import type { TurnDiffState } from "../stores/types";
+import type { AppStore, TurnDiffState } from "../stores/types";
 import { workspaceFilePathsEqual } from "../lib/workspace-path";
 import { withNativeModelUndoGroup, type NativeEditModel } from "./nativeModelUndoGroup";
 import { useAppStore } from "../stores";
 import { agentEditReviewScope } from "../stores/shared-helpers";
+import { sideChatMatchesOwner } from "../chat/openSideChat";
 
 const NO_KEPT_BLOCKS: string[] = [];
 
@@ -81,6 +82,29 @@ const patchForActiveFile = (
   const file = summary.files.find((entry) => workspaceFilePathsEqual(entry.path, path, workingDirectory));
   return file?.patch ?? null;
 };
+
+/**
+ * The editor is shared by a main chat and its owned side chats. Review the
+ * latest authoritative turn that touches this file, keeping the original
+ * source thread even when its chat panel is hidden.
+ */
+export function editorTurnDiff(
+  state: Pick<AppStore, "conversationId" | "sideChats" | "turnDiffs">,
+  path: string | undefined,
+  workingDirectory: string,
+): TurnDiffState | undefined {
+  if (!path) return undefined;
+  const owners = [state.conversationId, ...Object.values(state.sideChats)
+    .filter(thread => sideChatMatchesOwner(thread, workingDirectory, state.conversationId))
+    .map(thread => thread.id)];
+  let selected: TurnDiffState | undefined;
+  for (const owner of owners) {
+    const candidate = owner ? state.turnDiffs[owner] : undefined;
+    if (!candidate || candidate.threadId !== owner || !patchForActiveFile(candidate, path, workingDirectory)) continue;
+    if (!selected || candidate.updatedAt > selected.updatedAt) selected = candidate;
+  }
+  return selected;
+}
 
 export function useAgentEditReview({
   editorRef,

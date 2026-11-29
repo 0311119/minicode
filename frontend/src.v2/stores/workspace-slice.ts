@@ -28,6 +28,7 @@ import { reconcileWorkspaceFileReference, reconcileWorkspaceFileTab } from "../p
 import { draftWindowOwnerId } from "./draft-window-owner";
 import type { WorkspaceFileTab } from "./types";
 import { emptyConversationWorkbenchState } from "./ui-slice";
+import { findOwnedSideChatId } from "../chat/openSideChat";
 
 const normalizeEditorOpenPath = (path: string, workingDirectory = ""): string =>
   normalizeEditorPath(path, workingDirectory);
@@ -651,12 +652,11 @@ export const createWorkspaceSlice: StateCreator<AppStore, [], [], WorkspaceSlice
       if (!text.trim()) return;
       const context = { text, ...(source ? { source } : {}), workspaceRoot: get().workingDirectory, ...location };
       set((state) => {
-        const activeThreadId = state.sideChatOpen
-          ? Object.values(state.sideChats).find((thread) => workspaceRootsEqual(thread.workspaceRoot ?? "", context.workspaceRoot))?.id
-          : undefined;
+        const activeThreadId = findOwnedSideChatId(state, context.workspaceRoot, state.conversationId);
         if (activeThreadId && state.sideChats[activeThreadId]) {
           return {
             sideChatOpen: true,
+            activeSideChatId: activeThreadId,
             sideChats: {
               ...state.sideChats,
               [activeThreadId]: { ...state.sideChats[activeThreadId], selectedContext: context },

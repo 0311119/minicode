@@ -11,9 +11,11 @@ import { pushToast } from "../overlays/ToastContainer";
 import { useAppStore } from "../stores";
 import { flushEditorDrafts } from "../stores/editor-drafts";
 import * as workspaceOwnerRuntime from "../protocol/workspace-owner";
-import { clearEditorWorkspaceBufferCacheForTests, editorStateForWorkspace, loadEditorViewState, loadPersistedEditorTabs, persistEditorTabs, persistEditorViewState } from "../stores/shared-helpers";
+import { agentEditReviewScope, clearEditorWorkspaceBufferCacheForTests, editorStateForWorkspace, loadEditorViewState, loadPersistedEditorTabs, persistEditorTabs, persistEditorViewState } from "../stores/shared-helpers";
 import { EditorPanel } from "./EditorPanel";
 import type { CodeSelectionRange } from "../stores/types";
+import { handleDiffEvent } from "../chat/diffEvents";
+import type { ServerEvent } from "../protocol/events";
 import { defineMiniCodeMonacoTheme } from "./monacoTheme";
 import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePrediction, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
 import { applyAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
@@ -312,6 +314,9 @@ describe("EditorPanel", () => {
       sideChatOpen: false,
       sideChatPendingContext: null,
       sideChats: {},
+      activeSideChatId: null,
+      turnDiffs: {},
+      agentEditReviewKept: {},
     });
   });
 
@@ -1209,6 +1214,124 @@ describe("EditorPanel", () => {
       selectedPath: "src/app.ts",
     });
     expect(state.diffReview?.diff).toContain("+line");
+  });
+
+  it.each(["button", "shortcut"])("routes the editor selection %s to the visible parent's side chat", async (entry) => {
+    const content = "KEEP_SENTINEL\nOLD_A_SELECTION_OWNER\nOLD_B_SELECTION_OWNER\n";
+    useAppStore.setState({ conversationId: "main-B", sideChatOpen: true, activeSideChatId: "side-B", draft: "main B unsent draft" });
+    for (const owner of ["A", "B"]) {
+      useAppStore.getState().ensureSideChat(`side-${owner}`, { workspaceRoot: "C:\\projects\\demo", permissionMode: "confirm", parentConversationId: `main-${owner}` });
+      useAppStore.getState().setSideChatDraft(`side-${owner}`, `${owner} unsent draft`);
+    }
+    useAppStore.setState((state) => ({ editorTabs: [{ id: "owner-selection", path: "src/app.ts", content, original: content, loading: false, error: null }],
+      activeTabPath: "src/app.ts", sideChats: { ...state.sideChats, "side-A": { ...state.sideChats["side-A"],
+        selectedContext: { text: "OLD_A_SELECTION_OWNER", source: "src/app.ts", workspaceRoot: "C:\\projects\\demo" } } } }));
+    const first = useAppStore.getState().sideChats["side-A"];
+    render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    const selected = "OLD_B_SELECTION_OWNER";
+    editor.focus();
+    editor.setSelectionRange(content.indexOf(selected), content.indexOf(selected) + selected.length);
+    fireEvent.select(editor);
+    if (entry === "button") fireEvent.click(editorMocks.contentWidgets.find(widget => widget.getId() === "minicode.selection.question")!.getDomNode());
+    else fireEvent.keyDown(editor, { key: "k", metaKey: true });
+
+    expect(useAppStore.getState().sideChats["side-A"]).toBe(first);
+    expect(useAppStore.getState().sideChats["side-B"]).toMatchObject({ draft: "B unsent draft", parentConversationId: "main-B",
+      selectedContext: { text: selected, source: "src/app.ts", workspaceRoot: "C:\\projects\\demo",
+        range: { startLineNumber: 3, startColumn: 1, endLineNumber: 3, endColumn: selected.length + 1 } } });
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "main-B", activeSideChatId: "side-B", draft: "main B unsent draft" });
+    expect(useAppStore.getState().sideChats["side-B"].messages).toEqual([]);
+    expect(editor.value).toBe(content);
+  });
+
+  it("routes a side turn's file edits into inline review without changing the main owner or an unsaved buffer", async () => {
+    const path = "src/app.ts";
+    const original = "KEEP_SENTINEL\nNEW_A\nunchanged\nNEW_B\nEND_SENTINEL\n";
+    const content = original + "USER_UNSAVED_LINE\n";
+    const patch = `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,5 +1,5 @@\n KEEP_SENTINEL\n-OLD_A\n+NEW_A\n unchanged\n-OLD_B\n+NEW_B\n END_SENTINEL\n`;
+    useAppStore.setState({ conversationId: "main-review", draft: "MAIN_UNSENT", sideChatOpen: true, activeSideChatId: "side-review",
+      editorTabs: [{ id: "review-selection", path, content, original, contentHash: "before-undo", loading: false, error: null }], activeTabPath: path });
+    useAppStore.getState().ensureSideChat("side-review", { workspaceRoot: "C:\\projects\\demo", permissionMode: "confirm", parentConversationId: "main-review" });
+    useAppStore.getState().setSideChatDraft("side-review", "SIDE_UNSENT");
+    useAppStore.setState((state) => ({ sideChats: { ...state.sideChats, "side-review": { ...state.sideChats["side-review"], messages: [
+      { id: "side-answer", role: "assistant", content: "edited", blocks: [], artifacts: [], timestamp: 1, turnId: "side-turn", terminalStatus: "completed" },
+    ] } } }));
+    render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    expect(screen.queryByRole("toolbar", { name: "代码改动审阅" })).toBeNull();
+    act(() => handleDiffEvent({ type: "turn.diff.updated", conversation_id: "side-review", thread_id: "side-review",
+      message_id: "side-answer", turn_id: "side-turn", revision: 1, diff: patch } as ServerEvent));
+    const bar = await screen.findByRole("toolbar", { name: "代码改动审阅" });
+    expect(bar.textContent).toContain("1/2 · L2");
+    expect(editor.value).toBe(content);
+    expect(useAppStore.getState().turnDiffs["main-review"]).toBeUndefined();
+    fireEvent.click(within(bar).getByRole("button", { name: "保留", exact: true }));
+    expect(bar.textContent).toContain("1/1 · L4");
+    expect(Object.keys(useAppStore.getState().agentEditReviewKept)).toEqual([
+      agentEditReviewScope("C:\\projects\\demo", "side-review", "side-turn", path),
+    ]);
+    act(() => useAppStore.getState().setRightStackTab("preview"));
+    expect(screen.getByRole("toolbar", { name: "代码改动审阅" })).toBe(bar);
+    fireEvent.click(within(bar).getByRole("button", { name: "撤销", exact: true }));
+    const afterUndo = content.replace("NEW_B", "OLD_B");
+    expect(editor.value).toBe(afterUndo);
+    expect(editorMocks.editOperations).toEqual(["stop", "agent-edit-undo", "stop"]);
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: afterUndo, original });
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "main-review", draft: "MAIN_UNSENT" });
+    expect(useAppStore.getState().sideChats["side-review"]).toMatchObject({ draft: "SIDE_UNSENT", parentConversationId: "main-review" });
+    expect(screen.queryByRole("toolbar", { name: "代码改动审阅" })).toBeNull();
+    vi.mocked(compareWriteWorkspaceFile).mockResolvedValue({ ok: true, file: { content: afterUndo, content_hash: "saved-undo", size_bytes: afterUndo.length } });
+    act(() => window.dispatchEvent(new Event("editor:save")));
+    await waitFor(() => expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: afterUndo, original: afterUndo, contentHash: "saved-undo" }));
+  });
+
+  it("reviews the latest matching file turn of this parent while ignoring newer foreign side turns", async () => {
+    const path = "src/app.ts";
+    const content = "KEEP_SENTINEL\nNEW_MAIN\nmiddle\nNEW_SIDE\nmiddle2\nNEW_FOREIGN\nEND_SENTINEL\nUSER_UNSAVED_LINE\n";
+    const answer = (id: string) => ({ id: `${id}-answer`, role: "assistant" as const, content: "edited", blocks: [], artifacts: [], timestamp: 1, turnId: `${id}-turn` });
+    useAppStore.setState({ conversationId: "main-A", messages: [answer("main-A")], draft: "MAIN_A_UNSENT",
+      editorTabs: [{ id: "shared-review", path, content, original: content, loading: false, error: null }], activeTabPath: path });
+    for (const [id, parent, workspace] of [["side-A", "main-A", "C:\\projects\\demo"], ["side-B", "main-B", "C:\\projects\\demo"], ["side-other-workspace", "main-A", "C:\\other"]]) {
+      useAppStore.getState().ensureSideChat(id, { workspaceRoot: workspace, permissionMode: "confirm", parentConversationId: parent });
+      useAppStore.getState().setSideChatDraft(id, `${id} unsent draft`);
+      useAppStore.setState((state) => ({ sideChats: { ...state.sideChats, [id]: { ...state.sideChats[id], messages: [answer(id)] } } }));
+    }
+    render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    const emit = (id: string, line: number, marker: string, at: number, revision = 1) => {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(at);
+      try {
+        act(() => handleDiffEvent({ type: "turn.diff.updated", conversation_id: id, thread_id: id,
+          message_id: `${id}-answer`, turn_id: `${id}-turn`, revision,
+          diff: `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -${line} +${line} @@\n-OLD_${marker}\n+NEW_${marker}\n`,
+        } as ServerEvent));
+      } finally { clock.mockRestore(); }
+    };
+    emit("main-A", 2, "MAIN", 10);
+    expect(screen.getByRole("toolbar", { name: "代码改动审阅" }).textContent).toContain("L2");
+    emit("side-A", 4, "SIDE", 20);
+    expect(screen.getByRole("toolbar", { name: "代码改动审阅" }).textContent).toContain("L4");
+    const ownSideDiff = useAppStore.getState().turnDiffs["side-A"];
+    emit("side-B", 6, "FOREIGN", 100);
+    emit("side-other-workspace", 6, "FOREIGN", 200);
+    const sideBar = screen.getByRole("toolbar", { name: "代码改动审阅" });
+    expect(sideBar.textContent).toContain("L4");
+    fireEvent.click(within(sideBar).getByRole("button", { name: "撤销", exact: true }));
+    expect(editor.value).toBe(content.replace("NEW_SIDE", "OLD_SIDE"));
+    expect(useAppStore.getState().editorTabs[0].original).toBe(content);
+    emit("main-A", 2, "MAIN", 30, 2);
+    const mainBar = screen.getByRole("toolbar", { name: "代码改动审阅" });
+    expect(mainBar.textContent).toContain("L2");
+    fireEvent.click(within(mainBar).getByRole("button", { name: "全部保留", exact: true }));
+    expect(Object.keys(useAppStore.getState().agentEditReviewKept)).toEqual([agentEditReviewScope("C:\\projects\\demo", "main-A", "main-A-turn", path)]);
+    expect(useAppStore.getState().turnDiffs["side-A"]).toBe(ownSideDiff);
+    act(() => useAppStore.setState({ conversationId: "main-B" }));
+    expect(screen.getByRole("toolbar", { name: "代码改动审阅" }).textContent).toContain("L6");
+    expect(editor.value).toBe(content.replace("NEW_SIDE", "OLD_SIDE"));
+    expect(useAppStore.getState().sideChats["side-A"].draft).toBe("side-A unsent draft");
+    expect(useAppStore.getState().sideChats["side-B"].draft).toBe("side-B unsent draft");
+    expect(useAppStore.getState().draft).toBe("MAIN_A_UNSENT");
   });
 
   it("keeps the tab dirty when the user types while a save request is in flight", async () => {

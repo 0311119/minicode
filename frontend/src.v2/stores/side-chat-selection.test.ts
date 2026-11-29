@@ -10,6 +10,8 @@ describe("side-chat selected context", () => {
       sideChatOpen: false,
       sideChatPendingContext: null,
       sideChats: {},
+      activeSideChatId: null,
+      conversationId: "main",
       messages: [],
       workingDirectory: "/repo",
     });
@@ -46,6 +48,53 @@ describe("side-chat selected context", () => {
       source: "README.md",
       workspaceRoot: "/repo",
     });
+  });
+
+  it("updates only the active parent's side chat when another parent shares its workspace", () => {
+    const firstContext = { text: "A selection", source: "src/app.ts", workspaceRoot: "/repo" };
+    useAppStore.getState().ensureSideChat("side-A", { workspaceRoot: "/repo", permissionMode: "confirm", parentConversationId: "main-A" });
+    useAppStore.getState().setSideChatDraft("side-A", "A unsent draft");
+    useAppStore.getState().ensureSideChat("side-B", { workspaceRoot: "/repo", permissionMode: "confirm", parentConversationId: "main-B" });
+    useAppStore.getState().setSideChatDraft("side-B", "B unsent draft");
+    useAppStore.setState((state) => ({ conversationId: "main-B", sideChatOpen: true, activeSideChatId: "side-B",
+      sideChats: { ...state.sideChats, "side-A": { ...state.sideChats["side-A"], selectedContext: firstContext } } }));
+    const first = useAppStore.getState().sideChats["side-A"];
+    const range = { startLineNumber: 6, startColumn: 1, endLineNumber: 6, endColumn: 12 };
+
+    useAppStore.getState().openSideChatWithSelection("B selection", "src/app.ts", { range });
+
+    expect(useAppStore.getState().sideChats["side-A"]).toBe(first);
+    expect(useAppStore.getState().sideChats["side-B"]).toMatchObject({ draft: "B unsent draft", parentConversationId: "main-B",
+      selectedContext: { text: "B selection", source: "src/app.ts", workspaceRoot: "/repo", range } });
+    expect(useAppStore.getState().activeSideChatId).toBe("side-B");
+    expect(useAppStore.getState().conversationId).toBe("main-B");
+    expect(useAppStore.getState().messages).toEqual([]);
+  });
+
+  it("reopens the current parent's retained side chat and leaves another parent's active chat unchanged", () => {
+    for (const owner of ["A", "B"]) {
+      useAppStore.getState().ensureSideChat(`side-${owner}`, { workspaceRoot: "/repo", permissionMode: "confirm", parentConversationId: `main-${owner}` });
+      useAppStore.getState().setSideChatDraft(`side-${owner}`, `${owner} unsent draft`);
+    }
+    useAppStore.setState({ conversationId: "main-B", sideChatOpen: false, activeSideChatId: "side-A" });
+    const first = useAppStore.getState().sideChats["side-A"];
+    useAppStore.getState().openSideChatWithSelection("B reopened selection", "src/app.ts");
+    expect(useAppStore.getState().sideChats["side-A"]).toBe(first);
+    expect(useAppStore.getState().activeSideChatId).toBe("side-B");
+    expect(useAppStore.getState().sideChats["side-B"]).toMatchObject({ draft: "B unsent draft", selectedContext: { text: "B reopened selection" } });
+    expect(useAppStore.getState().sideChatPendingContext).toBeNull();
+  });
+
+  it("queues a new side context instead of using a different parent's thread in the same workspace", () => {
+    useAppStore.getState().ensureSideChat("side-A", { workspaceRoot: "/repo", permissionMode: "confirm", parentConversationId: "main-A" });
+    useAppStore.setState({ conversationId: "main-B", sideChatOpen: true, activeSideChatId: "side-A" });
+    const first = useAppStore.getState().sideChats["side-A"];
+    useAppStore.getState().openSideChatWithSelection("B new selection", "src/app.ts");
+    expect(useAppStore.getState().sideChats["side-A"]).toBe(first);
+    expect(useAppStore.getState().sideChatPendingContext).toMatchObject({ text: "B new selection", workspaceRoot: "/repo" });
+    useAppStore.getState().ensureSideChat("side-B", { workspaceRoot: "/repo", permissionMode: "confirm", parentConversationId: "main-B" });
+    expect(useAppStore.getState().sideChats["side-B"]).toMatchObject({ parentConversationId: "main-B", selectedContext: { text: "B new selection" } });
+    expect(useAppStore.getState().sideChatPendingContext).toBeNull();
   });
 
   it("resumes the existing side-chat message without unpausing the main conversation", () => {

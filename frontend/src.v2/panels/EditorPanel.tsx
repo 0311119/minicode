@@ -38,7 +38,7 @@ import {
   decodeMarkdownFragment,
   markdownHeadingSlug,
 } from "../lib/markdown";
-import { useAgentEditReview } from "./useAgentEditReview";
+import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
 import { AgentEditReviewBar } from "../components/AgentEditReviewBar";
 import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
 import { openImagePreviewOverlay } from "../components/image-preview/image-preview-state";
@@ -445,7 +445,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const fileChanges = useAppStore((s) => s.fileChanges);
   const gitChanges = useAppStore((s) => s.gitChanges);
   const conversationId = useAppStore((s) => s.conversationId);
-  const turnDiff = useAppStore((s) => (conversationId ? s.turnDiffs[conversationId] : undefined));
+  const turnDiff = useAppStore((s) => editorTurnDiff(s, s.activeTabPath ?? undefined, s.workingDirectory));
   const setDiffReviewState = useAppStore((s) => s.setDiffReviewState);
   const setRightStackTab = useAppStore((s) => s.setRightStackTab);
   const consumeEditorOpenRequest = useAppStore((s) => s.consumeEditorOpenRequest);
@@ -743,7 +743,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   }, [activeTabPath, workingDirectory, gitChanges.workingTree, gitChanges.staged]);
 
   const agentEditReview = useAgentEditReview({
-    conversationId,
+    conversationId: turnDiff?.threadId ?? conversationId,
     editorRef,
     path: activeTab?.path,
     content: activeTab?.content,
