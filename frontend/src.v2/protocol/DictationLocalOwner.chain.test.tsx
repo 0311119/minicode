@@ -28,7 +28,7 @@ const nativePreferences = {
   set: vi.fn(async (patch: Partial<DesktopPreferences>) => { preferences = { ...preferences, ...patch }; preferenceListeners.forEach(listener => listener(preferences)); return preferences; }),
   onChanged: (listener: (value: DesktopPreferences) => void) => { preferenceListeners.add(listener); return () => { preferenceListeners.delete(listener); }; },
 };
-var nativeDesktop = { dictation: bridge, preferences: nativePreferences, platformInfo: { isDesktop: true, platform: "darwin", arch: "arm64" } };
+var nativeDesktop = { dictation: bridge, preferences: nativePreferences, saveFile: vi.fn(async () => true), platformInfo: { isDesktop: true, platform: "darwin", arch: "arm64" } };
 vi.mock("../desktop/runtime", async original => ({
   ...await original<typeof import("../desktop/runtime")>(),
   desktop: () => nativeDesktop, isDesktop: () => true,
@@ -42,6 +42,7 @@ vi.mock("./ws-outbox", async original => ({ ...await original<typeof import("./w
 vi.mock("../overlays/ToastContainer", () => ({ pushToast: vi.fn() }));
 const service = { provider: "custom", label: "Local speech", endpoint: "https://speech.example/v1", compatible: true, configured: true, can_attempt: true, reason: "configured", last_check: null };
 const record = { id: "local-recording", created_at: 1, mime_type: "audio/webm", language: "zh", duration_ms: 1000, status: "saved" as const, conversation_id: "remote-chat", workspace_root: "/remote/workspace", text: "", error: "" };
+const audioBytes = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x02]);
 const getUserMedia = vi.fn();
 function PreferencesHarness() { useDesktopBehaviorPreferences(); return null; }
 
@@ -58,6 +59,7 @@ beforeEach(() => {
     workbenchPreferences: { ...defaultWorkbenchPreferences, proseSize: 19, dictationDictionary: ["legacy renderer phrase"] } });
   vi.stubGlobal("fetch", vi.fn(async url => {
     const path = new URL(String(url)).pathname;
+    if (path.endsWith("/audio")) return new Response(audioBytes, { headers: { "content-type": "audio/webm", "content-disposition": 'attachment; filename="recording.webm"' } });
     return new Response(JSON.stringify(path.endsWith("/status") ? service : path.endsWith("/transcribe") ? { text: "local transcript" } : path.endsWith("/recordings") ? { recordings: [record] } : {}));
   }));
 });
@@ -69,10 +71,8 @@ it("routes every voice action to the current local runtime and token while the w
   await listDictationRecordings();
   await saveDictationRecording(new Blob(["original bytes"], { type: "audio/webm" }), { language: "zh", duration_ms: 1000, status: "saved", conversation_id: "remote-chat", workspace_root: "/remote/workspace" });
   await transcribeDictationRecording(record.id, service, "local-asr", ["Local exact phrase"]);
-  Object.defineProperty(URL, "createObjectURL", { configurable: true, value: vi.fn(() => "blob:fixture-audio") });
-  Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: vi.fn() });
-  const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
-  await downloadDictationRecording(record); await deleteDictationRecording(record.id); click.mockRestore();
+  await downloadDictationRecording(record); await deleteDictationRecording(record.id);
+  expect(nativeDesktop.saveFile).toHaveBeenCalledWith("recording.webm", audioBytes);
   const calls = vi.mocked(fetch).mock.calls;
   expect(calls).toHaveLength(6);
   expect(String(calls[0][0])).toContain("127.0.0.1:19200");
