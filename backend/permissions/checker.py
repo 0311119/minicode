@@ -1762,6 +1762,20 @@ class PermissionChecker:
         if not path.is_absolute() and effective_root is not None:
             effective_root = Path(effective_root).expanduser().resolve()
             path = effective_root / path
+        if context is not None:
+            from backend.agent.plans import is_current_plan_file
+
+            if operation in {"read", "write"} and not path.is_symlink() and is_current_plan_file(path, context):
+                denied_by_constraint = False
+                for raw_denied in (context.filesystem_constraints or {}).get("denylist", []):
+                    try:
+                        if path.resolve().is_relative_to(Path(str(raw_denied)).expanduser().resolve()):
+                            denied_by_constraint = True
+                            break
+                    except (OSError, ValueError):
+                        continue
+                if not denied_by_constraint:
+                    return True, ""
         if operation == "write":
             from backend.security.sensitive_files import is_protected_write_path
 
@@ -1770,11 +1784,6 @@ class PermissionChecker:
                 state_roots=context.protected_state_roots if context is not None else (),
             ):
                 return False, f"Refusing to modify protected application or repository state: {file_path}"
-        if context is not None:
-            from backend.agent.plans import is_current_plan_file
-
-            if operation in {"read", "write"} and is_current_plan_file(path, context):
-                return True, ""
         if operation == "read":
             if self._is_owner_allowed_tool_result_path(path, context=context):
                 return True, ""

@@ -5353,9 +5353,27 @@ class SessionAgentRunnerMixin:
         def _live_run_permission_context():
             """Return the session's current permission state for this run."""
             if self.active_conversation_id == conversation.id:
-                return self.permission_context
-            current = self.conversation_repo.get_conversation(conversation.id)
-            return self.permission_context_for_conversation(current, source="agent.run.live")
+                live = self.permission_context
+            else:
+                current = self.conversation_repo.get_conversation(conversation.id)
+                live = self.permission_context_for_conversation(current, source="agent.run.live")
+            plan_settings = request_snapshot.turn_settings
+            if (
+                live.mode == "plan"
+                and not live.filesystem_constraints.get("plan_files")
+                and plan_settings is not None
+                and plan_settings.plan_path is not None
+            ):
+                from backend.agent.plans import merge_plan_constraints
+
+                return replace(
+                    live,
+                    filesystem_constraints=merge_plan_constraints(
+                        live.filesystem_constraints,
+                        plan_settings.plan_path,
+                    ),
+                )
+            return live
 
         run_context.permission_mode_setter = _set_run_permission_mode
         run_context.permission_context_provider = _live_run_permission_context

@@ -191,7 +191,7 @@ class TurnIterationRuntime:
             from backend.agent.environment_runtime import refresh_run_environment_capabilities
             from backend.workspace.executor_local_policy import local_sandbox_policy
 
-            self.turn_kernel.refresh_live_permission_context()
+            permission_refreshed = self.turn_kernel.refresh_live_permission_context()
             # The turn bootstrap already prepared this turn's environment
             # capabilities, network step and companions. Rebuilding them here
             # repeated the same discovery and companion registration on every
@@ -216,6 +216,7 @@ class TurnIterationRuntime:
                 and getattr(run_context, "environment_prepared_turn_id", "") == prepared_turn
                 and not plugin_dirty
                 and not environment_readiness_changed
+                and not permission_refreshed
             )
             if not reuse_prepared:
                 prepared = await refresh_run_environment_capabilities(run_context,

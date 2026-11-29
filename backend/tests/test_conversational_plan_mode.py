@@ -61,3 +61,49 @@ def test_update_plan_returns_a_real_error_in_conversational_plan_without_mutatin
     result = asyncio.run(UpdatePlanTool().execute({"plan":[{"step":"Implement", "status":"in_progress"}]}, context))
     assert not result.is_error
     assert emitted[0][0] == "turn.plan.updated"
+
+
+def test_permission_plan_serializes_owner_path_writability_and_clears_on_exit(tmp_path: Path) -> None:
+    plan_a = (tmp_path / "plans" / "owner-a.md").resolve()
+    permission_plan = PermissionContext(
+        mode="plan",
+        workspace_root=tmp_path,
+        filesystem_constraints={"plan_files": [str(plan_a)]},
+    )
+    state = AgentState(user_message="Create a plan")
+    populate_prompt_context(state=state, metadata={"agent_mode": "build"}, workspace_root=tmp_path, permission_context=permission_plan)
+    builder = ContextBuilder()
+    asyncio.run(builder.start_turn(state.user_message, state))
+    first_messages = asyncio.run(builder.build(state))
+    first_user_text = next(m.content for m in reversed(first_messages) if m.role == "user")
+    assert "<plan_mode>" in first_user_text
+    assert f"plan_file_path: {plan_a}" in first_user_text
+    assert "plan_file_exists: false" in first_user_text
+    assert "plan_file_writable: true" in first_user_text
+    assert "exit_plan_mode" in first_user_text
+
+    # When environment/denylist blocks writing to plan_a, the prompt must report plan_file_writable: false honestly.
+    blocked_permission = PermissionContext(
+        mode="plan",
+        workspace_root=tmp_path,
+        filesystem_constraints={"plan_files": [str(plan_a)], "denylist": [str(plan_a)]},
+    )
+    populate_prompt_context(state=state, metadata={"agent_mode": "build"}, workspace_root=tmp_path, permission_context=blocked_permission)
+    blocked_messages = asyncio.run(builder.build(state))
+    blocked_text = next(m.content for m in reversed(blocked_messages) if m.role == "user")
+    assert "plan_file_writable: false" in blocked_text
+    assert "currently denied" in blocked_text
+
+    # Leaving permission plan clears the old owner path and does not leak it to build or conversational plan.
+    populate_prompt_context(state=state, metadata={"agent_mode": "build"}, workspace_root=tmp_path, permission_context=PermissionContext(mode="confirm", workspace_root=tmp_path))
+    exited_messages = asyncio.run(builder.build(state))
+    exited_text = next(m.content for m in reversed(exited_messages) if m.role == "user")
+    assert "<plan_mode>" not in exited_text
+    assert str(plan_a) not in exited_text
+
+    conv_state = AgentState(user_message="Conversational plan only")
+    populate_prompt_context(state=conv_state, metadata={"agent_mode": "plan"}, workspace_root=tmp_path, permission_context=PermissionContext(mode="confirm", workspace_root=tmp_path))
+    conv_builder = ContextBuilder()
+    asyncio.run(conv_builder.start_turn(conv_state.user_message, conv_state))
+    conv_messages = asyncio.run(conv_builder.build(conv_state))
+    assert not any("<plan_mode>" in str(m.content) for m in conv_messages)

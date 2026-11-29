@@ -220,10 +220,21 @@ class CapabilityRegistry:
 
         if permission_decisions is not None and name in permission_decisions:
             return permission_decisions[name]
+        schema_args: dict[str, Any] = {}
+        if (
+            permission_context is not None
+            and getattr(permission_context, "mode", None) == "plan"
+            and name in {"write_file", "edit_file"}
+        ):
+            from backend.agent.plans import current_plan_paths
+
+            plan_paths = current_plan_paths(permission_context)
+            if plan_paths:
+                schema_args = {"file_path": str(plan_paths[0])}
         decision = evaluate_permission_decision(
             permission_checker,
             name,
-            args={},
+            args=schema_args,
             context=permission_context,
             tool=tool,
         )

@@ -339,7 +339,19 @@ class EditFileTool(BaseTool):
         return None
 
     def is_capability_available(self, context=None) -> bool:
-        return context is None or context.mode == "plan" or super().is_capability_available(context)
+        if context is not None and context.mode == "plan":
+            from backend.agent.plans import current_plan_paths
+
+            plan_paths = current_plan_paths(context)
+            if not plan_paths:
+                return False
+            if context.environment_scope is not None:
+                return any(
+                    context.environment_scope.resolve_access(str(path)).can_write
+                    for path in plan_paths
+                )
+            return True
+        return context is None or super().is_capability_available(context)
 
     def capability_permission_level(self, context=None):
         if context is not None and context.mode == "plan":
@@ -503,8 +515,11 @@ class EditFileTool(BaseTool):
         except PathTraversalError as exc:
             return self._error_result(str(exc))
 
-        # Protected paths stay guarded even in bypass mode.
-        if is_protected_write_path(path, state_roots=context.permission.protected_state_roots if context else ()):
+        # Protected paths stay guarded even in bypass mode, except an active non-symlink session plan file.
+        from backend.agent.plans import is_current_plan_file
+
+        plan_file_target = not path.is_symlink() and is_current_plan_file(path, context)
+        if not plan_file_target and is_protected_write_path(path, state_roots=context.permission.protected_state_roots if context else ()):
             return self._error_result(
                 f"Refusing to edit protected path: {file_path}. "
                 "Repository and agent configuration files must be edited manually."

@@ -193,14 +193,30 @@ def populate_prompt_context(
     environment["permission"] = permission
     plan_paths = list((getattr(permission_context, "filesystem_constraints", {}) or {}).get("plan_files", []))
     if mode == "plan" and len(plan_paths) == 1:
-        prompt_context["plan_file_path"] = str(plan_paths[0])
+        plan_file_path = str(plan_paths[0])
+        prompt_context["plan_file_path"] = plan_file_path
+        plan_path_obj = Path(plan_file_path)
         try:
-            prompt_context["plan_file_exists"] = Path(str(plan_paths[0])).exists()
+            prompt_context["plan_file_exists"] = plan_path_obj.exists()
         except OSError:
             prompt_context["plan_file_exists"] = False
+        scope = getattr(permission_context, "environment_scope", None)
+        if scope is not None:
+            plan_writable = scope.resolve_access(plan_file_path).can_write
+        else:
+            plan_writable = not plan_path_obj.is_symlink()
+            for raw_denied in (getattr(permission_context, "filesystem_constraints", {}) or {}).get("denylist", []):
+                try:
+                    if plan_path_obj.resolve().is_relative_to(Path(str(raw_denied)).expanduser().resolve()):
+                        plan_writable = False
+                        break
+                except (OSError, ValueError):
+                    continue
+        prompt_context["plan_file_writable"] = bool(plan_writable)
     else:
         prompt_context.pop("plan_file_path", None)
         prompt_context.pop("plan_file_exists", None)
+        prompt_context.pop("plan_file_writable", None)
     if run_context is not None and run_context.turn_environments is not None:
         from backend.workspace.executor_paths import ExecutorPath
 

@@ -518,3 +518,129 @@ def test_durable_ack_binds_an_owner_omitting_input_before_the_dispatch_gap(tmp_p
             assert not any(message["role"] == "user" for message in saved_second.transcript)
             if not initial_active:
                 assert not any(message["role"] == "user" for message in saved_first.transcript)
+
+
+@pytest.mark.asyncio
+async def test_permission_plan_full_turn_exposes_tools_serializes_path_and_writes_own_plan_only(tmp_path, monkeypatch):
+    from backend.agent.plans import get_plan_file_path
+    from backend.tools.command_tool import RunCommandTool
+    from backend.tools.edit_file import EditFileTool
+    from backend.tools.plan_tool import ExitPlanModeTool
+    from backend.tools.read_file import ReadFileTool
+    from backend.tools.write_file import WriteFileTool
+
+    monkeypatch.setattr("backend.agent.plans.STATE_ROOT", tmp_path / "plan_state")
+    session, original, adapter = session_for(tmp_path, monkeypatch)
+    workspace = Path(original.execution_cwd)
+    session.tool_registry.register(WriteFileTool())
+    session.tool_registry.register(EditFileTool())
+    session.tool_registry.register(ReadFileTool(session.artifact_store))
+    session.tool_registry.register(RunCommandTool(session.artifact_store))
+    session.tool_registry.register(ExitPlanModeTool(workspace))
+
+    trust_file = tmp_path / "trusted-workspaces.json"
+    monkeypatch.setattr("backend.workspace.trust.TRUSTED_WORKSPACES_FILE", trust_file)
+    trust_file.write_text(json.dumps([str(workspace)]), encoding="utf-8")
+
+    owner = session.conversation_repo.create_conversation(
+        title="Full Plan E2E",
+        workspace_root=str(workspace),
+        execution_cwd=str(workspace),
+        permission_mode="plan",
+        agent_mode="build",
+        memory_mode="none",
+    )
+    session.active_conversation_id = owner.id
+    session.permission_context = session.permission_context_for_conversation(owner, source="plan-e2e")
+    other_plan = str(workspace.parent / "other-owner-plan.md")
+    workspace_file = str(workspace / "ordinary.txt")
+    (workspace / "ordinary.txt").write_text("do not overwrite", encoding="utf-8")
+
+    captured_requests: list[tuple[list[dict], list[str]]] = []
+    phase = {"turn": 1, "step": 0}
+
+    def tool_names(tools) -> list[str]:
+        return [
+            item.get("function", {}).get("name") or item.get("name", "")
+            for item in (tools or [])
+        ]
+
+    async def stream(messages, tools=None, metadata=None):
+        names = tool_names(tools)
+        captured_requests.append((deepcopy(messages), names))
+        adapter.requests.append(deepcopy(messages))
+        phase["step"] += 1
+        # Extract the exact plan_file_path serialized directly by product prompt assembly.
+        combined = "\n".join(str(m.content) for m in messages)
+        import re
+        match = re.search(r"plan_file_path:\s*(\S+)", combined)
+        assert match is not None, "Product failed to serialize plan_file_path into model request"
+        plan_path = match.group(1)
+        if phase["turn"] == 1:
+            if phase["step"] == 1:
+                yield StreamEvent(
+                    type=StreamEventType.TOOL_CALL,
+                    tool_calls=[
+                        ToolCallEvent("call-write-own", "write_file", {"file_path": plan_path, "content": "# Plan\nstep 1\n"}),
+                        ToolCallEvent("call-write-ws", "write_file", {"file_path": workspace_file, "content": "forbidden"}),
+                        ToolCallEvent("call-write-other", "write_file", {"file_path": other_plan, "content": "forbidden"}),
+                    ],
+                )
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls", usage=UsageInfo())
+            else:
+                yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Draft created", phase="final_answer")
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="completed", usage=UsageInfo())
+        else:
+            if phase["step"] == 1:
+                yield StreamEvent(
+                    type=StreamEventType.TOOL_CALL,
+                    tool_calls=[ToolCallEvent("call-read-own", "read_file", {"file_path": plan_path})],
+                )
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls", usage=UsageInfo())
+            elif phase["step"] == 2:
+                yield StreamEvent(
+                    type=StreamEventType.TOOL_CALL,
+                    tool_calls=[
+                        ToolCallEvent("call-edit-own", "edit_file", {
+                            "file_path": plan_path,
+                            "old_string": "step 1",
+                            "new_string": "step 1 updated",
+                        }),
+                    ],
+                )
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls", usage=UsageInfo())
+            else:
+                yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content="Plan updated", phase="final_answer")
+                yield StreamEvent(type=StreamEventType.DONE, finish_reason="completed", usage=UsageInfo())
+
+    monkeypatch.setattr(adapter, "stream_chat", stream)
+    try:
+        # Turn 1: first request must serialize plan_file_path & expose write_file/edit_file.
+        await _dispatch(session, _packet(owner.id, "plan-e2e-turn1"))
+        fresh = ConversationRepository(session.conversation_repo._base_dir).get_conversation(owner.id)
+        exact_plan_path = get_plan_file_path(fresh.context_snapshot["plan_slug"], workspace, create_directory=False)
+        assert exact_plan_path.exists()
+        assert exact_plan_path.read_text(encoding="utf-8") == "# Plan\nstep 1\n"
+        assert (workspace / "ordinary.txt").read_text(encoding="utf-8") == "do not overwrite"
+        assert not Path(other_plan).exists()
+
+        first_msgs, first_tools = captured_requests[0]
+        assert "write_file" in first_tools and "edit_file" in first_tools
+        assert "read_file" in first_tools and "exit_plan_mode" in first_tools
+        assert "run_command" not in first_tools
+        assert f"plan_file_path: {exact_plan_path}" in "\n".join(str(m.content) for m in first_msgs)
+        results_by_id = {
+            ev.get("id"): ev for ev in session.ws.messages if ev.get("type") == "tool_result"
+        }
+        assert results_by_id["call-write-own"]["status"] == "success"
+        assert results_by_id["call-write-ws"]["status"] == "blocked"
+        assert results_by_id["call-write-other"]["status"] == "blocked"
+
+        # Turn 2: subsequent user turn keeps same owner plan path, reads it, and updates it via edit_file.
+        phase["turn"] = 2
+        phase["step"] = 0
+        await _dispatch(session, _packet(owner.id, "plan-e2e-turn2"))
+        assert exact_plan_path.read_text(encoding="utf-8") == "# Plan\nstep 1 updated\n"
+        assert any(event.get("type") == "done" and event.get("status") == "completed" for event in session.ws.messages)
+    finally:
+        await session.session_lifecycle.shutdown(reason="independent-plan-full-e2e")

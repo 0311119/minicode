@@ -250,6 +250,7 @@ async def capture_environment_permission_profile(permission, config_stack, cwd_u
             entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.MINIMAL), FileSystemAccessMode.READ))
     else:
         entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.READ))
+    expanded_deny_write = await expand(deny_write)
     if sandbox_mode == "danger-full-access" and allow_unsandboxed:
         entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.ROOT), FileSystemAccessMode.WRITE))
     elif sandbox_mode != "read-only":
@@ -264,7 +265,18 @@ async def capture_environment_permission_profile(permission, config_stack, cwd_u
             entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.TMPDIR), FileSystemAccessMode.WRITE))
         if not workspace_write.get("exclude_slash_tmp", False):
             entries.append(FileSystemSandboxEntry(FileSystemPath.special(FileSystemSpecialPath.SLASH_TMP), FileSystemAccessMode.WRITE))
-    for path in await expand(deny_write):
+    elif mode == "plan":
+        for raw_plan in constraints.get("plan_files", ()):
+            plan_text = str(raw_plan or "").strip()
+            if not plan_text:
+                continue
+            plan_exec_path = resolve(plan_text)
+            if plan_exec_path.convention != cwd.convention:
+                continue
+            if any(plan_exec_path.is_relative_to(denied) for denied in expanded_deny_write):
+                continue
+            entries.append(FileSystemSandboxEntry(FileSystemPath("path", plan_exec_path.uri), FileSystemAccessMode.WRITE))
+    for path in expanded_deny_write:
         entries.append(FileSystemSandboxEntry(FileSystemPath("path", path.uri), FileSystemAccessMode.READ))
     entries.extend(deny_entry(value) for value in deny_read)
     for path in await expand((*allow_read, *constraints.get("readable_roots", ()), *read_only_roots)):

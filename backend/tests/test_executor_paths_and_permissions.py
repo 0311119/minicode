@@ -598,3 +598,48 @@ def test_macos_temp_special_paths_normalize_trusted_private_aliases_without_wide
     proc = subprocess.run(wrapped, cwd=str(workspace), capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
     assert "MACOS_TEMP_OK" in proc.stdout
+
+
+@pytest.mark.asyncio
+async def test_plan_mode_profile_grants_single_plan_file_write_only_and_respects_managed_denies(tmp_path):
+    plan_file = "/remote/state/plans/owner-plan.md"
+    other_plan = "/remote/state/plans/other-owner-plan.md"
+    workspace_file = "/remote/project/README.md"
+    permission = PermissionContext(
+        mode="plan",
+        filesystem_constraints={"plan_files": [plan_file]},
+    )
+
+    profile = await capture_environment_permission_profile(
+        permission,
+        config_stack(tmp_path),
+        "file:///remote/project",
+        ("file:///remote/project",),
+        "linux",
+        NoPolicyIO(),
+    )
+    assert profile.enforcement is SandboxEnforcement.MANAGED
+    scope = EnvironmentPermissionScope("local", profile, "file:///remote/project", ("file:///remote/project",), "linux")
+    assert scope.resolve_access(f"file://{plan_file}") is Access.WRITE
+    assert scope.resolve_access(f"file://{other_plan}") is Access.READ
+    assert scope.resolve_access(f"file://{workspace_file}") is Access.READ
+
+    # Managed filesystem denyWrite blocks plan_file write; hard_denies / denyRead blocks read+write.
+    deny_write_stack = config_stack(tmp_path, {
+        "sandbox": {"enabled": True, "filesystem": {"denyWrite": [plan_file]}},
+    })
+    deny_write_profile = await capture_environment_permission_profile(
+        permission, deny_write_stack, "file:///remote/project", ("file:///remote/project",), "linux", NoPolicyIO(),
+    )
+    deny_write_scope = EnvironmentPermissionScope("local", deny_write_profile, "file:///remote/project", ("file:///remote/project",), "linux")
+    assert deny_write_scope.resolve_access(f"file://{plan_file}") is Access.READ
+
+    deny_read_stack = ConfigLayerStack((ConfigLayer(
+        ConfigLayerSource(kind="managed"),
+        {"sandbox": {"enabled": True, "filesystem": {"denyRead": [plan_file]}}},
+    ),))
+    deny_read_profile = await capture_environment_permission_profile(
+        permission, deny_read_stack, "file:///remote/project", ("file:///remote/project",), "linux", NoPolicyIO(),
+    )
+    deny_read_scope = EnvironmentPermissionScope("local", deny_read_profile, "file:///remote/project", ("file:///remote/project",), "linux")
+    assert deny_read_scope.resolve_access(f"file://{plan_file}") is Access.DENY

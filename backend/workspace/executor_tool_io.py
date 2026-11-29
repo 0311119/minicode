@@ -173,6 +173,12 @@ async def executor_write_file(tool, args: dict, context) -> ToolResult:
         async with ExecutorWorkspaceService(context) as service:
             path = service.resolve(args.get("file_path") or args.get("path") or "")
             content = args["content"]
+            if not getattr(service, "is_remote", False):
+                from backend.agent.plans import is_current_plan_file
+
+                local_target = Path(path.native)
+                if not local_target.is_symlink() and is_current_plan_file(local_target, context):
+                    local_target.parent.mkdir(parents=True, exist_ok=True)
             async with service.mutate([path]):
                 raw = None if await service.metadata(path) is None else await service.read_bytes(path)
                 previous = None if raw is None else normalize_text_newlines(raw.decode("utf-8"))
