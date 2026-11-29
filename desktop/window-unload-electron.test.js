@@ -9,6 +9,8 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
   const { app, BrowserWindow, screen } = require("electron"), http = require("node:http"), vm = require("node:vm");
   const windows = require("./window-manager"), ipc = require("./ipc-handlers");
   const { createPetManager } = require("./pet-manager");
+  const browserHistory = require("./browser-history");
+  const { createMiniQuickChat } = require("./mini-quick-chat");
   const profile = process.env.MINICODE_UNLOAD_TEST_PROFILE;
   const reading = process.env.MINICODE_UNLOAD_TEST_MODE === "read";
   app.setPath("userData", profile);
@@ -23,6 +25,12 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
       getMainWindow: windows.getFocusedMainWindow, onStateChanged() {},
     });
     const runtime = { revision: 0, apiBaseUrl: "", wsBaseUrl: "", runtimeToken: "unload-oracle-token" };
+    browserHistory.init(path.join(profile, "browser-history.json"));
+    const miniQuickChat = createMiniQuickChat({ BrowserWindow, screen, windowManager: windows,
+      readFeatureGate: () => false, getRuntimeConfig: () => runtime,
+      getAppshotState: () => ({}), frontmostWindow: async () => null,
+      onRouteReleased() {}, onClosed() {}, onError(error) { throw error; },
+    });
     const source = fs.readFileSync(path.join(__dirname, "../frontend/src.v2/stores/index.ts"), "utf8");
     const unload = source.match(/window.addEventListener\("beforeunload", event => \{[\s\S]*?\n  \}\);/)[0];
     const html = `<!doctype html><title>MiniCode draft unload oracle</title><script>
@@ -106,6 +114,7 @@ if (process.env.MINICODE_UNLOAD_TEST_CHILD === "1") {
       dictationHotkeys: { async dispose() {}, releaseWindow() {} }, updater: { unregisterWindow() {} },
       petActionBridge: { release() {} }, pendingDeepLink: null,
       generalMaintenance: null, petManager: pets, petInitialization: null,
+      browserHistory, miniQuickChat,
       windowCleanupTasks, ptyManager: { async killAllSessions() {} },
       releaseWindowResources(record) {
         const task = Promise.resolve().then(() => { releasedWindowIds.push(record.windowInstanceId); });

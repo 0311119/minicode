@@ -15,11 +15,11 @@ function oraclePage(workspace) {
     const runtime = window.__MINICODE_RUNTIME__;
     const events = [], waiting = new Set();
     const result = { windowOwnerId:runtime.windowOwnerId, windowInstanceId:runtime.windowInstanceId,
-      runtimeFields:Object.keys(runtime), nodeIntegrationBlocked:typeof window.require === 'undefined' };
+      runtimeFields:Object.keys(runtime), nodeIntegrationBlocked:typeof window.require === 'undefined', nativeApprovals:[] };
     let socket;
     const report = async () => {
       await fetch('/oracle/report', { method:'POST', headers:{'content-type':'application/json', 'x-minicode-token':runtime.runtimeToken}, body:JSON.stringify(result) });
-      await runtime.desktop.menu.execute("quit");
+      await runtime.desktop.windowControls.close("button");
     };
     try {
       const token = btoa(runtime.runtimeToken).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
@@ -39,6 +39,20 @@ function oraclePage(workspace) {
       };
       socket.addEventListener('message', message => {
         const event = JSON.parse(message.data); events.push(event);
+        if (event.type === 'control_request') {
+          const request = event.request;
+          const originalRun = events.find(item => item.type === 'agent.run.started');
+          const accepted = request?.subtype === 'can_use_tool' && request.tool_name === 'mcp__cua_repl__js'
+            && request.input?.code === 'await cua.getState();' && request.input?.title === 'Reading the owned native browser'
+            && event.conversation_id === result.conversationId && event.message_id === 'external-assistant-message'
+            && originalRun?.turn_id === event.turn_id && originalRun?.conversation_id === event.conversation_id
+            && event.request_id === 'external-native-browser' && result.nativeApprovals.length === 0;
+          result.nativeApprovals.push({requestId:event.request_id, conversationId:event.conversation_id,
+            turnId:event.turn_id, messageId:event.message_id, toolName:request?.tool_name, input:request?.input, accepted});
+          socket.send(JSON.stringify({type:'control_response', request_id:event.request_id,
+            conversation_id:event.conversation_id, turn_id:event.turn_id, message_id:event.message_id,
+            response:{subtype:'success', response:{action:accepted ? 'approve' : 'reject', request_digest:request?.request_digest}}}));
+        }
         if (event.type === 'error') {
           for (const item of waiting) { clearTimeout(item.timer); item.reject(new Error(JSON.stringify(event))); }
           waiting.clear(); return;
@@ -64,7 +78,7 @@ function oraclePage(workspace) {
       const done = waitEvent(event => event.type === 'done');
       socket.send(JSON.stringify({ type:'user_message', content:'List the browser owned by this window.', conversation_id:created.conversation_id,
         workspace_root:${JSON.stringify(workspace)}, user_message_id:'external-user-message', assistant_message_id:'external-assistant-message' }));
-      result.toolSearchResult = await discovery;
+      result.toolDiscoveryResult = await discovery;
       result.toolResult = await tool;
       result.done = await done;
       const request = { window_owner_id:runtime.windowOwnerId, window_instance_id:runtime.windowInstanceId, client_id:'external-language',
@@ -134,8 +148,12 @@ test("external FastAPI attests its native host and runs real WS, browser and LSP
   const html = path.join(root, "oracle.html");
   fs.writeFileSync(html, oraclePage(workspace), "utf8");
   const entry = path.join(root, "owned-close-entry.cjs"), nativeCloseFile = path.join(root, "native-close.json");
+  const nativeQuitFile = path.join(root, "native-quit.json");
   fs.writeFileSync(entry, `const { app, BrowserWindow } = require('electron');
 const assert = require('node:assert/strict'), fs = require('node:fs');
+const quit = { explicitQuitRequested:false, beforeQuitWindows:[], willQuitEvents:0 };
+const recordQuit = () => fs.writeFileSync(${JSON.stringify(nativeQuitFile)}, JSON.stringify(quit), 'utf8');
+recordQuit();
 app.once('browser-window-created', (_, window) => {
   const windowId = window.id;
   window.once('closed', () => {
@@ -143,11 +161,23 @@ app.once('browser-window-created', (_, window) => {
     process.stdout.write('[external] native window closed\\n');
   });
 });
-app.once('will-quit', () => process.stdout.write('[external] normal Quit completed\\n'));
+app.on('before-quit', () => {
+  quit.beforeQuitWindows.push(BrowserWindow.getAllWindows().length);
+  recordQuit();
+  process.stdout.write('[external] before-quit observed\\n');
+});
+app.once('will-quit', () => {
+  quit.willQuitEvents += 1;
+  recordQuit();
+  process.stdout.write('[external] normal Quit completed\\n');
+});
 if (process.platform === 'darwin') {
   require('node:readline').createInterface({ input: process.stdin }).once('line', command => {
     assert.equal(command, 'quit');
     assert.equal(BrowserWindow.getAllWindows().length, 0);
+    assert.equal(quit.beforeQuitWindows.length, 0);
+    quit.explicitQuitRequested = true;
+    recordQuit();
     process.stdout.write('[external] requested Quit after close\\n');
     app.quit();
   });
@@ -197,12 +227,24 @@ require(${JSON.stringify(path.join(__dirname, "main.js"))});
     assert.equal(report.acceptedProtocol, "minicode");
     assert.equal(report.conversationId, report.conversationPayloadId);
     assert.ok(report.conversationId);
-    assert.equal(report.toolSearchResult.is_error, false);
-    assert.match(report.toolSearchResult.summary, /browser_control/);
+    assert.equal(report.toolDiscoveryResult.is_error, false);
+    const catalog = JSON.parse(report.toolDiscoveryResult.summary);
+    assert.equal(catalog.status, "completed");
+    assert.equal(catalog.output.length, 1);
+    assert.deepEqual(JSON.parse(catalog.output[0]),
+      {nativeCuaAvailableInCodeMode:false, legacyBrowserControlAvailable:false});
     assert.equal(report.toolResult.is_error, false);
     assert.match(report.toolResult.summary, /external-tab/);
     assert.match(report.toolResult.summary, /about:blank/);
     assert.equal(report.done.status, "completed");
+    assert.equal(report.nativeApprovals.length, 1);
+    assert.equal(report.nativeApprovals[0].accepted, true);
+    assert.equal(report.nativeApprovals[0].conversationId, report.conversationId);
+    assert.equal(report.nativeApprovals[0].messageId, "external-assistant-message");
+    assert.equal(report.nativeApprovals[0].toolName, "mcp__cua_repl__js");
+    assert.deepEqual(report.nativeApprovals[0].input,
+      {code:"await cua.getState();", title:"Reading the owned native browser"});
+    assert.ok(report.nativeApprovals[0].requestId); assert.ok(report.nativeApprovals[0].turnId);
     assert.equal(report.foreignLanguageStatus, 403);
     assert.equal(report.languageStatus, 200, JSON.stringify(report.language));
     assert.match(JSON.stringify(report.language.result), /42/);
@@ -212,6 +254,11 @@ require(${JSON.stringify(path.join(__dirname, "main.js"))});
     assert.equal(observed.models.length, 1);
     assert.equal(observed.models[0].saw_browser_result, true);
     assert.equal(observed.models[0].host_secret_leaked, false);
+    assert.equal(observed.models[0].direct_catalogs.length, 3);
+    for (const names of observed.models[0].direct_catalogs) {
+      assert.ok(names.includes("mcp__cua_repl__js"));
+      assert.equal(names.includes("browser_control"), false);
+    }
     assert.equal(report.runtimeFields.some(key => /embeddedBrowserToken|desktopLifecycleToken|bridgeToken/i.test(key)), false);
     const nativeClose = await waitUntil(() => fs.existsSync(nativeCloseFile) ? JSON.parse(fs.readFileSync(nativeCloseFile, "utf8")) : null,
       value => value?.closed === true, "The renderer did not close its actual native window", 10000);
@@ -221,12 +268,27 @@ require(${JSON.stringify(path.join(__dirname, "main.js"))});
       const released = await waitUntil(() => request("/oracle/language-state"), value => value.clients.length === 0,
         "The closed native window did not release its original language clients", 10000);
       assert.deepEqual(released.clients, []);
+      assert.deepEqual(JSON.parse(fs.readFileSync(nativeQuitFile, "utf8")),
+        {explicitQuitRequested:false, beforeQuitWindows:[], willQuitEvents:0});
       desktop.stdin.end("quit\n");
     }
     assert.deepEqual(await waitExit(desktop, 10000), {code:0, signal:null});
     assert.match(desktopOutput(), /\[external\] native window closed/);
+    assert.match(desktopOutput(), /\[external\] before-quit observed/);
     assert.match(desktopOutput(), /\[external\] normal Quit completed/);
     if (process.platform === "darwin") assert.match(desktopOutput(), /\[external\] requested Quit after close/);
+    const nativeQuit = JSON.parse(fs.readFileSync(nativeQuitFile, "utf8"));
+    assert.equal(nativeQuit.explicitQuitRequested, process.platform === "darwin");
+    assert.ok(nativeQuit.beforeQuitWindows.length >= 1);
+    assert.equal(nativeQuit.beforeQuitWindows.every(count => count === 0), true);
+    assert.equal(nativeQuit.willQuitEvents, 1);
+    assert.ok(desktopOutput().indexOf("[external] native window closed") < desktopOutput().indexOf("[external] before-quit observed"));
+    assert.ok(desktopOutput().indexOf("[external] before-quit observed") < desktopOutput().indexOf("[external] normal Quit completed"));
+    if (process.platform === "darwin") {
+      assert.ok(desktopOutput().indexOf("[external] native window closed") < desktopOutput().indexOf("[external] requested Quit after close"));
+      assert.ok(desktopOutput().indexOf("[external] requested Quit after close") < desktopOutput().indexOf("[external] before-quit observed"));
+    }
+    process.stdout.write(`[external-quit-evidence] ${JSON.stringify(nativeQuit)}\n`);
     assert.equal(backend.exitCode, null, "Closing the desktop must preserve its externally owned backend process");
     assert.deepEqual((await request("/oracle/language-state")).clients, []);
     assert.equal((await request("/readyz")).ready, true);

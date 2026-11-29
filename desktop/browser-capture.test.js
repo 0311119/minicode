@@ -190,14 +190,29 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
           process.stdout.write(`[capture] original child ${contents.id} native ${input.type} ${input.button} ${input.x},${input.y}\n`);
         });
       });
-      process.stdout.write("[capture] submitting original native POST form\n");
-      await view.webContents.executeJavaScript(`{
+      // Preserve the unfocused narrow-edge capture above, then present this
+      // original page before the native input that authorizes its popup.
+      window.setPosition(area.x, area.y); window.show();
+      const postButton = await view.webContents.executeJavaScript(`(() => {
         const form = document.createElement('form'); form.action = '/native-post'; form.method = 'POST'; form.target = '_blank'; form.rel = 'opener';
         const input = document.createElement('input'); input.name = 'original'; input.value = 'native value'; form.append(input);
-        document.body.append(form); form.submit();
-      }`, true);
-      process.stdout.write("[capture] original form.submit returned\n");
+        const button = document.createElement('button'); button.type = 'submit'; button.textContent = 'Submit original native POST';
+        button.style = 'position:fixed;left:12px;top:12px;width:300px;height:40px;z-index:10'; form.append(button);
+        window.originalNativePostInput = {};
+        button.addEventListener('mousedown', event => { window.originalNativePostInput.mouseDownTrusted = event.isTrusted; });
+        form.addEventListener('submit', event => { window.originalNativePostInput.submitTrusted = event.isTrusted; });
+        document.body.append(form);
+        const rect = button.getBoundingClientRect(); return { x: Math.round(rect.x + 30), y: Math.round(rect.y + 15) };
+      })()`);
+      await manager.executeControlCommand({ action: "screenshot", target_id: target.id,
+        conversation_id: "capture-owner", window_instance_id: "fixture-window" });
+      await focusForNativeInput(view.webContents, "original parent POST");
+      process.stdout.write("[capture] submitting original POST form through its native button\n");
+      view.webContents.sendInputEvent({ type: "mouseDown", ...postButton, button: "left", clickCount: 1 });
+      view.webContents.sendInputEvent({ type: "mouseUp", ...postButton, button: "left", clickCount: 1 });
       assert.deepEqual(await nativePost, { method: "POST", body: "original=native+value", contentType: "application/x-www-form-urlencoded" });
+      assert.deepEqual(await view.webContents.executeJavaScript("window.originalNativePostInput"),
+        { mouseDownTrusted: true, submitTrusted: true });
       const child = window.contentView.children.find(candidate => candidate !== view && candidate.webContents?.id !== window.webContents.id);
       assert.equal(child.webContents, originalChild);
       if (child.webContents.isLoading()) await new Promise(resolve => child.webContents.once("did-finish-load", resolve));
@@ -210,10 +225,6 @@ if (process.env.MINICODE_BROWSER_CAPTURE_TEST_CHILD === "1") {
       assert.equal(manager.listTargets("capture-owner", "fixture-window").length, 2);
       assert.equal(manager.listTargets("another-owner", "fixture-window").length, 0);
       process.stdout.write("[capture] native child POST body, original opener and conversation owner preserved\n");
-      // The capture above deliberately used a narrow visible edge. Native input
-      // needs this same window and page fully presented on the actual display.
-      window.setPosition(area.x, area.y); window.show();
-      if (process.platform === "darwin") app.focus({ steal: true });
       const childTarget = manager.listTargets("capture-owner", "fixture-window").find(item => item.url === new URL("/native-post", url).href);
       process.stdout.write("[capture] presenting the original child for native preload input\n");
       manager.activate(childTarget.id, "capture-owner", "fixture-window");
