@@ -7,13 +7,14 @@ import { Annotation, Compartment, EditorSelection, EditorState, StateEffect, Sta
 import { Decoration, EditorView, keymap, placeholder, WidgetType, type DecorationSet } from "@codemirror/view";
 import { defaultKeymap, history, historyKeymap, indentWithTab, invertedEffects, isolateHistory, redo, undo } from "@codemirror/commands";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
-import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, indentUnit, syntaxTree } from "@codemirror/language";
 import { findNext, findPrevious, gotoLine, openSearchPanel, search, searchKeymap } from "@codemirror/search";
 import { decodeMarkdownFragment, markdownHeadingSlug } from "../lib/markdown";
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { WorkspaceBufferTransaction } from "./applyWorkspaceBufferEdits";
-import { markdownSearchFeedback, openMarkdownReplace } from "./live-markdown-search";
+import { markdownSearchFeedback, markdownSearchPhrases, openMarkdownReplace, type MarkdownSearchLanguage } from "./live-markdown-search";
 import { THEME_FONTS_READY, type ThemeFonts } from "../lib/theme-fonts";
+import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
 import "./LiveMarkdownEditor.css";
 
 interface LiveMarkdownEditorProps {
@@ -25,6 +26,8 @@ interface LiveMarkdownEditorProps {
   codeFontSize?: number;
   fonts?: ThemeFonts;
   wordWrap?: boolean;
+  tabSize?: number;
+  insertSpaces?: boolean;
   components: Components;
   urlTransform: (url: string) => string;
   resolveUrl: (url: string) => string;
@@ -44,6 +47,8 @@ export type MarkdownEditorSession = {
   eventConfig: Compartment;
   lineConfig: Compartment;
   languageConfig: Compartment;
+  indentConfig: Compartment;
+  searchLanguage: MarkdownSearchLanguage;
 };
 
 type SourceRange = { from: number; to: number };
@@ -284,7 +289,19 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
   const eventConfig = useRef(new Compartment());
   const lineConfig = useRef(new Compartment());
   const languageConfig = useRef(new Compartment());
-  const languageExtensions = () => [placeholder(tr("开始写 Markdown…")), EditorView.contentAttributes.of({ "aria-label": tr("Markdown 实时编辑器"), "aria-multiline": "true", spellcheck: "false" }), markdownSearchFeedback(tr)];
+  const indentConfig = useRef(new Compartment());
+  const searchLanguage = useRef<MarkdownSearchLanguage>({ current: tr });
+  searchLanguage.current.current = tr;
+  const languageExtensions = () => [
+    placeholder(tr("开始写 Markdown…")),
+    EditorView.contentAttributes.of({ "aria-label": tr("Markdown 实时编辑器"), "aria-multiline": "true", spellcheck: "false" }),
+    markdownSearchPhrases(searchLanguage.current), markdownSearchFeedback(tr),
+  ];
+  const indentExtensions = () => {
+    const tabSize = props.tabSize ?? defaultWorkbenchPreferences.tabSize;
+    const insertSpaces = props.insertSpaces ?? defaultWorkbenchPreferences.insertSpaces;
+    return [EditorState.tabSize.of(tabSize), indentUnit.of(insertSpaces ? " ".repeat(tabSize) : "\t")];
+  };
 
   useEffect(() => {
     const selectionListeners = new Set<() => void>();
@@ -352,6 +369,7 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
           .map(() => sourceEolChanged.of(transaction.startState.lineBreak))),
         keymap.of([...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab]),
         languageConfig.current.of(languageExtensions()),
+        indentConfig.current.of(indentExtensions()),
         liveConfig.current.of(liveMarkdown(props, tr)),
         editConfig.current.of([EditorState.readOnly.of(props.readOnly), EditorView.editable.of(!props.readOnly)]),
         wrapConfig.current.of(props.wordWrap === false ? [] : EditorView.lineWrapping),
@@ -366,6 +384,9 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
       eventConfig.current = cached.eventConfig;
       lineConfig.current = cached.lineConfig;
       languageConfig.current = cached.languageConfig;
+      indentConfig.current = cached.indentConfig;
+      searchLanguage.current = cached.searchLanguage;
+      searchLanguage.current.current = tr;
     }
     const view = new EditorView({ state: cached?.state ?? createState(), parent: hostRef.current! });
     viewRef.current = view;
@@ -375,6 +396,7 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
       // a different document restores history without retaining the old view.
       const effects = [
         focusChanged.of(false), liveConfig.current.reconfigure(liveMarkdown(props, tr)), eventConfig.current.reconfigure(events), languageConfig.current.reconfigure(languageExtensions()),
+        indentConfig.current.reconfigure(indentExtensions()),
         editConfig.current.reconfigure([EditorState.readOnly.of(props.readOnly), EditorView.editable.of(!props.readOnly)]),
         wrapConfig.current.reconfigure(props.wordWrap === false ? [] : EditorView.lineWrapping),
       ];
@@ -472,7 +494,7 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
     propsRef.current.onMount(handle);
     notifyPosition(view);
     return () => {
-      props.sessions.set(props.documentId, { state: view.state, scrollTop: view.scrollDOM.scrollTop, liveConfig: liveConfig.current, editConfig: editConfig.current, wrapConfig: wrapConfig.current, eventConfig: eventConfig.current, lineConfig: lineConfig.current, languageConfig: languageConfig.current });
+      props.sessions.set(props.documentId, { state: view.state, scrollTop: view.scrollDOM.scrollTop, liveConfig: liveConfig.current, editConfig: editConfig.current, wrapConfig: wrapConfig.current, eventConfig: eventConfig.current, lineConfig: lineConfig.current, languageConfig: languageConfig.current, indentConfig: indentConfig.current, searchLanguage: searchLanguage.current });
       viewRef.current = null;
       for (const listener of disposeListeners) listener();
       view.destroy();
@@ -492,6 +514,9 @@ export const LiveMarkdownEditor = (props: LiveMarkdownEditorProps) => {
   useEffect(() => {
     viewRef.current!.dispatch({ effects: wrapConfig.current.reconfigure(props.wordWrap === false ? [] : EditorView.lineWrapping) });
   }, [props.wordWrap]);
+  useEffect(() => {
+    viewRef.current!.dispatch({ effects: indentConfig.current.reconfigure(indentExtensions()) });
+  }, [props.tabSize, props.insertSpaces]);
 
   useLayoutEffect(() => {
     // Typography changes only require measuring this view; its document and

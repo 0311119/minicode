@@ -1,8 +1,59 @@
 import { getSearchQuery, openSearchPanel } from "@codemirror/search";
+import { EditorState, type Extension } from "@codemirror/state";
 import { EditorView, ViewPlugin } from "@codemirror/view";
-import type { Translate } from "../i18n";
+import type { Translate, TranslationKey } from "../i18n";
 
 let resultId = 0;
+
+export type MarkdownSearchLanguage = { current: Translate };
+const phraseExtensions = new WeakMap<MarkdownSearchLanguage, Extension>();
+
+export function markdownSearchPhrases(language: MarkdownSearchLanguage) {
+  const cached = phraseExtensions.get(language);
+  if (cached) return cached;
+  const keys: Record<string, TranslationKey> = {
+    Find: "查找", Replace: "替换",
+    next: "下一个匹配项", previous: "上一个匹配项", all: "选择所有匹配项",
+    "match case": "区分大小写", regexp: "正则表达式", "by word": "全词匹配",
+    replace: "替换", "replace all": "全部替换", close: "关闭搜索",
+    "current match": "当前匹配项", "on line": "所在行",
+  };
+  const phrases: Record<string, string> = {};
+  // EditorView redraws all DOM when the phrases facet changes. Resolve its
+  // read-only values through this session's current translator so the facet
+  // stays stable while an open panel keeps focus and uncommitted input.
+  for (const [phrase, key] of Object.entries(keys)) {
+    Object.defineProperty(phrases, phrase, { enumerable: true, get: () => language.current(key) });
+  }
+  Object.defineProperty(phrases, "replaced $ matches", {
+    enumerable: true, get: () => language.current("已替换 {count} 个匹配项", { count: "$" }),
+  });
+  const extension = EditorState.phrases.of(phrases);
+  phraseExtensions.set(language, extension);
+  return extension;
+}
+
+function localizeSearchPanel(view: EditorView, panel: HTMLElement) {
+  // The default SearchPanel only translates in its constructor. Update its
+  // existing text nodes after reconfiguration, keeping inputs and focus intact.
+  for (const [name, phrase] of [["search", "Find"], ["replace", "Replace"]]) {
+    const field = panel.querySelector<HTMLInputElement>(`input[name="${name}"]`), text = view.state.phrase(phrase);
+    if (field) {
+      if (field.placeholder !== text) field.placeholder = text;
+      if (field.getAttribute("aria-label") !== text) field.setAttribute("aria-label", text);
+    }
+  }
+  for (const [name, phrase] of [["next", "next"], ["prev", "previous"], ["select", "all"], ["replace", "replace"], ["replaceAll", "replace all"]]) {
+    const button = panel.querySelector<HTMLButtonElement>(`button[name="${name}"]`), text = view.state.phrase(phrase);
+    if (button && button.textContent !== text) button.textContent = text;
+  }
+  for (const [name, phrase] of [["case", "match case"], ["re", "regexp"], ["word", "by word"]]) {
+    const text = panel.querySelector<HTMLInputElement>(`input[name="${name}"]`)?.closest("label")?.lastChild;
+    if (text?.nodeType === Node.TEXT_NODE && text.textContent !== view.state.phrase(phrase)) text.textContent = view.state.phrase(phrase);
+  }
+  const close = panel.querySelector<HTMLButtonElement>('button[name="close"]'), closeLabel = view.state.phrase("close");
+  if (close && close.getAttribute("aria-label") !== closeLabel) close.setAttribute("aria-label", closeLabel);
+}
 
 /** Extend CodeMirror's existing panel without replacing its query, commands or inputs. */
 export function markdownSearchFeedback(tr: Translate) {
@@ -37,6 +88,7 @@ export function markdownSearchFeedback(tr: Translate) {
         },
         write: (match) => {
           if (this.disposed || !match || !match.panel.isConnected) return;
+          localizeSearchPanel(this.view, match.panel);
           if (this.panel !== match.panel) {
             this.release();
             this.panel = match.panel;

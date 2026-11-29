@@ -1730,6 +1730,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   codeFontSize={codeFontSize}
                   fonts={appearanceThemes[resolvedTheme]?.fonts}
                   wordWrap={wordWrap}
+                  tabSize={preferences.tabSize}
+                  insertSpaces={preferences.insertSpaces}
                   scopeId={markdownScopeId}
                   components={markdownPreviewComponents}
                   urlTransform={markdownUrlTransform}
