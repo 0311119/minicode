@@ -285,6 +285,7 @@
   "正在加载已安装的服务器…": "Loading installed servers…",
   "未安装任何语言服务器": "No language servers installed",
   "无法加载代码导航设置": "Couldn't load code navigation settings",
+  "显示上次成功加载的状态，尚未刷新。": "Showing the last successfully loaded state. It has not been refreshed.",
   "无法保存代码导航设置：{error}": "Couldn't save code navigation setting: {error}",
   "内置或系统链接的语言服务器无法从设置中删除。": "Bundled or system-linked language servers cannot be deleted from Settings.",
   "运行中（{count}）": "Running ({count})",

@@ -3276,6 +3276,91 @@ describe("Batch 61 settings nav groups, notifications, search catalog, code navi
     expect(useAppStore.getState().agentEditorOpen).toBe(true);
   });
 
+  it.each(["native-tab", "native-event", "http-tab", "http-event"])("surfaces cached code navigation refresh failures and retries the same owner (%s)", async (mode) => {
+    const requests: Array<{ host: string; action: string; workspace: string }> = [];
+    const snapshot = (running: boolean) => ({ host_id: "local", enabled: true,
+      projects: [{ key: "/workspace/alpha", label: "Alpha", path: "/workspace/alpha", enabled: true, is_current: true }],
+      languages: [{ id: "python", label: "Python", server_id: "pyright", server_name: "Pyright", enabled: true }],
+      servers: [{ id: "pyright", name: "Pyright", languages: ["Python"], version: running ? "1.1.407" : "1.1.408",
+        installed: true, status: running ? "running" : "installed", running_count: running ? 1 : 0,
+        path: "/lsp/pyright", can_remove: false }] });
+    let reads = 0;
+    const leaf = async (host: string, action: string, workspace: string) => {
+      requests.push({ host, action, workspace });
+      if (action !== "read-code-navigation") throw new Error(`Unexpected write: ${action}`);
+      if (++reads === 2) throw new Error("Refresh unavailable");
+      return snapshot(reads === 1);
+    };
+    if (mode.startsWith("native")) {
+      settingsNativeOverride.api = { listHosts: async () => [{ id: "local", displayName: "Local", kind: "local" }],
+        request: (host, action, payload) => leaf(host, action, (payload as { workspace_root: string }).workspace_root) };
+    } else {
+      settingsNativeOverride.api = null;
+      const otherFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(String(input), "http://test.local");
+        if (url.pathname !== "/api/settings/code-navigation") return otherFetch(input, init);
+        try { return Response.json(await leaf(url.searchParams.get("host_id")!, init?.method === "GET" ? "read-code-navigation" : "write", url.searchParams.get("workspace_root")!)); }
+        catch (reason) { return new Response((reason as Error).message, { status: 503 }); }
+      }));
+    }
+    try {
+      act(() => useAppStore.setState({ settingsTab: "codeReview" }));
+      render(<SettingsCenter />);
+      expect(await screen.findByText("Pyright@1.1.407")).toBeTruthy();
+      await waitFor(() => expect(screen.getByRole("switch", { name: "启用代码导航" }).hasAttribute("disabled")).toBe(false));
+      if (mode.endsWith("tab")) {
+        fireEvent.click(document.querySelector('[data-settings-panel="general"]')!);
+        fireEvent.click(document.querySelector('[data-settings-panel="codeReview"]')!);
+      } else act(() => window.dispatchEvent(new CustomEvent("code-navigation:status-refresh")));
+      expect((await screen.findByRole("alert")).textContent).toContain("Refresh unavailable");
+      expect(screen.getByText("显示上次成功加载的状态，尚未刷新。")).toBeTruthy();
+      expect(screen.getByText("Pyright@1.1.407")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "停止 Pyright" })).toBeTruthy();
+      expect(screen.getByText("Alpha")).toBeTruthy();
+      expect(requests).toHaveLength(2);
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
+      expect(await screen.findByText("Pyright@1.1.408")).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByText("显示上次成功加载的状态，尚未刷新。")).toBeNull();
+      expect(screen.queryByRole("button", { name: "停止 Pyright" })).toBeNull();
+      expect(requests).toEqual(Array.from({ length: 3 }, () => ({ host: "local", action: "read-code-navigation", workspace: "/workspace/alpha" })));
+      expect(useAppStore.getState().draft).toBe("Keep settings parity draft");
+    } finally { settingsNativeOverride.api = null; }
+  });
+
+  it.each(["resolve", "reject"])("ignores a cached code navigation read settled after its real parent deactivates (%s)", async (outcome) => {
+    const reads: Array<{ host: string; workspace: string }> = [];
+    const writes: string[] = [];
+    const snapshot = (version: string) => ({ host_id: "local", enabled: true, projects: [], languages: [],
+      servers: [{ id: "pyright", name: "Pyright", languages: ["Python"], version, installed: true,
+        status: "installed", running_count: 0, path: "/lsp/pyright", can_remove: false }] });
+    let settle!: (value: unknown) => void, reject!: (reason: Error) => void;
+    settingsNativeOverride.api = { listHosts: async () => [{ id: "local", displayName: "Local", kind: "local" }],
+      request: async (host, action, payload) => {
+        if (action !== "read-code-navigation") { writes.push(action); throw new Error(`Unexpected write: ${action}`); }
+        reads.push({ host, workspace: (payload as { workspace_root: string }).workspace_root });
+        return reads.length === 2 ? new Promise((yes, no) => { settle = yes; reject = no; }) : snapshot(reads.length === 1 ? "1.1.407" : "1.1.408");
+      } };
+    try {
+      act(() => useAppStore.setState({ settingsTab: "codeReview" }));
+      render(<SettingsCenter />);
+      expect(await screen.findByText("Pyright@1.1.407")).toBeTruthy();
+      act(() => window.dispatchEvent(new CustomEvent("code-navigation:status-refresh")));
+      await waitFor(() => expect(reads).toHaveLength(2));
+      fireEvent.click(document.querySelector('[data-settings-panel="general"]')!);
+      await act(async () => { if (outcome === "resolve") settle(snapshot("9.9.9")); else reject(new Error("Late inactive failure")); });
+      expect(screen.queryByText("Pyright@9.9.9")).toBeNull();
+      expect(screen.queryByText("Late inactive failure")).toBeNull();
+      fireEvent.click(document.querySelector('[data-settings-panel="codeReview"]')!);
+      expect(await screen.findByText("Pyright@1.1.408")).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(reads).toEqual(Array.from({ length: 3 }, () => ({ host: "local", workspace: "/workspace/alpha" })));
+      expect(writes).toEqual([]);
+      expect(useAppStore.getState().draft).toBe("Keep settings parity draft");
+    } finally { settingsNativeOverride.api = null; }
+  });
+
   it("manages Code Navigation globals, per-project, per-language, installed servers, rollback, retry, and host isolation", async () => {
     const dispatchedEvents: unknown[] = [];
     const onChanged = (e: Event) => dispatchedEvents.push((e as CustomEvent).detail);

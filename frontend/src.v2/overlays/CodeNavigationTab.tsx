@@ -149,6 +149,22 @@ export const CodeNavigationTab = ({ active = true }: { active?: boolean }) => {
   return (
     <div className="settings-general-groups">
       {page.saveError && <p className="settings-inline-error" role="alert">{page.saveError}</p>}
+      {snapshot && page.loadError && <section className="settings-group">
+        <div className="settings-card">
+          <div className="settings-row settings-row-compact">
+            <div className="settings-row-copy">
+              <div className="settings-row-title">{t("无法加载代码导航设置")}</div>
+              <div className="settings-row-description" role="alert">{page.loadError}</div>
+              <div className="settings-row-description">{t("显示上次成功加载的状态，尚未刷新。")}</div>
+            </div>
+            <div className="settings-row-control">
+              <button type="button" className="settings-action-button" onClick={() => setReloadNonce((n) => n + 1)}>
+                {t("重试")}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>}
 
       <section className="settings-group">
         <div className="settings-card">
