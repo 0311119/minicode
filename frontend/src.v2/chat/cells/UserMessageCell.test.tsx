@@ -1,6 +1,8 @@
 /* @vitest-environment jsdom */
 
 import { Blob as NativeBlob } from "node:buffer";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UserMessageCell } from "./UserMessageCell";
@@ -624,5 +626,94 @@ describe("UserMessageCell", () => {
     const assistantControl = render(<MarkdownRenderer content={"\\[x^2+y^2\\]"} />);
     expect(assistantControl.container.querySelectorAll(".katex")).toHaveLength(1);
     expect(assistantControl.container.querySelector(".katex annotation")?.textContent).toContain("x^2+y^2");
+  });
+
+  it("preserves serialized blank lines in saved-markdown user messages while keeping assistant markdown spacing unchanged", () => {
+    const cases = [
+      { input: "ALPHA paragraph\n\nBETA paragraph", expected: ["\n"] },
+      { input: "ALPHA paragraph\n\n\n\nBETA paragraph", expected: ["\n\n\n"] },
+      { input: "ALPHA paragraph\n\n\n\n\n\nBETA paragraph", expected: ["\n\n\n\n\n"] },
+    ];
+    for (const { input, expected } of cases) {
+      const serialized = serializeComposerDocument(literalComposerDocument(input), false);
+      const view = render(
+        <UserMessageCell
+          cell={{
+            kind: "user_message",
+            id: `serialized-blank-${expected[0].length}`,
+            content: serialized,
+            localComposerFormat: "markdown",
+            createdAt: 1,
+          }}
+        />,
+      );
+      const mdBody = view.container.querySelector(".user-cell-markdown-content .md-body");
+      expect(mdBody?.getAttribute("data-serialized-paragraphs")).toBe("true");
+      const blanks = Array.from(view.container.querySelectorAll('[data-markdown-copy="blank-lines"]')).map(el => el.textContent);
+      expect(blanks).toEqual(expected);
+      cleanup();
+    }
+
+    const mixedTight = render(
+      <UserMessageCell
+        cell={{
+          kind: "user_message",
+          id: "serialized-mixed-tight",
+          content: "> quoted line\n\nfollowing paragraph",
+          localComposerFormat: "markdown",
+          createdAt: 2,
+        }}
+      />,
+    );
+    expect(mixedTight.container.querySelector('[data-markdown-copy="blank-lines"]')).toBeNull();
+    expect(mixedTight.container.querySelector("blockquote")?.textContent).toContain("quoted line");
+    cleanup();
+
+    const mixedSpaced = render(
+      <UserMessageCell
+        cell={{
+          kind: "user_message",
+          id: "serialized-mixed-spaced",
+          content: "> quoted line\n\n\n\nfollowing paragraph",
+          localComposerFormat: "markdown",
+          createdAt: 3,
+        }}
+      />,
+    );
+    const mixedBlanks = Array.from(mixedSpaced.container.querySelectorAll('[data-markdown-copy="blank-lines"]')).map(el => el.textContent);
+    expect(mixedBlanks).toEqual(["\n"]);
+    cleanup();
+
+    const assistantView = render(<MarkdownRenderer content={"ALPHA paragraph\n\n\n\nBETA paragraph"} />);
+    expect(assistantView.container.querySelector(".md-body")?.getAttribute("data-serialized-paragraphs")).toBeNull();
+    expect(assistantView.container.querySelector('[data-markdown-copy="blank-lines"]')).toBeNull();
+  });
+
+  it("scopes saved-markdown list inset and serialized top-level paragraph/quote spacing rules strictly to user bubbles", () => {
+    const view = render(
+      <UserMessageCell
+        cell={{
+          kind: "user_message",
+          id: "user-list-and-quote",
+          content: "- bullet one\n- bullet two\n\n> quoted first\n> quoted second",
+          localComposerFormat: "markdown",
+          createdAt: 1,
+        }}
+      />,
+    );
+    const markdownRoot = view.container.querySelector(".user-cell-content.user-cell-markdown-content.md-prose");
+    expect(markdownRoot).toBeTruthy();
+    expect(markdownRoot?.querySelector(".md-body[data-serialized-paragraphs='true'] > ul")).toBeTruthy();
+    expect(markdownRoot?.querySelector(".md-body[data-serialized-paragraphs='true'] > blockquote")).toBeTruthy();
+
+    const userCss = readFileSync(resolve(__dirname, "./user-message-text.css"), "utf8");
+    expect(userCss).toMatch(/\.user-cell-content\.user-cell-markdown-content ul[\s\S]*padding-inline-start:\s*calc\(var\(--spacing,\s*0\.25rem\)\s*\*\s*6\)/);
+    expect(userCss).toMatch(/\.user-cell-content\.user-cell-markdown-content ol[\s\S]*padding-inline-start:\s*calc\(var\(--spacing,\s*0\.25rem\)\s*\*\s*6\)/);
+    expect(userCss).toMatch(/\.md-prose \.md-body\[data-serialized-paragraphs="true"\] > p[\s\S]*margin-block:\s*0/);
+    expect(userCss).toMatch(/\.md-prose \.md-body\[data-serialized-paragraphs="true"\] > blockquote[\s\S]*margin-block:\s*0[\s\S]*padding-block:\s*0/);
+    expect(userCss).toMatch(/\.md-prose \.md-body\[data-serialized-paragraphs="true"\] > blockquote::after[\s\S]*inset-block:\s*0/);
+
+    const cellsCss = readFileSync(resolve(__dirname, "./cells.css"), "utf8");
+    expect(cellsCss).toContain(".md-prose .md-task-list");
   });
 });

@@ -22,6 +22,41 @@
 
 .user-cell-content.user-cell-markdown-content { white-space: normal; }
 
+/* Align saved-markdown user bubbles with Codex [&_ul]:ps-6 / [&_ol]:ps-6 without disturbing assistant task lists. */
+.user-cell-content.user-cell-markdown-content ul,
+.user-cell-content.user-cell-markdown-content ol,
+.user-cell-content.user-cell-markdown-content .md-task-list {
+  padding-left: calc(var(--spacing, 0.25rem) * 6);
+  padding-inline-start: calc(var(--spacing, 0.25rem) * 6);
+}
+
+/* Match Codex rich-text-serialized-paragraphs top-level block spacing rules strictly inside user saved-markdown bubbles. */
+.md-prose .md-body[data-serialized-paragraphs="true"] > p {
+  margin-top: 0;
+  margin-bottom: 0;
+  margin-block: 0;
+}
+
+.md-prose .md-body[data-serialized-paragraphs="true"] > blockquote {
+  margin-top: 0;
+  margin-bottom: 0;
+  margin-block: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-block: 0;
+}
+
+.md-prose .md-body[data-serialized-paragraphs="true"] > blockquote::after {
+  top: 0;
+  bottom: 0;
+  inset-block: 0;
+}
+
+.md-serialized-blank-lines {
+  display: block;
+  white-space: pre-wrap;
+}
+
 .user-cell-text-ellipsis {
   display: block;
 }

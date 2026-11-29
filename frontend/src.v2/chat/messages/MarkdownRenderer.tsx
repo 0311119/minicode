@@ -111,6 +111,7 @@ interface Props {
   openFileLinksInSidePanel?: boolean;
   allowWideBlocks?: boolean;
   allowBracketMath?: boolean;
+  serializedParagraphs?: boolean;
   direction?: "auto" | "ltr" | "rtl";
 }
 
@@ -3508,6 +3509,44 @@ const markdownComponents: MarkdownComponents = {
     id ? <OrdinaryVisualizationElement id={id} /> : <span {...props} />,
 };
 
+const remarkSerializedParagraphBlankLines = () => (tree: MarkdownNode, file?: { value?: unknown }) => {
+  const children = tree.children;
+  if (!children?.length || typeof file?.value !== "string") return;
+  const source = file.value;
+  const allParagraphs = children.every((child) => child.type === "paragraph");
+  const nextChildren: MarkdownNode[] = [];
+  for (let i = 0; i < children.length; i += 1) {
+    const current = children[i];
+    nextChildren.push(current);
+    const next = children[i + 1];
+    if (!next) continue;
+    const currentStart = current.position?.start?.offset;
+    const currentEnd = current.position?.end?.offset;
+    const nextStart = next.position?.start?.offset;
+    if (currentEnd == null || nextStart == null || currentEnd > nextStart) continue;
+    const trailing = currentStart != null ? (source.slice(currentStart, currentEnd).match(/\n+$/)?.[0].length ?? 0) : 0;
+    const gap = source.slice(currentEnd, nextStart);
+    const gapNewlines = (gap.match(/\n/g) ?? []).length;
+    const blankLines = allParagraphs
+      ? Math.max(0, trailing + gapNewlines - 1)
+      : Math.ceil(Math.max(0, trailing + gapNewlines - 2) / 2);
+    if (blankLines > 0) {
+      nextChildren.push({
+        type: "serializedBlankLines",
+        data: {
+          hName: "span",
+          hProperties: {
+            className: ["block", "whitespace-pre-wrap", "md-serialized-blank-lines"],
+            "data-markdown-copy": "blank-lines",
+          },
+        },
+        children: [{ type: "text", value: "\n".repeat(blankLines) }],
+      });
+    }
+  }
+  tree.children = nextChildren;
+};
+
 const remarkPlugins: MarkdownRemarkPlugins = [
   [remarkGfm, { singleTilde: false }],
   remarkDirective,
@@ -3757,7 +3796,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
 });
 
 function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId,
-  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false, allowBracketMath = true, direction = "auto" }: Props) {
+  renderInlineVisualizations, allowVisualizationInteractions, knownFilePaths, fileOwner, openFileLinksInSidePanel, allowWideBlocks = false, allowBracketMath = true, serializedParagraphs = false, direction = "auto" }: Props) {
   content = withoutCodeCommentDirectives(content);
   const resolved = useResolvedTheme();
   const rawId = useId();
@@ -3780,10 +3819,11 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   const baseRemarkPlugins = allowBracketMath ? remarkPlugins : remarkPluginsWithoutBracketMath;
   const plugins = useMemo<MarkdownRemarkPlugins>(() => {
     const fileRefs: MarkdownRemarkPlugins[number] = [linkifyBareFileReferences, resources];
-    return boundCitationIndexes.size
+    const resolvedPlugins: MarkdownRemarkPlugins = boundCitationIndexes.size
       ? [...baseRemarkPlugins, fileRefs, [removeCitationMarkers, boundCitationIndexes]]
       : [...baseRemarkPlugins, fileRefs];
-  }, [baseRemarkPlugins, boundCitationIndexes, resources]);
+    return serializedParagraphs ? [...resolvedPlugins, remarkSerializedParagraphBlankLines as MarkdownRemarkPlugins[number]] : resolvedPlugins;
+  }, [baseRemarkPlugins, boundCitationIndexes, resources, serializedParagraphs]);
   // Completed blocks and the mutable tail share one keyed child list. Moving
   // a finished block under another component remounted its measured DOM.
   const committed = useMemo(() => view.wholeDocument ? [] : view.parts.map(part =>
@@ -3791,7 +3831,8 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
       renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} />),
   [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks, direction]);
   const galleryOwnerKey = resources.conversationId ?? resources.sourceThreadId ?? "";
-  return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider ownerKey={galleryOwnerKey}><div key={galleryOwnerKey} id={scopeId} dir={direction} className="md-body">
+  return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider ownerKey={galleryOwnerKey}><div key={galleryOwnerKey} id={scopeId} dir={direction} className="md-body"
+    data-serialized-paragraphs={serializedParagraphs ? "true" : undefined}>
     {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
       streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins}
       renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} />]}
