@@ -38,6 +38,7 @@ const config = { name: "web", command: "node server.js", cwd: "C:/project", port
 let running: PreviewLaunchProcessInfo[];
 const commands: ClientCommand[] = [];
 beforeEach(() => {
+  setPreviewViewport(1440, 900);
   desktopRuntimeMocks.isDesktop = false;
   desktopRuntimeMocks.list.mockReset().mockResolvedValue([]);
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
@@ -58,7 +59,124 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); resetPendingCommandResultsForTests(); registerWebSocketSender(null); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+const previewMenuLayout = (contentHeight = 640) => {
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("mc-preview-services-menu") ? Math.max(0, Math.min(420, window.innerWidth - 24)) : 0;
+  });
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.classList.contains("mc-preview-services-menu") ? contentHeight : 0;
+  });
+};
+
+const setPreviewViewport = (width: number, height: number) => {
+  Object.defineProperty(window, "innerWidth", { configurable: true, value: width, writable: true });
+  Object.defineProperty(window, "innerHeight", { configurable: true, value: height, writable: true });
+};
+
 describe("preview services menu", () => {
+  it("keeps the real BrowserPanel services menu anchored through viewport changes without replacing its address, logs or drafts", async () => {
+    setPreviewViewport(1440, 900); previewMenuLayout();
+    desktopRuntimeMocks.isDesktop = true;
+    desktopRuntimeMocks.list.mockResolvedValue([{ id: "anchor-browser", title: "Local preview", url: config.url, active: true, loading: false }]);
+    running = [{ ...config, id: "anchor-process", pid: 123, status: "ready", output_tail: [{ stream: "stdout", line: "Keep service log" }] }];
+    const dirtyTab = { id: "preview-buffer", path: "C:/project/dirty.ts", content: "Unsaved preview buffer", original: "Disk", loading: false };
+    useAppStore.setState({ draft: "Keep preview menu draft", editorTabs: [dirtyTab] });
+    render(<BrowserPanel />);
+    const trigger = await screen.findByRole("button", { name: "管理预览服务" });
+    let right = 1420;
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({ left: right - 60, right, top: 50, bottom: 80, width: 60, height: 30, x: right - 60, y: 50, toJSON: () => ({}) }));
+    const address = screen.getByRole("textbox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    fireEvent.focus(address); fireEvent.change(address, { target: { value: "http://127.0.0.1:4173/unsent-address" } });
+    address.setSelectionRange(7, 16);
+    fireEvent.pointerDown(trigger, { button: 0 }); fireEvent.mouseDown(trigger, { button: 0 });
+    fireEvent.pointerUp(trigger, { button: 0 }); fireEvent.mouseUp(trigger, { button: 0 }); fireEvent.click(trigger);
+    const menu = await screen.findByRole("dialog", { name: "预览服务管理" });
+    await screen.findByText(/Keep service log/);
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新服务" })).toHaveProperty("disabled", false));
+    const log = screen.getByRole("region", { name: "web 服务日志" });
+    const originalAddress = [address.value, address.selectionStart, address.selectionEnd];
+    const initialCommands = commands.length;
+    expect(menu.style.left).toBe("1000px"); expect(menu.style.top).toBe("86px");
+    right = 980; setPreviewViewport(1000, 900); fireEvent(window, new Event("resize"));
+    expect(menu.style.left).toBe("560px");
+    right = 344; setPreviewViewport(360, 500); fireEvent(window, new Event("resize"));
+    expect(menu.style.left).toBe("12px");
+    expect(Number.parseFloat(menu.style.left) + menu.offsetWidth).toBeLessThanOrEqual(window.innerWidth - 12);
+    right = 1580; setPreviewViewport(1600, 900); fireEvent(window, new Event("resize"));
+    expect(menu.style.left).toBe("1160px");
+    expect(screen.getByRole("dialog", { name: "预览服务管理" })).toBe(menu);
+    expect(screen.getByRole("region", { name: "web 服务日志" })).toBe(log);
+    expect(screen.getByRole("textbox", { name: "搜索或输入网址" })).toBe(address);
+    expect([address.value, address.selectionStart, address.selectionEnd]).toEqual(originalAddress);
+    expect(commands).toHaveLength(initialCommands);
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "A", workingDirectory: scope.workspace_root, draft: "Keep preview menu draft", editorTabs: [dirtyTab] });
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull(); expect(document.activeElement).toBe(trigger);
+  });
+
+  it("follows toolbar ancestor resize without a viewport event and keeps the active service button focused", async () => {
+    setPreviewViewport(1200, 900); previewMenuLayout();
+    const observers: { callback: ResizeObserverCallback; targets: Element[] }[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      record: typeof observers[number];
+      constructor(callback: ResizeObserverCallback) { this.record = { callback, targets: [] }; observers.push(this.record); }
+      observe(target: Element) { this.record.targets.push(target); }
+      disconnect() {}
+    });
+    render(<div data-testid="service-toolbar"><PreviewServerManager /></div>);
+    const trigger = screen.getByRole("button", { name: "管理预览服务" });
+    let right = 1000;
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({ left: right - 60, right, top: 50, bottom: 80, width: 60, height: 30, x: right - 60, y: 50, toJSON: () => ({}) }));
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("dialog", { name: "预览服务管理" });
+    const refresh = screen.getByRole("button", { name: "刷新服务" });
+    await waitFor(() => expect(refresh).toHaveProperty("disabled", false));
+    refresh.focus();
+    const observer = observers.find(record => record.targets.includes(screen.getByTestId("service-toolbar")));
+    expect(observer).toBeTruthy();
+    right = 800; act(() => observer!.callback([], {} as ResizeObserver));
+    expect(menu.style.left).toBe("380px"); expect(document.activeElement).toBe(refresh);
+  });
+
+  it("flips and limits the services menu height when resizing leaves more room above its trigger", async () => {
+    setPreviewViewport(1000, 900); previewMenuLayout();
+    render(<PreviewServerManager />);
+    const trigger = screen.getByRole("button", { name: "管理预览服务" });
+    let top = 50, bottom = 80;
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({ left: 920, right: 980, top, bottom, width: 60, height: 30, x: 920, y: top, toJSON: () => ({}) }));
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("dialog", { name: "预览服务管理" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新服务" })).toHaveProperty("disabled", false));
+    top = 430; bottom = 460; setPreviewViewport(1000, 500); fireEvent(window, new Event("resize"));
+    expect(menu.style.top).toBe("12px"); expect(menu.style.maxHeight).toBe("412px");
+    expect(Number.parseFloat(menu.style.top) + Number.parseFloat(menu.style.maxHeight)).toBeLessThanOrEqual(top - 6);
+    top = 50; bottom = 80; setPreviewViewport(1000, 300); fireEvent(window, new Event("resize"));
+    expect(menu.style.top).toBe("86px"); expect(menu.style.maxHeight).toBe("202px");
+    expect(Number.parseFloat(menu.style.top) + Number.parseFloat(menu.style.maxHeight)).toBe(window.innerHeight - 12);
+    expect(screen.getByRole("button", { name: "关闭服务菜单" })).toHaveProperty("disabled", false);
+  });
+
+  it.each(["hidden", "display", "detached"])("dismisses when its %s trigger becomes unavailable without focusing the hidden owner", async (kind) => {
+    const changed = vi.fn();
+    render(<><input aria-label="other owner draft" /><div data-testid="service-owner"><PreviewServerManager onOpenChange={changed} /></div></>);
+    const trigger = screen.getByRole("button", { name: "管理预览服务" });
+    fireEvent.click(trigger);
+    const menu = await screen.findByRole("dialog", { name: "预览服务管理" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "刷新服务" })).toHaveProperty("disabled", false));
+    const external = screen.getByRole("textbox", { name: "other owner draft" }); external.focus();
+    const focus = vi.spyOn(trigger, "focus");
+    await act(async () => {
+      if (kind === "hidden") screen.getByTestId("service-owner").hidden = true;
+      else if (kind === "display") screen.getByTestId("service-owner").style.display = "none";
+      else trigger.remove();
+      await Promise.resolve();
+    });
+    expect(document.body.contains(menu)).toBe(false);
+    expect(screen.queryByRole("dialog", { name: "预览服务管理" })).toBeNull();
+    expect(focus).not.toHaveBeenCalled(); expect(document.activeElement).toBe(external);
+    expect(changed.mock.calls.map(call => call[0])).toEqual([true, false]);
+  });
+
   it("retains a first-open request in the unavailable browser until the service manager mounts", async () => {
     act(() => openPreviewServiceManager());
     const browser = render(<BrowserPanel />);

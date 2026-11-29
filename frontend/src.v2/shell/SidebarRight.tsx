@@ -273,7 +273,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       return { ...previous, [scope]: next };
     });
   }, []);
-  const [openedPanelPosition, setOpenedPanelPosition] = useState<{ x: number; y: number } | null>(null);
+  const [openedPanelAnchor, setOpenedPanelAnchor] = useState<HTMLButtonElement | null>(null);
   const [tabMenu, setTabMenu] = useState<{ key: string; x: number; y: number } | null>(null);
   const [draggingTab, setDraggingTab] = useState(false);
   const reducedMotion = useAppStore(s => s.reducedMotion);
@@ -315,7 +315,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["newtab", "browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("sources:") || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:"));
   const setActiveTab = initialTab === undefined ? setRightStackTab : setLocalTab;
   useEffect(() => {
-    setOpenedPanelPosition(null);
+    setOpenedPanelAnchor(null);
     setTabMenu(null);
     cancelTabFocus();
   }, [ownerVisible, conversationId, tabScopeKey]);
@@ -794,7 +794,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     addOpenTab(tab);
     setActiveTab(tab);
 
-    setOpenedPanelPosition(null);
+    setOpenedPanelAnchor(null);
   };
   // Codex new tab page: the chosen destination replaces the new tab in place.
   const newTabActions: NewTabAction[] = [
@@ -1072,16 +1072,15 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
               aria-label={tr("已打开的面板")}
               title={tr("已打开的面板")}
               aria-haspopup="menu"
-              aria-expanded={openedPanelPosition !== null}
+              aria-expanded={openedPanelAnchor !== null}
               onClick={(event) => {
-                const rect = event.currentTarget.getBoundingClientRect();
-
-                setOpenedPanelPosition((position) => position ? null : { x: Math.max(8, rect.right - 240), y: rect.bottom + 6 });
+                const trigger = event.currentTarget;
+                setOpenedPanelAnchor((anchor) => anchor ? null : trigger);
               }}
             ><ChevronDown size={15} /></button>}
             <button
               type="button"
-              onClick={() => { setOpenedPanelPosition(null); if (activeTab === "terminal") void terminalPanelRef.current!.create(); else activateTab("newtab"); }}
+              onClick={() => { setOpenedPanelAnchor(null); if (activeTab === "terminal") void terminalPanelRef.current!.create(); else activateTab("newtab"); }}
               disabled={activeTab === "terminal" && !terminalPanelRef.current}
               title={tr(activeTab === "terminal" ? "新建终端" : "新建标签页")}
               aria-label={tr(activeTab === "terminal" ? "新建终端" : "新建标签页")}
@@ -1181,9 +1180,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       <div className="mc-sidebar-right-content">
       <div className="mc-sidebar-right-inner" style={{ width: expanded || embedded ? "100%" : `${sidebarWidth}px` }}>
       {titlebar ? createPortal(panelHeader, titlebar) : panelHeader}
-      {ownerVisible && openedPanelPosition && <ContextMenu
-        position={openedPanelPosition}
-        onClose={() => setOpenedPanelPosition(null)}
+      {ownerVisible && openedPanelAnchor && <ContextMenu
+        position={{ x: 0, y: 0 }} anchor={openedPanelAnchor} returnFocusTo={openedPanelAnchor} side="bottom" align="end"
+        onClose={() => setOpenedPanelAnchor(null)}
         items={orderedTabs.map((tab) => ({
           label: `${tab.label}${activeTab === tab.panel.id && (!tab.nativeId || nativeTabActive(tab)) ? tr(" · 当前") : ""}`,
           icon: tab.panel.icon,

@@ -524,6 +524,25 @@ describe("ContextMenu keyboard navigation", () => {
     }
   });
 
+  it("dismisses a detached trigger through its parent child-list observer without restoring detached focus", async () => {
+    const onClose = vi.fn();
+    const Host = () => {
+      const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+      return <div>
+        <button onClick={event => setAnchor(event.currentTarget)}>Detach anchor</button>
+        {anchor && <ContextMenu anchor={anchor} position={{ x: 0, y: 0 }} onClose={() => { onClose(); setAnchor(null); }} items={[{ label: "Action" }]} />}
+      </div>;
+    };
+    render(<Host />);
+    const trigger = screen.getByRole("button", { name: "Detach anchor" });
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu");
+    const focus = vi.spyOn(trigger, "focus");
+    await act(async () => { trigger.remove(); await Promise.resolve(); });
+    expect(document.body.contains(menu)).toBe(false); expect(onClose).toHaveBeenCalledOnce();
+    expect(focus).not.toHaveBeenCalled();
+  });
+
   it("includes ActivityViewOptions restore-defaults in menu keyboard navigation and recovers focus when reset unmounts it", async () => {
     const { LanguageProvider } = await import("../i18n");
     const {

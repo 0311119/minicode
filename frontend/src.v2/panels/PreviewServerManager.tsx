@@ -32,16 +32,9 @@ export const PreviewServerManager = ({ onOpenChange }: { onOpenChange?: (open: b
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const wasOpenRef = useRef(false);
-  const [position, setPosition] = useState({ left: 12, top: 12 });
   const scopeKey = JSON.stringify([conversationId, workspaceRoot]);
-  const show = useCallback(() => {
-    const rect = triggerRef.current?.getBoundingClientRect();
-    setPosition({
-      left: Math.max(12, Math.min((rect?.right ?? 432) - 420, window.innerWidth - 432)),
-      top: Math.max(12, Math.min((rect?.bottom ?? 48) + 6, window.innerHeight - 360)),
-    });
-    setOpen(true);
-  }, []);
+  const show = useCallback(() => setOpen(true), []);
+  const dismiss = useCallback(() => setOpen(false), []);
   useEffect(() => { setOpen(false); }, [scopeKey]);
   useEffect(() => {
     if (!panelVisible) setOpen(false);
@@ -71,12 +64,12 @@ export const PreviewServerManager = ({ onOpenChange }: { onOpenChange?: (open: b
       <Server size={15} /><span>{tr("服务")}{activeCount ? ` ${activeCount}` : ""}</span>
     </button>
     {open && createPortal(<PreviewServicesMenu key={scopeKey} scope={{ conversation_id: conversationId, workspace_root: workspaceRoot }} connected={connected}
-      position={position} trigger={triggerRef.current!} onClose={close} />, document.body)}
+      trigger={triggerRef.current!} onClose={close} onAnchorUnavailable={dismiss} />, document.body)}
   </>;
 };
 
-const PreviewServicesMenu = ({ scope, connected, position, trigger, onClose }: {
-  scope: PreviewServiceScope; connected: boolean; position: { left: number; top: number }; trigger: HTMLElement; onClose: () => void;
+const PreviewServicesMenu = ({ scope, connected, trigger, onClose, onAnchorUnavailable }: {
+  scope: PreviewServiceScope; connected: boolean; trigger: HTMLElement; onClose: () => void; onAnchorUnavailable: () => void;
 }) => {
   const { t: tr } = useI18n();
   const configs = useAppStore((state) => selectPreviewForConversation(state, scope.conversation_id).previewLaunchConfigs);
@@ -87,6 +80,7 @@ const PreviewServicesMenu = ({ scope, connected, position, trigger, onClose }: {
   const [busy, setBusy] = useState("");
   const [selectedName, setSelectedName] = useState("");
   const [stoppedLogs, setStoppedLogs] = useState<Record<string, PreviewLaunchProcessInfo>>({});
+  const [position, setPosition] = useState({ left: 12, top: 12, maxHeight: Math.max(0, window.innerHeight - 24) });
   const menuRef = useRef<HTMLElement>(null);
   const pendingFocusTargetRef = useRef<HTMLElement | null>(null);
   const hadMenuFocusRef = useRef(false);
@@ -110,6 +104,45 @@ const PreviewServicesMenu = ({ scope, connected, position, trigger, onClose }: {
     finally { setLoading(false); }
   }, [scope.conversation_id, scope.workspace_root, captureFocusBeforeDisable]);
   useEffect(() => { if (scoped && connected) void reload(); }, [scoped, connected, reload]);
+  useLayoutEffect(() => {
+    const menu = menuRef.current!;
+    const place = () => {
+      if (!trigger.isConnected) { onAnchorUnavailable(); return; }
+      let ancestor: HTMLElement | null = trigger;
+      while (ancestor) {
+        if (ancestor.hidden || getComputedStyle(ancestor).display === "none") { onAnchorUnavailable(); return; }
+        ancestor = ancestor.parentElement;
+      }
+      const rect = trigger.getBoundingClientRect();
+      const width = Math.max(0, Math.min(menu.offsetWidth, window.innerWidth - 24));
+      const contentHeight = menu.scrollHeight + Math.max(0, menu.offsetHeight - menu.clientHeight);
+      const below = window.innerHeight - rect.bottom - 6 - 12;
+      const above = rect.top - 6 - 12;
+      const useAbove = below < contentHeight && above > below;
+      const maxHeight = Math.max(0, Math.min(window.innerHeight - 24, useAbove ? above : below));
+      const height = Math.min(contentHeight, maxHeight);
+      const next = {
+        left: Math.max(12, Math.min(rect.right - width, window.innerWidth - width - 12)),
+        top: Math.max(12, Math.min(useAbove ? rect.top - 6 - height : rect.bottom + 6, window.innerHeight - height - 12)),
+        maxHeight,
+      };
+      setPosition(current => current.left === next.left && current.top === next.top && current.maxHeight === next.maxHeight ? current : next);
+    };
+    place();
+    const resize = new ResizeObserver(place);
+    const visibility = new MutationObserver(place);
+    resize.observe(menu);
+    let ancestor: HTMLElement | null = trigger;
+    while (ancestor) {
+      resize.observe(ancestor);
+      visibility.observe(ancestor, { attributes: true, attributeFilter: ["hidden", "style", "class"], childList: true });
+      ancestor = ancestor.parentElement;
+    }
+    const followScroll = (event: Event) => { if (!event.composedPath().includes(menu)) place(); };
+    window.addEventListener("resize", place);
+    window.addEventListener("scroll", followScroll, true);
+    return () => { resize.disconnect(); visibility.disconnect(); window.removeEventListener("resize", place); window.removeEventListener("scroll", followScroll, true); };
+  }, [trigger, onAnchorUnavailable]);
   useLayoutEffect(() => { menuRef.current!.focus(); }, []);
   useLayoutEffect(() => {
     if (!hadMenuFocusRef.current || !previewServiceScopeIsCurrent(scope)) return;
@@ -193,7 +226,7 @@ const PreviewServicesMenu = ({ scope, connected, position, trigger, onClose }: {
     else window.open(process.url, "_blank", "noopener,noreferrer");
     onClose();
   };
-  return <section ref={menuRef} role="dialog" aria-label={tr("预览服务管理")} tabIndex={-1} className="mc-preview-services-menu" style={{ ...position, maxHeight: `calc(100vh - ${position.top + 12}px)` }}
+  return <section ref={menuRef} role="dialog" aria-label={tr("预览服务管理")} tabIndex={-1} className="mc-preview-services-menu" style={position}
     onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(); } }}>
     <header><div><strong>{tr("预览服务")}</strong><span>{scope.workspace_root || tr("先打开项目工作区")}</span></div><button type="button" aria-label={tr("关闭服务菜单")} onClick={onClose}><X size={16} /></button></header>
     <div className="mc-preview-services-toolbar">

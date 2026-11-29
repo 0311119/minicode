@@ -677,6 +677,92 @@ describe("SidebarRight activity", () => {
     expect(useAppStore.getState().rightStackTab).toBe("browser");
   });
 
+  it("follows the actual opened-panels trigger on window resize while retaining tab contents and drafts", async () => {
+    terminalFixtureCount = 1;
+    const dirtyTab = { id: "menu-buffer", path: "C:/menu-buffer.ts", content: "Unsaved menu buffer", original: "Disk", loading: false };
+    useAppStore.setState({ conversationId: "menu-resize-owner", rightStackTab: "terminal", activeTerminalSessionId: "fixture-terminal-1", draft: "Keep resize draft", editorTabs: [dirtyTab] });
+    render(<SidebarRight />);
+    const reading = await screen.findByLabelText("terminal fixture reading state") as HTMLTextAreaElement;
+    fireEvent.change(reading, { target: { value: "Retained terminal reading" } });
+    reading.setSelectionRange(3, 12);
+    act(() => useAppStore.getState().setRightStackTab("diff"));
+    act(() => useAppStore.getState().setRightStackTab("artifacts"));
+    const track = screen.getByRole("tablist", { name: "右侧栏面板" });
+    Object.defineProperty(track, "scrollWidth", { configurable: true, value: 900 });
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 260 });
+    act(() => notifyTabResize());
+    const trigger = screen.getByRole("button", { name: "已打开的面板" });
+    let right = 1480, bottom = 64;
+    vi.spyOn(trigger, "getBoundingClientRect").mockImplementation(() => ({ left: right - 28, right, top: bottom - 28, bottom, width: 28, height: 28, x: right - 28, y: bottom - 28, toJSON: () => ({}) }));
+    const tabKeys = [...track.querySelectorAll("[data-workspace-tab-key]")].map(tab => tab.getAttribute("data-workspace-tab-key"));
+    fireEvent.pointerDown(trigger, { button: 0 }); fireEvent.mouseDown(trigger, { button: 0 });
+    fireEvent.pointerUp(trigger, { button: 0 }); fireEvent.mouseUp(trigger, { button: 0 }); fireEvent.click(trigger);
+    const menu = screen.getByRole("menu");
+    Object.defineProperty(menu, "offsetWidth", { configurable: true, value: 240 });
+    Object.defineProperty(menu, "offsetHeight", { configurable: true, value: 120 });
+    fireEvent(window, new Event("resize"));
+    expect(menu.style.left).toBe("1240px"); expect(menu.style.top).toBe("70px");
+    right = 1680; bottom = 96;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1800, writable: true });
+    fireEvent(window, new Event("resize"));
+    expect(screen.getByRole("menu")).toBe(menu);
+    expect(menu.style.left).toBe("1440px"); expect(menu.style.top).toBe("102px");
+    expect(screen.getByRole("button", { name: "已打开的面板" })).toBe(trigger);
+    expect([...track.querySelectorAll("[data-workspace-tab-key]")].map(tab => tab.getAttribute("data-workspace-tab-key"))).toEqual(tabKeys);
+    expect(screen.getByLabelText("terminal fixture reading state")).toBe(reading);
+    expect([reading.value, reading.selectionStart, reading.selectionEnd]).toEqual(["Retained terminal reading", 3, 12]);
+    expect(useAppStore.getState()).toMatchObject({ conversationId: "menu-resize-owner", draft: "Keep resize draft", editorTabs: [dirtyTab] });
+  });
+
+  it("retires the opened-panels menu when widening removes its overflow trigger", async () => {
+    useAppStore.setState({ rightStackTab: "browser", draft: "Keep overflow draft" });
+    render(<SidebarRight />);
+    const content = await screen.findByText("Browser Control panel");
+    act(() => useAppStore.getState().setRightStackTab("artifacts"));
+    const track = screen.getByRole("tablist", { name: "右侧栏面板" });
+    Object.defineProperty(track, "scrollWidth", { configurable: true, value: 680 });
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 260 });
+    act(() => notifyTabResize());
+    fireEvent.click(screen.getByRole("button", { name: "已打开的面板" }));
+    expect(screen.getByRole("menu")).toBeTruthy();
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 900 });
+    // A native resize delivers the strip's ResizeObserver after the owner's window event.
+    // The button can therefore disappear without another SidebarRight render.
+    await act(async () => { notifyTabResize(); await Promise.resolve(); });
+    expect(screen.queryByRole("button", { name: "已打开的面板" })).toBeNull();
+    expect(screen.queryByRole("menu")).toBeNull();
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 260 });
+    act(() => notifyTabResize());
+    expect(screen.getByRole("button", { name: "已打开的面板" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(screen.getByText("Browser Control panel")).toBe(content);
+    expect(useAppStore.getState().draft).toBe("Keep overflow draft");
+  });
+
+  it("toggles the opened-panels menu with a full mouse sequence on its own anchor and returns focus on Escape", async () => {
+    useAppStore.setState({ rightStackTab: "browser" });
+    render(<SidebarRight />);
+    await screen.findByText("Browser Control panel");
+    act(() => useAppStore.getState().setRightStackTab("artifacts"));
+    const track = screen.getByRole("tablist", { name: "右侧栏面板" });
+    Object.defineProperty(track, "scrollWidth", { configurable: true, value: 680 });
+    Object.defineProperty(track, "clientWidth", { configurable: true, value: 260 });
+    act(() => notifyTabResize());
+    const trigger = screen.getByRole("button", { name: "已打开的面板" });
+    const press = () => {
+      fireEvent.pointerDown(trigger, { button: 0 }); fireEvent.mouseDown(trigger, { button: 0 });
+      trigger.focus(); fireEvent.pointerUp(trigger, { button: 0 }); fireEvent.mouseUp(trigger, { button: 0 }); fireEvent.click(trigger);
+    };
+    press(); expect(screen.getByRole("menu")).toBeTruthy();
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 1)); });
+    press(); expect(screen.queryByRole("menu")).toBeNull();
+    press(); const menu = screen.getByRole("menu");
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu")).toBeNull(); expect(document.activeElement).toBe(trigger);
+    press(); fireEvent.click(screen.getByRole("menuitem", { name: "浏览器" }));
+    expect(useAppStore.getState().rightStackTab).toBe("browser"); expect(screen.queryByRole("menu")).toBeNull();
+  });
+
   it.each(["visible", "open", "ancestor", "conversation"])("retires header menus when their %s owner changes and keeps retained panels", async (source) => {
     useAppStore.setState({ conversationId: "menu-owner", rightStackTab: "diff", draft: "Keep panel draft" });
     const panel = (visible: boolean) => <PanelVisibilityContext.Provider value={source === "ancestor" ? visible : true}>

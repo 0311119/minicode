@@ -84,10 +84,7 @@ export const ContextMenu = ({ items, position, onClose, id, ariaLabel, className
     if (anchor && mutationObserver) {
       let current: HTMLElement | null = anchor;
       while (current) {
-        mutationObserver.observe(current, { attributes: true, attributeFilter: ["hidden", "style", "class"] });
-        if (current.parentElement) {
-          mutationObserver.observe(current.parentElement, { childList: true });
-        }
+        mutationObserver.observe(current, { attributes: true, attributeFilter: ["hidden", "style", "class"], childList: true });
         current = current.parentElement;
       }
     }
