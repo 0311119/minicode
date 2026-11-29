@@ -202,7 +202,12 @@ export function ImagePreviewToolbar({
     const button = resizeBtnRef.current;
     if (!button) return;
     const rect = button.getBoundingClientRect();
-    const nextLeft = rect.left + rect.width / 2;
+    const menu = resizeMenuRef.current;
+    const menuWidth = menu?.offsetWidth || menu?.getBoundingClientRect().width || 0;
+    // Native bqtn.Content uses 6px collision padding while keeping center alignment.
+    const minLeft = menuWidth / 2 + 6;
+    const maxLeft = Math.max(minLeft, window.innerWidth - menuWidth / 2 - 6);
+    const nextLeft = Math.max(minLeft, Math.min(rect.left + rect.width / 2, maxLeft));
     const nextBottom = window.innerHeight - rect.top + 8;
     setResizeMenuPos((prev) =>
       prev.left === nextLeft && prev.bottom === nextBottom
@@ -231,6 +236,7 @@ export function ImagePreviewToolbar({
     window.addEventListener("scroll", scheduleSync, true);
     const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(scheduleSync) : null;
     if (observer) {
+      if (resizeMenuRef.current) observer.observe(resizeMenuRef.current);
       if (resizeBtnRef.current) observer.observe(resizeBtnRef.current);
       if (pillRef.current) observer.observe(pillRef.current);
       if (stageRef.current) observer.observe(stageRef.current);

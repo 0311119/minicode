@@ -2019,13 +2019,14 @@ describe("image preview batch 83 reliability fixes", () => {
     let winWidth = 1280;
     let winHeight = 720;
     let btnRect = new DOMRect(400, 620, 84, 34);
+    let menuWidth = 160;
     Object.defineProperty(window, "innerWidth", { configurable: true, get: () => winWidth });
     Object.defineProperty(window, "innerHeight", { configurable: true, get: () => winHeight });
 
-    let resizeObserverCb: ResizeObserverCallback | null = null;
+    const resizeObserverCallbacks = new Set<ResizeObserverCallback>();
     globalThis.ResizeObserver = class {
       constructor(cb: ResizeObserverCallback) {
-        resizeObserverCb = cb;
+        resizeObserverCallbacks.add(cb);
       }
       observe() {}
       disconnect() {}
@@ -2034,6 +2035,7 @@ describe("image preview batch 83 reliability fixes", () => {
     vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
       if (this.classList.contains("mc-image-preview-toolbar-stage")) return new DOMRect(0, 0, winWidth, winHeight - 60);
       if (this.classList.contains("mc-image-preview-toolbar-pill")) return new DOMRect(winWidth / 2 - 200, winHeight - 80, 400, 42);
+      if (this.classList.contains("mc-image-preview-resize-menu")) return new DOMRect(0, 0, menuWidth, 220);
       if (this instanceof HTMLButtonElement && this.getAttribute("aria-haspopup") === "menu") return btnRect;
       return new DOMRect(0, 0, winWidth, winHeight);
     });
@@ -2061,7 +2063,7 @@ describe("image preview batch 83 reliability fixes", () => {
     btnRect = new DOMRect(720, 800, 84, 34);
     act(() => {
       window.dispatchEvent(new Event("resize"));
-      resizeObserverCb?.([], {} as ResizeObserver);
+      for (const cb of resizeObserverCallbacks) cb([], {} as ResizeObserver);
     });
     expect(menu.style.left).toBe("762px");
     expect(menu.style.bottom).toBe("108px");
@@ -2072,15 +2074,41 @@ describe("image preview batch 83 reliability fixes", () => {
     fireEvent.keyDown(dragGrip, { key: "ArrowRight", shiftKey: true });
     expect(menu.style.left).toBe("794px");
 
+    // Keep the real disabled menu inside a narrow viewport with native 6px collision padding.
+    winWidth = 360;
+    winHeight = 640;
+    btnRect = new DOMRect(270, 560, 84, 34);
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    expect(menu.style.left).toBe("274px");
+    expect(Number.parseFloat(menu.style.left) + menuWidth / 2).toBe(winWidth - 6);
+
+    // Horizontal toolbar scrolling can move the trigger to the opposite edge without a resize.
+    btnRect = new DOMRect(-20, 560, 84, 34);
+    fireEvent.scroll(resizeBtn.closest(".mc-image-preview-toolbar-content")!);
+    expect(menu.style.left).toBe("86px");
+    expect(Number.parseFloat(menu.style.left) - menuWidth / 2).toBe(6);
+
+    // Re-measure when content or text scaling changes the open menu width.
+    menuWidth = 224;
+    btnRect = new DOMRect(270, 560, 84, 34);
+    act(() => { for (const cb of resizeObserverCallbacks) cb([], {} as ResizeObserver); });
+    expect(menu.style.left).toBe("242px");
+    expect(Number.parseFloat(menu.style.left) + menuWidth / 2).toBe(winWidth - 6);
+
     // Shrink back to initial viewport.
     winWidth = 1280;
     winHeight = 720;
+    menuWidth = 160;
     btnRect = new DOMRect(400, 620, 84, 34);
     act(() => {
       window.dispatchEvent(new Event("resize"));
     });
     expect(menu.style.left).toBe("442px");
     expect(menu.style.bottom).toBe("108px");
+    fireEvent.keyDown(menu, { key: "Escape" });
+    expect(screen.queryByRole("menu", { name: "Resize" })).toBeNull();
+    expect(document.activeElement).toBe(resizeBtn);
+    expect(screen.getByRole("dialog", { name: "Image preview" })).toBeTruthy();
   });
 
   it("FE-IMAGE-COMMENT-SURFACE-KEYBOARD: creates centered draft comments from the keyboard-focusable comment surface button", async () => {
