@@ -16,9 +16,10 @@ import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../pr
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import { isTerminalClearShortcut } from "../lib/shortcut-context";
+import { fitTerminalPreservingSelection, type TerminalForSelectionFit } from "../lib/terminal-fit-selection";
 import "./TerminalPanel.css";
 
-type XtermLike = {
+type XtermLike = TerminalForSelectionFit & {
   cols: number;
   rows: number;
   clear: () => void;
@@ -30,7 +31,7 @@ type XtermLike = {
   select: (column: number, row: number, length: number) => void;
   scrollToLine: (line: number) => void;
   scrollToBottom: () => void;
-  buffer: { active: { viewportY: number; baseY: number } };
+  buffer: TerminalForSelectionFit["buffer"] & { active: { viewportY: number; baseY: number } };
   hasSelection?: () => boolean;
   attachCustomKeyEventHandler?: (handler: (event: KeyboardEvent) => boolean) => void;
   loadAddon: (addon: unknown) => void;
@@ -1198,7 +1199,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     if (!view || view.owner !== owner || view.term !== termRef.current || view.fit !== fitRef.current || view.host.hidden) return;
     const session = state.terminalSessions.find(item => item.id === sessionId && item.conversationId === owner);
     if (sessionId && (!session || state.terminatingTerminalSessions[sessionId])) return;
-    view.fit.fit();
+    fitTerminalPreservingSelection(view.term, view.fit);
     if (session?.status === "running") resizeSession(session, view);
   };
 

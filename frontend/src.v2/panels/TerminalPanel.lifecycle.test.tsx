@@ -96,7 +96,17 @@ vi.mock("@xterm/xterm", () => ({ Terminal: class {
   getSelectionPosition() { return this.selection; }
   getSelection() { return this.selectionText; }
   hasSelection() { return this.selectionText.length > 0; }
-  select = mocks.selectText;
+  select(column: number, row: number, length: number) {
+    mocks.selectText(column, row, length);
+    const endOffset = column + length - 1;
+    const end = { x: endOffset % this.cols + 1, y: row + Math.floor(endOffset / this.cols) };
+    this.selection = { start: { x: column, y: row }, end };
+    const lines = this.content.split(/\r?\n/);
+    this.selectionText = Array.from({ length: end.y - row + 1 }, (_, index) => {
+      const selectedRow = row + index;
+      return (lines[selectedRow] ?? "").padEnd(this.cols, " ").slice(index === 0 ? column : 0, selectedRow === end.y ? end.x : this.cols).trimEnd();
+    }).join("\n");
+  }
   scrollToLine = mocks.scrollToLine;
   scrollToBottom = mocks.scrollToBottom;
 } }));
@@ -105,6 +115,9 @@ vi.mock("@xterm/addon-fit", () => ({ FitAddon: class {
   activate(term: typeof mocks.instances[number]) { this.term = term; }
   fit() {
     if (!mocks.fitGrid || !this.term) return;
+    // xterm 6 clears its selection on a vertical grid resize (SelectionService
+    // subscribes to bufferService.onResize). Model that real behavior here.
+    if (this.term.rows !== mocks.fitGrid.rows) this.term.clearSelection();
     this.term.cols = mocks.fitGrid.cols;
     this.term.rows = mocks.fitGrid.rows;
     mocks.fits.push({ ...mocks.fitGrid, sessionId: this.term.host?.dataset.terminalSession });
@@ -239,7 +252,7 @@ describe("terminal lifecycle", () => {
       expect([first.cols, first.rows, second.cols, second.rows]).toEqual([80, 24, 80, 24]);
       const output = first.content;
       first.selection = { start: { x: 1, y: 0 }, end: { x: 5, y: 0 } };
-      first.selectionText = "kept selection";
+      first.selectionText = first.content.slice(1, 5);
       mocks.resize.mockClear();
       mocks.fitGrid = { cols: 100, rows: 36 };
       geometry.resize();
@@ -256,7 +269,7 @@ describe("terminal lifecycle", () => {
       expect(mocks.resize.mock.calls).toEqual([["term-a", 100, 36, "conv-a"]]);
       expect(mocks.instances).toHaveLength(2);
       expect(first.content).toBe(output);
-      expect(first.selectionText).toBe("kept selection");
+      expect(first.selectionText).toBe(output.slice(1, 5));
       expect(first.selection).toEqual({ start: { x: 1, y: 0 }, end: { x: 5, y: 0 } });
       expect(mocks.instances.every(instance => !instance.disposed)).toBe(true);
       expect(mocks.spawn).not.toHaveBeenCalled();
@@ -272,7 +285,8 @@ describe("terminal lifecycle", () => {
       const term = await terminalFor("term-a");
       await flushFitFrames();
       const output = term.content;
-      term.selectionText = "kept hidden selection";
+      term.selection = { start: { x: 0, y: 0 }, end: { x: 6, y: 0 } };
+      term.selectionText = output.slice(0, 6);
       mocks.resize.mockClear(); mocks.fits = [];
       view.rerender(<TerminalPanel visible={false} />);
       mocks.fitGrid = { cols: 100, rows: 40 };
@@ -297,7 +311,7 @@ describe("terminal lifecycle", () => {
       await flushFitFrames();
       expect(mocks.resize.mock.calls).toEqual([["term-a", 70, 31, "conv-a"]]);
       expect(term.options.fontFamily).toContain("Fixture Resize Mono");
-      expect(term.content).toBe(output); expect(term.selectionText).toBe("kept hidden selection");
+      expect(term.content).toBe(output); expect(term.selectionText).toBe(output.slice(0, 6));
       expect(mocks.instances).toHaveLength(1); expect(term.disposed).toBe(false);
     } finally {
       view.unmount(); geometry.restore();
