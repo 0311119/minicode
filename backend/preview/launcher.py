@@ -74,6 +74,7 @@ class PreviewLaunchProcess:
     ready_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _exit_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _stop_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    _url_changed_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
     @property
     def effective_url(self) -> str:
@@ -399,6 +400,7 @@ async def _monitor_process(
 
         match = OUTPUT_URL_RE.search(line)
         if match:
+            previous_url = launched.effective_url
             url = match.group(0).rstrip(".,;)]}").replace("0.0.0.0", "localhost")
             try:
                 parsed = urlparse(url)
@@ -410,6 +412,8 @@ async def _monitor_process(
             if launched.config.source != "static-html":
                 launched.detected_url = url
             launched.detected_port = detected_port
+            if launched.effective_url != previous_url:
+                launched._url_changed_event.set()
             ready_fired = True
             await mark_preview_ready(launched, broadcast)
 
@@ -487,7 +491,7 @@ async def _monitor_process(
     elif registered is not None and registered is not launched:
         return
 
-    if broadcast and not was_stopping:
+    if broadcast and (launched.cleanup_pending or not was_stopping):
         if launched.cleanup_pending:
             await broadcast({
                 "type": "preview.server.unhealthy",

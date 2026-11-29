@@ -78,6 +78,7 @@ const PreviewServicesMenu = ({ scope, connected, trigger, onClose, onAnchorUnava
   const [loading, setLoading] = useState(Boolean(scope.conversation_id && scope.workspace_root && connected));
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
+  const actionRevisionRef = useRef(0);
   const [selectedName, setSelectedName] = useState("");
   const [stoppedLogs, setStoppedLogs] = useState<Record<string, PreviewLaunchProcessInfo>>({});
   const [position, setPosition] = useState({ left: 12, top: 12, maxHeight: Math.max(0, window.innerHeight - 24) });
@@ -194,6 +195,7 @@ const PreviewServicesMenu = ({ scope, connected, trigger, onClose, onAnchorUnava
   const logLines = logProcess?.output_tail?.length ? logProcess.output_tail : (logProcess?.stderr_tail || []).map((line) => ({ stream: "stderr" as const, line }));
   const rememberStopped = (stopped: PreviewLaunchProcessInfo[] = []) => setStoppedLogs((previous) => ({ ...previous, ...Object.fromEntries(stopped.map((process) => [process.name, process])) }));
   const act = async (action: "start" | "stop" | "restart" | "verify", name: string, process?: PreviewLaunchProcessInfo) => {
+    const revision = ++actionRevisionRef.current;
     captureFocusBeforeDisable();
     setBusy(`${action}:${name}`); setError(""); setSelectedName(name);
     try {
@@ -206,9 +208,9 @@ const PreviewServicesMenu = ({ scope, connected, trigger, onClose, onAnchorUnava
           : { type: action === "stop" ? "preview.launch.stop" : "preview.launch.start", ...scope, name });
         if (action === "stop") rememberStopped(result.data?.stopped);
       }
-      if (previewServiceScopeIsCurrent(scope) && action !== "verify") await reload();
-    } catch (failure) { if (previewServiceScopeIsCurrent(scope)) setError(failure instanceof Error ? failure.message : String(failure)); }
-    finally { setBusy(""); }
+      if (revision === actionRevisionRef.current && previewServiceScopeIsCurrent(scope) && action !== "verify") await reload();
+    } catch (failure) { if (revision === actionRevisionRef.current && previewServiceScopeIsCurrent(scope)) setError(failure instanceof Error ? failure.message : String(failure)); }
+    finally { if (revision === actionRevisionRef.current) setBusy(""); }
   };
   const editConfiguration = async () => {
     setBusy("config"); setError("");
@@ -251,7 +253,7 @@ const PreviewServicesMenu = ({ scope, connected, trigger, onClose, onAnchorUnava
         {(process?.last_error || process?.cleanup_pending) && <p className="mc-preview-services-error">{process.last_error || tr("旧进程的退出尚未确认，请重试停止后再启动。")}</p>}
         <div className="mc-preview-service-actions">
           {!active && config && <button type="button" disabled={!connected || loading || Boolean(busy)} onClick={() => void act("start", name)}><Play size={13} />{busy === `start:${name}` ? tr("正在启动…") : tr("启动")}</button>}
-          {active && <button type="button" disabled={!connected || loading || Boolean(busy)} onClick={() => void act("stop", name, process)}><Square size={13} />{busy === `stop:${name}` ? tr("正在停止…") : tr("停止")}</button>}
+          {active && <button type="button" disabled={!connected || loading || Boolean(busy && busy !== `start:${name}`)} onClick={() => void act("stop", name, process)}><Square size={13} />{busy === `stop:${name}` ? tr("正在停止…") : tr("停止")}</button>}
           {active && config && <button type="button" disabled={!connected || loading || Boolean(busy)} onClick={() => void act("restart", name, process)}><RotateCcw size={13} />{busy === `restart:${name}` ? tr("正在重启…") : tr("重启")}</button>}
           {active && process?.url && <button type="button" disabled={!connected || loading || Boolean(busy)} onClick={() => void act("verify", name, process)}><ShieldCheck size={13} />{busy === `verify:${name}` ? tr("检测中…") : tr("检测 HTTP")}</button>}
         </div>
