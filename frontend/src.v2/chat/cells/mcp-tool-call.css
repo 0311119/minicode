@@ -42,7 +42,7 @@ button.mc-mcp-call-summary { cursor: pointer; }
 .mc-mcp-call-icon { display: contents; color: var(--text-muted); }
 .mc-mcp-call-icon-crossfade { display: inline-grid; flex-shrink: 0; place-items: center; vertical-align: middle; }
 .mc-mcp-call-original, .mc-mcp-call-sprite { display: inline-flex; grid-column-start: 1; grid-row-start: 1; }
-.mc-mcp-call-original { opacity: 1; transition: opacity 150ms ease-out; }
+.mc-mcp-call-original { opacity: 1; transition: opacity var(--duration-fast) var(--easing-standard-out); }
 .mc-mcp-call-original[data-hidden="true"] { opacity: 0; }
 .mc-mcp-call-sprite { pointer-events: none; }
 .mc-mcp-call-details { min-width: 0; overflow: hidden; padding: 0; }

@@ -24,7 +24,7 @@
 .mc-file-tree-section > span:first-of-type { flex:1; min-width:0; overflow:hidden; white-space:nowrap; }
 .mc-file-tree-section-status { flex-shrink:0; margin-left:auto; padding-right:4px; color:var(--text-muted); font-size:calc(12px * var(--app-text-scale)); line-height:16px; white-space:nowrap; }
 .mc-file-tree-section > svg { transition:transform var(--transition-fast); }
-.mc-file-tree-guides { position:absolute; inset:0; pointer-events:none; opacity:0; transition:opacity 150ms ease; }
+.mc-file-tree-guides { position:absolute; inset:0; pointer-events:none; opacity:0; transition:opacity var(--transition-fast); }
 .mc-file-tree-scroll:hover .mc-file-tree-guides { opacity:.75; }
 .mc-file-tree-guide { position:absolute; top:0; bottom:0; width:1px; background:color-mix(in oklab,var(--text-muted) 25%,transparent); }
 .mc-file-tree-label { flex:1; min-width:0; overflow:hidden; white-space:pre; font-family:var(--font-ui); font-size:inherit; line-height:20px; mask-image:linear-gradient(to right,#000 calc(100% - 12px),transparent); }

@@ -307,8 +307,11 @@
 
   /* ── Easing ────────────────────────────────────────── */
   --easing-standard: ease;
+  --easing-standard-out: ease-out;
   --ease-out: cubic-bezier(0, 0, .2, 1);
   --easing-in-out: cubic-bezier(.4, 0, .2, 1);
+  --easing-control-enter: cubic-bezier(.16, 1, .3, 1);
+  --easing-thread-navigation: linear(0, .398 10%, .682 20%, .843 30%, .925 40%, .972 50%, 1.004 60%, 1.008 70%, 1.003 80%, 1);
   --easing-enter-snappy: cubic-bezier(.23, 1, .32, 1);
   --easing-enter: cubic-bezier(0.19, 1, 0.22, 1);
   --easing-effort-particle-burst: cubic-bezier(.25, 1, .5, 1);
@@ -321,9 +324,12 @@
      Used by animations.css utility classes. The --transition-*
      shorthands below compose these with easing + property. ──── */
   --duration-micro: 100ms;
+  --duration-control: 120ms;
   --duration-scroll-to-bottom: 120ms;
   --duration-fast:  150ms;
+  --duration-thread-navigation: 160ms;
   --duration-base:  200ms;
+  --duration-discard-dialog: 250ms;
   --duration-slow:  300ms;
   /* Native model picker view travel, max fill reveal and particle burst. */
   --duration-model-picker-view: 320ms;

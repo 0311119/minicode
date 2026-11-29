@@ -302,7 +302,10 @@ describe("actual Markdown rendering surface contracts", () => {
       expect(getComputedStyle(summary).fontWeight).toBe("500");
       expect(getComputedStyle(chevron).width).toBe("14px");
       expect(getComputedStyle(chevron).height).toBe("14px");
-      expect(getComputedStyle(chevron).transition).toBe("transform 150ms cubic-bezier(.4, 0, .2, 1)");
+      // JSDOM leaves custom properties unresolved in transition shorthands.
+      const transition = getComputedStyle(chevron).transition.replace(/var\((--[\w-]+)\)/g,
+        (_match, token: string) => getComputedStyle(document.documentElement).getPropertyValue(token).trim());
+      expect(transition.replace(/,\s*/g, ",")).toBe("transform 150ms cubic-bezier(.4,0,.2,1)");
       const content = details.querySelector(".md-details-content")!;
       expect(getComputedStyle(content).paddingTop).toBe("8px");
       expect(content.querySelector("strong")?.textContent).toBe("Expanded content");

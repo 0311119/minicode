@@ -5,7 +5,7 @@
   left: 16px;
   width: 36px;
   transform: translateY(-50%);
-  animation: thread-navigation-appear 150ms ease-out;
+  animation: thread-navigation-appear var(--duration-fast) var(--easing-standard-out);
 }
 
 .thread-navigation-rail[data-reduced-motion] { animation: none; }
@@ -73,7 +73,7 @@
   background: currentColor;
   transform: scaleX(calc(.2308 + .7692 * var(--marker-progress)));
   transform-origin: left;
-  transition: transform 160ms linear(0, .398 10%, .682 20%, .843 30%, .925 40%, .972 50%, 1.004 60%, 1.008 70%, 1.003 80%, 1);
+  transition: transform var(--duration-thread-navigation) var(--easing-thread-navigation);
 }
 
 .thread-navigation-marker[data-bookmarked] { --marker-opacity: 1; }
@@ -86,7 +86,7 @@
   border-radius: 50%;
   background: currentColor;
   transform: translateX(calc(26px * (.2308 + .7692 * var(--marker-progress))));
-  transition: transform 160ms linear(0, .398 10%, .682 20%, .843 30%, .925 40%, .972 50%, 1.004 60%, 1.008 70%, 1.003 80%, 1);
+  transition: transform var(--duration-thread-navigation) var(--easing-thread-navigation);
 }
 
 .thread-navigation-button[aria-current="true"] .thread-navigation-marker {

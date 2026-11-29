@@ -404,7 +404,7 @@ html[data-theme="light"] .user-cell-attachment-image-failed {
   background: var(--workbench-tool);
   color: var(--text-primary);
   font: 500 calc(13px * var(--app-text-scale)) / 1.428571 var(--font-ui);
-  transition: color 150ms, background-color 150ms, border-color 150ms;
+  transition: color var(--duration-fast), background-color var(--duration-fast), border-color var(--duration-fast);
 }
 
 button.user-cell-attachment-chip {

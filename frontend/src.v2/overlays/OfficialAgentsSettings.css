@@ -19,7 +19,7 @@
 .official-agent-identity { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: var(--text-xs); }
 .official-agent-status { flex-shrink: 0; color: var(--text-secondary); font-weight: var(--fw-regular); margin-left: auto; }
 .official-agent-selected-model { max-width: 32%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-weight: var(--fw-regular); }
-.official-agent-chevron { flex-shrink: 0; color: var(--text-tertiary, var(--text-secondary)); transition: transform 120ms ease; }
+.official-agent-chevron { flex-shrink: 0; color: var(--text-tertiary, var(--text-secondary)); transition: transform var(--duration-control) var(--easing-standard); }
 .official-agent-disclosure[aria-expanded="true"] .official-agent-chevron { transform: rotate(180deg); }
 .official-agent-details[hidden] { display: none; }
 .official-agent-details { padding: 0 0 20px 24px; }

@@ -902,7 +902,7 @@
 }
 
 .mc-image-discard-backdrop[data-reduced-motion="false"] {
-  transition: opacity 250ms;
+  transition: opacity var(--duration-discard-dialog);
 }
 
 @starting-style {

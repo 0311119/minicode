@@ -2,7 +2,7 @@
 .mc-process-disclosure[data-source-icon="Hc2f"] {
   flex-shrink: 0;
   transform-origin: center;
-  transition: transform 300ms cubic-bezier(.4, 0, .2, 1);
+  transition: transform var(--duration-slow) var(--easing-in-out);
 }
 
 .mc-process-disclosure[data-source-icon="Hc2f"][data-expanded="true"] {
