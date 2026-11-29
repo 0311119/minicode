@@ -87,27 +87,38 @@ export async function collectWorkspaceProblems(monaco: typeof Monaco, workspaceR
 export function useWorkspaceProblems(workspaceRoot: string, visible: boolean) {
   const projectIndex = useWorkspaceModelIndex(workspaceRoot)
   const monacoRef = useRef<typeof Monaco | null>(null)
+  const initializationPhase = useRef<'idle' | 'loading' | 'ready' | 'error'>('idle')
+  const [initializationEpoch, setInitializationEpoch] = useState(0)
   const [monacoEpoch, setMonacoEpoch] = useState(0)
   const [scanEpoch, setScanEpoch] = useState(0)
   const [snapshot, setSnapshot] = useState<{ workspaceRoot: string; state: WorkspaceProblemsState }>({ workspaceRoot, state: { phase: 'idle', items: [], issues: [] } })
   const state = workspaceRootsEqual(snapshot.workspaceRoot, workspaceRoot) ? snapshot.state : { phase: visible && workspaceRoot ? 'loading' as const : 'idle' as const, items: [], issues: [] }
   const setState = (next: WorkspaceProblemsState) => setSnapshot({ workspaceRoot, state: next })
   useEffect(() => {
+    monacoRef.current = null
+    initializationPhase.current = 'idle'
     if (!visible || !workspaceRoot) return
     let cancelled = false
+    initializationPhase.current = 'loading'
     setState({ phase: 'loading', items: [], issues: [] })
     const initialize = async () => {
       configureMiniCodeMonacoWorkers()
       const [monaco] = await Promise.all([import('./monacoRuntime'), loadMiniCodeLanguageServices(),
         import('monaco-editor/languages/definitions/typescript/register.js'), import('monaco-editor/languages/definitions/javascript/register.js')])
-      if (cancelled) return
+      if (cancelled || !workspaceRootsEqual(useAppStore.getState().workingDirectory, workspaceRoot)) return
       monacoRef.current = monaco
       projectIndex.initialize(monaco)
+      initializationPhase.current = 'ready'
       setMonacoEpoch((value) => value + 1)
     }
-    void initialize().catch((error: unknown) => { if (!cancelled) setState({ phase: 'error', items: [], issues: [{ path: workspaceRoot, message: error instanceof Error ? error.message : String(error) }] }) })
-    return () => { cancelled = true }
-  }, [workspaceRoot, visible, projectIndex.initialize])
+    void initialize().catch((error: unknown) => {
+      if (cancelled || !workspaceRootsEqual(useAppStore.getState().workingDirectory, workspaceRoot)) return
+      monacoRef.current = null
+      initializationPhase.current = 'error'
+      setState({ phase: 'error', items: [], issues: [{ path: workspaceRoot, message: error instanceof Error ? error.message : String(error) }] })
+    })
+    return () => { cancelled = true; monacoRef.current = null; initializationPhase.current = 'idle' }
+  }, [workspaceRoot, visible, projectIndex.initialize, initializationEpoch])
 
   useEffect(() => {
     const monaco = monacoRef.current
@@ -125,7 +136,7 @@ export function useWorkspaceProblems(workspaceRoot: string, visible: boolean) {
         void collectWorkspaceProblems(monaco, workspaceRoot, projectIndex.sourceFiles()).then((items) => {
           if (!disposed && request === revision && workspaceRootsEqual(useAppStore.getState().workingDirectory, workspaceRoot)) setState({ phase: projectIndex.status.phase === 'partial' ? 'partial' : 'ready', items, issues: projectIndex.status.issues })
         }).catch((error: unknown) => {
-          if (!disposed && request === revision) setState({ phase: 'error', items: [], issues: [{ path: workspaceRoot, message: error instanceof Error ? error.message : String(error) }] })
+          if (!disposed && request === revision && workspaceRootsEqual(useAppStore.getState().workingDirectory, workspaceRoot)) setState({ phase: 'error', items: [], issues: [{ path: workspaceRoot, message: error instanceof Error ? error.message : String(error) }] })
         })
       }, 180)
     }
@@ -190,6 +201,16 @@ export function useWorkspaceProblems(workspaceRoot: string, visible: boolean) {
     }
     setScanEpoch((value) => value + 1)
   }, [workspaceRoot])
-  const refresh = useCallback(() => { projectIndex.refresh(); setScanEpoch((value) => value + 1) }, [projectIndex.refresh])
+  const refresh = useCallback(() => {
+    if (!visible || !workspaceRoot || !workspaceRootsEqual(useAppStore.getState().workingDirectory, workspaceRoot) || initializationPhase.current === 'loading') return
+    if (initializationPhase.current !== 'ready') {
+      initializationPhase.current = 'loading'
+      setSnapshot({ workspaceRoot, state: { phase: 'loading', items: [], issues: [] } })
+      setInitializationEpoch((value) => value + 1)
+      return
+    }
+    projectIndex.refresh()
+    setScanEpoch((value) => value + 1)
+  }, [workspaceRoot, visible, projectIndex.refresh])
   return { state, navigate, quickFixes, applyFix, refresh }
 }
