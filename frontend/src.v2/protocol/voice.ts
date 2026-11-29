@@ -1,5 +1,6 @@
 import { apiBase, runtimeToken, errorMessageFromResponseText, fetchWithTimeout } from "./api";
 import { dictationHost } from "../desktop/dictation-runtime";
+import { saveBlobFile } from "../lib/save-blob";
 
 async function voiceRequest(path: string, options: RequestInit = {}, timed = true): Promise<Response> {
   const native = dictationHost();
@@ -54,17 +55,53 @@ export async function deleteDictationRecording(id: string): Promise<void> {
   await voiceResponse(await voiceRequest("/api/voice/recordings/" + encodeURIComponent(id), { method: "DELETE" }));
 }
 
-export async function fetchDictationRecordingAudio(id: string, signal?: AbortSignal): Promise<Blob> {
+async function dictationRecordingAudioResponse(id: string, signal?: AbortSignal): Promise<Response> {
   const response = await voiceRequest("/api/voice/recordings/" + encodeURIComponent(id) + "/audio", { signal });
   if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
-  return response.blob();
+  return response;
+}
+
+export async function fetchDictationRecordingAudio(id: string, signal?: AbortSignal): Promise<Blob> {
+  return (await dictationRecordingAudioResponse(id, signal)).blob();
+}
+
+const validRecordingFilename = (value: string) => value && value !== "." && value !== ".." && !/[<>:"/\\|?*\u0000-\u001f]/.test(value);
+function recordingResponseFilename(disposition: string): string | undefined {
+  const encoded = disposition.match(/(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]*)/i);
+  if (encoded) {
+    try { const filename = decodeURIComponent(encoded[1].trim()); if (validRecordingFilename(filename)) return filename; } catch { /* Fall back to the ordinary filename or audio format. */ }
+  }
+  const plain = disposition.match(/(?:^|;)\s*filename\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^;]*))/i);
+  const filename = (plain?.[1]?.replace(/\\(.)/g, "$1") ?? plain?.[2] ?? "").trim();
+  return validRecordingFilename(filename) ? filename : undefined;
+}
+
+// Match routes_voice._audio_extension_for_mime when its filename header is absent.
+const recordingMimeExtensions: Record<string, string> = {
+  "audio/aac": "aac", "audio/flac": "flac", "audio/x-flac": "flac",
+  "audio/m4a": "m4a", "audio/x-m4a": "m4a", "audio/mp3": "mp3", "audio/mpeg": "mp3",
+  "audio/mp4": "mp4", "video/mp4": "mp4", "audio/ogg": "ogg", "application/ogg": "ogg",
+  "audio/vnd.wave": "wav", "audio/wav": "wav", "audio/wave": "wav", "audio/x-wav": "wav",
+  "audio/webm": "webm", "video/webm": "webm",
+};
+async function recordingAudioExtension(audio: Blob, recordedMime: string): Promise<string> {
+  const mime = (audio.type || recordedMime).split(";", 1)[0].trim().toLowerCase();
+  if (recordingMimeExtensions[mime]) return recordingMimeExtensions[mime];
+  const header = String.fromCharCode(...new Uint8Array(await audio.slice(0, 12).arrayBuffer()));
+  if (header.length >= 12 && header.startsWith("RIFF") && header.slice(8, 12) === "WAVE") return "wav";
+  if (header.startsWith("\x1a\x45\xdf\xa3")) return "webm";
+  if (header.length >= 8 && header.slice(4, 8) === "ftyp") return "mp4";
+  if (header.startsWith("OggS")) return "ogg";
+  if (header.startsWith("fLaC")) return "flac";
+  return "bin";
 }
 
 export async function downloadDictationRecording(recording: DictationRecording): Promise<void> {
-  const url = URL.createObjectURL(await fetchDictationRecordingAudio(recording.id));
-  const link = document.createElement("a"); link.href = url;
-  link.download = "dictation-" + recording.id + (recording.mime_type.includes("mp4") ? ".mp4" : ".webm");
-  link.click(); URL.revokeObjectURL(url);
+  const response = await dictationRecordingAudioResponse(recording.id);
+  const audio = await response.blob();
+  const filename = recordingResponseFilename(response.headers.get("content-disposition") ?? "")
+    ?? "dictation-" + recording.id.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_") + "." + await recordingAudioExtension(audio, recording.mime_type);
+  await saveBlobFile(audio, filename);
 }
 
 export async function fetchVoiceService(provider: string, model: string, signal?: AbortSignal): Promise<VoiceServiceStatus> {
