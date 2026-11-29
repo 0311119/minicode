@@ -33,7 +33,7 @@ export interface PreparedVisualizationMarkdown {
 }
 
 /** Map native lexical text back to its input, including stripped list prefixes. */
-function sourceOffsets(source: string, target: string): number[] {
+export function sourceOffsets(source: string, target: string): number[] {
   const offsets = new Array<number>(target.length + 1);
   let sourceOffset = 0;
   let targetOffset = 0;

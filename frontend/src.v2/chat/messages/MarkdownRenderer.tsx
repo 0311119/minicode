@@ -6,10 +6,11 @@ import { decodeString } from "micromark-util-decode-string";
 import { factorySpace } from "micromark-factory-space";
 import type { Code, Construct, Event, Point, State, TokenizeContext } from "micromark-util-types";
 import type {} from "micromark-extension-math";
-import type {} from "remark-parse";
+import remarkParse from "remark-parse";
+import remarkRehype from "remark-rehype";
 import type { Root as MarkdownRoot } from "mdast";
 import type { ElementContent as MarkdownHtmlContent } from "hast";
-import type { Processor } from "unified";
+import { unified, type Processor } from "unified";
 import { Lexer, Marked, Tokenizer as MarkedTokenizer, marked, type Links, type Token as MarkedToken, type Tokens } from "marked";
 import { formatHex, formatRgb } from "culori";
 import { StreamingMarkdownPartition, type MarkdownPart } from "./streamingMarkdown";
@@ -18,6 +19,7 @@ import {
   OrdinaryVisualizationScope,
   prepareOrdinaryVisualizationMarkdown,
   remarkOrdinaryVisualizations,
+  sourceOffsets,
   type OrdinaryVisualizationRenderer,
   type PreparedVisualizationMarkdown,
 } from "../visualizations/ordinary-visualization-markdown";
@@ -3783,19 +3785,64 @@ export function findStableSplitPoint(content: string): number {
   return bestSplit > 100 ? bestSplit : 0;
 }
 
+interface MarkdownDocument {
+  source: string;
+  references: PreparedVisualizationMarkdown["references"];
+  parts: Map<number, MarkdownHtmlNode>;
+  footer: MarkdownHtmlNode;
+}
+
+/** Parse shared definitions once, then keep the existing keyed block owners. */
+function prepareMarkdownDocument(content: string, parts: MarkdownPart[], plugins: MarkdownRemarkPlugins, scopeId: string,
+  visualizations: boolean, isStreaming: boolean): MarkdownDocument {
+  const prepare = (source: string) => prepareOrdinaryVisualizationMarkdown(normalizeMarkdownSource(source), {
+    original: source, enabled: visualizations, isStreaming, partStart: 0,
+  });
+  const visualization = prepare(content);
+  const documentPlugins: MarkdownRemarkPlugins = visualization.references.size
+    ? [...plugins, [remarkOrdinaryVisualizations, visualization.references]] : plugins;
+  // This is ReactMarkdown's processor chain, including its raw-HTML policy.
+  const processor = unified().use(remarkParse).use(documentPlugins)
+    .use(remarkRehype, { allowDangerousHtml: true })
+    .use([...rehypePlugins, [scopeMarkdownFootnotes, { scopeId }]] as MarkdownRehypePlugins);
+  const tree = processor.runSync(processor.parse(visualization.content), visualization.content) as MarkdownHtmlNode;
+  const roots = new Map<number, MarkdownHtmlNode>(parts.map(part => [part.start, { type: "root", children: [] }]));
+  const originalOffsets = content === visualization.content ? undefined : sourceOffsets(content, visualization.content);
+  const footer: MarkdownHtmlNode = { type: "root", children: [] };
+  let current = parts[0]?.start;
+  for (const child of tree.children ?? []) {
+    // Footnotes are emitted once after the full document. They must not be
+    // duplicated per piece or swallowed by a standalone code-fence fast path.
+    if (child.tagName === "section" && child.properties?.dataFootnotes) {
+      footer.children!.push(child);
+      continue;
+    }
+    const transformedOffset = child.position?.start.offset;
+    if (transformedOffset !== undefined) {
+      const offset = originalOffsets?.[transformedOffset] ?? transformedOffset;
+      for (const part of parts) if (part.start <= offset) current = part.start;
+    }
+    if (current !== undefined) roots.get(current)?.children!.push(child);
+  }
+  return { source: visualization.content, references: visualization.references, parts: roots, footer };
+}
+
 /** Memoized renderer for the stable (completed) portion of streaming content. */
-const StableMarkdown = memo(({ content, components, plugins, visualizationReferences }: {
+const StableMarkdown = memo(({ content, components, plugins, visualizationReferences, parsedTree }: {
   content: string; components: MarkdownComponents; plugins: MarkdownRemarkPlugins;
   visualizationReferences?: PreparedVisualizationMarkdown["references"];
+  parsedTree?: MarkdownHtmlNode;
 }) => {
   const resources = useContext(MarkdownResourceContext);
   const { scopeId } = useContext(MarkdownRenderContext)!;
   const scopedRehypePlugins = useMemo<MarkdownRehypePlugins>(() => [...rehypePlugins, [scopeMarkdownFootnotes, { scopeId }]], [scopeId]);
+  const renderedRehypePlugins = useMemo<MarkdownRehypePlugins>(() => parsedTree
+    ? [() => () => parsedTree] : scopedRehypePlugins, [parsedTree, scopedRehypePlugins]);
   const urlTransform = useCallback((url: string, key: string) => key === "src" && visualizationReferences?.has(url)
     ? url : markdownUrlTransform(url, key, resources), [resources, visualizationReferences]);
   return (
-    <ReactMarkdown remarkPlugins={plugins} rehypePlugins={scopedRehypePlugins} components={components} urlTransform={urlTransform}>
-      {content}
+    <ReactMarkdown remarkPlugins={parsedTree ? undefined : plugins} rehypePlugins={renderedRehypePlugins} components={components} urlTransform={urlTransform}>
+      {parsedTree ? "" : content}
     </ReactMarkdown>
   );
 });
@@ -3804,9 +3851,10 @@ StableMarkdown.displayName = "StableMarkdown";
 export const MarkdownRenderer = memo(StreamingMarkdownView);
 
 const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, streamingTail = false,
-  renderInlineVisualizations, allowVisualizationInteractions = false, allowWideBlocks = false, direction = "auto" }: {
+  renderInlineVisualizations, allowVisualizationInteractions = false, allowWideBlocks = false, direction = "auto", document }: {
   part: MarkdownPart; scopeId: string; resolved: ResolvedTheme; plugins: MarkdownRemarkPlugins; openFence?: number; streamingTail?: boolean;
   renderInlineVisualizations?: OrdinaryVisualizationRenderer; allowVisualizationInteractions?: boolean; allowWideBlocks?: boolean; direction?: "auto" | "ltr" | "rtl";
+  document?: MarkdownDocument;
 }) => {
   const resources = useContext(MarkdownResourceContext);
   const headingId = useMemo(() => createMarkdownHeadingIdAssigner(`${scopeId}-p${part.start}`), [scopeId, part.start]);
@@ -3824,11 +3872,11 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
     const text = newline < 0 ? "" : part.content.slice(newline + 1).replace(/\n$/, "");
     return { text, language };
   }, [part, openFence]);
-  const visualization = useMemo(() => prepareOrdinaryVisualizationMarkdown(
+  const visualization = useMemo(() => document ? { content: document.source, references: document.references } : prepareOrdinaryVisualizationMarkdown(
     fence ? part.content : normalizeMarkdownSource(part.content), {
       original: part.content, enabled: Boolean(renderInlineVisualizations) && !fence,
       isStreaming: streamingTail, partStart: part.start,
-    }), [part.content, part.start, fence, renderInlineVisualizations, streamingTail]);
+    }), [part.content, part.start, fence, renderInlineVisualizations, streamingTail, document]);
   const renderContext = useMemo(() => ({ resolvedTheme: resolved, scopeId, headingId, streamingTail,
     source: visualization.content, allowWideBlocks, direction }), [resolved, scopeId, headingId, streamingTail, visualization.content, allowWideBlocks, direction]);
   const piecePlugins = useMemo<MarkdownRemarkPlugins>(() => visualization.references.size
@@ -3844,7 +3892,7 @@ const MarkdownPiece = memo(({ part, scopeId, resolved, plugins, openFence = -1, 
       owner={{ displayThreadId: resources.conversationId, turnId: resources.turnId, sourceThreadId: resources.sourceThreadId }}
       isStreaming={streamingTail} allowInteractions={allowVisualizationInteractions}>
       <StableMarkdown content={visualization.content} components={markdownComponents} plugins={piecePlugins}
-        visualizationReferences={visualization.references} />
+        visualizationReferences={visualization.references} parsedTree={part.start === -1 ? document?.footer : document?.parts.get(part.start)} />
     </OrdinaryVisualizationScope>
   </MarkdownRenderContext.Provider>;
 });
@@ -3863,7 +3911,8 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
   // Large semantic blocks remain whole; defer their parsing so input and
   // process updates can paint first. Settlement always consumes exact text.
   const deferredTail = useDeferredValue(view.tail);
-  const tail = isStreaming && view.tail.content.length > 8192 ? deferredTail : view.tail;
+  const tail = isStreaming && view.tail.content.length > 8192 && deferredTail.start === view.tail.start ? deferredTail : view.tail;
+  const partitionTail = view.wholeDocument && "partitionTail" in view ? view.partitionTail : tail;
   const pathsKey = JSON.stringify(knownFilePaths);
   const resources = useMemo(() => ({ workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel, allowPlayableMedia,
     knownFilePaths: pathsKey ? JSON.parse(pathsKey) : undefined }), [workspaceRoot, documentDirectory, conversationId, turnId, sourceThreadId, fileOwner, openFileLinksInSidePanel, allowPlayableMedia, pathsKey]);
@@ -3878,18 +3927,25 @@ function StreamingMarkdownView({ content, isStreaming, citations, workspaceRoot,
       : [...baseRemarkPlugins, fileRefs];
     return serializedParagraphs ? [...resolvedPlugins, remarkSerializedParagraphBlankLines as MarkdownRemarkPlugins[number]] : resolvedPlugins;
   }, [baseRemarkPlugins, boundCitationIndexes, resources, serializedParagraphs]);
+  const document = useMemo(() => view.wholeDocument && !initiallySettled.current
+    ? prepareMarkdownDocument(tail.content, [...view.parts, partitionTail].filter(part => part.content.trim()), plugins,
+      scopeId, Boolean(renderInlineVisualizations), Boolean(isStreaming)) : undefined,
+  [view.wholeDocument, tail.content, view.parts, view.parts.length, partitionTail, plugins, scopeId, renderInlineVisualizations, isStreaming]);
+  const footer = useMemo<MarkdownPart>(() => ({ start: -1, content: "" }), []);
   // Completed blocks and the mutable tail share one keyed child list. Moving
   // a finished block under another component remounted its measured DOM.
-  const committed = useMemo(() => view.wholeDocument ? [] : view.parts.map(part =>
+  const committed = useMemo(() => view.parts.map(part =>
     <MarkdownPiece key={part.start} part={part} scopeId={scopeId} resolved={resolved} plugins={plugins}
-      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} />),
-  [view.wholeDocument, view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks, direction]);
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} document={document} />),
+  [view.parts, view.parts.length, scopeId, resolved, plugins, renderInlineVisualizations, allowVisualizationInteractions, allowWideBlocks, direction, document]);
   const galleryOwnerKey = resources.conversationId ?? resources.sourceThreadId ?? "";
   return <MarkdownResourceContext.Provider value={resources}><MarkdownImageGalleryProvider ownerKey={galleryOwnerKey}><div key={galleryOwnerKey} id={scopeId} dir={direction} className="md-body"
     data-serialized-paragraphs={serializedParagraphs ? "true" : undefined}>
-    {[...committed, tail.content.trim() && <MarkdownPiece key={tail.start} part={tail} openFence={isStreaming ? view.openFence : -1}
+    {[...committed, partitionTail.content.trim() && <MarkdownPiece key={partitionTail.start} part={partitionTail} openFence={isStreaming ? view.openFence : -1}
       streamingTail={Boolean(isStreaming)} scopeId={scopeId} resolved={resolved} plugins={plugins}
-      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} />]}
+      renderInlineVisualizations={renderInlineVisualizations} allowVisualizationInteractions={allowVisualizationInteractions} allowWideBlocks={allowWideBlocks} direction={direction} document={document} />,
+    Boolean(document?.footer.children?.length) && <MarkdownPiece key="document-footer" part={footer} scopeId={scopeId} resolved={resolved}
+      plugins={plugins} allowWideBlocks={allowWideBlocks} direction={direction} document={document} />]}
   </div></MarkdownImageGalleryProvider></MarkdownResourceContext.Provider>;
 }
 

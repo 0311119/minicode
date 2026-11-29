@@ -23,7 +23,7 @@ export class StreamingMarkdownPartition {
     this.list = false;
   }
 
-  push(content: string): { parts: MarkdownPart[]; tail: MarkdownPart; openFence: number; wholeDocument: boolean } {
+  push(content: string): { parts: MarkdownPart[]; tail: MarkdownPart; partitionTail: MarkdownPart; openFence: number; wholeDocument: boolean } {
     if (!content.startsWith(this.source)) {
       this.parts = [];
       this.cursor = this.start = this.blankEnd = this.scannedCharacters = 0;
@@ -84,6 +84,9 @@ export class StreamingMarkdownPartition {
     return {
       parts: this.parts,
       tail: { start, content: content.slice(start), ...(standaloneFence ? { fence: true } : {}) },
+      // A document-wide parse changes reference context, not the identity of
+      // blocks that have already rendered under these source-start keys.
+      partitionTail: { start: this.start, content: content.slice(this.start), ...(standaloneFence ? { fence: true } : {}) },
       openFence: this.list || this.wholeDocument ? -1 : openFence < 0 ? -1 : openFence - start,
       wholeDocument: this.wholeDocument,
     };
