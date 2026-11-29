@@ -15,7 +15,10 @@ type Breadcrumb = { name: string; path: string };
 type Picker = { anchor: HTMLButtonElement; path: string; identity: object; returnFocus: HTMLElement | null };
 type TreeRow = { node: WorkspaceTreeNode; depth: number; parent?: string };
 const ownerKey = (owner?: WorkspaceRequestOwner) => [owner?.session_id, owner?.conversation_id, owner?.environment_id].join("\0");
-const parentPath = (path: string) => path.lastIndexOf("/") === 0 ? "/" : path.slice(0, path.lastIndexOf("/")) || ".";
+const parentPath = (path: string) => {
+  const normalized = normalizeWorkspacePath(path);
+  return normalized.includes("/") ? normalizeWorkspacePath(joinWorkspacePath(normalized, "..")) : ".";
+};
 
 /** A file breadcrumb picker uses the current workspace's existing filesystem
  * and editor-open chains; it never changes the Explorer's global root. */
@@ -61,7 +64,11 @@ export function EditorBreadcrumbs({ path, displayPath, workspaceRoot, owner, int
   const close = (restoreFocus = false) => {
     generation.current += 1;
     setPicker(null);
-    if (restoreFocus && currentPicker?.returnFocus?.isConnected) currentPicker.returnFocus.focus({ preventScroll: true });
+    if (restoreFocus && currentPicker) {
+      const previous = currentPicker.returnFocus;
+      const target = previous?.isConnected && !popupRef.current?.contains(previous) ? previous : currentPicker.anchor;
+      if (target.isConnected) target.focus({ preventScroll: true });
+    }
   };
   useEffect(() => {
     generation.current += 1;
@@ -170,14 +177,27 @@ export function EditorBreadcrumbs({ path, displayPath, workspaceRoot, owner, int
     if (!currentPicker) return;
     const isInside = (event: Event) => event.composedPath().includes(popupRef.current!) || event.composedPath().includes(currentPicker.anchor);
     const pointer = (event: PointerEvent) => { if (!isInside(event)) close(); };
-    const focus = (event: FocusEvent) => { if (!isInside(event)) close(); };
+    let blurTimer = 0;
+    const focus = (event: FocusEvent) => { window.clearTimeout(blurTimer); if (!isInside(event)) close(); };
+    const blur = (event: FocusEvent) => {
+      if (!isInside(event)) return;
+      const requestGeneration = generation.current;
+      window.clearTimeout(blurTimer);
+      // Like the native picker, wait for focus to settle before dismissing.
+      // Tab can leave the document without another focusin event.
+      blurTimer = window.setTimeout(() => {
+        if (requestGeneration === generation.current && !popupRef.current?.contains(document.activeElement)
+          && !currentPicker.anchor.contains(document.activeElement)) close();
+      }, 0);
+    };
     const observer = new MutationObserver(() => {
       if (!currentPicker.anchor.isConnected || currentPicker.anchor.closest("[hidden], [aria-hidden='true']")) close();
     });
     observer.observe(document.body, { childList: true, subtree: true });
     window.addEventListener("pointerdown", pointer);
     window.addEventListener("focusin", focus);
-    return () => { observer.disconnect(); window.removeEventListener("pointerdown", pointer); window.removeEventListener("focusin", focus); };
+    window.addEventListener("focusout", blur);
+    return () => { observer.disconnect(); window.clearTimeout(blurTimer); window.removeEventListener("pointerdown", pointer); window.removeEventListener("focusin", focus); window.removeEventListener("focusout", blur); };
   }, [currentPicker]);
 
   return <nav ref={navRef} aria-label={tr("文件路径")} title={displayPath} className="mc-editor-breadcrumbs">
@@ -188,7 +208,10 @@ export function EditorBreadcrumbs({ path, displayPath, workspaceRoot, owner, int
           {canNavigate ? <button type="button" className="mc-editor-breadcrumb-item" title={item.path}
             aria-haspopup="tree" aria-expanded={currentPicker?.path === item.path} aria-controls={currentPicker?.path === item.path ? popupId : undefined}
             tabIndex={index === breadcrumbs.length - 1 ? 0 : -1}
-            onPointerDown={() => { returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; }}
+            onPointerDown={(event) => {
+              const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+              returnFocusRef.current = previous && !popupRef.current?.contains(previous) ? previous : event.currentTarget;
+            }}
             onClick={(event) => open(item, event.currentTarget)} onKeyDown={(event) => {
               const buttons = [...(navRef.current?.querySelectorAll<HTMLButtonElement>(".mc-editor-breadcrumb-item") ?? [])];
               const next = event.key === "ArrowRight" ? Math.min(index + 1, buttons.length - 1) : event.key === "ArrowLeft" ? Math.max(index - 1, 0) : event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : -1;

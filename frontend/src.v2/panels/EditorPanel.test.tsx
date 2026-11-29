@@ -3756,6 +3756,222 @@ describe("EditorPanel", () => {
     await waitFor(() => expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 7]));
   });
 
+  describe("breadcrumb parent and focus regressions", () => {
+    const pointerClick = (target: HTMLElement) => {
+      fireEvent.pointerDown(target, { pointerType: "mouse", button: 0 });
+      fireEvent.mouseDown(target, { button: 0 });
+      // jsdom does not perform the browser's mousedown default focus action.
+      act(() => target.focus());
+      fireEvent.pointerUp(target, { pointerType: "mouse", button: 0 });
+      fireEvent.mouseUp(target, { button: 0 });
+      fireEvent.click(target, { button: 0 });
+    };
+    const seedFocusFixture = () => {
+      const root = "/workspace/switch-breadcrumb";
+      const path = "src/components/App.tsx";
+      const source = "dirty App buffer";
+      vi.mocked(listWorkspaceTree).mockImplementation(async (_root, directory) => ({
+        name: directory ?? ".", path: directory ?? ".", is_dir: true,
+        children: directory === "." ? [{ name: "src", path: "src", is_dir: true }]
+          : directory === "src" ? [{ name: "components", path: "src/components", is_dir: true }]
+            : directory === "src/components" ? [
+              { name: "App.tsx", path, is_dir: false },
+              { name: "Button.tsx", path: "src/components/Button.tsx", is_dir: false },
+            ] : [],
+      }));
+      useAppStore.setState({ appMode: "code", workingDirectory: root, editorExplorerOpen: false,
+        draft: "KEEP_BREADCRUMB_FOCUS_DRAFT", editorTabs: [{ id: "switch-app", path, content: source, original: "original App", loading: false }],
+        activeTabPath: path });
+      return { path, source };
+    };
+
+    it.each([
+      { root: "/workspace/root-breadcrumb", absoluteRoot: "/workspace/root-breadcrumb", path: "README.md", segment: "README.md" },
+      { root: "/workspace/root-breadcrumb", absoluteRoot: "/workspace/root-breadcrumb", path: "src/components/App.tsx", segment: "src" },
+      { root: "/workspace/root-breadcrumb", absoluteRoot: "/workspace/root-breadcrumb", path: "中文目录/components/App.tsx", segment: "中文目录" },
+      { root: "/workspace/root-breadcrumb", absoluteRoot: "/workspace/root-breadcrumb", path: "a/components/App.tsx", segment: "a" },
+      { root: "/", absoluteRoot: "/", path: "README.md", segment: "README.md" },
+      { root: "C:\\", absoluteRoot: "C:/", path: "README.md", segment: "README.md" },
+      { root: "C:\\projects\\root-breadcrumb", absoluteRoot: "C:/projects/root-breadcrumb", path: "src/components/App.tsx", segment: "src" },
+      { root: "\\\\server\\share", absoluteRoot: "//server/share", path: "README.md", segment: "README.md" },
+      { root: "\\\\server\\share\\project", absoluteRoot: "//server/share/project", path: "src/components/App.tsx", segment: "src" },
+    ])("lists root siblings for $segment in $root without requesting a truncated name", async ({ root, absoluteRoot, path, segment }) => {
+      const source = "dirty root buffer";
+      const owner = { session_id: "root-session", conversation_id: "root-owner", environment_id: "root-environment", path_uri: "file:///old-file-uri.ts" };
+      const requestOwner = { session_id: owner.session_id, conversation_id: owner.conversation_id, environment_id: owner.environment_id };
+      const prefix = absoluteRoot.replace(/\/+$/, "");
+      vi.mocked(listWorkspaceTree).mockImplementation(async (_root, directory) => ({
+        name: directory ?? ".", path: directory ?? ".", is_dir: true,
+        children: directory === "." ? [
+          { name: segment, path: `${prefix}/${segment}`, is_dir: segment !== "README.md" },
+          { name: "README.m", path: `${prefix}/README.m`, is_dir: true },
+          { name: "sr", path: `${prefix}/sr`, is_dir: true },
+          { name: "sibling.ts", path: `${prefix}/sibling.ts`, is_dir: false },
+          { name: "workspace-root", path: absoluteRoot, is_dir: true },
+          { name: "too-deep.ts", path: `${prefix}/nested/too-deep.ts`, is_dir: false },
+          { name: "outside.ts", path: "/another-workspace/outside.ts", is_dir: false },
+        ] : [{ name: "wrong-truncated-directory.ts", path: `${directory}/wrong-truncated-directory.ts`, is_dir: false }],
+      }));
+      vi.mocked(readWorkspaceFile).mockResolvedValue({ path: "sibling.ts", content: "root sibling", content_hash: "root-sibling" });
+      const originalOpen = useAppStore.getState().openEditorFile;
+      const open = vi.fn(originalOpen);
+      useAppStore.setState({ appMode: "code", workingDirectory: root, editorExplorerOpen: false,
+        draft: "KEEP_ROOT_BREADCRUMB_DRAFT", openEditorFile: open,
+        editorTabs: [{ id: "root-app", path, content: source, original: "original root", workspaceOwner: owner, loading: false }], activeTabPath: path });
+      try {
+        render(<EditorPanel />);
+        const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+        fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 7 } });
+        pointerClick(within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: segment, exact: true }));
+        const sibling = await screen.findByRole("treeitem", { name: "sibling.ts", exact: true });
+        const pickerCalls = vi.mocked(listWorkspaceTree).mock.calls.filter(([, , request]) => request?.environment_id === owner.environment_id);
+        expect(pickerCalls).toEqual([[root, ".", requestOwner]]);
+        expect(screen.queryByRole("treeitem", { name: "wrong-truncated-directory.ts" })).toBeNull();
+        expect(screen.queryByRole("treeitem", { name: "workspace-root" })).toBeNull();
+        expect(screen.queryByRole("treeitem", { name: "too-deep.ts" })).toBeNull();
+        expect(screen.queryByRole("treeitem", { name: "outside.ts" })).toBeNull();
+        pointerClick(sibling);
+        expect(open).toHaveBeenCalledWith("sibling.ts", "sibling.ts", { exact: true, workspaceOwner: requestOwner });
+        await waitFor(() => expect(useAppStore.getState().activeTabPath).toBe("sibling.ts"));
+        expect(useAppStore.getState().editorTabs.find((tab) => tab.id === "root-app"))
+          .toMatchObject({ content: source, original: "original root", workspaceOwner: owner });
+        expect(useAppStore.getState().draft).toBe("KEEP_ROOT_BREADCRUMB_DRAFT");
+        expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      } finally { useAppStore.setState({ openEditorFile: originalOpen }); }
+    });
+
+    it.each([
+      ["App.tsx", "components", "ArrowRight"],
+      ["components", "App.tsx", "ArrowLeft"],
+    ])("restores a connected trigger after pointer switching from %s to %s", async (first, second, direction) => {
+      const { source } = seedFocusFixture();
+      render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 7 } });
+      act(() => editor.focus());
+      const nav = within(screen.getByRole("navigation", { name: "文件路径" }));
+      const firstTrigger = nav.getByRole("button", { name: first, exact: true });
+      const secondTrigger = nav.getByRole("button", { name: second, exact: true });
+      pointerClick(firstTrigger);
+      const oldRow = await screen.findByRole("treeitem", { name: first, exact: true });
+      await waitFor(() => expect(document.activeElement).toBe(oldRow));
+      pointerClick(secondTrigger);
+      const newRow = await screen.findByRole("treeitem", { name: second, exact: true });
+      await waitFor(() => expect(document.activeElement).toBe(newRow));
+      expect(oldRow.isConnected).toBe(false);
+      fireEvent.keyDown(newRow, { key: "Escape" });
+      expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+      expect(secondTrigger.isConnected).toBe(true);
+      expect(document.activeElement).toBe(secondTrigger);
+      fireEvent.keyDown(secondTrigger, { key: direction });
+      expect(document.activeElement).toBe(firstTrigger);
+      fireEvent.keyDown(firstTrigger, { key: "ArrowDown" });
+      fireEvent.keyDown(await screen.findByRole("treeitem", { name: first, exact: true }), { key: "Escape" });
+      expect(document.activeElement).toBe(firstTrigger);
+      expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual([source, 2, 7]);
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({ content: source, original: "original App" });
+      expect(useAppStore.getState().draft).toBe("KEEP_BREADCRUMB_FOCUS_DRAFT");
+      expect(readWorkspaceFile).not.toHaveBeenCalled();
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+    });
+
+    it("keeps the root directory failure visible and preserves the dirty editor on Escape", async () => {
+      const { source } = seedFocusFixture();
+      render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 7 } });
+      act(() => editor.focus());
+      vi.mocked(listWorkspaceTree).mockRejectedValue(new Error("Root directory permission denied"));
+      pointerClick(within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "src", exact: true }));
+      expect((await screen.findByRole("alert")).textContent).toBe("Root directory permission denied");
+      expect(listWorkspaceTree).toHaveBeenLastCalledWith("/workspace/switch-breadcrumb", ".", undefined);
+      fireEvent.keyDown(screen.getByRole("tree", { name: "文件路径" }), { key: "Escape" });
+      expect(document.activeElement).toBe(editor);
+      expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual([source, 2, 7]);
+      expect(useAppStore.getState().draft).toBe("KEEP_BREADCRUMB_FOCUS_DRAFT");
+      expect(readWorkspaceFile).not.toHaveBeenCalled();
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+    });
+
+    it.each(["Enter", "ArrowDown"])("restores the keyboard trigger opened with %s", async (key) => {
+      seedFocusFixture();
+      render(<EditorPanel />);
+      await screen.findByTestId("monaco-editor");
+      const trigger = within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "App.tsx", exact: true });
+      act(() => trigger.focus());
+      fireEvent.keyDown(trigger, { key });
+      fireEvent.keyDown(await screen.findByRole("treeitem", { name: "App.tsx", exact: true }), { key: "Escape" });
+      expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    });
+
+    it("preserves the editor return target on first pointer open and same-segment toggle", async () => {
+      const { source } = seedFocusFixture();
+      render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 7 } });
+      act(() => editor.focus());
+      const trigger = within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "App.tsx", exact: true });
+      pointerClick(trigger);
+      await screen.findByRole("treeitem", { name: "App.tsx", exact: true });
+      pointerClick(trigger);
+      expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+      expect(document.activeElement).toBe(editor);
+      pointerClick(trigger);
+      fireEvent.keyDown(await screen.findByRole("treeitem", { name: "App.tsx", exact: true }), { key: "Escape" });
+      expect(document.activeElement).toBe(editor);
+      expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual([source, 2, 7]);
+    });
+
+    it.each(["pointer", "Tab"])("leaves external %s focus in place when dismissing the picker", async (input) => {
+      seedFocusFixture();
+      render(<><button>Outside breadcrumb</button><EditorPanel /></>);
+      await screen.findByTestId("monaco-editor");
+      const trigger = within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "App.tsx", exact: true });
+      pointerClick(trigger);
+      const row = await screen.findByRole("treeitem", { name: "App.tsx", exact: true });
+      const outside = screen.getByRole("button", { name: "Outside breadcrumb" });
+      if (input === "pointer") pointerClick(outside);
+      else { fireEvent.keyDown(row, { key: "Tab" }); act(() => outside.focus()); }
+      expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+      expect(document.activeElement).toBe(outside);
+      expect(useAppStore.getState().draft).toBe("KEEP_BREADCRUMB_FOCUS_DRAFT");
+    });
+
+    it("dismisses after document focus is lost without an external focusin or focus restoration", async () => {
+      const { source } = seedFocusFixture();
+      render(<EditorPanel />);
+      const editor = await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+      fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 7 } });
+      act(() => editor.focus());
+      pointerClick(within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "App.tsx", exact: true }));
+      const row = await screen.findByRole("treeitem", { name: "App.tsx", exact: true });
+      await waitFor(() => expect(document.activeElement).toBe(row));
+      act(() => row.blur());
+      expect(document.activeElement).toBe(document.body);
+      await waitFor(() => expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull());
+      expect(document.activeElement).toBe(document.body);
+      expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual([source, 2, 7]);
+      expect(useAppStore.getState().draft).toBe("KEEP_BREADCRUMB_FOCUS_DRAFT");
+    });
+
+    it("closes on owner changes without restoring a previous owner's focus", async () => {
+      seedFocusFixture();
+      render(<><button>Previous owner trigger</button><EditorPanel /></>);
+      await screen.findByTestId("monaco-editor");
+      const outside = screen.getByRole("button", { name: "Previous owner trigger" });
+      act(() => outside.focus());
+      pointerClick(within(screen.getByRole("navigation", { name: "文件路径" })).getByRole("button", { name: "App.tsx", exact: true }));
+      const row = await screen.findByRole("treeitem", { name: "App.tsx", exact: true });
+      await waitFor(() => expect(document.activeElement).toBe(row));
+      act(() => useAppStore.setState({ conversationId: "next-breadcrumb-owner" }));
+      expect(screen.queryByRole("tree", { name: "文件路径" })).toBeNull();
+      expect(row.isConnected).toBe(false);
+      expect(document.activeElement).not.toBe(outside);
+      expect(useAppStore.getState().draft).toBe("KEEP_BREADCRUMB_FOCUS_DRAFT");
+    });
+  });
+
   it("discards an in-flight breadcrumb directory result after its workspace or owner changes", async () => {
     let resolveDirectory!: (tree: Awaited<ReturnType<typeof listWorkspaceTree>>) => void;
     vi.mocked(listWorkspaceTree).mockImplementation(async (_root, directory) => directory === "src"
