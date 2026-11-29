@@ -179,10 +179,11 @@ export function useWorkspaceProblems(workspaceRoot: string, visible: boolean) {
         const tab = useAppStore.getState().editorTabs.find((entry) => workspaceFilePathsEqual(entry.path, path, workspaceRoot))
         if (tab?.readOnly) { changes.length = 0; break }
         const disk = tab ? null : await readWorkspaceFile(path, workspaceRoot)
+        if (disk?.read_only) { changes.length = 0; break }
         const before = source ? source.getValue(undefined, true) : (await worker.getScriptText(change.fileName))!
         if (disk && before !== disk.content) throw new Error('修复涉及的文件已在磁盘上变化，请刷新项目索引后重试。')
         changes.push({ path, before, original: tab?.original ?? disk!.content,
-          contentHash: tab?.contentHash ?? disk?.content_hash, sizeBytes: tab?.sizeBytes ?? disk?.size_bytes,
+          contentHash: tab?.contentHash ?? disk?.content_hash, sizeBytes: tab?.sizeBytes ?? disk?.size_bytes, readOnly: tab?.readOnly ?? disk?.read_only,
           expectedVersion: source?.getVersionId(), edits: change.textChanges.map((edit) => ({ offset: edit.span.start, length: edit.span.length, text: edit.newText })) })
       }
       if (changes.length) fixes.push({ id: `${problem.id}:${action.fixName}:${action.description}`, description: action.description, changes })

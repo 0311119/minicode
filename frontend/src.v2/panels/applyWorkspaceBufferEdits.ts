@@ -17,7 +17,7 @@ import type * as Monaco from "monaco-editor/editor/editor.api.js";
 export interface WorkspaceOffsetEdit { offset: number; length: number; text: string; }
 export interface WorkspaceBufferTransaction { before: string; after: string; edits: WorkspaceOffsetEdit[]; label: string; }
 export interface WorkspaceBufferEdit {
-  path: string; before: string; original?: string; contentHash?: string; sizeBytes?: number; expectedVersion?: number;
+  path: string; before: string; original?: string; contentHash?: string; sizeBytes?: number; expectedVersion?: number; readOnly?: boolean;
   edits: WorkspaceOffsetEdit[];
 }
 
@@ -218,7 +218,7 @@ export async function applyWorkspaceBufferEdits(workspaceRoot: string, files: Wo
       endLineNumber: surfaceModel.getLineCount(), endColumn: surfaceModel.getLineMaxColumn(surfaceModel.getLineCount()) });
     const model = markdown ? null : monaco.editor.getModel(resource);
     const current = tab?.content ?? model?.getValue(undefined, true) ?? file.before;
-    if (tab?.readOnly) throw new Error(`文件仅供只读：${path}`);
+    if (file.readOnly || tab?.readOnly) throw new Error(`文件仅供只读：${path}`);
     if (current !== file.before || (surfaceText !== undefined && surfaceText !== file.before) || (model && model.getValue(undefined, true) !== file.before)
       || (model && file.expectedVersion !== undefined && model.getVersionId() !== file.expectedVersion)) throw new Error(`${path} 已改变，请重新计算并预览修改。`);
     return { ...file, edits, path, resource, tab, markdown, model, after: applyOffsetEdits(file.before, edits) };
