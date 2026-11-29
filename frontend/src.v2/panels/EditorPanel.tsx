@@ -147,7 +147,7 @@ const readEditorSelectionStatus = (editor: StatusTextSurface, tabSize: number) =
 };
 
 type EditorInsertEvent = CustomEvent<{ text: string; handled?: boolean }>;
-type EditorTarget = Pick<EditorOpenRequest, "id" | "path" | "line" | "column" | "endLine" | "endColumn">;
+type EditorTarget = Pick<EditorOpenRequest, "id" | "path" | "line" | "column" | "endLine" | "endColumn" | "preserveFocus">;
 type PendingEditorTarget = EditorTarget & {
   workspaceRoot: string;
   conversationId: string | null;
@@ -1005,7 +1005,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       editor.revealPositionInCenter?.({ lineNumber, column });
       editor.revealLineInCenter?.(lineNumber);
     }
-    editor.focus();
+    if (!target.preserveFocus) editor.focus();
     refreshSelectionStatusRef.current?.();
     if (pendingRevealRef.current === target) {
       pendingRevealRef.current = null;

@@ -729,6 +729,7 @@ export interface TerminalSnapshotInfo {
 
 export interface EditorOpenRequest {
   preview?: boolean;
+  preserveFocus?: boolean;
   id: string;
   path: string;
   exact?: boolean;
@@ -977,7 +978,7 @@ export interface WorkspaceSlice {
   releaseTerminalSessionTerminating: (sessionId: string) => void;
   setTerminalRemovalFeedback: (conversationId: string, feedback: TerminalRemovalFeedback | null) => void;
   restoreFailedTerminalSession: (owner: string, session: TerminalSessionInfo, feedback: TerminalRemovalFeedback) => void;
-  openEditorFile: (path: string, label?: string, target?: { line?: number; column?: number; endLine?: number; endColumn?: number; exact?: boolean; preview?: boolean; workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner; retryOnError?: boolean }) => void;
+  openEditorFile: (path: string, label?: string, target?: { line?: number; column?: number; endLine?: number; endColumn?: number; exact?: boolean; preview?: boolean; preserveFocus?: boolean; workspaceOwner?: import("../protocol/workspace-owner").WorkspaceRequestOwner; retryOnError?: boolean }) => void;
   consumeEditorOpenRequest: (id: string) => void;
   toggleSideChat: () => void;
   closeSideChat: () => void;

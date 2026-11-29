@@ -39,12 +39,12 @@ export const SearchResultRow = ({
   const isDir = result.kind === "folder";
   const gitStatus = gitMap.get(workspaceFilePathComparisonKey(result.path, workingDirectory));
   const parent = result.path.replace(/\\/g, "/").split("/").slice(0, -1).join("/");
-  const openResult = () => {
+  const openResult = (preserveFocus = false) => {
     if (isDir) {
       useAppStore.getState().requestFileTreeReveal(result.path, "folder");
       return;
     }
-    useAppStore.getState().openEditorFile(result.path, result.name, { exact: true, preview: true });
+    useAppStore.getState().openEditorFile(result.path, result.name, { exact: true, preview: true, preserveFocus });
     onNavigate?.();
   };
   return (
@@ -55,7 +55,7 @@ export const SearchResultRow = ({
       aria-level={1}
       data-tree-path={result.path}
       title={result.path}
-      onClick={openResult}
+      onClick={() => openResult(true)}
       onDoubleClick={() => {
         if (!isDir) useAppStore.getState().openEditorFile(result.path, result.name, { exact: true, preview: false });
       }}

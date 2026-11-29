@@ -69,9 +69,9 @@ export const TreeNode = memo(({
     if (node.is_dir) onToggleExpanded(node.path, !expanded && (node.children?.length ?? 0) === 0);
   };
 
-  const openFile = () => {
+  const openFile = (preserveFocus = false) => {
     if (!node.is_dir) {
-      useAppStore.getState().openEditorFile(node.path, node.name, { exact: true, preview: true });
+      useAppStore.getState().openEditorFile(node.path, node.name, { exact: true, preview: true, preserveFocus });
       onNavigate?.();
     }
   };
@@ -106,7 +106,7 @@ export const TreeNode = memo(({
         aria-selected={selected}
         aria-level={depth + 1}
         data-tree-path={node.path}
-        onClick={node.is_dir ? toggle : openFile}
+        onClick={node.is_dir ? toggle : () => openFile(true)}
         onDoubleClick={() => { if (!node.is_dir) useAppStore.getState().openEditorFile(node.path, node.name, { exact: true, preview: false }); }}
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
