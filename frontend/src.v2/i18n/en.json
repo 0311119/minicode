@@ -1376,6 +1376,8 @@
   "所有文件均已保存。": "All files saved.",
   "文件改动": "File changes",
   "放弃更改": "Discard changes",
+  "要保存对 {v0} 的更改吗？": "Do you want to save the changes you made to {v0}?",
+  "如果不保存，更改将丢失。": "Your changes will be lost if you don't save them.",
   "放弃": "Discard",
   "请先选择一些代码。": "Select some code first.",
   "提问": "Ask",

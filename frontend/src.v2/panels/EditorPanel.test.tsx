@@ -13,13 +13,14 @@ import { flushEditorDrafts } from "../stores/editor-drafts";
 import * as workspaceOwnerRuntime from "../protocol/workspace-owner";
 import { agentEditReviewScope, clearEditorWorkspaceBufferCacheForTests, editorStateForWorkspace, loadEditorViewState, loadPersistedEditorTabs, persistEditorTabs, persistEditorViewState } from "../stores/shared-helpers";
 import { EditorPanel } from "./EditorPanel";
-import type { CodeSelectionRange } from "../stores/types";
+import type { CodeSelectionRange, EditorTab } from "../stores/types";
 import { handleDiffEvent } from "../chat/diffEvents";
 import type { ServerEvent } from "../protocol/events";
 import { defineMiniCodeMonacoTheme } from "./monacoTheme";
 import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePrediction, resetInlinePredictionStateForTests, triggerInlinePrediction } from "./editorInlineCompletion";
 import { applyAppearanceColors, emptyAppearanceColors } from "../lib/appearance-colors";
 import { installAppThemeTokens } from "../../test/app-theme-tokens";
+import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 // Preload the actual Markdown fixture with the module graph, outside hook and
 // user-action timers. Packaged lazy-load timing belongs to the renderer audit.
 import "./LiveMarkdownEditor";
@@ -30,6 +31,8 @@ const editorMocks = vi.hoisted(() => ({
   selectionRanges: null as CodeSelectionRange[] | null,
   gotoLineSupported: true,
   showConfirm: vi.fn(),
+  showChoice: vi.fn(),
+  realDialogs: false,
   editOperations: [] as string[],
   trigger: vi.fn(),
   focus: vi.fn(),
@@ -37,7 +40,14 @@ const editorMocks = vi.hoisted(() => ({
   indexRefresh: vi.fn(),
 }));
 
-vi.mock("../overlays/DialogService", () => ({ showConfirm: editorMocks.showConfirm }));
+vi.mock("../overlays/DialogService", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../overlays/DialogService")>();
+  return {
+    ...actual,
+    showConfirm: (...args: Parameters<typeof actual.showConfirm>) => editorMocks.realDialogs ? actual.showConfirm(...args) : editorMocks.showConfirm(...args),
+    showChoice: (...args: Parameters<typeof actual.showChoice>) => editorMocks.realDialogs ? actual.showChoice(...args) : editorMocks.showChoice(...args),
+  };
+});
 vi.mock("./PdfAttachmentPreview", () => ({
   PdfAttachmentPreview: ({ url, name, onRetry }: { url: string; name: string; onRetry?: () => void }) => (
     <div data-testid="pdf-preview" data-url={url} aria-label={`PDF 预览 ${name}`}>{onRetry && <button onClick={onRetry}>重试 PDF 预览</button>}</div>
@@ -286,6 +296,7 @@ describe("EditorPanel", () => {
     editorMocks.contentWidgets.length = 0;
     editorMocks.selectionRanges = null;
     editorMocks.gotoLineSupported = true;
+    editorMocks.realDialogs = false;
     editorMocks.editOperations.length = 0;
     editorMocks.indexState = null;
     editorMocks.indexRefresh.mockReset();
@@ -332,6 +343,7 @@ describe("EditorPanel", () => {
   });
 
   afterEach(() => {
+    for (const dialog of document.querySelectorAll(".mc-service-dialog-panel")) fireEvent.keyDown(dialog, { key: "Escape" });
     cleanup();
     useAppStore.setState({ requestGitChanges: originalRequestGitChanges });
     vi.clearAllMocks();
@@ -1653,16 +1665,16 @@ describe("EditorPanel", () => {
       editorTabs: [{ id: "dirty-tab", path: "draft.ts", content: "unsaved edit", original: "original", loading: false }],
       activeTabPath: "draft.ts",
     });
-    editorMocks.showConfirm.mockResolvedValue(false);
+    editorMocks.showChoice.mockResolvedValue(null);
     render(<EditorPanel />);
     await screen.findByTestId("monaco-editor");
     const tab = screen.getByRole("tab", { name: "draft.ts" });
     expect(tab.getAttribute("aria-description")).toContain("未保存");
     fireEvent(tab, new MouseEvent("auxclick", { button: 1, bubbles: true }));
-    await waitFor(() => expect(editorMocks.showConfirm).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(editorMocks.showChoice).toHaveBeenCalledTimes(1));
     expect(useAppStore.getState().editorTabs[0].content).toBe("unsaved edit");
 
-    editorMocks.showConfirm.mockResolvedValue(true);
+    editorMocks.showChoice.mockResolvedValue(false);
     fireEvent(tab, new MouseEvent("auxclick", { button: 1, bubbles: true }));
     await waitFor(() => expect(useAppStore.getState().editorTabs).toHaveLength(0));
   });
@@ -1992,22 +2004,22 @@ describe("EditorPanel", () => {
   });
 
   it.each(["workspace", "content"] as const)("does not discard a buffer changed during the close confirmation: %s", async (change) => {
-    let resolveConfirm!: (value: boolean) => void;
-    editorMocks.showConfirm.mockImplementationOnce(() => new Promise((resolve) => { resolveConfirm = resolve; }));
+    let resolveConfirm!: (value: boolean | null) => void;
+    editorMocks.showChoice.mockImplementationOnce(() => new Promise((resolve) => { resolveConfirm = resolve; }));
     useAppStore.setState({
       editorTabs: [{ id: "editor-fixture-27", path: "same.ts", content: "draft", original: "disk", loading: false }],
       activeTabPath: "same.ts",
     });
     render(<EditorPanel />);
     fireEvent.click(screen.getByRole("button", { name: "关闭 same.ts" }));
-    await waitFor(() => expect(editorMocks.showConfirm).toHaveBeenCalled());
+    await waitFor(() => expect(editorMocks.showChoice).toHaveBeenCalled());
     act(() => {
       if (change === "workspace") {
         useAppStore.getState().setWorkingDirectory("C:/other");
         useAppStore.setState({ editorTabs: [{ id: "editor-fixture-28", path: "same.ts", content: "new draft", original: "disk", loading: false }], activeTabPath: "same.ts" });
       } else useAppStore.getState().updateTabContent("same.ts", "new draft");
     });
-    await act(async () => resolveConfirm(true));
+    await act(async () => resolveConfirm(false));
     expect(useAppStore.getState().editorTabs).toHaveLength(1);
     expect(useAppStore.getState().editorTabs[0].content).toBe("new draft");
   });
@@ -3247,7 +3259,7 @@ describe("EditorPanel", () => {
     expect(document.querySelector<HTMLElement>(".mc-editor-explorer")!.style.display).toBe("flex");
 
     // Cancelling close on a dirty file keeps both the tab and Code mode intact.
-    editorMocks.showConfirm.mockResolvedValueOnce(false);
+    editorMocks.showChoice.mockResolvedValueOnce(null);
     act(() => {
       useAppStore.getState().openEditorTab("dirty.py");
       useAppStore.getState().markTabLoaded("dirty.py", "clean", null, "h2");
@@ -3264,7 +3276,7 @@ describe("EditorPanel", () => {
     // Context-menu "关闭所有标签页" clears tabs cleanly while staying in Code mode.
     const dirtyTab = screen.getByRole("tab", { name: "dirty.py" });
     fireEvent.contextMenu(dirtyTab, { clientX: 50, clientY: 50 });
-    editorMocks.showConfirm.mockResolvedValueOnce(true);
+    editorMocks.showChoice.mockResolvedValueOnce(false);
     await act(async () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "关闭所有标签页" }));
     });
@@ -4021,5 +4033,427 @@ describe("EditorPanel", () => {
       expect([getComputedStyle(capsule).height, getComputedStyle(capsule).borderRadius]).toEqual(["32px", "9999px"]);
       expect(container.querySelector(".mc-editor-title-actions")).toBeNull();
     } finally { style.remove(); }
+  });
+
+  describe("FE-EDITOR tab close contracts", () => {
+    const root = "/tabs-contract";
+    const owner = { session_id: "tabs-session", conversation_id: "tabs-main", environment_id: "tabs-environment", path_uri: "file:///tabs-contract/a.ts" };
+    const tab = (path: string, extra: Partial<EditorTab> = {}): EditorTab => ({
+      id: `tabs-${path}`, path, content: `disk-${path}`, original: `disk-${path}`, contentHash: `hash-${path}`,
+      loading: false, recoveryPending: false, error: null, workspaceOwner: { ...owner, path_uri: `file://${root}/${path}` }, ...extra,
+    });
+    const setup = async (tabs = [tab("a.ts", { content: "alpha beta gamma" })], active = tabs[0].path) => {
+      editorMocks.realDialogs = true;
+      useAppStore.setState({ workingDirectory: root, editorTabs: tabs, activeTabPath: active, activeEditorPath: active,
+        conversationId: "tabs-main", draft: "TABS_MAIN_DRAFT", workbenchPreferences: { ...useAppStore.getState().workbenchPreferences, formatOnSave: false } });
+      useAppStore.getState().ensureSideChat("tabs-side", { workspaceRoot: root, permissionMode: "confirm", parentConversationId: "tabs-main" });
+      useAppStore.getState().setSideChatDraft("tabs-side", "TABS_SIDE_DRAFT");
+      render(<EditorPanel />);
+      return await screen.findByTestId("monaco-editor") as HTMLTextAreaElement;
+    };
+    const draftsPreserved = () => {
+      expect(useAppStore.getState().draft).toBe("TABS_MAIN_DRAFT");
+      expect(useAppStore.getState().sideChats["tabs-side"]).toMatchObject({ draft: "TABS_SIDE_DRAFT", parentConversationId: "tabs-main" });
+    };
+    const contextAction = (path: string, action: string) => {
+      fireEvent.contextMenu(screen.getByRole("tab", { name: path }), { clientX: 60, clientY: 50 });
+      fireEvent.click(screen.getByRole("menuitem", { name: action, exact: true }));
+    };
+    const close = (via: "button" | "middle" | "menu", path = "a.ts") => {
+      if (via === "button") fireEvent.click(screen.getByRole("button", { name: `关闭 ${path}`, exact: true }));
+      else if (via === "middle") fireEvent(screen.getByRole("tab", { name: path }), new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true }));
+      else contextAction(path, "关闭标签页");
+    };
+
+    it.each(["button", "middle", "menu"] as const)("offers real Save/Discard/Cancel and waits for the guarded save from %s", async (via) => {
+      let finish!: (result: Awaited<ReturnType<typeof compareWriteWorkspaceFile>>) => void;
+      vi.mocked(compareWriteWorkspaceFile).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const editor = await setup();
+      fireEvent.select(editor, { target: { selectionStart: 6, selectionEnd: 10 } });
+      const original = useAppStore.getState().editorTabs[0];
+      close(via);
+      const dialog = await screen.findByRole("dialog");
+      expect(within(dialog).getAllByRole("button").map(button => button.textContent)).toEqual(["取消", "放弃", "保存"]);
+      expect(dialog.getAttribute("aria-label")).toBe("要保存对 a.ts 的更改吗？");
+      expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "取消" }));
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      fireEvent.click(within(dialog).getByRole("button", { name: "保存", exact: true }));
+      await waitFor(() => expect(compareWriteWorkspaceFile).toHaveBeenCalledTimes(1));
+      expect(compareWriteWorkspaceFile).toHaveBeenCalledWith("a.ts", "hash-a.ts", "alpha beta gamma", root, owner);
+      expect(useAppStore.getState().editorTabs).toEqual([original]);
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([6, 10]);
+      await act(async () => finish({ ok: true, file: { path: "a.ts", content: original.content, content_hash: "saved-a", ...owner } }));
+      await waitFor(() => expect(useAppStore.getState().editorTabs).toHaveLength(0));
+      expect(readWorkspaceFile).not.toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it.each(["取消", "Escape", "放弃"] as const)("keeps dismissal distinct from discard without writing: %s", async (action) => {
+      const editor = await setup();
+      fireEvent.select(editor, { target: { selectionStart: 3, selectionEnd: 8 } });
+      const original = useAppStore.getState().editorTabs[0];
+      const opener = screen.getByRole("button", { name: "关闭 a.ts", exact: true });
+      opener.focus();
+      fireEvent.click(opener);
+      const dialog = await screen.findByRole("dialog");
+      if (action === "Escape") fireEvent.keyDown(dialog, { key: "Escape" });
+      else fireEvent.click(within(dialog).getByRole("button", { name: action, exact: true }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      if (action === "放弃") await waitFor(() => expect(useAppStore.getState().editorTabs).toHaveLength(0));
+      else {
+        expect(useAppStore.getState().editorTabs).toEqual([original]);
+        expect([editor.selectionStart, editor.selectionEnd]).toEqual([3, 8]);
+        expect(document.activeElement).toBe(opener);
+      }
+      draftsPreserved();
+    });
+
+    it.each(["conflict", "failure", "throw"] as const)("retains the dirty tab and selection after save %s", async (failure) => {
+      if (failure === "throw") vi.mocked(compareWriteWorkspaceFile).mockRejectedValueOnce(new Error("disk unavailable"));
+      else vi.mocked(compareWriteWorkspaceFile).mockResolvedValueOnce({ ok: false, conflict: failure === "conflict", message: "disk unavailable" });
+      const editor = await setup();
+      fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 7 } });
+      close("button");
+      fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "保存", exact: true }));
+      await waitFor(() => expect(compareWriteWorkspaceFile).toHaveBeenCalledTimes(1));
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({ id: "tabs-a.ts", content: "alpha beta gamma", original: "disk-a.ts", contentHash: "hash-a.ts", workspaceOwner: owner });
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 7]);
+      if (failure === "conflict") expect(useAppStore.getState().editorTabs[0].externalChanged).toBe(true);
+      expect(pushToast).toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it.each(["content", "tab identity", "owner", "workspace"] as const)("rejects an old dialog after its %s changes", async (change) => {
+      await setup();
+      if (change === "workspace") vi.mocked(readWorkspaceFile).mockImplementation(() => new Promise(() => {}));
+      close("button");
+      const dialog = await screen.findByRole("dialog");
+      act(() => {
+        if (change === "workspace") {
+          useAppStore.getState().setWorkingDirectory("/tabs-other");
+          useAppStore.setState({ editorTabs: [tab("a.ts", { id: "other-a", content: "other draft" })], activeTabPath: "a.ts" });
+        } else if (change === "content") useAppStore.getState().updateTabContent("a.ts", "newer draft");
+        else useAppStore.setState(state => ({ editorTabs: state.editorTabs.map(item => ({ ...item,
+          ...(change === "tab identity" ? { id: "replacement-a", content: "replacement draft" } : { workspaceOwner: { ...owner, environment_id: "new-environment" } }),
+        })) }));
+      });
+      const current = useAppStore.getState().editorTabs[0];
+      fireEvent.click(within(dialog).getByRole("button", { name: "保存", exact: true }));
+      await settleEditorTimers();
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      expect(useAppStore.getState().editorTabs).toEqual([current]);
+      draftsPreserved();
+    });
+
+    it.each(["content", "tab identity", "owner", "workspace"] as const)("keeps the current buffer when %s changes while Save is pending", async (change) => {
+      let finish!: (result: Awaited<ReturnType<typeof compareWriteWorkspaceFile>>) => void;
+      vi.mocked(compareWriteWorkspaceFile).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      await setup();
+      close("menu");
+      fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "保存", exact: true }));
+      await waitFor(() => expect(compareWriteWorkspaceFile).toHaveBeenCalledTimes(1));
+      if (change === "workspace") vi.mocked(readWorkspaceFile).mockImplementation(() => new Promise(() => {}));
+      act(() => {
+        if (change === "content") useAppStore.getState().updateTabContent("a.ts", "newer draft during save");
+        else if (change === "workspace") {
+          useAppStore.getState().setWorkingDirectory("/tabs-other");
+          useAppStore.setState({ editorTabs: [tab("a.ts", { id: "other-a", content: "other draft" })], activeTabPath: "a.ts" });
+        } else useAppStore.setState(state => ({ editorTabs: state.editorTabs.map(item => ({ ...item,
+          ...(change === "tab identity" ? { id: "replacement-a", content: "replacement draft" } : { workspaceOwner: { ...owner, environment_id: "new-environment" } }),
+        })) }));
+      });
+      const current = useAppStore.getState().editorTabs[0];
+      await act(async () => finish({ ok: true, file: { path: "a.ts", content: "alpha beta gamma", content_hash: "saved-a", ...owner } }));
+      expect(useAppStore.getState().editorTabs).toHaveLength(1);
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({ id: current.id, content: current.content, workspaceOwner: current.workspaceOwner });
+      if (change === "content") expect(useAppStore.getState().editorTabs[0].original).toBe("alpha beta gamma");
+      else expect(useAppStore.getState().editorTabs[0].original).toBe(current.original);
+      expect(compareWriteWorkspaceFile).toHaveBeenCalledTimes(1);
+      draftsPreserved();
+    });
+
+    it.each(["cancel", "save failure"] as const)("stops a bulk close after %s and retains later tabs", async (outcome) => {
+      await setup([tab("a.ts", { content: "draft-a" }), tab("b.ts", { content: "draft-b" })]);
+      vi.mocked(compareWriteWorkspaceFile).mockResolvedValueOnce({ ok: false, conflict: false, message: "write failed" });
+      contextAction("a.ts", "关闭所有标签页");
+      const dialog = await screen.findByRole("dialog");
+      fireEvent.click(within(dialog).getByRole("button", { name: outcome === "cancel" ? "取消" : "保存", exact: true }));
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["a.ts", "b.ts"]);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(compareWriteWorkspaceFile).toHaveBeenCalledTimes(outcome === "cancel" ? 0 : 1);
+      draftsPreserved();
+    });
+
+    it.each(["readOnly", "loading", "error", "largeFile"] as const)("does not offer a fake Save action for an unavailable dirty tab: %s", async (flag) => {
+      editorMocks.realDialogs = true;
+      if (flag === "loading") vi.mocked(readWorkspaceFile).mockImplementation(() => new Promise(() => {}));
+      const unavailable = tab("blocked.ts", { content: "recovery draft", [flag]: flag === "error" ? "load failed" : true });
+      useAppStore.setState({ workingDirectory: root, editorTabs: [unavailable], activeTabPath: unavailable.path, activeEditorPath: unavailable.path });
+      render(<EditorPanel />);
+      close("button", unavailable.path);
+      const dialog = await screen.findByRole("dialog");
+      expect(within(dialog).queryByRole("button", { name: "保存", exact: true })).toBeNull();
+      fireEvent.click(within(dialog).getByRole("button", { name: "取消", exact: true }));
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs[0].content).toBe("recovery draft");
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+    });
+
+    it("turns the pinned main action into accessible Unpin while preserving the dirty buffer", async () => {
+      const original = tab("a.ts", { pinned: true, content: "pinned draft" });
+      const editor = await setup([original, tab("b.ts")]);
+      fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 5 } });
+      const unpin = screen.getByRole("button", { name: "取消固定标签 a.ts", exact: true });
+      expect(unpin.querySelector(".editor-tab-dirty")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "关闭 a.ts", exact: true })).toBeNull();
+      fireEvent.click(unpin);
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({ ...original, pinned: false, preview: false });
+      expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
+      expect(screen.getByRole("button", { name: "关闭 a.ts", exact: true })).toBeTruthy();
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it.each([false, true])("protects a pinned tab from ordinary middle click and renderer close commands (dirty=%s)", async (dirty) => {
+      const original = tab("a.ts", { pinned: true, ...(dirty ? { content: "pinned draft" } : {}) });
+      await setup([original, tab("b.ts")]);
+      close("middle");
+      act(() => window.dispatchEvent(new Event("editor:close-tab")));
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs[0]).toBe(original);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it.each(["关闭所有标签页", "关闭其他标签页", "关闭右侧标签页"])("ordinary bulk action protects every pinned tab: %s", async (action) => {
+      const first = tab("a.ts", { pinned: true, content: "pinned draft" });
+      const second = tab("b.ts", { pinned: true });
+      await setup([first, second, tab("c.ts"), tab("d.ts")], "c.ts");
+      contextAction(action === "关闭右侧标签页" ? "a.ts" : "c.ts", action);
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs.slice(0, 2)).toEqual([first, second]);
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it("allows explicit context close of a pinned dirty tab through the same three choices", async () => {
+      const original = tab("a.ts", { pinned: true, content: "pinned draft" });
+      await setup([original, tab("b.ts")]);
+      close("menu");
+      const dialog = await screen.findByRole("dialog");
+      expect(within(dialog).getAllByRole("button")).toHaveLength(3);
+      fireEvent.click(within(dialog).getByRole("button", { name: "放弃", exact: true }));
+      await waitFor(() => expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["b.ts"]));
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it("keeps a context preview before Close Others even if a later dirty close is cancelled", async () => {
+      await setup([tab("b.ts"), tab("a.ts", { preview: true }), tab("dirty.ts", { content: "dirty draft" })], "b.ts");
+      contextAction("a.ts", "关闭其他标签页");
+      const dialog = await screen.findByRole("dialog");
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["a.ts", "dirty.ts"]);
+      expect(useAppStore.getState().editorTabs[0].preview).toBe(false);
+      expect(useAppStore.getState().editorTabs[0].pinned).toBeUndefined();
+      fireEvent.click(within(dialog).getByRole("button", { name: "取消", exact: true }));
+      await settleEditorTimers();
+      act(() => useAppStore.getState().openEditorTab("c.ts", { preview: true }));
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["a.ts", "dirty.ts", "c.ts"]);
+      draftsPreserved();
+    });
+
+    it("Close Right keeps the then-active preview rather than the inactive context target", async () => {
+      await setup([tab("a.ts", { preview: true }), tab("b.ts"), tab("dirty.ts", { content: "dirty draft" })]);
+      const originalA = useAppStore.getState().editorTabs[0];
+      const originalB = useAppStore.getState().editorTabs[1];
+      contextAction("b.ts", "关闭右侧标签页");
+      const dialog = await screen.findByRole("dialog");
+      expect(useAppStore.getState().editorTabs[0]).toMatchObject({ ...originalA, preview: false });
+      expect(useAppStore.getState().editorTabs[1]).toBe(originalB);
+      fireEvent.click(within(dialog).getByRole("button", { name: "取消", exact: true }));
+      await settleEditorTimers();
+      expect(useAppStore.getState().editorTabs[0].preview).toBe(false);
+      expect(useAppStore.getState().editorTabs[0].pinned).toBeUndefined();
+      draftsPreserved();
+    });
+
+    it.each([
+      ["MacIntel", "Ctrl+Minus", "Ctrl+Shift+Minus", { key: "-", code: "Minus", ctrlKey: true }, { key: "_", code: "Minus", ctrlKey: true, shiftKey: true }],
+      ["Win32", "Alt+ArrowLeft", "Alt+ArrowRight", { key: "ArrowLeft", code: "ArrowLeft", altKey: true }, { key: "ArrowRight", code: "ArrowRight", altKey: true }],
+      ["Linux x86_64", "Ctrl+Alt+Minus", "Ctrl+Shift+Minus", { key: "-", code: "Minus", ctrlKey: true, altKey: true }, { key: "_", code: "Minus", ctrlKey: true, shiftKey: true }],
+    ] as const)("uses the native platform history bindings and matching toolbar hints on %s", async (platform, back, forward, backEvent, forwardEvent) => {
+      const previous = Object.getOwnPropertyDescriptor(navigator, "platform");
+      Object.defineProperty(navigator, "platform", { configurable: true, value: platform });
+      let openSpy: ReturnType<typeof vi.spyOn> | undefined;
+      try {
+        const editor = await setup([tab("a.ts"), tab("b.ts")]);
+        fireEvent.select(editor, { target: { selectionStart: 1, selectionEnd: 1 } });
+        fireEvent.click(screen.getByRole("tab", { name: "b.ts" }));
+        await settleEditorTimers();
+        expect(screen.getByRole("button", { name: "返回上一位置", exact: true }).getAttribute("title")).toContain(formatShortcutForDisplay(back));
+        expect(screen.getByRole("button", { name: "前进到下一位置", exact: true }).getAttribute("title")).toContain(formatShortcutForDisplay(forward));
+        openSpy = vi.spyOn(useAppStore.getState(), "openEditorFile").mockImplementation(() => {});
+        const backward = new KeyboardEvent("keydown", { ...backEvent, bubbles: true, cancelable: true });
+        fireEvent(editor, backward);
+        expect(backward.defaultPrevented).toBe(true);
+        expect(openSpy).toHaveBeenLastCalledWith("a.ts", undefined, expect.objectContaining({ exact: true }));
+        const onward = new KeyboardEvent("keydown", { ...forwardEvent, bubbles: true, cancelable: true });
+        fireEvent(editor, onward);
+        expect(onward.defaultPrevented).toBe(true);
+        expect(openSpy).toHaveBeenLastCalledWith("b.ts", undefined, expect.objectContaining({ exact: true }));
+        draftsPreserved();
+      } finally {
+        openSpy?.mockRestore();
+        if (previous) Object.defineProperty(navigator, "platform", previous);
+        else Reflect.deleteProperty(navigator, "platform");
+      }
+    });
+
+    it.each([
+      ["ArrowLeft", false], ["ArrowRight", false], ["ArrowLeft", true], ["ArrowRight", true],
+    ] as const)("releases macOS Option word editing to the target for %s (Shift=%s)", async (key, shiftKey) => {
+      const previous = Object.getOwnPropertyDescriptor(navigator, "platform");
+      Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+      try {
+        const editor = await setup([tab("a.ts"), tab("b.ts")]);
+        fireEvent.select(editor, { target: { selectionStart: 1, selectionEnd: 1 } });
+        fireEvent.click(screen.getByRole("tab", { name: "b.ts" }));
+        await settleEditorTimers();
+        const current = useAppStore.getState().editorTabs;
+        const event = new KeyboardEvent("keydown", { key, code: key, altKey: true, shiftKey, bubbles: true, cancelable: true });
+        fireEvent(editor, event);
+        expect(event.defaultPrevented).toBe(false);
+        expect(useAppStore.getState().activeTabPath).toBe("b.ts");
+        expect(useAppStore.getState().editorTabs).toBe(current);
+        draftsPreserved();
+      } finally {
+        if (previous) Object.defineProperty(navigator, "platform", previous);
+        else Reflect.deleteProperty(navigator, "platform");
+      }
+    });
+
+    it.each([
+      { key: "ArrowLeft", code: "ArrowLeft", ctrlKey: true, altKey: true },
+      { key: "ArrowLeft", code: "ArrowLeft", altKey: true, metaKey: true },
+      { key: "ArrowLeft", code: "ArrowLeft", altKey: true, shiftKey: true },
+      { key: "-", code: "Minus", ctrlKey: true, metaKey: true },
+    ])("does not hijack an extra-modifier text combination: %j", async (init) => {
+      const editor = await setup();
+      const event = new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true });
+      fireEvent(editor, event);
+      expect(event.defaultPrevented).toBe(false);
+      expect(useAppStore.getState().activeTabPath).toBe("a.ts");
+    });
+
+    it("does not start history navigation for composing or already-consumed events", async () => {
+      const previous = Object.getOwnPropertyDescriptor(navigator, "platform");
+      Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+      let openSpy: ReturnType<typeof vi.spyOn> | undefined;
+      try {
+        const editor = await setup([tab("a.ts"), tab("b.ts")]);
+        fireEvent.select(editor, { target: { selectionStart: 1, selectionEnd: 1 } });
+        fireEvent.click(screen.getByRole("tab", { name: "b.ts" }));
+        await settleEditorTimers();
+        openSpy = vi.spyOn(useAppStore.getState(), "openEditorFile").mockImplementation(() => {});
+        for (const extra of [{ isComposing: true }, { keyCode: 229 }]) {
+          const event = new KeyboardEvent("keydown", { key: "-", code: "Minus", ctrlKey: true, bubbles: true, cancelable: true, ...extra });
+          fireEvent(editor, event);
+          expect(event.defaultPrevented).toBe(false);
+        }
+        const consumed = (event: KeyboardEvent) => event.preventDefault();
+        editor.addEventListener("keydown", consumed);
+        fireEvent.keyDown(editor, { key: "-", code: "Minus", ctrlKey: true });
+        editor.removeEventListener("keydown", consumed);
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(useAppStore.getState().activeTabPath).toBe("b.ts");
+      } finally {
+        openSpy?.mockRestore();
+        if (previous) Object.defineProperty(navigator, "platform", previous);
+        else Reflect.deleteProperty(navigator, "platform");
+      }
+    });
+
+    const dragEvent = (type: string, clientX: number, transfer = { effectAllowed: "", dropEffect: "", setData: vi.fn() }) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperties(event, { clientX: { value: clientX }, dataTransfer: { value: transfer } });
+      return event;
+    };
+    const tabRects = () => {
+      const list = screen.getByRole("tablist", { name: "打开的文件" });
+      for (const [index, row] of [...list.querySelectorAll<HTMLElement>(".editor-tab")].entries()) {
+        vi.spyOn(row, "getBoundingClientRect").mockReturnValue({ x: index * 100, y: 0, left: index * 100, right: (index + 1) * 100, top: 0, bottom: 35, width: 100, height: 35, toJSON: () => ({}) });
+      }
+      vi.spyOn(list, "getBoundingClientRect").mockReturnValue({ x: 0, y: 0, left: 0, right: 300, top: 0, bottom: 35, width: 300, height: 35, toJSON: () => ({}) });
+      return list;
+    };
+    const dragTo = (source: string, clientX: number) => {
+      const list = tabRects();
+      const row = screen.getByRole("tab", { name: source }).closest(".editor-tab")!;
+      const transfer = { effectAllowed: "", dropEffect: "", setData: vi.fn() };
+      fireEvent(row, dragEvent("dragstart", 10, transfer));
+      fireEvent(list, dragEvent("dragover", clientX, transfer));
+      fireEvent(list, dragEvent("drop", clientX, transfer));
+      fireEvent(row, dragEvent("dragend", clientX, transfer));
+    };
+
+    it("reorders the same dirty tab before the first tab and then to the end while retaining the active model", async () => {
+      const tabs = [tab("a.ts"), tab("b.ts"), tab("c.ts", { content: "DIRTY_C_DRAFT" })];
+      const editor = await setup(tabs);
+      fireEvent.select(editor, { target: { selectionStart: 2, selectionEnd: 6 } });
+      editor.scrollTop = 105;
+      const modelPath = editor.getAttribute("data-model-path");
+      expect(screen.getByRole("tab", { name: "c.ts" }).closest(".editor-tab")!.getAttribute("draggable")).toBe("true");
+      dragTo("c.ts", 1);
+      expect(useAppStore.getState().editorTabs).toEqual([tabs[2], tabs[0], tabs[1]]);
+      expect(screen.getAllByRole("tab").map(item => item.getAttribute("aria-label"))).toEqual(["c.ts", "a.ts", "b.ts"]);
+      dragTo("c.ts", 299);
+      expect(useAppStore.getState().editorTabs).toEqual(tabs);
+      expect(screen.getByTestId("monaco-editor")).toBe(editor);
+      expect(editor.getAttribute("data-model-path")).toBe(modelPath);
+      expect([editor.selectionStart, editor.selectionEnd, editor.scrollTop]).toEqual([2, 6, 105]);
+      expect(useAppStore.getState().activeTabPath).toBe("a.ts");
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      expect(readWorkspaceFile).not.toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it("leaves normal clicks, cancelled drags, invalid external drops and action-button drags in the same order", async () => {
+      const tabs = [tab("a.ts"), tab("b.ts"), tab("c.ts", { content: "DIRTY_C_DRAFT" })];
+      await setup(tabs);
+      fireEvent.click(screen.getByRole("tab", { name: "b.ts" }));
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["a.ts", "b.ts", "c.ts"]);
+      const list = tabRects();
+      const row = screen.getByRole("tab", { name: "c.ts" }).closest(".editor-tab")!;
+      fireEvent(row, dragEvent("dragstart", 240));
+      fireEvent(row, dragEvent("dragend", 5));
+      fireEvent(list, dragEvent("drop", 5));
+      const closeButton = screen.getByRole("button", { name: "关闭 c.ts", exact: true });
+      const actionDrag = dragEvent("dragstart", 240);
+      fireEvent(closeButton, actionDrag);
+      expect(actionDrag.defaultPrevented).toBe(true);
+      fireEvent(list, dragEvent("drop", 5));
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["a.ts", "b.ts", "c.ts"]);
+      expect(compareWriteWorkspaceFile).not.toHaveBeenCalled();
+      draftsPreserved();
+    });
+
+    it("keeps the fixed partition when ordinary and pinned tabs are dragged across its boundary", async () => {
+      const tabs = [tab("p1.ts", { pinned: true }), tab("p2.ts", { pinned: true }), tab("a.ts"), tab("b.ts")];
+      await setup(tabs, "a.ts");
+      dragTo("b.ts", 1);
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["p1.ts", "p2.ts", "b.ts", "a.ts"]);
+      dragTo("p2.ts", 399);
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["p1.ts", "p2.ts", "b.ts", "a.ts"]);
+      dragTo("p2.ts", 1);
+      expect(useAppStore.getState().editorTabs.map(item => item.path)).toEqual(["p2.ts", "p1.ts", "b.ts", "a.ts"]);
+      expect(useAppStore.getState().editorTabs.map(item => Boolean(item.pinned))).toEqual([true, true, false, false]);
+      expect(useAppStore.getState().activeTabPath).toBe("a.ts");
+      draftsPreserved();
+    });
   });
 });

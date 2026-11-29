@@ -3,9 +3,43 @@ import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { showChoice, showConfirm } from "./DialogService";
 
-afterEach(cleanup);
+afterEach(() => {
+  for (const dialog of document.querySelectorAll(".mc-service-dialog-panel")) fireEvent.keyDown(dialog, { key: "Escape" });
+  cleanup();
+});
 
 describe("permission choice dialogs", () => {
+  it.each(["保存", "放弃", "取消", "Escape"] as const)("offers three explicit save-close results through the shared choice dialog: %s", async (action) => {
+    let result!: Promise<boolean | null>;
+    act(() => { result = showChoice({ title: "要保存对 a.ts 的更改吗？", message: "如果不保存，更改将丢失。",
+      confirmLabel: "保存", cancelLabel: "放弃", dismissLabel: "取消", initialFocus: "dismiss" }); });
+    const dialog = screen.getByRole("dialog", { name: "要保存对 a.ts 的更改吗？" });
+    expect(screen.getAllByRole("button").map(button => button.textContent)).toEqual(["取消", "放弃", "保存"]);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "取消", exact: true }));
+    expect(screen.getByRole("button", { name: "保存", exact: true }).getAttribute("data-variant")).toBe("primary");
+    if (action === "Escape") fireEvent.keyDown(dialog, { key: "Escape" });
+    else fireEvent.click(screen.getByRole("button", { name: action, exact: true }));
+    expect(await result).toBe(action === "保存" ? true : action === "放弃" ? false : null);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps the save-close choice open during composing Escape and preserves the original two-button API", async () => {
+    let result!: Promise<boolean | null>;
+    act(() => { result = showChoice({ title: "保存选择", message: "确认", confirmLabel: "保存", cancelLabel: "放弃", dismissLabel: "取消" }); });
+    const dialog = screen.getByRole("dialog", { name: "保存选择" });
+    fireEvent.keyDown(dialog, { key: "Escape", isComposing: true });
+    expect(screen.getByRole("dialog", { name: "保存选择" })).toBe(dialog);
+    fireEvent.keyDown(dialog, { key: "Escape", keyCode: 229 });
+    expect(screen.getByRole("dialog", { name: "保存选择" })).toBe(dialog);
+    fireEvent.click(screen.getByRole("button", { name: "取消", exact: true }));
+    expect(await result).toBeNull();
+    let legacy!: Promise<boolean>;
+    act(() => { legacy = showConfirm({ title: "旧确认", message: "确认" }); });
+    expect(screen.getAllByRole("button").map(button => button.textContent)).toEqual(["取消", "确认"]);
+    fireEvent.click(screen.getByRole("button", { name: "取消", exact: true }));
+    expect(await legacy).toBe(false);
+  });
+
   it.each(["继续", "使用完全访问", "Escape"] as const)("distinguishes %s from closing the dialog", async (action) => {
     let result!: Promise<boolean | null>;
     act(() => { result = showChoice({ title: "Ultra 权限选择", message: "当前使用完全访问", cancelLabel: "继续", confirmLabel: "使用完全访问", danger: true }); });

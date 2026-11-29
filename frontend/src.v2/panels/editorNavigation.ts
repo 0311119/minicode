@@ -1,4 +1,12 @@
 export interface EditorLocation { path: string; line: number; column: number }
+
+// Workbench history keys differ from the editor's native word-navigation keys.
+export const editorHistoryShortcuts = (platform: string) => platform.startsWith("Mac")
+  ? { back: "Ctrl+Minus", forward: "Ctrl+Shift+Minus" }
+  : platform.startsWith("Win")
+    ? { back: "Alt+ArrowLeft", forward: "Alt+ArrowRight" }
+    : { back: "Ctrl+Alt+Minus", forward: "Ctrl+Shift+Minus" };
+
 export class EditorNavigation {
   entries: EditorLocation[] = [];
   index = -1;

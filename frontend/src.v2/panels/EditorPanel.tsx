@@ -2,7 +2,7 @@ import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { lazy, Suspense } from "react";
 import type { EditorProps as MonacoEditorProps } from "@monaco-editor/react";
-import { ArrowLeft, ArrowRight, Braces, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, MoreHorizontal, RefreshCw, Sparkles, X } from "../lib/icons";
+import { ArrowLeft, ArrowRight, Braces, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, MoreHorizontal, Pin, RefreshCw, Sparkles, X } from "../lib/icons";
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
@@ -11,7 +11,7 @@ import { editorPathComparisonKey, editorPathsEqual, editorStateForWorkspace, loa
 import { workspaceRawResourceUrlWithToken } from "../protocol/api";
 import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner, workspaceViewRoot, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
-import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
+import { formatShortcutForDisplay, matchesShortcut } from "../lib/keyboard-shortcuts";
 import {
   compareWriteWorkspaceFile,
   readWorkspaceFile,
@@ -55,7 +55,7 @@ import { registerWorkspaceEditorSurface, retainsWorkspaceBufferEditModel } from 
 import { miniCodeCodeEditingOptions } from "./monacoEditorFeatures";
 import { codeFontFamily, THEME_FONTS_READY } from "../lib/theme-fonts";
 import "./EditorChrome.css";
-import { EditorNavigation } from "./editorNavigation";
+import { EditorNavigation, editorHistoryShortcuts } from "./editorNavigation";
 import { formatEditorModel } from "./editorNativeServices";
 import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePredictionTabAcceptance, triggerInlinePrediction } from "./editorInlineCompletion";
 const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => ({ default: module.EditorSymbols })));
@@ -595,6 +595,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
 
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
   const navigation = useMemo(() => new EditorNavigation(), [workingDirectory]);
+  const historyShortcuts = editorHistoryShortcuts(navigator.platform);
+  const historyBackShortcut = formatShortcutForDisplay(historyShortcuts.back);
+  const historyForwardShortcut = formatShortcutForDisplay(historyShortcuts.forward);
   const navigating = useRef(false);
   const [, refreshNavigation] = useState(0);
   const [symbolMode, setSymbolMode] = useState<"file" | "project" | null>(null);
@@ -614,6 +617,35 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const [saveStatus, setSaveStatus] = useState<"idle" | "saved" | "error">("idle");
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; path: string; workspaceRoot: string } | null>(null);
   const tabListRef = useRef<HTMLDivElement>(null);
+  const pendingCloseTabsRef = useRef(new Map<string, Promise<boolean>>());
+  const draggedTabRef = useRef<{ id: string; workspaceRoot: string } | null>(null);
+  const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
+  const [tabDropIndex, setTabDropIndex] = useState<number | null>(null);
+  const finishTabDrag = () => {
+    draggedTabRef.current = null;
+    setDraggedTabId(null);
+    setTabDropIndex(null);
+  };
+  useEffect(() => { finishTabDrag(); }, [workingDirectory]);
+  const tabDropPosition = (clientX: number) => {
+    const dragged = draggedTabRef.current;
+    const state = useAppStore.getState();
+    if (!dragged || !workspaceRootsEqual(dragged.workspaceRoot, state.workingDirectory)) return null;
+    const fromIndex = state.editorTabs.findIndex((tab) => tab.id === dragged.id);
+    if (fromIndex < 0 || !tabListRef.current) return null;
+    const rows = [...tabListRef.current.querySelectorAll<HTMLElement>(".editor-tab")];
+    const beforeIndex = rows.findIndex((row) => {
+      const rect = row.getBoundingClientRect();
+      return clientX < rect.left + rect.width / 2;
+    });
+    const insertionIndex = beforeIndex < 0 ? rows.length : beforeIndex;
+    const pinnedCount = state.editorTabs.filter((tab) => tab.pinned).length;
+    const pinned = state.editorTabs[fromIndex].pinned;
+    const firstIndex = pinned ? 0 : pinnedCount;
+    const lastIndex = pinned ? pinnedCount - 1 : state.editorTabs.length - 1;
+    const targetIndex = Math.max(firstIndex, Math.min(lastIndex, insertionIndex - (fromIndex < insertionIndex ? 1 : 0)));
+    return { dragged, targetIndex, indicatorIndex: targetIndex >= fromIndex ? targetIndex + 1 : targetIndex };
+  };
   const editorRef = useRef<MonacoEditorInstance | null>(null);
   const selectionAskWidgetButtonRef = useRef<HTMLButtonElement | null>(null);
   const persistReadingPositionRef = useRef(() => {});
@@ -736,8 +768,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const veryCompactToolbar = toolbarWidth > 0 && toolbarWidth < (showSelectionAskFallback ? 300 : 250);
   const toolbarOverflowItems: ContextMenuItem[] = [
     ...(isCodeWorkbench || veryCompactToolbar ? [
-      { label: tr("返回上一位置"), icon: <ArrowLeft size={14} />, shortcut: "Alt+←", disabled: navigation.index <= 0, onClick: () => navigateHistory(-1) },
-      { label: tr("前进到下一位置"), icon: <ArrowRight size={14} />, shortcut: "Alt+→", disabled: navigation.index >= navigation.entries.length - 1, onClick: () => navigateHistory(1) },
+      { label: tr("返回上一位置"), icon: <ArrowLeft size={14} />, shortcut: historyBackShortcut, disabled: navigation.index <= 0, onClick: () => navigateHistory(-1) },
+      { label: tr("前进到下一位置"), icon: <ArrowRight size={14} />, shortcut: historyForwardShortcut, disabled: navigation.index >= navigation.entries.length - 1, onClick: () => navigateHistory(1) },
     ] : []),
     ...((isCodeWorkbench || compactToolbar) && !canRenderMarkdown ? [
       { label: tr("文件大纲"), icon: <Braces size={15} />, shortcut: outlineShortcut || undefined, onClick: () => setSymbolMode("file") },
@@ -1052,6 +1084,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         const currentTab = workspace.editorTabs.find((candidate) => candidate.id === saveEpochKey);
         if (!currentTab || currentTab.original !== saveOriginal || (currentTab.contentHash ?? "") !== expectedHash
           || loadEpochRef.current.get(saveEpochKey) !== saveEpoch) return { path: currentTab?.path ?? savePath, status: "ignored" };
+        const currentOwner = resolveEditorWorkspaceOwner(currentTab.workspaceOwner, currentTab.path, saveWorkspace);
+        if (saveOwner?.session_id !== currentOwner?.session_id
+          || saveOwner?.conversation_id !== currentOwner?.conversation_id
+          || saveOwner?.environment_id !== currentOwner?.environment_id) return { path: currentTab.path, status: "ignored" };
         const currentPath = currentTab.path;
         const saveIsVisible = workspaceRootsEqual(state.workingDirectory, saveWorkspace)
           && editorPathsEqual(state.activeTabPath, currentPath, saveWorkspace);
@@ -1283,37 +1319,81 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     setRightStackTab("diff");
   };
 
-  const handleCloseTab = async (path: string) => {
-    let state = useAppStore.getState();
-    if (!workspaceRootsEqual(state.workingDirectory, workingDirectory)) return false;
-    if (state.editorTabs.some(tab => editorPathsEqual(tab.path, path, workingDirectory) && tab.recoveryPending)) {
-      const restored = await restoreWorkspaceEditorDrafts(workingDirectory);
-      useAppStore.setState(current => workspaceRootsEqual(current.workingDirectory, workingDirectory)
-        ? { editorTabs: mergeRestoredEditorTabs(current.editorTabs, restored, workingDirectory) } : {});
-      state = useAppStore.getState();
-      if (!workspaceRootsEqual(state.workingDirectory, workingDirectory)) return false;
+  const handleCloseTab = (path: string, { allowPinned = false, expectedId }: { allowPinned?: boolean; expectedId?: string } = {}): Promise<boolean> => {
+    const state = useAppStore.getState();
+    if (!workspaceRootsEqual(state.workingDirectory, workingDirectory)) return Promise.resolve(false);
+    const initialTab = state.editorTabs.find((tab) => editorPathsEqual(tab.path, path, workingDirectory));
+    if (!initialTab) return Promise.resolve(true);
+    if ((expectedId && initialTab.id !== expectedId) || (initialTab.pinned && !allowPinned)) return Promise.resolve(false);
+    if (!initialTab.recoveryPending && initialTab.content === initialTab.original) {
+      closeEditorTab(initialTab.path);
+      return Promise.resolve(true);
     }
-    const tab = state.editorTabs.find((t) => editorPathsEqual(t.path, path, workingDirectory));
-    if (tab && tab.content !== tab.original) {
-      const { showConfirm } = await import("../overlays/DialogService");
-      const ok = await showConfirm({
-        title: tr("放弃更改"),
-        message: tr("确定放弃对 {v0} 的更改吗？", { v0: basename(path) }),
-        confirmLabel: tr("放弃"),
-        danger: true,
-      });
-      if (!ok) return false;
+    const pending = pendingCloseTabsRef.current.get(initialTab.id);
+    if (pending) return pending;
+    const closeConversationId = state.conversationId;
+    const runtimeOwner = workspaceRequestOwner();
+    const closeScopeIsCurrent = () => {
       const current = useAppStore.getState();
-      if (!workspaceRootsEqual(current.workingDirectory, workingDirectory)
-        || !current.editorTabs.includes(tab)) return false;
-    }
-    closeEditorTab(path);
-    return true;
+      const currentOwner = workspaceRequestOwner();
+      return workspaceRootsEqual(current.workingDirectory, workingDirectory)
+        && current.conversationId === closeConversationId
+        && currentOwner?.session_id === runtimeOwner?.session_id
+        && currentOwner?.conversation_id === runtimeOwner?.conversation_id;
+    };
+    const request = (async () => {
+      if (initialTab.recoveryPending) {
+        let restored: EditorTab[];
+        try { restored = await restoreWorkspaceEditorDrafts(workingDirectory); }
+        catch { return false; } // Recovery reports its own error and retains the unknown draft.
+        if (!closeScopeIsCurrent()) return false;
+        const current = useAppStore.getState();
+        if (!current.editorTabs.some(tab => tab.id === initialTab.id && editorPathsEqual(tab.path, path, workingDirectory))) return false;
+        useAppStore.setState(next => ({ editorTabs: mergeRestoredEditorTabs(next.editorTabs, restored, workingDirectory) }));
+      }
+      const tab = useAppStore.getState().editorTabs.find((candidate) => candidate.id === initialTab.id);
+      if (!tab || !closeScopeIsCurrent() || (tab.pinned && !allowPinned)) return false;
+      if (tab.content !== tab.original) {
+        const canSave = !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && !isPreviewableMediaPath(tab.path);
+        const { showChoice, showConfirm } = await import("../overlays/DialogService");
+        const choice = canSave ? await showChoice({
+          title: tr("要保存对 {v0} 的更改吗？", { v0: basename(tab.path) }),
+          message: tr("如果不保存，更改将丢失。"),
+          confirmLabel: tr("保存"), cancelLabel: tr("放弃"), dismissLabel: tr("取消"), initialFocus: "dismiss",
+        }) : (await showConfirm({
+          title: tr("放弃更改"), message: tr("确定放弃对 {v0} 的更改吗？", { v0: basename(tab.path) }),
+          confirmLabel: tr("放弃"), danger: true,
+        }) ? false : null);
+        if (choice !== true && choice !== false) return false;
+        const current = useAppStore.getState();
+        if (!closeScopeIsCurrent() || !current.editorTabs.includes(tab) || (tab.pinned && !allowPinned)) return false;
+        if (choice === true) {
+          const result = await saveTab(tab, workingDirectory, true);
+          const afterSave = useAppStore.getState();
+          const savedTab = afterSave.editorTabs.find(candidate => candidate.id === tab.id);
+          if (!closeScopeIsCurrent() || result.status !== "saved" || !savedTab
+            || !editorPathsEqual(savedTab.path, result.path, workingDirectory)
+            || savedTab.content !== savedTab.original || (savedTab.pinned && !allowPinned)) {
+            if (closeScopeIsCurrent() && !editorPathsEqual(afterSave.activeTabPath, tab.path, workingDirectory)) {
+              if (result.status === "conflict") pushToast(tr("{v0} 已在磁盘上更改。为避免覆盖，已跳过保存。", { v0: basename(tab.path) }), "warning", 4200);
+              else if (result.status === "failed") pushToast(tr("保存失败：{v0}", { v0: basename(tab.path) }), "error", 3500);
+            }
+            return false;
+          }
+          closeEditorTab(savedTab.path);
+          return true;
+        }
+      }
+      closeEditorTab(tab.path);
+      return true;
+    })().finally(() => pendingCloseTabsRef.current.delete(initialTab.id));
+    pendingCloseTabsRef.current.set(initialTab.id, request);
+    return request;
   };
 
-  const handleCloseTabs = async (paths: string[]) => {
-    for (const path of paths) {
-      if (!await handleCloseTab(path)) break;
+  const handleCloseTabs = async (targets: EditorTab[]) => {
+    for (const tab of targets) {
+      if (!await handleCloseTab(tab.path, { expectedId: tab.id })) break;
     }
   };
 
@@ -1568,11 +1648,15 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         <aside id={explorerId} className="mc-editor-explorer" aria-label={tr("项目文件")} style={{ display: editorExplorerOpen ? "flex" : "none" }}>
           <FileTree />
         </aside>
-        <div className="mc-editor-document" onKeyDownCapture={(event) => {
+        <div className="mc-editor-document" onKeyDown={(event) => {
+          if (event.defaultPrevented || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.key === "Process") return;
+          const direction = matchesShortcut(event.nativeEvent, historyShortcuts.back) ? -1
+            : matchesShortcut(event.nativeEvent, historyShortcuts.forward) ? 1 : 0;
+          if (!direction || navigation.index + direction < 0 || navigation.index + direction >= navigation.entries.length) return;
+          event.preventDefault(); event.stopPropagation(); navigateHistory(direction);
+        }} onKeyDownCapture={(event) => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && hasActiveSelection) {
         event.preventDefault(); event.stopPropagation(); askAboutSelection(editorRef.current!);
-      } else if (event.altKey && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
-        event.preventDefault(); event.stopPropagation(); navigateHistory(event.key === "ArrowLeft" ? -1 : 1);
       } else if ((event.ctrlKey || event.metaKey) && (event.key.toLowerCase() === "t" || (event.shiftKey && event.key.toLowerCase() === "o")) && !canRenderMarkdown) {
         event.preventDefault(); event.stopPropagation(); setSymbolMode(event.key.toLowerCase() === "t" ? "project" : "file");
       } else if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyZ") {
@@ -1592,7 +1676,28 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             onClick={() => setEditorExplorerOpen(!editorExplorerOpen)}
           ><FolderTree size={16} aria-hidden="true" /></button>
       {showEditorTabs && tabs.length > 0 && (
-        <div ref={tabListRef} role="tablist" aria-label={tr("打开的文件")} className="mc-editor-tabs">
+        <div ref={tabListRef} role="tablist" aria-label={tr("打开的文件")} className="mc-editor-tabs"
+          onDragOver={(event) => {
+            const position = tabDropPosition(event.clientX);
+            if (!position) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = "move";
+            setTabDropIndex(position.indicatorIndex);
+            const list = event.currentTarget;
+            const rect = list.getBoundingClientRect();
+            if (event.clientX < rect.left + 24) list.scrollLeft -= 12;
+            else if (event.clientX > rect.right - 24) list.scrollLeft += 12;
+          }}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setTabDropIndex(null);
+          }}
+          onDrop={(event) => {
+            const position = tabDropPosition(event.clientX);
+            if (!position) return;
+            event.preventDefault();
+            useAppStore.getState().moveEditorTab(position.dragged.id, position.targetIndex, position.dragged.workspaceRoot);
+            finishTabDrag();
+          }}>
           {tabs.map((tab, tabIndex) => {
             const tabDirty = tab.content !== tab.original;
             const active = editorPathsEqual(tab.path, activeTabPath, workingDirectory);
@@ -1604,6 +1709,18 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                 data-active={active || undefined}
                 data-preview={tab.preview || undefined}
                 data-pinned={tab.pinned || undefined}
+                data-dragging={draggedTabId === tab.id || undefined}
+                data-drop-before={tabDropIndex === tabIndex || undefined}
+                data-drop-after={tabIndex === tabs.length - 1 && tabDropIndex === tabs.length || undefined}
+                draggable
+                onDragStart={(event) => {
+                  if ((event.target as Element).closest(".editor-tab-close")) { event.preventDefault(); return; }
+                  draggedTabRef.current = { id: tab.id, workspaceRoot: workingDirectory };
+                  setDraggedTabId(tab.id);
+                  event.dataTransfer.effectAllowed = "move";
+                  event.dataTransfer.setData("application/x-minicode-editor-tab", tab.id);
+                }}
+                onDragEnd={finishTabDrag}
                 onDoubleClick={() => useAppStore.getState().keepEditorTab(tab.path)}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -1625,6 +1742,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   tabIndex={active ? 0 : -1}
                   onClick={() => handleSetActive(tab.path)}
                   onKeyDown={(event) => {
+                    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
                     const nextIndex = event.key === "ArrowRight" ? (tabIndex + 1) % tabs.length
                       : event.key === "ArrowLeft" ? (tabIndex - 1 + tabs.length) % tabs.length
                       : event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : -1;
@@ -1641,7 +1759,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                     {fileIcon(tab.path, { size: 16, className: "editor-tab-file-icon-svg" })}
                   </span>
                 <span className="overflow-hidden text-ellipsis whitespace-nowrap">
-                  {tab.pinned ? "· " : ""}{basename(tab.path)}
+                  {basename(tab.path)}
                 </span>
                 </button>
                 <button
@@ -1649,15 +1767,16 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   className="editor-tab-close"
                   data-dirty={tabDirty || undefined}
                   tabIndex={active ? 0 : -1}
-                  title={tabDirty ? tr("未保存 · 关闭标签页") : tr("关闭标签页")}
-                  aria-label={tr("关闭 {v0}", { v0: basename(tab.path) })}
+                  title={tab.pinned ? tr("取消固定标签") : tabDirty ? tr("未保存 · 关闭标签页") : tr("关闭标签页")}
+                  aria-label={tab.pinned ? `${tr("取消固定标签")} ${basename(tab.path)}` : tr("关闭 {v0}", { v0: basename(tab.path) })}
                   onClick={(event) => {
                     event.stopPropagation();
-                    handleCloseTab(tab.path);
+                    if (tab.pinned) useAppStore.getState().pinEditorTab(tab.path, false);
+                    else void handleCloseTab(tab.path);
                   }}
                 >
                   {tabDirty && <Circle className="editor-tab-dirty" size={9} fill="currentColor" aria-hidden="true" />}
-                  <X className="editor-tab-dismiss" size={14} aria-hidden="true" />
+                  {tab.pinned ? <Pin className="editor-tab-dismiss" size={14} aria-hidden="true" /> : <X className="editor-tab-dismiss" size={14} aria-hidden="true" />}
                 </button>
               </div>
             );
@@ -1670,8 +1789,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         <div ref={isCodeWorkbench ? undefined : toolbarRef} className="mc-editor-toolbar" data-compact={compactToolbar ? (veryCompactToolbar ? "tight" : "true") : undefined}>
           {!isCodeWorkbench && !veryCompactToolbar && (
             <div className="mc-editor-actions" role="toolbar" aria-label={tr("代码导航")}>
-              <button type="button" aria-label={tr("返回上一位置")} title={tr("返回 · Alt+←")} disabled={navigation.index <= 0} onClick={() => navigateHistory(-1)}><ArrowLeft size={14} /></button>
-              <button type="button" aria-label={tr("前进到下一位置")} title={tr("前进 · Alt+→")} disabled={navigation.index >= navigation.entries.length - 1} onClick={() => navigateHistory(1)}><ArrowRight size={14} /></button>
+              <button type="button" aria-label={tr("返回上一位置")} title={`${tr("返回上一位置")} · ${historyBackShortcut}`} disabled={navigation.index <= 0} onClick={() => navigateHistory(-1)}><ArrowLeft size={14} /></button>
+              <button type="button" aria-label={tr("前进到下一位置")} title={`${tr("前进到下一位置")} · ${historyForwardShortcut}`} disabled={navigation.index >= navigation.entries.length - 1} onClick={() => navigateHistory(1)}><ArrowRight size={14} /></button>
             </div>
           )}
           <EditorBreadcrumbs path={activeTab!.path} displayPath={activeDisplayPath} workspaceRoot={workingDirectory}
@@ -1979,20 +2098,24 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             { label: tabs.find((tab) => tab.path === ctxMenu.path)?.pinned ? tr("取消固定标签") : tr("固定标签"),
               onClick: () => useAppStore.getState().pinEditorTab(ctxMenu.path, !tabs.find((tab) => tab.path === ctxMenu.path)?.pinned) },
             { label: tr("保留标签"), onClick: () => useAppStore.getState().keepEditorTab(ctxMenu.path) },
-            { label: tr("关闭标签页"), onClick: () => handleCloseTab(ctxMenu.path) },
+            { label: tr("关闭标签页"), onClick: () => handleCloseTab(ctxMenu.path, { allowPinned: true }) },
             {
               label: tr("关闭其他标签页"),
               onClick: () => {
-                const paths = tabs.filter((tab) => !tab.pinned && !editorPathsEqual(tab.path, ctxMenu.path, workingDirectory)).map((tab) => tab.path);
-                void handleCloseTabs(paths);
+                const state = useAppStore.getState();
+                state.keepEditorTab(ctxMenu.path);
+                const targets = state.editorTabs.filter((tab) => !tab.pinned && !editorPathsEqual(tab.path, ctxMenu.path, workingDirectory));
+                void handleCloseTabs(targets);
               },
             },
-            { label: tr("关闭所有标签页"), onClick: () => { void handleCloseTabs(tabs.map((tab) => tab.path)); } },
+            { label: tr("关闭所有标签页"), onClick: () => { void handleCloseTabs(useAppStore.getState().editorTabs.filter((tab) => !tab.pinned)); } },
             {
               label: tr("关闭右侧标签页"),
               onClick: () => {
-                const idx = tabs.findIndex((t) => editorPathsEqual(t.path, ctxMenu.path, workingDirectory));
-                void handleCloseTabs(tabs.slice(idx + 1).filter((tab) => !tab.pinned).map((tab) => tab.path));
+                const state = useAppStore.getState();
+                if (state.activeTabPath) state.keepEditorTab(state.activeTabPath);
+                const idx = state.editorTabs.findIndex((tab) => editorPathsEqual(tab.path, ctxMenu.path, workingDirectory));
+                if (idx >= 0) void handleCloseTabs(state.editorTabs.slice(idx + 1).filter((tab) => !tab.pinned));
               },
             },
             { separator: true, label: "" },

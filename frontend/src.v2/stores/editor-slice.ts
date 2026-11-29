@@ -74,6 +74,21 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
     keepEditorTab: (path) => set((state) => ({
       editorTabs: state.editorTabs.map((tab) => editorPathsEqual(tab.path, path, state.workingDirectory) ? { ...tab, preview: false } : tab),
     })),
+    moveEditorTab: (tabId, targetIndex, workspaceRoot = get().workingDirectory) => set((state) => {
+      if (!workspaceRootsEqual(workspaceRoot, state.workingDirectory) || !Number.isFinite(targetIndex)) return {};
+      const fromIndex = state.editorTabs.findIndex((tab) => tab.id === tabId);
+      if (fromIndex < 0) return {};
+      const tab = state.editorTabs[fromIndex];
+      const pinnedCount = state.editorTabs.filter((entry) => entry.pinned).length;
+      const firstIndex = tab.pinned ? 0 : pinnedCount;
+      const lastIndex = tab.pinned ? pinnedCount - 1 : state.editorTabs.length - 1;
+      const toIndex = Math.max(firstIndex, Math.min(lastIndex, Math.trunc(targetIndex)));
+      if (fromIndex === toIndex) return {};
+      const editorTabs = [...state.editorTabs];
+      editorTabs.splice(fromIndex, 1);
+      editorTabs.splice(toIndex, 0, tab.preview ? { ...tab, preview: false } : tab);
+      return { editorTabs };
+    }),
     setEditorTabLanguage: (path, language) => set((state) => ({
       editorTabs: state.editorTabs.map((tab) => editorPathsEqual(tab.path, path, state.workingDirectory) ? { ...tab, language } : tab),
     })),
@@ -224,7 +239,8 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         const normalizedPath = normalizeEditorPath(path, s.workingDirectory);
         const selected = s.editorTabs.find((t) => editorPathsEqual(t.path, normalizedPath, s.workingDirectory));
         if (!selected) return {};
-        const next = [selected];
+        const next = s.editorTabs.filter((tab) => tab === selected || tab.pinned)
+          .map((tab) => tab === selected && tab.preview ? { ...tab, preview: false } : tab);
         persistEditorTabs(next, s.workingDirectory);
         return {
           editorTabs: next,
@@ -236,7 +252,18 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
       }),
     closeAllEditorTabs: () =>
       set((s) => {
-        persistEditorTabs([], s.workingDirectory);
+        const next = s.editorTabs.filter((tab) => tab.pinned);
+        persistEditorTabs(next, s.workingDirectory);
+        if (next.length) {
+          const activeTabPath = next.some((tab) => editorPathsEqual(tab.path, s.activeTabPath, s.workingDirectory))
+            ? s.activeTabPath : [...next].sort((a, b) => (b.lastActivated ?? 0) - (a.lastActivated ?? 0))[0].path;
+          const activeEditorPath = next.some((tab) => editorPathsEqual(tab.path, s.activeEditorPath, s.workingDirectory))
+            ? s.activeEditorPath : activeTabPath;
+          const editorOpenRequests = s.editorOpenRequests.filter((request) => next.some((tab) => editorPathsEqual(tab.path, request.path, s.workingDirectory)));
+          const activeEditorOpenRequestId = editorOpenRequests.some((request) => request.id === s.activeEditorOpenRequestId)
+            ? s.activeEditorOpenRequestId : null;
+          return { editorTabs: next, activeTabPath, activeEditorPath, editorOpenRequests, activeEditorOpenRequestId };
+        }
         const panelSlots = panelSlotsAfterClosingLastEditor(s);
         persistPanelSlots(panelSlots);
         return {

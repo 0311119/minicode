@@ -21,9 +21,10 @@ interface ConfirmOptions {
   titleIcon?: ReactNode;
   confirmLabel?: string;
   cancelLabel?: string;
+  dismissLabel?: string;
   cancelDisabled?: boolean;
   danger?: boolean;
-  initialFocus?: "cancel" | "confirm";
+  initialFocus?: "cancel" | "confirm" | "dismiss";
   subscribe?: (listener: () => void) => () => void;
   resolveOptions?: () => ConfirmOptions;
 }
@@ -125,6 +126,7 @@ const ConfirmDialog = ({
   const { t: tr } = useI18n();
   const [liveOptions, setLiveOptions] = useState<ConfirmOptions>(initialOptions);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const dismissButtonRef = useRef<HTMLButtonElement>(null);
   const previousDangerRef = useRef(Boolean(liveOptions.danger));
 
   useEffect(() => {
@@ -137,7 +139,7 @@ const ConfirmDialog = ({
   useEffect(() => {
     const dangerNow = Boolean(liveOptions.danger);
     if (dangerNow && !previousDangerRef.current && !liveOptions.cancelDisabled) {
-      cancelButtonRef.current?.focus({ preventScroll: true });
+      (dismissButtonRef.current ?? cancelButtonRef.current)?.focus({ preventScroll: true });
     }
     previousDangerRef.current = dangerNow;
   }, [liveOptions.danger, liveOptions.cancelDisabled]);
@@ -150,6 +152,7 @@ const ConfirmDialog = ({
     titleIcon,
     confirmLabel,
     cancelLabel,
+    dismissLabel,
     cancelDisabled,
     danger,
     initialFocus = danger ? "cancel" : "confirm",
@@ -172,6 +175,16 @@ const ConfirmDialog = ({
       <div className="mc-service-dialog-message">{message}</div>
       {preview && <div className="mc-service-dialog-preview">{preview}</div>}
       <div className="mc-service-dialog-actions">
+        {onDismiss && dismissLabel && <button
+          ref={dismissButtonRef}
+          type="button"
+          className="mc-dialog-btn"
+          data-variant="ghost"
+          onClick={onDismiss}
+          autoFocus={initialFocus === "dismiss"}
+        >
+          {dismissLabel}
+        </button>}
         <button
           ref={cancelButtonRef}
           type="button"

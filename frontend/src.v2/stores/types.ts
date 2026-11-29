@@ -2469,6 +2469,7 @@ export interface EditorSlice {
   setWorkbenchPreferences: (patch: Partial<import("../lib/workbench-preferences").WorkbenchPreferences>) => void;
   pinEditorTab: (path: string, pinned: boolean) => void;
   keepEditorTab: (path: string) => void;
+  moveEditorTab: (tabId: string, targetIndex: number, workspaceRoot?: string) => void;
   editorTabs: EditorTab[];
   activeTabPath: string | null;
   editorExplorerOpen: boolean;

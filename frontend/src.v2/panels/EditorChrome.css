@@ -102,6 +102,20 @@
 }
 
 .editor-tab[data-active] { color: var(--text-primary); }
+.editor-tab[data-dragging] { opacity: .6; }
+.editor-tab[data-drop-before]::after,
+.editor-tab[data-drop-after]::after {
+  content: "";
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--accent-primary);
+  pointer-events: none;
+}
+.editor-tab[data-drop-before]::after { inset-inline-start: 0; }
+.editor-tab[data-drop-after]::after { inset-inline-end: 0; }
 .mc-editor-panel .editor-tab:hover { background: transparent; }
 
 .editor-tab::before {
@@ -146,6 +160,7 @@
 }
 
 .editor-tab[data-active] .editor-tab-close,
+.editor-tab[data-pinned] .editor-tab-close,
 .editor-tab-close[data-dirty],
 .editor-tab:hover .editor-tab-close,
 .editor-tab:focus-within .editor-tab-close { opacity: 1; }
