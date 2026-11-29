@@ -22,16 +22,18 @@ const OPTIMISTIC_PREFERENCE_KEYS: ReadonlySet<PreferenceKey> = new Set([
 type Snapshot = {
   preferences: DesktopPreferences | null;
   error: string;
+  loading: boolean;
   pendingKeys: ReadonlySet<PreferenceKey>;
 };
 export type DesktopPreferenceUpdateOptions = { silent?: boolean; rethrow?: boolean; optimistic?: boolean };
 
 function createPreferencesOwner(api: MiniCodeDesktop) {
   let committed: DesktopPreferences | null = null;
-  let snapshot: Snapshot = { preferences: null, error: "", pendingKeys: EMPTY_PENDING_KEYS };
+  let snapshot: Snapshot = { preferences: null, error: "", loading: false, pendingKeys: EMPTY_PENDING_KEYS };
   let revision = 0;
   let stop: (() => void) | undefined;
   let reading: Promise<DesktopPreferences> | undefined;
+  let loading = false;
   let writeSeq = 0;
   const listeners = new Set<() => void>();
   const pendingCounts = new Map<PreferenceKey, number>();
@@ -51,26 +53,41 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
   };
   const publish = (next: Snapshot) => { snapshot = next; for (const listener of listeners) listener(); };
   const publishCurrent = (error = "") => {
-    publish({ preferences: projectPreferences(), error, pendingKeys: pendingKeySet() });
+    publish({ preferences: projectPreferences(), error, loading, pendingKeys: pendingKeySet() });
   };
   const receive = (preferences: DesktopPreferences) => {
     revision++;
     committed = preferences;
     publishCurrent("");
   };
+  const retry = (): Promise<void> => {
+    const requested = revision;
+    if (!reading) {
+      try { reading = Promise.resolve(api.preferences.get()); }
+      catch (reason) { reading = Promise.reject(reason); }
+    }
+    const flight = reading;
+    loading = true;
+    publishCurrent("");
+    return flight.then(preferences => {
+      if (revision === requested) receive(preferences);
+    }, reason => {
+      if (revision === requested) publishCurrent(String(reason));
+    }).finally(() => {
+      if (reading !== flight) return;
+      reading = undefined;
+      loading = false;
+      publishCurrent(snapshot.error);
+    });
+  };
   return {
     getSnapshot: () => snapshot,
+    retry,
     subscribe(listener: () => void) {
       listeners.add(listener);
       if (listeners.size === 1) {
         stop = api.preferences.onChanged(receive);
-        const requested = revision;
-        reading ??= api.preferences.get().finally(() => { reading = undefined; });
-        void reading.then(preferences => {
-          if (revision === requested) receive(preferences);
-        }, reason => {
-          if (revision === requested) publish({ ...snapshot, error: String(reason), pendingKeys: pendingKeySet() });
-        });
+        void retry();
       }
       return () => { listeners.delete(listener); if (!listeners.size) { revision++; stop!(); stop = undefined; } };
     },
@@ -114,6 +131,9 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
             latestWrites.delete(entry.key);
           }
           if (entry.seq > (committedSeq.get(entry.key) ?? 0)) {
+            // An initial read or retry cannot replace a successful write,
+            // even when that write used the optimistic projection path.
+            revision++;
             committedSeq.set(entry.key, entry.seq);
             committed = committed
               ? { ...committed, [entry.key]: (preferences as unknown as Record<string, unknown>)[entry.key] }
@@ -159,8 +179,8 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
 }
 
 const owners = new WeakMap<MiniCodeDesktop, ReturnType<typeof createPreferencesOwner>>();
-const webSnapshot: Snapshot = { preferences: null, error: "", pendingKeys: EMPTY_PENDING_KEYS };
-const webOwner = { getSnapshot: () => webSnapshot, subscribe: () => () => {}, update: async (_patch: DesktopPreferencesPatch, _options?: DesktopPreferenceUpdateOptions) => {} };
+const webSnapshot: Snapshot = { preferences: null, error: "", loading: false, pendingKeys: EMPTY_PENDING_KEYS };
+const webOwner = { getSnapshot: () => webSnapshot, subscribe: () => () => {}, retry: async () => {}, update: async (_patch: DesktopPreferencesPatch, _options?: DesktopPreferenceUpdateOptions) => {} };
 
 export function useDesktopPreferences() {
   const api = desktop();
@@ -169,5 +189,5 @@ export function useDesktopPreferences() {
     if (!owners.has(api)) owners.set(api, createPreferencesOwner(api));
     owner = owners.get(api)!;
   }
-  return { ...useSyncExternalStore(owner.subscribe, owner.getSnapshot), update: owner.update };
+  return { ...useSyncExternalStore(owner.subscribe, owner.getSnapshot), update: owner.update, retry: owner.retry };
 }

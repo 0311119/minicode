@@ -9,7 +9,7 @@ import { pushToast } from "./ToastContainer";
 export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
   const { t } = useI18n();
   const desktopRuntime = isDesktop();
-  const { preferences, error, pendingKeys, update } = useDesktopPreferences();
+  const { preferences, error, loading, pendingKeys, update, retry } = useDesktopPreferences();
   const [soundSaving, setSoundSaving] = useState(false);
   const soundSavingRef = useRef(false);
   const previewControllerRef = useRef<AbortController | null>(null);
@@ -95,7 +95,10 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
     );
   }
 
-  if (error) return <p className="settings-inline-error" role="alert">{error}</p>;
+  if (error) return <div className="settings-page-note">
+    <p className="settings-inline-error" role="alert">{error}</p>
+    <button type="button" className="settings-action-button" disabled={!active || loading} onClick={() => void retry()}>{t("重试")}</button>
+  </div>;
   if (!preferences) return <p className="settings-page-note" role="status">{t("正在读取桌面设置…")}</p>;
 
   return (

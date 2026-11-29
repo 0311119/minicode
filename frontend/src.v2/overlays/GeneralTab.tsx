@@ -233,7 +233,7 @@ const ReasoningEffortVisibility = ({ active }: { active: boolean }) => {
 
 const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean; onOpenLicenses?: () => void }) => {
   const { t, locale } = useI18n();
-  const { preferences, error, update, pendingKeys } = useDesktopPreferences();
+  const { preferences, error, loading, update, pendingKeys, retry } = useDesktopPreferences();
   const confirmClosePending = Boolean(pendingKeys?.has("confirmBeforeClose"));
   const languagePicker = useMemo(() => {
     const tags = { "en-US": "en", "zh-CN": "zh-Hans" };
@@ -255,7 +255,10 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
   const [fullAccessConfirmation, setFullAccessConfirmation] = useState(false);
   useEffect(() => { if (!active) setFullAccessConfirmation(false); }, [active]);
   const [changingTaskDirectory, setChangingTaskDirectory] = useState(false);
-  if (error) return <p className="settings-inline-error" role="alert">{error}</p>;
+  if (error) return <div className="settings-page-note">
+    <p className="settings-inline-error" role="alert">{error}</p>
+    <button type="button" className="settings-action-button" disabled={!active || loading} onClick={() => void retry()}>{t("重试")}</button>
+  </div>;
   if (!preferences) return <p className="settings-page-note" role="status">{t("正在读取桌面设置…")}</p>;
   return <>
     <SettingsGroup title={t("权限")}>
