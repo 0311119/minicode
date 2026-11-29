@@ -215,8 +215,8 @@ export function BrowserSiteInfo({ conversationId, tabId, url, onClose }: { conve
   </section>;
 }
 
-export function BrowserPageActions({ conversationId, tabId, url, position, onClose, viewportEnabled, onViewportChange }: {
-  conversationId: string; tabId: string; url: string; position: { x: number; y: number };
+export function BrowserPageActions({ conversationId, tabId, url, position, anchor, onClose, viewportEnabled, onViewportChange }: {
+  conversationId: string; tabId: string; url: string; position: { x: number; y: number }; anchor?: HTMLElement;
   onClose: () => void; viewportEnabled: boolean; onViewportChange: (enabled: boolean) => void;
 }) {
   const { t } = useI18n();
@@ -258,7 +258,7 @@ export function BrowserPageActions({ conversationId, tabId, url, position, onClo
     useAppStore.getState().setBrowserSettingsSection(section);
     openSettings("browser");
   };
-  return <ContextMenu ariaLabel={t("浏览器选项")} position={position} onClose={onClose} items={[
+  return <ContextMenu ariaLabel={t("浏览器选项")} position={position} anchor={anchor} returnFocusTo={anchor} onClose={onClose} items={[
     { label: t("在页面中查找"), disabled: !url, onClick: () => window.dispatchEvent(new CustomEvent("browser:find", { detail: tabId })) },
     { label: t("打印"), disabled: !url, onClick: () => command("print") },
     { label: "", separator: true },

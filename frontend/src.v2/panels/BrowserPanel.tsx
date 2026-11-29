@@ -387,6 +387,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const panelRef = useRef<HTMLDivElement>(null);
   const restoreFocusFrameRef = useRef<number | null>(null);
   const addressRef = useRef<HTMLInputElement>(null);
+  const moreMenuButtonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const focusAddress = () => {
       if (!browserVisible) return;
@@ -1668,13 +1669,13 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           <MessageSquarePlus size={16} />
         </button>
         <PreviewServerManager onOpenChange={() => window.requestAnimationFrame(syncBounds)} />
-        <button type="button" aria-label={t("更多浏览器操作")} title={t("更多浏览器操作")} aria-haspopup="menu" aria-expanded={moreMenuPosition != null} onClick={(event) => {
+        <button ref={moreMenuButtonRef} type="button" aria-label={t("更多浏览器操作")} title={t("更多浏览器操作")} aria-haspopup="menu" aria-expanded={moreMenuPosition != null} onClick={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect();
           setMoreMenuPosition(moreMenuPosition ? null : { x: bounds.right - 190, y: bounds.bottom + 4 });
         }}><MoreHorizontal size={16} /></button>
       </div>
 
-      {moreMenuPosition && <BrowserPageActions position={moreMenuPosition} onClose={() => setMoreMenuPosition(null)} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url}
+      {moreMenuPosition && <BrowserPageActions position={moreMenuPosition} anchor={moreMenuButtonRef.current ?? undefined} onClose={() => setMoreMenuPosition(null)} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url}
         viewportEnabled={Boolean(viewport)} onViewportChange={enabled => setViewport(enabled ? { ...DEFAULT_DEVICE_VIEWPORT } : null)} />}
       <BrowserFindBar
         key={`find:${pageKey}`}
