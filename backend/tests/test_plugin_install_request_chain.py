@@ -301,7 +301,7 @@ async def test_real_query_prepares_install_discovery_alongside_receiving_environ
 
 
 @pytest.mark.asyncio
-async def test_real_query_installs_then_uses_the_new_skill_and_mcp_in_its_next_steps(install_scope):
+async def test_real_query_installs_then_uses_the_new_skill_and_mcp_in_its_next_steps(install_scope, monkeypatch, request):
     import sys
     from backend.sdk import create_session
     from backend.artifact.store import ArtifactStore
@@ -309,9 +309,11 @@ async def test_real_query_installs_then_uses_the_new_skill_and_mcp_in_its_next_s
     from backend.mcp.manager import MCPServerManager
     from backend.skills.loader import SkillLoader
     from backend.skills.manager import SkillManager
+    from backend.services import hook_settings_service
     from backend.tools.tool_search import ToolSearchTool
 
     env = install_scope
+    monkeypatch.setattr(hook_settings_service, "SETTINGS_FILE", env.settings)
     from backend.tests.test_hooks_contract import _python_hook_command
     hook_log = env.workspace / "installed-hook.txt"
     hook = env.plugin / "hook.py"
@@ -343,6 +345,7 @@ async def test_real_query_installs_then_uses_the_new_skill_and_mcp_in_its_next_s
     run = RunContext(environment_host_captured=True, environment_host_skill_manager=skills,
         environment_host_mcp_manager=mcp, skill_manager=skills, mcp_manager=mcp)
     calls = []
+    model_observations = []
     class Model(LLMAdapter):
         async def stream_chat(self, messages, tools=None, metadata=None):
             index = len(calls)
@@ -353,6 +356,11 @@ async def test_real_query_installs_then_uses_the_new_skill_and_mcp_in_its_next_s
                 assert any(env.candidate.id in str(message.content) for message in messages if message.role == "tool")
                 name, arguments = "request_plugin_install", request_args(env)
             elif index == 2:
+                model_observations.append({"step": index,
+                    "install_completed": any('"completed": true' in str(message.content) for message in messages if message.role == "tool"),
+                    "skills": [meta.description for meta in run.context_builder.skill_manager.list_metas()],
+                    "hooks": run.hook_manager.list_hooks()})
+                request.node.user_properties.append(("actual_new_plugin_surface", json.dumps(model_observations[-1])))
                 assert any('"completed": true' in str(message.content) for message in messages if message.role == "tool")
                 assert any(meta.description == "Review real changes" for meta in run.context_builder.skill_manager.list_metas())
                 from backend.hooks.manager import HookEvent
@@ -376,13 +384,27 @@ async def test_real_query_installs_then_uses_the_new_skill_and_mcp_in_its_next_s
         response = await asyncio.to_thread(env.client.post, "/api/plugins/install", json={"marketplace": env.candidate.marketplace,
             "plugin_name": env.candidate.plugin_name, "refresh_marketplace": False, "workspace_root": str(env.workspace)})
         assert response.status_code == 200, response.text
+        hooks = await asyncio.to_thread(hook_settings_service.hook_settings, str(env.workspace))
+        installed_hook = next(entry for entry in hooks["hooks"] if entry["plugin_id"] == env.candidate.id)
+        assert installed_hook["trust_status"] == "untrusted" and installed_hook["trusted_hash"] is None
+        assert not hook_log.exists()
+        trusted = await hook_settings_service.update_hook_settings([
+            {"key": installed_hook["key"], "trusted_hash": installed_hook["current_hash"]},
+        ], str(env.workspace))
+        trusted_hook = next(entry for entry in trusted["hooks"] if entry["key"] == installed_hook["key"])
+        assert trusted_hook["trust_status"] == "trusted"
+        assert trusted_hook["trusted_hash"] == installed_hook["current_hash"]
+        request.node.user_properties.append(("actual_plugin_hook_user_trust", json.dumps({
+            "untrusted_after_install": True, "not_executed_before_trust": True,
+            "exact_current_hash_approved": True, "trusted_hash": trusted_hook["trusted_hash"],
+        })))
         return {"action": "accept"}
     session = create_session(session_id="actual-plugin-query", workspace_root=env.workspace, config=cfg,
         llm=Model(), artifact_store=artifacts, tool_registry=registry, run_context=run,
         permission_context=PermissionContext(mode="bypass"), approval_handler=user_installs)
     try:
         events = [event async for event in session.query("Use the review plugin, install it if needed.")]
-        assert any(event.type == "done" and event.data.get("status") == "completed" for event in events), [event.data for event in events if event.type == "error"]
+        assert any(event.type == "done" and event.data.get("status") == "completed" for event in events), ([event.data for event in events if event.type == "error"], model_observations)
         assert len(calls) == 5
     finally:
         await session.aclose()

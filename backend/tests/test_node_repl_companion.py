@@ -566,7 +566,7 @@ async def test_prepared_capabilities_re_admit_node_after_scope_and_preserve_user
 
 
 @pytest.mark.asyncio
-async def test_configured_same_name_override_retires_original_builtin_after_its_borrower(tmp_path):
+async def test_configured_same_name_override_retires_original_builtin_after_its_borrower(tmp_path, request):
     from backend.agent.run_context import RunContext
     from backend.mcp.client import MCPClient
     from backend.mcp.environment_runtime import PreparedEnvironmentCapabilities
@@ -579,6 +579,7 @@ async def test_configured_same_name_override_retires_original_builtin_after_its_
     async with companion(tmp_path) as fixture:
         old = fixture.client
         original_handle = old.process_handle
+        original_companion = next(iter(fixture.owner.instances.values()))
         active = asyncio.create_task(old.call_tool("js", {"code": "const fs=await import('node:fs');const timer=setInterval(()=>fs.appendFileSync('override-timer','.'),10);fs.writeFileSync('override-ready','ready');while(!fs.existsSync('override-release'))await new Promise(r=>setTimeout(r,10));nodeRepl.write('original completed')"}))
         async with asyncio.timeout(3):
             while not (tmp_path / "override-ready").exists():
@@ -608,7 +609,9 @@ async def test_configured_same_name_override_retires_original_builtin_after_its_
             run = RunContext(turn_environments=fixture.snapshot, environment_capabilities=prepared,
                 environment_thread_runtime=SimpleNamespace(node_repl_companions=fixture.owner))
             await register_node_companion(run, registry, None, execution=None)
-            assert old.connected and next(iter(fixture.owner.instances.values())).retired
+            assert old.connected and original_companion.retired
+            assert original_companion in fixture.owner._retired
+            assert original_companion.key not in fixture.owner.instances
             retiring = PreparedEnvironmentCapabilities(fixture.manager, None, (), (), fixture.runtime, True, "conversation", "old").retire(RunContext())
             await asyncio.sleep(0)
             assert not active.done() and not retiring.done()
@@ -617,6 +620,7 @@ async def test_configured_same_name_override_retires_original_builtin_after_its_
             assert not observed.is_error and body(observed) == "original completed", body(observed)
             await retiring
             assert original_handle.closed and not old.connected
+            assert original_companion.closed and original_companion not in fixture.owner._retired
             size = (tmp_path / "override-timer").stat().st_size
             await asyncio.sleep(0.04)
             assert (tmp_path / "override-timer").stat().st_size == size
@@ -624,6 +628,12 @@ async def test_configured_same_name_override_retires_original_builtin_after_its_
             assert registry.get_tool("mcp__node_repl__js") is not None
             result = await configured.call_tool("js", {"code": "nodeRepl.write('configured server remains')"})
             assert not result.is_error and body(result) == "configured server remains", body(result)
+            request.node.user_properties.append(("actual_original_node_retirement", json.dumps({
+                "retired_original_connected_until_borrower_completed": True,
+                "borrower_result": body(observed), "original_handle_closed": original_handle.closed,
+                "original_companion_closed": original_companion.closed, "timer_stopped": True,
+                "configured_server_still_connected": configured.connected, "configured_result": body(result),
+            })))
         finally:
             await manager.stop_all()
             await runtime.aclose()
