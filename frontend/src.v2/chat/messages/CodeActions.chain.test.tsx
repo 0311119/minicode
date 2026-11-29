@@ -300,7 +300,8 @@ describe("actual Markdown rendering surface contracts", () => {
       expect(getComputedStyle(summary).display).toBe("flex");
       expect(getComputedStyle(summary).gap).toBe("6px");
       expect(getComputedStyle(summary).fontWeight).toBe("500");
-      expect(getComputedStyle(chevron).width).toBe("16px");
+      expect(getComputedStyle(chevron).width).toBe("14px");
+      expect(getComputedStyle(chevron).height).toBe("14px");
       expect(getComputedStyle(chevron).transition).toBe("transform 150ms cubic-bezier(.4, 0, .2, 1)");
       const content = details.querySelector(".md-details-content")!;
       expect(getComputedStyle(content).paddingTop).toBe("8px");
