@@ -26,6 +26,8 @@ import { safeJsonParse } from "../lib/safe-parse";
 import { renameWorkspaceOwner, workspaceRequestPath } from "../protocol/workspace-owner";
 import { cachedEditorDrafts } from "./editor-drafts";
 import { applyWorkbenchPreferences, migrateWorkbenchPreferences, persistedWorkbenchPreferences, type WorkbenchPreferences } from "../lib/workbench-preferences";
+import { translateApp } from "../i18n";
+import { dismissToast, pushToast } from "../overlays/ToastContainer";
 
 const panelSlotsAfterClosingLastEditor = (state: AppStore) => {
   if (state.appMode !== "code") {
@@ -47,6 +49,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
   const storedPreferences = safeJsonParse<Partial<WorkbenchPreferences> & { speechVocabulary?: string }>(readLS("minicode.workbench.preferences") ?? "{}", {});
   const workbenchPreferences = migrateWorkbenchPreferences(storedPreferences);
   if ("speechVocabulary" in storedPreferences) writeLS("minicode.workbench.preferences", JSON.stringify(workbenchPreferences));
+  let preferenceErrorToast: string | null = null;
   type WorkspaceEditorState = Pick<AppStore, "editorTabs" | "activeTabPath" | "activeEditorPath" | "editorOpenRequests">;
   const updateWorkspace = (workspaceRoot: string, update: (state: WorkspaceEditorState) => Partial<WorkspaceEditorState>) => {
     set((state) => {
@@ -61,12 +64,20 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
   return {
     inlineCompletionUsage: { requests: 0, inputTokens: 0, outputTokens: 0, lastError: "", pending: false },
     workbenchPreferences,
-    setWorkbenchPreferences: (patch) => set((state) => {
-      const workbenchPreferences = { ...state.workbenchPreferences, ...patch };
-      writeLS("minicode.workbench.preferences", JSON.stringify(persistedWorkbenchPreferences(workbenchPreferences)));
+    setWorkbenchPreferences: (patch) => {
+      const workbenchPreferences = { ...get().workbenchPreferences, ...patch };
+      if (!writeLS("minicode.workbench.preferences", JSON.stringify(persistedWorkbenchPreferences(workbenchPreferences)))) {
+        preferenceErrorToast = pushToast(translateApp("无法保存编辑器设置，请检查存储空间后重试。"), "error", undefined, undefined, { id: "editor-preferences-persist-failure" });
+        return false;
+      }
+      if (preferenceErrorToast) {
+        dismissToast(preferenceErrorToast);
+        preferenceErrorToast = null;
+      }
       applyWorkbenchPreferences(workbenchPreferences);
-      return { workbenchPreferences };
-    }),
+      set({ workbenchPreferences });
+      return true;
+    },
     pinEditorTab: (path, pinned) => set((state) => ({
       editorTabs: state.editorTabs.map((tab) => editorPathsEqual(tab.path, path, state.workingDirectory) ? { ...tab, pinned, preview: false } : tab)
         .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned))),

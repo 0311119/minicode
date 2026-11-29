@@ -2467,7 +2467,7 @@ export interface EditorTab {
 export interface EditorSlice {
   inlineCompletionUsage: { requests: number; inputTokens: number; outputTokens: number; lastError: string; pending: boolean };
   workbenchPreferences: import("../lib/workbench-preferences").WorkbenchPreferences;
-  setWorkbenchPreferences: (patch: Partial<import("../lib/workbench-preferences").WorkbenchPreferences>) => void;
+  setWorkbenchPreferences: (patch: Partial<import("../lib/workbench-preferences").WorkbenchPreferences>) => boolean;
   pinEditorTab: (path: string, pinned: boolean) => void;
   keepEditorTab: (path: string) => void;
   moveEditorTab: (tabId: string, targetIndex: number, workspaceRoot?: string) => void;
