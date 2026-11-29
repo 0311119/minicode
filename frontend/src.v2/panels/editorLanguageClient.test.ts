@@ -580,7 +580,16 @@ describe("inline prediction timeout error, retry cache clearing, and whitespace 
         cts.token,
       );
       cts.dispose();
-      expect(result?.items?.[0]).toMatchObject({ insertText: rawPrediction });
+      const item = result?.items?.[0]!;
+      expect(typeof item.insertText).toBe("string");
+      expect((item.insertText as string).endsWith(rawPrediction)).toBe(true);
+      const original = model.getValue();
+      const offset = model.getOffsetAt(new Monaco.Position(2, 1));
+      const range = item.range!;
+      const start = model.getOffsetAt({ lineNumber: range.startLineNumber, column: range.startColumn });
+      const end = model.getOffsetAt({ lineNumber: range.endLineNumber, column: range.endColumn });
+      expect(original.slice(0, start) + item.insertText + original.slice(end))
+        .toBe(original.slice(0, offset) + rawPrediction + original.slice(offset));
       expect(useAppStore.getState().inlineCompletionUsage).toMatchObject({
         pending: false,
         inputTokens: 15,

@@ -196,9 +196,18 @@ export function registerInlinePrediction(monaco: typeof Monaco) {
           || model.getVersionId() !== version || hasNonEmptySelectionForModel(monaco, model)) {
           return { items: [] };
         }
-        const text = (suggestion?.text ?? "") + result.text;
+        let text = (suggestion?.text ?? "") + result.text;
+        let range = suggestion?.range ?? new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column);
+        if (!suggestion && position.lineNumber > 1 && position.column === 1
+          && /[\r\n]$/.test(text) && !/^[\r\n]/.test(text)) {
+          // Monaco reshapes a zero-width trailing-EOL insertion onto the previous
+          // line, hiding it at this cursor. Preserve the existing EOL as a common
+          // prefix; native ghost computation removes it before rendering.
+          range = new monaco.Range(position.lineNumber - 1, model.getLineMaxColumn(position.lineNumber - 1), position.lineNumber, 1);
+          text = model.getEOL() + text;
+        }
         return { items: result.text ? [{ insertText: suggestion?.isSnippetText ? { snippet: text } : text,
-          range: suggestion?.range ?? new monaco.Range(position.lineNumber, position.column, position.lineNumber, position.column) }] : [] };
+          range }] : [] };
       } catch (error) {
         if (!controller.signal.aborted) useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage, lastError: error instanceof Error ? error.message : String(error) } }));
         return { items: [] };
