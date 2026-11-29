@@ -31,6 +31,7 @@ export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFile
   const [error, setError] = useState<unknown>(null);
   const [selected, setSelected] = useState(0);
   const dialog = useFocusTrap(true);
+  const search = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setRows([]);
@@ -74,10 +75,11 @@ export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFile
         return;
       }
       if (event.key === "Escape") { event.stopPropagation(); onClose(); }
+      else if (event.target !== search.current) return;
       else if (event.key === "ArrowDown" || event.key === "ArrowUp") { event.preventDefault(); setSelected((value) => Math.max(0, Math.min(matches.length - 1, value + (event.key === "ArrowDown" ? 1 : -1)))); }
       else if (event.key === "Enter" && matches[selected]) { event.preventDefault(); open(matches[selected]); }
     }}>
-      <div className="mc-symbol-search"><Search size={16} /><input autoFocus value={query} onChange={(event) => { setQuery(event.target.value); setSelected(0); }} aria-label={tr("搜索符号")} placeholder={project ? tr("搜索项目符号…") : tr("跳转到符号…")} /><button type="button" aria-label={tr("关闭大纲")} onClick={onClose}><X size={16} /></button></div>
+      <div className="mc-symbol-search"><Search size={16} /><input ref={search} autoFocus value={query} onChange={(event) => { setQuery(event.target.value); setSelected(0); }} aria-label={tr("搜索符号")} placeholder={project ? tr("搜索项目符号…") : tr("跳转到符号…")} /><button type="button" aria-label={tr("关闭大纲")} onClick={onClose}><X size={16} /></button></div>
       <div className="mc-symbol-results" ref={list} role="listbox" aria-label={tr("符号")}>
         {matches.map((row, index) => <button type="button" role="option" aria-selected={index === selected} key={row.path + ":" + row.line + ":" + index} onClick={() => open(row)} style={{ paddingLeft: 14 + (project ? 0 : row.depth * 14) }}>
           <Braces size={14} /><span><strong>{row.name}</strong><small>{project ? row.path.slice(workspaceRoot.length + 1) : row.detail}</small></span><small>{row.line}</small></button>)}
