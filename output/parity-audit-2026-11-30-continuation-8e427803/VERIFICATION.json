@@ -1,0 +1,62 @@
+{
+  "date": "2026-11-30",
+  "timezone": "Asia/Shanghai",
+  "validation": "passed",
+  "command": "node output/parity-audit-2026-11-30-continuation-8e427803/verify-audit.mjs",
+  "sourceBaseline": "8e427803e6d45451e82cba0a01a826f83c85717f",
+  "checkedHead": "8e427803e6d45451e82cba0a01a826f83c85717f",
+  "repositoryRoot": "/Volumes/D/MiniCode",
+  "branch": "codex/local-issues-20261129",
+  "businessChangesFromBaseline": [],
+  "untrackedOutsideOutput": [],
+  "confirmedIssueIds": [
+    "FE-FILE-TREE-CREATE-NOT-OPENED",
+    "BE-TYPED-TOOL-IMAGES-BYPASS-MEDIA-SIZE-RECOVERY"
+  ],
+  "acceptanceTaskIds": [
+    "AUDIT-VISUAL-STATE-PARITY",
+    "AUDIT-USER-EDIT-ADMISSION",
+    "AUDIT-QUEUED-EDIT-CANCEL",
+    "AUDIT-PREDICTION-REPAIR-END-TO-END",
+    "AUDIT-INSTRUCTIONS-MEMORY-TOOLS",
+    "AUDIT-NATIVE-BROWSER-DESKTOP",
+    "AUDIT-REAL-PERFORMANCE"
+  ],
+  "historicalLedgers": [
+    {
+      "file": "../parity-audit-2026-11-25-33477ad/ISSUES.md",
+      "count": 405,
+      "checked": 405,
+      "sha256": "d731bf249fdfc6ebc58ee916d700b91db66802524d1b44b59b6d858e926488ca"
+    },
+    {
+      "file": "../parity-audit-2026-11-27-c40cbfc/ISSUES.md",
+      "count": 258,
+      "checked": 258,
+      "sha256": "971c10338cc46ced0ce802dbfc92d47be24a3e2c94860a40fe757b35b760e8d6"
+    }
+  ],
+  "checkedReports": ["ISSUES.md", "frontend.md", "backend.md", "coverage.md", "user-edit.md", "prediction.md", "harness.md", "desktop.md"],
+  "checkedLocalLinksBeforeVerificationFooter": 178,
+  "jsonTests": [
+    {"file": "frontend/existing-results.json", "total": 40, "passed": 40, "failed": 0},
+    {"file": "frontend/existing-win32-results.json", "total": 36, "passed": 36, "failed": 0},
+    {"file": "frontend/create-results-run03.json", "total": 4, "passed": 4, "failed": 0},
+    {"file": "user-edit/FINAL-RESULTS.json", "total": 61, "passed": 61, "failed": 0}
+  ],
+  "xmlTests": [
+    {"file": "backend/pytest-validated.xml", "total": 69, "errors": 0, "failures": 0, "skipped": 0},
+    {"file": "backend/pytest-media-recovery.xml", "total": 2, "errors": 0, "failures": 0, "skipped": 0},
+    {"file": "harness/pytest-auto-recovery-verified.xml", "total": 2, "errors": 0, "failures": 0, "skipped": 0}
+  ],
+  "desktopTests": {"total": 27, "passed": 27, "failed": 0},
+  "buildExitCodes": {"frontendBuild": 0, "bundleBudget": 0, "uiDebt": 0},
+  "pngSha256": "21e77a420f6e90a61adfe81a9d403086d6c7eb7107de9c776143cf6f9fbd775a",
+  "additionalReportedRuns": {
+    "browserPetsPreview": {"passed": 28, "evidence": "coverage.md", "boundary": "Agent terminal completion and component-chain report; not native I/O."},
+    "prediction": {"frontendPassed": 142, "frontendFilteredNotRun": 110, "nativeSupplementPassed": 6, "backendPassed": 4, "evidence": "prediction.md", "boundary": "Independent layered runs; not one complete App prediction-to-save chain."}
+  },
+  "nativeReference": {"result": "denied", "app": "com.openai.codex", "boundary": "CUA explicitly denied the app; no alternate identity or channel was used."},
+  "countingBoundary": "Per-run checks only. Repeated, defect-observation, invalid-image preparation and protocol-injection tests are not product acceptance or a unique coverage total. Earlier failed fixtures and raw evidence remain locally archived.",
+  "scope": "Audit documents and local evidence only; no business edits, remote issue, push, PR or integration-branch merge. Additional isolated probes are separately prepared and cannot be counted before execution."
+}
