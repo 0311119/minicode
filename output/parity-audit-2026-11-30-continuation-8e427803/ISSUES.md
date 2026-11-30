@@ -4,7 +4,7 @@
 
 本批源码基线：`8e427803e6d45451e82cba0a01a826f83c85717f`；目录 `/Volumes/D/MiniCode`；分支 `codex/local-issues-20261129`。编辑器、后端、覆盖记录由三个子 agent 分工核对，主 agent 汇总并验证。
 
-交付形式为仓库内 Markdown，不发布 GitHub Issue。当前登记 **2 条已确认 P2**，另列 **7 组验收任务**；验收缺口不是新产品缺陷。后续修复人只勾选已修且验证过的缺陷，并补 commit；验收任务须另附完成范围和仍未覆盖的条件。
+交付形式为仓库内 Markdown，不发布 GitHub Issue。当前登记 **2 条新增已确认 P2**、**1 条沿用原 ID 的旧 P2 复验补充**，另列 **7 组验收任务**；验收缺口不是新产品缺陷。旧勾选与修复 commit 原样保留，不新增重复问题编号。后续修复人只勾选已修且验证过的缺陷，并补 commit；复验补充与验收任务须另附完成范围和仍未覆盖的条件。
 
 旧的 [2026-11-27 清单](../parity-audit-2026-11-27-c40cbfc/ISSUES.md) 当前 258 项均已勾选，旧的 [2026-11-25 清单](../parity-audit-2026-11-25-33477ad/ISSUES.md) 405 项均已勾选。末次 STATUS／OPEN-ISSUES 的 254／241／13 快照已过期。勾选是修复人记录，独立验收范围以本批实际执行结果为准。
 
@@ -44,12 +44,27 @@
 | 预测／保存分层链 | 前端 142+6，另 110 命名过滤未执行；后端 4；[预测报告](./prediction.md) | 原生 Monaco 消费者与 loopback API 是独立运行，不能拼接为一次完整 App 多行保存 |
 | 桌面 PTY／窗口生命周期／browser bridge | 27/27；[桌面报告](./desktop.md) | macOS 有真实 node-pty 进程组控制；其他平台／窗口/native 操作为 VM 或叶层替身 |
 | 新建文件与媒体恢复事实 | 创建 4 场；有效自动媒体恢复 2 场 | 对缺陷实际行为的断言通过，不代表业务符合预期 |
+| 队列真实 Composer 浏览器补验 | 新 attempt 执行 3 场：Q1/Q2 有限状态验收通过、Q3 失败、其余 4 场未执行；[队列浏览器报告](./queue-browser.md) | 真实受信输入与组件/store/outbox；transport/result 为夹具。async 等待 helper 有限制，不额外声称时序 gate 已验收 |
+| 当前完整 App 预测补验 | 3 次隔离 run 均在功能入口前停止，模型／inline／compare-write／WS 均为 0；[完整 App 报告](./prediction-app.md) | 归档与隔离宿主准备失败，末次 blocked managed-policy 读取；不是产品缺陷或预测保存通过 |
+| 指令／记忆后继与冷读取补验 | 两次均在 V1 停止，V2 均未执行；末次仅两个来源的 Phase1 真实 HTTP／落盘成功，首次 Phase2 未成功；[记忆报告](./memory-instructions.md) | 隔离宿主的系统时间、临时目录与策略配置访问被 gate 拒绝；未完成汇总发布、撤权或 warm/fresh/cold，不登记产品缺陷 |
 
 按每次运行保留数量，不合并为唯一测试总数或全量验收率。早期初始化／配置／fixture 失败记录保留，不能算产品缺陷，也不能把未执行／过滤用例算通过。仅修改本批审计输出，不改业务、旧 `[x]`、修复 commit 或 README。
 
+## 旧问题复验补充（保留原 ID）
+
+- [ ] [FE-QUEUE-EDIT-CANCEL-ACK-OVERWRITES-NEW-DRAFT] [P2] 复验：恢复 add 首次失败后重试成功，等待期间已输入的新稿仍被旧 backup 替换
+  - 原问题与去重：[旧条目 :3393](/Volumes/D/MiniCode/output/parity-audit-2026-11-27-c40cbfc/ISSUES.md:3393) 已记录 `6a3becc6` 修复并勾选，原验收明确要求保留“恢复失败重试”。本条沿用该 ID，只补未闭合的 error→retry→success 组合；不修改旧 `[x]`、不否认单次成功正控，也不计为第 3 条新增问题。
+  - 位置与调用链：[ComposerTextarea.tsx:210](/Volumes/D/MiniCode/frontend/src.v2/composer/ComposerTextarea.tsx:210) → [Composer.tsx:505](/Volumes/D/MiniCode/frontend/src.v2/composer/Composer.tsx:505) → [cancelQueuedMessageEdit:200](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-edit.ts:200) → 原消息 add／reorder → [restoreBackup:56](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-edit.ts:56)。
+  - 触发与实际行为：旧未发送 backup → 真实队列更多／编辑 → Escape 暂扣恢复 add → 真实输入 `NEW_TYPED_WHILE_CANCEL_PENDING` → 首 add 回 `error/queued=false`，新稿与错误提示保持 → 真实 Escape 以新 client ID 重试同一原队列消息，本次等待不再输入 → 公开 queued／成功 add／reorder 后，live/UI 与 A cache 都变回旧 backup，`queuedEdit=null`。新稿 rich selection 从 30/30 变成 backup 的 21/21；两次独立状态取证均确认替换。其间没有 Backspace、Send 或其它新稿消费；原队列内容、ID 和邻序正确。
+  - 根因（源码推导，非内部插桩）：[:205–213](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-edit.ts:205) 每次调用重新捕获当前草稿并把局部 `ownerChanged` 重置；[:223–229](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-edit.ts:223) 首次失败只保留 edit/backup，释放并发锁和订阅，没有保留首个等待区间的新输入身份。重试以已有新稿作新基线，无再次输入时 [:219](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-edit.ts:219) 的 `!ownerChanged` 可恢复 backup。当前 [成功正控 :461](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-chain.test.tsx:461) 与 [错误正控 :519](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-chain.test.tsx:519) 分开执行，后者没有随后成功重试。
+  - 验收标准：同一取消事务首次失败后重试，仍保护首次等待期间已产生的新文字、rich document/selection、附件／引用／评论；成功后保留新稿并使旧 backup 在新稿真正消费后可达。原消息只恢复一次，错误无 reorder，新 client ID 重试准确结算；重复 Escape、无新输入取消、备份上传更新和跨 owner 晚结果维持既有合同。不能把进入首次取消前的普通编辑与首次等待期间的后继新稿混为一谈。
+  - 验证方式与证据：[专项报告](./queue-browser.md)、[Q3 原始状态](./queue-browser/attempt-AYo6BQ/Q3/STATES.json)、[失败后独立取证](./queue-browser/attempt-AYo6BQ/Q3/FAILURE-STATE.json)、[结果](./queue-browser/attempt-AYo6BQ/Q3/RESULT.json)。主 agent 已独立核对受信输入、两个不同 add client ID、失败/成功公开帧、唯一 reorder、未消费的新稿及最终 cache。修后用新独占域复跑此完整组合，并保留 Q1/Q2 正控与后四场；不得复用封存失败 profile。
+  - 证据限制：浏览器为真实 Chromium/Composer，运输与回执为明确夹具，不是后端／完整 App／OS 原生输入验收。原 runner 的 async `waitState` 会把 Promise 当真值，不能用阶段名或等待返回证明曾看到 `completed=true`；本项依据实际保存状态、失败前后两次取证及源码推导。未来重验先修正该宿主等待。未证明新稿在 ProseMirror 历史或冷存储里绝对不可找回。
+  - 修复状态：剩余重试边界待认领／复审；原 `6a3becc6` 与旧勾选不改，本条完成后另填修复 commit 与新域证据。
+
 ## 未完成验收（非已确认缺陷）
 
-以下任务先扣除本批和既有有限成功证据，再按真实入口验收；参考不可达时保留待验，不强行挂载 gate 或猜测行为。队列浏览器与完整预测 App 链正在准备下一批隔离取证，未运行前不勾选。
+以下任务先扣除本批和既有有限成功证据，再按真实入口验收；参考不可达时保留待验，不强行挂载 gate 或猜测行为。补验的实际执行、失败与未执行分别记录，不因局部成功勾选整组。
 
 - [ ] [AUDIT-VISUAL-STATE-PARITY] [P2] 完成真实可见页面的同状态视觉与交互对照
   - 位置与入口：[App.tsx:110](/Volumes/D/MiniCode/frontend/src.v2/App.tsx:110)、[WorkbenchShell.tsx:423](/Volumes/D/MiniCode/frontend/src.v2/shell/WorkbenchShell.tsx:423)、[SettingsCenter.tsx:301](/Volumes/D/MiniCode/frontend/src.v2/overlays/SettingsCenter.tsx:301)；完整入口和 gate 见[覆盖报告](./coverage.md)。
@@ -67,21 +82,21 @@
 
 - [ ] [AUDIT-QUEUED-EDIT-CANCEL] [P2] 补 Q1–Q6 的真实 Composer 取消、输入与备份可达链
   - 位置与入口：[Composer.tsx:505](/Volumes/D/MiniCode/frontend/src.v2/composer/Composer.tsx:505) → [queued-message-edit.ts:200](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-edit.ts:200) → queue.add/reorder → [recovery:278](/Volumes/D/MiniCode/frontend/src.v2/composer/queued-message-edit.ts:278)；[逐项缺口](./user-edit.md)。
-  - 证据缺口与进展：现有 25 项 helper/store 正控通过，但不替代真实菜单／Escape／受信输入。Q5 已有 backup 上传完成与 original 身份正控；Q6 相同 scope 新 comment／quote 与消费后恢复仍缺专门动态证据。
+  - 证据缺口与进展：现有 25 项 helper/store 正控通过；新独占 Chromium 已补 Q1 正常取消与 Q2 受信新输入／加粗、ACK 后 Escape、真实清空后 backup 恢复的有限状态链。Q3 首失败后成功重试覆盖新稿，见上方原 ID 复验补充；失败即停，Q4/Q5/Q6-same/Q6-other 四场未执行。Q5 既有上传／original 身份 helper 正控保留，但不冒充浏览器验收；Q6 的真实消费可达链仍缺。
   - 验收标准：hold add 期间重复 Escape 只恢复一次；实际新文本／格式、ACK 后 Escape 及真正清空／消费不丢新稿，旧 backup/comments 最终可达。add 失败无 reorder、可见错误后实际成功重试；A pending 切 B 后晚回执不改 B。Q5 外壳更新不误判新稿；Q6 仍有 quote/comment 时不提前恢复。
   - 验证方式：新独占 Chromium context 挂真实 Composer，公开 queue projection/result 只控制回执；记录 isTrusted、PM/richDraft、owner cache、队列 ID/顺序、附件 bytes。diff scope 按[真实合同](/Volumes/D/MiniCode/frontend/src.v2/lib/diff-comment-storage.ts:17)：有会话用 conversationId，无会话才用 window-owned workspace，不伪造 conversation+workspace 键。
   - 认领状态：待认领；类型为验收任务，不能把普通发送成功当队列取消通过。
 
 - [ ] [AUDIT-PREDICTION-REPAIR-END-TO-END] [P2] 在当前源码串联完整多行预测、接受、恢复与真实保存
   - 位置与入口：[editorInlineCompletion.ts:102](/Volumes/D/MiniCode/frontend/src.v2/panels/editorInlineCompletion.ts:102) → [editor_ai.py:42](/Volumes/D/MiniCode/backend/workspace/editor_ai.py:42) → 原生 Tab/Undo/Redo → [saveTab:1074](/Volumes/D/MiniCode/frontend/src.v2/panels/EditorPanel.tsx:1074)；[本批分层证据](./prediction.md)。
-  - 证据缺口与进展：当前 148 前端与 4 后端已补多行／尾空白、原生 Undo/Redo、同版本失败重试、选区／输入变更晚结果丢弃及 guarded save。旧 `cfde4b8c` 的 `42;` 完整 App 保存正控保留，不称从未测；当前多行完整 App、同目录 owner 变化、真实 30 秒无响应／断线未完成。
+  - 证据缺口与进展：当前 148 前端与 4 后端已补多行／尾空白、原生 Undo/Redo、同版本失败重试、选区／输入变更晚结果丢弃及 guarded save。旧 `cfde4b8c` 的 `42;` 完整 App 保存正控保留，不称从未测；[新完整 App 补验](./prediction-app.md) 的三次隔离 run 止于归档／import／managed-policy 宿主边界，均未到 ready 或 Chromium，没有模型／保存请求。当前多行完整 App、同目录 owner 变化、真实 30 秒无响应／断线仍未完成；后续须先提供自有 managed-policy 输入，不扩大个人或系统配置读取范围。
   - 验收标准：同一次当前生产 App 请求、首尾空白／LF 输出、Tab 接受、Undo/Redo、compare-write、磁盘字节对应，非目标 buffer／主侧 draft 保持。pending Escape 与状态弹层、等待时非空选区／模型／owner 变化不得误采旧预测；取消后 adapter 关闭且能重试。
   - 验证方式：新域自有 loopback 与磁盘 fixture，真实 provider/API/executor/Monaco/保存入口；原生键盘或合成键盘分别标记。单独测试真实超时与断线，声明其他 provider／source executor 未覆盖；Markdown 是 CodeMirror，不能当成缺失的 Monaco 预测入口。
   - 认领状态：待认领；类型为验收任务，局部 owner 订阅源码不直接构成新 Bug。
 
 - [ ] [AUDIT-INSTRUCTIONS-MEMORY-TOOLS] [P2] 补指令、记忆与工具投影的剩余应用／冷恢复组合
-  - 位置与入口：个人指令／AGENTS 发现 → 当前请求和恢复；记忆写入／发布／后继读取；[已验证 Hook/monitor/typed 链](./backend.md)及[媒体恢复专项](./harness.md)。按现行实际 producer/consumer 选组合，不另创配置入口。
-  - 证据缺口与进展：69 项旧链已独立复验；新媒体 size 根因在上方独立登记。完整 App 改指令后的实际请求和冷恢复、记忆撤权／发布争用／后继读取以及尚未覆盖的工具预算组合不能从这 69 项外推。
+  - 位置与入口：[PersonalizationTab.tsx:63](/Volumes/D/MiniCode/frontend/src.v2/overlays/PersonalizationTab.tsx:63)／[:88](/Volumes/D/MiniCode/frontend/src.v2/overlays/PersonalizationTab.tsx:88) → [settings-host.ts:20](/Volumes/D/MiniCode/frontend/src.v2/protocol/settings-host.ts:20) → [instruction_discovery.py:413](/Volumes/D/MiniCode/backend/agent/instruction_discovery.py:413)；[thread memory 读取](/Volumes/D/MiniCode/backend/services/memory_read_service.py:12)及[已验证 Hook/monitor/typed 链](./backend.md)、[媒体恢复专项](./harness.md)。按实际 producer/consumer 选组合，不另创配置入口。
+  - 证据缺口与进展：69 项旧链已独立复验；新媒体 size 根因在上方独立登记。旧 `cfde4b8c` 已有[个人指令 clear／同回合刷新／冷恢复的完整后端有限成功链](/Volumes/D/MiniCode/output/parity-audit-2026-11-29-personal-instructions-clear-cold-cfde4b8c/REPORT.md:3)，保留，不笼统称指令从未冷验；它不含桌面设置按钮。[当前记忆补验](./memory-instructions.md) 两次按 `-x` 在 V1 停止、V2 未执行：首次 owned 锁根准备失败；最小修订后的末次仅完成两个来源的 Phase1／2 个真实 loopback 请求，首次 Phase2 为 `error/MemoryConsolidationAgentError`，系统时间、临时目录与策略配置访问被隔离 gate 拒绝，未进入汇总成功、撤权、warm/fresh/cold。不再修宽或重跑，保留失败原件和收尾；后续须先提供实际依赖的自有宿主输入。当前 UI 到请求的适用边界、记忆撤权后再发布／后继与冷读取、争用和未覆盖的工具预算组合仍待验，不能由既有成功或 Phase1 局部成功外推。
   - 验收标准：UI 输入、持久 canonical、当前模型请求和冷 snapshot 各自对应；恢复不能丢 Hook／AGENTS 来源，发布或撤权不借旧 owner 内容跨域。工具外存／typed body 保留 call_id、正文顺序、预算与 UI 原媒体，最新 user 附件保护及恢复提示准确。
   - 验证方式：先读真实链再用自有配置／会话／artifact 及 loopback，有限组合逐次存 wire、snapshot 和权限结果；不读取用户秘密或联系云模型。修复媒体项另测四种 typed 字段、重复恢复和新回合原图恢复，不能只 spy 函数返回。
   - 认领状态：待认领；类型为验收任务，已有成功组合和修复归属不改。
@@ -102,4 +117,4 @@
 
 原生限制、旧清单校验与阶段覆盖见[覆盖报告](./coverage.md)；本批脚本、结果和准备失败均保留在本目录。对业务修复未获实施要求，不自行修复、合并任务分支、推送或创建 PR。
 
-文档与证据校验：[VERIFICATION.json](./VERIFICATION.json)、[只读校验脚本](./verify-audit.mjs)。已核 ID 不重名、必需字段、报告本地链接／行号、原始 JSON/XML 数量、有效 PNG 指纹与旧 663 项清单 SHA-256；脚本不会运行产品测试或写文件，需本机归档证据仍存在。
+文档与证据校验：[VERIFICATION.json](./VERIFICATION.json)、[只读校验脚本](./verify-audit.mjs)。已核 ID 与旧复验补充的去重、必需字段、报告本地链接／行号、原始 JSON/XML 数量、有效 PNG、浏览器保存状态／公开帧、隔离 App 与记忆执行／未执行边界、收尾及源码指纹，旧 663 项清单 SHA-256 不变。脚本不会运行产品测试或写文件，校验通过只表示审计证据一致，不表示产品全部通过；需本机归档证据仍存在。
