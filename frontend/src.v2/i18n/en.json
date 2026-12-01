@@ -3017,5 +3017,8 @@
   "对比已保存内容": "Compare with saved",
   "对比剪贴板": "Compare with clipboard",
   "关闭对比": "Close compare",
-  "无法读取剪贴板内容": "Unable to read clipboard"
+  "无法读取剪贴板内容": "Unable to read clipboard",
+  "行内 Git Blame": "Inline Git Blame",
+  "显示行内 Git Blame": "Show inline Git Blame",
+  "尚未提交": "Not Committed Yet"
 }

@@ -22,7 +22,7 @@ export interface GitGutterLineChange {
 const MAX_LINES_FOR_GUTTER_DIFF = 4000;
 const MAX_LCS_CELLS = 250_000;
 
-function toWorkspaceRelativePath(path: string, workingDirectory: string): string | null {
+export function toWorkspaceRelativePath(path: string, workingDirectory: string): string | null {
   if (!path || !workingDirectory || registeredSettingsEditorOwner(path, workingDirectory)) return null;
   const normalizedPath = normalizeWorkspacePath(path);
   const normalizedRoot = normalizeWorkspacePath(workingDirectory).replace(/\/+$/, "");

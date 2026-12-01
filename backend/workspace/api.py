@@ -737,6 +737,27 @@ def create_workspace_router() -> APIRouter:
                 "Content-Disposition": "inline; filename*=UTF-8''" + quote(Path(name).name)})
         return {**await asyncio.to_thread(workspace_file_preview_payload, Path(name).name, file, contents), **identity}
 
+    @router.get("/git/blame")
+    async def git_blame_api(
+        file: str = Query(..., min_length=1),
+        path: str = Query(""),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .delivery import workspace_git_blame
+
+        if isinstance(service, ExecutorEditorService):
+            return {"available": False, "lines": []}
+        root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
+        local_service = _service(str(root))
+        resolved = local_service.resolve_workspace_path(str(root / file), follow_final_symlink=False)
+        local_service.ensure_not_sensitive_file(resolved)
+        try:
+            rel_path = str(resolved.resolve().relative_to(root.resolve())).replace("\\", "/")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Git file is outside workspace root.") from exc
+        return await workspace_git_blame(root, rel_path)
+
     @router.get("/git/worktree", response_model=WorkspaceGitWorktreeResponse)
     async def git_worktree_api(
         path: str = Query(""),

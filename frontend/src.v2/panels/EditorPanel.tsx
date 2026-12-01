@@ -40,6 +40,7 @@ import {
 } from "../lib/markdown";
 import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
 import { useGitGutterDecorations } from "./useGitGutterDecorations";
+import { useGitBlameDecoration } from "./useGitBlameDecoration";
 import {
   invalidateWorkspaceEditorConfigCache,
   resolveEditorConfigForFile,
@@ -1030,6 +1031,26 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     ),
   });
 
+  useGitBlameDecoration({
+    editorRef,
+    path: activeTab?.path,
+    readOnly: Boolean(activeTab?.readOnly),
+    workingDirectory,
+    owner: activeTab ? resolveEditorWorkspaceOwner(activeTab.workspaceOwner, activeTab.path, workingDirectory) : undefined,
+    editorEpoch,
+    refreshKey: `${activeTab?.original ?? ""}\0${fileTreeVersion}`,
+    enabled: Boolean(
+      preferences.gitBlameInline
+      && activeTab
+      && !canRenderMarkdown
+      && !isPreviewableMediaPath(activeTab.path)
+      && isEditablePath(activeTab.path)
+      && !activeTab.loading
+      && !activeTab.error
+      && !activeTab.largeFile,
+    ),
+  });
+
   useEffect(() => {
     setSaveStatus("idle");
   }, [activeTabPath, workingDirectory]);
@@ -1895,6 +1916,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       showMinimap={!canRenderMarkdown}
       columnSelection={preferences.columnSelection}
       onToggleColumnSelection={() => useAppStore.getState().setWorkbenchPreferences({ columnSelection: !preferences.columnSelection })}
+      gitBlameInline={preferences.gitBlameInline}
+      onToggleGitBlame={() => useAppStore.getState().setWorkbenchPreferences({ gitBlameInline: !preferences.gitBlameInline })}
       canCompareSaved={Boolean(activeTab && !activeTab.readOnly && activeTab.content !== activeTab.original)}
       onCompareSaved={() => {
         if (!activeTab) return;

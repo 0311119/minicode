@@ -2,7 +2,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Any, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from backend.runtime_env import sanitized_git_env
@@ -32,6 +32,82 @@ def parse_stash_list_output(output: str) -> list[dict[str, str]]:
         for line in output.splitlines()
         if line.strip()
     ]
+
+
+_BLAME_HEADER_RE = re.compile(r"^([0-9a-f]{40})\s+\d+\s+(\d+)(?:\s+\d+)?$")
+
+
+def parse_git_blame_porcelain(output: str) -> list[dict[str, Any]]:
+    """Parse `git blame --line-porcelain` output into per-line blame metadata."""
+    if not output:
+        return []
+    commits: dict[str, dict[str, Any]] = {}
+    entries: list[dict[str, Any]] = []
+    current_sha = ""
+    current_line = 0
+
+    def _flush_current() -> None:
+        nonlocal current_sha, current_line
+        if not current_sha or current_line <= 0:
+            return
+        meta = commits.get(current_sha, {})
+        uncommitted = current_sha == ("0" * 40)
+        entries.append({
+            "line": current_line,
+            "sha": current_sha,
+            "short_sha": current_sha[:7],
+            "author": str(meta.get("author") or ("Not Committed Yet" if uncommitted else "")),
+            "author_time": int(meta.get("author_time") or 0),
+            "summary": str(meta.get("summary") or ("Not Committed Yet" if uncommitted else "")),
+            "uncommitted": uncommitted,
+        })
+        current_sha = ""
+        current_line = 0
+
+    for raw_line in output.splitlines():
+        if raw_line.startswith("\t"):
+            _flush_current()
+            continue
+        match = _BLAME_HEADER_RE.match(raw_line)
+        if match:
+            if current_sha and current_line > 0:
+                _flush_current()
+            current_sha = match.group(1)
+            current_line = int(match.group(2))
+            commits.setdefault(current_sha, {})
+            continue
+        if not current_sha:
+            continue
+        meta = commits[current_sha]
+        if raw_line.startswith("author "):
+            meta["author"] = raw_line[len("author "):].strip()
+        elif raw_line.startswith("author-time "):
+            try:
+                meta["author_time"] = int(raw_line[len("author-time "):].strip())
+            except ValueError:
+                meta["author_time"] = 0
+        elif raw_line.startswith("summary "):
+            meta["summary"] = raw_line[len("summary "):].strip()
+
+    _flush_current()
+    return entries
+
+
+async def workspace_git_blame(root: Path, file_path: str) -> dict[str, Any]:
+    """Return line-by-line Git blame metadata, or available=False if not tracked."""
+    _, repo_status, _ = await run_delivery_command(
+        root, ["git", "rev-parse", "--show-toplevel"], allow_failure=True
+    )
+    if repo_status != 0:
+        return {"available": False, "lines": []}
+    output, blame_status, _ = await run_delivery_command(
+        root,
+        ["git", "blame", "--line-porcelain", "--", file_path],
+        allow_failure=True,
+    )
+    if blame_status != 0:
+        return {"available": False, "lines": []}
+    return {"available": True, "lines": parse_git_blame_porcelain(output)}
 
 
 class GitDeliveryRequest(BaseModel):

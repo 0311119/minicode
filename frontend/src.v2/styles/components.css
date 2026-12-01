@@ -1328,6 +1328,12 @@ html[data-reduced-motion="true"] .mc-loading-indicator {
   width: 6px;
   background: var(--diff-del-text);
 }
+.mc-git-blame-inline {
+  color: var(--text-muted);
+  opacity: 0.68;
+  font-style: italic;
+  pointer-events: none;
+}
 
 .agent-edit-review-bar {
   position: absolute;
