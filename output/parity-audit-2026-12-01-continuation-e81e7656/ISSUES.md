@@ -47,6 +47,30 @@
 - [x] [FE-EDITOR-STATUSBAR-PROBLEMS-BADGE] [P2] 编辑器状态栏诊断计数徽标与点击聚焦 Problems 面板。
   - 修复 `41d796cc`：在 `frontend/src.v2/panels/EditorPanel.tsx` 防御性订阅 `monaco.editor.onDidChangeMarkers`（不重复启动 `useWorkspaceProblems` worker），统计工作区与当前文件 Error/Warning 计数，在状态栏渲染 `.mc-editor-status-problems` 按钮（`EditorChrome.css`）并点击打开底部 `problems` 面板；同步补齐 `en.json` / `zh-CN.json` 文案键。
   - 验证（第三批）：`tsc --noEmit` 通过，`npm run check:ui-debt` 通过，7 个前端测试文件（`CommandPalette`、`EditorPanel`、`editor-drafts`、`editor-recovery`、`editor-workspace`、`editor-tabs-contract`、`i18n/language.chain`）304/304 passed，快捷键与编辑器控件 3 个测试文件 57/57 passed。未做浏览器 E2E 截图。
+- [x] [FE-EDITOR-STATUSBAR-INDENT-ENCODING-EOL] [P2] 编辑器状态栏缩进、编码与 EOL 状态及交互切换。
+  - 修复 `c4f0124b`：在 `EditorPanel.tsx` 与 `EditorChrome.css` 状态栏接入缩进与行尾（LF/CRLF）切换和文件编码显示，复用已有 model 与 compare-write 保护，不盲目重写原文件 EOL。
+- [x] [FE-EDITOR-DETECT-INDENTATION-AND-LINKED-EDITING] [P2] 自动检测缩进与 HTML/JSX Linked Editing 偏好支持。
+  - 修复 `c4f0124b`：在 `workbench-preferences.ts`、`EditorPreferencesSettings.tsx` 与 `EditorPanel.tsx` 接入 `detectIndentation`（可配置开关）与 `linkedEditing`（加载 `monacoEditorFeatures.ts` 的 `linkedEditing` feature 并受偏好控制）。
+- [x] [FE-EDITOR-MONACO-HARDCODED-PREFERENCES] [P3] 解锁 Monaco 连字、行高比例、空白字符显示、滚动越界与 Auto Save 偏好。
+  - 修复 `c4f0124b`、`[FE-EDITOR-AUTO-SAVE]`：在 `workbench-preferences.ts`、`EditorPreferencesSettings.tsx`、`EditorPanel.tsx`、`en.json`、`zh-CN.json` 增加并消费 `fontLigatures`、`lineHeight`、`renderWhitespace`、`scrollBeyondLastLine` 与 `autoSave` / `autoSaveDelayMs`（复用 `saveTab` compare-write 冲突保护）。
+  - 验证（`c4f0124b`）：`tsc --noEmit`、`check:ui-debt` 与 3 个 Vitest 文件（`EditorPanel`、`EditorPreferencesSettings.persistence.chain`、`i18n/language.chain`）217/217 passed。
+- [ ] [FE-EDITOR-LSP-INLAY-HINTS-AND-SEMANTIC-TOKENS] [P2] Monaco 扩展导航贡献点与 LSP Highlight/InlayHint/Type/Implementation 接线（核心补齐，保留语义着色后端缺口）。
+  - 修复 `d2cfc754`：在 `monacoEditorFeatures.ts` 接入 `inlayHints`、`wordHighlighter`、`semanticTokens` 贡献点；在 `workbench-preferences.ts` / `EditorPreferencesSettings.tsx` / `EditorPanel.tsx` 增加 `inlayHints` 偏好控制；在 `backend/lsp/client.py`、`backend/lsp/editor.py`、`backend/workspace/editor_language.py`、`editorLanguageClient.ts` 为 Python/YAML/C/C++ 补齐 `documentHighlight`、`inlayHint`、`typeDefinition`、`implementation` 路由，保留 Monaco 原生 TS provider；`backend` 6 个测试文件 37 passed（4 跳过），`tsc` 与 4 个 Vitest 文件 230/230 passed。后端 LSP `textDocument/semanticTokens/*` 未接，故保留未勾全。
+- [x] [FE-QUICK-OPEN-VSCODE-PREFIXES] [P2] Quick Open 命令前缀（`>` / `@` / `#` / `:line` / `file:line:col`）路由。
+  - 修复 `f4817d64`：在 `QuickOpen.tsx` 解析前述前缀并联动命令面板、`EditorSymbols`（`initialQuery` 与 `editor:open-symbols` 事件）、工作区符号与跳转行列。
+- [x] [FE-EDITOR-STATUSBAR-GIT-BRANCH-AND-TAB-MENU] [P2] 编辑器状态栏 Git 分支指示器与标签右键「关闭已保存标签 / 复制相对路径」。
+  - 修复 `f4817d64`：在 `EditorPanel.tsx`、`EditorChrome.css` 与 i18n 中补齐 `.mc-editor-status-branch` 状态栏入口以及标签菜单操作；`tsc`、`check:ui-debt` 与 5 个 Vitest 文件 244/244 passed。
+- [x] [BE-THREAD-BACKGROUND-TERMINALS-CLEAN] [P2] 会话后台终端批量清理 RPC 与 WS 命令。
+- [x] [BE-APP-SERVER-CONFIG-WRITE] [P2] AppServer 配置写入（`config/value/write`、`config/batchWrite`）与版本校验。
+- [x] [BE-THREAD-SEARCH-OCCURRENCES] [P2] AppServer 会话内容检索（`thread/searchOccurrences`）与游标分页。
+  - 修复 `dab66684`：在 `backend/app_server/service.py` 复用 `_update_settings_json`、`get_config_requirements`、`run_config_change_hook` 实现配置原子写/版本校验/作用域白名单，实现 `thread/searchOccurrences`（支持大小写、游标分页、`snippetMatchRange`），并在 `service.py` / `backend/ws/handlers/terminal.py` / `command_dispatcher.py` 及 `events.py` / `events.ts` 接入 `background.clean` 与 `thread/backgroundTerminals/clean`。`check-protocol-sync.py`、`check-agent-kernel-boundaries.py`、`tsc --noEmit`、9 个 pytest 文件 96 passed 及 `JsonRpcSession` + WS 端到端运行时脚本全通过。
+- [x] [BE-THREAD-INPLACE-ROLLBACK] [P2] AppServer `thread/rollback` 原地回滚最近 N 轮对话。
+  - 修复 `21608f4d`：在 `backend/app_server/service.py` 注册并实现 `handle_thread_rollback`，复用 `_build_turn_slices`、`_truncate_context_snapshot_for_fork` 原地截断 transcript/context_snapshot/compaction 状态并拒绝活跃或非法回滚请求。2 个 pytest 文件 29 passed，真实 `JsonRpcSession` 回滚端到端验证通过。
+- [x] [BE-APP-SERVER-FS-WATCH] [P2] AppServer `fs/watch` / `fs/unwatch` 与 `fs/changed` 通知。
+- [x] [BE-APP-SERVER-FUZZY-FILE-SEARCH-SESSION] [P2] AppServer `fuzzyFileSearch` 与 `fuzzyFileSearch/sessionStart|sessionUpdate|sessionStop`。
+  - 修复 `40689d84`：复用 `WorkspaceFileWatcher` 与 `get_global_fuzzy_search` 在 `backend/app_server/service.py` 补齐文件监听生命周期清理及多根增量模糊文件搜索与 session 通知协议。2 个 pytest 文件 29 passed，端到端 `JsonRpcSession` 监听/改写/取消与搜索会话脚本通过。
+- [x] [FE-GIT-STASH-AND-AMEND] [P2] Git 交付区修订上次提交（`--amend`）与 Stash 贮藏管理。
+  - 修复 `d5716568`：在 `backend/workspace/delivery.py` 与 `executor_delivery.py` 增加 `amend` 与 `stash_push/apply/pop/drop`（含 `validate_stash_ref` 参数校验与 `stashes` 列表），并在 `GitDelivery.tsx` 与 i18n 中提供修订复选与 Stash 面板及危险确认。真实临时 Git 仓库脚本通过，2 个 Git 相关 pytest 文件 18 passed（1 跳过），`tsc --noEmit`、`check:ui-debt` 与 3 个 Vitest 文件 33/33 passed（远端执行器分支未接真实远端虚拟机运行）。
 
 ## 第 78 项：Read Aloud 的来源校正
 
@@ -60,7 +84,7 @@
 
 审计进行期间，另一任务在同一任务分支提交了 `c28c682e`（Monaco/LSP CodeAction）、`8fa967bf`（apply_patch 增量预览）与 `41d796cc`（重开关闭标签、Problems状态）。本批未编辑或暂存那些文件，也未向原聊天发消息。逐项报告按开工基线复核，故其中这些“缺口”不能直接当作并行提交后的现状；另做整合复审与验证，不归为本批实现成果。CodeAction与patch专项见 [并行集成复核](../concurrent-integration-review.md)。
 
-- [ ] [FE-CODEACTION-TARGET-VERSION] [P2 待验] 新CodeAction映射丢弃目标document version，并给Monaco edit传入undefined versionId。动作返回后目标B文件再变化，旧range可能修改新内容；尚未完成真实菜单生命周期复现，保留为源码风险。混合command/resource action的部分执行也需单独验收，不能把新入口当作完整CodeAction支持。
+- [x] [FE-CODEACTION-TARGET-VERSION] [P2] 修复 `7b1eead9`：在 `frontend/src.v2/panels/editorLanguageClient.ts` 对 CodeAction 与 Rename 请求记录请求前源模型版本号与已加载目标模型版本快照，抽取共享校验与物化辅助函数为所有 `IWorkspaceTextEdit` 绑定目标模型的 `versionId`，并拦截混合未执行 `command` 或未支持 `documentChanges` resource operation 的部分执行动作。`tsc --noEmit`、`check:ui-debt`、`editorLanguageClient.test.ts`（13）+ `EditorPanel.test.tsx`（205）合计 218/218 passed；未在真实外部 Pyright/clangd 进程中做 GUI 菜单点击复现。
 
 ## 页面与状态覆盖
 
