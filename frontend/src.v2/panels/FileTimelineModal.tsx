@@ -1,0 +1,262 @@
+import { useEffect, useState } from "react";
+import { Clock3, GitCompare, RotateCcw, X } from "../lib/icons";
+import { formatBytes } from "../lib/format-bytes";
+import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
+import { appendWorkspaceOwner, workspaceRequestPath, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
+import { useI18n } from "../i18n";
+
+export interface TimelineSnapshotSummary {
+  id: string;
+  timestamp: string;
+  size_bytes: number;
+  sha256: string;
+  source: string;
+}
+
+export function FileTimelineModal({
+  filePath,
+  workingDirectory,
+  owner,
+  readOnly,
+  onCompareWithCurrent,
+  onRestoreSnapshot,
+  onClose,
+}: {
+  filePath: string;
+  workingDirectory: string;
+  owner?: WorkspaceRequestOwner;
+  readOnly: boolean;
+  onCompareWithCurrent: (snapshotContent: string, label: string) => void;
+  onRestoreSnapshot: (snapshotContent: string) => void;
+  onClose: () => void;
+}) {
+  const { t: tr } = useI18n();
+  const [snapshots, setSnapshots] = useState<TimelineSnapshotSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [previewContent, setPreviewContent] = useState<string | null>(null);
+  const [contentLoading, setContentLoading] = useState(false);
+
+  const relPath = workspaceRequestPath(filePath, workingDirectory);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setLoading(true);
+    setError("");
+    setSnapshots([]);
+    setSelectedId(null);
+    setPreviewContent(null);
+
+    const url = new URL("/api/workspace/timeline", apiBase());
+    url.searchParams.set("workspace_root", workingDirectory);
+    url.searchParams.set("path", relPath);
+    appendWorkspaceOwner(url, owner);
+
+    void fetchWithTimeout(url, { signal: controller.signal, headers: authHeaders() })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+        }
+        return response.json() as Promise<{ available?: boolean; snapshots?: TimelineSnapshotSummary[] }>;
+      })
+      .then((payload) => {
+        if (controller.signal.aborted) return;
+        const list = Array.isArray(payload.snapshots) ? payload.snapshots : [];
+        setSnapshots(list);
+      })
+      .catch((reason) => {
+        if (controller.signal.aborted) return;
+        setError(reason instanceof Error ? reason.message : String(reason));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+
+    return () => controller.abort();
+  }, [workingDirectory, relPath, owner?.session_id, owner?.conversation_id]);
+
+  const loadSnapshotContent = (id: string) => {
+    setSelectedId(id);
+    setContentLoading(true);
+    setError("");
+
+    const url = new URL("/api/workspace/timeline/content", apiBase());
+    url.searchParams.set("workspace_root", workingDirectory);
+    url.searchParams.set("path", relPath);
+    url.searchParams.set("snapshot_id", id);
+    appendWorkspaceOwner(url, owner);
+
+    void fetchWithTimeout(url, { headers: authHeaders() })
+      .then(async (response) => {
+        if (!response.ok) {
+          throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+        }
+        return response.json() as Promise<{ content?: string }>;
+      })
+      .then((payload) => {
+        setPreviewContent(typeof payload.content === "string" ? payload.content : "");
+      })
+      .catch((reason) => {
+        setError(reason instanceof Error ? reason.message : String(reason));
+        setPreviewContent(null);
+      })
+      .finally(() => {
+        setContentLoading(false);
+      });
+  };
+
+  const selectedSnapshot = snapshots.find((item) => item.id === selectedId) ?? null;
+  const formatLabel = (item: TimelineSnapshotSummary) => {
+    const timeText = Number.isNaN(Date.parse(item.timestamp))
+      ? item.timestamp
+      : new Date(item.timestamp).toLocaleString();
+    const srcLabel = item.source === "before_save" ? tr("保存前") : tr("保存");
+    return `${timeText} (${srcLabel})`;
+  };
+
+  return (
+    <div
+      role="presentation"
+      onClick={onClose}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 60,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "center",
+        background: "rgba(0, 0, 0, 0.45)",
+        padding: 16,
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr("本地时间线")}
+        onClick={(event) => event.stopPropagation()}
+        style={{
+          width: "min(760px, 100%)",
+          maxHeight: "80vh",
+          display: "flex",
+          flexDirection: "column",
+          background: "var(--surface-page)",
+          border: "1px solid var(--border-subtle)",
+          borderRadius: 10,
+          overflow: "hidden",
+          boxShadow: "0 16px 40px rgba(0,0,0,0.3)",
+          fontSize: "var(--text-xs)",
+        }}
+      >
+        <div
+          className="flex items-center justify-between px-3 py-2 border-b"
+          style={{ borderColor: "var(--border-subtle)", background: "var(--surface-soft)" }}
+        >
+          <span className="inline-flex items-center gap-1.5 font-medium" style={{ color: "var(--text-primary)" }}>
+            <Clock3 size={14} />
+            <span>{tr("本地保存历史")}</span>
+            <code style={{ color: "var(--text-muted)", fontSize: "var(--text-xxs)" }}>{relPath}</code>
+          </span>
+          <button
+            type="button"
+            className="mc-icon-button mc-icon-button-compact"
+            aria-label={tr("放弃")}
+            onClick={onClose}
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        <div className="flex-1 min-h-0 grid grid-cols-5" style={{ minHeight: 300 }}>
+          <div
+            className="col-span-2 border-r overflow-auto p-2 flex flex-col gap-1"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            {loading ? (
+              <div className="p-2" style={{ color: "var(--text-muted)" }}>{tr("正在加载时间线...")}</div>
+            ) : snapshots.length === 0 ? (
+              <div className="p-2" style={{ color: "var(--text-muted)" }}>{tr("暂无本地保存快照")}</div>
+            ) : (
+              snapshots.map((item) => {
+                const active = item.id === selectedId;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="btn-ghost text-left px-2 py-1.5 rounded-[6px] flex flex-col gap-0.5 cursor-pointer"
+                    style={{
+                      background: active ? "var(--surface-active)" : "transparent",
+                      color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                    }}
+                    onClick={() => loadSnapshotContent(item.id)}
+                  >
+                    <span className="font-medium truncate">{formatLabel(item)}</span>
+                    <span style={{ color: "var(--text-muted)", fontSize: "var(--text-xxs)" }}>
+                      {formatBytes(item.size_bytes)} · {item.sha256.slice(0, 8)}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="col-span-3 flex flex-col min-h-0 overflow-hidden">
+            {error && <div role="alert" className="p-2" style={{ color: "var(--state-danger)" }}>{error}</div>}
+            {selectedSnapshot && previewContent !== null ? (
+              <>
+                <div
+                  className="flex items-center justify-end gap-2 px-3 py-1.5 border-b"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--surface-soft)" }}
+                >
+                  <button
+                    type="button"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                    style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-primary)" }}
+                    onClick={() => onCompareWithCurrent(previewContent, formatLabel(selectedSnapshot))}
+                  >
+                    <GitCompare size={12} />
+                    {tr("与当前内容对比")}
+                  </button>
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                      style={{ borderColor: "var(--border-subtle)", background: "var(--accent-primary)", color: "var(--accent-contrast, #fff)" }}
+                      onClick={() => onRestoreSnapshot(previewContent)}
+                    >
+                      <RotateCcw size={12} />
+                      {tr("恢复到此快照")}
+                    </button>
+                  )}
+                </div>
+                <pre
+                  className="flex-1 min-h-0 overflow-auto p-3 m-0"
+                  style={{
+                    fontFamily: "var(--font-mono)",
+                    fontSize: "var(--text-xxs)",
+                    whiteSpace: "pre-wrap",
+                    wordBreak: "break-word",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {previewContent}
+                </pre>
+              </>
+            ) : (
+              <div className="p-3" style={{ color: "var(--text-muted)" }}>
+                {contentLoading ? tr("正在加载时间线...") : snapshots.length ? formatLabel(snapshots[0]) : ""}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

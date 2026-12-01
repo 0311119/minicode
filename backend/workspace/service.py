@@ -321,6 +321,7 @@ class WorkspaceService:
                         raise HTTPException(status_code=400, detail="Only UTF-8 text files are supported.") from exc
                     current_hash = self.content_hash(current_content)
                 else:
+                    current_content = None
                     current_hash = ""
 
                 if current_hash != normalized_expected:
@@ -347,6 +348,17 @@ class WorkspaceService:
             changed_paths=(target,),
             file_tree_changed=not file_existed_before_write or target.name == ".gitignore"
         )
+
+        try:
+            from .timeline import record_file_snapshot
+
+            ws_root = self.workspace_root_path()
+            rel_path = self.to_workspace_relative(target)
+            if file_existed_before_write and current_content is not None and current_content != content:
+                record_file_snapshot(ws_root, rel_path, current_content, source="before_save")
+            record_file_snapshot(ws_root, rel_path, content, source="save")
+        except Exception:
+            pass
 
         return WorkspaceFileResponse(
             workspace_root=str(self.workspace_root_path()),

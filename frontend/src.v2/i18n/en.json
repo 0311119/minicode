@@ -3090,5 +3090,13 @@
   "软重置到此提交 (Reset --soft)": "Reset --soft here",
   "确认 Cherry-pick": "Confirm Cherry-pick",
   "确认软重置": "Confirm Soft Reset",
-  "正在加载提交历史...": "Loading commit history..."
+  "正在加载提交历史...": "Loading commit history...",
+  "本地时间线": "Local Timeline",
+  "本地保存历史": "Local Save History",
+  "暂无本地保存快照": "No local save snapshots yet",
+  "与当前内容对比": "Compare with current",
+  "恢复到此快照": "Restore snapshot",
+  "保存前": "Before save",
+  "正在加载时间线...": "Loading timeline...",
+  "对比时间线": "Compare timeline"
 }

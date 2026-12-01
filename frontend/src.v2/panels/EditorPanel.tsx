@@ -82,6 +82,7 @@ import { formatEditorModel } from "./editorNativeServices";
 import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePredictionTabAcceptance, triggerInlinePrediction } from "./editorInlineCompletion";
 import { editorLanguages, guessEditorLanguage as guessLanguage, loadEditorLanguages } from "./editorLanguages";
 const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => ({ default: module.EditorSymbols })));
+const LazyFileTimelineModal = lazy(() => import("./FileTimelineModal").then((module) => ({ default: module.FileTimelineModal })));
 
 const LazyMonacoEditor = lazy(async () => {
   configureMiniCodeMonacoWorkers();
@@ -642,9 +643,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   } | null>(null);
   const [predictionReady, setPredictionReady] = useState(false);
   const [conflictIndex, setConflictIndex] = useState(0);
+  const [timelineOpen, setTimelineOpen] = useState(false);
   const mergeConflictDecorationsRef = useRef<{ clear: () => void } | null>(null);
   const resolveConflictBlockRef = useRef<(block: MergeConflictBlock, choice: MergeConflictChoice) => void>(() => {});
-  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); setInlineEditSession(null); setConflictIndex(0); }, [workingDirectory, activeTabPath]);
+  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); setInlineEditSession(null); setConflictIndex(0); setTimelineOpen(false); }, [workingDirectory, activeTabPath]);
   useEffect(() => {
     const onOpenSymbols = (event: Event) => {
       const detail = (event as CustomEvent<{ mode?: "file" | "project"; query?: string }>).detail;
@@ -2213,6 +2215,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       }}
       readOnly={Boolean(activeTab?.readOnly)}
       onInlineAiEdit={!canRenderMarkdown && activeTab && !activeTab.readOnly && isEditablePath(activeTab.path) ? openInlineAiEdit : undefined}
+      onOpenTimeline={activeTab && !activeTab.loading && !activeTab.error && !activeTab.largeFile && isEditablePath(activeTab.path) ? () => setTimelineOpen(true) : undefined}
       compact={isCodeWorkbench || compactToolbar}
       overflowItems={toolbarOverflowItems}
     />
@@ -2392,6 +2395,56 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       )}
 
       {symbolMode && monacoRef.current && <Suspense fallback={null}><LazyEditorSymbols monaco={monacoRef.current} workspaceRoot={workingDirectory} path={activeMonacoUri} project={symbolMode === "project"} sourceFiles={projectIndex.sourceFiles} initialQuery={symbolInitialQuery} onClose={() => { setSymbolMode(null); setSymbolInitialQuery(""); }} /></Suspense>}
+      {timelineOpen && activeTab && workingDirectory && (
+        <Suspense fallback={null}>
+          <LazyFileTimelineModal
+            filePath={activeTab.path}
+            workingDirectory={workingDirectory}
+            owner={resolveEditorWorkspaceOwner(activeTab.workspaceOwner, activeTab.path, workingDirectory)}
+            readOnly={Boolean(activeTab.readOnly)}
+            onCompareWithCurrent={(snapshotContent, label) => {
+              setCompareView({
+                path: activeTab.path,
+                title: `${tr("对比时间线")} · ${label}`,
+                original: snapshotContent,
+                modified: activeTab.content,
+                editable: !activeTab.readOnly,
+              });
+              setTimelineOpen(false);
+            }}
+            onRestoreSnapshot={(snapshotContent) => {
+              if (activeTab.readOnly) return;
+              const editor = editorRef.current as unknown as {
+                getModel?: () => { getValue?: () => string } | null;
+                executeEdits?: (source: string, edits: Array<{ range: InlineEditRange; text: string; forceMoveMarkers?: boolean }>) => boolean;
+                focus?: () => void;
+              } | null;
+              const currentText = editor?.getModel?.()?.getValue?.() ?? activeTab.content;
+              const lines = currentText.split("\n");
+              const lastLine = lines[lines.length - 1] ?? "";
+              const lastLen = lastLine.endsWith("\r") ? lastLine.length - 1 : lastLine.length;
+              const fullRange: InlineEditRange = {
+                startLineNumber: 1,
+                startColumn: 1,
+                endLineNumber: Math.max(1, lines.length),
+                endColumn: lastLen + 1,
+              };
+              const applied = Boolean(editor?.executeEdits?.("minicode-timeline-restore", [
+                { range: fullRange, text: snapshotContent, forceMoveMarkers: true },
+              ]));
+              if (!applied) {
+                updateTabContent(activeTab.path, snapshotContent);
+              }
+              setTimelineOpen(false);
+              editor?.focus?.();
+            }}
+            onClose={() => {
+              setTimelineOpen(false);
+              editorRef.current?.focus?.();
+            }}
+          />
+        </Suspense>
+      )}
       {activeTab?.externalChanged && !isPreviewableMediaPath(activeTab.path) && (
         <div
           className="min-h-9 px-3 py-1.5 flex items-center gap-2 border-b"

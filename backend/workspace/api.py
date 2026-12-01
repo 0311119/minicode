@@ -823,6 +823,54 @@ def create_workspace_router() -> APIRouter:
         root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
         return await workspace_git_log(root, limit=limit, skip=skip)
 
+    @router.get("/timeline")
+    async def workspace_file_timeline_api(
+        path: str = Query(..., min_length=1),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .timeline import list_file_snapshots
+
+        if isinstance(service, ExecutorEditorService):
+            return {"available": False, "snapshots": []}
+        local = _local_service(service)
+        target = local.resolve_workspace_path(path)
+        local.ensure_editor_file_allowed(
+            local.workspace_root_path() / local.normalize_workspace_relative(path),
+            operation="read",
+            resolved_path=target,
+        )
+        rel_path = local.to_workspace_relative(target)
+        return {
+            "available": True,
+            "path": rel_path,
+            "snapshots": list_file_snapshots(local.workspace_root_path(), rel_path),
+        }
+
+    @router.get("/timeline/content")
+    async def workspace_file_timeline_content_api(
+        path: str = Query(..., min_length=1),
+        snapshot_id: str = Query(..., min_length=1),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .timeline import read_file_snapshot
+
+        if isinstance(service, ExecutorEditorService):
+            raise HTTPException(status_code=501, detail="Remote executor does not support local file timeline.")
+        local = _local_service(service)
+        target = local.resolve_workspace_path(path)
+        local.ensure_editor_file_allowed(
+            local.workspace_root_path() / local.normalize_workspace_relative(path),
+            operation="read",
+            resolved_path=target,
+        )
+        rel_path = local.to_workspace_relative(target)
+        snapshot = read_file_snapshot(local.workspace_root_path(), rel_path, snapshot_id)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="Timeline snapshot not found.")
+        return snapshot
+
     @router.get("/git/worktree", response_model=WorkspaceGitWorktreeResponse)
     async def git_worktree_api(
         path: str = Query(""),

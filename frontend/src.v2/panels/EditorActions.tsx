@@ -15,7 +15,7 @@ const configuredShortcut = (bindings: readonly string[] | undefined): string => 
 
 const withShortcut = (label: string, shortcut: string): string => (shortcut ? `${label} · ${shortcut}` : label);
 
-export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, showMarkdownSplit = false, markdownSplit = false, onToggleMarkdownSplit, canCompareSaved = false, onCompareSaved, onCompareClipboard, onCompareGitHead, onInlineAiEdit, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
+export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, showMarkdownSplit = false, markdownSplit = false, onToggleMarkdownSplit, canCompareSaved = false, onCompareSaved, onCompareClipboard, onCompareGitHead, onInlineAiEdit, onOpenTimeline, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
   onAction: (action: EditorAction) => void;
   supportedActions: EditorAction[];
   actionShortcuts?: Partial<Record<EditorAction, string>>;
@@ -36,6 +36,7 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
   onCompareClipboard?: () => void;
   onCompareGitHead?: () => void;
   onInlineAiEdit?: () => void;
+  onOpenTimeline?: () => void;
   readOnly: boolean;
   onSaveAll: () => void;
   dirtyCount: number;
@@ -92,6 +93,7 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
       ...(onCompareSaved ? [{ label: tr("与已保存内容对比"), disabled: !canCompareSaved, onClick: onCompareSaved }] : []),
       ...(onCompareClipboard ? [{ label: tr("与剪贴板对比"), onClick: onCompareClipboard }] : []),
       ...(onCompareGitHead ? [{ label: tr("与 Git HEAD 对比"), onClick: onCompareGitHead }] : []),
+      ...(onOpenTimeline ? [{ label: tr("本地时间线"), onClick: onOpenTimeline }] : []),
     ]} />}
   </div>;
 }
