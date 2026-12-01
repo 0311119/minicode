@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import threading
@@ -43,6 +44,8 @@ from backend.llm.model_registry import create_session_llm
 from backend.llm.model_runtime import ModelRuntime
 from backend.llm.model_selection import default_model_thinking_level, model_thinking_levels
 from backend.plugins.manager import MarketplaceRegistry, PluginManager
+from backend.plugins.materializer import MaterializationError
+from backend.plugins.policy import PluginSettingsError, _plugin_policy_from_stack
 from backend.services.plugin_settings_service import (
     get_plugin_settings,
     list_apps_runtime_snapshot,
@@ -1350,6 +1353,10 @@ class AppServerService:
             "plugin/install": self.handle_plugin_install,
             "plugin/uninstall": self.handle_plugin_uninstall,
             "plugin/skill/read": self.handle_plugin_skill_read,
+            "marketplace/add": self.handle_marketplace_add,
+            "marketplace/remove": self.handle_marketplace_remove,
+            "marketplace/upgrade": self.handle_marketplace_upgrade,
+            "thread/shellCommand": self.handle_thread_shell_command,
             "app/list": self.handle_app_list,
             "app/installed": self.handle_app_installed,
             "app/read": self.handle_app_read,
@@ -3436,3 +3443,326 @@ class AppServerService:
         )
         await session.notify("thread/settings/updated", {"threadId": tid, "thread": thread_payload})
         return {"thread": thread_payload}
+
+    async def _resolve_marketplace_scope(
+        self,
+        params: Mapping[str, Any],
+    ) -> tuple[Path | None, Any]:
+        raw_cwd = params.get("cwd") if params.get("cwd") is not None else params.get("workspaceRoot")
+        target_cwd: Path | None = None
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+            target_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+            if not target_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
+        try:
+            policy = await to_thread_cancel_safe(_plugin_policy_from_stack, stack)
+        except PluginSettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return target_cwd, policy
+
+    async def handle_marketplace_add(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        _, policy = await self._resolve_marketplace_scope(params)
+        raw_source = params.get("source")
+        registry = MarketplaceRegistry()
+
+        try:
+            if isinstance(raw_source, str):
+                source_str = raw_source.strip()
+                if not source_str:
+                    raise JsonRpcError(INVALID_PARAMS, "source must be a non-empty string or object")
+                ref_raw = params.get("refName") if params.get("refName") is not None else params.get("ref")
+                ref_name = str(ref_raw).strip() if isinstance(ref_raw, str) and ref_raw.strip() else None
+                raw_sparse = params.get("sparsePaths")
+                if raw_sparse is not None and (
+                    not isinstance(raw_sparse, list)
+                    or not all(isinstance(entry, str) and entry.strip() for entry in raw_sparse)
+                ):
+                    raise JsonRpcError(INVALID_PARAMS, "sparsePaths must be an array of non-empty strings")
+                sparse_paths = tuple(entry.strip() for entry in raw_sparse) if raw_sparse else ()
+                record, already_added = await to_thread_cancel_safe(
+                    lambda: registry.add_source(
+                        source_str,
+                        ref_name=ref_name,
+                        sparse_paths=sparse_paths,
+                        policy=policy,
+                    )
+                )
+                return {"marketplace": record, "alreadyAdded": bool(already_added)}
+
+            if isinstance(raw_source, Mapping):
+                name = str(
+                    params.get("name")
+                    or params.get("marketplaceName")
+                    or params.get("marketplace")
+                    or ""
+                ).strip()
+                if not name:
+                    raise JsonRpcError(INVALID_PARAMS, "name is required when source is an object")
+                record = await to_thread_cancel_safe(
+                    lambda: registry.add(name, dict(raw_source), policy=policy)
+                )
+                return {"marketplace": record, "alreadyAdded": False}
+
+            raise JsonRpcError(INVALID_PARAMS, "source is required")
+        except JsonRpcError:
+            raise
+        except (ValueError, MaterializationError, PluginSettingsError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+    async def handle_marketplace_remove(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        target_cwd, policy = await self._resolve_marketplace_scope(params)
+        name = str(
+            params.get("name")
+            or params.get("marketplaceName")
+            or params.get("marketplace")
+            or ""
+        ).strip()
+        if not name:
+            raise JsonRpcError(INVALID_PARAMS, "name is required")
+
+        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
+        registry = MarketplaceRegistry(config_stack=stack, workspace_root=target_cwd, include_bundled=True)
+        try:
+            removed = await to_thread_cancel_safe(lambda: registry.remove(name, policy=policy))
+        except (ValueError, MaterializationError, PluginSettingsError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        if removed is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Marketplace not found: {name}")
+        markets = await to_thread_cancel_safe(lambda: registry.list(policy=policy))
+        return {"removed": removed, "marketplaces": markets}
+
+    async def handle_marketplace_upgrade(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        target_cwd, policy = await self._resolve_marketplace_scope(params)
+        name = str(
+            params.get("name")
+            or params.get("marketplaceName")
+            or params.get("marketplace")
+            or ""
+        ).strip()
+        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
+
+        if name:
+            registry = MarketplaceRegistry(config_stack=stack, workspace_root=target_cwd, include_bundled=True)
+            try:
+                refreshed = await to_thread_cancel_safe(lambda: registry.refresh(name, policy=policy))
+            except KeyError as exc:
+                raise JsonRpcError(INVALID_PARAMS, f"Marketplace not found: {name}") from exc
+            except (ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
+                raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+            return {"marketplace": refreshed, "upgraded": [refreshed]}
+
+        user_registry = MarketplaceRegistry(config_stack=stack, workspace_root=target_cwd, include_bundled=False)
+        try:
+            configured = await to_thread_cancel_safe(lambda: user_registry.list(policy=policy))
+        except (ValueError, MaterializationError, PluginSettingsError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+        upgraded: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        for entry in configured:
+            entry_name = str(entry.get("name") or "").strip()
+            if not entry_name:
+                continue
+            try:
+                refreshed = await to_thread_cancel_safe(lambda n=entry_name: user_registry.refresh(n, policy=policy))
+                upgraded.append(refreshed)
+            except (KeyError, ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
+                failed.append({"name": entry_name, "error": str(exc)})
+        return {"upgraded": upgraded, "failed": failed}
+
+    async def handle_thread_shell_command(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        if self._active_turn_ids_for(tid):
+            raise JsonRpcError(INVALID_REQUEST, "Cannot run shell command while a turn is active on this thread")
+
+        raw_cmd = params.get("command")
+        if isinstance(raw_cmd, str):
+            command = raw_cmd.strip()
+        elif isinstance(raw_cmd, list) and raw_cmd and all(isinstance(part, str) and part for part in raw_cmd):
+            command = shlex.join(raw_cmd)
+        else:
+            command = ""
+        if not command:
+            raise JsonRpcError(INVALID_PARAMS, "command must be a non-empty string or string array")
+
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+            run_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+            if not run_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+        else:
+            fallback_cwd = str(record.execution_cwd or record.workspace_root or self.default_workspace or Path.cwd())
+            run_cwd = Path(fallback_cwd).expanduser().resolve()
+            if not run_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {fallback_cwd}")
+
+        raw_timeout = params.get("timeoutMs")
+        if raw_timeout is None:
+            timeout_ms = 30_000
+        elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+            raise JsonRpcError(INVALID_PARAMS, "timeoutMs must be a positive integer")
+        else:
+            timeout_ms = max(1_000, min(300_000, raw_timeout))
+
+        turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+        user_item_id = f"user-{uuid.uuid4().hex[:12]}"
+        cmd_item_id = f"cmd-{uuid.uuid4().hex[:12]}"
+        started_ms = int(time.time() * 1000)
+
+        await session.notify("turn/started", {
+            "threadId": tid,
+            "turn": {"id": turn_id, "status": "inProgress", "items": []},
+        })
+        await session.notify("item/started", {
+            "threadId": tid,
+            "turnId": turn_id,
+            "item": build_v2_tool_item(
+                cmd_item_id,
+                "run_command",
+                {"command": command, "cwd": str(run_cwd)},
+                status="inProgress",
+            ),
+        })
+
+        max_output_bytes = 256 * 1024
+        timed_out = False
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(run_cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            raw_stdout, raw_stderr = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=timeout_ms / 1000.0,
+            )
+            exit_code = proc.returncode if proc.returncode is not None else 0
+        except asyncio.TimeoutError:
+            timed_out = True
+            exit_code = 124
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                raw_stdout, raw_stderr = await proc.communicate()
+            except Exception:
+                raw_stdout, raw_stderr = b"", b""
+
+        completed_ms = int(time.time() * 1000)
+        duration_ms = max(0, completed_ms - started_ms)
+
+        def _decode_truncated(buf: bytes) -> str:
+            if not buf:
+                return ""
+            if len(buf) > max_output_bytes:
+                return buf[:max_output_bytes].decode("utf-8", errors="replace") + "\n...[output truncated]"
+            return buf.decode("utf-8", errors="replace")
+
+        stdout_text = _decode_truncated(raw_stdout)
+        stderr_text = _decode_truncated(raw_stderr)
+        output_parts = [part for part in (stdout_text, stderr_text) if part]
+        if timed_out:
+            output_parts.append(f"[timed out after {timeout_ms}ms]")
+        aggregated_output = "\n".join(output_parts)
+        if len(aggregated_output.encode("utf-8", errors="replace")) > max_output_bytes:
+            aggregated_output = _decode_truncated(aggregated_output.encode("utf-8", errors="replace"))
+
+        is_error = timed_out or exit_code != 0
+        completed_item = build_v2_tool_item(
+            cmd_item_id,
+            "run_command",
+            {"command": command, "cwd": str(run_cwd)},
+            status="failed" if is_error else "completed",
+            output=aggregated_output,
+            is_error=is_error,
+            exit_code=exit_code,
+        )
+
+        latest = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if latest is not None:
+            updated = copy.deepcopy(latest)
+            transcript = list(getattr(updated, "transcript", None) or [])
+            transcript.append({
+                "id": user_item_id,
+                "role": "user",
+                "content": f"!{command}",
+                "turn_id": turn_id,
+                "timestamp": started_ms,
+                "startedAtMs": started_ms,
+                "completedAtMs": started_ms,
+            })
+            transcript.append({
+                "id": f"msg-{uuid.uuid4().hex[:12]}",
+                "role": "assistant",
+                "content": "",
+                "turn_id": turn_id,
+                "timestamp": completed_ms,
+                "startedAtMs": started_ms,
+                "completedAtMs": completed_ms,
+                "tool_calls": [{
+                    "id": cmd_item_id,
+                    "name": "run_command",
+                    "args": {"command": command, "cwd": str(run_cwd)},
+                    "status": "failed" if is_error else "completed",
+                    "output": aggregated_output,
+                    "isError": is_error,
+                    "exitCode": exit_code,
+                    "startedAtMs": started_ms,
+                    "completedAtMs": completed_ms,
+                }],
+            })
+            updated.transcript = transcript
+            await to_thread_cancel_safe(self.repository.save_conversation, updated)
+
+        await session.notify("item/completed", {
+            "threadId": tid,
+            "turnId": turn_id,
+            "item": completed_item,
+        })
+        await session.notify("turn/completed", {
+            "threadId": tid,
+            "turn": {"id": turn_id, "status": "completed"},
+        })
+
+        return {
+            "threadId": tid,
+            "turnId": turn_id,
+            "itemId": cmd_item_id,
+            "command": command,
+            "cwd": str(run_cwd),
+            "exitCode": exit_code,
+            "timedOut": timed_out,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "aggregatedOutput": aggregated_output,
+            "durationMs": duration_ms,
+            "item": completed_item,
+        }
