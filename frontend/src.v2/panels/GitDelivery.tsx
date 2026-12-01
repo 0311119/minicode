@@ -22,6 +22,16 @@ interface DeliveryStatus extends Partial<WorkspaceRequestOwner> {
   github?: { eligible: boolean; host: string; available: boolean; authenticated: boolean | null; message: string; remote?: boolean };
   preferences: GitPreferences;
 }
+
+interface GitHistoryCommit {
+  hash: string;
+  short_hash: string;
+  parents: string[];
+  author: string;
+  relative_date: string;
+  subject: string;
+  refs: string[];
+}
 type GitDeliveryProps = { workspaceRoot: string; stagedCount: number; onChanged: () => void; refreshKey?: number; active?: boolean };
 type LoadedDelivery = { value: DeliveryStatus; owner: WorkspaceRequestOwner | undefined; conversationId: string | null; root: string };
 export function GitDelivery(props: GitDeliveryProps) {
@@ -35,6 +45,13 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
   const [amend, setAmend] = useState(false);
   const [stashMessage, setStashMessage] = useState("");
   const [stashIncludeUntracked, setStashIncludeUntracked] = useState(false);
+  const [tagName, setTagName] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyCommits, setHistoryCommits] = useState<GitHistoryCommit[]>([]);
+  const [historyTags, setHistoryTags] = useState<string[]>([]);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const [remote, setRemote] = useState(draft.remote ?? "");
   const [branch, setBranch] = useState(draft.branch ?? "");
   const [title, setTitle] = useState(draft.title ?? "");
@@ -67,6 +84,8 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
     controller?.abort();
     setStatus(null); setBusy(""); setError(""); setFeedback(""); setUrl("");
     setAmend(false); setStashMessage(""); setStashIncludeUntracked(false);
+    setTagName(""); setHistoryOpen(false); setHistoryLoading(false);
+    setHistoryCommits([]); setHistoryTags([]); setHistoryHasMore(false); setHistoryError("");
     return () => {
       const current = operation.current;
       operation.current = null;
@@ -101,13 +120,52 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
       .finally(() => { if (!controller.signal.aborted) setStatusLoading(false); });
     return () => controller.abort();
   }, [workspaceRoot, conversationId, revision, refreshKey, active]);
-  const run = async (action: string, extra?: { stashRef?: string }) => {
+  const loadHistory = async (skipOffset = 0, append = false) => {
+    const owner = workspaceRequestOwner();
+    const targetRoot = workspaceRoot;
+    const targetConv = conversationId;
+    const url = new URL("/api/workspace/git/log", apiBase());
+    url.searchParams.set("workspace_root", targetRoot);
+    url.searchParams.set("limit", "20");
+    url.searchParams.set("skip", String(skipOffset));
+    appendWorkspaceOwner(url, owner);
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const response = await fetchWithTimeout(url, { headers: authHeaders() });
+      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+      const payload = await response.json() as {
+        is_git_repo?: boolean;
+        commits?: GitHistoryCommit[];
+        has_more?: boolean;
+        tags?: string[];
+      };
+      if (useAppStore.getState().workingDirectory !== targetRoot || useAppStore.getState().conversationId !== targetConv) return;
+      const incoming = Array.isArray(payload.commits) ? payload.commits : [];
+      setHistoryCommits((prev) => (append ? [...prev, ...incoming] : incoming));
+      setHistoryHasMore(Boolean(payload.has_more));
+      setHistoryTags(Array.isArray(payload.tags) ? payload.tags : []);
+    } catch (reason) {
+      if (useAppStore.getState().workingDirectory === targetRoot && useAppStore.getState().conversationId === targetConv) {
+        setHistoryError(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const run = async (
+    action: string,
+    extra?: { stashRef?: string; commitHash?: string; resetMode?: "soft" | "mixed" },
+  ) => {
     const snapshot = loaded.current;
     if (!snapshot) return;
     const branchAtClick = snapshot.value.branch ?? "";
     const forceWithLease = snapshot.value.preferences.always_force_push;
     const isAmend = action === "commit" && amend;
     const stashRef = extra?.stashRef ?? "";
+    const commitHash = extra?.commitHash ?? "";
+    const resetMode = extra?.resetMode ?? "soft";
     const isCreatePR = action === "draft_pr" || action === "create_pr";
     const actionLabel = action === "push" ? tr("推送") : action === "draft_pr" ? tr("创建草稿 PR") : tr("创建 PR");
     if (action === "push" || isCreatePR) {
@@ -128,6 +186,20 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         title: tr("删除贮藏"),
         message: tr("确认永久删除贮藏 {ref}？", { ref: stashRef }),
         confirmLabel: tr("删除"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "cherry_pick") {
+      const confirmed = await showConfirm({
+        title: tr("确认 Cherry-pick"),
+        message: commitHash,
+        confirmLabel: tr("挑选提交 (Cherry-pick)"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "reset") {
+      const confirmed = await showConfirm({
+        title: tr("确认软重置"),
+        message: commitHash,
+        confirmLabel: tr("软重置到此提交 (Reset --soft)"),
       });
       if (!confirmed || !owns(snapshot)) return;
     }
@@ -151,6 +223,9 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
           amend: isAmend,
           stash_ref: stashRef,
           include_untracked: action === "stash_push" && stashIncludeUntracked,
+          tag_name: action === "tag_create" ? tagName.trim() : "",
+          commit_hash: commitHash,
+          reset_mode: resetMode,
         }) }, { timeoutMs: 130000 });
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       const result = await response.json() as { message: string; url?: string };
@@ -162,6 +237,11 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         setAmend(false);
       } else if (action === "stash_push") {
         setStashMessage("");
+      } else if (action === "tag_create") {
+        setTagName("");
+      }
+      if (historyOpen && (action === "commit" || action === "tag_create" || action === "cherry_pick" || action === "reset")) {
+        void loadHistory(0, false);
       }
       setRevision((value) => value + 1); onChanged();
     } catch (reason) {
@@ -283,6 +363,79 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         <button type="button" disabled={!githubReady || !title.trim() || !base.trim() || Boolean(busy) || status?.detached} onClick={() => void run(draftPR ? "draft_pr" : "create_pr")}><GitPullRequest size={14} />{createPRLabel}</button>
       </details>
       {status?.commits?.length ? <details><summary>{tr("最近提交")}</summary>{status.commits.map((commit) => <p key={commit.hash}><code>{commit.hash}</code> {commit.subject}</p>)}</details> : null}
+      <details
+        open={historyOpen}
+        onToggle={(event) => {
+          const open = event.currentTarget.open;
+          setHistoryOpen(open);
+          if (open && historyCommits.length === 0 && !historyLoading) {
+            void loadHistory(0, false);
+          }
+        }}
+      >
+        <summary>{tr("提交历史与标签")}</summary>
+        <div className="mc-git-delivery-row">
+          <input
+            aria-label={tr("标签名称")}
+            placeholder={tr("新建标签")}
+            value={tagName}
+            disabled={!status || Boolean(busy)}
+            onChange={(event) => setTagName(event.target.value)}
+          />
+          <button
+            type="button"
+            disabled={!status || !tagName.trim() || Boolean(busy)}
+            onClick={() => void run("tag_create")}
+          >
+            {tr("创建标签")}
+          </button>
+        </div>
+        {historyTags.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+            {historyTags.map((tag) => <code key={tag}>{tag}</code>)}
+          </div>
+        )}
+        {historyLoading && historyCommits.length === 0 && (
+          <p role="status">{tr("正在加载提交历史...")}</p>
+        )}
+        {historyError && <p role="alert">{historyError}</p>}
+        {historyCommits.map((item) => (
+          <div key={item.hash} className="mc-git-delivery-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <code>{item.short_hash}</code>
+              {item.parents.length > 1 && <span>[{tr("合并提交")}]</span>}
+              {item.refs.map((ref) => <code key={ref}>{ref}</code>)}
+              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {item.subject}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <small>{item.author} · {item.relative_date}</small>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void run("cherry_pick", { commitHash: item.hash })}
+                >
+                  {tr("挑选提交 (Cherry-pick)")}
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void run("reset", { commitHash: item.hash, resetMode: "soft" })}
+                >
+                  {tr("软重置到此提交 (Reset --soft)")}
+                </button>
+              </div>
+            </div>
+          </div>
+        ))}
+        {historyHasMore && (
+          <button type="button" disabled={historyLoading} onClick={() => void loadHistory(historyCommits.length, true)}>
+            {tr("加载更多")}
+          </button>
+        )}
+      </details>
     </>}
     {error && <p role="alert">{error}</p>}{feedback && <p role="status"><Check size={13} />{feedback}</p>}
     {url && <button type="button" onClick={() => void openExternal(url)}>{tr("打开 PR")}</button>}

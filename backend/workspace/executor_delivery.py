@@ -12,7 +12,12 @@ from backend.workspace.executor_git import executor_git_environment, executor_gi
 from backend.workspace.executor_service import executor_registration_id
 from backend.sandbox.policy import SandboxEnforcement
 from backend.services.git_settings_service import get_git_preferences
-from backend.workspace.delivery import parse_stash_list_output, validate_stash_ref
+from backend.workspace.delivery import (
+    parse_stash_list_output,
+    validate_git_commit_ref,
+    validate_git_tag_name,
+    validate_stash_ref,
+)
 
 
 async def _git(service, *args, allow_failure=False):
@@ -117,6 +122,21 @@ async def executor_delivery_action(service, request):
     elif request.action == "stash_drop":
         ref = validate_stash_ref(request.stash_ref)
         argv = [programs["git"], "stash", "drop", ref]
+    elif request.action == "tag_create":
+        tag_name = validate_git_tag_name(request.tag_name)
+        await _git(service, "check-ref-format", f"refs/tags/{tag_name}")
+        target_commit = validate_git_commit_ref(request.commit_hash) if request.commit_hash.strip() else ""
+        msg = request.message.strip()
+        argv = [programs["git"], "tag", *(["-a", "-m", msg] if msg else []), "--", tag_name]
+        if target_commit:
+            argv.append(target_commit)
+    elif request.action == "cherry_pick":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        argv = [programs["git"], "cherry-pick", commit_hash]
+    elif request.action == "reset":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        mode = "mixed" if request.reset_mode == "mixed" else "soft"
+        argv = [programs["git"], "reset", f"--{mode}", commit_hash]
     elif request.action == "push":
         if not status["branch"] or request.remote not in status["remotes"]:
             raise HTTPException(422, "请选择当前仓库的远端，并切换到一个分支。")

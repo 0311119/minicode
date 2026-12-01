@@ -14,6 +14,8 @@ from backend.services.git_settings_service import get_git_preferences
 
 
 _STASH_REF_PATTERN = re.compile(r"^stash@\{\d+\}$")
+_COMMIT_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{4,40}$")
+_TAG_DISALLOWED_CHARS = re.compile(r"[\s~^:?*\[\\\x00-\x1f\x7f]")
 
 
 def validate_stash_ref(ref: str) -> str:
@@ -21,6 +23,96 @@ def validate_stash_ref(ref: str) -> str:
     if not _STASH_REF_PATTERN.match(candidate):
         raise HTTPException(status_code=422, detail="无效的贮藏引用。")
     return candidate
+
+
+def validate_git_commit_ref(ref: str) -> str:
+    candidate = ref.strip()
+    if not _COMMIT_HASH_PATTERN.match(candidate):
+        raise HTTPException(status_code=422, detail="无效的提交哈希。")
+    return candidate
+
+
+def validate_git_tag_name(name: str) -> str:
+    candidate = name.strip()
+    if (
+        not candidate
+        or candidate.startswith("-")
+        or candidate.startswith("/")
+        or candidate.endswith("/")
+        or candidate.endswith(".")
+        or candidate.endswith(".lock")
+        or ".." in candidate
+        or "//" in candidate
+        or "@{" in candidate
+        or _TAG_DISALLOWED_CHARS.search(candidate)
+    ):
+        raise HTTPException(status_code=422, detail="无效的标签名称。")
+    return candidate
+
+
+def parse_git_log_graph_output(output: str) -> list[dict[str, Any]]:
+    """Parse `--format=%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%D%x1f#end#%x1e` output."""
+    if not output:
+        return []
+    commits: list[dict[str, Any]] = []
+    for raw_record in output.split("\x1e"):
+        record = raw_record.lstrip("\r\n")
+        if not record.strip():
+            continue
+        parts = record.split("\x1f")
+        if len(parts) < 6:
+            continue
+        full_hash = parts[0].strip()
+        if not full_hash:
+            continue
+        refs_raw = parts[6] if len(parts) > 6 and parts[6] != "#end#" else ""
+        commits.append({
+            "hash": full_hash,
+            "short_hash": parts[1].strip(),
+            "parents": [p for p in parts[2].split() if p],
+            "author": parts[3],
+            "relative_date": parts[4],
+            "subject": parts[5],
+            "refs": [r.strip() for r in refs_raw.split(",") if r.strip()],
+        })
+    return commits
+
+
+async def workspace_git_log(
+    root: Path,
+    *,
+    limit: int = 25,
+    skip: int = 0,
+) -> dict[str, Any]:
+    _, status, _ = await run_delivery_command(
+        root, ["git", "rev-parse", "--show-toplevel"], allow_failure=True
+    )
+    if status != 0:
+        return {"is_git_repo": False, "commits": [], "has_more": False, "tags": []}
+
+    clamped_limit = max(1, min(100, int(limit)))
+    clamped_skip = max(0, int(skip))
+    fmt = "%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%D%x1f#end#%x1e"
+    log_out, log_status, _ = await run_delivery_command(
+        root,
+        ["git", "log", "--date-order", f"--skip={clamped_skip}", f"-n{clamped_limit + 1}", f"--format={fmt}"],
+        allow_failure=True,
+    )
+    if log_status != 0:
+        return {"is_git_repo": True, "commits": [], "has_more": False, "tags": []}
+
+    parsed = parse_git_log_graph_output(log_out)
+    has_more = len(parsed) > clamped_limit
+    tag_out, tag_status, _ = await run_delivery_command(
+        root, ["git", "tag", "--sort=-creatordate"], allow_failure=True
+    )
+    tags = [line.strip() for line in tag_out.splitlines() if line.strip()][:50] if tag_status == 0 else []
+    return {
+        "is_git_repo": True,
+        "commits": parsed[:clamped_limit],
+        "has_more": has_more,
+        "tags": tags,
+    }
 
 
 def parse_stash_list_output(output: str) -> list[dict[str, str]]:
@@ -122,6 +214,9 @@ class GitDeliveryRequest(BaseModel):
         "stash_pop",
         "stash_apply",
         "stash_drop",
+        "tag_create",
+        "cherry_pick",
+        "reset",
     ]
     message: str = Field(default="", max_length=20000)
     remote: str = ""
@@ -135,6 +230,9 @@ class GitDeliveryRequest(BaseModel):
     amend: bool = False
     stash_ref: str = ""
     include_untracked: bool = False
+    tag_name: str = ""
+    commit_hash: str = ""
+    reset_mode: Literal["soft", "mixed"] = "soft"
 
 
 async def run_delivery_command(
@@ -276,6 +374,22 @@ async def git_delivery_action(root: Path, request: GitDeliveryRequest):
     elif request.action == "stash_drop":
         ref = validate_stash_ref(request.stash_ref)
         output, _, _ = await run_delivery_command(root, ["git", "stash", "drop", ref])
+    elif request.action == "tag_create":
+        tag_name = validate_git_tag_name(request.tag_name)
+        await run_delivery_command(root, ["git", "check-ref-format", f"refs/tags/{tag_name}"])
+        target_commit = validate_git_commit_ref(request.commit_hash) if request.commit_hash.strip() else ""
+        msg = request.message.strip()
+        cmd = ["git", "tag", *(["-a", "-m", msg] if msg else []), "--", tag_name]
+        if target_commit:
+            cmd.append(target_commit)
+        output, _, _ = await run_delivery_command(root, cmd)
+    elif request.action == "cherry_pick":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        output, _, _ = await run_delivery_command(root, ["git", "cherry-pick", commit_hash])
+    elif request.action == "reset":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        mode = "mixed" if request.reset_mode == "mixed" else "soft"
+        output, _, _ = await run_delivery_command(root, ["git", "reset", f"--{mode}", commit_hash])
     elif request.action == "push":
         if not status["branch"] or request.remote not in status["remotes"]:
             raise HTTPException(

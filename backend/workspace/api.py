@@ -808,6 +808,21 @@ def create_workspace_router() -> APIRouter:
             raise HTTPException(status_code=400, detail="Git file is outside workspace root.") from exc
         return await workspace_git_blame(root, rel_path)
 
+    @router.get("/git/log")
+    async def git_log_api(
+        limit: int = Query(25, ge=1, le=100),
+        skip: int = Query(0, ge=0),
+        path: str = Query(""),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .delivery import workspace_git_log
+
+        if isinstance(service, ExecutorEditorService):
+            return {"is_git_repo": False, "commits": [], "has_more": False, "tags": []}
+        root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
+        return await workspace_git_log(root, limit=limit, skip=skip)
+
     @router.get("/git/worktree", response_model=WorkspaceGitWorktreeResponse)
     async def git_worktree_api(
         path: str = Query(""),

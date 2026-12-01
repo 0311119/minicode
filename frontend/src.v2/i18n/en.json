@@ -3079,5 +3079,16 @@
   "采用传入更改": "Accept Incoming",
   "保留双方更改": "Accept Both",
   "全部采用当前": "Accept All Current",
-  "全部采用传入": "Accept All Incoming"
+  "全部采用传入": "Accept All Incoming",
+  "提交历史与标签": "Commit History & Tags",
+  "加载更多": "Load more",
+  "合并提交": "Merge",
+  "新建标签": "New tag",
+  "标签名称": "Tag name",
+  "创建标签": "Create tag",
+  "挑选提交 (Cherry-pick)": "Cherry-pick",
+  "软重置到此提交 (Reset --soft)": "Reset --soft here",
+  "确认 Cherry-pick": "Confirm Cherry-pick",
+  "确认软重置": "Confirm Soft Reset",
+  "正在加载提交历史...": "Loading commit history..."
 }
