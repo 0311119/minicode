@@ -1323,6 +1323,8 @@ class AppServerService:
         self._fs_watches: dict[str, tuple[Any, Path, Path | None]] = {}
         self._fuzzy_sessions: dict[str, list[Path]] = {}
         self._exec_processes: dict[str, dict[str, Any]] = {}
+        self._spawned_processes: dict[str, dict[str, Any]] = {}
+        self._spawned_tasks: set[asyncio.Task[Any]] = set()
 
     def bind(self, session: JsonRpcSession) -> None:
         """Register all JSON-RPC 2.0 request and notification handlers onto a session."""
@@ -1394,6 +1396,10 @@ class AppServerService:
             "command/exec/write": self.handle_command_exec_write,
             "command/exec/resize": self.handle_command_exec_resize,
             "command/exec/terminate": self.handle_command_exec_terminate,
+            "process/spawn": self.handle_process_spawn,
+            "process/writeStdin": self.handle_process_write_stdin,
+            "process/resizePty": self.handle_process_resize_pty,
+            "process/kill": self.handle_process_kill,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
@@ -1421,6 +1427,17 @@ class AppServerService:
             self._terminate_exec_entry(entry)
             self._close_exec_entry_fds(entry)
         self._exec_processes.clear()
+        for entry in list(self._spawned_processes.values()):
+            self._terminate_exec_entry(entry)
+            self._close_exec_entry_fds(entry)
+        spawned_tasks = list(self._spawned_tasks)
+        for t in spawned_tasks:
+            if not t.done():
+                t.cancel()
+        if spawned_tasks:
+            await asyncio.gather(*spawned_tasks, return_exceptions=True)
+        self._spawned_tasks.clear()
+        self._spawned_processes.clear()
 
     async def handle_initialize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         del params
@@ -3844,12 +3861,26 @@ class AppServerService:
             raise JsonRpcError(INVALID_PARAMS, "size.rows and size.cols must be positive integers")
         return rows, cols
 
-    async def handle_command_exec(
-        self,
-        params: dict[str, Any],
-        session: JsonRpcSession,
-    ) -> dict[str, Any]:
-        raw_cmd = params.get("command")
+    @staticmethod
+    def _merge_process_env(raw_env: Any) -> dict[str, str] | None:
+        if raw_env is None:
+            return None
+        if not isinstance(raw_env, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "env must be an object mapping strings to string or null")
+        exec_env = dict(os.environ)
+        for k, v in raw_env.items():
+            if not isinstance(k, str):
+                raise JsonRpcError(INVALID_PARAMS, "env keys must be strings")
+            if v is None:
+                exec_env.pop(k, None)
+            elif isinstance(v, str):
+                exec_env[k] = v
+            else:
+                raise JsonRpcError(INVALID_PARAMS, f"env[{k}] must be a string or null")
+        return exec_env
+
+    @staticmethod
+    def _validate_command_argv(raw_cmd: Any) -> list[str]:
         if (
             not isinstance(raw_cmd, list)
             or not raw_cmd
@@ -3857,7 +3888,291 @@ class AppServerService:
             or not raw_cmd[0]
         ):
             raise JsonRpcError(INVALID_PARAMS, "command must be a non-empty array of strings")
-        command = list(raw_cmd)
+        return list(raw_cmd)
+
+    async def _start_managed_process(
+        self,
+        entry: dict[str, Any],
+        *,
+        command: list[str],
+        run_cwd: Path,
+        exec_env: dict[str, str] | None,
+        tty: bool,
+        tty_size: tuple[int, int] | None,
+        stream_stdin: bool,
+    ) -> asyncio.Queue[bytes | None] | None:
+        loop = entry["loop"]
+        if tty:
+            assert pty is not None
+            master_fd, slave_fd = pty.openpty()
+            entry["master_fd"] = master_fd
+            entry["slave_fd"] = slave_fd
+            if tty_size is not None:
+                self._set_pty_winsize(master_fd, tty_size[0], tty_size[1])
+            os.set_blocking(master_fd, False)
+
+            pty_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+            def _on_pty_readable() -> None:
+                fd_now = entry.get("master_fd")
+                if not isinstance(fd_now, int):
+                    pty_queue.put_nowait(None)
+                    return
+                try:
+                    chunk = os.read(fd_now, 8192)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        return
+                    try:
+                        loop.remove_reader(fd_now)
+                    except Exception:
+                        pass
+                    pty_queue.put_nowait(None)
+                    return
+                if not chunk:
+                    try:
+                        loop.remove_reader(fd_now)
+                    except Exception:
+                        pass
+                    pty_queue.put_nowait(None)
+                    return
+                pty_queue.put_nowait(chunk)
+
+            loop.add_reader(master_fd, _on_pty_readable)
+            proc = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(run_cwd),
+                env=exec_env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+            )
+            entry["process"] = proc
+            os.close(slave_fd)
+            entry["slave_fd"] = None
+            return pty_queue
+
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(run_cwd),
+            env=exec_env,
+            stdin=asyncio.subprocess.PIPE if stream_stdin else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        entry["process"] = proc
+        return None
+
+    async def _collect_managed_process_output(
+        self,
+        entry: dict[str, Any],
+        session: JsonRpcSession,
+        *,
+        pty_queue: asyncio.Queue[bytes | None] | None,
+        stream_output: bool,
+        output_cap: int | None,
+        timeout_seconds: float | None,
+        delta_method: str,
+        id_field: str,
+        id_value: str,
+    ) -> dict[str, Any]:
+        proc = entry["process"]
+        assert proc is not None
+
+        if pty_queue is not None:
+            emitted_bytes = 0
+            cap_hit = False
+
+            async def _pump_pty() -> None:
+                nonlocal emitted_bytes, cap_hit
+                while True:
+                    if proc.returncode is not None:
+                        try:
+                            chunk = await asyncio.wait_for(pty_queue.get(), timeout=0.1)
+                        except asyncio.TimeoutError:
+                            break
+                    else:
+                        chunk = await pty_queue.get()
+                    if chunk is None:
+                        break
+                    if cap_hit:
+                        continue
+                    send_chunk = chunk
+                    reached = False
+                    if output_cap is not None and emitted_bytes + len(send_chunk) >= output_cap:
+                        remaining = max(0, output_cap - emitted_bytes)
+                        send_chunk = send_chunk[:remaining]
+                        reached = True
+                        cap_hit = True
+                    if send_chunk or reached:
+                        emitted_bytes += len(send_chunk)
+                        await session.notify(delta_method, {
+                            id_field: id_value,
+                            "stream": "stdout",
+                            "deltaBase64": base64.b64encode(send_chunk).decode("ascii"),
+                            "capReached": reached,
+                        })
+
+            pump_task = asyncio.create_task(_pump_pty())
+            try:
+                if timeout_seconds is not None:
+                    await asyncio.wait_for(proc.wait(), timeout=timeout_seconds)
+                else:
+                    await proc.wait()
+            except asyncio.TimeoutError:
+                self._terminate_exec_entry(entry)
+                await proc.wait()
+                exit_code = 124
+            else:
+                exit_code = proc.returncode if proc.returncode is not None else 0
+            await pump_task
+            return {
+                "exitCode": exit_code,
+                "stdout": "",
+                "stderr": "",
+                "stdoutCapReached": cap_hit,
+                "stderrCapReached": False,
+            }
+
+        buffered_stdout = bytearray()
+        buffered_stderr = bytearray()
+        caps = {"stdout": False, "stderr": False}
+
+        async def _read_pipe(reader: asyncio.StreamReader | None, stream_name: str, buf: bytearray) -> None:
+            if reader is None:
+                return
+            total = 0
+            cap_hit = False
+            while True:
+                chunk = await reader.read(8192)
+                if not chunk:
+                    break
+                if cap_hit:
+                    continue
+                send_chunk = chunk
+                reached = False
+                if output_cap is not None and total + len(send_chunk) >= output_cap:
+                    remaining = max(0, output_cap - total)
+                    send_chunk = send_chunk[:remaining]
+                    reached = True
+                    cap_hit = True
+                    caps[stream_name] = True
+                total += len(send_chunk)
+                if stream_output:
+                    if send_chunk or reached:
+                        await session.notify(delta_method, {
+                            id_field: id_value,
+                            "stream": stream_name,
+                            "deltaBase64": base64.b64encode(send_chunk).decode("ascii"),
+                            "capReached": reached,
+                        })
+                elif send_chunk:
+                    buf.extend(send_chunk)
+
+        readers_task = asyncio.gather(
+            _read_pipe(proc.stdout, "stdout", buffered_stdout),
+            _read_pipe(proc.stderr, "stderr", buffered_stderr),
+        )
+        timed_out = False
+        try:
+            if timeout_seconds is not None:
+                await asyncio.wait_for(asyncio.gather(readers_task, proc.wait()), timeout=timeout_seconds)
+            else:
+                await asyncio.gather(readers_task, proc.wait())
+        except asyncio.TimeoutError:
+            timed_out = True
+            self._terminate_exec_entry(entry)
+            await asyncio.gather(readers_task, proc.wait(), return_exceptions=True)
+
+        exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 0)
+        return {
+            "exitCode": exit_code,
+            "stdout": "" if stream_output else buffered_stdout.decode("utf-8", errors="replace"),
+            "stderr": "" if stream_output else buffered_stderr.decode("utf-8", errors="replace"),
+            "stdoutCapReached": caps["stdout"],
+            "stderrCapReached": caps["stderr"],
+        }
+
+    async def _write_process_stdin_entry(
+        self,
+        entry: dict[str, Any] | None,
+        *,
+        missing_msg: str,
+        params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, missing_msg)
+        if not entry.get("stream_stdin"):
+            raise JsonRpcError(INVALID_PARAMS, "Stdin streaming is not enabled for this process")
+        if entry.get("stdin_closed"):
+            raise JsonRpcError(INVALID_PARAMS, "Stdin is already closed for this process")
+
+        raw_delta = params.get("deltaBase64")
+        data = b""
+        if raw_delta is not None:
+            if not isinstance(raw_delta, str):
+                raise JsonRpcError(INVALID_PARAMS, "deltaBase64 must be a base64 string")
+            try:
+                data = base64.b64decode(raw_delta, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise JsonRpcError(INVALID_PARAMS, "deltaBase64 is not valid base64") from exc
+
+        close_stdin = bool(params.get("closeStdin", False))
+        if entry.get("tty"):
+            master_fd = entry.get("master_fd")
+            if not isinstance(master_fd, int):
+                raise JsonRpcError(INVALID_PARAMS, "PTY handle unavailable for this process")
+            if data:
+                await to_thread_cancel_safe(os.write, master_fd, data)
+            if close_stdin:
+                entry["stdin_closed"] = True
+                await to_thread_cancel_safe(os.write, master_fd, b"\x04")
+            return {}
+
+        proc = entry.get("process")
+        if proc is None or proc.stdin is None:
+            raise JsonRpcError(INVALID_PARAMS, "Stdin handle unavailable for this process")
+        if data:
+            proc.stdin.write(data)
+            await proc.stdin.drain()
+        if close_stdin:
+            entry["stdin_closed"] = True
+            try:
+                if proc.stdin.can_write_eof():
+                    proc.stdin.write_eof()
+                proc.stdin.close()
+            except Exception:
+                pass
+        return {}
+
+    def _resize_process_pty_entry(
+        self,
+        entry: dict[str, Any] | None,
+        *,
+        missing_msg: str,
+        raw_size: Any,
+    ) -> dict[str, Any]:
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, missing_msg)
+        if not entry.get("tty"):
+            raise JsonRpcError(INVALID_PARAMS, "Process is not running in PTY mode")
+        rows, cols = self._parse_tty_size(raw_size)
+        master_fd = entry.get("master_fd")
+        if not isinstance(master_fd, int):
+            raise JsonRpcError(INVALID_PARAMS, "PTY handle unavailable for this process")
+        try:
+            self._set_pty_winsize(master_fd, rows, cols)
+        except OSError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {}
+
+    async def handle_command_exec(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        command = self._validate_command_argv(params.get("command"))
 
         tty = params.get("tty", False)
         if not isinstance(tty, bool):
@@ -3935,23 +4250,7 @@ class AppServerService:
         else:
             run_cwd = self.default_workspace
 
-        raw_env = params.get("env")
-        exec_env: dict[str, str] | None = None
-        if raw_env is not None:
-            if not isinstance(raw_env, Mapping):
-                raise JsonRpcError(INVALID_PARAMS, "env must be an object mapping strings to string or null")
-            exec_env = dict(os.environ)
-            for k, v in raw_env.items():
-                if not isinstance(k, str):
-                    raise JsonRpcError(INVALID_PARAMS, "env keys must be strings")
-                if v is None:
-                    exec_env.pop(k, None)
-                elif isinstance(v, str):
-                    exec_env[k] = v
-                else:
-                    raise JsonRpcError(INVALID_PARAMS, f"env[{k}] must be a string or null")
-
-        loop = asyncio.get_running_loop()
+        exec_env = self._merge_process_env(params.get("env"))
         entry: dict[str, Any] = {
             "process_id": process_id,
             "tty": tty,
@@ -3962,172 +4261,35 @@ class AppServerService:
             "process": None,
             "master_fd": None,
             "slave_fd": None,
-            "loop": loop,
+            "loop": asyncio.get_running_loop(),
         }
         self._exec_processes[process_id] = entry
 
         try:
-            if tty:
-                assert pty is not None
-                master_fd, slave_fd = pty.openpty()
-                entry["master_fd"] = master_fd
-                entry["slave_fd"] = slave_fd
-                if tty_size is not None:
-                    self._set_pty_winsize(master_fd, tty_size[0], tty_size[1])
-                os.set_blocking(master_fd, False)
-
-                pty_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
-
-                def _on_pty_readable() -> None:
-                    fd_now = entry.get("master_fd")
-                    if not isinstance(fd_now, int):
-                        pty_queue.put_nowait(None)
-                        return
-                    try:
-                        chunk = os.read(fd_now, 8192)
-                    except OSError as exc:
-                        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            return
-                        try:
-                            loop.remove_reader(fd_now)
-                        except Exception:
-                            pass
-                        pty_queue.put_nowait(None)
-                        return
-                    if not chunk:
-                        try:
-                            loop.remove_reader(fd_now)
-                        except Exception:
-                            pass
-                        pty_queue.put_nowait(None)
-                        return
-                    pty_queue.put_nowait(chunk)
-
-                loop.add_reader(master_fd, _on_pty_readable)
-                proc = await asyncio.create_subprocess_exec(
-                    *command,
-                    cwd=str(run_cwd),
-                    env=exec_env,
-                    stdin=slave_fd,
-                    stdout=slave_fd,
-                    stderr=slave_fd,
-                    start_new_session=True,
-                )
-                entry["process"] = proc
-                os.close(slave_fd)
-                entry["slave_fd"] = None
-
-                async def _pump_pty() -> None:
-                    emitted_bytes = 0
-                    cap_hit = False
-                    while True:
-                        if proc.returncode is not None:
-                            try:
-                                chunk = await asyncio.wait_for(pty_queue.get(), timeout=0.1)
-                            except asyncio.TimeoutError:
-                                break
-                        else:
-                            chunk = await pty_queue.get()
-                        if chunk is None:
-                            break
-                        if cap_hit:
-                            continue
-                        send_chunk = chunk
-                        reached = False
-                        if output_cap is not None and emitted_bytes + len(send_chunk) >= output_cap:
-                            remaining = max(0, output_cap - emitted_bytes)
-                            send_chunk = send_chunk[:remaining]
-                            reached = True
-                            cap_hit = True
-                        if send_chunk or reached:
-                            emitted_bytes += len(send_chunk)
-                            await session.notify("command/exec/outputDelta", {
-                                "processId": process_id,
-                                "stream": "stdout",
-                                "deltaBase64": base64.b64encode(send_chunk).decode("ascii"),
-                                "capReached": reached,
-                            })
-
-                pump_task = asyncio.create_task(_pump_pty())
-                try:
-                    if timeout_seconds is not None:
-                        await asyncio.wait_for(proc.wait(), timeout=timeout_seconds)
-                    else:
-                        await proc.wait()
-                except asyncio.TimeoutError:
-                    self._terminate_exec_entry(entry)
-                    await proc.wait()
-                    exit_code = 124
-                else:
-                    exit_code = proc.returncode if proc.returncode is not None else 0
-                await pump_task
-                return {"exitCode": exit_code, "stdout": "", "stderr": ""}
-
-            proc = await asyncio.create_subprocess_exec(
-                *command,
-                cwd=str(run_cwd),
-                env=exec_env,
-                stdin=asyncio.subprocess.PIPE if stream_stdin else asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            pty_queue = await self._start_managed_process(
+                entry,
+                command=command,
+                run_cwd=run_cwd,
+                exec_env=exec_env,
+                tty=tty,
+                tty_size=tty_size,
+                stream_stdin=stream_stdin,
             )
-            entry["process"] = proc
-
-            buffered_stdout = bytearray()
-            buffered_stderr = bytearray()
-
-            async def _read_pipe(reader: asyncio.StreamReader | None, stream_name: str, buf: bytearray) -> None:
-                if reader is None:
-                    return
-                total = 0
-                cap_hit = False
-                while True:
-                    chunk = await reader.read(8192)
-                    if not chunk:
-                        break
-                    if cap_hit:
-                        continue
-                    send_chunk = chunk
-                    reached = False
-                    if output_cap is not None and total + len(send_chunk) >= output_cap:
-                        remaining = max(0, output_cap - total)
-                        send_chunk = send_chunk[:remaining]
-                        reached = True
-                        cap_hit = True
-                    total += len(send_chunk)
-                    if stream_output:
-                        if send_chunk or reached:
-                            await session.notify("command/exec/outputDelta", {
-                                "processId": process_id,
-                                "stream": stream_name,
-                                "deltaBase64": base64.b64encode(send_chunk).decode("ascii"),
-                                "capReached": reached,
-                            })
-                    elif send_chunk:
-                        buf.extend(send_chunk)
-
-            readers_task = asyncio.gather(
-                _read_pipe(proc.stdout, "stdout", buffered_stdout),
-                _read_pipe(proc.stderr, "stderr", buffered_stderr),
+            outcome = await self._collect_managed_process_output(
+                entry,
+                session,
+                pty_queue=pty_queue,
+                stream_output=stream_output,
+                output_cap=output_cap,
+                timeout_seconds=timeout_seconds,
+                delta_method="command/exec/outputDelta",
+                id_field="processId",
+                id_value=process_id,
             )
-            timed_out = False
-            try:
-                if timeout_seconds is not None:
-                    await asyncio.wait_for(asyncio.gather(readers_task, proc.wait()), timeout=timeout_seconds)
-                else:
-                    await asyncio.gather(readers_task, proc.wait())
-            except asyncio.TimeoutError:
-                timed_out = True
-                self._terminate_exec_entry(entry)
-                await asyncio.gather(readers_task, proc.wait(), return_exceptions=True)
-
-            exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 0)
-            if stream_output:
-                return {"exitCode": exit_code, "stdout": "", "stderr": ""}
             return {
-                "exitCode": exit_code,
-                "stdout": buffered_stdout.decode("utf-8", errors="replace"),
-                "stderr": buffered_stderr.decode("utf-8", errors="replace"),
+                "exitCode": outcome["exitCode"],
+                "stdout": outcome["stdout"],
+                "stderr": outcome["stderr"],
             }
         except OSError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
@@ -4143,51 +4305,11 @@ class AppServerService:
         pid = str(params.get("processId") or "").strip()
         if not pid:
             raise JsonRpcError(INVALID_PARAMS, "processId is required")
-        entry = self._exec_processes.get(pid)
-        if entry is None:
-            raise JsonRpcError(INVALID_PARAMS, f"Active command/exec process not found: {pid}")
-        if not entry.get("stream_stdin"):
-            raise JsonRpcError(INVALID_PARAMS, f"Stdin streaming is not enabled for process: {pid}")
-        if entry.get("stdin_closed"):
-            raise JsonRpcError(INVALID_PARAMS, f"Stdin is already closed for process: {pid}")
-
-        raw_delta = params.get("deltaBase64")
-        data = b""
-        if raw_delta is not None:
-            if not isinstance(raw_delta, str):
-                raise JsonRpcError(INVALID_PARAMS, "deltaBase64 must be a base64 string")
-            try:
-                data = base64.b64decode(raw_delta, validate=True)
-            except (ValueError, binascii.Error) as exc:
-                raise JsonRpcError(INVALID_PARAMS, "deltaBase64 is not valid base64") from exc
-
-        close_stdin = bool(params.get("closeStdin", False))
-        if entry.get("tty"):
-            master_fd = entry.get("master_fd")
-            if not isinstance(master_fd, int):
-                raise JsonRpcError(INVALID_PARAMS, f"PTY handle unavailable for process: {pid}")
-            if data:
-                await to_thread_cancel_safe(os.write, master_fd, data)
-            if close_stdin:
-                entry["stdin_closed"] = True
-                await to_thread_cancel_safe(os.write, master_fd, b"\x04")
-            return {}
-
-        proc = entry.get("process")
-        if proc is None or proc.stdin is None:
-            raise JsonRpcError(INVALID_PARAMS, f"Stdin handle unavailable for process: {pid}")
-        if data:
-            proc.stdin.write(data)
-            await proc.stdin.drain()
-        if close_stdin:
-            entry["stdin_closed"] = True
-            try:
-                if proc.stdin.can_write_eof():
-                    proc.stdin.write_eof()
-                proc.stdin.close()
-            except Exception:
-                pass
-        return {}
+        return await self._write_process_stdin_entry(
+            self._exec_processes.get(pid),
+            missing_msg=f"Active command/exec process not found: {pid}",
+            params=params,
+        )
 
     async def handle_command_exec_resize(
         self,
@@ -4197,20 +4319,11 @@ class AppServerService:
         pid = str(params.get("processId") or "").strip()
         if not pid:
             raise JsonRpcError(INVALID_PARAMS, "processId is required")
-        entry = self._exec_processes.get(pid)
-        if entry is None:
-            raise JsonRpcError(INVALID_PARAMS, f"Active command/exec process not found: {pid}")
-        if not entry.get("tty"):
-            raise JsonRpcError(INVALID_PARAMS, f"Process is not running in PTY mode: {pid}")
-        rows, cols = self._parse_tty_size(params.get("size"))
-        master_fd = entry.get("master_fd")
-        if not isinstance(master_fd, int):
-            raise JsonRpcError(INVALID_PARAMS, f"PTY handle unavailable for process: {pid}")
-        try:
-            self._set_pty_winsize(master_fd, rows, cols)
-        except OSError as exc:
-            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
-        return {}
+        return self._resize_process_pty_entry(
+            self._exec_processes.get(pid),
+            missing_msg=f"Active command/exec process not found: {pid}",
+            raw_size=params.get("size"),
+        )
 
     async def handle_command_exec_terminate(
         self,
@@ -4223,5 +4336,179 @@ class AppServerService:
         entry = self._exec_processes.get(pid)
         if entry is None:
             raise JsonRpcError(INVALID_PARAMS, f"Active command/exec process not found: {pid}")
+        self._terminate_exec_entry(entry)
+        return {}
+
+    async def handle_process_spawn(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        command = self._validate_command_argv(params.get("command"))
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        if handle in self._spawned_processes:
+            raise JsonRpcError(INVALID_PARAMS, f"processHandle already active: {handle}")
+
+        raw_cwd = params.get("cwd")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            raise JsonRpcError(INVALID_PARAMS, "cwd is required")
+        run_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+        if not run_cwd.is_dir():
+            raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+
+        tty = params.get("tty", False)
+        if not isinstance(tty, bool):
+            raise JsonRpcError(INVALID_PARAMS, "tty must be a boolean")
+        raw_stream_stdin = params.get("streamStdin", False)
+        raw_stream_out = params.get("streamStdoutStderr", False)
+        if not isinstance(raw_stream_stdin, bool) or not isinstance(raw_stream_out, bool):
+            raise JsonRpcError(INVALID_PARAMS, "streamStdin and streamStdoutStderr must be booleans")
+        stream_stdin = bool(tty or raw_stream_stdin)
+        stream_output = bool(tty or raw_stream_out)
+
+        if "outputBytesCap" not in params:
+            output_cap: int | None = 256 * 1024
+        else:
+            raw_cap = params.get("outputBytesCap")
+            if raw_cap is None:
+                output_cap = None
+            elif isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap <= 0:
+                raise JsonRpcError(INVALID_PARAMS, "outputBytesCap must be a positive integer or null")
+            else:
+                output_cap = raw_cap
+
+        if "timeoutMs" not in params:
+            timeout_seconds: float | None = 60.0
+        else:
+            raw_timeout = params.get("timeoutMs")
+            if raw_timeout is None:
+                timeout_seconds = None
+            elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+                raise JsonRpcError(INVALID_PARAMS, "timeoutMs must be a positive integer or null")
+            else:
+                timeout_seconds = raw_timeout / 1000.0
+
+        raw_size = params.get("size")
+        tty_size: tuple[int, int] | None = None
+        if raw_size is not None:
+            if not tty:
+                raise JsonRpcError(INVALID_PARAMS, "size is only valid when tty is true")
+            tty_size = self._parse_tty_size(raw_size)
+
+        if tty and (pty is None or fcntl is None or termios is None or os.name != "posix"):
+            raise JsonRpcError(INVALID_PARAMS, "PTY mode is not supported on this platform")
+
+        exec_env = self._merge_process_env(params.get("env"))
+        entry: dict[str, Any] = {
+            "process_handle": handle,
+            "tty": tty,
+            "stream_stdin": stream_stdin,
+            "stream_output": stream_output,
+            "stdin_closed": False,
+            "terminated": False,
+            "process": None,
+            "master_fd": None,
+            "slave_fd": None,
+            "loop": asyncio.get_running_loop(),
+        }
+        self._spawned_processes[handle] = entry
+
+        try:
+            pty_queue = await self._start_managed_process(
+                entry,
+                command=command,
+                run_cwd=run_cwd,
+                exec_env=exec_env,
+                tty=tty,
+                tty_size=tty_size,
+                stream_stdin=stream_stdin,
+            )
+        except OSError as exc:
+            self._close_exec_entry_fds(entry)
+            self._spawned_processes.pop(handle, None)
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+        async def _monitor_spawned() -> None:
+            try:
+                outcome = await self._collect_managed_process_output(
+                    entry,
+                    session,
+                    pty_queue=pty_queue,
+                    stream_output=stream_output,
+                    output_cap=output_cap,
+                    timeout_seconds=timeout_seconds,
+                    delta_method="process/outputDelta",
+                    id_field="processHandle",
+                    id_value=handle,
+                )
+            except asyncio.CancelledError:
+                self._terminate_exec_entry(entry)
+                self._close_exec_entry_fds(entry)
+                if self._spawned_processes.get(handle) is entry:
+                    self._spawned_processes.pop(handle, None)
+                raise
+            finally:
+                self._close_exec_entry_fds(entry)
+                if self._spawned_processes.get(handle) is entry:
+                    self._spawned_processes.pop(handle, None)
+            try:
+                await session.notify("process/exited", {
+                    "processHandle": handle,
+                    "exitCode": outcome["exitCode"],
+                    "outputDrainTimedOut": False,
+                    "stdout": outcome["stdout"],
+                    "stdoutCapReached": outcome["stdoutCapReached"],
+                    "stderr": outcome["stderr"],
+                    "stderrCapReached": outcome["stderrCapReached"],
+                })
+            except Exception:
+                logger.debug("Ignoring error notifying process/exited for %s", handle, exc_info=True)
+
+        task = asyncio.create_task(_monitor_spawned())
+        self._spawned_tasks.add(task)
+        task.add_done_callback(self._spawned_tasks.discard)
+        return {}
+
+    async def handle_process_write_stdin(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        return await self._write_process_stdin_entry(
+            self._spawned_processes.get(handle),
+            missing_msg=f"Active process not found: {handle}",
+            params=params,
+        )
+
+    async def handle_process_resize_pty(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        return self._resize_process_pty_entry(
+            self._spawned_processes.get(handle),
+            missing_msg=f"Active process not found: {handle}",
+            raw_size=params.get("size"),
+        )
+
+    async def handle_process_kill(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        entry = self._spawned_processes.get(handle)
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Active process not found: {handle}")
         self._terminate_exec_entry(entry)
         return {}
