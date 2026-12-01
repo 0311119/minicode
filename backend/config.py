@@ -388,6 +388,7 @@ class AppConfig:
     mcp_optional_startup_grace_ms: int = 1000
     mcp_non_prefixed_tool_names: bool = False
     retain_client_developer_messages: bool = False
+    guardian_denial_reconsideration: bool = False
     developer_instructions: str | None = None
 
 
@@ -907,6 +908,9 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     enable_req_compression = _resolve_bool_setting(
         settings_data, "enable_request_compression", "MINICODE_ENABLE_REQUEST_COMPRESSION"
     )
+    guardian_denial_reconsideration = _resolve_bool_setting(
+        settings_data, "guardian_denial_reconsideration", "MINICODE_GUARDIAN_DENIAL_RECONSIDERATION"
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1059,6 +1063,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         mcp_optional_startup_grace_ms=mcp_grace,
         mcp_non_prefixed_tool_names=mcp_non_prefixed,
         retain_client_developer_messages=retain_client_dev,
+        guardian_denial_reconsideration=guardian_denial_reconsideration,
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 

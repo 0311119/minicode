@@ -96,6 +96,8 @@ class GuardianReceipt:
     authorization_version: tuple[int, bool] | None = None
     review_context_revision: int | None = None
     history_reset_version: int | None = None
+    reconsidered: bool = False
+    initial_rationale: str | None = None
 
     def approval_response(self) -> dict[str, Any] | None:
         if self.require_user:
