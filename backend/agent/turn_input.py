@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 import json
@@ -201,6 +202,9 @@ class TurnInputQueue:
         self._activity_waiters: set[
             tuple[asyncio.AbstractEventLoop, asyncio.Event]
         ] = set()
+        self._steer_waiters: set[
+            tuple[asyncio.AbstractEventLoop, asyncio.Event]
+        ] = set()
         self._lock = RLock()
 
     def _notify_activity_waiters(
@@ -251,6 +255,23 @@ class TurnInputQueue:
         finally:
             with self._lock:
                 self._activity_waiters.discard(waiter)
+
+    @contextmanager
+    def steer_wake_event(self) -> Iterator[asyncio.Event]:
+        """Yield an event set when explicit steer input becomes available."""
+
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        waiter = (loop, event)
+        with self._lock:
+            if self._phase is MailboxDeliveryPhase.CURRENT_TURN and self._steering:
+                event.set()
+            self._steer_waiters.add(waiter)
+        try:
+            yield event
+        finally:
+            with self._lock:
+                self._steer_waiters.discard(waiter)
 
     @property
     def sealed(self) -> bool:
@@ -396,7 +417,9 @@ class TurnInputQueue:
             self._phase = MailboxDeliveryPhase.CURRENT_TURN
             self._activity_seq += 1
             waiters = tuple(self._activity_waiters)
+            steer_waiters = tuple(self._steer_waiters)
         self._notify_activity_waiters(waiters)
+        self._notify_activity_waiters(steer_waiters)
         return item
 
     def pop_steer(self) -> TurnInput | None:

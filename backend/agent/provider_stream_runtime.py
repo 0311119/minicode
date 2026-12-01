@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from contextvars import copy_context
 from functools import partial
 from time import monotonic
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
-from backend.agent.provider_stream_control import intercept_response_capture
+from backend.agent.provider_stream_control import (
+    ProviderSteerResult,
+    apply_provider_chunk_steer,
+    intercept_response_capture,
+)
 from backend.agent.first_byte_waiter import (
     ProviderStreamFailure,
 )
@@ -179,18 +184,30 @@ async def stream_provider_response(
             while True:
                 wait_result = None
                 try:
-                    async for wait_update in wait_for_next_provider_event(
-                        stream_iter=stream_iter, first_event=first_event, settings=settings, budget_runtime=budget_runtime,
-                        tool_context=tool_context, stream_state=stream_state, pending_tool_calls=pending_tool_calls,
-                        awaiting_trailing_tool_done=awaiting_trailing_tool_done, read_context=stream_read_context,
-                    ):
-                        if isinstance(wait_update, ProviderWaitResult):
-                            wait_result = wait_update
-                        else:
-                            if not stream_first_event_seen:
-                                stream_first_event_seen = True
-                                trace.mark("provider.first_event")
-                            yield wait_update
+                    with ExitStack() as wait_stack:
+                        wait_steer_event = (
+                            wait_stack.enter_context(turn_kernel.steer_wake_event())
+                            if (
+                                not stream_state.committed_tool_ids
+                                and not pending_tool_calls
+                                and not awaiting_trailing_tool_done
+                                and callable(getattr(turn_kernel, "steer_wake_event", None))
+                            )
+                            else None
+                        )
+                        async for wait_update in wait_for_next_provider_event(
+                            stream_iter=stream_iter, first_event=first_event, settings=settings, budget_runtime=budget_runtime,
+                            tool_context=tool_context, stream_state=stream_state, pending_tool_calls=pending_tool_calls,
+                            awaiting_trailing_tool_done=awaiting_trailing_tool_done, read_context=stream_read_context,
+                            **({"steer_event": wait_steer_event} if wait_steer_event is not None else {}),
+                        ):
+                            if isinstance(wait_update, ProviderWaitResult):
+                                wait_result = wait_update
+                            else:
+                                if not stream_first_event_seen:
+                                    stream_first_event_seen = True
+                                    trace.mark("provider.first_event")
+                                yield wait_update
                 except PhaseDeadlineExceeded:
                     raise
                 except (asyncio.TimeoutError, ProviderStreamFailure) as failure:
@@ -246,6 +263,34 @@ async def stream_provider_response(
                     finish_reason = wait_result.finish_reason
                 if wait_result.response_phase:
                     provider_response_phase = wait_result.response_phase
+                if wait_result.action == "steer":
+                    steer_result = None
+                    async for steer_update in apply_provider_chunk_steer(
+                        steer_eligible=True,
+                        turn_kernel=turn_kernel,
+                        context_builder=context_builder,
+                        stream_text=stream_text,
+                        stream_state=stream_state,
+                        visible_text_sanitizer=visible_text_sanitizer,
+                        live_text_streaming=settings.live_text_streaming,
+                        state=state,
+                        tool_tracker=tool_tracker,
+                        stream_iter=stream_iter,
+                        provider_attempt=provider_attempt,
+                        close_stream=_close_stream,
+                    ):
+                        if isinstance(steer_update, ProviderSteerResult):
+                            steer_result = steer_update
+                        else:
+                            yield steer_update
+                    if steer_result is not None and steer_result.steered:
+                        provider_stream_steered = True
+                        for hook_event in await model_hooks.settle(
+                            "cancelled", usage=usage, reported=provider_attempt.usage_reported
+                        ):
+                            yield hook_event
+                        break
+                    continue
                 if wait_result.action == "finish":
                     for hook_event in await model_hooks.settle(
                         "failed", error="Provider stream ended before its terminal event",

@@ -874,6 +874,9 @@ class TurnKernel:
         item = self._turn_input_queue.pop_steer()
         return item if isinstance(item, TurnInput) else None
 
+    def steer_wake_event(self):
+        return self._turn_input_queue.steer_wake_event()
+
     def schedule_user_input(
         self,
         content: str,
