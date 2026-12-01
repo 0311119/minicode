@@ -1,16 +1,16 @@
-# MiniCode 对照 Codex 源码、Codex 桌面端与 VS Code／Cursor 编辑器的差距审计
+# MiniCode 对照 Codex 源码、Codex 桌面端与 VS Code／Cursor 编辑器的全量差距审计
 
 日期：2026-12-01。目录 `/Volumes/D/MiniCode`，分支 `desktop-updates`，基线 HEAD `10f137c0`。
 对照来源：
-- Codex Core 源码：`.tmp/codex-src/codex-rs`
-- Codex 桌面端参考：`.tmp/codex-desktop-reference/readable/`
-- 编辑器参考：VS Code / Cursor 开源编辑器标准交互
+- Codex Core 源码：`.tmp/codex-src/codex-rs`（全量 213 项 `FeatureSpec`、内置工具、Harness、App-Server、Hooks、Sandbox、Network Proxy）
+- Codex 桌面端参考：`.tmp/codex-desktop-reference/readable/`（全量 154 个 RPC 映射、页面路由与桌面交互）
+- 编辑器与工作台参考：VS Code / Cursor 1:1 开源编辑器与 IDE 工作台完整能力矩阵
 
-已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`backend/network/approval.py` 网络交互审批、`backend/conversations/compression.py` zstd 压缩、`backend/realtime/transport.py` WebRTC、`backend/agent/prompt_cache.py` `tool_delta`、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
+已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重，并排除 OpenAI 第一方云端/账号体系专属项（如 `account/rateLimitResetCredit/consume`、`CliDaybreak`、`Psp` 等）。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`backend/network/approval.py` 网络交互审批、`backend/conversations/compression.py` zstd 压缩、`backend/realtime/transport.py` WebRTC、`backend/agent/prompt_cache.py` `tool_delta`、`backend/agent/checkpoint.py` 检查点恢复、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
 
-本清单共登记 **42 条已核实的真实差距**（6 条 P1、27 条 P2、9 条 P3），全部基于真实源码调用链核对：
+本清单已完成全量盘点，共登记 **65 条已核实的真实差距**（9 条 P1、41 条 P2、15 条 P3），全部基于真实源码调用链核对：
 
-## 一、Codex Core 与 App-Server 后端差距（11 条）
+## 一、Codex Core 与 App-Server 后端差距（16 条）
 
 - [ ] [BE-NETWORK-PROXY-CREDENTIAL-MASKING] [P1] 沙箱网络代理缺少凭据掩码与出站注入（Credential Broker）
   - Codex 参考：`.tmp/codex-src/codex-rs/network-proxy/src/credential_broker.rs:48-65`（`CredentialBroker`、`CredentialMaskingFailureMode::Warn/Deny/Error`）与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::CredentialMasking`）。
@@ -52,6 +52,21 @@
   - MiniCode 现状：`backend/app_server/service.py` 未实现 `fuzzyFileSearch/*` 会话式增量搜索协议，大仓库下每次按键需重新触发全量文件搜索而非复用索引会话增量更新。
   - 验收标准：在 `AppServerService` 实现 `fuzzyFileSearch/sessionStart`、`sessionUpdate`、`sessionStop`，支持多根目录索引复用、查询防抖/取消与会话断连自动清理。
 
+- [ ] [BE-LLM-REQUEST-COMPRESSION] [P2] 上游 LLM 流式请求缺少 zstd 请求体压缩（`enable_request_compression`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::EnableRequestCompression`，Stable 默认开启）。
+  - MiniCode 现状：`backend/llm/openai_adapter.py` 与 `anthropic_adapter.py` 发送大上下文请求时无 zstd/gzip `Content-Encoding` 压缩，大上下文回合上传延迟与带宽开销更高。
+  - 验收标准：支持对兼容上游端点自动启用 zstd 请求体压缩（带降级开关与配置覆盖），确保失败时可透明回退未压缩请求。
+
+- [ ] [BE-APP-SERVER-CORE-RPC-PARITY] [P2] App-Server 缺少既有核心能力的 Codex v2 JSON-RPC 暴露（`fs/copy`、`environment/info`、`configRequirements/read`、`collaborationMode/list`、`rollout/compress`、`skills/config/write`、`thread/metadata/update`、`thread/memoryMode/set`、`thread/queue/*`、`thread/goal/*`、`threadSection/*`）
+  - Codex 参考：`.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（154 个 RPC 映射表）。
+  - MiniCode 现状：MiniCode 内部 WS 与服务层已具备 goal、queue、memory_mode、thread_section、zstd 压缩等能力，但 `backend/app_server/service.py` 仅注册 43 个方法，外部 App-Server 客户端无法按协议调用。
+  - 验收标准：补齐上述核心 JSON-RPC 2.0 处理器并复用既有后端服务与鉴权/并发围栏，补充协议契约测试。
+
+- [ ] [BE-APP-SERVER-PROCESS-AND-INTERACTIVE-RPC] [P2] App-Server 缺少 `command/exec`、`process/spawn|writeStdin|resizePty|kill` 与 `thread/attachment/*` 持久化线程附件协议
+  - Codex 参考：`.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`command/exec`、`process/*`、`thread/attachment/add|list|remove`）。
+  - MiniCode 现状：`backend/app_server/service.py` 未暴露进程控制 RPC 与线程级持久化附件管理 RPC。
+  - 验收标准：在 `AppServerService` 实现 `command/exec`、`process/*` 与 `thread/attachment/*`，确保会话退出时回收进程并做好路径与权限隔离。
+
 - [ ] [BE-THREAD-SEARCH-OCCURRENCES] [P3] 缺少会话内匹配项全量检索接口（`thread/searchOccurrences`）
   - Codex 参考：`.tmp/codex-src/codex-rs/app-server/src/request_processors/thread_processor.rs:956, 3456`（`thread_search_occurrences`）。
   - MiniCode 现状：`backend/app_server/service.py` 未实现 `thread/searchOccurrences`，外部客户端或长会话分页场景无法在未全量拉取时定位全部匹配项。
@@ -67,7 +82,22 @@
   - MiniCode 现状：`backend/app_server/service.py` 仅暴露 `plugin/list`、`plugin/install`、`plugin/uninstall`，缺少 `marketplace/add`、`marketplace/remove` 与 `marketplace/upgrade` 市场索引升级能力。
   - 验收标准：支持刷新并升级已注册的 Git/远程插件市场索引与已安装插件版本，校验版本冲突与清单完整性，并在 `AppServerService` 暴露对应 RPC。
 
-## 二、Agent Harness 核心运行时差距（8 条）
+- [ ] [BE-REMOTE-CONTROL-PAIRING] [P3] 缺少远程控制设备配对与客户端吊销协议（`remoteControl/pairing/start|status`、`client/list|revoke`）
+  - Codex 参考：`.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`remoteControl/*`）。
+  - MiniCode 现状：仅 `backend/config_requirements.py` 存在配置占位，无完整的设备配对、状态查询与客户端吊销链。
+  - 验收标准：实现远程控制开关、短期配对码/令牌签发、已配对设备列表与即时吊销能力。
+
+- [ ] [BE-REALTIME-LIST-VOICES] [P3] 实时语音缺少可用音色列表查询协议（`realtime_conversation_list_voices`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/handlers.rs:70-80`（`realtime_conversation_list_voices` / `RealtimeVoicesList::builtin()`）。
+  - MiniCode 现状：后端 `backend/realtime/` 未提供实时语音音色枚举与动态切换列表接口。
+  - 验收标准：提供实时语音可用音色列表查询接口并在前端实时语音设置中支持动态选择音色。
+
+## 二、Agent Harness 核心运行时差距（13 条）
+
+- [ ] [HARNESS-INSTANT-INTERRUPT-AND-UNBOUNDED-RETRY] [P1] 缺少新用户输入即时抢占推理（`instant_interrupt`）与断网恢复前的持续连接重试（`unbounded_connection_retries`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/mod.rs:4602`（`Feature::InstantInterrupt`，默认开启）与 `.tmp/codex-src/codex-rs/core/src/responses_retry.rs:97`（`Feature::UnboundedConnectionRetries`，Stable 默认开启）。
+  - MiniCode 现状：后端无 `instant_interrupt`（在流式响应/前景 code-mode 观测期间收到新输入立即抢占）与 `unbounded_connection_retries`（断网场景保持活跃采样回合直到网络恢复）。
+  - 验收标准：支持在流式推理与前景工具观测期间收到用户即时纠偏时安全抢占并保留一致状态；支持可配置的断网退避持续重试（可被用户取消中断）。
 
 - [ ] [HARNESS-COMPACT-MODEL-FALLBACK] [P2] 上下文压缩失败时缺少自动回退当前模型的重试机制
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/compact_model_fallback.rs:10-20`（`should_retry_with_current_model`：会话切换模型后若沿用旧模型压缩失败且非取消/中断错误，自动回退当前模型重试压缩）。
@@ -99,6 +129,21 @@
   - MiniCode 现状：后端无 `deferred_executor` 与 `wait_for_environment` 工具，当远端/容器执行环境尚在启动中时无法先开始回合并让模型按需等待环境就绪。
   - 验收标准：支持在选定执行环境处于 `starting` 状态时允许回合启动并在 `<environment_context>` 标注状态，向模型暴露 `wait_for_environment` 工具按需等待环境就绪或降级继续。
 
+- [ ] [HARNESS-NON-PREFIXED-MCP-TOOL-NAMES] [P2] MCP 工具暴露缺少无 `mcp__` 前缀命名空间支持（`non_prefixed_mcp_tool_names`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::NonPrefixedMcpToolNames`、`NonPrefixedMcpToolNamesConfigToml`）。
+  - MiniCode 现状：后端未支持配置化移除旧版 `mcp__` 前缀并处理跨服务器命名冲突消歧。
+  - 验收标准：支持通过配置开启无 `mcp__` 前缀工具名，自动消歧与内置工具或同名 MCP 工具的冲突。
+
+- [ ] [HARNESS-SUBAGENT-DEFAULT-CONTEXT-AND-ENV] [P2] 子智能体缺少独立默认上下文上限（`subagent_default_context_limits`）、线程环境继承（`subagent_thread_environments`）与动态工具继承（`multi_agent_v2_dynamic_tools`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/features/src/lib.rs`（`SubagentDefaultContextLimits`、`SubagentThreadEnvironments`、`MultiAgentV2DynamicTools`）。
+  - MiniCode 现状：子智能体派生未完整支持按子模型独立计算上下文窗口与自动压缩阈值、继承父线程持久环境配置而非临时回合选择，以及继承客户端动态工具。
+  - 验收标准：子智能体按自身模型默认上下文窗口计算自动压缩阈值，正确继承父线程环境与客户端动态工具集合。
+
+- [ ] [HARNESS-CURSORRULES-COMPATIBILITY] [P2] 项目规则自动发现缺少对 `.cursorrules` 与 `.cursor/rules/*.mdc` 的原生兼容加载
+  - 参考：Cursor / 开源生态大量项目使用 `.cursorrules` 与 `.cursor/rules/*.mdc`（含 glob 条件作用域）。
+  - MiniCode 现状：`backend/agent/instruction_discovery.py` 未发现或解析 `.cursorrules` 与 `.cursor/rules/*.mdc`。
+  - 验收标准：在工作区指令发现链中按优先级兼容读取 `.cursorrules` 与 `.cursor/rules/*.mdc`（支持 frontmatter `globs` / `alwaysApply` 条件过滤）。
+
 - [ ] [HARNESS-SKILL-CATALOG-DELTAS] [P3] Harness 缺少会话内技能目录增量同步（`skill_catalog_deltas`）
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/mod.rs:4406`（`Feature::SkillCatalogDeltas`）。
   - MiniCode 现状：会话进行中新增或编辑技能文件后，缺少在累计上下文预算内以增量 delta 方式向模型通报技能目录变更的机制。
@@ -109,6 +154,11 @@
   - MiniCode 现状：`backend/agent/compaction.py` 与 `backend/agent/context.py` 未实现跨压缩窗口保留客户端注入的 `developer` 消息。
   - 验收标准：支持在上下文压缩时识别并按预算保留客户端注入的 `developer` 级指令消息，防止多轮压缩后丢失宿主应用约束。
 
+- [ ] [HARNESS-IMAGE-RESIZE-NOTICE-AND-UNIFIED-BUDGET] [P3] 多模态图片输入缺少统一像素／Token 预算（`unified_image_budget`）与缩放尺寸告知模型（`image_resize_notice`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/compact_remote_history.rs:5, 72`（`ImageResizeNotice`）与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::UnifiedImageBudget` Stable 默认开启）。
+  - MiniCode 现状：后端未对所有图片采用统一的像素与 token 预算，也未在图片被缩放后向模型注入明确的原尺寸/缩放尺寸说明。
+  - 验收标准：对所有会话图片统一应用共享像素/token 预算，缩放后自动附加原尺寸与目标尺寸说明以提升坐标/UI 定位精度。
+
 ## 三、Codex 桌面端交互差距（1 条）
 
 - [ ] [FE-ASSISTANT-READ-ALOUD] [P3] 助手消息缺少 Read Aloud 朗读能力
@@ -116,7 +166,7 @@
   - MiniCode 现状：前端已有语音听写与实时语音，但助手消息操作栏无 Read Aloud 朗读按钮与播放／停止状态管理。
   - 验收标准：在助手消息操作栏提供朗读入口，支持播放、停止与切换消息时自动停止前一条朗读，清理 Markdown 标记后朗读纯文本。
 
-## 四、VS Code / Cursor 1:1 编辑器与工作台差距（22 条）
+## 四、VS Code / Cursor 1:1 编辑器与工作台差距（35 条）
 
 - [ ] [FE-EDITOR-SPLIT-GROUPS] [P1] 编辑器不支持 Split Editor（向右／向下拆分多编辑组与跨组拖放标签）
   - 参考：VS Code / Cursor 编辑器支持多 Editor Group（`Cmd+\` 向右拆分、向右/向下拆分菜单、跨组拖拽标签、各组独立激活文件与焦点边框）。
@@ -142,6 +192,16 @@
   - 参考：VS Code / Cursor 在编辑器行号槽（gutter）实时显示新增（绿条）、修改（蓝条）、删除（红三角）标记，点击标记可原地弹出内联 Diff Peek 并支持单 Hunk 还原或暂存。
   - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx` 未对当前打开文件的 Git 改动渲染 `linesDecorationsClassName` 行号槽装饰，也无点击行号槽原地 Peek / Revert Hunk 交互。
   - 验收标准：在 Monaco 编辑器行号槽实时渲染当前缓冲区的 Git 增删改色条（随编辑增量更新），点击色条原地弹出内联 Diff Peek 并支持单 Hunk 还原/暂存。
+
+- [ ] [FE-EDITOR-MERGE-CONFLICT-RESOLVER] [P1] 编辑器缺少 VS Code 风格的 Git 合并冲突内联操作（`Accept Current | Accept Incoming | Accept Both | Compare`）与三向合并视图
+  - 参考：VS Code / Cursor 在包含 `<<<<<<<` / `=======` / `>>>>>>>` 冲突标记的文件中高亮冲突块并在顶部渲染 CodeLens 快捷操作与三向合并编辑器。
+  - MiniCode 现状：前端无任何冲突标记高亮与一键接受当前/传入/双方改动操作。
+  - 验收标准：自动检测打开文件中的 Git 合并冲突块，渲染 Current/Incoming 背景高亮与 CodeLens 快捷解决按钮，支持一键替换并支持单步撤销。
+
+- [ ] [FE-EDITOR-NEXT-EDIT-PREDICTION] [P1] AI 代码预测仅支持光标处单点 Ghost Text，缺少 Cursor 风格的 Next Edit Prediction（跨行修改预览与 Tab 跳转下一编辑点）
+  - 参考：Cursor Tab 支持预测多行改写/删除并在用户接受后按 Tab 自动跳转到下一处关联修改位置。
+  - MiniCode 现状：`frontend/src.v2/panels/editorInlineCompletion.ts` 仅做当前光标单点补全，无多行改写 Diff 预测与 Tab 跳转下一编辑点。
+  - 验收标准：支持基于上下文预测跨行增删改并以行内预览呈现，按 Tab 应用改动并自动定位到下一处关联编辑点，Esc 取消。
 
 - [ ] [FE-FILE-TREE-INLINE-CREATE-RENAME] [P2] 文件树新建文件／文件夹与重命名使用模态弹窗，未对齐 VS Code 行内输入
   - 参考：VS Code / Cursor Explorer 在目标目录或目标行内直接渲染内联输入框（Enter 确认、Esc 取消、失焦确认、实时路径合法性与重名校验）。
@@ -213,6 +273,46 @@
   - MiniCode 现状：`frontend/src.v2/composer/Composer.tsx` 与 `MenuOverlay.tsx` 的 `@` 引用仅支持文件/文件夹、`skill`、`plugin`、`conversation`、`url`、`diff_comment`、`browser_annotation`，不支持 `@git`、`@problems`、`@terminal`。
   - 验收标准：在 Composer `@` 补全菜单中新增 `@git`、`@problems` 与 `@terminal` 结构化上下文引用并支持在回合前安全截断注入。
 
+- [ ] [FE-EDITOR-EDITORCONFIG-AND-VSCODE-SNIPPETS] [P2] 编辑器缺少 `.editorconfig` 自动解析与工作区 `.vscode/*.code-snippets` 加载
+  - 参考：VS Code / Cursor 打开文件时自动逐级解析 `.editorconfig`（`indent_style`、`indent_size`、`end_of_line`、`trim_trailing_whitespace`、`insert_final_newline`）并加载项目级 `.vscode/*.code-snippets`。
+  - MiniCode 现状：前后端均未解析 `.editorconfig` 或 `.vscode/*.code-snippets`，仅支持设置页手工维护全局代码模板。
+  - 验收标准：打开/保存文件时应用 `.editorconfig` 规则，并自动加载工作区 `.vscode/*.code-snippets` 参与补全提示。
+
+- [ ] [FE-EDITOR-COMPARE-WITH-AND-RULERS] [P2] 编辑器缺少「与已保存文件／剪贴板比较」、列标尺（`rulers`）与列块选择模式开关
+  - 参考：VS Code / Cursor 支持命令面板/右键「Compare Active File With Saved / Clipboard」、可配置垂直标尺（如 80/100/120 列）与列选择模式。
+  - MiniCode 现状：`EditorPanel.tsx` 与 `EditorPreferencesSettings.tsx` 无上述能力。
+  - 验收标准：支持将当前活动文件与磁盘已保存版本或系统剪贴板在 Diff 标签页中对比，并在编辑器偏好中支持列标尺配置与列块选择切换。
+
+- [ ] [FE-FILE-TREE-COMPACT-FOLDERS-MULTISELECT-NESTING] [P2] 文件树缺少紧凑文件夹（Compact Folders）、多选批量操作（`Cmd/Shift+Click`）与文件嵌套（File Nesting）
+  - 参考：VS Code / Cursor Explorer 默认折叠单子目录链（如 `src/main/java`）、支持多选文件批量删除/移动以及按规则嵌套关联文件（如 `package.json` 下折叠 `package-lock.json`）。
+  - MiniCode 现状：`FileTree.tsx` 与 `FileTreeNode.tsx` 仅支持单行选中与逐层展开，无多选、Compact Folders 与 File Nesting。
+  - 验收标准：支持可开关的 Compact Folders、多选批量删除/移动与常见工程文件嵌套展示。
+
+- [ ] [FE-FILE-TREE-LOCAL-HISTORY-TIMELINE] [P2] 侧边栏缺少文件本地历史／时间线视图（Timeline）
+  - 参考：VS Code / Cursor Explorer 底部提供 Timeline 视图，按时间倒序列出当前文件的 Git 提交历史与本地保存快照，点击即打开 Diff 对比或一键恢复。
+  - MiniCode 现状：无文件级 Timeline / Local History 视图与版本对比恢复能力。
+  - 验收标准：提供当前活动文件的 Timeline 面板（合并 Git 提交历史与本地保存快照），支持点击查看 Diff 与一键还原。
+
+- [ ] [FE-TERMINAL-SHELL-INTEGRATION-AND-PROFILES] [P2] 集成终端缺少 Shell Integration（OSC 633 命令状态装饰与上下命令跳转）、终端配置文件选择（zsh/bash/fish/pwsh）与拖拽文件插入路径
+  - 参考：VS Code / Cursor 集成终端支持 OSC 633 命令起止与退出码绿/红点装饰、`Cmd+Up/Down` 跳到上/下一条命令、下拉选择 Shell Profile 以及从文件树/系统拖拽文件到终端自动插入转义路径。
+  - MiniCode 现状：`TerminalPanel.tsx` 无 OSC 633 解析、无 Profile 选择器、无 `onDrop` 文件路径插入。
+  - 验收标准：支持 OSC 633 命令装饰与跳转、终端新建下拉选择 Shell Profile，以及拖放文件/文件夹到终端自动插入 shell-escaped 路径。
+
+- [ ] [FE-GIT-HISTORY-GRAPH-AND-ADVANCED-OPS] [P2] Git 面板缺少提交历史图谱（Commit Log / Graph）与 Cherry-pick / Rebase / Reset / Tag 操作
+  - 参考：VS Code / Cursor 源代码管理面板支持查看提交历史图谱与单次提交文件 Diff，并支持 Cherry-pick、Rebase、Soft/Mixed/Hard Reset 与 Tag 管理。
+  - MiniCode 现状：`GitPanel.tsx` 与 `GitDelivery.tsx` 仅覆盖工作区变更、提交、推送/拉取、分支与 PR，无提交历史图谱和上述进阶 Git 操作。
+  - 验收标准：新增提交历史列表/分支图谱与单提交 Diff 审阅，并提供带危险确认保护的 Cherry-pick、Rebase、Reset 与 Tag 管理入口。
+
+- [ ] [FE-WORKBENCH-TASKS-RUNNER] [P2] 工作台缺少任务运行器（`package.json` scripts / `.vscode/tasks.json` 一键运行面板）
+  - 参考：VS Code / Cursor 自动发现 `package.json` scripts 与 `.vscode/tasks.json`，支持在侧边栏/命令面板一键运行、重启与查看任务输出。
+  - MiniCode 现状：无 Tasks Runner 面板与 `tasks.json` / npm scripts 自动发现运行能力。
+  - 验收标准：自动扫描工作区 `package.json` scripts 与 `.vscode/tasks.json`，支持一键在集成终端运行、停止与重启任务。
+
+- [ ] [FE-WORKBENCH-TEST-EXPLORER] [P2] 工作台缺少集成测试浏览器（Test Explorer：Vitest / Jest / Pytest 用例树与行号槽一键运行）
+  - 参考：VS Code / Cursor 提供 Test Explorer 侧边栏，自动发现 Vitest/Jest/Pytest 测试用例、在编辑器行号槽显示通过/失败图标与一键重跑单个用例。
+  - MiniCode 现状：无 Test Explorer 面板与编辑器内测试用例行号槽运行能力。
+  - 验收标准：自动发现并树形展示项目测试文件/用例，支持运行全部/单文件/单用例、在行号槽显示结果并跳转失败堆栈。
+
 - [ ] [FE-EDITOR-BREADCRUMBS-SYMBOLS] [P3] 编辑器面包屑缺少当前光标所在的 AST 符号层级与下拉跳转
   - 参考：VS Code / Cursor 面包屑在文件名右侧追加当前光标所在符号链（如 `EditorPanel > mountTextSurface > syncSelection`），点击可展开同级符号树并跳转。
   - MiniCode 现状：`frontend/src.v2/panels/EditorBreadcrumbs.tsx:44-47` 仅展示相对文件路径段，未接入 Monaco `DocumentSymbol`。
@@ -227,3 +327,18 @@
   - 参考：VS Code / Cursor 支持单窗口添加多个项目根目录（Multi-Root Explorer）以及 Markdown 源码与渲染预览左右联动分屏（`Cmd+K V`）。
   - MiniCode 现状：前端全局仅支持单一 `workingDirectory`（无 `workspaceFolders` 多根模型）；Markdown 仅支持单一 `LiveMarkdownEditor` 视图，无源码/预览并排同步滚动模式。
   - 验收标准：支持 Markdown 编辑器一键切换「源码 + 预览左右联动分屏」，并支持多根工作区文件夹挂载（Explorer 多根分组与跨根搜索）。
+
+- [ ] [FE-WORKBENCH-DAP-DEBUGGER] [P3] 工作台缺少断点调试器（DAP Debugger：断点、调用栈、变量监视与单步调试）
+  - 参考：VS Code / Cursor 内置 Debug Adapter Protocol 调试面板（行号槽打断点、Launch 配置、Variables/Watch/Call Stack/Debug Console）。
+  - MiniCode 现状：无 DAP 调试器集成与编辑器断点支持。
+  - 验收标准：接入标准 DAP 协议，支持行号槽断点、单步/继续/暂停、调用栈与变量检查面板。
+
+- [ ] [FE-CODEBASE-SEMANTIC-INDEX] [P3] 缺少 Cursor 风格的 `@codebase` 语义向量索引检索
+  - 参考：Cursor 对工作区代码建立向量索引，支持在对话中通过 `@codebase` 按语义检索跨文件相关实现。
+  - MiniCode 现状：仅有文本/文件名/TS 符号索引，无代码语义向量索引与 `@codebase` 检索入口。
+  - 验收标准：支持按工作区增量构建代码分块语义索引并在 Composer 中通过 `@codebase` 召回相关代码片段。
+
+- [ ] [FE-EDITOR-HEX-BINARY-VIEWER] [P3] 编辑器缺少二进制文件的十六进制查看器（Hex Viewer）
+  - 参考：VS Code 支持以 Hex Editor 查看二进制文件内容而非直接报错不可编辑。
+  - MiniCode 现状：`EditorPanel.tsx:167-205` 对 `UNSUPPORTED_EDITOR_EXTENSIONS` 仅显示不可编辑提示，无十六进制只读查看能力。
+  - 验收标准：支持对二进制文件提供分页只读 Hex + ASCII 预览视图，大文件按需分块读取不阻塞主线程。
