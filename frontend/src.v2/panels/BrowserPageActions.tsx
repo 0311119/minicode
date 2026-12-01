@@ -259,6 +259,9 @@ export function BrowserPageActions({ conversationId, tabId, url, position, ancho
   const command = (action: "print" | "screenshot") => {
     void desktop()!.embeddedBrowser.pageCommand({ id: tabId, conversationId, action }).catch(error => pushToast(String(error), "error"));
   };
+  const toggleDevTools = () => {
+    void desktop()!.embeddedBrowser.pageCommand({ id: tabId, conversationId, action: "devtools", toggle: true }).catch(error => pushToast(String(error), "error"));
+  };
   const applyZoom = (value: number) => {
     const revision = zoomRevision.current;
     void desktop()!.embeddedBrowser.pageCommand({ id: tabId, conversationId, action: "zoom", zoomFactor: value })
@@ -291,6 +294,7 @@ export function BrowserPageActions({ conversationId, tabId, url, position, ancho
       } },
     ] },
     { label: t("截取屏幕截图"), disabled: !url, onClick: () => command("screenshot") },
+    { label: t("开发者工具"), disabled: !url, onClick: toggleDevTools },
     { label: "", separator: true },
     { label: t("密码和自动填充"), submenu: [
       { label: t("密码管理器"), onClick: () => browserSettings("passwords") },

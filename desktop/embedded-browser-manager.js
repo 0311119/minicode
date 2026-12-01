@@ -2781,6 +2781,24 @@ async function runPageCommand(payload = {}) {
     if (!result.canceled) await fs.promises.writeFile(result.filePath, image.toPNG());
     return { saved: !result.canceled };
   }
+  if (payload.action === "devtools") {
+    const opened = Boolean(contents.isDevToolsOpened());
+    if (payload.toggle !== true && typeof payload.open !== "boolean") {
+      return { devToolsOpened: opened };
+    }
+    const shouldOpen = typeof payload.open === "boolean" ? payload.open : !opened;
+    if (!shouldOpen) {
+      if (opened) contents.closeDevTools();
+      return { devToolsOpened: Boolean(contents.isDevToolsOpened()) };
+    }
+    if (!opened) {
+      if (entry.browserDebugger || contents.debugger?.isAttached?.()) {
+        throw new Error("The original browser page debugger is owned by another consumer.");
+      }
+      contents.openDevTools({ mode: "detach" });
+    }
+    return { devToolsOpened: Boolean(contents.isDevToolsOpened()) };
+  }
   throw new Error(`Unsupported browser page command: ${payload.action}`);
 }
 

@@ -3137,5 +3137,6 @@
   "展开测试套件": "Expand test suite",
   "打开测试文件 {v0}": "Open test file {v0}",
   "运行测试文件 {v0}": "Run test file {v0}",
-  "运行测试用例 {v0}": "Run test case {v0}"
+  "运行测试用例 {v0}": "Run test case {v0}",
+  "开发者工具": "Developer Tools"
 }
