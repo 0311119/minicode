@@ -207,7 +207,7 @@
 
 1. 旧七组验收目标仍保留：Codex 同状态视觉配对、真实用户编辑准入/冷恢复、完整浏览器队列恢复、真实模型预测保存、指令/记忆/工具组合、跨平台原生交互、同负载性能对照。本批证据只能更新命中的子项。
 2. 部分参考页面末级chunk不在当前本地包中；缺失素材与第一方云端/账号/设备能力不能靠自创界面或本地替代协议补齐。
-3. [FE-PROCESS-FAILURE-SUMMARY-PARITY] 已证实、未修复：本地失败回合显示“处理失败”，而参考C4Sc.WW把failed/completed映射complete，AqC0.fW构造worked-for，G9sS.f在有完成时间时映射worked；只有本人interrupted分支显示stopped。纯失败无正文会走duration fallback或无摘要，也不生成failed文案。具体调用链见终态报告；不通过删除严格断言关单。新增逐页启动检查即使通过，也只证明页面加载和已执行交互，不证明每一控件所有状态的1:1。
+3. [FE-PROCESS-FAILURE-SUMMARY-PARITY] 已修复（`4a97ee91` + `01925335`，复核通过）：`AgentProcessSummary.tsx` 与 `AgentTurn.tsx` 已对齐参考 `worked` / `stopped` 状态映射与耗时单位（失败轮次不再无条件渲染“处理失败”），复跑 `AgentProcessSummary.test.tsx`（14）+ `ChatTurn.test.tsx`（33）合计 **47/47 passed**（真实 Electron 长脚本终态整套验证仍需独立执行；逐页启动检查仅覆盖页面加载与已执行交互，不代表每一控件所有状态的 1:1）。
 4. 仍成立的编辑器/协议功能差距未被本批全部实现。保留逐条证据、实际优先级与范围，不能因测试通过把全清单勾完。
 
 本地输出仅保存本次审计材料；产品文件按职责分配，独立复审见 [integration-review.md](integration-review.md)。不推送、不创建 PR，不修改 README，不触碰原聊天或用户未保存内容。
