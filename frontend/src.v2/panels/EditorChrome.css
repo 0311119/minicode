@@ -389,6 +389,25 @@ button.mc-editor-status-cursor:focus-visible { outline: 1px solid var(--accent-p
   font-variant-numeric: tabular-nums;
   cursor: pointer;
 }
+.mc-editor-status-branch {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 160px;
+  height: 22px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.mc-editor-status-branch span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mc-editor-status-branch:hover { background: var(--surface-hover); color: var(--text-primary); }
+.mc-editor-status-branch:focus-visible { outline: 1px solid var(--accent-primary); outline-offset: -1px; }
 .mc-editor-status-problems:hover { background: var(--surface-hover); color: var(--text-primary); }
 .mc-editor-status-problems:focus-visible { outline: 1px solid var(--accent-primary); outline-offset: -1px; }
 .mc-editor-status-problems-item {

@@ -2,7 +2,7 @@ import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { lazy, Suspense } from "react";
 import type { EditorProps as MonacoEditorProps } from "@monaco-editor/react";
-import { ArrowLeft, ArrowRight, Braces, Circle, CircleAlert, CircleX, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, MoreHorizontal, Pin, RefreshCw, Sparkles, X } from "../lib/icons";
+import { ArrowLeft, ArrowRight, Braces, Circle, CircleAlert, CircleX, FileCode2, FileWarning, FolderTree, GitBranch, GitCompare, Image, LockKeyhole, MessageSquare, MoreHorizontal, Pin, RefreshCw, Sparkles, X } from "../lib/icons";
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
@@ -479,6 +479,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const fileChanges = useAppStore((s) => s.fileChanges);
   const gitChanges = useAppStore((s) => s.gitChanges);
   const conversationId = useAppStore((s) => s.conversationId);
+  const currentGitBranch = useAppStore((s) => s.conversations.find((item) => item.id === s.conversationId)?.gitBranch ?? "");
   const turnDiff = useAppStore((s) => editorTurnDiff(s, s.activeTabPath ?? undefined, s.workingDirectory));
   const setDiffReviewState = useAppStore((s) => s.setDiffReviewState);
   const setRightStackTab = useAppStore((s) => s.setRightStackTab);
@@ -581,8 +582,19 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     refreshNavigation((version) => version + 1);
   }), [navigation, workingDirectory]);
   const [symbolMode, setSymbolMode] = useState<"file" | "project" | null>(null);
+  const [symbolInitialQuery, setSymbolInitialQuery] = useState("");
   const [predictionReady, setPredictionReady] = useState(false);
-  useEffect(() => { setSymbolMode(null); }, [workingDirectory, activeTabPath]);
+  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); }, [workingDirectory, activeTabPath]);
+  useEffect(() => {
+    const onOpenSymbols = (event: Event) => {
+      const detail = (event as CustomEvent<{ mode?: "file" | "project"; query?: string }>).detail;
+      if (!useAppStore.getState().workingDirectory) return;
+      setSymbolInitialQuery(typeof detail?.query === "string" ? detail.query : "");
+      setSymbolMode(detail?.mode === "project" ? "project" : "file");
+    };
+    window.addEventListener("editor:open-symbols", onOpenSymbols);
+    return () => window.removeEventListener("editor:open-symbols", onOpenSymbols);
+  }, []);
   const navigateHistory = (direction: number) => {
     const location = navigation.go(direction);
     if (!location) return;
@@ -1920,7 +1932,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         </div>
       )}
 
-      {symbolMode && monacoRef.current && <Suspense fallback={null}><LazyEditorSymbols monaco={monacoRef.current} workspaceRoot={workingDirectory} path={activeMonacoUri} project={symbolMode === "project"} sourceFiles={projectIndex.sourceFiles} onClose={() => setSymbolMode(null)} /></Suspense>}
+      {symbolMode && monacoRef.current && <Suspense fallback={null}><LazyEditorSymbols monaco={monacoRef.current} workspaceRoot={workingDirectory} path={activeMonacoUri} project={symbolMode === "project"} sourceFiles={projectIndex.sourceFiles} initialQuery={symbolInitialQuery} onClose={() => { setSymbolMode(null); setSymbolInitialQuery(""); }} /></Suspense>}
       {activeTab?.externalChanged && !isPreviewableMediaPath(activeTab.path) && (
         <div
           className="min-h-9 px-3 py-1.5 flex items-center gap-2 border-b"
@@ -2253,6 +2265,21 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
               <span className="mc-editor-status-file" data-dirty={dirty || undefined}>
                 {activeTabPath ? basename(activeTabPath) : tr("未打开文件")}{dirty ? tr(" · 已修改") : ""}
               </span>
+              {workingDirectory && currentGitBranch && (
+                <button
+                  type="button"
+                  className="mc-editor-status-branch"
+                  aria-label={tr("当前 Git 分支：{v0} · 点击打开 Git 面板", { v0: currentGitBranch })}
+                  title={tr("当前 Git 分支：{v0} · 点击打开 Git 面板", { v0: currentGitBranch })}
+                  onClick={() => {
+                    setStatusOverflowOpen(false);
+                    useAppStore.getState().openBottomTab("git");
+                  }}
+                >
+                  <GitBranch size={12} aria-hidden="true" />
+                  <span>{currentGitBranch}</span>
+                </button>
+              )}
               {workingDirectory && (() => {
                 const problemTitle = activeTabPath && (problemsSummary.activeErrors > 0 || problemsSummary.activeWarnings > 0)
                   ? tr("工作区：{v0} 错误 · {v1} 警告（当前文件：{v2} 错误 · {v3} 警告）· 点击打开问题面板", {
@@ -2337,6 +2364,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
               },
             },
             { label: tr("关闭所有标签页"), onClick: () => { void handleCloseTabs(useAppStore.getState().editorTabs.filter((tab) => !tab.pinned)); } },
+            { label: tr("关闭已保存标签"), onClick: () => { void handleCloseTabs(useAppStore.getState().editorTabs.filter((tab) => !tab.pinned && tab.content === tab.original)); } },
             {
               label: tr("关闭右侧标签页"),
               onClick: () => {
@@ -2354,6 +2382,16 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                 void navigator.clipboard.writeText(absolutePath).then(
                   () => pushToast(tr("文件路径已复制。"), "success", 1600),
                   (error) => pushToast(tr("复制文件路径失败：{v0}", { v0: errorMessage(tr, error) }), "error", 3000),
+                );
+              },
+            },
+            {
+              label: tr("复制相对路径"),
+              onClick: () => {
+                const relativePath = normalizeEditorPath(ctxMenu.path, workingDirectory);
+                void navigator.clipboard.writeText(relativePath).then(
+                  () => pushToast(tr("相对路径已复制。"), "success", 1600),
+                  (error) => pushToast(tr("复制相对路径失败：{v0}", { v0: errorMessage(tr, error) }), "error", 3000),
                 );
               },
             },

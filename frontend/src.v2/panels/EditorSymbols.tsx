@@ -20,12 +20,16 @@ const isImeComposing = (event: KeyboardEvent<HTMLElement>): boolean =>
   || event.nativeEvent?.keyCode === 229
   || event.key === "Process";
 
-export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFiles, onClose }: {
-  monaco: typeof Monaco; workspaceRoot: string; path: string; project: boolean; onClose: () => void;
+export function EditorSymbols({ monaco, workspaceRoot, path, project, sourceFiles, initialQuery = "", onClose }: {
+  monaco: typeof Monaco; workspaceRoot: string; path: string; project: boolean; initialQuery?: string; onClose: () => void;
   sourceFiles: () => Array<{ uri: Monaco.Uri; content: string }>;
 }) {
   const { t: tr } = useI18n();
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
+  useEffect(() => {
+    setQuery(initialQuery);
+    setSelected(0);
+  }, [initialQuery]);
   const [rows, setRows] = useState<SymbolRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
