@@ -26,6 +26,7 @@ import {
   fileMetaStyle,
 } from "./fileTreeTypes";
 import {
+  compactFolderChain,
   nodeMatchesQuery,
   filteredChildren,
   isSameTreePath,
@@ -51,6 +52,9 @@ export const TreeNode = memo(({
   onNavigate,
   onMovePath,
   cutPath,
+  compactFolders = false,
+  selectedPaths,
+  onMultiSelect,
 }: {
   node: WorkspaceTreeNode;
   depth: number;
@@ -66,27 +70,41 @@ export const TreeNode = memo(({
   onNavigate?: () => void;
   onMovePath?: (sourcePath: string, sourceIsDir: boolean, targetDirPath: string) => void;
   cutPath?: string | null;
+  compactFolders?: boolean;
+  selectedPaths?: ReadonlySet<string>;
+  onMultiSelect?: (path: string, mods: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => void;
 }) => {
   const { t: tr } = useI18n();
   const [isDropTarget, setIsDropTarget] = useState(false);
   const hasQuery = query.trim().length > 0;
-  const expanded = expandedPaths.has(node.path) || (hasQuery && nodeMatchesQuery(node, query));
-  const loading = loadingPaths.has(node.path);
-  const selected = !node.is_dir && isSameTreePath(activeEditorPath, node.path, workingDirectory);
-  const isCut = Boolean(cutPath && isSameTreePath(cutPath, node.path, workingDirectory));
-  const draggable = node.path !== "." && !isSameTreePath(node.path, workingDirectory, workingDirectory);
+  const compacted = useMemo(
+    () => (compactFolders && node.is_dir && !hasQuery
+      ? compactFolderChain(node, query)
+      : { displayName: node.name, leafNode: node, chainPaths: [node.path] }),
+    [compactFolders, node, hasQuery, query],
+  );
+  const targetNode = compacted.leafNode;
+  const displayName = compacted.displayName;
+  const expanded = compacted.chainPaths.some((p) => expandedPaths.has(p))
+    || (hasQuery && nodeMatchesQuery(targetNode, query));
+  const loading = compacted.chainPaths.some((p) => loadingPaths.has(p));
+  const selected = !targetNode.is_dir && isSameTreePath(activeEditorPath, targetNode.path, workingDirectory);
+  const multiSelected = Boolean(selectedPaths && selectedPaths.has(targetNode.path));
+  const isHighlighted = selected || multiSelected;
+  const isCut = Boolean(cutPath && isSameTreePath(cutPath, targetNode.path, workingDirectory));
+  const draggable = targetNode.path !== "." && !isSameTreePath(targetNode.path, workingDirectory, workingDirectory);
   // filteredChildren walks + sorts the child list; compute it once per render
   // instead of twice (childCount badge + the recursive map below).
-  const visibleChildren = useMemo(() => filteredChildren(node, query), [node, query]);
-  const childCount = node.is_dir ? visibleChildren.length : 0;
-  const gitStatus = gitMap.get(workspaceFilePathComparisonKey(node.path, workingDirectory));
+  const visibleChildren = useMemo(() => filteredChildren(targetNode, query), [targetNode, query]);
+  const childCount = targetNode.is_dir ? visibleChildren.length : 0;
+  const gitStatus = gitMap.get(workspaceFilePathComparisonKey(targetNode.path, workingDirectory));
   const toggle = () => {
-    if (node.is_dir) onToggleExpanded(node.path, !expanded && (node.children?.length ?? 0) === 0);
+    if (targetNode.is_dir) onToggleExpanded(targetNode.path, !expanded && (targetNode.children?.length ?? 0) === 0);
   };
 
   const openFile = (preserveFocus = false) => {
-    if (!node.is_dir) {
-      useAppStore.getState().openEditorFile(node.path, node.name, { exact: true, preview: true, preserveFocus });
+    if (!targetNode.is_dir) {
+      useAppStore.getState().openEditorFile(targetNode.path, targetNode.name, { exact: true, preview: true, preserveFocus });
       onNavigate?.();
     }
   };
@@ -94,26 +112,26 @@ export const TreeNode = memo(({
   const handleContextMenu = (e: ReactMouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    onContextMenu({ x: e.clientX, y: e.clientY, path: node.path, isDir: node.is_dir });
+    onContextMenu({ x: e.clientX, y: e.clientY, path: targetNode.path, isDir: targetNode.is_dir });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
-      node.is_dir ? toggle() : openFile();
-    } else if (e.key === "ArrowRight" && node.is_dir && !expanded) {
+      targetNode.is_dir ? toggle() : openFile();
+    } else if (e.key === "ArrowRight" && targetNode.is_dir && !expanded) {
       e.preventDefault();
-      onToggleExpanded(node.path, (node.children?.length ?? 0) === 0);
-    } else if (e.key === "ArrowLeft" && node.is_dir && expanded) {
+      onToggleExpanded(targetNode.path, (targetNode.children?.length ?? 0) === 0);
+    } else if (e.key === "ArrowLeft" && targetNode.is_dir && expanded) {
       e.preventDefault();
-      onToggleExpanded(node.path, false);
+      onToggleExpanded(targetNode.path, false);
     }
   };
 
   const canDropHere = (payload: FileTreeDragPayload | null): payload is FileTreeDragPayload => {
-    if (!node.is_dir || !onMovePath || !payload) return false;
+    if (!targetNode.is_dir || !onMovePath || !payload) return false;
     if (!workspaceRootsEqual(payload.workspaceRoot, workingDirectory)) return false;
-    return resolveDropOrPasteTarget(payload.path, payload.isDir, node.path, workingDirectory, "move") !== null;
+    return resolveDropOrPasteTarget(payload.path, payload.isDir, targetNode.path, workingDirectory, "move") !== null;
   };
 
   return (
@@ -124,21 +142,37 @@ export const TreeNode = memo(({
         className="tree-node-hover"
         draggable={draggable}
         data-selected={selected || undefined}
+        data-multi-selected={multiSelected || undefined}
         data-cut={isCut || undefined}
         data-drop-target={isDropTarget || undefined}
-        aria-expanded={node.is_dir ? expanded : undefined}
-        aria-selected={selected}
+        aria-expanded={targetNode.is_dir ? expanded : undefined}
+        aria-selected={isHighlighted}
         aria-level={depth + 1}
-        data-tree-path={node.path}
-        onClick={node.is_dir ? toggle : () => openFile(true)}
-        onDoubleClick={() => { if (!node.is_dir) useAppStore.getState().openEditorFile(node.path, node.name, { exact: true, preview: false }); }}
+        data-tree-path={targetNode.path}
+        onClick={(e) => {
+          if ((e.metaKey || e.ctrlKey || e.shiftKey) && onMultiSelect) {
+            e.preventDefault();
+            e.stopPropagation();
+            onMultiSelect(targetNode.path, {
+              metaKey: e.metaKey,
+              ctrlKey: e.ctrlKey,
+              shiftKey: e.shiftKey,
+            });
+            return;
+          }
+          if (selectedPaths && selectedPaths.size > 0 && onMultiSelect) {
+            onMultiSelect(targetNode.path, { metaKey: false, ctrlKey: false, shiftKey: false });
+          }
+          targetNode.is_dir ? toggle() : openFile(true);
+        }}
+        onDoubleClick={() => { if (!targetNode.is_dir) useAppStore.getState().openEditorFile(targetNode.path, targetNode.name, { exact: true, preview: false }); }}
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
         onDragStart={(e) => {
           if (!draggable) return;
           const payload: FileTreeDragPayload = {
-            path: node.path,
-            isDir: node.is_dir,
+            path: targetNode.path,
+            isDir: targetNode.is_dir,
             workspaceRoot: workingDirectory,
           };
           setActiveTreeDrag(payload);
@@ -171,9 +205,9 @@ export const TreeNode = memo(({
           e.preventDefault();
           e.stopPropagation();
           clearActiveTreeDrag();
-          onMovePath?.(payload.path, payload.isDir, node.path);
+          onMovePath?.(payload.path, payload.isDir, targetNode.path);
         }}
-        title={formatFileMeta(node)}
+        title={formatFileMeta(targetNode)}
         style={{
           display: "flex",
           alignItems: "center",
@@ -184,8 +218,8 @@ export const TreeNode = memo(({
           paddingLeft: 8 + depth * 15,
           cursor: "pointer",
           opacity: isCut ? 0.6 : undefined,
-          color: selected ? "var(--text-primary)" : node.is_dir ? "var(--text-primary)" : "var(--text-secondary)",
-          background: isDropTarget ? "var(--surface-hover)" : selected ? "var(--surface-active)" : "transparent",
+          color: isHighlighted ? "var(--text-primary)" : targetNode.is_dir ? "var(--text-primary)" : "var(--text-secondary)",
+          background: isDropTarget ? "var(--surface-hover)" : isHighlighted ? "var(--surface-active)" : "transparent",
           border: "1px solid transparent",
           borderColor: isDropTarget ? "var(--accent-primary)" : "transparent",
           borderRadius: 8,
@@ -194,18 +228,18 @@ export const TreeNode = memo(({
         }}
       >
         <span className="file-tree-chevron" style={treeChevronStyle} aria-hidden="true">
-          {node.is_dir ? (
+          {targetNode.is_dir ? (
             <ChevronRight size={14} style={{ transform: expanded ? "rotate(90deg)" : "rotate(0deg)", transition: "transform var(--transition-fast)" }} />
           ) : (
             <span style={{ width: 14 }} />
           )}
         </span>
-        <span style={{ ...treeIconStyle, color: iconColor(node) }} aria-hidden="true">
-          {node.is_dir
+        <span style={{ ...treeIconStyle, color: iconColor(targetNode) }} aria-hidden="true">
+          {targetNode.is_dir
             ? expanded
-              ? folderIcon(true, 18, node.name)
-              : folderIcon(false, 18, node.name)
-            : fileIcon(node.name)}
+              ? folderIcon(true, 18, targetNode.name)
+              : folderIcon(false, 18, targetNode.name)
+            : fileIcon(targetNode.name)}
         </span>
         <span style={{
           flex: 1,
@@ -216,15 +250,15 @@ export const TreeNode = memo(({
           lineHeight: "20px",
           fontFamily: "var(--font-ui)",
           color: gitStatus ? GIT_STATUS_COLOR[gitStatus] : undefined,
-          fontWeight: selected ? 620 : node.is_dir ? 540 : 440,
+          fontWeight: isHighlighted ? 620 : targetNode.is_dir ? 540 : 440,
         }}>
-          {node.name}
+          {displayName}
         </span>
-        {node.is_dir && childCount > 0 && density === "comfortable" && (
+        {targetNode.is_dir && childCount > 0 && density === "comfortable" && (
           <span style={folderCountStyle}>{childCount}</span>
         )}
-        {typeof node.size_bytes === "number" && !node.is_dir && density === "comfortable" && !gitStatus && (
-          <span style={fileMetaStyle}>{formatBytes(node.size_bytes)}</span>
+        {typeof targetNode.size_bytes === "number" && !targetNode.is_dir && density === "comfortable" && !gitStatus && (
+          <span style={fileMetaStyle}>{formatBytes(targetNode.size_bytes)}</span>
         )}
         {gitStatus && (
           <span style={{ ...gitBadgeStyle, color: GIT_STATUS_COLOR[gitStatus] }}>
@@ -232,12 +266,12 @@ export const TreeNode = memo(({
           </span>
         )}
         {loading && (
-          <span role="status" aria-label={tr("正在加载 {v0}", { v0: node.name })} style={{ color: "var(--text-muted)", flexShrink: 0, display: "inline-flex" }}>
+          <span role="status" aria-label={tr("正在加载 {v0}", { v0: targetNode.name })} style={{ color: "var(--text-muted)", flexShrink: 0, display: "inline-flex" }}>
             <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
           </span>
         )}
       </div>
-      {expanded && node.children && (
+      {expanded && targetNode.children && (
         <div style={{ position: "relative", marginLeft: depth > 0 ? 0 : 0 }}>
           {depth >= 0 && (
             <span style={{
@@ -268,6 +302,9 @@ export const TreeNode = memo(({
               onNavigate={onNavigate}
               onMovePath={onMovePath}
               cutPath={cutPath}
+              compactFolders={compactFolders}
+              selectedPaths={selectedPaths}
+              onMultiSelect={onMultiSelect}
             />
           ))}
         </div>

@@ -3053,5 +3053,10 @@
   "已剪切": "Cut",
   "粘贴": "Paste",
   "粘贴失败": "Paste failed",
-  "移动失败：{v0}": "Move failed: {v0}"
+  "移动失败：{v0}": "Move failed: {v0}",
+  "折叠单子目录": "Compact folders",
+  "已选择 {count} 项": "{count} selected",
+  "删除所选": "Delete selected",
+  "取消选择": "Clear selection",
+  "确认删除选中的 {count} 个项目？": "Delete the selected {count} items?"
 }

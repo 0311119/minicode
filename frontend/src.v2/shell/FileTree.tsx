@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
 import { useEffect, useLayoutEffect, useMemo, useState, useCallback, useRef } from "react";
 import {
+  Check,
   Crosshair,
   FilePlus2,
   FoldVertical,
@@ -9,12 +10,14 @@ import {
   MoreHorizontal,
   RefreshCw,
   Search,
+  Trash2,
   X,
 } from "../lib/icons";
 import {
   listWorkspaceTree,
   writeWorkspaceFile,
   createWorkspaceDirectory,
+  deleteWorkspacePath,
   searchWorkspaceFiles,
   type WorkspaceTreeNode,
 } from "../protocol/workspace";
@@ -23,7 +26,7 @@ import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
 import type { FileTreeRevealRequest } from "../stores/types";
-import { isDesktop, fsListTree, fsSearchFiles, trustWorkspace } from "../desktop/runtime";
+import { desktop, isDesktop, fsListTree, fsSearchFiles, trustWorkspace } from "../desktop/runtime";
 import { workspaceHasConversation, workspaceRequestOwner } from "../protocol/workspace-owner";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import {
@@ -48,6 +51,9 @@ import {
   isHiddenSearchResult,
   visibleChildren,
   filteredChildren,
+  collectVisibleTreeOrder,
+  dedupePathsForBatchDelete,
+  findTreeNode,
   readExpandedPaths,
   writeExpandedPaths,
   sortNodes,
@@ -124,6 +130,19 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const activeEditorPath = useAppStore((s) => s.activeEditorPath);
   const editorTabs = useAppStore((s) => s.editorTabs);
   const [openEditorsExpanded, setOpenEditorsExpanded] = useState(false);
+  const [compactFolders, setCompactFolders] = useState<boolean>(() => {
+    try {
+      return typeof localStorage !== "undefined" && localStorage.getItem("minicode.files.compactFolders") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const selectionAnchorRef = useRef<string | null>(null);
+  useEffect(() => {
+    setSelectedPaths(new Set());
+    selectionAnchorRef.current = null;
+  }, [workingDirectory, query]);
   const clipboard = useFileTreeClipboard();
   const cutPath = clipboard && clipboard.mode === "cut" && workspaceRootsEqual(clipboard.workspaceRoot, workingDirectory)
     ? clipboard.path
@@ -701,6 +720,101 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
     writeExpandedPaths(workingDirectory || ".", new Set());
   };
 
+  const toggleCompactFolders = () => {
+    setCompactFolders((prev) => {
+      const next = !prev;
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("minicode.files.compactFolders", String(next));
+        }
+      } catch {
+        // Ignore storage quota errors.
+      }
+      return next;
+    });
+  };
+
+  const handleMultiSelect = (path: string, mods: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => {
+    if (!mods.metaKey && !mods.ctrlKey && !mods.shiftKey) {
+      setSelectedPaths(new Set());
+      selectionAnchorRef.current = path;
+      return;
+    }
+    if (mods.shiftKey) {
+      const order = collectVisibleTreeOrder(children, expandedPaths, query, compactFolders);
+      const anchor = selectionAnchorRef.current ?? path;
+      const startIndex = order.indexOf(anchor);
+      const endIndex = order.indexOf(path);
+      if (startIndex >= 0 && endIndex >= 0) {
+        const low = Math.min(startIndex, endIndex);
+        const high = Math.max(startIndex, endIndex);
+        const next = new Set(order.slice(low, high + 1));
+        setSelectedPaths(next);
+        return;
+      }
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        next.add(path);
+        return next;
+      });
+      return;
+    }
+    selectionAnchorRef.current = path;
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const handleDeleteSelected = async () => {
+    const targets = dedupePathsForBatchDelete(selectedPaths);
+    if (!targets.length || !workingDirectory) return;
+    const targetRoot = workingDirectory;
+    const { showConfirm, showAlert } = await import("../overlays/DialogService");
+    const confirmed = await showConfirm({
+      title: tr("删除"),
+      message: tr("确认删除选中的 {count} 个项目？", { count: targets.length }),
+      confirmLabel: tr("删除"),
+      danger: true,
+    });
+    if (!confirmed) return;
+    if (!workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) return;
+    try {
+      for (const target of targets) {
+        const isDir = Boolean(findTreeNode(tree, target)?.is_dir);
+        if (isDesktop() && !workspaceHasConversation()) {
+          const fullTarget = joinWorkspacePath(targetRoot, target);
+          let result = await desktop()?.fs.deletePath(fullTarget, isDir, false);
+          if (result && "needsConfirmation" in result && result.needsConfirmation) {
+            const confirmLarge = await showConfirm({
+              title: tr("确认删除大型目录"),
+              message: tr("{v0} 包含 {v1}+ 个项目。将其移到回收站？", { v0: target, v1: result.entryCount }),
+              confirmLabel: tr("移到回收站"),
+              danger: true,
+            });
+            if (!confirmLarge) continue;
+            result = await desktop()?.fs.deletePath(fullTarget, isDir, true);
+          }
+          if (!result || !("deleted" in result) || !result.deleted) {
+            throw new Error(tr("无法删除：{v0}", { v0: target }));
+          }
+        } else {
+          await deleteWorkspacePath(target, targetRoot, isDir);
+        }
+      }
+      setSelectedPaths(new Set());
+      selectionAnchorRef.current = null;
+      void refresh();
+    } catch (err) {
+      await showAlert({
+        title: tr("删除失败"),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleMovePath = (sourcePath: string, sourceIsDir: boolean, targetDirPath: string) => {
     const targetRoot = workingDirectory;
     if (!targetRoot) return;
@@ -793,6 +907,19 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
           >
             <FoldVertical size={14} /><span>{tr("全部折叠")}</span>
           </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={compactFolders}
+            className="btn-ghost"
+            onClick={() => {
+              setToolbarMenuOpen(false);
+              toggleCompactFolders();
+            }}
+            style={toolbarMenuItemStyle}
+          >
+            <Check size={14} style={{ opacity: compactFolders ? 1 : 0 }} /><span>{tr("折叠单子目录")}</span>
+          </button>
         </div>
       )}
     </div>
@@ -878,6 +1005,43 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             </div>
           )}
         </details>
+      )}
+      {!hasQuery && selectedPaths.size > 1 && (
+        <div
+          className="file-tree-batch-bar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            padding: "4px 8px",
+            borderBottom: "1px solid var(--border-subtle)",
+            background: "var(--surface-soft)",
+            fontSize: "var(--text-xs)",
+          }}
+        >
+          <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+            {tr("已选择 {count} 项", { count: selectedPaths.size })}
+          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => void handleDeleteSelected()}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 6px", fontSize: "var(--text-xs)", color: "var(--state-danger)" }}
+            >
+              <Trash2 size={12} /><span>{tr("删除所选")}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => { setSelectedPaths(new Set()); selectionAnchorRef.current = null; }}
+              style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
+            >
+              {tr("取消选择")}
+            </button>
+          </div>
+        </div>
       )}
       {error && (
         <div role="alert" style={{ padding: "8px 12px", fontSize: "var(--text-xs)", color: "var(--state-danger)", overflowWrap: "anywhere" }}>
@@ -970,6 +1134,9 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             onNavigate={onNavigate}
             onMovePath={handleMovePath}
             cutPath={cutPath}
+            compactFolders={compactFolders}
+            selectedPaths={selectedPaths}
+            onMultiSelect={handleMultiSelect}
           />
         ))
       ) : !hasQuery ? (

@@ -49,6 +49,63 @@ export const nodeMatchesQuery = (node: WorkspaceTreeNode, query: string): boolea
 export const filteredChildren = (node: WorkspaceTreeNode, query: string): WorkspaceTreeNode[] =>
   visibleChildren(node).filter((child) => nodeMatchesQuery(child, query));
 
+export const compactFolderChain = (
+  node: WorkspaceTreeNode,
+  query: string,
+): { displayName: string; leafNode: WorkspaceTreeNode; chainPaths: string[] } => {
+  if (!node.is_dir || query.trim().length > 0) {
+    return { displayName: node.name, leafNode: node, chainPaths: [node.path] };
+  }
+  const names = [node.name];
+  const chainPaths = [node.path];
+  let current = node;
+  while (current.is_dir && Array.isArray(current.children)) {
+    const kids = visibleChildren(current);
+    if (kids.length !== 1) break;
+    const only = kids[0];
+    if (!only.is_dir || !Array.isArray(only.children)) break;
+    names.push(only.name);
+    chainPaths.push(only.path);
+    current = only;
+  }
+  return { displayName: names.join("/"), leafNode: current, chainPaths };
+};
+
+export const collectVisibleTreeOrder = (
+  nodes: WorkspaceTreeNode[],
+  expandedPaths: ReadonlySet<string>,
+  query: string,
+  compactFolders = false,
+): string[] => {
+  const hasQuery = query.trim().length > 0;
+  const order: string[] = [];
+  for (const node of nodes) {
+    const compacted = compactFolders && node.is_dir && !hasQuery
+      ? compactFolderChain(node, query)
+      : null;
+    const target = compacted ? compacted.leafNode : node;
+    order.push(target.path);
+    const expanded = compacted
+      ? compacted.chainPaths.some((p) => expandedPaths.has(p))
+      : expandedPaths.has(target.path) || (hasQuery && nodeMatchesQuery(target, query));
+    if (expanded) {
+      order.push(...collectVisibleTreeOrder(filteredChildren(target, query), expandedPaths, query, compactFolders));
+    }
+  }
+  return order;
+};
+
+export const dedupePathsForBatchDelete = (paths: Iterable<string>): string[] => {
+  const unique = Array.from(new Set(Array.from(paths).filter(Boolean)));
+  unique.sort((a, b) => a.split(/[/\\]/).length - b.split(/[/\\]/).length);
+  const kept: string[] = [];
+  for (const candidate of unique) {
+    if (kept.some((ancestor) => isPathInsideTreeRoot(ancestor, candidate))) continue;
+    kept.push(candidate);
+  }
+  return kept;
+};
+
 export const expandedStorageKey = (workspace: string): string =>
   `minicode.files.expanded:${normalizeWorkspaceRoot(workspace) || "."}`;
 
