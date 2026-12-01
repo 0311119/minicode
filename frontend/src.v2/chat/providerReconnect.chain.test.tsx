@@ -55,6 +55,89 @@ it.each(["failed", "partial"] as const)("replaces the last reconnect row only on
   expect(useAppStore.getState().draft).toBe("unsent A");
 });
 
+it.each(["active", "background", "side-chat", "newer-turn"] as const)("retains the provider failure when a zero-token DONE follows runtime completion in the %s owner", owner => {
+  const scope = { conversation_id: "A", message_id: "answer-A", turn_id: "turn-A" };
+  const failure = "HTTP 429: Controlled provider remained rate-limited";
+  handleRuntimeEvent(normalizeInboundServerEvent({ type: "agent.progress", ...scope,
+    id: "provider:connection:turn-A:failed", operation_id: "provider:connection:turn-A:iteration-1",
+    stage: "status", phase: "recover", status: "failed", provider_state: "failed",
+    message: "Request failed", error_message: "Controlled provider remained rate-limited", visibility: "timeline" })!);
+  handleChatStreamEvent({ type: "error", ...scope, message: failure, error_type: "api",
+    provider_error_type: "rate_limit", recoverable: true }, "A", buffers);
+  // Production sends this durable event before the transport DONE. Its reason
+  // is a category; the already received provider error carries the actual text.
+  handleRuntimeEvent(normalizeInboundServerEvent({ type: "agent.run.completed", ...scope,
+    run_id: "turn-A", role: "main", status: "failed", error: "api_error" })!);
+  expect(useAppStore.getState().messages[0]).toMatchObject({ terminalStatus: "failed", failureMessage: "api_error" });
+  const sealed = useAppStore.getState().messages;
+  const newer: ChatMessage = { id: "answer-newer", turnId: "turn-newer", role: "assistant", content: "",
+    artifacts: [], blocks: [], timestamp: 10, isStreaming: true };
+  if (owner === "background") useAppStore.setState({ conversationId: "B", draft: "unsent B", messages: [newer],
+    isStreaming: true, conversationMessages: { A: sealed }, conversationStreaming: { A: false, B: true } });
+  if (owner === "side-chat") useAppStore.setState({ conversationId: "B", draft: "unsent B", messages: [newer],
+    isStreaming: true, sideChats: { A: { id: "A", messages: sealed, isStreaming: false } }, conversationStreaming: { A: false, B: true } });
+  if (owner === "newer-turn") useAppStore.setState({ messages: [...sealed, newer], isStreaming: true, conversationStreaming: { A: true } });
+  const messages = () => owner === "background" ? useAppStore.getState().conversationMessages.A
+    : owner === "side-chat" ? useAppStore.getState().sideChats.A.messages : useAppStore.getState().messages;
+  const done = { type: "done" as const, ...scope, status: "failed" as const, reason: "api_error",
+    failure_recoverable: true, duration_ms: 196,
+    usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } };
+  handleChatStreamEvent({ ...done, turn_id: "unrelated-turn" }, "A", buffers);
+  expect(messages()[0]).toBe(sealed[0]);
+  handleChatStreamEvent(done, "A", buffers);
+  const terminal = messages()[0];
+  expect(terminal).toMatchObject({ terminalStatus: "failed", failureMessage: failure, failureRecoverable: true,
+    terminationReason: "api_error", durationMs: 196 });
+  expect(terminal.completedAt).toBe(sealed[0].completedAt);
+  expect(terminal.blocks).toBe(sealed[0].blocks);
+  expect(terminal.usage).toBeUndefined();
+  expect(useAppStore.getState().draft).toBe(owner === "background" || owner === "side-chat" ? "unsent B" : "unsent A");
+  expect(useAppStore.getState().isStreaming).toBe(owner !== "active");
+  if (owner !== "active") expect(useAppStore.getState().messages.at(-1)).toBe(newer);
+
+  // A later metadata delivery can report usage; an empty replay must retain it
+  // together with the already committed failure, duration and terminal blocks.
+  handleChatStreamEvent({ ...done, usage: { input_tokens: 8, output_tokens: 1 } }, "A", buffers);
+  const usage = messages()[0].usage;
+  expect(usage).toMatchObject({ input: 8, output: 1 });
+  handleChatStreamEvent({ ...done, duration_ms: undefined, reason: undefined }, "A", buffers);
+  expect(messages()[0]).toMatchObject({ failureMessage: failure, durationMs: 196, terminationReason: "api_error" });
+  expect(messages()[0].usage).toBe(usage);
+  const restored = hydrateMessages(JSON.parse(JSON.stringify([messages()[0]])));
+  const cells = projectMessagesToTurns(restored, false)[0].committedCells;
+  expect(cells.filter(cell => cell.kind === "error")).toHaveLength(1);
+  expect(cells.find(cell => cell.kind === "error")).toMatchObject({ message: failure, recoverable: true });
+  render(<LanguageProvider locale="en-US">{cells.map(cell =>
+    <HistoryCellRenderer key={cell.id} cell={cell} conversationId="A" />)}</LanguageProvider>);
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(screen.getByRole("alert").textContent).toContain(failure);
+  expect(screen.getByRole("alert").textContent).not.toContain("api_error");
+});
+
+it.each(["failed", "partial"] as const)("clears a sealed %s failure on an authoritative zero-token successful DONE without erasing existing usage", status => {
+  const scope = { conversation_id: "A", message_id: "answer-A", turn_id: "turn-A" };
+  handleChatStreamEvent({ type: "error", ...scope, message: "Temporary provider failure", error_type: "api",
+    provider_error_type: "network", recoverable: true }, "A", buffers);
+  handleRuntimeEvent(normalizeInboundServerEvent({ type: "agent.run.completed", ...scope,
+    run_id: "turn-A", role: "main", status, error: "api_error" })!);
+  handleChatStreamEvent({ type: "done", ...scope, status, reason: "api_error", duration_ms: 250,
+    usage: { input_tokens: 8, output_tokens: 1 } }, "A", buffers);
+  const previous = useAppStore.getState().messages[0];
+  expect(previous).toMatchObject({ terminalStatus: status, failureMessage: "Temporary provider failure" });
+  handleChatStreamEvent({ type: "done", ...scope, status: "completed", reason: "completed",
+    usage: { input_tokens: 0, output_tokens: 0 } }, "A", buffers);
+  const current = useAppStore.getState().messages[0];
+  expect(current).toMatchObject({ terminalStatus: "completed", terminationReason: "completed", durationMs: 250 });
+  expect(current.failureMessage).toBeUndefined();
+  expect(current.failureRecoverable).toBeUndefined();
+  expect(current.usage).toBe(previous.usage);
+  expect(current.completedAt).toBe(previous.completedAt);
+  expect(current.blocks).toBe(previous.blocks);
+  expect(useAppStore.getState().isStreaming).toBe(false);
+  expect(projectMessagesToTurns(hydrateMessages(JSON.parse(JSON.stringify([current]))), false)[0].committedCells
+    .filter(cell => cell.kind === "error")).toEqual([]);
+});
+
 it("retires only the failed operation while preserving earlier recovery and interrupted evidence", () => {
   const progress = (operationId: string, providerState: "reconnecting" | "failed", attempt: number): ContentBlock => ({
     type: "progress", id: `${operationId}:${providerState}:${attempt}`, operationId, stage: "status", phase: "recover",

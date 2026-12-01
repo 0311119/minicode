@@ -1501,13 +1501,15 @@ export const createChatSlice: StateCreator<AppStore, [], [], ChatSlice> = (set, 
       const targetMessageId = messageId?.trim();
       const sawOtherLiveAssistant = Boolean(targetMessageId && sourceMessages.some((message) => message.role === "assistant"
         && message.id !== targetMessageId && (message.isStreaming || message.isThinkingStreaming)));
-      if (messageId && usage) {
+      // Runtime completion can seal the turn before DONE delivers its failure
+      // text and duration. A failed request may report no token usage at all.
+      if (messageId) {
         const previous = sourceMessages.find((message) => message.id === messageId && message.role === "assistant");
         if (previous?.terminalStatus && !isInFlightProjection(previous) && !previous.isStreaming && !previous.isThinkingStreaming) {
           return updateMessagesForConversation(s, conversationId, (messages) => messages.map((message) => message.id === messageId
             ? {
                 ...message,
-                usage,
+                usage: usage ?? message.usage,
                 terminalStatus,
                 terminationReason: terminationReason || message.terminationReason,
                 durationMs: durationMs ?? message.durationMs,
