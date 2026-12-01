@@ -502,6 +502,8 @@ export interface UISlice {
   remoteImagePolicy: RemoteImagePolicy;
   allowedRemoteImageDomains: string[];
   commandPaletteOpen: boolean;
+  taskRunnerOpen: boolean;
+  testExplorerOpen: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   modelsOpen: boolean;
@@ -639,6 +641,8 @@ export interface UISlice {
   setPreviewVerification: (verification: PreviewVerificationInfo | null, conversationId?: string) => void;
   setQuickOpenResults: (results: QuickOpenResult[]) => void;
   setQuickOpenLoading: (loading: boolean) => void;
+  setTaskRunnerOpen: (open: boolean) => void;
+  setTestExplorerOpen: (open: boolean) => void;
   addFileChange: (change: { path: string; event: string; timestamp: number }) => void;
   bumpFileTreeVersion: () => void;
   requestFileTreeReveal: (path: string, kind?: FileTreeRevealRequest["kind"]) => void;

@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Fragment, lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useAppStore } from "../stores";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { sendChatMessage } from "../chat/sendChatMessage";
@@ -24,13 +24,8 @@ import type { WorkspaceFileSearchTarget } from "../stores/types";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 import { setCodeMainChatVisible } from "../shell/code-main-chat";
 import { cancelEditorTextFocus, requestEditorTextFocus } from "../panels/editorTextFocus";
-import { TaskRunnerModal } from "./TaskRunnerModal";
 import "./CommandPalette.css";
 import "./UnifiedSearchDialog.css";
-
-const LazyTestExplorerModal = lazy(() =>
-  import("./TestExplorerModal").then((module) => ({ default: module.TestExplorerModal })),
-);
 
 const EMPTY_CONVERSATIONS: never[] = [];
 
@@ -120,22 +115,12 @@ function FileContentCommandMenu({ target }: { target: WorkspaceFileSearchTarget 
 
 export const CommandPalette = () => {
   const target = useAppStore(state => state.workspaceSearchTarget);
-  const [taskRunnerOpen, setTaskRunnerOpen] = useState(false);
-  const [testExplorerOpen, setTestExplorerOpen] = useState(false);
   if (target) return <FileContentCommandMenu target={target} />;
   return (
-    <>
-      <CommandPaletteActions
-        onOpenTaskRunner={() => queueMicrotask(() => setTaskRunnerOpen(true))}
-        onOpenTestExplorer={() => queueMicrotask(() => setTestExplorerOpen(true))}
-      />
-      <TaskRunnerModal open={taskRunnerOpen} onClose={() => setTaskRunnerOpen(false)} />
-      {testExplorerOpen && (
-        <Suspense fallback={null}>
-          <LazyTestExplorerModal open={testExplorerOpen} onClose={() => setTestExplorerOpen(false)} />
-        </Suspense>
-      )}
-    </>
+    <CommandPaletteActions
+      onOpenTaskRunner={() => queueMicrotask(() => useAppStore.getState().setTaskRunnerOpen(true))}
+      onOpenTestExplorer={() => queueMicrotask(() => useAppStore.getState().setTestExplorerOpen(true))}
+    />
   );
 };
 
