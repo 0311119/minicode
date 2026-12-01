@@ -44,8 +44,18 @@ const SEMANTIC_TOKEN_MODIFIERS = [
   "declaration", "definition", "readonly", "static", "deprecated",
   "abstract", "async", "modification", "documentation", "defaultLibrary",
 ] as const;
-const serverLanguages = ["python", "yaml", "c", "cpp"];
+const serverLanguages = ["python", "yaml", "c", "cpp", "go", "rust"];
 const isCpp = (language: string) => language === "c" || language === "cpp";
+const isRichNavLanguage = (language: string) =>
+  language === "python" || isCpp(language) || language === "go" || language === "rust";
+const LSP_DISPLAY_NAMES: Record<string, string> = {
+  python: "Pyright",
+  yaml: "YAML",
+  c: "clangd",
+  cpp: "clangd",
+  go: "gopls",
+  rust: "rust-analyzer",
+};
 const SERVER_ID_LANGUAGES: Record<CodeNavigationServerId, readonly string[]> = {
   pyright: ["python"],
   "yaml-language-server": ["yaml"],
@@ -414,7 +424,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         },
       }),
       monaco.languages.registerDocumentSymbolProvider(language, {
-        displayName: language === "python" ? "Pyright" : language === "yaml" ? "YAML" : "clangd",
+        displayName: LSP_DISPLAY_NAMES[language] ?? language,
         async provideDocumentSymbols(model, token) {
           const result = await request<Array<DocumentSymbol | SymbolInformation> | null>(model, "documentSymbol", token);
           const symbols = (result ?? []).map(documentSymbol);
@@ -556,7 +566,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         })]
         : []),
     );
-    if (language === "python" || isCpp(language)) disposables.push(
+    if (isRichNavLanguage(language)) disposables.push(
       monaco.languages.registerDefinitionProvider(language, { async provideDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "definition", token, position)); } }),
       monaco.languages.registerTypeDefinitionProvider(language, { async provideTypeDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "typeDefinition", token, position)); } }),
       monaco.languages.registerImplementationProvider(language, { async provideImplementation(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "implementation", token, position)); } }),

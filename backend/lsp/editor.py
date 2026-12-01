@@ -24,6 +24,11 @@ from backend.subprocesses import communicate, spawn_exec, terminate_process_tree
 
 
 _CLANGD_DIR_VERSION_RE = re.compile(r"clangd[_-]([0-9]+(?:\.[0-9]+)*)")
+CUSTOM_LSP_LANGUAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,31}$")
+_BUILTIN_SYSTEM_LSP_SERVERS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "go": ("gopls", "gopls", ()),
+    "rust": ("rust-analyzer", "rust-analyzer", ()),
+}
 
 _SEMANTIC_TOKEN_TYPES = (
     "namespace", "type", "class", "enum", "interface", "struct",
@@ -118,14 +123,66 @@ def _language_services_directory() -> Path:
     )
 
 
-def _server_id_for_language(language: str) -> str:
+def _server_id_for_language(language: str, *, custom_spec: dict[str, Any] | None = None) -> str:
+    if custom_spec is not None and custom_spec.get("server_id"):
+        return str(custom_spec["server_id"])
     if language == "python":
         return "pyright"
     if language == "yaml":
         return "yaml-language-server"
     if language in {"c", "cpp"}:
         return "clangd"
+    if language in _BUILTIN_SYSTEM_LSP_SERVERS:
+        return _BUILTIN_SYSTEM_LSP_SERVERS[language][0]
     return language
+
+
+def load_custom_editor_lsp_servers(workspace_root: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read custom `lsp.servers` entries from effective config layers."""
+    try:
+        from backend.config import load_config_layer_stack
+
+        cwd = Path(workspace_root) if workspace_root and "://" not in str(workspace_root) else None
+        effective = load_config_layer_stack(cwd=cwd).effective_config()
+    except Exception:
+        return {}
+
+    lsp_section = effective.get("lsp")
+    if not isinstance(lsp_section, dict):
+        return {}
+    raw_servers = lsp_section.get("servers")
+    if not isinstance(raw_servers, dict):
+        return {}
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for raw_lang, raw_spec in raw_servers.items():
+        lang = str(raw_lang or "").strip().lower()
+        if not CUSTOM_LSP_LANGUAGE_RE.match(lang) or not isinstance(raw_spec, dict):
+            continue
+        command = str(raw_spec.get("command") or "").strip()
+        if not command:
+            continue
+        raw_args = raw_spec.get("args", [])
+        if not isinstance(raw_args, list) or not all(isinstance(arg, str) for arg in raw_args):
+            continue
+        init_opts = raw_spec.get("initializationOptions")
+        if init_opts is None:
+            init_opts = raw_spec.get("initialization_options")
+        if init_opts is not None and not isinstance(init_opts, dict):
+            init_opts = None
+        settings = raw_spec.get("settings")
+        if settings is not None and not isinstance(settings, dict):
+            settings = None
+        server_id = str(raw_spec.get("serverId") or raw_spec.get("server_id") or "").strip() or Path(command).stem or lang
+        parsed[lang] = {
+            "language": lang,
+            "server_id": server_id,
+            "command": command,
+            "args": list(raw_args),
+            "initialization_options": dict(init_opts) if init_opts is not None else None,
+            "settings": dict(settings) if settings is not None else {},
+        }
+    return parsed
 
 
 def _read_npm_package_version(package_json: Path) -> str:
@@ -144,11 +201,59 @@ def _parse_clangd_version(path: str | Path | None) -> str:
     return match.group(1) if match else ""
 
 
-def resolve_editor_language_server_binary(language: str) -> dict[str, Any]:
+def _resolve_command_executable(raw_command: str) -> str | None:
+    candidate = str(raw_command or "").strip()
+    if not candidate:
+        return None
+    expanded = Path(candidate).expanduser()
+    if os.path.isabs(candidate) or "/" in candidate or "\\" in candidate:
+        return str(expanded) if expanded.is_file() else None
+    return shutil.which(candidate)
+
+
+def resolve_editor_language_server_binary(
+    language: str,
+    *,
+    workspace_root: str | Path | None = None,
+) -> dict[str, Any]:
     """Resolve binary metadata and installation status for a supported editor LSP language."""
+    normalized = str(language or "").strip().lower()
+    custom_spec = load_custom_editor_lsp_servers(workspace_root).get(normalized)
+    if custom_spec is not None:
+        command = _resolve_command_executable(custom_spec["command"])
+        return {
+            "server_id": custom_spec["server_id"],
+            "installed": bool(command),
+            "command": command,
+            "entry_path": command,
+            "args": list(custom_spec["args"]),
+            "initialization_options": custom_spec["initialization_options"],
+            "settings": dict(custom_spec["settings"]),
+            "version": "",
+            "managed": False,
+            "can_remove": False,
+            "custom": True,
+        }
+    if normalized in _BUILTIN_SYSTEM_LSP_SERVERS:
+        server_id, binary_name, default_args = _BUILTIN_SYSTEM_LSP_SERVERS[normalized]
+        command = shutil.which(binary_name)
+        return {
+            "server_id": server_id,
+            "installed": bool(command),
+            "command": command,
+            "entry_path": command,
+            "args": list(default_args),
+            "initialization_options": None,
+            "settings": {},
+            "version": "",
+            "managed": False,
+            "can_remove": False,
+            "custom": False,
+        }
+
     directory = _language_services_directory()
-    server_id = _server_id_for_language(language)
-    if language in {"c", "cpp"}:
+    server_id = _server_id_for_language(normalized)
+    if normalized in {"c", "cpp"}:
         bundled = directory / "clangd/clangd_23.1.0/bin/clangd.exe"
         which_clangd = shutil.which("clangd")
         command = str(bundled) if bundled.is_file() else which_clangd
@@ -164,7 +269,7 @@ def resolve_editor_language_server_binary(language: str) -> dict[str, Any]:
     node_command = os.environ.get("MINICODE_EDITOR_NODE") or shutil.which("node")
     relative_entry = (
         "pyright/langserver.index.js"
-        if language == "python"
+        if normalized == "python"
         else "yaml-language-server/bin/yaml-language-server"
     )
     entry = directory / "node_modules" / relative_entry
@@ -379,8 +484,16 @@ class EditorLanguageServers:
                     await client.stop()
                 self._check_snapshot(key, documents, snapshot_revision)
                 if executor is None:
-                    resolved = resolve_editor_language_server_binary(language)
-                    if language in {"c", "cpp"}:
+                    resolved = resolve_editor_language_server_binary(language, workspace_root=root)
+                    if resolved.get("custom") or language in _BUILTIN_SYSTEM_LSP_SERVERS:
+                        command = resolved["command"]
+                        if not command:
+                            label = resolved.get("server_id") or language
+                            raise RuntimeError(f"语言服务 {label}（{language}）不可用或未在 PATH 中安装。")
+                        args = list(resolved.get("args") or ())
+                        initialization_options = resolved.get("initialization_options")
+                        configured_settings = dict(resolved.get("settings") or {})
+                    elif language in {"c", "cpp"}:
                         command = resolved["command"]
                         if not command:
                             raise RuntimeError("C/C++ 语言服务尚未准备，请运行 desktop 的 npm run clangd:prepare。")
@@ -390,6 +503,7 @@ class EditorLanguageServers:
                         # otherwise a new include can return an empty symbol list.
                         args = ["--sync", "--use-dirty-headers", "--background-index", "--clang-tidy", "--completion-parse=always", "--completion-style=detailed", "--header-insertion=never", *driver_args]
                         initialization_options = {"fallbackFlags": flags}
+                        configured_settings = {}
                     else:
                         command = resolved["command"]
                         entry_path = resolved["entry_path"]
@@ -399,6 +513,7 @@ class EditorLanguageServers:
                             )
                         args = [str(entry_path), "--stdio"]
                         initialization_options = None
+                        configured_settings = None
                     self._check_snapshot(key, documents, snapshot_revision)
                     client = LSPClient(
                         command,
@@ -408,7 +523,9 @@ class EditorLanguageServers:
                         initialization_options=initialization_options,
                     )
                     settings = (
-                        {
+                        configured_settings
+                        if configured_settings is not None
+                        else {
                             "python": {
                                 "analysis": {
                                     "diagnosticMode": "openFilesOnly",

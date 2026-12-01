@@ -17,7 +17,7 @@ class EditorDocument(BaseModel):
     model_version: int = Field(ge=1)
     path: str
     content: str
-    language: Literal["python", "yaml", "c", "cpp"] | None = None
+    language: str | None = None
 
 
 class EditorLanguageRequest(BaseModel):
@@ -141,9 +141,11 @@ async def editor_language_request(
     service: WorkspaceService, request: EditorLanguageRequest, *, binding_token: str
 ):
     from backend.lsp.editor import (
+        CUSTOM_LSP_LANGUAGE_RE,
         EditorLanguageStateError,
         EditorLanguageStoppedError,
         editor_language_servers,
+        load_custom_editor_lsp_servers,
     )
     from backend.services.code_navigation_settings import check_code_navigation_enabled
     from backend.workspace.executor_editor import ExecutorEditorService
@@ -151,6 +153,14 @@ async def editor_language_request(
     await authenticate_editor_window(request, binding_token=binding_token)
     executor = isinstance(service, ExecutorEditorService)
     root = service.cwd.uri if executor else service.workspace_root_path()
+    custom_servers = {} if executor else load_custom_editor_lsp_servers(root)
+    allowed_languages = {"python", "yaml", "c", "cpp", "go", "rust"} | set(custom_servers.keys())
+    suffix_languages = {
+        ".py": "python", ".pyi": "python", ".yaml": "yaml", ".yml": "yaml",
+        ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
+        ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp",
+        ".go": "go", ".rs": "rust",
+    }
     documents = []
     for document in request.documents:
         if executor:
@@ -162,14 +172,12 @@ async def editor_language_request(
                 operation="read",
                 resolved_path=path,
             )
-        language = document.language or {
-            ".py": "python", ".pyi": "python", ".yaml": "yaml", ".yml": "yaml",
-            ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
-            ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp",
-        }.get(path.suffix.lower())
-        if language is None:
+        explicit_language = str(document.language or "").strip().lower() or None
+        language = explicit_language or suffix_languages.get(path.suffix.lower())
+        if language is None or not CUSTOM_LSP_LANGUAGE_RE.match(language) or language not in allowed_languages:
             raise HTTPException(
-                status_code=422, detail="语言服务只接受 Python、YAML、C 或 C++ 文档。"
+                status_code=422,
+                detail="语言服务只接受 Python、YAML、C、C++、Go、Rust 或已配置 lsp.servers 的文档。",
             )
         documents.append({"path": path.uri if executor else str(path), "content": document.content, "language": language,
                           "document_id": document.document_id, "model_version": document.model_version})
