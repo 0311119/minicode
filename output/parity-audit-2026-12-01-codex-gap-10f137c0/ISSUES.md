@@ -8,9 +8,9 @@
 
 已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重，并排除 OpenAI 第一方云端/账号体系专属项（如 `account/rateLimitResetCredit/consume`、`CliDaybreak`、`Psp` 等）。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`backend/network/approval.py` 网络交互审批、`backend/conversations/compression.py` zstd 压缩、`backend/realtime/transport.py` WebRTC、`backend/agent/prompt_cache.py` `tool_delta`、`backend/agent/checkpoint.py` 检查点恢复、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
 
-本清单已完成全量盘点，共登记 **73 条已核实的真实差距**（10 条 P1、46 条 P2、17 条 P3），全部基于真实源码调用链核对：
+本清单已完成全量盘点，共登记 **78 条已核实的真实差距**（11 条 P1、49 条 P2、18 条 P3），全部基于真实源码调用链核对：
 
-## 一、Codex Core 与 App-Server 后端差距（17 条）
+## 一、Codex Core 与 App-Server 后端差距（18 条）
 
 - [ ] [BE-NETWORK-PROXY-CREDENTIAL-MASKING] [P1] 沙箱网络代理缺少凭据掩码与出站注入（Credential Broker）
   - Codex 参考：`.tmp/codex-src/codex-rs/network-proxy/src/credential_broker.rs:48-65`（`CredentialBroker`、`CredentialMaskingFailureMode::Warn/Deny/Error`）与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::CredentialMasking`）。
@@ -97,7 +97,11 @@
   - MiniCode 现状：后端仅在 `backend/runtime_env.py` 透传 `OTEL_EXPORTER` 环境变量，Python 后端本身未实现 OTLP Span/Metric 采集与导出。
   - 验收标准：支持按配置启用 OTLP 导出（HTTP/gRPC），记录 Turn、LLM 调用、工具执行与 Compaction 关键路径 Span 与指标。
 
-## 二、Agent Harness 核心运行时差距（14 条）
+- [ ] [BE-BROWSER-REMOTE-SECURE-CDP] [P3] 浏览器自动化显式拒绝远程加密 CDP（`wss://`）端点
+  - MiniCode 现状：`backend/tools/browser_support.py:398` 直接 `raise RuntimeError("Remote secure CDP websocket endpoints are not supported")`，无法连接远程开发机或云端浏览器 `wss://` CDP 服务。
+  - 验收标准：在显式授权远程浏览器场景下支持 `wss://` CDP 端点连接（含证书校验与鉴权头），保留对未授权远端主机的默认拦截。
+
+## 二、Agent Harness 核心运行时差距（15 条）
 
 - [ ] [HARNESS-INSTANT-INTERRUPT-AND-UNBOUNDED-RETRY] [P1] 缺少新用户输入即时抢占推理（`instant_interrupt`）与断网恢复前的持续连接重试（`unbounded_connection_retries`）
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/mod.rs:4602`（`Feature::InstantInterrupt`，默认开启）与 `.tmp/codex-src/codex-rs/core/src/responses_retry.rs:97`（`Feature::UnboundedConnectionRetries`，Stable 默认开启）。
@@ -164,6 +168,10 @@
   - MiniCode 现状：后端未对所有图片采用统一的像素与 token 预算，也未在图片被缩放后向模型注入明确的原尺寸/缩放尺寸说明。
   - 验收标准：对所有会话图片统一应用共享像素/token 预算，缩放后自动附加原尺寸与目标尺寸说明以提升坐标/UI 定位精度。
 
+- [ ] [HARNESS-UNWIRED-FEATURE-FLAGS] [P2] `backend/feature_flags.py` 中 3 个已声明并对外暴露的特性开关无任何运行时消费者（开启后静默无效）
+  - MiniCode 现状：`backend/feature_flags.py:39`（`guardian_root_handoff_context`）、`:42`（`guardian_conversation_history_tools`）、`:58`（`agent_trace_export_v1`）均已定义并暴露给 `feature_flag_settings_service.py` / `experimentalFeature/list`，但在整个 `backend/` 中无任何业务代码读取它们。
+  - 验收标准：为上述 3 个开关补齐真实运行时接入（或在未实现前明确从可切换实验特性清单中隐藏，避免用户开启后静默无效果）。
+
 - [ ] [HARNESS-CRITICAL-PATH-TIMING-AND-METRICS] [P3] Harness 缺少工具关键路径耗时归因（`critical_path_timing`）与运行时指标快照（`runtime_metrics`）
   - Codex 参考：`.tmp/codex-src/codex-rs/direct-tool-timing` 与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::CriticalPathTiming`、`Feature::RuntimeMetrics`）。
   - MiniCode 现状：后端无直接工具依赖关键路径计时与运行时指标手动快照读取接口，难以量化并发工具批次与模型等待的瓶颈分布。
@@ -176,7 +184,12 @@
   - MiniCode 现状：前端已有语音听写与实时语音，但助手消息操作栏无 Read Aloud 朗读按钮与播放／停止状态管理。
   - 验收标准：在助手消息操作栏提供朗读入口，支持播放、停止与切换消息时自动停止前一条朗读，清理 Markdown 标记后朗读纯文本。
 
-## 四、VS Code / Cursor 1:1 编辑器与工作台差距（41 条）
+## 四、VS Code / Cursor 1:1 编辑器与工作台差距（44 条）
+
+- [ ] [FE-EDITOR-LSP-MULTI-LANGUAGE-AND-CUSTOM-SERVERS] [P1] 编辑器 LSP 客户端硬编码仅支持 4 种语言（`python`/`yaml`/`c`/`cpp`），缺少 Rust／Go／Java／Swift 等主流 LSP 与自定义 LSP 配置
+  - 参考：VS Code / Cursor 支持通过内置/用户配置接入 `rust-analyzer`、`gopls`、`jdtls`、`sourcekit-lsp` 等任意标准 LSP 服务器。
+  - MiniCode 现状：`frontend/src.v2/panels/editorLanguageClient.ts:24-29` 硬编码 `serverLanguages = ["python", "yaml", "c", "cpp"]`（仅绑定 `pyright` 与 `clangd`），打开 Rust/Go/Java/Swift 等项目时无定义跳转、引用查找、悬浮文档与诊断。
+  - 验收标准：扩展内置 LSP 适配（至少覆盖 Rust `rust-analyzer`、Go `gopls`、Java/Swift/Bash/SQL 等按需探测）并在设置中支持用户配置自定义 LSP 启动命令与语言映射。
 
 - [ ] [FE-EDITOR-MULTI-LANGUAGE-HIGHLIGHTING] [P1] 编辑器语言识别与语法高亮仅覆盖 12 种语言，主流语言（Rust／Go／Java／Kotlin／Swift／Shell／SQL／Ruby／PHP／Dockerfile／XML／Vue／Svelte 等）全部退化为纯文本
   - 参考：VS Code / Cursor 原生通过 TextMate 语法高亮几乎全部主流编程语言与配置文件。
@@ -352,6 +365,16 @@
   - 参考：VS Code / Cursor 设置页右上角提供一键切换原始 `settings.json` 编辑，并清晰区分 User 与 Workspace 配置作用域。
   - MiniCode 现状：后端 `backend/config_layers.py` 已支持分层 `settings.json`，但前端设置面板缺少原始 JSON 编辑入口与 User/Workspace 作用域切换页签。
   - 验收标准：在设置页右上角提供「打开 settings.json」入口（直接在主编辑器打开并带 JSON Schema 校验），支持切换查看与编辑用户级／工作区级配置。
+
+- [ ] [FE-EDITOR-MONACO-HARDCODED-PREFERENCES] [P2] 编辑器硬编码禁用字体连字、固定行高 1.8 与固定空白符显示模式，未对齐 VS Code 可配置偏好
+  - 参考：VS Code / Cursor 允许用户自由配置 `editor.fontLigatures`（支持 Fira Code / JetBrains Mono 连字）、`editor.renderWhitespace`（`none`/`boundary`/`selection`/`all`）、`editor.lineHeight` 与 `editor.scrollBeyondLastLine`。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx:1974-1993` 硬编码 `fontLigatures: false`、`lineHeight: Math.round(codeFontSize * 1.8)`、`renderWhitespace: "selection"`、`scrollBeyondLastLine: false` 且 `EditorPreferencesSettings.tsx` 无对应配置项。
+  - 验收标准：将上述选项接入 `workbenchPreferences` 与 `EditorPreferencesSettings.tsx`，修改后实时生效并持久化。
+
+- [ ] [FE-TERMINAL-WEBGL-UNICODE11-AND-COPY-ON-SELECT] [P2] 集成终端缺少 WebGL 渲染加速、Unicode 11 宽字符对齐与选中即复制（`copyOnSelect`）
+  - 参考：VS Code / Cursor 集成终端启用 `@xterm/addon-webgl`（高吞吐构建日志不掉帧）、`@xterm/addon-unicode11`（中文/Emoji/Nerd Font 宽字符不错位）并提供 `copyOnSelect` 偏好。
+  - MiniCode 现状：`frontend/src.v2/panels/TerminalPanel.tsx` 与 `frontend/package.json` 仅加载 `FitAddon`，无 WebGL/Unicode11 扩展与 `copyOnSelect` 开关。
+  - 验收标准：为集成终端接入 `@xterm/addon-unicode11` 与带自动回退的 `@xterm/addon-webgl`，并在终端偏好设置中支持 `copyOnSelect`。
 
 - [ ] [FE-EDITOR-BREADCRUMBS-SYMBOLS] [P3] 编辑器面包屑缺少当前光标所在的 AST 符号层级与下拉跳转
   - 参考：VS Code / Cursor 面包屑在文件名右侧追加当前光标所在符号链（如 `EditorPanel > mountTextSurface > syncSelection`），点击可展开同级符号树并跳转。
