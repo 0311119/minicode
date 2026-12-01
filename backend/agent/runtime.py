@@ -4377,6 +4377,32 @@ class AgentRuntime:
                 return
         self._append_metrics([metric])
 
+    def record_turn_critical_path(
+        self,
+        *,
+        conversation_id: str,
+        turn_id: str,
+        summary: Any,
+    ) -> dict[str, Any]:
+        """Record a turn's DAG critical-path timing attribution metric."""
+        summary_data = summary.to_dict() if hasattr(summary, "to_dict") else dict(summary)
+        now_ms = epoch_ms()
+        payload = {
+            "ts": now_ms,
+            "timestamp_ms": now_ms,
+            "event": "turn.critical_path",
+            "conversation_id": str(conversation_id),
+            "turn_id": str(turn_id),
+            **summary_data,
+        }
+        with self._metric_batch_guard:
+            batch = self._metric_batch
+            if batch is not None:
+                batch.append(payload)
+                return payload
+        self._append_metrics([payload])
+        return payload
+
     def active_subagent_snapshot(self) -> list[dict[str, Any]]:
         """Expose durable global work and live terminal cleanup as upgrade blockers."""
         active = {item["id"]: item for item in self._swarm_store.active_subagent_snapshot()}
