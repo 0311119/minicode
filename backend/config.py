@@ -386,6 +386,7 @@ class AppConfig:
     context_window_config: "ContextWindowConfig | None" = None
     application_network_policy: ApplicationNetworkPolicy = field(default_factory=application_network_policy)
     mcp_optional_startup_grace_ms: int = 1000
+    mcp_non_prefixed_tool_names: bool = False
     developer_instructions: str | None = None
 
 
@@ -876,6 +877,16 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     mcp_grace = settings_data.get("mcp_optional_startup_grace_ms", 1000)
     if type(mcp_grace) is not int or not 0 <= mcp_grace <= (1 << 64) - 1:
         raise SettingsError("mcp_optional_startup_grace_ms must be a non-negative integer")
+    mcp_non_prefixed = settings_data.get("mcp_non_prefixed_tool_names", False)
+    if type(mcp_non_prefixed) is not bool:
+        raise SettingsError("mcp_non_prefixed_tool_names must be a boolean")
+    env_non_prefixed = os.environ.get("MINICODE_MCP_NON_PREFIXED_TOOL_NAMES")
+    if env_non_prefixed is not None:
+        normalized_env = env_non_prefixed.strip().lower()
+        if normalized_env in {"1", "true", "yes", "on"}:
+            mcp_non_prefixed = True
+        elif normalized_env in {"0", "false", "no", "off"}:
+            mcp_non_prefixed = False
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1024,6 +1035,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         config_layer_stack=config_layer_stack,
         application_network_policy=network_policy,
         mcp_optional_startup_grace_ms=mcp_grace,
+        mcp_non_prefixed_tool_names=mcp_non_prefixed,
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 

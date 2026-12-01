@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -334,6 +335,7 @@ def register_mcp_tools(
     artifact_store: ArtifactStore,
     *,
     prepare_call=None,
+    use_mcp_prefix: bool | None = None,
 ) -> None:
     """Register connected MCP servers' tools as MCPToolProxy instances."""
     from backend.mcp.registry import MCPToolRegistry
@@ -343,8 +345,22 @@ def register_mcp_tools(
     if not callable(get_all_tools) or not callable(get_client):
         return
 
-    mcp_registry = MCPToolRegistry(registry, artifact_store=artifact_store, mcp_manager=mcp_manager,
-        prepare_call=prepare_call)
+    resolved_use_prefix = use_mcp_prefix
+    if resolved_use_prefix is None:
+        manager_pref = getattr(mcp_manager, "use_mcp_prefix", None)
+        if isinstance(manager_pref, bool):
+            resolved_use_prefix = manager_pref
+        else:
+            env_non_prefixed = os.environ.get("MINICODE_MCP_NON_PREFIXED_TOOL_NAMES", "").strip().lower()
+            resolved_use_prefix = env_non_prefixed not in {"1", "true", "yes", "on"}
+
+    mcp_registry = MCPToolRegistry(
+        registry,
+        artifact_store=artifact_store,
+        mcp_manager=mcp_manager,
+        prepare_call=prepare_call,
+        use_mcp_prefix=resolved_use_prefix,
+    )
     for server_name, tools in (get_all_tools() or {}).items():
         client = get_client(server_name)
         if not tools:
