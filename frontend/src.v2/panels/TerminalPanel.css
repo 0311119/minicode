@@ -51,6 +51,7 @@
 }
 
 .mc-terminal-canvas { flex: 1; min-height: 0; width: 100%; overflow: hidden; }
+.mc-terminal-canvas.is-drag-over { outline: 1px dashed var(--accent-primary); outline-offset: -2px; }
 .mc-terminal-tab-host:not(.mc-sidebar-right-tab-slot) { display: contents; }
 .mc-terminal-tab { max-width: 240px; }
 .mc-terminal-tab > [role="tab"] { flex: 1; overflow: hidden; }

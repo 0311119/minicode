@@ -14,6 +14,7 @@ import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../protocol/official-agents";
 import { consumeTerminalTaskCommand, RUN_TERMINAL_TASK_EVENT } from "../lib/workspace-tasks";
+import { extractDroppedFilePaths, formatDroppedPathsForShell, hasDroppedFilePayload } from "../lib/terminal-drop-paths";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import { isTerminalClearShortcut } from "../lib/shortcut-context";
@@ -315,6 +316,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const searchInputRef = useRef<HTMLInputElement>(null);
   const openTerminalSearchRef = useRef<() => void>(() => {});
   const [searchOpen, setSearchOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMatches, setSearchMatches] = useState<TerminalBufferMatch[]>([]);
   const [searchIndex, setSearchIndex] = useState(0);
@@ -1732,7 +1734,30 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           </button>
         </div>
       )}
-      <div ref={containerRef} className="mc-terminal-canvas" />
+      <div
+        ref={containerRef}
+        className={`mc-terminal-canvas${dragOver ? " is-drag-over" : ""}`}
+        onDragOver={(event) => {
+          if (!hasDroppedFilePayload(event.dataTransfer)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(event) => {
+          setDragOver(false);
+          const dropped = extractDroppedFilePaths(event.dataTransfer);
+          if (!dropped.length) return;
+          const formatted = formatDroppedPathsForShell(dropped, workingDirectory);
+          if (!formatted) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (activeSession?.status === "running") {
+            writeToSession(activeSession.id, `${formatted} `);
+            termRef.current?.focus?.();
+          }
+        }}
+      />
     </div>
   </div>;
 });
