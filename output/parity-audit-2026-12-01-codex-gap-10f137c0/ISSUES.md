@@ -6,11 +6,11 @@
 - Codex 桌面端参考：`.tmp/codex-desktop-reference/readable/`
 - 编辑器参考：VS Code / Cursor 开源编辑器标准交互
 
-已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`review/start` 代码审阅、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
+已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
 
-本清单共登记 **27 条已核实的真实差距**（6 条 P1、16 条 P2、5 条 P3），全部基于真实源码调用链核对：
+本清单共登记 **34 条已核实的真实差距**（6 条 P1、21 条 P2、7 条 P3），全部基于真实源码调用链核对：
 
-## 一、Codex Core 与 App-Server 后端差距（8 条）
+## 一、Codex Core 与 App-Server 后端差距（11 条）
 
 - [ ] [BE-NETWORK-PROXY-CREDENTIAL-MASKING] [P1] 沙箱网络代理缺少凭据掩码与出站注入（Credential Broker）
   - Codex 参考：`.tmp/codex-src/codex-rs/network-proxy/src/credential_broker.rs:48-65`（`CredentialBroker`、`CredentialMaskingFailureMode::Warn/Deny/Error`）与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::CredentialMasking`）。
@@ -42,6 +42,16 @@
   - MiniCode 现状：`backend/app_server/service.py` 的 `AppServerService.bind()` 仅注册了 `fs/readFile`、`fs/writeFile`、`fs/getMetadata`、`fs/readDirectory`、`fs/createDirectory`、`fs/remove`，未实现文件监听与变更推送。
   - 验收标准：在 `AppServerService` 实现 `fs/watch` 与 `fs/unwatch`（支持防抖、路径校验与会话断连自动清理 watcher），文件变更时按协议推送通知。
 
+- [ ] [BE-APP-SERVER-CONFIG-WRITE] [P2] App-Server 缺少 `config/value/write` 与 `config/batchWrite` 配置写入协议
+  - Codex 参考：`.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`config/value/write`、`config/batchWrite`）与 `.tmp/codex-src/codex-rs/app-server`。
+  - MiniCode 现状：`backend/app_server/service.py` 仅注册了只读的 `config/read`，未提供 `config/value/write` 与 `config/batchWrite`，外部/桌面 App-Server 客户端无法按协议原子写入或批量修改配置层。
+  - 验收标准：在 `AppServerService` 实现 `config/value/write` 与 `config/batchWrite`，复用既有分层配置校验、原子写入与 `ConfigChange` Hook 触发机制。
+
+- [ ] [BE-APP-SERVER-FUZZY-FILE-SEARCH-SESSION] [P2] App-Server 缺少增量模糊文件搜索会话协议（`fuzzyFileSearch/sessionStart` / `sessionUpdate` / `sessionStop`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/app-server/src/fuzzy_file_search.rs:21, 118`（`start_fuzzy_file_search_session`）与 `.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`fuzzyFileSearch/sessionStart`、`sessionUpdate`、`sessionStop`）。
+  - MiniCode 现状：`backend/app_server/service.py` 未实现 `fuzzyFileSearch/*` 会话式增量搜索协议，大仓库下每次按键需重新触发全量文件搜索而非复用索引会话增量更新。
+  - 验收标准：在 `AppServerService` 实现 `fuzzyFileSearch/sessionStart`、`sessionUpdate`、`sessionStop`，支持多根目录索引复用、查询防抖/取消与会话断连自动清理。
+
 - [ ] [BE-THREAD-SEARCH-OCCURRENCES] [P3] 缺少会话内匹配项全量检索接口（`thread/searchOccurrences`）
   - Codex 参考：`.tmp/codex-src/codex-rs/app-server/src/request_processors/thread_processor.rs:956, 3456`（`thread_search_occurrences`）。
   - MiniCode 现状：`backend/app_server/service.py` 未实现 `thread/searchOccurrences`，外部客户端或长会话分页场景无法在未全量拉取时定位全部匹配项。
@@ -52,7 +62,12 @@
   - MiniCode 现状：Guardian 拒绝后仅支持用户事后手动批准（`approveGuardianDeniedAction`），缺少对误拒动作的同步单次重采样复审机制。
   - 验收标准：在配置开启 `guardian_denial_reconsideration` 时，同步 Guardian 首次判定拒绝前触发一次受预算限制的重采样复审，两次一致才最终发布拒绝结果并记录审阅轨迹。
 
-## 二、Agent Harness 核心运行时差距（3 条）
+- [ ] [BE-MARKETPLACE-UPGRADE] [P3] 插件市场缺少 `marketplace/upgrade` 升级与 App-Server 市场源管理接口
+  - Codex 参考：`.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`marketplace/add`、`marketplace/remove`、`marketplace/upgrade`）。
+  - MiniCode 现状：`backend/app_server/service.py` 仅暴露 `plugin/list`、`plugin/install`、`plugin/uninstall`，缺少 `marketplace/add`、`marketplace/remove` 与 `marketplace/upgrade` 市场索引升级能力。
+  - 验收标准：支持刷新并升级已注册的 Git/远程插件市场索引与已安装插件版本，校验版本冲突与清单完整性，并在 `AppServerService` 暴露对应 RPC。
+
+## 二、Agent Harness 核心运行时差距（5 条）
 
 - [ ] [HARNESS-COMPACT-MODEL-FALLBACK] [P2] 上下文压缩失败时缺少自动回退当前模型的重试机制
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/compact_model_fallback.rs:10-20`（`should_retry_with_current_model`：会话切换模型后若沿用旧模型压缩失败且非取消/中断错误，自动回退当前模型重试压缩）。
@@ -69,6 +84,16 @@
   - MiniCode 现状：`backend/app_server/service.py`、`backend/ws/` 与前端 Composer 均不支持在对话中直接运行本地 Shell 命令并将命令、退出码与截断输出作为上下文片段注入模型历史（不消耗一轮 LLM 调用）。
   - 验收标准：新增 `thread/shellCommand`（及 WS/Composer `!cmd` 入口），在当前会话工作目录执行命令、实时流式回显输出，并将结构化命令结果写入会话历史供后续轮次引用。
 
+- [ ] [HARNESS-COMMAND-SESSIONS-WORLD-STATE] [P2] Harness 缺少将活跃后台命令会话发布到增量世界状态（`command_sessions_world_state`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/world_state.rs:178`（`Feature::CommandSessionsWorldState`）。
+  - MiniCode 现状：后端无 `command_sessions_world_state` 机制，模型无法在每轮增量世界状态中自动感知当前存活的后台命令/PTY 会话列表及状态，容易重复拉起或遗忘后台进程。
+  - 验收标准：在世界状态增量快照中发布当前会话关联的存活后台命令会话（ID、命令摘要、运行状态与最近输出时间），在进程启动/退出时按 delta 更新并控制上下文 token 开销。
+
+- [ ] [HARNESS-SKILL-CATALOG-DELTAS] [P3] Harness 缺少会话内技能目录增量同步（`skill_catalog_deltas`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/mod.rs:4406`（`Feature::SkillCatalogDeltas`）。
+  - MiniCode 现状：会话进行中新增或编辑技能文件后，缺少在累计上下文预算内以增量 delta 方式向模型通报技能目录变更的机制。
+  - 验收标准：实现技能目录变更检测与预算受限的增量 delta 注入，使会话运行中新增/修改的技能无需重启会话即可被模型感知。
+
 ## 三、Codex 桌面端交互差距（1 条）
 
 - [ ] [FE-ASSISTANT-READ-ALOUD] [P3] 助手消息缺少 Read Aloud 朗读能力
@@ -76,7 +101,7 @@
   - MiniCode 现状：前端已有语音听写与实时语音，但助手消息操作栏无 Read Aloud 朗读按钮与播放／停止状态管理。
   - 验收标准：在助手消息操作栏提供朗读入口，支持播放、停止与切换消息时自动停止前一条朗读，清理 Markdown 标记后朗读纯文本。
 
-## 四、VS Code / Cursor 1:1 编辑器与工作台差距（15 条）
+## 四、VS Code / Cursor 1:1 编辑器与工作台差距（17 条）
 
 - [ ] [FE-EDITOR-SPLIT-GROUPS] [P1] 编辑器不支持 Split Editor（向右／向下拆分多编辑组与跨组拖放标签）
   - 参考：VS Code / Cursor 编辑器支持多 Editor Group（`Cmd+\` 向右拆分、向右/向下拆分菜单、跨组拖拽标签、各组独立激活文件与焦点边框）。
@@ -142,6 +167,16 @@
   - 参考：VS Code / Cursor 源代码管理面板提供完整的 Stash 管理与「修改上次提交（Amend）」操作。
   - MiniCode 现状：`backend/` 仅在内部权限检查与 worktree 交接逻辑中提及 `git stash`，无面向用户的 Git Stash API/UI；`frontend/src.v2/panels/GitPanel.tsx` 与 `GitDelivery.tsx` 亦无 Stash 管理与 Commit `--amend` 入口。
   - 验收标准：新增安全的 Git Stash（list/push/pop/apply/drop）与 Commit Amend 前后端支持，并正确处理未提交冲突与只读/隔离 worktree 边界。
+
+- [ ] [FE-EDITOR-DETECT-INDENTATION-AND-LINKED-EDITING] [P2] 编辑器硬编码禁用自动检测文件缩进（`detectIndentation: false`）且未启用 HTML/JSX 联动标签编辑
+  - 参考：VS Code / Cursor 默认开启 `editor.detectIndentation`（按文件真实缩进自动适配空格/Tab 宽度，避免整文件缩进污染 Diff）及 `editor.linkedEditing`（修改 HTML/XML/JSX 开始标签时自动同步闭合标签）。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx:1977` 硬编码 `detectIndentation: false`，打开与全局 `tabSize`/`insertSpaces` 不同的文件会强制覆盖缩进设置；且未启用 `linkedEditing`。
+  - 验收标准：默认开启或提供可配置的 `detectIndentation`（与状态栏缩进显示同步），并在编辑器偏好与 Monaco 选项中支持 `linkedEditing`。
+
+- [ ] [FE-QUICK-OPEN-VSCODE-PREFIXES] [P2] 快速打开（`Cmd+P`）不支持 VS Code 前缀路由（`>` 命令、`@` 文件符号、`#` 项目符号、`:行号` 跳转）
+  - 参考：VS Code / Cursor 的 `Cmd+P` Quick Open 支持输入 `>` 切命令面板、`@` 跳当前文件符号、`#` 搜工作区符号、`:42` 跳当前文件第 42 行以及 `file.ts:42` 打开文件并定位行号。
+  - MiniCode 现状：`frontend/src.v2/overlays/QuickOpen.tsx:58-150` 仅将输入作为纯文件名搜索，不支持 `>` / `@` / `#` / `:` 前缀路由与 `path:line` 跳转。
+  - 验收标准：在 `QuickOpen.tsx` 中支持 `>`（命令面板）、`@`（当前文件大纲符号）、`#`（项目符号）、`:line[:col]`（当前文件跳行）及 `query:line`（打开匹配文件并跳转到指定行）。
 
 - [ ] [FE-EDITOR-BREADCRUMBS-SYMBOLS] [P3] 编辑器面包屑缺少当前光标所在的 AST 符号层级与下拉跳转
   - 参考：VS Code / Cursor 面包屑在文件名右侧追加当前光标所在符号链（如 `EditorPanel > mountTextSurface > syncSelection`），点击可展开同级符号树并跳转。
