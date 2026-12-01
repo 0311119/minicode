@@ -71,6 +71,12 @@
   - 修复 `40689d84`：复用 `WorkspaceFileWatcher` 与 `get_global_fuzzy_search` 在 `backend/app_server/service.py` 补齐文件监听生命周期清理及多根增量模糊文件搜索与 session 通知协议。2 个 pytest 文件 29 passed，端到端 `JsonRpcSession` 监听/改写/取消与搜索会话脚本通过。
 - [x] [FE-GIT-STASH-AND-AMEND] [P2] Git 交付区修订上次提交（`--amend`）与 Stash 贮藏管理。
   - 修复 `d5716568`：在 `backend/workspace/delivery.py` 与 `executor_delivery.py` 增加 `amend` 与 `stash_push/apply/pop/drop`（含 `validate_stash_ref` 参数校验与 `stashes` 列表），并在 `GitDelivery.tsx` 与 i18n 中提供修订复选与 Stash 面板及危险确认。真实临时 Git 仓库脚本通过，2 个 Git 相关 pytest 文件 18 passed（1 跳过），`tsc --noEmit`、`check:ui-debt` 与 3 个 Vitest 文件 33/33 passed（远端执行器分支未接真实远端虚拟机运行）。
+- [x] [FE-TERMINAL-SEARCH-AND-LINKS] [P2] 集成终端缓冲区搜索、可点击链接与选中自动复制。
+  - 修复 `60b6ae79`：基于 `@xterm/xterm` 原生 `buffer.active`、`registerLinkProvider` 与 `onSelectionChange` 实现 `Mod+F` 搜索条、HTTP/HTTPS 与工作区 `file:line[:col]` 链接跳转以及 `terminalCopyOnSelect` 偏好控制（未引入新 npm 依赖；WebGL/Unicode11 插件未接入）。`tsc --noEmit`、`check:ui-debt` 与 4 个 Vitest 文件 93/93 passed。
+- [ ] [FE-EDITOR-COMPARE-WITH-AND-RULERS] [P2] 参考标尺列（`rulers`）与列选择模式（`columnSelection`）配置与菜单入口（保留对比工作流边界）。
+  - 修复 `6209c586`：在 `workbench-preferences.ts`、`EditorPreferencesSettings.tsx`、`EditorPanel.tsx` 与 `EditorActions.tsx` 接入 `rulers` 与 `columnSelection` 配置及菜单切换；`tsc --noEmit`、`check:ui-debt` 与 4 个 Vitest 文件 225/225 passed。编辑器内对比已保存/剪贴板工作流未实施，保留未勾全。
+- [x] [FE-FILE-TREE-OPEN-EDITORS-SECTION] [P2] 文件树「已打开的编辑器」折叠分区、工具栏「全部折叠 / 定位当前文件」与右键「复制相对路径」。
+  - 修复 `6eaa15dd`：直接复用 `editorTabs` 与共享目录展开链在 `FileTree.tsx` 和 `FileTreeContextMenu.tsx` 接入上述能力（菜单禁用项用 `aria-disabled` 保持键盘导航可达性；文件拖拽与剪切粘贴仍保留在原条目待补）。`tsc --noEmit`、`check:ui-debt` 与 7 个 Vitest 文件 89/89 passed。
 
 ## 第 78 项：Read Aloud 的来源校正
 
