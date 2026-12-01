@@ -58,7 +58,7 @@ it("persists keyboard-selected theme and Source numeric sizes without modifying 
   expect(document.documentElement.style.getPropertyValue("--code-text-scale")).toBe(String(18 / 12));
   expect(localStorage.getItem(LS.codeTextScale)).toBe(String(18 / 12));
   expect(screen.getByRole("button", { name: /^浅色界面字体样式/ })).toHaveProperty("disabled", true);
-  expect(screen.queryByLabelText("字体连字")).toBeNull();
+  expect(screen.getByRole("switch", { name: "字体连字" }).getAttribute("aria-checked")).toBe("false");
   expect(screen.queryByRole("radiogroup", { name: "界面字号" })).toBeNull();
   expect(screen.queryByRole("radiogroup", { name: "代码字体大小" })).toBeNull();
   fireEvent.click(within(screen.getByRole("radiogroup", { name: "减少动态效果" })).getByRole("radio", { name: "开启" }));

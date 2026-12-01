@@ -65,16 +65,16 @@ async def wait_for_provider_event(
         )
         if cancel_task is not None and cancel_task in done_tasks:
             raise asyncio.CancelledError
+        if event_task in done_tasks:
+            try:
+                return event_task.result()
+            except StopAsyncIteration:
+                raise
+            except Exception as exc:
+                raise ProviderStreamFailure(exc) from exc
         if steer_task is not None and steer_task in done_tasks:
             raise ProviderSteerWake
-        if event_task not in done_tasks:
-            raise asyncio.TimeoutError
-        try:
-            return event_task.result()
-        except StopAsyncIteration:
-            raise
-        except Exception as exc:
-            raise ProviderStreamFailure(exc) from exc
+        raise asyncio.TimeoutError
     finally:
         # Task.cancel() can interrupt asyncio.wait itself. The read belongs to
         # this waiter on every exit, including cancellation by the host task.
