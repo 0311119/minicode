@@ -46,6 +46,10 @@ class _LanguageClient:
     async def _send_notification(self, method, params):
         pass
 
+    @staticmethod
+    def _path_to_uri(path):
+        return Path(path).as_uri()
+
     async def _sync_file(self, path, content, language):
         self.files[path] = content
         self._opened_files[path] = (1, content)
@@ -972,3 +976,41 @@ async def test_real_pyright_dependency_external_change_and_reopen_refreshes_hove
             assert not editor_language_servers.clients
         finally:
             await editor_language_servers.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["codeAction", "rename"])
+async def test_workspace_edit_response_maps_server_versions_to_the_captured_model_snapshot(tmp_path, language_servers, monkeypatch, method):
+    servers = language_servers
+    documents = [document(tmp_path / "a.py", "model-a", version=7), document(tmp_path / "b.py", "model-b", version=13)]
+    await query(servers, tmp_path, documents, 1)
+    native = _LanguageClient.instances[0]
+    native.capabilities["codeActionProvider"] = True
+    native.capabilities["renameProvider"] = True
+    native._opened_files[documents[0]["path"]] = (42, documents[0]["content"])
+    native._opened_files[documents[1]["path"]] = (91, documents[1]["content"])
+
+    async def already_synced(path, content, language):
+        return False
+
+    edit = {"documentChanges": [
+        {"textDocument": {"uri": Path(documents[0]["path"]).as_uri(), "version": 42}, "edits": []},
+        {"textDocument": {"uri": Path(documents[1]["path"]).as_uri(), "version": 91}, "edits": []},
+    ]}
+    expected = edit if method == "rename" else [{"title": "Fix both", "edit": edit}]
+
+    async def action(request_method, params):
+        assert request_method == f"textDocument/{method}"
+        return expected
+
+    monkeypatch.setattr(native, "_sync_file", already_synced)
+    monkeypatch.setattr(native, "_send_request", action)
+    result = await servers.request(tmp_path, "python", method, documents,
+        {"textDocument": {"uri": Path(documents[0]["path"]).as_uri()}, "range": {}, "context": {}},
+        window_instance_id="window-one", client_id="renderer-one", snapshot_revision=2)
+    assert result["result"] is expected
+    assert result["document_versions"] == [
+        {"uri": Path(documents[0]["path"]).as_uri(), "document_id": "model-a", "lsp_version": 42, "model_version": 7},
+        {"uri": Path(documents[1]["path"]).as_uri(), "document_id": "model-b", "lsp_version": 91, "model_version": 13},
+    ]
+    await servers.shutdown()

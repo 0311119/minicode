@@ -180,7 +180,11 @@ export function trackWorkspaceEditModel(monaco: EditModelHost, workspaceRoot: st
 /** Monaco's bulk edit service rejects a target without a model. A closed
  * workspace document is loaded into a tracked buffer first, so a language
  * service rename lands in a visible, saveable tab instead of a bad edit. */
-export async function ensureWorkspaceEditModels(monaco: EditModelHost, workspaceRoot: string, resources: Monaco.Uri[]): Promise<void> {
+export async function ensureWorkspaceEditModels(monaco: EditModelHost, workspaceRoot: string, resources: Monaco.Uri[], options: {
+  isCurrent?: () => boolean;
+  onDidLoadModel?: (model: Monaco.editor.ITextModel) => void;
+} = {}): Promise<void> {
+  if (options.isCurrent?.() === false) return;
   const missing = new Map<string, Monaco.Uri>();
   for (const resource of resources) {
     if (resource.scheme !== "file" || monaco.editor.getModel(resource) || !workspacePathWithin(resource.fsPath, workspaceRoot)) continue;
@@ -189,8 +193,9 @@ export async function ensureWorkspaceEditModels(monaco: EditModelHost, workspace
   await Promise.all([...missing.values()].map(async (resource) => {
     const path = normalizeEditorPath(resource.fsPath, workspaceRoot);
     const file = await readWorkspaceFile(path, workspaceRoot);
-    if (monaco.editor.getModel(resource)) return;
-    trackWorkspaceEditModel(monaco, workspaceRoot, { path, resource, before: file.content, contentHash: file.content_hash, sizeBytes: file.size_bytes ?? file.size });
+    if (options.isCurrent?.() === false || monaco.editor.getModel(resource)) return;
+    const model = trackWorkspaceEditModel(monaco, workspaceRoot, { path, resource, before: file.content, contentHash: file.content_hash, sizeBytes: file.size_bytes ?? file.size });
+    options.onDidLoadModel?.(model);
   }));
 }
 

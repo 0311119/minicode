@@ -455,7 +455,17 @@ class EditorLanguageServers:
             else:
                 result = await self._await_document_operation(key, documents, snapshot_revision, lambda: client._send_request(f"textDocument/{method}", params))
             self._check_snapshot(key, documents, snapshot_revision)
-            return {"result": result, "capabilities": client.capabilities, "snapshot_revision": snapshot_revision}
+            response = {"result": result, "capabilities": client.capabilities, "snapshot_revision": snapshot_revision}
+            if method in {"codeAction", "rename"}:
+                # didChange/refresh versions belong to the LSP connection, not
+                # Monaco. Keep the exact current mapping while this request's
+                # snapshot is still protected by the language-client lock.
+                response["document_versions"] = [
+                    {"uri": client._path_to_uri(document["path"]), "document_id": document["document_id"],
+                     "lsp_version": client._opened_files[document["path"]][0], "model_version": document["model_version"]}
+                    for document in documents if document["path"] in client._opened_files
+                ]
+            return response
 
     async def _stop_context(self, key):
         client = self.clients.get(key)

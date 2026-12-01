@@ -26,6 +26,9 @@ type LspResourceOperation = { kind?: string };
 type LspWorkspaceEdit = { changes?: Record<string, TextEdit[]>; documentChanges?: Array<LspTextDocumentEdit | LspResourceOperation> };
 type WorkspaceEditPlanEntry = { uri: string; edits: TextEdit[]; lspVersion?: number | null };
 type LspCodeAction = { title?: string; kind?: string; diagnostics?: Diagnostic[]; isPreferred?: boolean; disabled?: { reason?: string } | string; edit?: LspWorkspaceEdit; command?: unknown };
+type LanguageDocumentVersion = { uri: string; document_id: string; lsp_version: number; model_version: number };
+const workspaceEditDocumentVersions = new WeakMap<object, Map<string, LanguageDocumentVersion>>();
+type TargetModelSnapshot = { model: Monaco.editor.ITextModel; version: number };
 type LspDocumentHighlight = { range: Range; kind?: number };
 type LspInlayHintLabelPart = { value: string; tooltip?: string | { value: string } };
 type LspInlayHint = { position: Position; label: string | LspInlayHintLabelPart[]; kind?: number; textEdits?: TextEdit[]; tooltip?: string | { value: string }; paddingLeft?: boolean; paddingRight?: boolean };
@@ -216,10 +219,21 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
       if (response.status === 409 && JSON.parse(body).detail?.code === "editor.document_stale") throw new CancellationError();
       throw new Error(errorMessageFromResponseText(body, response.statusText));
     }
-    const payload = (await response.json()) as { result: T; disabled?: boolean; disabled_reason?: string };
+    const payload = (await response.json()) as { result: T; disabled?: boolean; disabled_reason?: string; document_versions?: LanguageDocumentVersion[] };
     if (controller.signal.aborted || owner.released || !workspacePathsEqual(root, useAppStore.getState().workingDirectory)
       || requestOwner?.session_id !== workspaceRequestOwner()?.session_id || requestOwner?.conversation_id !== workspaceRequestOwner()?.conversation_id
       || records.some((record, index) => record.closed || record.model.getVersionId() !== snapshot[index].model_version)) throw new CancellationError();
+    if (["codeAction", "rename"].includes(method) && payload.result !== null && typeof payload.result === "object") {
+      const versions = new Map<string, LanguageDocumentVersion>();
+      for (const version of payload.document_versions ?? []) {
+        const index = snapshot.findIndex(doc => doc.document_id === version.document_id && doc.model_version === version.model_version);
+        if (index >= 0 && Number.isInteger(version.lsp_version)
+          && monaco.Uri.parse(version.uri).toString() === documents[index].uri.toString()) {
+          versions.set(documents[index].uri.toString(), version);
+        }
+      }
+      workspaceEditDocumentVersions.set(payload.result, versions);
+    }
     if (payload.disabled === true && ["documentSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
       const error = new EditorLanguageDisabledError(payload.disabled_reason ?? "language_disabled", primaryLanguage, root);
       if (reportDisabled) throw error;
@@ -285,75 +299,73 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     [monaco.MarkerSeverity.Error, monaco.MarkerSeverity.Warning, monaco.MarkerSeverity.Info, monaco.MarkerSeverity.Hint][(severity ?? 1) - 1]
     ?? monaco.MarkerSeverity.Info
   );
-  const extractWorkspaceEditPlan = (
-    edit?: LspWorkspaceEdit,
-  ): { entries: WorkspaceEditPlanEntry[]; hasUnsupportedResourceOps: boolean } => {
-    if (!edit) return { entries: [], hasUnsupportedResourceOps: false };
-    const fromChanges: WorkspaceEditPlanEntry[] = Object.entries(edit.changes ?? {})
-      .filter(([, textEdits]) => Array.isArray(textEdits))
-      .map(([uri, textEdits]) => ({ uri, edits: textEdits }));
-    let hasUnsupportedResourceOps = false;
-    const fromDocChanges: WorkspaceEditPlanEntry[] = [];
-    for (const doc of edit.documentChanges ?? []) {
-      if (
-        doc
-        && "textDocument" in doc
-        && typeof doc.textDocument?.uri === "string"
-        && doc.textDocument.uri.length > 0
-        && Array.isArray(doc.edits)
-      ) {
-        fromDocChanges.push({
-          uri: doc.textDocument.uri,
-          edits: doc.edits,
-          lspVersion: doc.textDocument.version,
-        });
-      } else if (doc != null) {
-        hasUnsupportedResourceOps = true;
+  const extractWorkspaceEditPlan = (edit?: LspWorkspaceEdit): WorkspaceEditPlanEntry[] | null => {
+    if (!edit) return [];
+    // LSP gives documentChanges precedence. Unsupported members invalidate the
+    // entire operation: applying only its text part can leave a broken fix.
+    if (edit.documentChanges !== undefined) {
+      if (!Array.isArray(edit.documentChanges)) return null;
+      const entries: WorkspaceEditPlanEntry[] = [];
+      for (const doc of edit.documentChanges) {
+        if (!doc || "kind" in doc || !("textDocument" in doc)
+          || typeof doc.textDocument?.uri !== "string" || !doc.textDocument.uri
+          || !Array.isArray(doc.edits)) return null;
+        entries.push({ uri: doc.textDocument.uri, edits: doc.edits, lspVersion: doc.textDocument.version });
       }
+      return entries;
     }
-    return { entries: [...fromChanges, ...fromDocChanges], hasUnsupportedResourceOps };
+    const entries = Object.entries(edit.changes ?? {});
+    return entries.every(([, edits]) => Array.isArray(edits))
+      ? entries.map(([uri, edits]) => ({ uri, edits })) : null;
   };
-  const collectTargetModelSnapshots = (
-    plans: ReadonlyArray<ReadonlyArray<WorkspaceEditPlanEntry>>,
-  ): { uris: Monaco.Uri[]; initialTargetVersions: Map<string, number> } => {
-    const uriMap = new Map<string, Monaco.Uri>();
-    const initialTargetVersions = new Map<string, number>();
-    for (const entries of plans) {
-      for (const entry of entries) {
-        const parsed = monaco.Uri.parse(entry.uri);
-        const key = parsed.toString();
-        uriMap.set(key, parsed);
-        const existing = monaco.editor.getModel(parsed);
-        if (existing && !existing.isDisposed()) {
-          initialTargetVersions.set(key, existing.getVersionId());
-        }
+  const captureWorkspaceEditContext = (model: Monaco.editor.ITextModel, token: Monaco.CancellationToken) => {
+    const root = useAppStore.getState().workingDirectory;
+    const owner = workspaceRequestOwner();
+    const snapshots = new Map<string, TargetModelSnapshot>(monaco.editor.getModels().map(target =>
+      [target.uri.toString(), { model: target, version: target.getVersionId() }]));
+    const isCurrent = () => !token.isCancellationRequested && !model.isDisposed()
+      && snapshots.get(model.uri.toString())?.version === model.getVersionId()
+      && workspacePathsEqual(root, useAppStore.getState().workingDirectory)
+      && owner?.session_id === workspaceRequestOwner()?.session_id
+      && owner?.conversation_id === workspaceRequestOwner()?.conversation_id;
+    const onDidLoadModel = (target: Monaco.editor.ITextModel) => {
+      const key = target.uri.toString();
+      // Only the loader may establish a snapshot for a previously closed
+      // document. A model concurrently opened by the user is not our target.
+      if (!snapshots.has(key)) snapshots.set(key, { model: target, version: target.getVersionId() });
+    };
+    return { root, snapshots, isCurrent, onDidLoadModel };
+  };
+  const workspaceEditTargets = (
+    entries: readonly WorkspaceEditPlanEntry[], root: string,
+    snapshots: ReadonlyMap<string, TargetModelSnapshot>, versions?: ReadonlyMap<string, LanguageDocumentVersion>,
+  ): Monaco.Uri[] | null => {
+    const resources = new Map<string, Monaco.Uri>();
+    for (const entry of entries) {
+      const uri = monaco.Uri.parse(entry.uri), key = uri.toString();
+      if (uri.scheme !== "file" || !workspacePathWithin(uri.fsPath, root)) return null;
+      if (entry.lspVersion != null) {
+        const binding = versions?.get(key);
+        // An LSP connection can increment its own versions while refreshing a
+        // dependency. Its number must map to this exact Monaco snapshot.
+        if (!Number.isInteger(entry.lspVersion) || binding?.lsp_version !== entry.lspVersion
+          || binding.model_version !== snapshots.get(key)?.version) return null;
       }
+      resources.set(key, uri);
     }
-    return { uris: [...uriMap.values()], initialTargetVersions };
+    return [...resources.values()];
   };
   const materializeWorkspaceTextEdits = (
-    entries: readonly WorkspaceEditPlanEntry[],
-    sourceModelUri: string,
-    sourceModelVersion: number,
-    initialTargetVersions: ReadonlyMap<string, number>,
+    entries: readonly WorkspaceEditPlanEntry[], snapshots: ReadonlyMap<string, TargetModelSnapshot>,
   ): Monaco.languages.IWorkspaceTextEdit[] | null => {
     const edits: Monaco.languages.IWorkspaceTextEdit[] = [];
     for (const entry of entries) {
-      const resource = monaco.Uri.parse(entry.uri);
-      const key = resource.toString();
-      const targetModel = monaco.editor.getModel(resource);
-      if (!targetModel || targetModel.isDisposed()) return null;
-      const targetVersion = targetModel.getVersionId();
-      if (key === sourceModelUri && targetVersion !== sourceModelVersion) return null;
-      const priorVersion = initialTargetVersions.get(key);
-      if (priorVersion !== undefined && targetVersion !== priorVersion) return null;
-      for (const edit of entry.edits) {
-        edits.push({
-          resource,
-          textEdit: { range: fromLspRange(edit.range), text: edit.newText },
-          versionId: targetVersion,
-        });
-      }
+      const resource = monaco.Uri.parse(entry.uri), key = resource.toString();
+      const target = monaco.editor.getModel(resource), snapshot = snapshots.get(key);
+      if (!target || target.isDisposed() || !snapshot
+        || target !== snapshot.model || target.getVersionId() !== snapshot.version) return null;
+      for (const edit of entry.edits) edits.push({ resource,
+        textEdit: { range: fromLspRange(edit.range), text: edit.newText }, versionId: target.getVersionId() });
     }
     return edits.length > 0 ? edits : null;
   };
@@ -408,7 +420,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       }),
       monaco.languages.registerCodeActionProvider(language, {
         async provideCodeActions(model, range, context, token) {
-          const sourceModelVersion = model.getVersionId();
+          const workspace = captureWorkspaceEditContext(model, token);
           const diagnostics = context.markers.map((marker) => ({
             range: toLspRange(marker),
             message: marker.message,
@@ -431,56 +443,34 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
               trigger_kind: context.trigger,
             },
           );
-          if (
-            token.isCancellationRequested
-            || model.isDisposed()
-            || model.getVersionId() !== sourceModelVersion
-            || !Array.isArray(result)
-            || result.length === 0
-          ) {
+          if (!workspace.isCurrent() || !Array.isArray(result) || result.length === 0) {
             return { actions: [], dispose() {} };
           }
-          const actionable = result
-            .filter(
-              (item): item is LspCodeAction & { title: string; edit: LspWorkspaceEdit } => Boolean(
-                item
-                && typeof item.title === "string"
-                && item.title.length > 0
-                && item.edit
-                && !item.command,
-              ),
-            )
-            .map((item) => ({ item, plan: extractWorkspaceEditPlan(item.edit) }))
-            .filter(({ plan }) => !plan.hasUnsupportedResourceOps && plan.entries.length > 0);
-          if (actionable.length === 0) return { actions: [], dispose() {} };
-          const { uris, initialTargetVersions } = collectTargetModelSnapshots(actionable.map(({ plan }) => plan.entries));
-          if (uris.length > 0) {
-            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-            await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, uris);
-            if (
-              token.isCancellationRequested
-              || model.isDisposed()
-              || model.getVersionId() !== sourceModelVersion
-            ) {
-              return { actions: [], dispose() {} };
-            }
-          }
-          const sourceUri = model.uri.toString();
+          const versions = workspaceEditDocumentVersions.get(result);
+          const plans = result.flatMap(item => {
+            if (!item || typeof item.title !== "string" || !item.title || !item.edit || item.command != null) return [];
+            const entries = extractWorkspaceEditPlan(item.edit);
+            if (!entries?.length) return [];
+            const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots, versions);
+            return uris ? [{ item, entries, uris }] : [];
+          });
+          if (!plans.length) return { actions: [], dispose() {} };
+          const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
+          if (!workspace.isCurrent()) return { actions: [], dispose() {} };
+          await ensureWorkspaceEditModels(monaco, workspace.root, plans.flatMap(plan => plan.uris), workspace);
+          if (!workspace.isCurrent()) return { actions: [], dispose() {} };
           const actions: Monaco.languages.CodeAction[] = [];
-          for (const { item, plan } of actionable) {
-            const edits = materializeWorkspaceTextEdits(plan.entries, sourceUri, sourceModelVersion, initialTargetVersions);
+          for (const { item, entries } of plans) {
+            const edits = materializeWorkspaceTextEdits(entries, workspace.snapshots);
             if (!edits) continue;
             actions.push({
-              title: item.title,
+              title: item.title!,
               kind: item.kind,
               isPreferred: item.isPreferred,
               disabled: typeof item.disabled === "string" ? item.disabled : item.disabled?.reason,
               diagnostics: item.diagnostics?.map((diag) => ({
-                ...fromLspRange(diag.range),
-                message: diag.message,
-                severity: fromLspSeverity(diag.severity),
-                source: diag.source,
-                code: diag.code?.toString(),
+                ...fromLspRange(diag.range), message: diag.message, severity: fromLspSeverity(diag.severity),
+                source: diag.source, code: diag.code?.toString(),
               })),
               edit: { edits },
             });
@@ -540,29 +530,20 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       monaco.languages.registerReferenceProvider(language, { async provideReferences(model, position, _context, token) { return asLocations(await request<Location[] | null>(model, "references", token, position)); } }),
       monaco.languages.registerRenameProvider(language, {
         async provideRenameEdits(model, position, newName, token) {
-          const sourceModelVersion = model.getVersionId();
+          const workspace = captureWorkspaceEditContext(model, token);
           const result = await request<LspWorkspaceEdit | null>(model, "rename", token, position, { new_name: newName });
-          const plan = extractWorkspaceEditPlan(result ?? undefined);
-          if (
-            token.isCancellationRequested
-            || model.isDisposed()
-            || model.getVersionId() !== sourceModelVersion
-            || plan.hasUnsupportedResourceOps
-            || plan.entries.length === 0
-          ) {
-            return { edits: [] };
-          }
-          const { uris, initialTargetVersions } = collectTargetModelSnapshots([plan.entries]);
-          // A rename may touch documents that are not open; load them into
-          // tracked buffers so the bulk edit can apply and the user sees the result.
+          const entries = extractWorkspaceEditPlan(result ?? undefined);
+          if (!workspace.isCurrent() || !entries?.length) return { edits: [] };
+          const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots,
+            result ? workspaceEditDocumentVersions.get(result) : undefined);
+          if (!uris) return { edits: [] };
+          // Closed documents become tracked buffers; open dirty documents keep
+          // their captured model identity and version throughout this await.
           const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-          await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, uris);
-          if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== sourceModelVersion) {
-            return { edits: [] };
-          }
-          return {
-            edits: materializeWorkspaceTextEdits(plan.entries, model.uri.toString(), sourceModelVersion, initialTargetVersions) ?? [],
-          };
+          if (!workspace.isCurrent()) return { edits: [] };
+          await ensureWorkspaceEditModels(monaco, workspace.root, uris, workspace);
+          if (!workspace.isCurrent()) return { edits: [] };
+          return { edits: materializeWorkspaceTextEdits(entries, workspace.snapshots) ?? [] };
         },
       }),
       monaco.languages.registerSignatureHelpProvider(language, {

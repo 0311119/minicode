@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as monaco from "monaco-editor/editor/editor.api.js";
 import { useAppStore } from "../stores";
-import { applyOffsetEdits, applyWorkspaceBufferEdits, retainsWorkspaceBufferEditModel } from "./applyWorkspaceBufferEdits";
+import { applyOffsetEdits, applyWorkspaceBufferEdits, ensureWorkspaceEditModels, retainsWorkspaceBufferEditModel } from "./applyWorkspaceBufferEdits";
 import { editorModelUri } from "./monacoLanguageServices";
 import { selectedReplacementFiles, splitSearchGlobs } from "../protocol/workspace-search";
 
@@ -10,9 +10,29 @@ vi.hoisted(() => Object.defineProperty(window, "matchMedia", { configurable: tru
 const root = "/search-workspace";
 beforeEach(() => useAppStore.setState({ workingDirectory: root, appMode: "cowork", editorTabs: [], activeTabPath: null, activeEditorPath: null,
   editorOpenRequests: [], panelSlots: [{ id: "chat", kind: "chat", focused: true }], workspaceSearchOpen: false }));
-afterEach(() => { for (const model of monaco.editor.getModels()) model.dispose(); });
+afterEach(() => { for (const model of monaco.editor.getModels()) model.dispose(); vi.unstubAllGlobals(); });
 
 describe("project replacements in real editor buffers", () => {
+  it("keeps default closed-file loading and dirty-buffer adoption working", async () => {
+    const uri = monaco.Uri.parse(editorModelUri("closed.json", root));
+    const fetch = vi.fn(async () => new Response(JSON.stringify({ content: "value = 1", content_hash: "disk-hash" }), { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    await ensureWorkspaceEditModels(monaco, root, [uri, uri]);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const model = monaco.editor.getModel(uri)!;
+    model.applyEdits([{ range: new monaco.Range(1, 1, 1, 6), text: "fixed" }]);
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ path: "closed.json", content: "fixed = 1", original: "value = 1", contentHash: "disk-hash" });
+  });
+
+  it("neither reads nor creates buffers when the workspace-edit context is already stale", async () => {
+    const uri = monaco.Uri.parse(editorModelUri("closed.json", root));
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    await ensureWorkspaceEditModels(monaco, root, [uri], { isCurrent: () => false });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(monaco.editor.getModel(uri)).toBeNull();
+  });
+
   it("applies unopened TS, JSON and Python changes as one native Undo group without writing files", async () => {
     useAppStore.getState().openWorkspaceSearch();
     expect(useAppStore.getState().appMode).toBe("code");
