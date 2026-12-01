@@ -6,11 +6,16 @@
 - Codex 桌面端参考：`.tmp/codex-desktop-reference/readable/`
 - 编辑器参考：VS Code / Cursor 开源编辑器标准交互
 
-已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重。同时核实 MiniCode **已具备**防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`thread_section` 等能力，不重复提单。
+已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`review/start` 代码审阅、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
 
-本批共登记 **8 条已核实的真实差距**（1 条 P1、6 条 P2、1 条 P3），全部基于真实源码调用链核对：
+本清单共登记 **27 条已核实的真实差距**（6 条 P1、16 条 P2、5 条 P3），全部基于真实源码调用链核对：
 
-## 一、Codex Core（`codex-rs`）后端差距（3 条）
+## 一、Codex Core 与 App-Server 后端差距（8 条）
+
+- [ ] [BE-NETWORK-PROXY-CREDENTIAL-MASKING] [P1] 沙箱网络代理缺少凭据掩码与出站注入（Credential Broker）
+  - Codex 参考：`.tmp/codex-src/codex-rs/network-proxy/src/credential_broker.rs:48-65`（`CredentialBroker`、`CredentialMaskingFailureMode::Warn/Deny/Error`）与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::CredentialMasking`）。
+  - MiniCode 现状：`backend/sandbox/policy.py` 与 `backend/environments/process.py` 仅配置基础 `network_proxy` 策略，无环境变量凭据占位替换（dummy env）与代理层按允许域名注入真实凭据的机制。
+  - 验收标准：支持在启用 `network_proxy` 时将敏感凭据环境变量替换为受控占位符并在代理出站命中允许域名时动态注入；未掩码残留按 `warn`/`deny`/`error` 策略处理且不泄漏至模型上下文或子进程日志。
 
 - [ ] [BE-APPLY-PATCH-STREAMING-PROGRESS] [P2] `apply_patch` 缺少流式增量解析与 `PatchApplyUpdated` 实时进度事件
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/tools/handlers/apply_patch.rs:79-135`（`ApplyPatchArgumentDiffConsumer`、`StreamingPatchParser::push_delta`、500ms 节流发送 `EventMsg::PatchApplyUpdated`）。
@@ -27,19 +32,76 @@
   - MiniCode 现状：`backend/ws/handlers/conversation.py:5127`（`handle_context_fork`）仅支持分叉新建会话，缺少在当前会话原地回滚 `numTurns` 轮次并同步回退上下文账本、消息历史与 UI 视图的协议。
   - 验收标准：新增 `conversation.rollback`（或对齐 `thread/rollback`）协议与前端入口，支持原地回滚指定轮次，正确清理对应历史、token 账本、审批/队列状态并持久化快照；运行中回合拒绝或先安全中断。
 
-## 二、Codex 桌面端交互差距（1 条）
+- [ ] [BE-THREAD-BACKGROUND-TERMINALS-CLEAN] [P2] 缺少按会话一键清理后台终端进程的协议与入口（`thread/backgroundTerminals/clean`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/handlers.rs:66-68`（`clean_background_terminals`）及 `.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`sendRequest("thread/backgroundTerminals/clean", { threadId })`）。
+  - MiniCode 现状：`backend/app_server/service.py` 与 `backend/ws/` 无 `thread/backgroundTerminals/clean` 接口，前端会话栏/终端区也缺少一键清理当前会话残留后台执行进程的入口。
+  - 验收标准：在 `app_server` 与 WS 协议中实现 `thread/backgroundTerminals/clean`，安全终止并回收该会话关联的全部后台终端进程，前端状态同步更新且不影响其他会话进程。
+
+- [ ] [BE-APP-SERVER-FS-WATCH] [P2] App-Server 缺少 `fs/watch` / `fs/unwatch` 文件系统监听协议
+  - Codex 参考：`.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`fs/watch`、`fs/unwatch`）与 `.tmp/codex-src/codex-rs/file-watcher`。
+  - MiniCode 现状：`backend/app_server/service.py` 的 `AppServerService.bind()` 仅注册了 `fs/readFile`、`fs/writeFile`、`fs/getMetadata`、`fs/readDirectory`、`fs/createDirectory`、`fs/remove`，未实现文件监听与变更推送。
+  - 验收标准：在 `AppServerService` 实现 `fs/watch` 与 `fs/unwatch`（支持防抖、路径校验与会话断连自动清理 watcher），文件变更时按协议推送通知。
+
+- [ ] [BE-THREAD-SEARCH-OCCURRENCES] [P3] 缺少会话内匹配项全量检索接口（`thread/searchOccurrences`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/app-server/src/request_processors/thread_processor.rs:956, 3456`（`thread_search_occurrences`）。
+  - MiniCode 现状：`backend/app_server/service.py` 未实现 `thread/searchOccurrences`，外部客户端或长会话分页场景无法在未全量拉取时定位全部匹配项。
+  - 验收标准：实现 `thread/searchOccurrences`，支持按关键字检索会话内全部匹配 turn/item 定位与上下文片段，并兼容分页与大小写选项。
+
+- [ ] [BE-GUARDIAN-DENIAL-RECONSIDERATION] [P3] Guardian 自动审批拒绝前缺少单次重采样复审机制
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/guardian/review_session.rs:608-614`（`Feature::GuardianDenialReconsideration`、`DenialResample`）。
+  - MiniCode 现状：Guardian 拒绝后仅支持用户事后手动批准（`approveGuardianDeniedAction`），缺少对误拒动作的同步单次重采样复审机制。
+  - 验收标准：在配置开启 `guardian_denial_reconsideration` 时，同步 Guardian 首次判定拒绝前触发一次受预算限制的重采样复审，两次一致才最终发布拒绝结果并记录审阅轨迹。
+
+## 二、Agent Harness 核心运行时差距（3 条）
+
+- [ ] [HARNESS-COMPACT-MODEL-FALLBACK] [P2] 上下文压缩失败时缺少自动回退当前模型的重试机制
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/compact_model_fallback.rs:10-20`（`should_retry_with_current_model`：会话切换模型后若沿用旧模型压缩失败且非取消/中断错误，自动回退当前模型重试压缩）。
+  - MiniCode 现状：`backend/agent/compaction.py` 未实现压缩模型切换失败自动回退重试逻辑。
+  - 验收标准：当会话切换模型后压缩尝试失败（排除用户取消、中断与不可重试配置错误）时，自动回退到当前模型执行一次压缩重试并记录遥测与恢复事件。
+
+- [ ] [HARNESS-RETAIN-CLIENT-TOOL-OUTPUTS] [P2] 压缩上下文窗口时缺少对客户端标记工具输出的保留策略（`retain_client_tool_outputs`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/compact_retained_tool_outputs.rs:1-20`（`is_retained_tool_output`）与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::RetainClientToolOutputs`，默认开启）。
+  - MiniCode 现状：`backend/agent/compaction.py` 与 `backend/agent/context.py` 未支持标记并在压缩时按预算完整保留 `client_authored` 工具输出。
+  - 验收标准：支持标记 `client_authored` 具名工具输出，在上下文压缩时按共享历史 token 预算整段保留或整段丢弃，避免关键客户端注入上下文在压缩后丢失。
+
+- [ ] [HARNESS-USER-SHELL-COMMAND] [P2] 缺少对话内直接执行用户 Shell 命令并注入上下文的能力（`thread/shellCommand` / `!cmd`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/user_shell_command.rs:11-20`（`user_shell_command_fragment`）及 `.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js`（`thread/shellCommand`）。
+  - MiniCode 现状：`backend/app_server/service.py`、`backend/ws/` 与前端 Composer 均不支持在对话中直接运行本地 Shell 命令并将命令、退出码与截断输出作为上下文片段注入模型历史（不消耗一轮 LLM 调用）。
+  - 验收标准：新增 `thread/shellCommand`（及 WS/Composer `!cmd` 入口），在当前会话工作目录执行命令、实时流式回显输出，并将结构化命令结果写入会话历史供后续轮次引用。
+
+## 三、Codex 桌面端交互差距（1 条）
 
 - [ ] [FE-ASSISTANT-READ-ALOUD] [P3] 助手消息缺少 Read Aloud 朗读能力
   - Codex 参考：`.tmp/codex-desktop-reference/readable/739301.37a39f26d6.js:18277, 18284`（`audio.read-aloud` / `read-aloud`）。
   - MiniCode 现状：前端已有语音听写与实时语音，但助手消息操作栏无 Read Aloud 朗读按钮与播放／停止状态管理。
   - 验收标准：在助手消息操作栏提供朗读入口，支持播放、停止与切换消息时自动停止前一条朗读，清理 Markdown 标记后朗读纯文本。
 
-## 三、VS Code / Cursor 1:1 编辑器差距（4 条）
+## 四、VS Code / Cursor 1:1 编辑器与工作台差距（15 条）
 
 - [ ] [FE-EDITOR-SPLIT-GROUPS] [P1] 编辑器不支持 Split Editor（向右／向下拆分多编辑组与跨组拖放标签）
   - 参考：VS Code / Cursor 编辑器支持多 Editor Group（`Cmd+\` 向右拆分、向右/向下拆分菜单、跨组拖拽标签、各组独立激活文件与焦点边框）。
   - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx` 与 `stores/editor-slice.ts` 仅支持单一 `editorTabs` 列表与单一 `LazyMonacoEditor` 实例，无法在编辑区内并排打开和对照多个文件。
   - 验收标准：支持至少 2 组水平／垂直拆分编辑组，每组独立维护标签栏、激活文件与滚动/光标状态；支持 `Cmd+\` 与标签右键「向右拆分」，支持跨组拖拽标签，关闭组内最后一个标签时自动回收空组且不丢失脏缓冲。
+
+- [ ] [FE-EDITOR-INLINE-AI-EDIT] [P1] 编辑器缺少 Cursor 风格的 `Cmd+K` 原地行内 AI 编辑与行内 Diff 审阅
+  - 参考：Cursor / VS Code 支持在编辑器光标处（无选区可生成）或选区上按 `Cmd+K` 弹出原地悬浮输入框，流式生成行内 Diff 并原地 Accept / Reject / Follow-up。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx:1668-1670` 的 `Mod+K` 仅在 `hasActiveSelection` 时生效，且仅触发 `askAboutSelection` 跳转到 `SideChatPanel`，无法原地生成/改写代码并实时行内审阅。
+  - 验收标准：支持在 Monaco 编辑器内按 `Cmd+K`（有无选区均可）打开行内悬浮提示条，流式生成针对当前光标/选区的编辑补丁并在编辑器内原地高亮 Diff，支持一键 Accept / Reject 与重新生成；保留将选区发送到侧边对话的独立入口。
+
+- [ ] [FE-EDITOR-LSP-CODE-ACTIONS] [P1] 编辑器内缺少 LSP / TS 快速修复与重构灯泡菜单（`Cmd+.` Code Actions）
+  - 参考：VS Code / Cursor 在编辑器诊断波浪线或光标处提供灯泡图标与 `Cmd+.` Quick Fix / Refactor 菜单（自动导入、移除未使用变量、提取函数等）。
+  - MiniCode 现状：`frontend/src.v2/panels/editorLanguageClient.ts:272-331` 未注册 `registerCodeActionProvider`，`backend/tools/lsp_tools.py` 也未暴露 `codeAction`；现有 `ProblemsPanel.tsx:66` 的快速修复仅限底部 Problems 面板的 TS 诊断。
+  - 验收标准：在 `editorLanguageClient.ts` 注册 `registerCodeActionProvider`（接入 TS Worker 与后端 LSP `textDocument/codeAction`），编辑器内显示灯泡与 `Cmd+.` 快速修复/重构列表，应用后正确更新缓冲区并支持单步撤销。
+
+- [ ] [FE-TERMINAL-SEARCH-AND-LINKS] [P1] 集成终端缺少 `Cmd+F` 搜索与可点击 URL／`file:line:col` 跳转编辑器
+  - 参考：VS Code / Cursor 集成终端内置搜索栏（`Cmd+F` 高亮与上下跳转）及链接检测（点击 URL 打开、点击 `path/to/file.ts:42:10` 直接在编辑器打开并定位行列）。
+  - MiniCode 现状：`frontend/package.json` 仅安装了 `@xterm/xterm` 与 `@xterm/addon-fit`；`frontend/src.v2/panels/TerminalPanel.tsx:271, 1024-1025` 仅加载 `FitAddon`，无 `@xterm/addon-search`、`@xterm/addon-web-links` 或自定义 `registerLinkProvider`。
+  - 验收标准：集成终端支持 `Cmd+F` 搜索（大小写/正则/全词、上下匹配跳转）以及 URL 与工作区 `file:line(:col)` 链接识别，点击工作区路径直接调用 `openEditorFile` 跳转到对应文件与行列。
+
+- [ ] [FE-EDITOR-GIT-GUTTER-DECORATIONS] [P1] 编辑器行号槽缺少 VS Code 风格的实时 Git 改动色条与点击行内 Peek／撤销 Hunk
+  - 参考：VS Code / Cursor 在编辑器行号槽（gutter）实时显示新增（绿条）、修改（蓝条）、删除（红三角）标记，点击标记可原地弹出内联 Diff Peek 并支持单 Hunk 还原或暂存。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx` 未对当前打开文件的 Git 改动渲染 `linesDecorationsClassName` 行号槽装饰，也无点击行号槽原地 Peek / Revert Hunk 交互。
+  - 验收标准：在 Monaco 编辑器行号槽实时渲染当前缓冲区的 Git 增删改色条（随编辑增量更新），点击色条原地弹出内联 Diff Peek 并支持单 Hunk 还原/暂存。
 
 - [ ] [FE-FILE-TREE-INLINE-CREATE-RENAME] [P2] 文件树新建文件／文件夹与重命名使用模态弹窗，未对齐 VS Code 行内输入
   - 参考：VS Code / Cursor Explorer 在目标目录或目标行内直接渲染内联输入框（Enter 确认、Esc 取消、失焦确认、实时路径合法性与重名校验）。
@@ -55,3 +117,38 @@
   - 参考：VS Code / Cursor 在主编辑区以 `DiffEditor` 标签页展示文件改动，支持并排／内联切换且右侧工作区文件可直接编辑保存。
   - MiniCode 现状：`frontend/src.v2/components/MonacoDiffView.tsx` 仅用于只读审查／搜索替换预览；`EditorPanel.tsx:1363` 的 `openActiveFileDiff` 会跳到右侧 `diff` 面板，无法在主编辑区标签栏中以可编辑 Diff 形式打开。
   - 验收标准：支持在主编辑区以 Diff 标签页打开工作区 Git 改动，左侧只读显示基线版本、右侧复用当前编辑区模型支持实时编辑与 `Cmd+S` 保存，支持并排／内联视图切换。
+
+- [ ] [FE-TERMINAL-SPLIT-PANES] [P2] 集成终端不支持同标签页内分屏（Split Terminal）
+  - 参考：VS Code / Cursor 集成终端支持在同一终端视图内拆分多个并排 PTY 面板，支持拖拽调整宽度与独立关闭。
+  - MiniCode 现状：`frontend/src.v2/panels/TerminalPanel.tsx` 仅支持单终端标签切换，无同一视图内并排拆分多 PTY 面板能力。
+  - 验收标准：支持在当前终端标签内拆分至少 2 个并排 PTY 面板，支持拖拽分隔条调宽、独立焦点边框与单独关闭单个拆分面板。
+
+- [ ] [FE-EDITOR-AUTO-SAVE] [P2] 编辑器缺少 Auto Save（延迟自动保存／失焦自动保存）设置与机制
+  - 参考：VS Code / Cursor 提供 `files.autoSave`（`off` / `afterDelay` / `onFocusChange` / `onWindowChange`）及 `autoSaveDelay`。
+  - MiniCode 现状：`frontend/src.v2/overlays/EditorPreferencesSettings.tsx` 与 `EditorPanel.tsx` 仅有崩溃草稿恢复，无自动保存开关、模式与延迟落盘逻辑。
+  - 验收标准：在编辑器偏好设置中新增自动保存模式（关闭／延迟自动保存／切出焦点时保存）及延迟毫秒配置；自动保存复用既有 `saveTab` 并发保护与磁盘冲突检测（冲突时不静默覆盖）。
+
+- [ ] [FE-EDITOR-REOPEN-CLOSED-TAB] [P2] 编辑器缺少 `Cmd+Shift+T` 重新打开最近关闭标签页的历史栈
+  - 参考：VS Code / Cursor 按工作区维护已关闭标签历史栈，按 `Cmd+Shift+T` 依次恢复最近关闭的文件及阅读位置。
+  - MiniCode 现状：`frontend/src.v2/stores/editor-slice.ts` 与 `EditorPanel.tsx` 关闭标签后直接移除，未维护 `closedEditorTabs` 历史栈与恢复快捷键。
+  - 验收标准：按工作区记录最近关闭的标签页列表（去重且上限可控），支持 `Cmd+Shift+T` 及命令面板「重新打开已关闭的编辑器」按 LIFO 顺序恢复并还原视图状态。
+
+- [ ] [FE-FILE-TREE-DRAG-DROP-AND-CLIPBOARD] [P2] 文件树缺少拖拽移动、剪切／复制／粘贴、复制相对路径及「全部折叠／定位当前文件」
+  - 参考：VS Code / Cursor Explorer 支持拖拽移动文件/目录、剪切/复制/粘贴/复制相对路径，以及工具栏「全部折叠」和「定位当前打开文件」。
+  - MiniCode 现状：`frontend/src.v2/shell/FileTreeNode.tsx` 无拖拽移动（`draggable`/`onDrop`）；`FileTreeContextMenu.tsx:177-191` 缺少剪切/复制/粘贴与复制相对路径；`FileTree.tsx:713-723` 工具栏缺少「全部折叠」与「定位当前文件」按钮。
+  - 验收标准：支持文件树内拖拽移动（含目标目录高亮、防循环拖入自身子目录与编辑器打开路径同步更新）、右键与快捷键剪切/复制/粘贴及「复制相对路径」，并在文件树顶部提供「全部折叠」与「定位当前文件」操作。
+
+- [ ] [FE-GIT-STASH-AND-AMEND] [P2] Git 面板缺少 Stash（贮藏／弹出／应用／删除）与 Commit Amend（修改上次提交）能力
+  - 参考：VS Code / Cursor 源代码管理面板提供完整的 Stash 管理与「修改上次提交（Amend）」操作。
+  - MiniCode 现状：`backend/` 仅在内部权限检查与 worktree 交接逻辑中提及 `git stash`，无面向用户的 Git Stash API/UI；`frontend/src.v2/panels/GitPanel.tsx` 与 `GitDelivery.tsx` 亦无 Stash 管理与 Commit `--amend` 入口。
+  - 验收标准：新增安全的 Git Stash（list/push/pop/apply/drop）与 Commit Amend 前后端支持，并正确处理未提交冲突与只读/隔离 worktree 边界。
+
+- [ ] [FE-EDITOR-BREADCRUMBS-SYMBOLS] [P3] 编辑器面包屑缺少当前光标所在的 AST 符号层级与下拉跳转
+  - 参考：VS Code / Cursor 面包屑在文件名右侧追加当前光标所在符号链（如 `EditorPanel > mountTextSurface > syncSelection`），点击可展开同级符号树并跳转。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorBreadcrumbs.tsx:44-47` 仅展示相对文件路径段，未接入 Monaco `DocumentSymbol`。
+  - 验收标准：在代码文件面包屑末尾追加当前光标对应的文档符号层级（随光标移动节流更新），点击符号段弹出同级/子级符号列表并支持点击或键盘跳转定位。
+
+- [ ] [FE-EDITOR-GIT-BLAME] [P3] 编辑器缺少行内 Git Blame 注解与提交悬浮详情
+  - 参考：VS Code / Cursor 在编辑器当前行尾提供轻量 Git Blame 注解（作者、相对时间、提交摘要）及悬浮查看完整 commit 信息。
+  - MiniCode 现状：前后端均无 `git blame` 接口与编辑器内 Blame 装饰。
+  - 验收标准：支持按需读取当前文件 `git blame`（缓存并随保存/分支切换失效），在当前光标行尾显示可关闭的轻量 Blame 注解与悬浮详情。
