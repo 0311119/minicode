@@ -2332,6 +2332,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       }}
       readOnly={Boolean(activeTab?.readOnly)}
       onInlineAiEdit={!canRenderMarkdown && activeTab && !activeTab.readOnly && isEditablePath(activeTab.path) ? openInlineAiEdit : undefined}
+      onNextEditPrediction={!canRenderMarkdown && activeTab && !activeTab.readOnly && isEditablePath(activeTab.path) ? () => { void nextEdit.trigger(); } : undefined}
       onOpenTimeline={activeTab && !activeTab.loading && !activeTab.error && !activeTab.largeFile && isEditablePath(activeTab.path) ? () => setTimelineOpen(true) : undefined}
       compact={isCodeWorkbench || compactToolbar}
       overflowItems={toolbarOverflowItems}
@@ -2989,19 +2990,29 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             />}
             {!activeTab.loading && nextEdit.prediction && (
               <div className="mc-next-edit-banner" role="status" aria-live="polite">
-                <span className="mc-next-edit-badge">
-                  L{nextEdit.prediction.startLine}–L{nextEdit.prediction.endLine}
-                </span>
-                <span className="mc-next-edit-reason">
-                  {nextEdit.prediction.reason || (nextEdit.prediction.replacement === "" ? tr("删除行") : tr("跨行改写"))}
-                </span>
-                <div className="mc-next-edit-actions">
-                  <button type="button" className="mc-next-edit-btn-accept" onClick={nextEdit.accept}>
-                    {tr("接受 (Tab)")}
-                  </button>
-                  <button type="button" className="mc-next-edit-btn-dismiss" onClick={nextEdit.dismiss}>
-                    {tr("忽略 (Esc)")}
-                  </button>
+                <div className="mc-next-edit-header">
+                  <span className="mc-next-edit-badge">
+                    L{nextEdit.prediction.startLine}–L{nextEdit.prediction.endLine}
+                  </span>
+                  <span className="mc-next-edit-reason">
+                    {nextEdit.prediction.reason || (nextEdit.prediction.replacement === "" ? tr("删除行") : tr("跨行改写"))}
+                  </span>
+                  <div className="mc-next-edit-actions">
+                    <button type="button" className="mc-next-edit-btn-accept" onClick={nextEdit.accept}>
+                      {tr("接受 (Tab)")}
+                    </button>
+                    <button type="button" className="mc-next-edit-btn-dismiss" onClick={nextEdit.dismiss}>
+                      {tr("忽略 (Esc)")}
+                    </button>
+                  </div>
+                </div>
+                <div className="mc-next-edit-diff">
+                  {nextEdit.prediction.originalText.split(/\r?\n/).map((ln, idx) => (
+                    <div key={`del-${idx}`} className="mc-next-edit-diff-del">- {ln}</div>
+                  ))}
+                  {nextEdit.prediction.replacement !== "" && nextEdit.prediction.replacement.split(/\r?\n/).map((ln, idx) => (
+                    <div key={`add-${idx}`} className="mc-next-edit-diff-add">+ {ln}</div>
+                  ))}
                 </div>
               </div>
             )}

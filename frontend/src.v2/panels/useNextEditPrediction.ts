@@ -89,7 +89,7 @@ export function useNextEditPrediction({
   enabled: boolean;
 }) {
   const { t: tr } = useI18n();
-  const [prediction, setPrediction] = useState<NextEditPrediction | null>(null);
+  const [prediction, setPrediction] = useState<(NextEditPrediction & { originalText: string }) | null>(null);
   const [loading, setLoading] = useState(false);
   const controllerRef = useRef<AbortController | null>(null);
   const recentEditsRef = useRef<string[]>([]);
@@ -132,11 +132,12 @@ export function useNextEditPrediction({
     setLoading(true);
     const pos = editor.getPosition?.() ?? { lineNumber: 1, column: 1 };
     try {
+      const sourceText = model.getValue?.() ?? content ?? "";
       const res = await requestNextEditPrediction(
         workingDirectory,
         {
           path,
-          content: model.getValue?.() ?? content ?? "",
+          content: sourceText,
           cursorLine: pos.lineNumber,
           cursorColumn: pos.column,
           recentEdits: recentEditsRef.current,
@@ -145,7 +146,11 @@ export function useNextEditPrediction({
       );
       if (controller.signal.aborted || predictionPathRef.current !== path) return;
       if (res.prediction) {
-        setPrediction(res.prediction);
+        const lines = sourceText.split(/\r?\n/);
+        const originalText = lines
+          .slice(Math.max(0, res.prediction.startLine - 1), res.prediction.endLine)
+          .join("\n");
+        setPrediction({ ...res.prediction, originalText });
         editor.revealLineInCenter?.(res.prediction.startLine);
       } else {
         setPrediction(null);

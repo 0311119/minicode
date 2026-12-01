@@ -532,7 +532,11 @@ button.mc-editor-status-cursor:focus-visible { outline: 1px solid var(--accent-p
 .mc-test-gutter-skipped::before { border-color: var(--text-muted); background: transparent; opacity: 0.65; }
 .mc-next-edit-replace { background: color-mix(in oklch, var(--accent-primary) 16%, transparent); }
 .mc-next-edit-delete { background: color-mix(in oklch, var(--diff-del-text, #ef4444) 16%, transparent); text-decoration: line-through; }
-.mc-next-edit-banner { position: absolute; right: 16px; bottom: 12px; z-index: 20; display: flex; align-items: center; gap: 8px; max-width: min(460px, calc(100% - 32px)); padding: 6px 10px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-raised); box-shadow: var(--shadow-strong-overlay); font-size: var(--text-xs); color: var(--text-primary); }
+.mc-next-edit-banner { position: absolute; right: 16px; bottom: 12px; z-index: 20; display: flex; flex-direction: column; gap: 6px; max-width: min(520px, calc(100% - 32px)); min-width: 280px; padding: 8px 10px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-raised); box-shadow: var(--shadow-strong-overlay); font-size: var(--text-xs); color: var(--text-primary); }
+.mc-next-edit-header { display: flex; align-items: center; gap: 8px; }
+.mc-next-edit-diff { max-height: 140px; overflow: auto; border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--surface-base); font-family: var(--font-mono); font-size: 11px; line-height: 1.45; }
+.mc-next-edit-diff-del { padding: 0 6px; color: var(--diff-del-text, #ef4444); background: color-mix(in oklch, var(--diff-del-text, #ef4444) 10%, transparent); white-space: pre; }
+.mc-next-edit-diff-add { padding: 0 6px; color: var(--diff-add-text, #22c55e); background: color-mix(in oklch, var(--diff-add-text, #22c55e) 10%, transparent); white-space: pre; }
 .mc-next-edit-badge { font-family: var(--font-mono); color: var(--accent-primary); white-space: nowrap; }
 .mc-next-edit-reason { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
 .mc-next-edit-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
