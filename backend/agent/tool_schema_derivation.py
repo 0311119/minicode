@@ -214,6 +214,7 @@ def effective_toolset_policy(
     policy = replace(
         (base_policy or ToolsetPolicy.default()).with_disabled_tools(denied),
         realtime_service=realtime_service if not is_subagent else None,
+        unified_exec_enabled=config.feature_flags.enabled("unified_exec", True) if config is not None else True,
     )
     mode = tool_mode if tool_registry.get_tool("tool_exec") is not None else "direct"
     code_mode_config = (config.config_layer_stack.effective_config().get("code_mode", {})

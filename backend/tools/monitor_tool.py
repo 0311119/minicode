@@ -135,6 +135,10 @@ class MonitorTool(BaseTool):
     async def _execute(
         self, args: dict[str, Any], context: ToolExecutionContext | None,
     ) -> ToolResult:
+        from backend.tools.source_tool_gates import context_unified_exec_enabled
+
+        if not context_unified_exec_enabled(context):
+            return self._error_result("Resumable command interaction is disabled by managed requirements.")
         manager = getattr(context, "background_manager", None) if context else None
         if manager is None:
             return self._error_result("No background command manager is available in this session.")

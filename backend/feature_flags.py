@@ -10,6 +10,7 @@ from typing import Any, Mapping, MutableMapping
 
 DEFAULT_FEATURE_FLAGS: dict[str, bool] = {
     "shell_tool": True,
+    "unified_exec": True,
     "code_mode_prewarm": False,
     "code_mode_tool_description_first": False,
     "code_mode_only_strict_3p_tools": False,
@@ -167,6 +168,9 @@ def load_feature_flags(
         from backend.config import get_config_requirements
 
         managed_requirements = get_config_requirements().feature_requirements
+    # Source's removed shell backend can no longer be selected by a user
+    # opt-out. Only a managed requirement may disable resumable execution.
+    flags["unified_exec"] = True
     for raw_name, required in managed_requirements.items():
         name = normalize_feature_name(str(raw_name))
         if name:

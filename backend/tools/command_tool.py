@@ -50,6 +50,7 @@ from backend.tools.command_support import (
 )
 from backend.tools.path_resolution import _is_bypass_mode
 from backend.permissions.grants import current_granted_permissions, sandbox_policy_with_grants, permission_profile_allows_path
+from backend.tools.source_tool_gates import context_unified_exec_enabled
 
 if TYPE_CHECKING:
     from backend.permissions.context import ToolExecutionContext
@@ -57,6 +58,17 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _command_timeout(args, context):
+    if context_unified_exec_enabled(context):
+        return _coerce_timeout(args.get("timeout"))
+    milliseconds = args.get("timeout_ms", 10_000)
+    if type(milliseconds) is not int or not 0 <= milliseconds <= 2**64 - 1:
+        raise ValueError("timeout_ms must be a non-negative integer in the unsigned 64-bit range")
+    # The process runners use zero for an unbounded lifetime. Source's zero
+    # completion timeout instead terminates immediately after startup.
+    return max(milliseconds / 1000, 0.000001)
 
 
 def _with_network_approval_context(policy, context):
@@ -133,17 +145,27 @@ class RunCommandTool(BaseTool):
         )
 
     def model_description_for_policy(self, policy) -> str:
+        if not policy.unified_exec_enabled:
+            return ("Runs a command to completion and returns its output. The process is terminated on timeout or cancellation and cannot be resumed. "
+                + _model_shell_description(windows=policy.windows_shell_guidance))
         return self.model_description(windows=policy.windows_shell_guidance)
 
     def model_schema_for_policy(self, policy) -> ToolSchema:
         schema = super().model_schema_for_policy(policy)
-        if policy.environment_count is None:
-            return schema
         properties = {**schema.parameters["properties"]}
-        properties["command"] = {**properties["command"], "description": "Shell command in the selected execution environment's shell syntax."}
+        if policy.environment_count is not None:
+            properties["command"] = {**properties["command"], "description": "Shell command in the selected execution environment's shell syntax."}
         if policy.environment_login_parameter is False:
-            properties.pop("login")
-        return replace(schema, parameters={**schema.parameters, "properties": properties})
+            properties.pop("login", None)
+        if not policy.unified_exec_enabled:
+            for name in ("tty", "yield_time_ms", "run_in_background", "timeout", "description"):
+                properties.pop(name, None)
+            properties["timeout_ms"] = {"type": "number",
+                "description": "Maximum command runtime. Defaults to 10000 ms."}
+            properties["max_chars"] = {**properties["max_chars"],
+                "description": f"Output preview character budget, default {TASK_OUTPUT_DEFAULT_CHARS}. Full output is retained when the preview is truncated."}
+        return replace(schema, description=self.model_description_for_policy(policy),
+            parameters={**schema.parameters, "properties": properties})
 
     def model_schema(self) -> ToolSchema:
         return ToolSchema(
@@ -307,7 +329,9 @@ class RunCommandTool(BaseTool):
         )
 
     def get_execution_schema(self) -> ToolSchema:
-        return self.model_schema()
+        schema = self.model_schema()
+        return replace(schema, parameters={**schema.parameters, "properties": {
+            **schema.parameters["properties"], "timeout_ms": {"type": "number"}}})
 
     def get_spec(self):
         from backend.tools.contracts import ToolSpec
@@ -328,7 +352,7 @@ class RunCommandTool(BaseTool):
         env, error = _validated_env(args.get("env"))
         if error:
             raise ValueError(error)
-        timeout = _coerce_timeout(args.get("timeout"))
+        timeout = _command_timeout(args, context)
         environment = context.turn_environment
         if environment is not None:
             from backend.permissions.environment_command import EnvironmentCommandPolicy
@@ -408,12 +432,15 @@ class RunCommandTool(BaseTool):
         context: ToolExecutionContext | None = None,
     ) -> ToolResult:
         command = args.get("command", "")
+        one_shot = not context_unified_exec_enabled(context)
+        if one_shot and getattr(self, "requires_unified_exec", False):
+            return self._error_result("This command tool requires UnifiedExec, which is disabled by managed requirements.")
         cwd = args.get("cwd")
         env_overrides, env_error = _validated_env(args.get("env"))
-        run_in_background = _as_bool(args.get("run_in_background", False))
+        run_in_background = not one_shot and _as_bool(args.get("run_in_background", False))
         try:
-            timeout = _coerce_timeout(args.get("timeout"))
-            yield_ms = command_wait_ms(args.get("yield_time_ms"))
+            timeout = _command_timeout(args, context)
+            yield_ms = command_wait_ms(args.get("yield_time_ms")) if not one_shot else None
         except ValueError as exc:
             return self._error_result(str(exc))
         if timeout is None and not run_in_background:
@@ -422,7 +449,7 @@ class RunCommandTool(BaseTool):
         description = args.get("description", "")
         shell = args.get("shell")
         login = args.get("login")
-        tty = args.get("tty", False)
+        tty = args.get("tty", False) if not one_shot else False
 
         if not command:
             return self._error_result("Missing command parameter")
@@ -463,7 +490,7 @@ class RunCommandTool(BaseTool):
                 original_tool_args=deepcopy(args),
             )
 
-        if background_manager is not None and context is not None and context.command_scope_id:
+        if not one_shot and background_manager is not None and context is not None and context.command_scope_id:
             return await self._execute_background(
                 command, effective_cwd, timeout if args.get("timeout") is not None else None, description, background_manager, context,
                 escalated=escalated, env_overrides=env_overrides, wait_ms=yield_ms,
@@ -471,7 +498,7 @@ class RunCommandTool(BaseTool):
                 shell=shell, login=login, tty=tty,
                 original_tool_args=deepcopy(args),
             )
-        if "yield_time_ms" in args:
+        if not one_shot and "yield_time_ms" in args:
             return self._error_result("This session has no command manager for yielding a live process. Use the managed desktop session or omit yield_time_ms for a bounded foreground call.")
 
         return await self._execute_foreground(
@@ -905,10 +932,13 @@ class RunCommandTool(BaseTool):
             status = f"{status}\n\n{portability_hint}"
 
         if cleanup_receipt:
-            recovery_id = cleanup_receipt["resource_id"]
-            status += f"\nResource cleanup is still pending. Recovery command ID: {recovery_id}."
-            if not cleanup_receipt.get("manual_recovery_required"):
-                status += f" Use monitor(action='cancel', command_id='{recovery_id}') to retry cleanup."
+            if context_unified_exec_enabled(context):
+                recovery_id = cleanup_receipt["resource_id"]
+                status += f"\nResource cleanup is still pending. Recovery command ID: {recovery_id}."
+                if not cleanup_receipt.get("manual_recovery_required"):
+                    status += f" Use monitor(action='cancel', command_id='{recovery_id}') to retry cleanup."
+            else:
+                status += "\nProcess cleanup is still pending with the execution owner; this command cannot be resumed."
 
         truncation = truncate_text_tail(output)
         if not truncation.truncated and (max_chars is None or len(output) <= max_chars):
