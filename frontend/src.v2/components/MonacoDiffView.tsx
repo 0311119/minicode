@@ -121,6 +121,12 @@ interface MonacoDiffViewProps {
   filePath?: string;
   /** Editor height. */
   height?: string | number;
+  /** Direct full original text (bypasses unified patch parsing when paired with modifiedContent). */
+  originalContent?: string;
+  /** Direct full modified text. */
+  modifiedContent?: string;
+  /** Optional label overriding the default header status text. */
+  headerLabel?: string;
 }
 
 export function MonacoDiffView({
@@ -128,6 +134,9 @@ export function MonacoDiffView({
   language = "plaintext",
   filePath: filePathProp,
   height = 400,
+  originalContent,
+  modifiedContent,
+  headerLabel,
 }: MonacoDiffViewProps) {
   const { t: tr } = useI18n();
   const monacoRef = useRef<typeof Monaco | null>(null);
@@ -154,12 +163,25 @@ export function MonacoDiffView({
   }, []);
 
   const { original, modified, filePath, originalLines, modifiedLines } = useMemo(() => {
+    if (originalContent !== undefined && modifiedContent !== undefined) {
+      return {
+        original: originalContent,
+        modified: modifiedContent,
+        filePath: filePathProp ?? "",
+        originalLines: null as (number | null)[] | null,
+        modifiedLines: null as (number | null)[] | null,
+      };
+    }
     const parsed = parseUnifiedDiffExcerpt(patch);
     return { ...parsed, filePath: filePathProp ?? parsed.filePath };
-  }, [patch, filePathProp]);
+  }, [patch, filePathProp, originalContent, modifiedContent]);
   const applySourceLineNumbers = (editor: Monaco.editor.IStandaloneDiffEditor) => {
-    editor.getOriginalEditor().updateOptions({ lineNumbers: (line) => originalLines[line - 1]?.toString() ?? "⋯" });
-    editor.getModifiedEditor().updateOptions({ lineNumbers: (line) => modifiedLines[line - 1]?.toString() ?? "⋯" });
+    editor.getOriginalEditor().updateOptions({
+      lineNumbers: originalLines ? (line) => originalLines[line - 1]?.toString() ?? "⋯" : "on",
+    });
+    editor.getModifiedEditor().updateOptions({
+      lineNumbers: modifiedLines ? (line) => modifiedLines[line - 1]?.toString() ?? "⋯" : "on",
+    });
   };
   useLayoutEffect(() => {
     if (diffEditorRef.current) applySourceLineNumbers(diffEditorRef.current);
@@ -183,7 +205,7 @@ export function MonacoDiffView({
       }}
     >
       {/* Header */}
-      {(filePath || patch || onlyEolChanged) && (
+      {(filePath || patch || onlyEolChanged || headerLabel) && (
         <div
           style={{
             display: "flex",
@@ -204,7 +226,7 @@ export function MonacoDiffView({
           >
             {filePath}
           </span>
-          <span style={{ fontSize: "var(--text-xxs)", color: "var(--text-muted)" }}>{onlyEolChanged ? tr("换行符从 {v0} 改为 {v1}", { v0: original.includes("\r\n") ? "CRLF" : "LF", v1: modified.includes("\r\n") ? "CRLF" : "LF" }) : patch ? tr("仅显示差异片段") : ""}</span>
+          <span style={{ fontSize: "var(--text-xxs)", color: "var(--text-muted)" }}>{headerLabel ?? (onlyEolChanged ? tr("换行符从 {v0} 改为 {v1}", { v0: original.includes("\r\n") ? "CRLF" : "LF", v1: modified.includes("\r\n") ? "CRLF" : "LF" }) : patch ? tr("仅显示差异片段") : "")}</span>
         </div>
       )}
       {/* Editor */}

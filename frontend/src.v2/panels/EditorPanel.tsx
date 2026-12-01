@@ -80,6 +80,7 @@ const LazyMonacoEditor = lazy(async () => {
 
 const LazyPdfPreview = lazy(() => import("./PdfAttachmentPreview").then((module) => ({ default: module.PdfAttachmentPreview })));
 const LazyLiveMarkdownEditor = lazy(() => import("./LiveMarkdownEditor").then((module) => ({ default: module.LiveMarkdownEditor })));
+const LazyMonacoDiffView = lazy(() => import("../components/MonacoDiffView").then((module) => ({ default: module.MonacoDiffView })));
 
 type MonacoEditorInstance = EditorTextSurface;
 
@@ -608,8 +609,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const [symbolMode, setSymbolMode] = useState<"file" | "project" | null>(null);
   const [symbolInitialQuery, setSymbolInitialQuery] = useState("");
   const [documentSymbolsState, setDocumentSymbolsState] = useState<import("monaco-editor").languages.DocumentSymbol[]>([]);
+  const [compareView, setCompareView] = useState<{ path: string; title: string; original: string; modified: string } | null>(null);
   const [predictionReady, setPredictionReady] = useState(false);
-  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); }, [workingDirectory, activeTabPath]);
+  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); }, [workingDirectory, activeTabPath]);
   useEffect(() => {
     const onOpenSymbols = (event: Event) => {
       const detail = (event as CustomEvent<{ mode?: "file" | "project"; query?: string }>).detail;
@@ -1833,6 +1835,34 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       showMinimap={!canRenderMarkdown}
       columnSelection={preferences.columnSelection}
       onToggleColumnSelection={() => useAppStore.getState().setWorkbenchPreferences({ columnSelection: !preferences.columnSelection })}
+      canCompareSaved={Boolean(activeTab && !activeTab.readOnly && activeTab.content !== activeTab.original)}
+      onCompareSaved={() => {
+        if (!activeTab) return;
+        setCompareView({
+          path: activeTab.path,
+          title: tr("对比已保存内容"),
+          original: activeTab.original,
+          modified: activeTab.content,
+        });
+      }}
+      onCompareClipboard={() => {
+        if (!activeTab) return;
+        const targetPath = activeTab.path;
+        const targetContent = activeTab.content;
+        const targetRoot = workingDirectory;
+        void navigator.clipboard.readText().then((text) => {
+          const current = useAppStore.getState();
+          if (!workspaceRootsEqual(current.workingDirectory, targetRoot)) return;
+          setCompareView({
+            path: targetPath,
+            title: tr("对比剪贴板"),
+            original: text,
+            modified: current.editorTabs.find((tab) => editorPathsEqual(tab.path, targetPath, targetRoot))?.content ?? targetContent,
+          });
+        }).catch(() => {
+          pushToast(tr("无法读取剪贴板内容"), "error", 3000);
+        });
+      }}
       readOnly={Boolean(activeTab?.readOnly)}
       compact={isCodeWorkbench || compactToolbar}
       overflowItems={toolbarOverflowItems}
@@ -2028,7 +2058,58 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         </div>
       )}
 
-      <div className="flex-1 min-h-0 overflow-hidden flex flex-col" style={{ background: "var(--surface-base)" }}>
+      <div className="flex-1 min-h-0 overflow-hidden flex flex-col relative" style={{ background: "var(--surface-base)" }}>
+        {compareView && activeTab && editorPathsEqual(compareView.path, activeTab.path, workingDirectory) && (
+          <div
+            role="region"
+            aria-label={compareView.title}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                setCompareView(null);
+                editorRef.current?.focus();
+              }
+            }}
+            style={{
+              position: "absolute",
+              inset: 0,
+              zIndex: 20,
+              display: "flex",
+              flexDirection: "column",
+              background: "var(--surface-base)",
+            }}
+          >
+            <div className="flex items-center justify-between px-3 py-1.5 border-b" style={{ borderColor: "var(--border-subtle)", background: "var(--surface-soft)", fontSize: "var(--text-xs)" }}>
+              <span>{compareView.title}</span>
+              <button
+                type="button"
+                className="inline-flex items-center gap-1 px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-primary)" }}
+                onClick={() => {
+                  setCompareView(null);
+                  editorRef.current?.focus();
+                }}
+              >
+                <X size={12} />
+                {tr("关闭对比")}
+              </button>
+            </div>
+            <div className="flex-1 min-h-0">
+              <Suspense fallback={<EditorLoading />}>
+                <LazyMonacoDiffView
+                  patch=""
+                  originalContent={compareView.original}
+                  modifiedContent={compareView.modified}
+                  filePath={activeTab.path}
+                  language={language}
+                  headerLabel={compareView.title}
+                  height="100%"
+                />
+              </Suspense>
+            </div>
+          </div>
+        )}
         {activeTab ? (
           activeTab.loading && (isMarkdownPath(activeTab.path) || isPreviewableMediaPath(activeTab.path) || !isEditablePath(activeTab.path)) ? (
             <FileLoading />

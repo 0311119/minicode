@@ -3011,5 +3011,11 @@
   "关闭 {name}": "Close {name}",
   "相对路径": "Relative path",
   "已复制相对路径": "Copied relative path",
-  "从已打开列表关闭 {name}": "Close {name} from open editors"
+  "从已打开列表关闭 {name}": "Close {name} from open editors",
+  "与已保存内容对比": "Compare with saved",
+  "与剪贴板对比": "Compare with clipboard",
+  "对比已保存内容": "Compare with saved",
+  "对比剪贴板": "Compare with clipboard",
+  "关闭对比": "Close compare",
+  "无法读取剪贴板内容": "Unable to read clipboard"
 }
