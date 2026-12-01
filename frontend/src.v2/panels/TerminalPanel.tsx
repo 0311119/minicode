@@ -16,6 +16,8 @@ import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../pr
 import { consumeTerminalTaskCommand, RUN_TERMINAL_TASK_EVENT } from "../lib/workspace-tasks";
 import { extractDroppedFilePaths, formatDroppedPathsForShell, hasDroppedFilePayload } from "../lib/terminal-drop-paths";
 import { focusSplitPane, resolveVisibleSplitPanes } from "./terminal-split";
+import { TerminalCommandTracker, type TerminalShellProfileName } from "../lib/terminal-shell-integration";
+import { TerminalShellProfilePicker } from "./TerminalShellProfilePicker";
 import { registerTerminalSnapshotReader } from "../composer/workbenchContextSources";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
@@ -47,9 +49,16 @@ type XtermLike = TerminalForSelectionFit & {
     active: {
       viewportY: number;
       baseY: number;
+      cursorY?: number;
       length?: number;
       getLine?: (line: number) => { translateToString: (trimRight?: boolean) => string } | undefined;
     };
+  };
+  parser?: {
+    registerOscHandler?: (
+      ident: number,
+      callback: (data: string) => boolean | Promise<boolean>,
+    ) => { dispose: () => void } | void;
   };
   hasSelection?: () => boolean;
   attachCustomKeyEventHandler?: (handler: (event: KeyboardEvent) => boolean) => void;
@@ -88,6 +97,7 @@ type TerminalView = {
   output: string;
   cursor?: number;
   requestedSize?: { cols: number; rows: number; pid?: number };
+  commandTracker?: TerminalCommandTracker;
 };
 
 const DEV_SERVER_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+(?:[/?#][^\s'"<>]*)?/gi;
@@ -277,7 +287,7 @@ function extractTerminalLineLinks(
 
 
 export interface TerminalPanelHandle {
-  create: () => Promise<void>;
+  create: (shellProfile?: TerminalShellProfileName) => Promise<void>;
   close: (id: string) => Promise<boolean>;
   refresh: () => Promise<void>;
   clear: () => Promise<void>;
@@ -840,7 +850,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   };
   refreshSessionsRef.current = refreshSessions;
 
-  const createSession = async () => {
+  const createSession = async (shellProfile?: TerminalShellProfileName) => {
     if (creatingRef.current) return;
     const ownerConversationId = useAppStore.getState().conversationId || "";
     if (!ownerConversationId) {
@@ -895,7 +905,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           {
             type: "terminal.create",
             cwd,
-            shell: "system",
+            shell: shellProfile || "system",
             conversation_id: ownerConversationId,
             workspace_root: useAppStore.getState().workingDirectory || undefined,
           },
@@ -1260,11 +1270,28 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         if (sessionId) writeToSession(sessionId, input);
         else if (outputBufferRef.current["web-fallback"] !== undefined) writeWebFallbackInput(input);
       };
+      const commandTracker = new TerminalCommandTracker();
+      term.parser?.registerOscHandler?.(633, (data: string) => {
+        const line = (term.buffer?.active?.baseY ?? 0) + (term.buffer?.active?.cursorY ?? 0);
+        return commandTracker.handleOsc633(data, line);
+      });
       const desktopPlatform = isDesktop() ? desktop()!.platformInfo.platform : null;
       const isMacOS = desktopPlatform !== null ? desktopPlatform === "darwin" : navigator.platform.startsWith("Mac");
       const pasteOnCtrlV = desktopPlatform !== null ? desktopPlatform === "win32" : navigator.platform.startsWith("Win");
       term.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
         if (event.type !== "keydown") return true;
+        const jumpPressed = (isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+          && event.shiftKey && !event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown");
+        if (jumpPressed) {
+          const base = term.buffer?.active?.baseY ?? 0;
+          const curLine = base + (term.buffer?.active?.cursorY ?? 0);
+          const targetLine = commandTracker.jumpTargetLine(curLine, event.key === "ArrowUp" ? "prev" : "next");
+          if (targetLine !== null) {
+            event.preventDefault(); event.stopPropagation();
+            term.scrollToLine?.(targetLine);
+            return false;
+          }
+        }
         if (isTerminalClearShortcut(event, isMacOS)) {
           if (visibleRef.current && panelRef.current?.contains(document.activeElement)) {
             event.preventDefault(); event.stopPropagation();
@@ -1341,7 +1368,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           callback(links.length ? links : undefined);
         },
       });
-      view = { owner, term, fit, host, hydrated: false, output: "" };
+      view = { owner, term, fit, host, hydrated: false, output: "", commandTracker };
       terminalViewsRef.current.set(key, view);
       if (sessionId) term.onTitleChange((title) => {
         if (terminalViewsRef.current.get(key)?.term === term) {
@@ -1630,6 +1657,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         view.term.reset();
         view.output = "";
         view.cursor = clearCursor;
+        view.commandTracker?.reset();
         writeViewOutput(view, merged.output, merged.endCursor);
       }
       state.upsertTerminalSnapshot({
@@ -1797,6 +1825,10 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       : <div ref={tabListRef} className="mc-terminal-tabs" role="tablist" aria-label={tr("终端会话")} onKeyDown={navigateTabs}>
         {terminalSessions.map(renderTab)}
         <button type="button" className="mc-icon-button" title={tr("新建终端")} aria-label={tr("新建终端")} onClick={() => void createSession()}><Plus size={16} /></button>
+        <TerminalShellProfilePicker
+          platform={isDesktop() ? desktop()?.platformInfo.platform : undefined}
+          onSelectProfile={(shell) => { void createSession(shell); }}
+        />
         <button
           type="button"
           className="mc-icon-button"

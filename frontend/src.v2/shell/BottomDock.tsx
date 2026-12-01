@@ -3,6 +3,7 @@ import { Bug, CircleAlert, Columns2, FileText, Gauge, GitBranch, Plus, TerminalS
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
+import { TerminalShellProfilePicker } from "../panels/TerminalShellProfilePicker";
 import {
   promptCacheEffectivePromptTokens,
   promptCacheHitRate,
@@ -211,8 +212,14 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
           );
         })}
         </div>
-        {visibleTab === "terminal" && <button type="button" className="mc-icon-button" aria-label={tr("新建终端")} title={tr("新建终端")}
+        {visibleTab === "terminal" && <button type="button" className="mc-icon-button" title={tr("新建终端")} aria-label={tr("新建终端")}
           disabled={!terminalPanelRef.current} onClick={() => { void terminalPanelRef.current!.create(); }}><Plus size={16} /></button>}
+        {visibleTab === "terminal" && (
+          <TerminalShellProfilePicker
+            disabled={!terminalPanelRef.current}
+            onSelectProfile={(shell) => { void terminalPanelRef.current?.create(shell); }}
+          />
+        )}
         {visibleTab === "terminal" && <button type="button" className="mc-icon-button"
           aria-label={terminalSplit ? tr("关闭分屏") : tr("分屏终端")}
           title={terminalSplit ? tr("关闭分屏") : tr("分屏终端")}
