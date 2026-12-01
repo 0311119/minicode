@@ -112,6 +112,7 @@ class PythonDapAdapter:
         self._ordered_frames: list[Any] = []
         self._next_frame_id = 1
         self._var_refs: dict[int, list[dict[str, Any]]] = {}
+        self._var_objects: dict[int, Any] = {}
         self._next_var_ref = 100
         self._target_thread: threading.Thread | None = None
         self._running = True
@@ -193,6 +194,7 @@ class PythonDapAdapter:
             self._frames_by_id.clear()
             self._ordered_frames.clear()
             self._var_refs.clear()
+            self._var_objects.clear()
             cur = frame
             collected: list[Any] = []
             while cur is not None:
@@ -298,10 +300,11 @@ class PythonDapAdapter:
             verified_bps: list[dict[str, Any]] = []
             for bp in args.get("breakpoints") or []:
                 line = int(bp.get("line") or 0)
+                condition = str(bp.get("condition") or "").strip() or None
                 if line < 1:
                     verified_bps.append({"verified": False, "line": line})
                     continue
-                err = self._bdb.set_break(canon, line)
+                err = self._bdb.set_break(canon, line, cond=condition)
                 verified_bps.append(
                     {
                         "verified": err is None,
@@ -357,14 +360,7 @@ class PythonDapAdapter:
                     for name, val in list(frame.f_locals.items())[:80]:
                         if name.startswith("__") and name.endswith("__"):
                             continue
-                        vars_list.append(
-                            {
-                                "name": str(name),
-                                "value": _safe_repr(val),
-                                "type": type(val).__name__,
-                                "variablesReference": 0,
-                            }
-                        )
+                        vars_list.append(self._make_var_entry(str(name), val))
                 ref = self._next_var_ref
                 self._next_var_ref += 1
                 self._var_refs[ref] = vars_list
@@ -385,7 +381,13 @@ class PythonDapAdapter:
         if cmd == "variables":
             ref = int(args.get("variablesReference") or 0)
             with self._state_lock:
-                items = list(self._var_refs.get(ref, ()))
+                if ref in self._var_refs:
+                    items = list(self._var_refs[ref])
+                elif ref in self._var_objects:
+                    items = self._expand_object_locked(self._var_objects[ref])
+                    self._var_refs[ref] = items
+                else:
+                    items = []
             self.send_response(req, body={"variables": items})
             return
 
@@ -450,6 +452,43 @@ class PythonDapAdapter:
             return
 
         self.send_response(req, success=False, message=f"Unsupported DAP command: {cmd}")
+
+    def _is_expandable(self, val: Any) -> bool:
+        if isinstance(val, (dict, list, tuple, set)):
+            return len(val) > 0
+        if isinstance(val, (str, bytes, int, float, bool, type(None))):
+            return False
+        if callable(val) and not hasattr(val, "__dict__"):
+            return False
+        return hasattr(val, "__dict__") and bool(vars(val))
+
+    def _make_var_entry(self, name: str, val: Any) -> dict[str, Any]:
+        var_ref = 0
+        if self._is_expandable(val):
+            var_ref = self._next_var_ref
+            self._next_var_ref += 1
+            self._var_objects[var_ref] = val
+        return {
+            "name": name,
+            "value": _safe_repr(val),
+            "type": type(val).__name__,
+            "variablesReference": var_ref,
+        }
+
+    def _expand_object_locked(self, obj: Any) -> list[dict[str, Any]]:
+        children: list[dict[str, Any]] = []
+        if isinstance(obj, dict):
+            for k, v in list(obj.items())[:50]:
+                children.append(self._make_var_entry(_safe_repr(k, limit=60), v))
+        elif isinstance(obj, (list, tuple, set)):
+            for idx, v in enumerate(list(obj)[:50]):
+                children.append(self._make_var_entry(f"[{idx}]", v))
+        elif hasattr(obj, "__dict__"):
+            for k, v in list(vars(obj).items())[:50]:
+                if str(k).startswith("__"):
+                    continue
+                children.append(self._make_var_entry(str(k), v))
+        return children
 
     def serve_forever(self) -> None:
         while self._running:

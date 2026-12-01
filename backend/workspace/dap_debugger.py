@@ -40,6 +40,7 @@ class DapSession:
         self.stack_frames: list[dict[str, Any]] = []
         self.variables: list[dict[str, Any]] = []
         self.breakpoints: dict[str, list[int]] = {}
+        self.breakpoint_conditions: dict[str, dict[int, str]] = {}
         self.output: str = ""
         self.error: str = ""
 
@@ -146,6 +147,7 @@ class DapSession:
                             "name": str(v.get("name") or ""),
                             "value": str(v.get("value") or ""),
                             "type": str(v.get("type") or ""),
+                            "variablesReference": int(v.get("variablesReference") or 0),
                         }
                         for v in (vars_body.get("variables") or [])
                     ]
@@ -235,6 +237,7 @@ class DapSession:
         program: str,
         args: Sequence[str] = (),
         breakpoints_by_file: dict[str, Sequence[int]] | None = None,
+        conditions_by_file: dict[str, dict[int, str]] | None = None,
         stop_on_entry: bool = False,
     ) -> dict[str, Any]:
         target = self._resolve_workspace_file(program)
@@ -274,7 +277,8 @@ class DapSession:
         )
         if breakpoints_by_file:
             for file_path, lines in breakpoints_by_file.items():
-                await self.set_breakpoints(file_path, lines)
+                file_conds = (conditions_by_file or {}).get(file_path)
+                await self.set_breakpoints(file_path, lines, conditions=file_conds)
         self.status = "running"
         self._state_event.clear()
         await self._send_request("configurationDone", {})
@@ -288,19 +292,66 @@ class DapSession:
             await asyncio.wait_for(self._state_event.wait(), timeout=timeout)
         return self.snapshot()
 
-    async def set_breakpoints(self, file_path: str, lines: Sequence[int]) -> list[dict[str, Any]]:
+    async def set_breakpoints(
+        self,
+        file_path: str,
+        lines: Sequence[int],
+        *,
+        conditions: dict[int, str] | None = None,
+    ) -> list[dict[str, Any]]:
         resolved = self._resolve_workspace_file(file_path)
         rel = self._to_relative(str(resolved))
         clean_lines = sorted({int(ln) for ln in lines if int(ln) >= 1})
         self.breakpoints[rel] = clean_lines
+        clean_conds: dict[int, str] = {}
+        if conditions:
+            for raw_ln, expr in conditions.items():
+                ln = int(raw_ln)
+                cond_text = str(expr or "").strip()
+                if ln in clean_lines and cond_text:
+                    clean_conds[ln] = cond_text
+        if clean_conds:
+            self.breakpoint_conditions[rel] = clean_conds
+        else:
+            self.breakpoint_conditions.pop(rel, None)
+        payload_bps = [
+            {
+                "line": ln,
+                **({"condition": clean_conds[ln]} if ln in clean_conds else {}),
+            }
+            for ln in clean_lines
+        ]
         body = await self._send_request(
             "setBreakpoints",
             {
                 "source": {"path": str(resolved)},
-                "breakpoints": [{"line": ln} for ln in clean_lines],
+                "breakpoints": payload_bps,
             },
         )
         return list(body.get("breakpoints") or [])
+
+    async def get_frame_variables(self, frame_id: int) -> list[dict[str, Any]]:
+        scopes = await self._send_request("scopes", {"frameId": int(frame_id)}, timeout=5.0)
+        first_scope = (scopes.get("scopes") or [None])[0]
+        if not first_scope or not first_scope.get("variablesReference"):
+            return []
+        return await self.get_variables(int(first_scope["variablesReference"]))
+
+    async def get_variables(self, variables_reference: int) -> list[dict[str, Any]]:
+        vars_body = await self._send_request(
+            "variables",
+            {"variablesReference": int(variables_reference)},
+            timeout=5.0,
+        )
+        return [
+            {
+                "name": str(v.get("name") or ""),
+                "value": str(v.get("value") or ""),
+                "type": str(v.get("type") or ""),
+                "variablesReference": int(v.get("variablesReference") or 0),
+            }
+            for v in (vars_body.get("variables") or [])
+        ]
 
     async def control(self, action: str) -> dict[str, Any]:
         if action not in {"continue", "next", "stepIn", "stepOut", "terminate"}:
@@ -345,6 +396,7 @@ class DapSession:
             "stack_frames": list(self.stack_frames),
             "variables": list(self.variables),
             "breakpoints": {k: list(v) for k, v in self.breakpoints.items()},
+            "breakpoint_conditions": {k: dict(v) for k, v in self.breakpoint_conditions.items()},
             "output": self.output,
             "error": self.error,
         }
@@ -384,6 +436,7 @@ class DapSessionManager:
         program: str,
         args: Sequence[str] = (),
         breakpoints: dict[str, Sequence[int]] | None = None,
+        conditions: dict[str, dict[int, str]] | None = None,
         stop_on_entry: bool = False,
         adapter_argv: Sequence[str] | None = None,
     ) -> dict[str, Any]:
@@ -403,6 +456,7 @@ class DapSessionManager:
                 program=program,
                 args=args,
                 breakpoints_by_file=breakpoints,
+                conditions_by_file=conditions,
                 stop_on_entry=stop_on_entry,
             )
         except Exception:

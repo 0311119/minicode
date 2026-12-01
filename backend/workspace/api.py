@@ -81,12 +81,14 @@ class WorkspaceDebugLaunchRequest(BaseModel):
     program: str = Field(..., min_length=1)
     args: list[str] = Field(default_factory=list)
     breakpoints: dict[str, list[int]] = Field(default_factory=dict)
+    conditions: dict[str, dict[int, str]] = Field(default_factory=dict)
     stop_on_entry: bool = False
 
 
 class WorkspaceDebugBreakpointsRequest(BaseModel):
     path: str = Field(..., min_length=1)
     lines: list[int] = Field(default_factory=list)
+    conditions: dict[int, str] = Field(default_factory=dict)
 
 
 class WorkspaceDebugActionRequest(BaseModel):
@@ -509,6 +511,7 @@ def create_workspace_router() -> APIRouter:
                 program=request.program,
                 args=request.args,
                 breakpoints=request.breakpoints,
+                conditions=request.conditions,
                 stop_on_entry=request.stop_on_entry,
             )
         except ValueError as exc:
@@ -546,7 +549,11 @@ def create_workspace_router() -> APIRouter:
 
         try:
             session = get_dap_session_manager().get(session_id)
-            bps = await session.set_breakpoints(request.path, request.lines)
+            bps = await session.set_breakpoints(
+                request.path,
+                request.lines,
+                conditions=request.conditions,
+            )
             return {"breakpoints": bps, "session": session.snapshot()}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -588,6 +595,46 @@ def create_workspace_router() -> APIRouter:
         try:
             session = get_dap_session_manager().get(session_id)
             return await session.evaluate(request.expression, frame_id=request.frame_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/debug/sessions/{session_id}/frames/{frame_id}/variables")
+    async def workspace_debug_frame_variables_api(
+        session_id: str,
+        frame_id: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            session = get_dap_session_manager().get(session_id)
+            return {"variables": await session.get_frame_variables(frame_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/debug/sessions/{session_id}/variables/{variables_reference}")
+    async def workspace_debug_child_variables_api(
+        session_id: str,
+        variables_reference: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            session = get_dap_session_manager().get(session_id)
+            return {"variables": await session.get_variables(variables_reference)}
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (ValueError, RuntimeError) as exc:

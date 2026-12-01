@@ -15,6 +15,7 @@ export interface DebugVariable {
   name: string;
   value: string;
   type: string;
+  variablesReference?: number;
 }
 
 export interface DebugSessionSnapshot {
@@ -27,11 +28,13 @@ export interface DebugSessionSnapshot {
   stack_frames: DebugStackFrame[];
   variables: DebugVariable[];
   breakpoints: Record<string, number[]>;
+  breakpoint_conditions?: Record<string, Record<number, string>>;
   output: string;
   error: string;
 }
 
 const breakpointsByWorkspace = new Map<string, Map<string, Set<number>>>();
+const conditionsByWorkspace = new Map<string, Map<string, Map<number, string>>>();
 let activeSession: DebugSessionSnapshot | null = null;
 const debugListeners = new Set<() => void>();
 
@@ -71,6 +74,39 @@ export function getFileDebugBreakpoints(workingDirectory: string, relativePath: 
   return [...lines].sort((a, b) => a - b);
 }
 
+export function getFileBreakpointConditions(workingDirectory: string, relativePath: string): Record<number, string> {
+  if (!workingDirectory || !relativePath) return {};
+  const condMap = conditionsByWorkspace.get(normalizeRoot(workingDirectory))?.get(normalizeRelPath(relativePath));
+  if (!condMap) return {};
+  return Object.fromEntries(condMap.entries());
+}
+
+export function setDebugBreakpointCondition(
+  workingDirectory: string,
+  relativePath: string,
+  line: number,
+  condition: string,
+): Record<number, string> {
+  if (!workingDirectory || !relativePath || !Number.isInteger(line) || line < 1) return {};
+  const rootKey = normalizeRoot(workingDirectory);
+  const relKey = normalizeRelPath(relativePath);
+  let wsConds = conditionsByWorkspace.get(rootKey);
+  if (!wsConds) {
+    wsConds = new Map();
+    conditionsByWorkspace.set(rootKey, wsConds);
+  }
+  let fileConds = wsConds.get(relKey);
+  if (!fileConds) {
+    fileConds = new Map();
+    wsConds.set(relKey, fileConds);
+  }
+  const clean = condition.trim();
+  if (clean) fileConds.set(line, clean);
+  else fileConds.delete(line);
+  notifyDebugListeners();
+  return Object.fromEntries(fileConds.entries());
+}
+
 export function listWorkspaceDebugBreakpoints(workingDirectory: string): Record<string, number[]> {
   if (!workingDirectory) return {};
   const fileMap = breakpointsByWorkspace.get(normalizeRoot(workingDirectory));
@@ -79,6 +115,19 @@ export function listWorkspaceDebugBreakpoints(workingDirectory: string): Record<
   for (const [path, lines] of fileMap.entries()) {
     if (lines.size > 0) {
       result[path] = [...lines].sort((a, b) => a - b);
+    }
+  }
+  return result;
+}
+
+export function listWorkspaceBreakpointConditions(workingDirectory: string): Record<string, Record<number, string>> {
+  if (!workingDirectory) return {};
+  const wsConds = conditionsByWorkspace.get(normalizeRoot(workingDirectory));
+  if (!wsConds) return {};
+  const result: Record<string, Record<number, string>> = {};
+  for (const [path, condMap] of wsConds.entries()) {
+    if (condMap.size > 0) {
+      result[path] = Object.fromEntries(condMap.entries());
     }
   }
   return result;
@@ -98,8 +147,12 @@ export function toggleDebugBreakpoint(workingDirectory: string, relativePath: st
     lines = new Set();
     fileMap.set(relKey, lines);
   }
-  if (lines.has(line)) lines.delete(line);
-  else lines.add(line);
+  if (lines.has(line)) {
+    lines.delete(line);
+    conditionsByWorkspace.get(rootKey)?.get(relKey)?.delete(line);
+  } else {
+    lines.add(line);
+  }
   if (lines.size === 0) {
     fileMap.delete(relKey);
   }
@@ -109,9 +162,12 @@ export function toggleDebugBreakpoint(workingDirectory: string, relativePath: st
 
 export function clearWorkspaceDebugBreakpoints(workingDirectory?: string): void {
   if (workingDirectory) {
-    breakpointsByWorkspace.delete(normalizeRoot(workingDirectory));
+    const key = normalizeRoot(workingDirectory);
+    breakpointsByWorkspace.delete(key);
+    conditionsByWorkspace.delete(key);
   } else {
     breakpointsByWorkspace.clear();
+    conditionsByWorkspace.clear();
   }
   notifyDebugListeners();
 }
@@ -130,6 +186,7 @@ export async function launchDebugSession(
       program: normalizeRelPath(options.program),
       args: options.args ?? [],
       breakpoints: listWorkspaceDebugBreakpoints(workingDirectory),
+      conditions: listWorkspaceBreakpointConditions(workingDirectory),
       stop_on_entry: Boolean(options.stopOnEntry),
     }),
   });
@@ -172,6 +229,7 @@ export async function syncDebugBreakpoints(
     body: JSON.stringify({
       path: normalizeRelPath(relativePath),
       lines,
+      conditions: getFileBreakpointConditions(workingDirectory, relativePath),
     }),
   });
   if (!response.ok) {
@@ -221,4 +279,42 @@ export async function evaluateDebugExpression(
     throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
   }
   return (await response.json()) as { result: string; type: string };
+}
+
+export async function fetchFrameVariables(
+  workingDirectory: string,
+  sessionId: string,
+  frameId: number,
+): Promise<DebugVariable[]> {
+  const url = new URL(
+    `/api/workspace/debug/sessions/${encodeURIComponent(sessionId)}/frames/${frameId}/variables`,
+    apiBase(),
+  );
+  url.searchParams.set("workspace_root", workingDirectory);
+  appendWorkspaceOwner(url, workspaceRequestOwner());
+  const response = await fetchWithTimeout(url, { headers: authHeaders() });
+  if (!response.ok) {
+    throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+  }
+  const data = (await response.json()) as { variables?: DebugVariable[] };
+  return Array.isArray(data?.variables) ? data.variables : [];
+}
+
+export async function fetchChildVariables(
+  workingDirectory: string,
+  sessionId: string,
+  variablesReference: number,
+): Promise<DebugVariable[]> {
+  const url = new URL(
+    `/api/workspace/debug/sessions/${encodeURIComponent(sessionId)}/variables/${variablesReference}`,
+    apiBase(),
+  );
+  url.searchParams.set("workspace_root", workingDirectory);
+  appendWorkspaceOwner(url, workspaceRequestOwner());
+  const response = await fetchWithTimeout(url, { headers: authHeaders() });
+  if (!response.ok) {
+    throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+  }
+  const data = (await response.json()) as { variables?: DebugVariable[] };
+  return Array.isArray(data?.variables) ? data.variables : [];
 }

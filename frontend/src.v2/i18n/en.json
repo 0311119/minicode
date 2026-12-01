@@ -3167,5 +3167,7 @@
   "调用栈": "Call Stack",
   "未暂停在栈帧": "Not paused on a frame",
   "变量与求值": "Variables & Evaluate",
-  "表达式求值...": "Evaluate expression..."
+  "表达式求值...": "Evaluate expression...",
+  "设置条件": "Set condition",
+  "条件表达式（如 i == 3）": "Condition expression (e.g. i == 3)"
 }

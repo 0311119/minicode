@@ -1,23 +1,89 @@
 import { useEffect, useState } from "react";
-import { ArrowDown, ArrowRight, ArrowUp, Bug, Play, Square, Trash2 } from "../lib/icons";
+import { ArrowDown, ArrowRight, ArrowUp, Bug, ChevronDown, ChevronRight, Play, Square, Trash2 } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { toWorkspaceRelativePath } from "./useGitGutterDecorations";
 import {
   clearWorkspaceDebugBreakpoints,
   evaluateDebugExpression,
+  fetchChildVariables,
   fetchDebugSessionSnapshot,
+  fetchFrameVariables,
   getActiveDebugSession,
+  getFileBreakpointConditions,
+  getFileDebugBreakpoints,
   launchDebugSession,
   listWorkspaceDebugBreakpoints,
   sendDebugControlAction,
+  setDebugBreakpointCondition,
   subscribeWorkspaceDebug,
   syncDebugBreakpoints,
   toggleDebugBreakpoint,
   type DebugControlAction,
   type DebugSessionSnapshot,
+  type DebugVariable,
 } from "../lib/workspace-debug";
 import { pushToast } from "../overlays/ToastContainer";
+
+function VariableTreeRow({
+  variable,
+  depth,
+  workingDirectory,
+  sessionId,
+  childrenByRef,
+  expandedRefs,
+  onToggleExpand,
+}: {
+  variable: DebugVariable;
+  depth: number;
+  workingDirectory: string;
+  sessionId: string | undefined;
+  childrenByRef: Record<number, DebugVariable[]>;
+  expandedRefs: Record<number, boolean>;
+  onToggleExpand: (ref: number) => void;
+}) {
+  const ref = Number(variable.variablesReference || 0);
+  const expandable = ref > 0 && Boolean(sessionId);
+  const expanded = expandable && Boolean(expandedRefs[ref]);
+  const children = expandable ? childrenByRef[ref] : undefined;
+
+  return (
+    <div>
+      <div className="flex items-center gap-1 truncate" style={{ paddingLeft: depth * 12 }}>
+        {expandable ? (
+          <button
+            type="button"
+            className="inline-flex items-center justify-center border-0 bg-transparent p-0 cursor-pointer shrink-0"
+            style={{ color: "var(--text-muted)" }}
+            onClick={() => onToggleExpand(ref)}
+            aria-label={variable.name}
+          >
+            {expanded ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+          </button>
+        ) : (
+          <span className="inline-block w-[11px] shrink-0" />
+        )}
+        <span className="truncate">
+          <span style={{ color: "var(--accent-primary)" }}>{variable.name}</span>
+          <span style={{ color: "var(--text-muted)" }}> ({variable.type}) = </span>
+          <span>{variable.value}</span>
+        </span>
+      </div>
+      {expanded && children && children.map((child, idx) => (
+        <VariableTreeRow
+          key={`${ref}:${child.name}:${idx}`}
+          variable={child}
+          depth={depth + 1}
+          workingDirectory={workingDirectory}
+          sessionId={sessionId}
+          childrenByRef={childrenByRef}
+          expandedRefs={expandedRefs}
+          onToggleExpand={onToggleExpand}
+        />
+      ))}
+    </div>
+  );
+}
 
 export function DapDebugPanel() {
   const { t: tr } = useI18n();
@@ -35,6 +101,12 @@ export function DapDebugPanel() {
   const [evalInput, setEvalInput] = useState("");
   const [evalOutput, setEvalOutput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [selectedFrameId, setSelectedFrameId] = useState<number | null>(null);
+  const [frameVarsOverride, setFrameVarsOverride] = useState<DebugVariable[] | null>(null);
+  const [expandedRefs, setExpandedRefs] = useState<Record<number, boolean>>({});
+  const [childrenByRef, setChildrenByRef] = useState<Record<number, DebugVariable[]>>({});
+  const [editingCondKey, setEditingCondKey] = useState<string | null>(null);
+  const [condDraft, setCondDraft] = useState("");
   const [, setEpoch] = useState(0);
 
   const session: DebugSessionSnapshot | null = getActiveDebugSession();
@@ -66,10 +138,14 @@ export function DapDebugPanel() {
 
   useEffect(() => {
     const top = session?.status === "paused" ? session.stack_frames[0] : undefined;
+    setSelectedFrameId(top?.id ?? null);
+    setFrameVarsOverride(null);
+    setExpandedRefs({});
+    setChildrenByRef({});
     if (top?.path) {
       openEditorFile(top.path, undefined, { line: top.line, exact: true });
     }
-  }, [session?.session_id, session?.status, session?.stack_frames?.[0]?.path, session?.stack_frames?.[0]?.line, openEditorFile]);
+  }, [session?.session_id, session?.status, session?.stack_frames?.[0]?.id, session?.stack_frames?.[0]?.path, session?.stack_frames?.[0]?.line, openEditorFile]);
 
   const handleLaunch = async () => {
     if (!workingDirectory) return;
@@ -102,6 +178,40 @@ export function DapDebugPanel() {
     }
   };
 
+  const handleSelectFrame = async (frameId: number, path: string, line: number) => {
+    setSelectedFrameId(frameId);
+    setExpandedRefs({});
+    setChildrenByRef({});
+    if (path) {
+      openEditorFile(path, undefined, { line, exact: true });
+    }
+    if (!workingDirectory || !session || session.status !== "paused") return;
+    if (frameId === session.stack_frames[0]?.id) {
+      setFrameVarsOverride(null);
+      return;
+    }
+    try {
+      const vars = await fetchFrameVariables(workingDirectory, session.session_id, frameId);
+      setFrameVarsOverride(vars);
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  };
+
+  const handleToggleVariable = async (ref: number) => {
+    if (!workingDirectory || !session || ref <= 0) return;
+    const nextOpen = !expandedRefs[ref];
+    setExpandedRefs((prev) => ({ ...prev, [ref]: nextOpen }));
+    if (nextOpen && !childrenByRef[ref]) {
+      try {
+        const items = await fetchChildVariables(workingDirectory, session.session_id, ref);
+        setChildrenByRef((prev) => ({ ...prev, [ref]: items }));
+      } catch (error) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
+    }
+  };
+
   const handleEvaluate = async () => {
     if (!workingDirectory || !session || !evalInput.trim()) return;
     try {
@@ -109,7 +219,7 @@ export function DapDebugPanel() {
         workingDirectory,
         session.session_id,
         evalInput.trim(),
-        session.stack_frames[0]?.id ?? null,
+        selectedFrameId ?? session.stack_frames[0]?.id ?? null,
       );
       setEvalOutput(`${res.result}${res.type ? ` (${res.type})` : ""}`);
     } catch (error) {
@@ -119,6 +229,7 @@ export function DapDebugPanel() {
 
   const canStep = Boolean(session && session.status === "paused" && !busy);
   const canStop = Boolean(session && (session.status === "paused" || session.status === "running") && !busy);
+  const visibleVariables = frameVarsOverride ?? session?.variables ?? [];
 
   return (
     <div className="p-2.5 flex flex-col gap-2 text-xs h-full overflow-auto" style={{ color: "var(--text-primary)" }}>
@@ -247,35 +358,80 @@ export function DapDebugPanel() {
           {Object.keys(breakpoints).length === 0 ? (
             <div style={{ color: "var(--text-muted)" }}>{tr("点击行号旁或按 F9 设置断点")}</div>
           ) : (
-            Object.entries(breakpoints).flatMap(([file, lines]) =>
-              lines.map((ln) => (
-                <div key={`${file}:${ln}`} className="flex items-center justify-between gap-1 py-0.5 font-mono">
-                  <button
-                    type="button"
-                    className="text-left truncate border-0 bg-transparent p-0 cursor-pointer"
-                    style={{ color: "var(--text-primary)" }}
-                    onClick={() => openEditorFile(file, undefined, { line: ln, exact: true })}
-                  >
-                    {file}:{ln}
-                  </button>
-                  <button
-                    type="button"
-                    className="border-0 bg-transparent p-0 cursor-pointer"
-                    style={{ color: "var(--text-muted)" }}
-                    aria-label={`${file}:${ln}`}
-                    onClick={() => {
-                      if (!workingDirectory) return;
-                      const updated = toggleDebugBreakpoint(workingDirectory, file, ln);
-                      if (session && (session.status === "paused" || session.status === "running")) {
-                        void syncDebugBreakpoints(workingDirectory, session.session_id, file, updated).catch(() => {});
-                      }
-                    }}
-                  >
-                    ×
-                  </button>
-                </div>
-              )),
-            )
+            Object.entries(breakpoints).flatMap(([file, lines]) => {
+              const conds = workingDirectory ? getFileBreakpointConditions(workingDirectory, file) : {};
+              return lines.map((ln) => {
+                const bpKey = `${file}:${ln}`;
+                const cond = conds[ln] || "";
+                return (
+                  <div key={bpKey} className="flex flex-col gap-0.5 py-0.5 font-mono">
+                    <div className="flex items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        className="text-left truncate border-0 bg-transparent p-0 cursor-pointer flex-1 min-w-0"
+                        style={{ color: "var(--text-primary)" }}
+                        onClick={() => openEditorFile(file, undefined, { line: ln, exact: true })}
+                      >
+                        {file}:{ln}{cond ? ` [${cond}]` : ""}
+                      </button>
+                      <button
+                        type="button"
+                        className="border-0 bg-transparent px-1 py-0 cursor-pointer text-[10px]"
+                        style={{ color: "var(--text-muted)" }}
+                        title={tr("设置条件")}
+                        onClick={() => {
+                          setEditingCondKey((prev) => (prev === bpKey ? null : bpKey));
+                          setCondDraft(cond);
+                        }}
+                      >
+                        ?
+                      </button>
+                      <button
+                        type="button"
+                        className="border-0 bg-transparent p-0 cursor-pointer"
+                        style={{ color: "var(--text-muted)" }}
+                        aria-label={bpKey}
+                        onClick={() => {
+                          if (!workingDirectory) return;
+                          const updated = toggleDebugBreakpoint(workingDirectory, file, ln);
+                          if (session && (session.status === "paused" || session.status === "running")) {
+                            void syncDebugBreakpoints(workingDirectory, session.session_id, file, updated).catch(() => {});
+                          }
+                        }}
+                      >
+                        ×
+                      </button>
+                    </div>
+                    {editingCondKey === bpKey && workingDirectory && (
+                      <input
+                        type="text"
+                        className="px-1 py-0.5 rounded border text-[11px] font-mono"
+                        style={{ borderColor: "var(--border-subtle)", background: "var(--surface-sidebar)" }}
+                        placeholder={tr("条件表达式（如 i == 3）")}
+                        value={condDraft}
+                        onChange={(e) => setCondDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            setDebugBreakpointCondition(workingDirectory, file, ln, condDraft);
+                            setEditingCondKey(null);
+                            if (session && (session.status === "paused" || session.status === "running")) {
+                              void syncDebugBreakpoints(
+                                workingDirectory,
+                                session.session_id,
+                                file,
+                                getFileDebugBreakpoints(workingDirectory, file),
+                              ).catch(() => {});
+                            }
+                          } else if (e.key === "Escape") {
+                            setEditingCondKey(null);
+                          }
+                        }}
+                      />
+                    )}
+                  </div>
+                );
+              });
+            })
           )}
         </div>
 
@@ -284,19 +440,23 @@ export function DapDebugPanel() {
           {!session || session.stack_frames.length === 0 ? (
             <div style={{ color: "var(--text-muted)" }}>{tr("未暂停在栈帧")}</div>
           ) : (
-            session.stack_frames.map((frame) => (
-              <button
-                key={frame.id}
-                type="button"
-                className="w-full text-left truncate border-0 bg-transparent py-0.5 px-1 rounded cursor-pointer font-mono block"
-                style={{ color: "var(--text-primary)" }}
-                onClick={() => {
-                  if (frame.path) openEditorFile(frame.path, undefined, { line: frame.line, exact: true });
-                }}
-              >
-                {frame.name} ({frame.path || "?"}:{frame.line})
-              </button>
-            ))
+            session.stack_frames.map((frame) => {
+              const selected = (selectedFrameId ?? session.stack_frames[0]?.id) === frame.id;
+              return (
+                <button
+                  key={frame.id}
+                  type="button"
+                  className="w-full text-left truncate border-0 py-0.5 px-1 rounded cursor-pointer font-mono block"
+                  style={{
+                    color: selected ? "var(--accent-primary)" : "var(--text-primary)",
+                    background: selected ? "var(--accent-soft)" : "transparent",
+                  }}
+                  onClick={() => { void handleSelectFrame(frame.id, frame.path, frame.line); }}
+                >
+                  {frame.name} ({frame.path || "?"}:{frame.line})
+                </button>
+              );
+            })
           )}
         </div>
 
@@ -330,12 +490,17 @@ export function DapDebugPanel() {
             </div>
           )}
           <div className="flex-1 overflow-auto font-mono text-[11px]">
-            {session?.variables.map((v) => (
-              <div key={v.name} className="truncate">
-                <span style={{ color: "var(--accent-primary)" }}>{v.name}</span>
-                <span style={{ color: "var(--text-muted)" }}> ({v.type}) = </span>
-                <span>{v.value}</span>
-              </div>
+            {visibleVariables.map((v, idx) => (
+              <VariableTreeRow
+                key={`${v.name}:${idx}`}
+                variable={v}
+                depth={0}
+                workingDirectory={workingDirectory}
+                sessionId={session?.session_id}
+                childrenByRef={childrenByRef}
+                expandedRefs={expandedRefs}
+                onToggleExpand={(ref) => { void handleToggleVariable(ref); }}
+              />
             ))}
           </div>
         </div>
