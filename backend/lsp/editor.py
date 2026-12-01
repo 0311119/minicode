@@ -444,6 +444,14 @@ class EditorLanguageServers:
                 result = await self._await_document_operation(key, documents, snapshot_revision, format_python)
             elif method == "codeAction" and not client.capabilities.get("codeActionProvider"):
                 result = []
+            elif method == "documentHighlight" and not client.capabilities.get("documentHighlightProvider"):
+                result = []
+            elif method == "typeDefinition" and not client.capabilities.get("typeDefinitionProvider"):
+                result = []
+            elif method == "implementation" and not client.capabilities.get("implementationProvider"):
+                result = []
+            elif method == "inlayHint" and not client.capabilities.get("inlayHintProvider"):
+                result = []
             else:
                 result = await self._await_document_operation(key, documents, snapshot_revision, lambda: client._send_request(f"textDocument/{method}", params))
             self._check_snapshot(key, documents, snapshot_revision)

@@ -29,13 +29,17 @@ class EditorLanguageRequest(BaseModel):
         "completion",
         "hover",
         "definition",
+        "typeDefinition",
+        "implementation",
         "references",
+        "documentHighlight",
         "rename",
         "signatureHelp",
         "documentSymbol",
         "formatting",
         "diagnostics",
         "codeAction",
+        "inlayHint",
     ]
     documents: list[EditorDocument] = Field(min_length=1, max_length=1000)
     line: int = Field(default=0, ge=0)
@@ -114,7 +118,18 @@ async def editor_language_lifecycle(request: EditorLanguageLifecycleOperation, *
 
 
 def _empty_language_result(method: str):
-    if method in {"diagnostics", "completion", "references", "documentSymbol", "formatting", "codeAction"}:
+    if method in {
+        "diagnostics",
+        "completion",
+        "references",
+        "documentHighlight",
+        "typeDefinition",
+        "implementation",
+        "documentSymbol",
+        "formatting",
+        "codeAction",
+        "inlayHint",
+    }:
         return []
     if method == "rename":
         return {}
@@ -189,6 +204,16 @@ async def editor_language_request(
                 "end": {"line": end_line, "character": end_character},
             },
             "context": context_payload,
+        }
+    elif request.method == "inlayHint":
+        end_line = request.line if request.end_line is None else request.end_line
+        end_character = request.character if request.end_character is None else request.end_character
+        params = {
+            "textDocument": {"uri": path.uri if executor else path.as_uri()},
+            "range": {
+                "start": {"line": request.line, "character": request.character},
+                "end": {"line": end_line, "character": end_character},
+            },
         }
     else:
         params = {

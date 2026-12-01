@@ -273,8 +273,12 @@ class LSPClient:
             "capabilities": {
                 "textDocument": {
                     "definition": {"dynamicRegistration": False},
+                    "typeDefinition": {"dynamicRegistration": False},
+                    "implementation": {"dynamicRegistration": False},
                     "references": {"dynamicRegistration": False},
+                    "documentHighlight": {"dynamicRegistration": False},
                     "hover": {"dynamicRegistration": False},
+                    "inlayHint": {"dynamicRegistration": False},
                     "documentSymbol": {"dynamicRegistration": False, "hierarchicalDocumentSymbolSupport": True},
                     "codeAction": {
                         "dynamicRegistration": False,

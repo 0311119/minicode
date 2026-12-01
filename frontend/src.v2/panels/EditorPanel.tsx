@@ -2071,6 +2071,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   insertSpaces: preferences.insertSpaces,
                   detectIndentation: preferences.detectIndentation,
                   linkedEditing: preferences.linkedEditing,
+                  inlayHints: { enabled: preferences.inlayHints ? "on" : "off" },
                   lineNumbers: preferences.lineNumbers ? "on" : "off",
                   cursorBlinking: reducedMotion ? "solid" : "smooth",
                   cursorSmoothCaretAnimation: reducedMotion ? "off" : "on",

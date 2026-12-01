@@ -23,6 +23,9 @@ type CompletionItem = { label: string; kind?: number; detail?: string; documenta
 type Diagnostic = { range: Range; message: string; severity?: number; code?: string | number; source?: string };
 type LspWorkspaceEdit = { changes?: Record<string, TextEdit[]>; documentChanges?: Array<{ textDocument?: { uri: string }; edits?: TextEdit[] }> };
 type LspCodeAction = { title?: string; kind?: string; diagnostics?: Diagnostic[]; isPreferred?: boolean; disabled?: { reason?: string } | string; edit?: LspWorkspaceEdit; command?: unknown };
+type LspDocumentHighlight = { range: Range; kind?: number };
+type LspInlayHintLabelPart = { value: string; tooltip?: string | { value: string } };
+type LspInlayHint = { position: Position; label: string | LspInlayHintLabelPart[]; kind?: number; textEdits?: TextEdit[]; tooltip?: string | { value: string }; paddingLeft?: boolean; paddingRight?: boolean };
 const serverLanguages = ["python", "yaml", "c", "cpp"];
 const isCpp = (language: string) => language === "c" || language === "cpp";
 const SERVER_ID_LANGUAGES: Record<CodeNavigationServerId, readonly string[]> = {
@@ -242,7 +245,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     if (token.isCancellationRequested) throw new CancellationError();
     const controller = new AbortController();
     const subscription = token.onCancellationRequested(() => controller.abort(new CancellationError()));
-    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal, method !== "documentSymbol" && method !== "formatting" && method !== "codeAction"); }
+    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal, !["documentSymbol", "formatting", "codeAction", "documentHighlight", "inlayHint"].includes(method)); }
     catch (error) {
       if (error instanceof EditorLanguageDisabledError) {
         pushToast(error.message, "info");
@@ -408,9 +411,55 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
           return { actions, dispose() {} };
         },
       }),
+      monaco.languages.registerDocumentHighlightProvider(language, {
+        async provideDocumentHighlights(model, position, token) {
+          const result = await request<LspDocumentHighlight[] | null>(model, "documentHighlight", token, position);
+          if (!Array.isArray(result)) return [];
+          const highlightKinds = [
+            monaco.languages.DocumentHighlightKind.Text,
+            monaco.languages.DocumentHighlightKind.Read,
+            monaco.languages.DocumentHighlightKind.Write,
+          ];
+          return result.map((item) => ({
+            range: fromLspRange(item.range),
+            kind: highlightKinds[(item.kind ?? 1) - 1] ?? monaco.languages.DocumentHighlightKind.Text,
+          }));
+        },
+      }),
+      monaco.languages.registerInlayHintsProvider(language, {
+        async provideInlayHints(model, range, token) {
+          const result = await request<LspInlayHint[] | null>(
+            model,
+            "inlayHint",
+            token,
+            { lineNumber: range.startLineNumber, column: range.startColumn },
+            { end_line: range.endLineNumber - 1, end_character: range.endColumn - 1 },
+          );
+          if (!Array.isArray(result) || result.length === 0) return { hints: [], dispose() {} };
+          const hints: Monaco.languages.InlayHint[] = result.map((hint) => ({
+            position: { lineNumber: hint.position.line + 1, column: hint.position.character + 1 },
+            label: typeof hint.label === "string"
+              ? hint.label
+              : hint.label.map((part) => ({
+                label: part.value,
+                ...(part.tooltip ? { tooltip: markdown(part.tooltip) } : {}),
+              })),
+            ...(hint.kind !== undefined ? { kind: hint.kind } : {}),
+            ...(hint.tooltip ? { tooltip: markdown(hint.tooltip) } : {}),
+            ...(hint.paddingLeft !== undefined ? { paddingLeft: hint.paddingLeft } : {}),
+            ...(hint.paddingRight !== undefined ? { paddingRight: hint.paddingRight } : {}),
+            ...(hint.textEdits?.length
+              ? { textEdits: hint.textEdits.map((edit) => ({ range: fromLspRange(edit.range), text: edit.newText })) }
+              : {}),
+          }));
+          return { hints, dispose() {} };
+        },
+      }),
     );
     if (language === "python" || isCpp(language)) disposables.push(
       monaco.languages.registerDefinitionProvider(language, { async provideDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "definition", token, position)); } }),
+      monaco.languages.registerTypeDefinitionProvider(language, { async provideTypeDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "typeDefinition", token, position)); } }),
+      monaco.languages.registerImplementationProvider(language, { async provideImplementation(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "implementation", token, position)); } }),
       monaco.languages.registerReferenceProvider(language, { async provideReferences(model, position, _context, token) { return asLocations(await request<Location[] | null>(model, "references", token, position)); } }),
       monaco.languages.registerRenameProvider(language, {
         async provideRenameEdits(model, position, newName, token) {

@@ -17,6 +17,7 @@ export interface WorkbenchPreferences {
   insertSpaces: boolean;
   detectIndentation: boolean;
   linkedEditing: boolean;
+  inlayHints: boolean;
   fontLigatures: boolean;
   lineHeightRatio: number;
   renderWhitespace: "none" | "boundary" | "selection" | "trailing" | "all";
@@ -46,7 +47,7 @@ export const defaultWorkbenchPreferences: WorkbenchPreferences = {
   aiEnabled: false, aiModel: "", aiProvider: "", aiMaxTokens: 256,
   proseSize: 14,
   wordWrap: true, minimap: true, tabSize: 4, insertSpaces: true,
-  detectIndentation: true, linkedEditing: false, fontLigatures: false, lineHeightRatio: 1.8,
+  detectIndentation: true, linkedEditing: false, inlayHints: true, fontLigatures: false, lineHeightRatio: 1.8,
   renderWhitespace: "selection", scrollBeyondLastLine: false, autoSave: "off", autoSaveDelay: 1000,
   formatOnSave: false, lineNumbers: true, stickyScroll: true, previewTabs: true, snippets: [],
 };

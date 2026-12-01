@@ -2107,6 +2107,7 @@
   "尾随": "Trailing",
   "全部": "All",
   "自动检测文件缩进": "Detect indentation",
+  "行内类型与参数提示": "Inlay hints",
   "HTML/JSX 联动标签编辑": "Linked editing",
   "字体连字": "Font ligatures",
   "允许滚动超过末行": "Scroll beyond last line",
