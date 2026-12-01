@@ -13,6 +13,7 @@ import { desktop, isDesktop, openExternal, ptyAckExit, ptyClear, ptyKill, ptyLis
 import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../protocol/official-agents";
+import { consumeTerminalTaskCommand, RUN_TERMINAL_TASK_EVENT } from "../lib/workspace-tasks";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import { isTerminalClearShortcut } from "../lib/shortcut-context";
@@ -355,6 +356,8 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const autoCreateAttemptedRef = useRef(false);
   const pendingLoginCommandRef = useRef<string | null>(null);
   const pendingLoginTimerRef = useRef<number | null>(null);
+  const pendingTaskCommandRef = useRef<string | null>(null);
+  const pendingTaskTimerRef = useRef<number | null>(null);
 
   const activeSession = terminalSessions.find((session) => (
     session.id === activeTerminalSessionId && session.conversationId === conversationId
@@ -600,7 +603,59 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     };
   }, []);
 
+  useEffect(() => {
+    const queueTask = () => {
+      const cmd = consumeTerminalTaskCommand();
+      if (cmd) pendingTaskCommandRef.current = cmd;
+      setTaskTrigger(value => value + 1);
+    };
+    const initialTask = consumeTerminalTaskCommand();
+    if (initialTask) pendingTaskCommandRef.current = initialTask;
+    window.addEventListener(RUN_TERMINAL_TASK_EVENT, queueTask);
+    return () => {
+      window.removeEventListener(RUN_TERMINAL_TASK_EVENT, queueTask);
+      if (pendingTaskTimerRef.current !== null) {
+        window.clearTimeout(pendingTaskTimerRef.current);
+        pendingTaskTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const [loginTrigger, setLoginTrigger] = useState(0);
+  const [taskTrigger, setTaskTrigger] = useState(0);
+
+  useEffect(() => {
+    const cmd = pendingTaskCommandRef.current;
+    if (!cmd) return;
+    const state = useAppStore.getState();
+    const owner = state.conversationId || "";
+    if (!owner || !state.workingDirectory) return;
+    if (!visible || !terminalReady || booting || loadedConversationId !== conversationId) return;
+    const runningSession = (state.activeTerminalSessionId
+      ? state.terminalSessions.find(s => s.id === state.activeTerminalSessionId && s.status === "running" && s.conversationId === owner)
+      : undefined)
+      ?? state.terminalSessions.find(s => s.status === "running" && s.conversationId === owner);
+    if (!runningSession) {
+      if (!creatingRef.current && termRef.current) {
+        autoCreateAttemptedRef.current = true;
+        void createSession();
+      }
+      return;
+    }
+    pendingTaskCommandRef.current = null;
+    if (state.activeTerminalSessionId !== runningSession.id) {
+      state.setActiveTerminalSession(runningSession.id);
+    }
+    if (pendingTaskTimerRef.current !== null) {
+      window.clearTimeout(pendingTaskTimerRef.current);
+    }
+    pendingTaskTimerRef.current = window.setTimeout(() => {
+      pendingTaskTimerRef.current = null;
+      if (!isCurrentConversation(owner)) return;
+      writeToSession(runningSession.id, `${cmd}\r`);
+      termRef.current?.focus?.();
+    }, 120);
+  }, [visible, terminalReady, booting, autoCreating, loadedConversationId, conversationId, terminalSessions, activeTerminalSessionId, taskTrigger]);
 
   useEffect(() => {
     const cmd = pendingLoginCommandRef.current;

@@ -241,7 +241,7 @@ export async function resolveEditorConfigForFile(
 }
 
 /** Strip JSONC comments and trailing commas without altering string contents. */
-function cleanJsonc(raw: string): string {
+export function cleanJsonc(raw: string): string {
   let out = "";
   let inString = false;
   let escaped = false;

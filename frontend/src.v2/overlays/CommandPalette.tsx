@@ -24,6 +24,7 @@ import type { WorkspaceFileSearchTarget } from "../stores/types";
 import { currentNewConversationOptions } from "../lib/new-conversation";
 import { setCodeMainChatVisible } from "../shell/code-main-chat";
 import { cancelEditorTextFocus, requestEditorTextFocus } from "../panels/editorTextFocus";
+import { TaskRunnerModal } from "./TaskRunnerModal";
 import "./CommandPalette.css";
 import "./UnifiedSearchDialog.css";
 
@@ -115,10 +116,17 @@ function FileContentCommandMenu({ target }: { target: WorkspaceFileSearchTarget 
 
 export const CommandPalette = () => {
   const target = useAppStore(state => state.workspaceSearchTarget);
-  return target ? <FileContentCommandMenu target={target} /> : <CommandPaletteActions />;
+  const [taskRunnerOpen, setTaskRunnerOpen] = useState(false);
+  if (target) return <FileContentCommandMenu target={target} />;
+  return (
+    <>
+      <CommandPaletteActions onOpenTaskRunner={() => queueMicrotask(() => setTaskRunnerOpen(true))} />
+      <TaskRunnerModal open={taskRunnerOpen} onClose={() => setTaskRunnerOpen(false)} />
+    </>
+  );
 };
 
-const CommandPaletteActions = () => {
+const CommandPaletteActions = ({ onOpenTaskRunner }: { onOpenTaskRunner?: () => void }) => {
   const { t: tr } = useI18n();
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const appMode = useAppStore((s) => s.appMode);
@@ -503,6 +511,14 @@ const CommandPaletteActions = () => {
       hint: tr("终端与进程"),
       group: "工作区",
       run: openTerminal,
+    },
+    {
+      id: "workspace.run-task",
+      codeOnly: true,
+      label: tr("运行工作区任务"),
+      hint: "npm / tasks.json / make",
+      group: "工作区",
+      run: () => onOpenTaskRunner?.(),
     },
     ...(globalSearchEnabled ? [{
       id: "quick.open",
