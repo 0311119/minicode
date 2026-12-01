@@ -45,6 +45,15 @@ const SEMANTIC_TOKEN_MODIFIERS = [
   "abstract", "async", "modification", "documentation", "defaultLibrary",
 ] as const;
 const serverLanguages = ["python", "yaml", "c", "cpp", "go", "rust"];
+const CUSTOM_LSP_LANGUAGE_RE = /^[a-z0-9][a-z0-9._+-]{0,31}$/;
+export type CustomEditorLanguageServer = {
+  language: string;
+  server_id?: string;
+  display_name?: string;
+};
+const registeredLanguagesByMonaco = new WeakMap<typeof Monaco, Set<string>>();
+const clientRegistrarsByMonaco = new WeakMap<typeof Monaco, (language: string, displayName?: string) => boolean>();
+const discoveredCustomWorkspacesByMonaco = new WeakMap<typeof Monaco, Set<string>>();
 const isCpp = (language: string) => language === "c" || language === "cpp";
 const isRichNavLanguage = (language: string) =>
   language === "python" || isCpp(language) || language === "go" || language === "rust";
@@ -399,7 +408,16 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
   const kindMap = [kinds.Text, kinds.Method, kinds.Function, kinds.Constructor, kinds.Field, kinds.Variable, kinds.Class,
     kinds.Interface, kinds.Module, kinds.Property, kinds.Unit, kinds.Value, kinds.Enum, kinds.Keyword, kinds.Snippet,
     kinds.Color, kinds.File, kinds.Reference, kinds.Folder, kinds.EnumMember, kinds.Constant, kinds.Struct, kinds.Event, kinds.Operator, kinds.TypeParameter];
-  for (const language of serverLanguages) {
+  const registeredLanguages = registeredLanguagesByMonaco.get(monaco) ?? new Set<string>();
+  registeredLanguagesByMonaco.set(monaco, registeredLanguages);
+  const registerLanguageProviders = (rawLanguage: string, displayName?: string): boolean => {
+    const language = rawLanguage.trim().toLowerCase();
+    if (!CUSTOM_LSP_LANGUAGE_RE.test(language)) return false;
+    if (displayName?.trim() && !LSP_DISPLAY_NAMES[language]) {
+      LSP_DISPLAY_NAMES[language] = displayName.trim();
+    }
+    if (registeredLanguages.has(language)) return false;
+    registeredLanguages.add(language);
     disposables.push(
       monaco.languages.registerCompletionItemProvider(language, {
         triggerCharacters: isCpp(language) ? [".", ":", " ", '"', "'", "#", "<", "/", ">"] : [".", ":", " ", '"', "'"],
@@ -566,7 +584,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         })]
         : []),
     );
-    if (isRichNavLanguage(language)) disposables.push(
+    if (isRichNavLanguage(language) || !serverLanguages.includes(language)) disposables.push(
       monaco.languages.registerDefinitionProvider(language, { async provideDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "definition", token, position)); } }),
       monaco.languages.registerTypeDefinitionProvider(language, { async provideTypeDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "typeDefinition", token, position)); } }),
       monaco.languages.registerImplementationProvider(language, { async provideImplementation(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "implementation", token, position)); } }),
@@ -597,11 +615,28 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         },
       }),
     );
+    return true;
+  };
+  for (const language of serverLanguages) {
+    registerLanguageProviders(language);
   }
   const modelSubscriptions = new Map<Monaco.editor.ITextModel, () => void>();
   const modelControllers = new Map<Monaco.editor.ITextModel, { scan: () => void; stop: (clearMarkers?: boolean) => void }>();
   const observe = (model: Monaco.editor.ITextModel) => {
-    if (!serverLanguages.includes(model.getLanguageId()) || model.uri.scheme !== "file" || modelSubscriptions.has(model)) return;
+    const langId = model.getLanguageId();
+    if (!registeredLanguages.has(langId)) {
+      const root = useAppStore.getState().workingDirectory;
+      if (model.uri.scheme === "file" && root && langId && langId !== "plaintext") {
+        const seenRoots = discoveredCustomWorkspacesByMonaco.get(monaco) ?? new Set<string>();
+        if (!seenRoots.has(root)) {
+          seenRoots.add(root);
+          discoveredCustomWorkspacesByMonaco.set(monaco, seenRoots);
+          void discoverCustomEditorLanguageServers(monaco, root);
+        }
+      }
+      return;
+    }
+    if (model.uri.scheme !== "file" || modelSubscriptions.has(model)) return;
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
     const stop = (clearMarkers = false) => {
@@ -646,7 +681,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     const detail = event instanceof CustomEvent ? (event.detail as CodeNavigationSettingsChangedDetail | null | undefined) : null;
     if (detail?.reason === "stop") {
       const targets = new Set(
-        detail.stopped_server_id ? SERVER_ID_LANGUAGES[detail.stopped_server_id] : serverLanguages,
+        detail.stopped_server_id ? SERVER_ID_LANGUAGES[detail.stopped_server_id] : [...registeredLanguages],
       );
       if (effectiveOwner) {
         targets.forEach((lang) => {
@@ -703,7 +738,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       if (changed?.enabled !== undefined) {
         if (!detailGlobalEnabled) {
           if (effectiveOwner) {
-            serverLanguages.forEach((lang) => {
+            registeredLanguages.forEach((lang) => {
               bumpLanguageStopGeneration(effectiveOwner, lang);
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
             });
@@ -712,7 +747,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
           return;
         }
         if (effectiveOwner) {
-          serverLanguages.forEach((lang) => {
+          registeredLanguages.forEach((lang) => {
             if (languageEnabled(lang)) {
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
               if (currentProjectEnabled) effectiveOwner.stoppedLanguages.delete(lang);
@@ -744,7 +779,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         const effectiveProjectEnabled = currentProject ? currentProject.enabled : changed.project_enabled !== false;
         if (!detailGlobalEnabled || !effectiveProjectEnabled) {
           if (effectiveOwner) {
-            serverLanguages.forEach((lang) => {
+            registeredLanguages.forEach((lang) => {
               bumpLanguageStopGeneration(effectiveOwner, lang);
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
             });
@@ -755,7 +790,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
           return;
         }
         if (effectiveOwner) {
-          serverLanguages.forEach((lang) => {
+          registeredLanguages.forEach((lang) => {
             if (languageEnabled(lang)) {
               effectiveOwner.stoppedLanguages.delete(lang);
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
@@ -795,6 +830,11 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
   if (typeof window !== "undefined") {
     window.addEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, onCodeNavigationChanged);
   }
+  clientRegistrarsByMonaco.set(monaco, (language, displayName) => {
+    if (!registerLanguageProviders(language, displayName)) return false;
+    monaco.editor.getModels().forEach(observe);
+    return true;
+  });
   monaco.editor.getModels().forEach(observe);
   disposables.push(monaco.editor.onDidCreateModel(observe), monaco.editor.onDidChangeModelLanguage(({ model }) => {
     const owner = languageOwners.get(monaco);
@@ -806,6 +846,9 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
   }));
   return {
     dispose() {
+      clientRegistrarsByMonaco.delete(monaco);
+      registeredLanguagesByMonaco.delete(monaco);
+      discoveredCustomWorkspacesByMonaco.delete(monaco);
       if (typeof window !== "undefined") {
         window.removeEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, onCodeNavigationChanged);
       }
@@ -814,4 +857,39 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       modelControllers.clear();
     },
   };
+}
+
+export function registerCustomEditorLanguages(
+  monaco: typeof Monaco,
+  servers: ReadonlyArray<CustomEditorLanguageServer>,
+): string[] {
+  const register = clientRegistrarsByMonaco.get(monaco);
+  if (!register) return [];
+  const added: string[] = [];
+  for (const spec of servers) {
+    const language = typeof spec?.language === "string" ? spec.language.trim().toLowerCase() : "";
+    if (!language || !CUSTOM_LSP_LANGUAGE_RE.test(language)) continue;
+    const displayName = spec.display_name || spec.server_id || language;
+    if (register(language, displayName)) added.push(language);
+  }
+  return added;
+}
+
+export async function discoverCustomEditorLanguageServers(
+  monaco: typeof Monaco,
+  workspaceRoot = useAppStore.getState().workingDirectory,
+): Promise<string[]> {
+  if (!workspaceRoot || !clientRegistrarsByMonaco.get(monaco)) return [];
+  try {
+    const url = new URL("/api/workspace/language/servers", apiBase());
+    url.searchParams.set("workspace_root", workspaceRoot);
+    appendWorkspaceOwner(url, workspaceRequestOwner());
+    const response = await fetchWithTimeout(url, { headers: authHeaders() });
+    if (!response.ok) return [];
+    const body = await response.json() as { custom?: unknown };
+    if (!Array.isArray(body?.custom)) return [];
+    return registerCustomEditorLanguages(monaco, body.custom as CustomEditorLanguageServer[]);
+  } catch {
+    return [];
+  }
 }

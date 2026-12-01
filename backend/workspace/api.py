@@ -7,7 +7,7 @@ import base64
 from contextlib import aclosing, asynccontextmanager, suppress
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -407,6 +407,31 @@ def create_workspace_router() -> APIRouter:
         from .editor_language import editor_language_http_request
         target = service if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote else _local_service(service)
         return await editor_language_http_request(http_request, target, request, binding_token=window_binding_token)
+
+    @router.get("/language/servers")
+    async def workspace_language_servers_api(
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        from backend.lsp.editor import load_custom_editor_lsp_servers
+
+        resolved_root = (
+            service.workspace_root_path()
+            if hasattr(service, "workspace_root_path")
+            else workspace_root
+        )
+        custom = await asyncio.to_thread(load_custom_editor_lsp_servers, resolved_root)
+        return {
+            "builtin": ["python", "yaml", "c", "cpp", "go", "rust"],
+            "custom": [
+                {
+                    "language": lang,
+                    "server_id": spec["server_id"],
+                    "display_name": spec["server_id"],
+                }
+                for lang, spec in sorted(custom.items())
+            ],
+        }
 
     @router.post("/language/lifecycle")
     async def workspace_language_lifecycle_api(
