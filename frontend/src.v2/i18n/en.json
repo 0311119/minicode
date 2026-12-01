@@ -3115,5 +3115,12 @@
   "默认 Shell": "Default Shell",
   "请先打开工作区并选择一个会话以运行 Shell 命令。": "Open a workspace and select a conversation to run a shell command.",
   "当前会话正在运行中，请等待完成后再执行 Shell 命令。": "Wait for the active turn to finish before running a shell command.",
-  "执行 Shell 命令失败": "Failed to execute shell command"
+  "执行 Shell 命令失败": "Failed to execute shell command",
+  "拆分编辑器": "Split editor",
+  "选择拆分编辑器文件": "Select split editor file",
+  "交换左右分栏": "Swap split groups",
+  "关闭拆分编辑器": "Close split editor",
+  "在右侧拆分编辑器": "Split editor right",
+  "在右侧拆分打开": "Open to the right",
+  "该文件类型暂不支持在拆分栏中预览": "This file type cannot be previewed in the split pane"
 }

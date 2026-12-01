@@ -15,7 +15,7 @@ const configuredShortcut = (bindings: readonly string[] | undefined): string => 
 
 const withShortcut = (label: string, shortcut: string): string => (shortcut ? `${label} · ${shortcut}` : label);
 
-export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, showMarkdownSplit = false, markdownSplit = false, onToggleMarkdownSplit, canCompareSaved = false, onCompareSaved, onCompareClipboard, onCompareGitHead, onInlineAiEdit, onOpenTimeline, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
+export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, showMarkdownSplit = false, markdownSplit = false, onToggleMarkdownSplit, splitOpen = false, onToggleSplitEditor, canCompareSaved = false, onCompareSaved, onCompareClipboard, onCompareGitHead, onInlineAiEdit, onOpenTimeline, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
   onAction: (action: EditorAction) => void;
   supportedActions: EditorAction[];
   actionShortcuts?: Partial<Record<EditorAction, string>>;
@@ -31,6 +31,8 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
   showMarkdownSplit?: boolean;
   markdownSplit?: boolean;
   onToggleMarkdownSplit?: () => void;
+  splitOpen?: boolean;
+  onToggleSplitEditor?: () => void;
   canCompareSaved?: boolean;
   onCompareSaved?: () => void;
   onCompareClipboard?: () => void;
@@ -90,6 +92,7 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
       ...(onToggleColumnSelection ? [{ label: tr("列选择模式"), checked: columnSelection, checkType: "checkbox" as const, onClick: onToggleColumnSelection }] : []),
       ...(onToggleGitBlame ? [{ label: tr("显示行内 Git Blame"), checked: gitBlameInline, checkType: "checkbox" as const, onClick: onToggleGitBlame }] : []),
       ...(showMarkdownSplit && onToggleMarkdownSplit ? [{ label: tr("分栏预览"), checked: markdownSplit, checkType: "checkbox" as const, onClick: onToggleMarkdownSplit }] : []),
+      ...(onToggleSplitEditor ? [{ label: splitOpen ? tr("关闭拆分编辑器") : tr("在右侧拆分编辑器"), onClick: onToggleSplitEditor }] : []),
       ...(onCompareSaved ? [{ label: tr("与已保存内容对比"), disabled: !canCompareSaved, onClick: onCompareSaved }] : []),
       ...(onCompareClipboard ? [{ label: tr("与剪贴板对比"), onClick: onCompareClipboard }] : []),
       ...(onCompareGitHead ? [{ label: tr("与 Git HEAD 对比"), onClick: onCompareGitHead }] : []),

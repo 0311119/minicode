@@ -514,3 +514,13 @@ button.mc-editor-status-cursor:focus-visible { outline: 1px solid var(--accent-p
 .mc-editor-breadcrumb-file-icon { display: inline-flex; flex: 0 0 16px; align-items: center; justify-content: center; }
 .mc-editor-breadcrumb-tree-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 22px; }
 .mc-editor-breadcrumb-message { padding: 4px 8px; color: var(--text-secondary); white-space: normal; }
+.mc-editor-split-container { display: flex; flex: 1 1 0; min-height: 0; min-width: 0; overflow: hidden; }
+.mc-editor-split-primary,
+.mc-editor-split-secondary { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
+.mc-editor-split-secondary { border-left: 1px solid var(--border-subtle); background: var(--surface-base); }
+.mc-editor-split-header { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--border-subtle); background: var(--surface-sidebar); font-size: var(--text-xs); }
+.mc-editor-split-select { flex: 1 1 0; min-width: 0; height: 22px; padding: 0 6px; border: 1px solid var(--border-subtle); border-radius: 4px; background: var(--surface-raised); color: var(--text-primary); font: inherit; }
+.mc-editor-split-controls { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+.mc-editor-split-action { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); cursor: pointer; }
+.mc-editor-split-action:hover { background: var(--surface-hover); color: var(--text-primary); }
+.mc-editor-split-body { flex: 1 1 0; min-height: 0; min-width: 0; overflow: hidden; }

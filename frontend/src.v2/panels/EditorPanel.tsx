@@ -81,8 +81,18 @@ import { EditorNavigation, editorHistoryShortcuts } from "./editorNavigation";
 import { formatEditorModel } from "./editorNativeServices";
 import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePredictionTabAcceptance, triggerInlinePrediction } from "./editorInlineCompletion";
 import { editorLanguages, guessEditorLanguage as guessLanguage, loadEditorLanguages } from "./editorLanguages";
+import {
+  closeSecondaryGroup,
+  focusEditorGroup,
+  INITIAL_EDITOR_SPLIT_STATE,
+  openInSecondaryGroup,
+  swapSplitGroups,
+  syncSplitStateWithTabs,
+  type EditorSplitState,
+} from "./editorSplitGroups";
 const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => ({ default: module.EditorSymbols })));
 const LazyFileTimelineModal = lazy(() => import("./FileTimelineModal").then((module) => ({ default: module.FileTimelineModal })));
+const LazyEditorSplitPane = lazy(() => import("./EditorSplitPane").then((module) => ({ default: module.EditorSplitPane })));
 
 const LazyMonacoEditor = lazy(async () => {
   configureMiniCodeMonacoWorkers();
@@ -723,6 +733,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const setMinimap = (change: (value: boolean) => boolean) => useAppStore.getState().setWorkbenchPreferences({ minimap: change(minimap) });
   const markdownSessions = useRef(new Map<string, MarkdownEditorSession>());
   const [markdownSplitPreview, setMarkdownSplitPreview] = useState(false);
+  const [splitState, setSplitState] = useState<EditorSplitState>(INITIAL_EDITOR_SPLIT_STATE);
   const markdownSplitScrollRef = useRef<HTMLDivElement>(null);
   const [editorEpoch, setEditorEpoch] = useState(0);
   const [problemsSummary, setProblemsSummary] = useState({ errors: 0, warnings: 0, activeErrors: 0, activeWarnings: 0 });
@@ -779,6 +790,30 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const loadEpochRef = useRef(new Map<string, number>());
   const loadingTabsRef = useRef(new Map<string, { tab: EditorTab; workspace: string }>());
   const openingRequestsRef = useRef(new WeakSet<EditorOpenRequest>());
+
+  useEffect(() => {
+    setSplitState(INITIAL_EDITOR_SPLIT_STATE);
+  }, [workingDirectory]);
+
+  useEffect(() => {
+    setSplitState((prev) => syncSplitStateWithTabs(prev, tabs, activeTabPath, workingDirectory));
+  }, [tabs, activeTabPath, workingDirectory]);
+
+  const secondaryTab = useMemo(
+    () => (splitState.secondaryPath
+      ? tabs.find((tab) => editorPathsEqual(tab.path, splitState.secondaryPath, workingDirectory)) ?? null
+      : null),
+    [splitState.secondaryPath, tabs, workingDirectory],
+  );
+
+  const toggleSplitEditor = () => {
+    setSplitState((prev) => {
+      if (prev.secondaryPath) return closeSecondaryGroup();
+      if (!activeTab) return prev;
+      const otherTab = tabs.find((tab) => !editorPathsEqual(tab.path, activeTab.path, workingDirectory));
+      return openInSecondaryGroup(prev, (otherTab ?? activeTab).path, workingDirectory);
+    });
+  };
 
   const activeTab = tabs.find((tab) => editorPathsEqual(tab.path, activeTabPath, workingDirectory)) ?? null;
   const markdownScopeId = useMemo(
@@ -2145,6 +2180,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       showMarkdownSplit={canRenderMarkdown}
       markdownSplit={markdownSplitPreview}
       onToggleMarkdownSplit={() => setMarkdownSplitPreview((v) => !v)}
+      splitOpen={Boolean(secondaryTab)}
+      onToggleSplitEditor={activeTab ? toggleSplitEditor : undefined}
       canCompareSaved={Boolean(activeTab && !activeTab.readOnly && activeTab.content !== activeTab.original)}
       onCompareSaved={() => {
         if (!activeTab) return;
@@ -2250,6 +2287,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         event.preventDefault();
         event.stopPropagation();
         setWordWrap((value) => !value);
+      } else if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key === "\\" && activeTab) {
+        event.preventDefault();
+        event.stopPropagation();
+        toggleSplitEditor();
       }
         }}>
         <div ref={isCodeWorkbench ? toolbarRef : undefined} className="mc-editor-tabbar">
@@ -2464,6 +2505,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         </div>
       )}
 
+      {(() => {
+        const primaryPane = (
       <div className="flex-1 min-h-0 overflow-hidden flex flex-col relative" style={{ background: "var(--surface-base)" }}>
         {mergeConflicts.length > 0 && activeTab && !activeTab.readOnly && (
           <div
@@ -2850,6 +2893,47 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
           </div>
         )}
       </div>
+        );
+        if (!secondaryTab) return primaryPane;
+        return (
+          <div className="mc-editor-split-container" data-active-editor-group={splitState.activeGroup}>
+            <div
+              className="mc-editor-split-primary"
+              data-active-group={splitState.activeGroup === "primary" ? "true" : undefined}
+              onMouseDown={() => setSplitState((prev) => focusEditorGroup(prev, "primary"))}
+            >
+              {primaryPane}
+            </div>
+            <Suspense fallback={<EditorLoading />}>
+              <LazyEditorSplitPane
+                tabs={tabs}
+                secondaryTab={secondaryTab}
+                editable={isEditablePath(secondaryTab.path)}
+                workingDirectory={workingDirectory}
+                primaryPath={activeTabPath}
+                active={splitState.activeGroup === "secondary"}
+                monacoTheme={monacoTheme}
+                codeFontSize={codeFontSize}
+                preferences={preferences}
+                wordWrap={wordWrap}
+                minimap={minimap}
+                reducedMotion={reducedMotion}
+                MonacoEditorComponent={LazyMonacoEditor}
+                onSelectPath={(path) => setSplitState((prev) => openInSecondaryGroup(prev, path, workingDirectory))}
+                onFocus={() => setSplitState((prev) => focusEditorGroup(prev, "secondary"))}
+                onSwap={() => {
+                  const swapped = swapSplitGroups(splitState, activeTabPath, workingDirectory);
+                  setSplitState(swapped.split);
+                  if (swapped.nextPrimaryPath) setActiveTab(swapped.nextPrimaryPath);
+                }}
+                onClose={() => setSplitState(closeSecondaryGroup())}
+                onChangeContent={(path, content) => updateTabContent(path, content)}
+                onSaveTab={(tab) => { void saveTab(tab, workingDirectory, true); }}
+              />
+            </Suspense>
+          </div>
+        );
+      })()}
 
       {(() => {
         const secondaryStatus = (
@@ -3068,6 +3152,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             { label: tabs.find((tab) => tab.path === ctxMenu.path)?.pinned ? tr("取消固定标签") : tr("固定标签"),
               onClick: () => useAppStore.getState().pinEditorTab(ctxMenu.path, !tabs.find((tab) => tab.path === ctxMenu.path)?.pinned) },
             { label: tr("保留标签"), onClick: () => useAppStore.getState().keepEditorTab(ctxMenu.path) },
+            { label: tr("在右侧拆分打开"), onClick: () => setSplitState((prev) => openInSecondaryGroup(prev, ctxMenu.path, workingDirectory)) },
             { label: tr("关闭标签页"), onClick: () => handleCloseTab(ctxMenu.path, { allowPinned: true }) },
             {
               label: tr("关闭其他标签页"),
