@@ -1,6 +1,7 @@
 from __future__ import annotations
 import asyncio
 from pathlib import Path
+import re
 from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -12,8 +13,40 @@ from backend.services.github_service import (
 from backend.services.git_settings_service import get_git_preferences
 
 
+_STASH_REF_PATTERN = re.compile(r"^stash@\{\d+\}$")
+
+
+def validate_stash_ref(ref: str) -> str:
+    candidate = ref.strip()
+    if not _STASH_REF_PATTERN.match(candidate):
+        raise HTTPException(status_code=422, detail="无效的贮藏引用。")
+    return candidate
+
+
+def parse_stash_list_output(output: str) -> list[dict[str, str]]:
+    return [
+        {
+            "ref": line.split("\t", 1)[0],
+            "summary": line.split("\t", 1)[1] if "\t" in line else "",
+        }
+        for line in output.splitlines()
+        if line.strip()
+    ]
+
+
 class GitDeliveryRequest(BaseModel):
-    action: Literal["commit", "push", "draft_pr", "create_pr", "branch", "init"]
+    action: Literal[
+        "commit",
+        "push",
+        "draft_pr",
+        "create_pr",
+        "branch",
+        "init",
+        "stash_push",
+        "stash_pop",
+        "stash_apply",
+        "stash_drop",
+    ]
     message: str = Field(default="", max_length=20000)
     remote: str = ""
     branch: str = ""
@@ -23,6 +56,9 @@ class GitDeliveryRequest(BaseModel):
     expected_branch: str = ""
     expected_registration_id: str = ""
     force_with_lease: bool = False
+    amend: bool = False
+    stash_ref: str = ""
+    include_untracked: bool = False
 
 
 async def run_delivery_command(
@@ -61,7 +97,7 @@ async def git_delivery_status(root: Path, *, include_github: bool = True):
     )
     if status:
         return {"is_git_repo": False, "error": error, "preferences": get_git_preferences().model_dump()}
-    branch, remotes, upstream, log = await asyncio.gather(
+    branch, remotes, upstream, log, stashes = await asyncio.gather(
         run_delivery_command(root, ["git", "branch", "--show-current"]),
         run_delivery_command(root, ["git", "remote"]),
         run_delivery_command(
@@ -71,6 +107,9 @@ async def git_delivery_status(root: Path, *, include_github: bool = True):
         ),
         run_delivery_command(
             root, ["git", "log", "-8", "--format=%h%x09%s"], allow_failure=True
+        ),
+        run_delivery_command(
+            root, ["git", "stash", "list", "--format=%gd%x09%gs"], allow_failure=True
         ),
     )
     result = {
@@ -83,6 +122,7 @@ async def git_delivery_status(root: Path, *, include_github: bool = True):
             {"hash": line.split("\t", 1)[0], "subject": line.split("\t", 1)[1]}
             for line in log[0].splitlines()
         ],
+        "stashes": parse_stash_list_output(stashes[0]) if stashes[1] == 0 else [],
         "detached": not branch[0],
         "preferences": get_git_preferences().model_dump(),
     }
@@ -119,13 +159,47 @@ async def git_delivery_action(root: Path, request: GitDeliveryRequest):
             root, ["git", "switch", "-c", request.branch]
         )
     elif request.action == "commit":
-        if not request.message.strip():
-            raise HTTPException(status_code=422, detail="请填写提交说明。")
+        if request.amend:
+            if request.message.strip():
+                output, _, _ = await run_delivery_command(
+                    root,
+                    ["git", "commit", "--amend", "--file=-"],
+                    input_data=request.message.encode("utf-8"),
+                )
+            else:
+                output, _, _ = await run_delivery_command(
+                    root,
+                    ["git", "commit", "--amend", "--no-edit"],
+                )
+        else:
+            if not request.message.strip():
+                raise HTTPException(status_code=422, detail="请填写提交说明。")
+            output, _, _ = await run_delivery_command(
+                root,
+                ["git", "commit", "--file=-"],
+                input_data=request.message.encode("utf-8"),
+            )
+    elif request.action == "stash_push":
+        msg = request.message.strip()
         output, _, _ = await run_delivery_command(
             root,
-            ["git", "commit", "--file=-"],
-            input_data=request.message.encode("utf-8"),
+            [
+                "git",
+                "stash",
+                "push",
+                *(["-u"] if request.include_untracked else []),
+                *(["-m", msg] if msg else []),
+            ],
         )
+    elif request.action == "stash_apply":
+        ref = validate_stash_ref(request.stash_ref)
+        output, _, _ = await run_delivery_command(root, ["git", "stash", "apply", ref])
+    elif request.action == "stash_pop":
+        ref = validate_stash_ref(request.stash_ref)
+        output, _, _ = await run_delivery_command(root, ["git", "stash", "pop", ref])
+    elif request.action == "stash_drop":
+        ref = validate_stash_ref(request.stash_ref)
+        output, _, _ = await run_delivery_command(root, ["git", "stash", "drop", ref])
     elif request.action == "push":
         if not status["branch"] or request.remote not in status["remotes"]:
             raise HTTPException(

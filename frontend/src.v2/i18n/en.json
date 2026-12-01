@@ -2980,5 +2980,18 @@
   "只能移除未连接的远程连接": "Only disconnected connections can be removed",
   "无法保存远程连接": "Failed to save remote connections",
   "已保存 {name}，但无法通过 SSH 连接": "Saved {name}, but couldn't connect over SSH",
-  "无法保存自定义指令": "Unable to save instructions"
+  "无法保存自定义指令": "Unable to save instructions",
+  "修订上次提交 (--amend)": "Amend last commit (--amend)",
+  "修订上次提交": "Amend last commit",
+  "修改已推送的提交会改写历史，推送时可能需要强制推送。": "Amending a pushed commit rewrites history and may require a force push.",
+  "贮藏（{count}）": "Stashes ({count})",
+  "贮藏": "Stashes",
+  "贮藏说明": "Stash message",
+  "贮藏说明…": "Stash message…",
+  "包含未跟踪文件": "Include untracked files",
+  "贮藏更改": "Stash changes",
+  "应用": "Apply",
+  "弹出": "Pop",
+  "删除贮藏": "Drop stash",
+  "确认永久删除贮藏 {ref}？": "Drop stash {ref} permanently?"
 }
