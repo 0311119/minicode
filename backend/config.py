@@ -393,6 +393,7 @@ class AppConfig:
     subagent_clear_inherited_context_window: bool = False
     mcp_lazy_startup: bool = False
     enable_shell_snapshot: bool = False
+    enable_network_credential_masking: bool = False
     developer_instructions: str | None = None
 
 
@@ -929,6 +930,11 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     enable_shell_snapshot = _resolve_bool_setting(
         settings_data, "enable_shell_snapshot", "MINICODE_ENABLE_SHELL_SNAPSHOT"
     )
+    enable_network_credential_masking = _resolve_bool_setting(
+        settings_data,
+        "enable_network_credential_masking",
+        "MINICODE_ENABLE_NETWORK_CREDENTIAL_MASKING",
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1086,6 +1092,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         subagent_clear_inherited_context_window=subagent_clear_inherited_context_window,
         mcp_lazy_startup=mcp_lazy_startup,
         enable_shell_snapshot=enable_shell_snapshot,
+        enable_network_credential_masking=enable_network_credential_masking,
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 
