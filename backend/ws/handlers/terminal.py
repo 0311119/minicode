@@ -611,6 +611,36 @@ async def handle_terminal_exec(session: "WebSocketSession", data: dict[str, Any]
     return True
 
 
+async def handle_background_clean(session: "WebSocketSession", data: dict[str, Any]) -> bool:
+    conversation_id = str(
+        data.get("conversation_id")
+        or data.get("threadId")
+        or _active_conversation_id(session)
+    ).strip()
+    if not _known_conversation(session, conversation_id):
+        await emit_command_error(session, "background.clean", "Conversation not found")
+        return True
+    cleaned: list[str] = []
+    manager = getattr(session, "background_manager", None)
+    if manager is not None:
+        for item in manager.list_commands(include_completed=False, conversation_id=conversation_id):
+            command_id = str(item.get("command_id") or "").strip()
+            if not command_id:
+                continue
+            if await manager.cancel(command_id, conversation_id=conversation_id):
+                cleaned.append(command_id)
+    await session.emit_command_result(
+        "background.clean",
+        f"Cleaned {len(cleaned)} background command(s)",
+        data={
+            "conversation_id": conversation_id,
+            "cleaned_count": len(cleaned),
+            "cleaned_command_ids": cleaned,
+        },
+    )
+    return True
+
+
 HANDLERS: dict[str, Any] = {
     "terminal.create": handle_terminal_create,
     "terminal.input": handle_terminal_input,
@@ -624,4 +654,6 @@ HANDLERS: dict[str, Any] = {
     "terminal.mirror.output": handle_terminal_mirror_output,
     "terminal.mirror.exit": handle_terminal_mirror_exit,
     "terminal.exec": handle_terminal_exec,
+    "background.clean": handle_background_clean,
+    "thread/backgroundTerminals/clean": handle_background_clean,
 }

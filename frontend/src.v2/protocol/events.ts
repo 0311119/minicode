@@ -360,7 +360,9 @@ export type ClientCommandType =
   | PreviewClientCommandType
   | TerminalClientCommandType
   | WorkspaceClientCommandType
-  | CommonClientCommandType;
+  | CommonClientCommandType
+  | "background.clean"
+  | "thread/backgroundTerminals/clean";
 
 // ──────────────────────────────────────────────────────────────────
 // Catch-all for events without precise payload types.
@@ -1375,6 +1377,8 @@ export const CLIENT_COMMAND_TYPES: ReadonlySet<ClientCommandType> = new Set<Clie
   "terminal.mirror.created",
   "terminal.mirror.output",
   "terminal.mirror.exit",
+  "background.clean",
+  "thread/backgroundTerminals/clean",
   "terminal.exec",
   // Workspace
   "workspace.import",
