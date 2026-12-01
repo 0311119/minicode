@@ -651,3 +651,52 @@ it("Q4: restores owner backup and diff comments after snapshotWorkbenchState A->
   expect(readDiffCommentState(scopeA).comments[0]?.content[0]?.text).toBe("A backup comment");
   expect(queue.map(message => message.queueMessageId)).toEqual([first.queueMessageId, second.queueMessageId]);
 });
+
+it("Q6: keeps completed queuedEdit backup deferred while quote or diff comment remains, and restores once consumed", async () => {
+  const disposeRecovery = installQueuedEditRecovery();
+  try {
+    const scope = getDiffCommentScope(owner, root);
+    useAppStore.setState({ draft: "Q6 prior backup draft" });
+    await beginQueuedMessageEdit(owner, first);
+    hold = true;
+    const cancelPromise = cancelQueuedMessageEdit();
+    await waitFor(() => expect(pending).toHaveLength(1));
+
+    // User enters a new quote and diff comment while cancel is in-flight
+    useAppStore.setState({
+      draft: "",
+      attachments: [],
+      selectedMentions: [],
+      selectedSkills: [],
+      quotedMessage: { id: "q6-quote", role: "assistant", content: "new quote" },
+    });
+    setDiffComments(scope, [{
+      type: "comment",
+      position: { path: "q6.ts", side: "right", line: 7 },
+      content: [{ content_type: "text", text: "new diff comment" }],
+    }]);
+
+    let settled = false;
+    void cancelPromise.then(() => { settled = true; });
+    while (!settled) {
+      if (pending.length) pending.shift()!();
+      else await Promise.resolve();
+    }
+    expect(await cancelPromise).toBe(true);
+    expect(useAppStore.getState().queuedEdit?.completed).toBe(true);
+    expect(useAppStore.getState().draft).toBe("");
+
+    // Removing only the quote still leaves the diff comment -> backup must NOT restore yet
+    useAppStore.setState({ quotedMessage: null });
+    await act(async () => {});
+    expect(useAppStore.getState().queuedEdit?.completed).toBe(true);
+    expect(useAppStore.getState().draft).toBe("");
+
+    // Consuming the remaining diff comment triggers backup restoration
+    setDiffComments(scope, []);
+    await waitFor(() => expect(useAppStore.getState().draft).toBe("Q6 prior backup draft"));
+    expect(useAppStore.getState().queuedEdit).toBeUndefined();
+  } finally {
+    disposeRecovery();
+  }
+});
