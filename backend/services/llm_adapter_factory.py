@@ -477,8 +477,13 @@ def _bind_config_model_request_policy(adapter: LLMAdapter, config: "AppConfig", 
             if settings.provider in {"openai", "gcp"} or settings.aws is not None or azure:
                 support = "v2"
         if support is not None:
-            adapter.configure_remote_compaction(support,
-                charge_images=config.feature_flags.enabled("compaction_image_budget"))
+            adapter.configure_remote_compaction(
+                support,
+                charge_images=config.feature_flags.enabled("compaction_image_budget"),
+                retain_client_developer_messages=bool(
+                    getattr(config, "retain_client_developer_messages", False)
+                ),
+            )
     definition = adapter.provider_adapter_spec.model if adapter.provider_adapter_spec is not None else None
     policy = config.model_request_policy or resolve_model_request_policy(config, model=model, definition=definition,
         root_service_tier=effective.get("service_tier"))

@@ -328,7 +328,13 @@ def build_tool_registry(
         registry.register_command(command_definition["name"], command_definition)
 
     if effective_mcp_manager is not None:
-        register_mcp_tools(registry, effective_mcp_manager, artifact_store)
+        non_prefixed_cfg = bool(getattr(config_snapshot, "mcp_non_prefixed_tool_names", False))
+        register_mcp_tools(
+            registry,
+            effective_mcp_manager,
+            artifact_store,
+            use_mcp_prefix=False if non_prefixed_cfg else None,
+        )
 
     return registry
 

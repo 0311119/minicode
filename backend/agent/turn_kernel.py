@@ -30,6 +30,7 @@ from backend.agent.run_context import RunContext
 from backend.agent.runtime_spans import runtime_span
 from backend.agent.state import AgentState, TerminalReason, TerminalStatus
 from backend.agent.turn_input import TurnInput, TurnInputQueue
+from backend.agent.turn_trace import turn_trace_pop
 from backend.agent.provider_attempt import ProviderAttempt, provider_progress_id
 from backend.agent.stream_sanitizer import scrub_thinking_tags
 from backend.config import TokenBudget
@@ -982,7 +983,43 @@ class TurnKernel:
         if inspect.isawaitable(result):
             await result
 
+    def _flush_turn_critical_path_trace(
+        self,
+        *,
+        session_id: str,
+        state: AgentState,
+    ) -> None:
+        conv_id = getattr(state, "conversation_id", "") or self.run_record.conversation_id or session_id
+        if not conv_id:
+            return
+        trace = turn_trace_pop(f"turn[{conv_id}]")
+        if trace is not None and trace._spans and isinstance(getattr(self, "runtime", None), AgentRuntime):
+            self.runtime.record_turn_critical_path(trace)
+
     def finalize_checkpoint(
+        self,
+        *,
+        session_id: str,
+        user_message: str,
+        state: AgentState,
+        context_builder: ContextBuilder,
+        defer_completed_clear: bool = False,
+    ) -> str:
+        status = self._finalize_checkpoint_state(
+            session_id=session_id,
+            user_message=user_message,
+            state=state,
+            context_builder=context_builder,
+            defer_completed_clear=defer_completed_clear,
+        )
+        if not defer_completed_clear:
+            try:
+                self._flush_turn_critical_path_trace(session_id=session_id, state=state)
+            except Exception as exc:
+                logger.debug("Turn critical path export skipped: %s", exc)
+        return status
+
+    def _finalize_checkpoint_state(
         self,
         *,
         session_id: str,

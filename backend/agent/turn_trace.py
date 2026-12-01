@@ -23,6 +23,12 @@ MAX_TRACE_SPANS = 512
 _traces: dict[str, "TurnTrace"] = {}
 
 
+def _otlp_traces_enabled() -> bool:
+    return bool(
+        (os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or "").strip()
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CriticalPathSpan:
     span_id: str
@@ -256,7 +262,7 @@ def turn_trace_begin(label: str) -> TurnTrace:
 def turn_trace_shared(key: str) -> TurnTrace:
     """Return the running trace for ``key``, creating it on first use."""
 
-    if not ENABLED:
+    if not (ENABLED or _otlp_traces_enabled()):
         return TurnTrace(key)
     trace = _traces.get(key)
     if trace is None:
@@ -272,6 +278,12 @@ def turn_trace_reset(key: str) -> TurnTrace:
     """Begin a fresh timeline for a new turn, dropping the previous origin."""
 
     trace = TurnTrace(key)
-    if ENABLED:
+    if ENABLED or _otlp_traces_enabled():
         _traces[key] = trace
     return trace
+
+
+def turn_trace_pop(key: str) -> TurnTrace | None:
+    """Detach and return the trace recorded for ``key`` when a turn finishes."""
+
+    return _traces.pop(key, None)

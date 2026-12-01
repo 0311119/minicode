@@ -3095,7 +3095,10 @@ class ContextBuilder:
         deferred_tools_prompt_block = str(
             prompt_context.get("deferred_tools_prompt_block") or ""
         ).strip()
-        if not tool_runtime_guidance and not deferred_tools_prompt_block:
+        runtime_deltas = str(
+            prompt_context.get("runtime_deltas") or ""
+        ).strip()
+        if not tool_runtime_guidance and not deferred_tools_prompt_block and not runtime_deltas:
             return ""
         parts = [
             "<tool_runtime_context>",
@@ -3105,6 +3108,8 @@ class ContextBuilder:
             parts.extend(["", tool_runtime_guidance])
         if deferred_tools_prompt_block:
             parts.extend(["", deferred_tools_prompt_block])
+        if runtime_deltas:
+            parts.extend(["", runtime_deltas])
         parts.append("</tool_runtime_context>")
         return "\n".join(parts)
 

@@ -261,11 +261,30 @@ def _workspace_sandbox_policy(
     from backend.runtime_env import ShellEnvironmentPolicy
 
     snapshot = getattr(context, "sandbox_policy", None)
+    merged_env = (
+        {**snapshot.env_overrides, **dict(env_overrides or {})}
+        if isinstance(snapshot, SandboxPolicy)
+        else dict(env_overrides or {})
+    )
+    cfg = getattr(context, "config", None) or getattr(
+        getattr(context, "run_context", None), "config", None
+    )
+    if (
+        cfg is None
+        and os.environ.get("MINICODE_ENABLE_NETWORK_CREDENTIAL_MASKING", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    ):
+        from backend.config import load_config
+
+        cfg = load_config(cwd=workspace)
+    if cfg is not None and getattr(cfg, "enable_network_credential_masking", False):
+        merged_env = apply_optional_credential_masking(merged_env, cfg)
+
     if isinstance(snapshot, SandboxPolicy):
         return replace(
             snapshot,
             shell_environment_policy=worktree_shell_policy(snapshot.shell_environment_policy, workspace),
-            env_overrides={**snapshot.env_overrides, **dict(env_overrides or {})},
+            env_overrides=merged_env,
             timeout=timeout,
         )
     return SandboxPolicy(
@@ -273,7 +292,7 @@ def _workspace_sandbox_policy(
         shell_environment_policy=worktree_shell_policy(ShellEnvironmentPolicy(), workspace),
         writable_roots=_sandbox_writable_roots(workspace, context),
         allow_network=bool(getattr(context, "allow_network", False)),
-        env_overrides=dict(env_overrides or {}),
+        env_overrides=merged_env,
         timeout=timeout,
     )
 

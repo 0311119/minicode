@@ -19,6 +19,7 @@ DEFAULT_FEATURE_FLAGS: dict[str, bool] = {
     "async_compaction": False,
     "memories": False,
     "multi_agent": True,
+    "deferred_executor_wait_for_env": False,
     "goals": True,
     "sleep_tool": True,
     "current_time_reminder": False,
