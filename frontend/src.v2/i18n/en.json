@@ -3010,5 +3010,6 @@
   "已打开的编辑器（{count}）": "Open editors ({count})",
   "关闭 {name}": "Close {name}",
   "相对路径": "Relative path",
-  "已复制相对路径": "Copied relative path"
+  "已复制相对路径": "Copied relative path",
+  "从已打开列表关闭 {name}": "Close {name} from open editors"
 }

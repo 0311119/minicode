@@ -115,6 +115,7 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const consumeFileTreeRevealRequest = useAppStore((s) => s.consumeFileTreeRevealRequest);
   const activeEditorPath = useAppStore((s) => s.activeEditorPath);
   const editorTabs = useAppStore((s) => s.editorTabs);
+  const [openEditorsExpanded, setOpenEditorsExpanded] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const focusedTreePathRef = useRef<string | null>(null);
   const restoredScrollKeyRef = useRef<string | null>(null);
@@ -786,54 +787,61 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
         {renderToolbarMenu()}
       </div>
       {!hasQuery && editorTabs.length > 0 && (
-        <details className="file-tree-open-editors" style={{ padding: "4px 8px", borderBottom: "1px solid var(--border-subtle)", fontSize: "var(--text-xs)" }}>
+        <details
+          className="file-tree-open-editors"
+          open={openEditorsExpanded}
+          onToggle={(event) => setOpenEditorsExpanded(event.currentTarget.open)}
+          style={{ padding: "4px 8px", borderBottom: "1px solid var(--border-subtle)", fontSize: "var(--text-xs)" }}
+        >
           <summary style={{ cursor: "pointer", userSelect: "none", color: "var(--text-secondary)", fontWeight: 500 }}>
             {tr("已打开的编辑器（{count}）", { count: editorTabs.length })}
           </summary>
-          <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 4 }}>
-            {editorTabs.map((tab) => {
-              const isDirty = !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original;
-              const isActive = Boolean(activeEditorPath && isSameTreePath(tab.path, activeEditorPath, workingDirectory));
-              const label = tab.path.split(/[/\\]/).filter(Boolean).pop() || tab.path;
-              return (
-                <div key={tab.path} style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    aria-current={isActive ? "page" : undefined}
-                    onClick={() => {
-                      useAppStore.getState().openEditorFile(tab.path, label, { exact: true });
-                      onNavigate?.();
-                    }}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      justifyContent: "flex-start",
-                      textAlign: "left",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                      fontWeight: isActive ? 600 : 400,
-                      padding: "2px 4px",
-                      fontSize: "var(--text-xs)",
-                    }}
-                    title={tab.path}
-                  >
-                    {isDirty ? "● " : ""}{label}
-                  </button>
-                  <button
-                    type="button"
-                    className="mc-icon-button mc-icon-button-compact"
-                    aria-label={tr("关闭 {name}", { name: label })}
-                    title={tr("关闭 {name}", { name: label })}
-                    onClick={() => useAppStore.getState().closeEditorTab(tab.path)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
+          {openEditorsExpanded && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 4 }}>
+              {editorTabs.map((tab) => {
+                const isDirty = !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original;
+                const isActive = Boolean(activeEditorPath && isSameTreePath(tab.path, activeEditorPath, workingDirectory));
+                const label = tab.path.split(/[/\\]/).filter(Boolean).pop() || tab.path;
+                return (
+                  <div key={tab.path} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      aria-current={isActive ? "page" : undefined}
+                      onClick={() => {
+                        useAppStore.getState().openEditorFile(tab.path, label, { exact: true });
+                        onNavigate?.();
+                      }}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        justifyContent: "flex-start",
+                        textAlign: "left",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontWeight: isActive ? 600 : 400,
+                        padding: "2px 4px",
+                        fontSize: "var(--text-xs)",
+                      }}
+                      title={tab.path}
+                    >
+                      {isDirty ? "● " : ""}{label}
+                    </button>
+                    <button
+                      type="button"
+                      className="mc-icon-button mc-icon-button-compact"
+                      aria-label={tr("从已打开列表关闭 {name}", { name: label })}
+                      title={tr("从已打开列表关闭 {name}", { name: label })}
+                      onClick={() => useAppStore.getState().closeEditorTab(tab.path)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </details>
       )}
       {error && (
