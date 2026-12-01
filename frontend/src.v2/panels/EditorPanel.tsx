@@ -87,6 +87,7 @@ const LazyMonacoEditor = lazy(async () => {
 
 const LazyPdfPreview = lazy(() => import("./PdfAttachmentPreview").then((module) => ({ default: module.PdfAttachmentPreview })));
 const LazyLiveMarkdownEditor = lazy(() => import("./LiveMarkdownEditor").then((module) => ({ default: module.LiveMarkdownEditor })));
+const LazyMarkdownSplitPreview = lazy(() => import("./MarkdownSplitPreview").then((module) => ({ default: module.MarkdownSplitPreview })));
 const LazyMonacoDiffView = lazy(() => import("../components/MonacoDiffView").then((module) => ({ default: module.MonacoDiffView })));
 
 type MonacoEditorInstance = EditorTextSurface;
@@ -694,6 +695,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const setWordWrap = (change: (value: boolean) => boolean) => useAppStore.getState().setWorkbenchPreferences({ wordWrap: change(wordWrap) });
   const setMinimap = (change: (value: boolean) => boolean) => useAppStore.getState().setWorkbenchPreferences({ minimap: change(minimap) });
   const markdownSessions = useRef(new Map<string, MarkdownEditorSession>());
+  const [markdownSplitPreview, setMarkdownSplitPreview] = useState(false);
+  const markdownSplitScrollRef = useRef<HTMLDivElement>(null);
   const [editorEpoch, setEditorEpoch] = useState(0);
   const [problemsSummary, setProblemsSummary] = useState({ errors: 0, warnings: 0, activeErrors: 0, activeWarnings: 0 });
   const [bufferFormat, setBufferFormat] = useState<{ insertSpaces: boolean; tabSize: number; eol: "LF" | "CRLF" }>({
@@ -1915,6 +1918,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       onToggleColumnSelection={() => useAppStore.getState().setWorkbenchPreferences({ columnSelection: !preferences.columnSelection })}
       gitBlameInline={preferences.gitBlameInline}
       onToggleGitBlame={() => useAppStore.getState().setWorkbenchPreferences({ gitBlameInline: !preferences.gitBlameInline })}
+      showMarkdownSplit={canRenderMarkdown}
+      markdownSplit={markdownSplitPreview}
+      onToggleMarkdownSplit={() => setMarkdownSplitPreview((v) => !v)}
       canCompareSaved={Boolean(activeTab && !activeTab.readOnly && activeTab.content !== activeTab.original)}
       onCompareSaved={() => {
         if (!activeTab) return;
@@ -2215,40 +2221,66 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             <LargeFileNotice tab={activeTab} />
           ) : canRenderMarkdown ? (
             <div className="agent-edit-editor-host relative flex-1 min-h-0 flex flex-col">
-              <Suspense fallback={<EditorLoading />}>
-                <LazyLiveMarkdownEditor
-                  documentId={activeTab.id}
-                  sessions={markdownSessions.current}
-                  value={activeTab.content}
-                  readOnly={Boolean(activeTab.readOnly)}
-                  textScale={textScale}
-                  codeFontSize={codeFontSize}
-                  fonts={appearanceThemes[resolvedTheme]?.fonts}
-                  wordWrap={wordWrap}
-                  tabSize={preferences.tabSize}
-                  insertSpaces={preferences.insertSpaces}
-                  scopeId={markdownScopeId}
-                  components={markdownPreviewComponents}
-                  urlTransform={markdownUrlTransform}
-                  resolveUrl={resolveMarkdownUrl}
-                  onChange={(value) => updateTabContent(activeTab.path, value)}
-                  onMount={mountTextSurface}
-                  onActionShortcuts={(shortcuts) => {
-                    if (!shortcuts) {
-                      setMarkdownActionShortcuts((current) => current?.tabId === activeTab.id
-                        && workspaceRootsEqual(current.workspaceRoot, workingDirectory) ? null : current);
-                      return;
+              <div className={markdownSplitPreview ? "mc-md-split-pane" : "flex-1 min-h-0 flex flex-col"}>
+                <div
+                  className={markdownSplitPreview ? "mc-md-split-editor" : "flex-1 min-h-0 flex flex-col"}
+                  onScrollCapture={(event) => {
+                    if (!markdownSplitPreview || !markdownSplitScrollRef.current) return;
+                    const src = event.target as HTMLElement | null;
+                    if (!src || src.scrollHeight <= src.clientHeight) return;
+                    const ratio = src.scrollTop / (src.scrollHeight - src.clientHeight);
+                    const dst = markdownSplitScrollRef.current;
+                    if (dst.scrollHeight > dst.clientHeight) {
+                      dst.scrollTop = ratio * (dst.scrollHeight - dst.clientHeight);
                     }
-                    const current = useAppStore.getState();
-                    const tab = current.editorTabs.find((tab) => tab.id === activeTab.id);
-                    if (!workspaceRootsEqual(current.workingDirectory, workingDirectory) || !tab
-                      || !editorPathsEqual(tab.path, current.activeTabPath, workingDirectory)) return;
-                    setMarkdownActionShortcuts({ tabId: activeTab.id, workspaceRoot: workingDirectory, shortcuts });
                   }}
-                  bufferTransactions={activeTab.pendingBufferTransactions}
-                  onConsumeBufferTransactions={() => useAppStore.getState().consumeEditorBufferTransactions(activeTab.path, workingDirectory)}
-                />
-              </Suspense>
+                >
+                  <Suspense fallback={<EditorLoading />}>
+                    <LazyLiveMarkdownEditor
+                      documentId={activeTab.id}
+                      sessions={markdownSessions.current}
+                      value={activeTab.content}
+                      readOnly={Boolean(activeTab.readOnly)}
+                      textScale={textScale}
+                      codeFontSize={codeFontSize}
+                      fonts={appearanceThemes[resolvedTheme]?.fonts}
+                      wordWrap={wordWrap}
+                      tabSize={preferences.tabSize}
+                      insertSpaces={preferences.insertSpaces}
+                      scopeId={markdownScopeId}
+                      components={markdownPreviewComponents}
+                      urlTransform={markdownUrlTransform}
+                      resolveUrl={resolveMarkdownUrl}
+                      onChange={(value) => updateTabContent(activeTab.path, value)}
+                      onMount={mountTextSurface}
+                      onActionShortcuts={(shortcuts) => {
+                        if (!shortcuts) {
+                          setMarkdownActionShortcuts((current) => current?.tabId === activeTab.id
+                            && workspaceRootsEqual(current.workspaceRoot, workingDirectory) ? null : current);
+                          return;
+                        }
+                        const current = useAppStore.getState();
+                        const tab = current.editorTabs.find((tab) => tab.id === activeTab.id);
+                        if (!workspaceRootsEqual(current.workingDirectory, workingDirectory) || !tab
+                          || !editorPathsEqual(tab.path, current.activeTabPath, workingDirectory)) return;
+                        setMarkdownActionShortcuts({ tabId: activeTab.id, workspaceRoot: workingDirectory, shortcuts });
+                      }}
+                      bufferTransactions={activeTab.pendingBufferTransactions}
+                      onConsumeBufferTransactions={() => useAppStore.getState().consumeEditorBufferTransactions(activeTab.path, workingDirectory)}
+                    />
+                  </Suspense>
+                </div>
+                {markdownSplitPreview && (
+                  <Suspense fallback={<EditorLoading />}>
+                    <LazyMarkdownSplitPreview
+                      content={activeTab.content}
+                      components={markdownPreviewComponents}
+                      urlTransform={markdownUrlTransform}
+                      scrollRef={markdownSplitScrollRef}
+                    />
+                  </Suspense>
+                )}
+              </div>
               <AgentEditReviewBar
                 total={agentEditReview.total}
                 currentIndex={agentEditReview.currentIndex}

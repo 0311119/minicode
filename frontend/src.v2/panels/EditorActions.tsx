@@ -15,7 +15,7 @@ const configuredShortcut = (bindings: readonly string[] | undefined): string => 
 
 const withShortcut = (label: string, shortcut: string): string => (shortcut ? `${label} · ${shortcut}` : label);
 
-export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, canCompareSaved = false, onCompareSaved, onCompareClipboard, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
+export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, showMarkdownSplit = false, markdownSplit = false, onToggleMarkdownSplit, canCompareSaved = false, onCompareSaved, onCompareClipboard, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
   onAction: (action: EditorAction) => void;
   supportedActions: EditorAction[];
   actionShortcuts?: Partial<Record<EditorAction, string>>;
@@ -28,6 +28,9 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
   onToggleColumnSelection?: () => void;
   gitBlameInline?: boolean;
   onToggleGitBlame?: () => void;
+  showMarkdownSplit?: boolean;
+  markdownSplit?: boolean;
+  onToggleMarkdownSplit?: () => void;
   canCompareSaved?: boolean;
   onCompareSaved?: () => void;
   onCompareClipboard?: () => void;
@@ -82,6 +85,7 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
       ...(showMinimap ? [{ label: tr("显示代码缩略图"), checked: minimap, checkType: "checkbox" as const, onClick: onToggleMinimap }] : []),
       ...(onToggleColumnSelection ? [{ label: tr("列选择模式"), checked: columnSelection, checkType: "checkbox" as const, onClick: onToggleColumnSelection }] : []),
       ...(onToggleGitBlame ? [{ label: tr("显示行内 Git Blame"), checked: gitBlameInline, checkType: "checkbox" as const, onClick: onToggleGitBlame }] : []),
+      ...(showMarkdownSplit && onToggleMarkdownSplit ? [{ label: tr("分栏预览"), checked: markdownSplit, checkType: "checkbox" as const, onClick: onToggleMarkdownSplit }] : []),
       ...(onCompareSaved ? [{ label: tr("与已保存内容对比"), disabled: !canCompareSaved, onClick: onCompareSaved }] : []),
       ...(onCompareClipboard ? [{ label: tr("与剪贴板对比"), onClick: onCompareClipboard }] : []),
     ]} />}
