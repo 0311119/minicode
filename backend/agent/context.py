@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 import hashlib
 import html
 import inspect
@@ -620,6 +621,98 @@ def _has_leading_runtime_context(content: str) -> bool:
     return bool(_RUNTIME_BLOCK_RE.match(text))
 
 
+def _command_delta_signature(entry: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
+    return (
+        entry.get("status"),
+        entry.get("exit_code"),
+        entry.get("next_cursor"),
+        entry.get("output_path"),
+    )
+
+
+def compute_command_session_delta(
+    previous: Mapping[str, Mapping[str, Any]],
+    current: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Compute started, updated, and removed command session entries."""
+    current_by_id: dict[str, Mapping[str, Any]] = {}
+    for entry in current:
+        command_id = str(entry.get("command_id") or "").strip()
+        if command_id:
+            current_by_id[command_id] = entry
+
+    started: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    for command_id in sorted(current_by_id):
+        cur = current_by_id[command_id]
+        prev = previous.get(command_id)
+        if prev is None:
+            started.append(dict(cur))
+        elif _command_delta_signature(prev) != _command_delta_signature(cur):
+            updated.append({**dict(cur), "previous_status": prev.get("status")})
+
+    removed = sorted(cid for cid in previous if cid not in current_by_id)
+    if not (started or updated or removed):
+        return None
+    return {"started": started, "updated": updated, "removed": removed}
+
+
+def format_command_session_delta(
+    delta: Mapping[str, Any] | None,
+    *,
+    max_chars: int = 2000,
+) -> str:
+    """Render a compact, char-bounded command session delta block."""
+    if not delta:
+        return ""
+    lines: list[str] = []
+    for entry in delta.get("started") or ():
+        cmd = str(entry.get("command") or "")[:120]
+        lines.append(
+            f"+ {entry.get('command_id')} status={entry.get('status')} cursor={entry.get('next_cursor', 0)} cmd={cmd}"
+        )
+    for entry in delta.get("updated") or ():
+        lines.append(
+            f"~ {entry.get('command_id')} status={entry.get('previous_status')}->{entry.get('status')} exit={entry.get('exit_code')} cursor={entry.get('next_cursor', 0)}"
+        )
+    for command_id in delta.get("removed") or ():
+        lines.append(f"- {command_id}")
+    if not lines:
+        return ""
+
+    header = "<command_sessions_delta>\n"
+    footer = "\n</command_sessions_delta>"
+    budget = max(0, int(max_chars))
+    if budget <= len(header) + len(footer):
+        return (header + footer)[:budget]
+
+    body_budget = budget - len(header) - len(footer)
+    kept: list[str] = []
+    used = 0
+    for idx, line in enumerate(lines):
+        omitted = len(lines) - idx
+        omit_line = f"... ({omitted} more command changes omitted)"
+        addition = ("\n" if kept else "") + line
+        if used + len(addition) <= body_budget:
+            kept.append(line)
+            used += len(addition)
+            continue
+        omit_add = ("\n" if kept else "") + omit_line
+        if used + len(omit_add) <= body_budget:
+            kept.append(omit_line)
+        elif kept:
+            while kept and used + len("\n" + omit_line) > body_budget:
+                popped = kept.pop()
+                used -= len(popped) + (1 if kept else 0)
+                omitted += 1
+                omit_line = f"... ({omitted} more command changes omitted)"
+            if used + (1 if kept else 0) + len(omit_line) <= body_budget:
+                kept.append(omit_line)
+        break
+    body = "\n".join(kept)
+    return f"{header}{body}{footer}"
+
+
 class ContextBuilder:
     """Builds the active prompt context while keeping history compact."""
 
@@ -820,6 +913,7 @@ class ContextBuilder:
         self._history_notes_hint: dict[str, Any] = {}
         self._consecutive_autocompact_failures = 0
         self._announced_skill_catalog: dict[str, Any] | None = None
+        self._command_world_state: dict[str, dict[str, Any]] = {}
         # Keep a stable timezone default; explicit host context takes precedence.
         # The runtime date is projected at request time for long-lived sessions.
         session_now = datetime.now().astimezone()
@@ -4143,6 +4237,20 @@ class ContextBuilder:
             )
             if command["status"] == "running" or command["command_id"] in observed
         ] or None
+
+    def reset_command_world_state(self) -> None:
+        self._command_world_state.clear()
+
+    def consume_command_session_delta(self, state: AgentState, *, max_chars: int = 2000) -> str:
+        """Return bounded per-step command session state changes since the prior step."""
+        current = self._post_compaction_commands(state) or []
+        delta = compute_command_session_delta(self._command_world_state, current)
+        self._command_world_state = {
+            str(item["command_id"]): dict(item)
+            for item in current
+            if item.get("command_id")
+        }
+        return format_command_session_delta(delta, max_chars=max_chars)
 
     @staticmethod
     def _latest_plan_snapshot(state: AgentState) -> dict[str, Any] | None:
