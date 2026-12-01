@@ -3058,5 +3058,12 @@
   "已选择 {count} 项": "{count} selected",
   "删除所选": "Delete selected",
   "取消选择": "Clear selection",
-  "确认删除选中的 {count} 个项目？": "Delete the selected {count} items?"
+  "确认删除选中的 {count} 个项目？": "Delete the selected {count} items?",
+  "行内 AI 编辑": "Inline AI Edit",
+  "输入改写指令（Enter 生成，Esc 关闭）...": "Enter edit instruction (Enter to generate, Esc to close)...",
+  "生成": "Generate",
+  "正在生成改写...": "Generating edit...",
+  "接受改写": "Accept edit",
+  "改写前": "Before",
+  "改写后": "After"
 }

@@ -43,6 +43,12 @@ import { fetchWorkspaceGitHeadFile, toWorkspaceRelativePath, useGitGutterDecorat
 import { useGitBlameDecoration } from "./useGitBlameDecoration";
 import { HexBinaryViewer } from "./HexBinaryViewer";
 import {
+  applyInlineEditReplacement,
+  EditorInlineEditBar,
+  extractInlineEditContext,
+  type InlineEditRange,
+} from "./EditorInlineEditBar";
+import {
   invalidateWorkspaceEditorConfigCache,
   resolveEditorConfigForFile,
 } from "./workspaceEditorConfig";
@@ -618,8 +624,16 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const [symbolInitialQuery, setSymbolInitialQuery] = useState("");
   const [documentSymbolsState, setDocumentSymbolsState] = useState<import("monaco-editor").languages.DocumentSymbol[]>([]);
   const [compareView, setCompareView] = useState<{ path: string; title: string; original: string; modified: string; editable?: boolean } | null>(null);
+  const [inlineEditSession, setInlineEditSession] = useState<{
+    path: string;
+    lineLabel: string;
+    prefix: string;
+    selectedText: string;
+    suffix: string;
+    range: InlineEditRange;
+  } | null>(null);
   const [predictionReady, setPredictionReady] = useState(false);
-  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); }, [workingDirectory, activeTabPath]);
+  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); setInlineEditSession(null); }, [workingDirectory, activeTabPath]);
   useEffect(() => {
     const onOpenSymbols = (event: Event) => {
       const detail = (event as CustomEvent<{ mode?: "file" | "project"; query?: string }>).detail;
@@ -1680,6 +1694,25 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     });
   };
 
+  const openInlineAiEdit = () => {
+    if (!activeTab || activeTab.readOnly || canRenderMarkdown || !isEditablePath(activeTab.path)) return;
+    const editor = editorRef.current;
+    const modelContent = (editor?.getModel?.() as { getValue?: () => string } | null)?.getValue?.() ?? activeTab.content;
+    const selection = editor?.getSelection?.() ?? null;
+    const ctx = extractInlineEditContext(modelContent, selection);
+    const lineLabel = ctx.range.startLineNumber === ctx.range.endLineNumber
+      ? `L${ctx.range.startLineNumber}`
+      : `L${ctx.range.startLineNumber}-L${ctx.range.endLineNumber}`;
+    setInlineEditSession({
+      path: activeTab.path,
+      lineLabel,
+      prefix: ctx.prefix,
+      selectedText: ctx.selected,
+      suffix: ctx.suffix,
+      range: ctx.range,
+    });
+  };
+
   const mountTextSurface = (editor: EditorTextSurface) => {
     const mountedEditor = editor;
     if (!isMarkdownPath(activeTab!.path)) {
@@ -1990,6 +2023,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
           });
       }}
       readOnly={Boolean(activeTab?.readOnly)}
+      onInlineAiEdit={!canRenderMarkdown && activeTab && !activeTab.readOnly && isEditablePath(activeTab.path) ? openInlineAiEdit : undefined}
       compact={isCodeWorkbench || compactToolbar}
       overflowItems={toolbarOverflowItems}
     />
@@ -2012,6 +2046,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229
         && matchesShortcut(event.nativeEvent, "Mod+K") && hasActiveSelection) {
         event.preventDefault(); event.stopPropagation(); askAboutSelection(editorRef.current!);
+      } else if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229
+        && (event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "k"
+        && activeTab && !activeTab.readOnly && !canRenderMarkdown && isEditablePath(activeTab.path)) {
+        event.preventDefault(); event.stopPropagation(); openInlineAiEdit();
       } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
         event.preventDefault(); event.stopPropagation(); useAppStore.getState().reopenClosedEditorTab();
       } else if ((event.ctrlKey || event.metaKey) && (((event.key.toLowerCase() === "t") && !event.shiftKey && !event.altKey) || (event.shiftKey && event.key.toLowerCase() === "o")) && !canRenderMarkdown) {
@@ -2185,6 +2223,37 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       )}
 
       <div className="flex-1 min-h-0 overflow-hidden flex flex-col relative" style={{ background: "var(--surface-base)" }}>
+        {inlineEditSession && activeTab && editorPathsEqual(inlineEditSession.path, activeTab.path, workingDirectory) && (
+          <EditorInlineEditBar
+            workingDirectory={workingDirectory}
+            filePath={activeTab.path}
+            selectedText={inlineEditSession.selectedText}
+            prefix={inlineEditSession.prefix}
+            suffix={inlineEditSession.suffix}
+            lineLabel={inlineEditSession.lineLabel}
+            onApply={(replacement) => {
+              const editor = editorRef.current as unknown as {
+                executeEdits?: (source: string, edits: Array<{ range: InlineEditRange; text: string; forceMoveMarkers?: boolean }>) => boolean;
+                focus?: () => void;
+              } | null;
+              const applied = Boolean(editor?.executeEdits?.("minicode-inline-edit", [
+                { range: inlineEditSession.range, text: replacement, forceMoveMarkers: true },
+              ]));
+              if (!applied) {
+                updateTabContent(
+                  activeTab.path,
+                  applyInlineEditReplacement(activeTab.content, inlineEditSession.range, replacement),
+                );
+              }
+              setInlineEditSession(null);
+              editorRef.current?.focus?.();
+            }}
+            onClose={() => {
+              setInlineEditSession(null);
+              editorRef.current?.focus?.();
+            }}
+          />
+        )}
         {compareView && activeTab && editorPathsEqual(compareView.path, activeTab.path, workingDirectory) && (
           <div
             role="region"

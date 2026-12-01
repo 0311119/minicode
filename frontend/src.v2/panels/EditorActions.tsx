@@ -15,7 +15,7 @@ const configuredShortcut = (bindings: readonly string[] | undefined): string => 
 
 const withShortcut = (label: string, shortcut: string): string => (shortcut ? `${label} · ${shortcut}` : label);
 
-export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, showMarkdownSplit = false, markdownSplit = false, onToggleMarkdownSplit, canCompareSaved = false, onCompareSaved, onCompareClipboard, onCompareGitHead, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
+export function EditorActions({ onAction, supportedActions, actionShortcuts, wordWrap, onToggleWordWrap, minimap, onToggleMinimap, showMinimap, columnSelection = false, onToggleColumnSelection, gitBlameInline = false, onToggleGitBlame, showMarkdownSplit = false, markdownSplit = false, onToggleMarkdownSplit, canCompareSaved = false, onCompareSaved, onCompareClipboard, onCompareGitHead, onInlineAiEdit, readOnly, onSaveAll, dirtyCount, compact = false, overflowItems = [] }: {
   onAction: (action: EditorAction) => void;
   supportedActions: EditorAction[];
   actionShortcuts?: Partial<Record<EditorAction, string>>;
@@ -35,6 +35,7 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
   onCompareSaved?: () => void;
   onCompareClipboard?: () => void;
   onCompareGitHead?: () => void;
+  onInlineAiEdit?: () => void;
   readOnly: boolean;
   onSaveAll: () => void;
   dirtyCount: number;
@@ -83,6 +84,7 @@ export function EditorActions({ onAction, supportedActions, actionShortcuts, wor
       ...(supports("replace") && !readOnly ? [{ label: tr("查找并替换"), shortcut: replaceShortcut || undefined, onClick: () => onAction("replace") }] : []),
       ...(supports("foldAll") ? [{ label: tr("折叠所有区域"), icon: <FoldVertical size={15} />, onClick: () => onAction("foldAll") }, { label: tr("展开所有区域"), icon: <UnfoldVertical size={15} />, onClick: () => onAction("unfoldAll") }] : []),
       ...(supports("format") && !readOnly ? [{ label: tr("格式化文档"), shortcut: formatShortcut || undefined, onClick: () => onAction("format") }] : []),
+      ...(!readOnly && onInlineAiEdit ? [{ label: tr("行内 AI 编辑"), onClick: onInlineAiEdit }] : []),
       ...(showMinimap ? [{ label: tr("显示代码缩略图"), checked: minimap, checkType: "checkbox" as const, onClick: onToggleMinimap }] : []),
       ...(onToggleColumnSelection ? [{ label: tr("列选择模式"), checked: columnSelection, checkType: "checkbox" as const, onClick: onToggleColumnSelection }] : []),
       ...(onToggleGitBlame ? [{ label: tr("显示行内 Git Blame"), checked: gitBlameInline, checkType: "checkbox" as const, onClick: onToggleGitBlame }] : []),
