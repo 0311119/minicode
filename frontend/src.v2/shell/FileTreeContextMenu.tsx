@@ -2,6 +2,7 @@ import { useI18n } from "../i18n";
 import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner } from "../protocol/workspace-owner";
 import { ContextMenu } from "../components/ContextMenu";
 import {
+  ClipboardPaste,
   Copy,
   Eye,
   FilePenLine,
@@ -9,11 +10,19 @@ import {
   FolderOpen,
   FolderPlus,
   Pencil,
+  Scissors,
   Trash2,
 } from "../lib/icons";
 import type { WorkspaceTreeNode } from "../protocol/workspace";
 import { useAppStore } from "../stores";
-import { reconcileRestoredEditorTabs, restoreWorkspaceEditorDrafts } from "../stores/shared-helpers";
+import {
+  clearFileTreeClipboard,
+  copyWorkspaceTreePathWithFallback,
+  moveWorkspaceTreePath,
+  resolveDropOrPasteTarget,
+  setFileTreeClipboard,
+  useFileTreeClipboard,
+} from "./fileTreeClipboard";
 import { isDesktop, desktop, revealPath } from "../desktop/runtime";
 import { normalizeWorkspacePath, workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import { isTextMediaType } from "../lib/media-types";
@@ -23,7 +32,6 @@ import { openWorkspaceFilePreview } from "../chat/openAttachmentPreview";
 import {
   createWorkspaceDirectory,
   deleteWorkspacePath,
-  renameWorkspacePath,
   writeWorkspaceFile,
 } from "../protocol/workspace";
 import {
@@ -196,21 +204,66 @@ export const FileContextMenu = ({
       ? menu.path
       : `${parent && parent !== "." ? `${parent}/` : ""}${newName}`;
     try {
-      const restored = await restoreWorkspaceEditorDrafts(workingDirectory);
-      if (!continueMenuAction()) return;
-      useAppStore.setState((state) => ({
-        editorTabs: reconcileRestoredEditorTabs(state.editorTabs, restored, workingDirectory),
-      }));
-      const renamed = await renameWorkspacePath(menu.path, newPath, workingDirectory);
-      useAppStore.getState().renameEditorPath(
-        menu.path,
+      const moved = await moveWorkspaceTreePath({
+        sourcePath: menu.path,
         newPath,
         workingDirectory,
-        renamed ? workspaceFileOwner(renamed) : undefined,
-      );
+        shouldContinue: continueMenuAction,
+      });
+      if (!moved) return;
       onRefresh();
     } catch (error) {
       await showAlert({ title: tr("重命名失败"), message: error instanceof Error ? error.message : String(error) });
+    }
+  };
+
+  const clipboard = useFileTreeClipboard();
+  const pasteTargetDir = menu.isDir ? menu.path : parentTreePath(menu.path, workingDirectory);
+  const pasteTargetPath = clipboard && workspaceRootsEqual(clipboard.workspaceRoot, workingDirectory)
+    ? resolveDropOrPasteTarget(
+      clipboard.path,
+      clipboard.isDir,
+      pasteTargetDir,
+      workingDirectory,
+      clipboard.mode === "cut" ? "move" : "copy",
+    )
+    : null;
+
+  const cutToClipboard = () => {
+    setFileTreeClipboard({ mode: "cut", path: menu.path, isDir: menu.isDir, workspaceRoot: workingDirectory });
+    pushToast(tr("已剪切"), "info", 1800);
+  };
+
+  const copyToClipboard = () => {
+    setFileTreeClipboard({ mode: "copy", path: menu.path, isDir: menu.isDir, workspaceRoot: workingDirectory });
+    pushToast(tr("已复制"), "info", 1800);
+  };
+
+  const pasteFromClipboard = async () => {
+    if (!clipboard || !pasteTargetPath) return;
+    if (!continueMenuAction()) return;
+    const { showAlert } = await import("../overlays/DialogService");
+    try {
+      if (clipboard.mode === "cut") {
+        const moved = await moveWorkspaceTreePath({
+          sourcePath: clipboard.path,
+          newPath: pasteTargetPath,
+          workingDirectory,
+          shouldContinue: continueMenuAction,
+        });
+        if (!moved) return;
+        clearFileTreeClipboard();
+      } else {
+        await copyWorkspaceTreePathWithFallback({
+          sourcePath: clipboard.path,
+          targetPath: pasteTargetPath,
+          isDir: clipboard.isDir,
+          workingDirectory,
+        });
+      }
+      onRefresh();
+    } catch (error) {
+      await showAlert({ title: tr("粘贴失败"), message: error instanceof Error ? error.message : String(error) });
     }
   };
 
@@ -228,6 +281,9 @@ export const FileContextMenu = ({
       { label: tr("新建文件夹…"), action: createChildFolder, icon: <FolderPlus size={14} /> },
     ] : []),
     ...(isDesktop() ? [{ label: tr("在文件资源管理器中显示"), action: revealInExplorer, icon: <FolderOpen size={14} /> }] : []),
+    { label: tr("剪切"), action: cutToClipboard, icon: <Scissors size={14} /> },
+    { label: tr("复制"), action: copyToClipboard, icon: <Copy size={14} /> },
+    ...(pasteTargetPath ? [{ label: tr("粘贴"), action: pasteFromClipboard, icon: <ClipboardPaste size={14} /> }] : []),
     { label: tr("复制路径"), action: copyPath, icon: <Copy size={14} /> },
     { label: tr("复制相对路径"), action: copyRelativePath, icon: <Copy size={14} /> },
     { label: tr("重命名…"), action: renameFile, icon: <Pencil size={14} /> },

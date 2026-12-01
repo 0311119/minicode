@@ -409,6 +409,44 @@ class WorkspaceService:
 
         return self.workspace_path_payload(destination)
 
+    def copy_path(self, path: str, new_path: str) -> WorkspacePathResponse:
+        source = self.resolve_workspace_path(path, follow_final_symlink=False)
+        destination = self.resolve_workspace_path(new_path, follow_final_symlink=False)
+
+        self.ensure_not_sensitive_file(source, operation="read", resolved_path=source)
+        self.ensure_write_allowed(destination)
+
+        self.ensure_not_workspace_root(source)
+        self.ensure_not_workspace_root(destination)
+
+        try:
+            with file_mutation_locks([source, destination]):
+                if not source.exists() and not source.is_symlink():
+                    raise HTTPException(status_code=404, detail=f"Path not found: {path}")
+                if destination.exists() or destination.is_symlink():
+                    raise HTTPException(status_code=409, detail=f"Target already exists: {new_path}")
+                if source.is_dir() and not source.is_symlink():
+                    if destination == source or source in destination.parents:
+                        raise HTTPException(status_code=400, detail=f"Cannot copy directory into itself: {path}")
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(source, destination, symlinks=True)
+                elif source.is_symlink():
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    os.symlink(os.readlink(source), destination)
+                else:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, destination)
+        except HTTPException:
+            raise
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=f"Permission denied: {path}") from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to copy path: {exc}") from exc
+
+        self._invalidate_derived_caches(file_tree_changed=True, changed_paths=(destination,))
+
+        return self.workspace_path_payload(destination)
+
     def delete_path(self, path: str, recursive: bool) -> WorkspaceDeleteResponse:
         target = self.resolve_workspace_path(path, follow_final_symlink=False)
         self.ensure_not_workspace_root(target)

@@ -66,6 +66,14 @@ import {
 } from "./fileTreeHelpers";
 import { TreeNode } from "./FileTreeNode";
 import { FileContextMenu } from "./FileTreeContextMenu";
+import {
+  clearActiveTreeDrag,
+  clearFileTreeClipboard,
+  moveWorkspaceTreePath,
+  readTreeDragPayload,
+  resolveDropOrPasteTarget,
+  useFileTreeClipboard,
+} from "./fileTreeClipboard";
 import { WorkspaceContextMenu } from "../workspace/WorkspaceContextMenu";
 import { pushToast } from "../overlays/ToastContainer";
 import { SearchResultRow } from "./FileTreeSearchResult";
@@ -116,6 +124,10 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const activeEditorPath = useAppStore((s) => s.activeEditorPath);
   const editorTabs = useAppStore((s) => s.editorTabs);
   const [openEditorsExpanded, setOpenEditorsExpanded] = useState(false);
+  const clipboard = useFileTreeClipboard();
+  const cutPath = clipboard && clipboard.mode === "cut" && workspaceRootsEqual(clipboard.workspaceRoot, workingDirectory)
+    ? clipboard.path
+    : null;
   const listRef = useRef<HTMLDivElement | null>(null);
   const focusedTreePathRef = useRef<string | null>(null);
   const restoredScrollKeyRef = useRef<string | null>(null);
@@ -689,6 +701,29 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
     writeExpandedPaths(workingDirectory || ".", new Set());
   };
 
+  const handleMovePath = (sourcePath: string, sourceIsDir: boolean, targetDirPath: string) => {
+    const targetRoot = workingDirectory;
+    if (!targetRoot) return;
+    const nextPath = resolveDropOrPasteTarget(sourcePath, sourceIsDir, targetDirPath, targetRoot, "move");
+    if (!nextPath) return;
+    void moveWorkspaceTreePath({
+      sourcePath,
+      newPath: nextPath,
+      workingDirectory: targetRoot,
+      shouldContinue: () => workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory),
+    })
+      .then((moved) => {
+        if (!moved) return;
+        if (clipboard && clipboard.mode === "cut" && isSameTreePath(clipboard.path, sourcePath, targetRoot)) {
+          clearFileTreeClipboard();
+        }
+        void refresh();
+      })
+      .catch((err) => {
+        pushToast(tr("移动失败：{v0}", { v0: err instanceof Error ? err.message : String(err) }), "error", 4000);
+      });
+  };
+
   const revealActiveFileInTree = async () => {
     const activePath = activeEditorPath;
     if (!activePath) return;
@@ -861,6 +896,21 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
         aria-label={tr("文件资源管理器")}
         className={`file-tree-scroll${isListScrolling ? " is-scrolling" : ""}`}
         style={fileTreeListStyle}
+        onDragOver={(event) => {
+          const payload = readTreeDragPayload(event.dataTransfer);
+          if (!payload || !workspaceRootsEqual(payload.workspaceRoot, workingDirectory)) return;
+          if (!resolveDropOrPasteTarget(payload.path, payload.isDir, ".", workingDirectory, "move")) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        }}
+        onDrop={(event) => {
+          const payload = readTreeDragPayload(event.dataTransfer);
+          clearActiveTreeDrag();
+          if (!payload || !workspaceRootsEqual(payload.workspaceRoot, workingDirectory)) return;
+          if (!resolveDropOrPasteTarget(payload.path, payload.isDir, ".", workingDirectory, "move")) return;
+          event.preventDefault();
+          handleMovePath(payload.path, payload.isDir, ".");
+        }}
         onScroll={(event) => {
           setIsListScrolling(true);
           if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
@@ -918,6 +968,8 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             onToggleExpanded={toggleExpanded}
             onContextMenu={openContextMenu}
             onNavigate={onNavigate}
+            onMovePath={handleMovePath}
+            cutPath={cutPath}
           />
         ))
       ) : !hasQuery ? (

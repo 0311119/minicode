@@ -3048,5 +3048,10 @@
   "Markdown 实时预览": "Markdown live preview",
   "与 Git HEAD 对比": "Compare with Git HEAD",
   "对比 Git HEAD": "Compare with Git HEAD",
-  "无法读取 Git HEAD 基线": "Unable to read Git HEAD baseline"
+  "无法读取 Git HEAD 基线": "Unable to read Git HEAD baseline",
+  "剪切": "Cut",
+  "已剪切": "Cut",
+  "粘贴": "Paste",
+  "粘贴失败": "Paste failed",
+  "移动失败：{v0}": "Move failed: {v0}"
 }

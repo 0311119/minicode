@@ -26,6 +26,7 @@ from .models import (
     WorkspaceGitWorktreeRestoreRequest,
     WorkspaceGitWorktreeRestoreResponse,
     WorkspaceFileUpdateRequest,
+    WorkspacePathCopyRequest,
     WorkspacePathRenameRequest,
     WorkspacePathResponse,
     WorkspaceProjectIndexResponse,
@@ -637,6 +638,18 @@ def create_workspace_router() -> APIRouter:
     ) -> WorkspacePathResponse:
         return await _call(
             service, "rename_path",
+            path=request.path,
+            new_path=request.new_path,
+        )
+
+    @router.post("/copy", response_model=WorkspacePathResponse)
+    async def workspace_copy_path_api(
+        request: WorkspacePathCopyRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> WorkspacePathResponse:
+        return await _call(
+            service, "copy_path",
             path=request.path,
             new_path=request.new_path,
         )

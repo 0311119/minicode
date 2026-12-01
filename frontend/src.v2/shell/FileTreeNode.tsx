@@ -1,9 +1,17 @@
 import { useI18n } from "../i18n";
-import { memo, useMemo, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { ChevronRight, LoaderCircle } from "../lib/icons";
 import type { WorkspaceTreeNode } from "../protocol/workspace";
 import { useAppStore } from "../stores";
-import { workspaceFilePathComparisonKey } from "../lib/workspace-path";
+import { workspaceFilePathComparisonKey, workspaceRootsEqual } from "../lib/workspace-path";
+import {
+  clearActiveTreeDrag,
+  FILE_TREE_DRAG_MIME,
+  readTreeDragPayload,
+  resolveDropOrPasteTarget,
+  setActiveTreeDrag,
+  type FileTreeDragPayload,
+} from "./fileTreeClipboard";
 import {
   type GitStatus,
   type ExplorerDensity,
@@ -41,6 +49,8 @@ export const TreeNode = memo(({
   onToggleExpanded,
   onContextMenu,
   onNavigate,
+  onMovePath,
+  cutPath,
 }: {
   node: WorkspaceTreeNode;
   depth: number;
@@ -54,12 +64,17 @@ export const TreeNode = memo(({
   onToggleExpanded: (path: string, shouldLoad?: boolean) => void;
   onContextMenu: (menu: ContextMenuState) => void;
   onNavigate?: () => void;
+  onMovePath?: (sourcePath: string, sourceIsDir: boolean, targetDirPath: string) => void;
+  cutPath?: string | null;
 }) => {
   const { t: tr } = useI18n();
+  const [isDropTarget, setIsDropTarget] = useState(false);
   const hasQuery = query.trim().length > 0;
   const expanded = expandedPaths.has(node.path) || (hasQuery && nodeMatchesQuery(node, query));
   const loading = loadingPaths.has(node.path);
   const selected = !node.is_dir && isSameTreePath(activeEditorPath, node.path, workingDirectory);
+  const isCut = Boolean(cutPath && isSameTreePath(cutPath, node.path, workingDirectory));
+  const draggable = node.path !== "." && !isSameTreePath(node.path, workingDirectory, workingDirectory);
   // filteredChildren walks + sorts the child list; compute it once per render
   // instead of twice (childCount badge + the recursive map below).
   const visibleChildren = useMemo(() => filteredChildren(node, query), [node, query]);
@@ -95,13 +110,22 @@ export const TreeNode = memo(({
     }
   };
 
+  const canDropHere = (payload: FileTreeDragPayload | null): payload is FileTreeDragPayload => {
+    if (!node.is_dir || !onMovePath || !payload) return false;
+    if (!workspaceRootsEqual(payload.workspaceRoot, workingDirectory)) return false;
+    return resolveDropOrPasteTarget(payload.path, payload.isDir, node.path, workingDirectory, "move") !== null;
+  };
+
   return (
     <div>
       <div
         role="treeitem"
         tabIndex={0}
         className="tree-node-hover"
+        draggable={draggable}
         data-selected={selected || undefined}
+        data-cut={isCut || undefined}
+        data-drop-target={isDropTarget || undefined}
         aria-expanded={node.is_dir ? expanded : undefined}
         aria-selected={selected}
         aria-level={depth + 1}
@@ -110,6 +134,45 @@ export const TreeNode = memo(({
         onDoubleClick={() => { if (!node.is_dir) useAppStore.getState().openEditorFile(node.path, node.name, { exact: true, preview: false }); }}
         onKeyDown={handleKeyDown}
         onContextMenu={handleContextMenu}
+        onDragStart={(e) => {
+          if (!draggable) return;
+          const payload: FileTreeDragPayload = {
+            path: node.path,
+            isDir: node.is_dir,
+            workspaceRoot: workingDirectory,
+          };
+          setActiveTreeDrag(payload);
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData(FILE_TREE_DRAG_MIME, JSON.stringify(payload));
+          }
+        }}
+        onDragEnd={() => {
+          clearActiveTreeDrag();
+          setIsDropTarget(false);
+        }}
+        onDragOver={(e) => {
+          const payload = readTreeDragPayload(e.dataTransfer);
+          if (!canDropHere(payload)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+          if (!isDropTarget) setIsDropTarget(true);
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setIsDropTarget(false);
+          }
+        }}
+        onDrop={(e) => {
+          const payload = readTreeDragPayload(e.dataTransfer);
+          setIsDropTarget(false);
+          if (!canDropHere(payload)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          clearActiveTreeDrag();
+          onMovePath?.(payload.path, payload.isDir, node.path);
+        }}
         title={formatFileMeta(node)}
         style={{
           display: "flex",
@@ -120,10 +183,11 @@ export const TreeNode = memo(({
           padding: "0 8px",
           paddingLeft: 8 + depth * 15,
           cursor: "pointer",
+          opacity: isCut ? 0.6 : undefined,
           color: selected ? "var(--text-primary)" : node.is_dir ? "var(--text-primary)" : "var(--text-secondary)",
-          background: selected ? "var(--surface-active)" : "transparent",
+          background: isDropTarget ? "var(--surface-hover)" : selected ? "var(--surface-active)" : "transparent",
           border: "1px solid transparent",
-          borderColor: "transparent",
+          borderColor: isDropTarget ? "var(--accent-primary)" : "transparent",
           borderRadius: 8,
           boxShadow: "none",
           transition: "background-color var(--transition-micro), border-color var(--transition-micro), box-shadow var(--transition-micro)",
@@ -202,6 +266,8 @@ export const TreeNode = memo(({
               onToggleExpanded={onToggleExpanded}
               onContextMenu={onContextMenu}
               onNavigate={onNavigate}
+              onMovePath={onMovePath}
+              cutPath={cutPath}
             />
           ))}
         </div>
