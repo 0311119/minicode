@@ -3578,6 +3578,68 @@ class AppServerService:
         markets = await to_thread_cancel_safe(lambda: registry.list(policy=policy))
         return {"removed": removed, "marketplaces": markets}
 
+    async def _upgrade_installed_plugins_for_marketplaces(
+        self,
+        marketplace_names: list[str],
+        *,
+        target_cwd: Path,
+        config_stack: Any,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        targets = {str(item or "").strip() for item in marketplace_names if str(item or "").strip()}
+        if not targets:
+            return [], []
+        snapshot = await to_thread_cancel_safe(get_plugin_settings)
+        installed = list(snapshot.get("plugins") or [])
+        manager = PluginManager(workspace_root=target_cwd, config_stack=config_stack)
+        upgraded_plugins: list[dict[str, Any]] = []
+        failed_plugins: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in installed:
+            if not isinstance(entry, Mapping):
+                continue
+            mkt = str(entry.get("marketplace") or "").strip()
+            plugin_name = str(entry.get("name") or "").strip()
+            plugin_id = str(entry.get("id") or "").strip()
+            if not mkt or mkt not in targets or not plugin_name:
+                continue
+            dedup_key = (mkt, plugin_name)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            try:
+                result = await manager.install_marketplace_plugin(
+                    mkt,
+                    plugin_name,
+                    overwrite=True,
+                    refresh=False,
+                )
+                imported = result.get("imported") if isinstance(result, Mapping) else {}
+                imported_map = imported if isinstance(imported, Mapping) else {}
+                mkt_plugin = imported_map.get("marketplace_plugin") if isinstance(imported_map.get("marketplace_plugin"), Mapping) else {}
+                version = str(
+                    imported_map.get("version")
+                    or imported_map.get("installed_version")
+                    or mkt_plugin.get("version")
+                    or entry.get("version")
+                    or ""
+                )
+                upgraded_plugins.append({
+                    "id": str(imported_map.get("id") or plugin_id),
+                    "name": str(imported_map.get("name") or plugin_name),
+                    "marketplace": mkt,
+                    "version": version,
+                })
+            except (KeyError, ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
+                failed_plugins.append({
+                    "id": plugin_id,
+                    "name": plugin_name,
+                    "marketplace": mkt,
+                    "error": str(exc),
+                })
+        if upgraded_plugins and self._on_plugin_changed is not None:
+            await _maybe_await(self._on_plugin_changed())
+        return upgraded_plugins, failed_plugins
+
     async def handle_marketplace_upgrade(
         self,
         params: dict[str, Any],
@@ -3590,6 +3652,12 @@ class AppServerService:
             or params.get("marketplace")
             or ""
         ).strip()
+        upgrade_installed = bool(
+            params.get("upgradeInstalled")
+            or params.get("upgrade_installed")
+            or params.get("upgradePlugins")
+            or False
+        )
         stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
 
         if name:
@@ -3600,7 +3668,16 @@ class AppServerService:
                 raise JsonRpcError(INVALID_PARAMS, f"Marketplace not found: {name}") from exc
             except (ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
                 raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
-            return {"marketplace": refreshed, "upgraded": [refreshed]}
+            response: dict[str, Any] = {"marketplace": refreshed, "upgraded": [refreshed]}
+            if upgrade_installed:
+                upgraded_plugins, failed_plugins = await self._upgrade_installed_plugins_for_marketplaces(
+                    [name],
+                    target_cwd=target_cwd,
+                    config_stack=stack,
+                )
+                response["upgradedPlugins"] = upgraded_plugins
+                response["failedPlugins"] = failed_plugins
+            return response
 
         user_registry = MarketplaceRegistry(config_stack=stack, workspace_root=target_cwd, include_bundled=False)
         try:
@@ -3610,6 +3687,7 @@ class AppServerService:
 
         upgraded: list[dict[str, Any]] = []
         failed: list[dict[str, str]] = []
+        refreshed_names: list[str] = []
         for entry in configured:
             entry_name = str(entry.get("name") or "").strip()
             if not entry_name:
@@ -3617,9 +3695,19 @@ class AppServerService:
             try:
                 refreshed = await to_thread_cancel_safe(lambda n=entry_name: user_registry.refresh(n, policy=policy))
                 upgraded.append(refreshed)
+                refreshed_names.append(entry_name)
             except (KeyError, ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
                 failed.append({"name": entry_name, "error": str(exc)})
-        return {"upgraded": upgraded, "failed": failed}
+        response = {"upgraded": upgraded, "failed": failed}
+        if upgrade_installed:
+            upgraded_plugins, failed_plugins = await self._upgrade_installed_plugins_for_marketplaces(
+                refreshed_names,
+                target_cwd=target_cwd,
+                config_stack=stack,
+            )
+            response["upgradedPlugins"] = upgraded_plugins
+            response["failedPlugins"] = failed_plugins
+        return response
 
     async def handle_thread_shell_command(
         self,
