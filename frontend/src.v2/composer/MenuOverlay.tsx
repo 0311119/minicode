@@ -270,12 +270,15 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
       reference: workbenchContextReference("terminal", "terminal"),
     },
   ];
+  const explicitMentionPrefix = (filter ?? "").startsWith("@");
   const mentionWorkbenchItems: MenuItem[] = kind === "mention" && !source
     ? (normalizedWorkbenchQuery
         ? allWorkbenchItems.filter((item) =>
             [item.displayName ?? item.name, ...(item.keywords ?? [])]
               .some((term) => term.toLowerCase().includes(normalizedWorkbenchQuery)))
-        : allWorkbenchItems)
+        : (explicitMentionPrefix || variant === "add")
+          ? allWorkbenchItems
+          : [])
     : [];
 
   const selectionScope = `${open}:${kind}:${filter ?? ""}:${workingDirectory}:${ownerKey ?? guardianOwner}:${source ?? "root"}`;
