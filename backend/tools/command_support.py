@@ -383,6 +383,7 @@ def command_shell_argv(
     allow_login_shell: bool = True,
     native_windows_sandbox: bool = False,
     wrap_powershell: bool = True,
+    shell_snapshot_path: str | Path | None = None,
 ) -> list[str]:
     """Codex shell_detect + Shell::derive_exec_args, before sandbox wrapping.
 
@@ -425,6 +426,15 @@ def command_shell_argv(
         return [program, *([] if use_login else ["-NoProfile"]), "-Command", powershell_script(command) if wrap_powershell else command]
     if kind == "cmd":
         return [program, "/c", command]
+    if (
+        use_login
+        and kind in {"bash", "zsh"}
+        and shell_snapshot_path is not None
+        and Path(shell_snapshot_path).is_file()
+    ):
+        from backend.tools.shell_snapshot import wrap_command_with_shell_snapshot
+
+        return [program, "-c", wrap_command_with_shell_snapshot(command, shell_snapshot_path, shell_kind=kind)]
     return [program, "-lc" if use_login else "-c", command]
 
 

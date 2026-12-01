@@ -392,6 +392,7 @@ class AppConfig:
     guardian_denial_reconsideration: bool = False
     subagent_clear_inherited_context_window: bool = False
     mcp_lazy_startup: bool = False
+    enable_shell_snapshot: bool = False
     developer_instructions: str | None = None
 
 
@@ -925,6 +926,9 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     mcp_lazy_startup = _resolve_bool_setting(
         settings_data, "mcp_lazy_startup", "MINICODE_MCP_LAZY_STARTUP"
     )
+    enable_shell_snapshot = _resolve_bool_setting(
+        settings_data, "enable_shell_snapshot", "MINICODE_ENABLE_SHELL_SNAPSHOT"
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1081,6 +1085,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         guardian_denial_reconsideration=guardian_denial_reconsideration,
         subagent_clear_inherited_context_window=subagent_clear_inherited_context_window,
         mcp_lazy_startup=mcp_lazy_startup,
+        enable_shell_snapshot=enable_shell_snapshot,
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 
