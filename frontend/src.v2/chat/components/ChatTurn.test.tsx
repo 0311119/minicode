@@ -48,11 +48,14 @@ it("keeps progress explanations in completed work until the user expands its dis
 });
 
 it("shows the stopped state when a restored interrupted turn has no retained content", () => {
-  render(<ChatTurn turn={{
+  const turn: ChatTurnState = {
     id: "empty-interrupted", userCell: null, committedCells: [], activeCell: null,
     finalAnswerCell: null, status: "interrupted", startedAt: 1, completedAt: 2,
-  }} />);
+  };
+  const view = render(<ChatTurn turn={turn} />);
   expect(screen.getByRole("status").textContent).toContain("你已停止");
+  view.rerender(<ChatTurn turn={{ ...turn, durationMs: 1 }} />);
+  expect(screen.getByRole("status").textContent).toContain("你在 0秒 后停止了");
 });
 
 it("keeps unanswered async questions visible across process folding while streaming and withdraws them on completion without losing drafts", () => {
@@ -966,7 +969,7 @@ describe("ChatTurn", () => {
     expect(screen.queryByText("Inspecting delegated work", { selector: ".activity-cell-name" })).toBeNull();
   });
 
-  it("keeps standalone errors visible even when process steps are collapsed", () => {
+  it("keeps failed work and its standalone error inline before any final answer starts", () => {
     const turn: ChatTurnState = {
       id: "turn-collapsed-with-error",
       userCell: null,
@@ -1000,11 +1003,45 @@ describe("ChatTurn", () => {
 
     render(<ChatTurn turn={turn} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
-    expect(screen.getByRole("button", { name: "展开处理步骤" }).getAttribute("aria-expanded")).toBe("false");
-    expect(screen.getByText("处理失败（用时 3秒）")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "展开处理步骤" })).toBeNull();
+    expect(screen.queryByText(/处理失败/)).toBeNull();
     expect(screen.getByText("HTTP 407 Proxy Authentication Required")).toBeTruthy();
-    expect(screen.queryByText("已运行", { selector: ".activity-cell-name" })).toBeNull();
+    expect(screen.getByLabelText("Agent 处理进度").getAttribute("data-collapsed")).toBe("false");
+  });
+
+  it.each([null, 196, 3000])("shows only the standalone provider failure before a final answer, duration=%s", (durationMs) => {
+    const { container } = render(<ChatTurn turn={{
+      id: "provider-failed-without-answer", userCell: null, activeCell: null, finalAnswerCell: null,
+      status: "failed", startedAt: 1000, durationMs,
+      committedCells: [{ kind: "error", id: "provider-failure", title: "请求失败", source: "agent",
+        message: "HTTP 429: Controlled provider remained rate-limited", recoverable: true, createdAt: 1196 }],
+    }} />);
+    expect(container.querySelector(".agent-loop-process-summary")).toBeNull();
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("alert").textContent).toContain("HTTP 429: Controlled provider remained rate-limited");
+    expect(screen.queryByText(/处理失败|已完成|你已停止/)).toBeNull();
+  });
+
+  it("uses worked duration after a failed final answer and preserves the separate failure when work is folded", () => {
+    render(<ChatTurn turn={{
+      id: "provider-failed-after-answer", userCell: null, activeCell: null,
+      finalAnswerCell: { kind: "assistant_markdown", id: "answer", markdownSource: "Saved answer text", phase: "final", copyable: true, createdAt: 4000 },
+      status: "failed", startedAt: 1000, durationMs: 3000,
+      committedCells: [
+        { kind: "thinking", id: "reasoning", content: "Read the actual sources", createdAt: 1000, isStreaming: false },
+        { kind: "error", id: "provider-failure", title: "请求失败", source: "agent",
+          message: "HTTP 429: Controlled provider remained rate-limited", recoverable: true, createdAt: 4000 },
+      ],
+    }} />);
+    expect(screen.getByText("用时 3秒")).toBeTruthy();
+    expect(screen.getByText("Saved answer text")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+    expect(screen.queryByText("Read the actual sources")).toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("HTTP 429: Controlled provider remained rate-limited");
+    fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+    expect(screen.getByText("Read the actual sources")).toBeTruthy();
+    expect(screen.queryByText(/处理失败|已完成|你已停止/)).toBeNull();
   });
 
   it("renders awaiting thinking indicator while running with zero committed cells", () => {

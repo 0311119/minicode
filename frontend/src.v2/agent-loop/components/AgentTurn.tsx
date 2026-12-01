@@ -88,7 +88,18 @@ export const AgentTurn = memo(function AgentTurn({
   const standaloneNotice = !turn.userCell && openingUserItems.length === 0 && turn.status === "completed"
     && turn.processCells.length > 0
     && turn.processCells.every((cell) => cell.kind === "status_notice" || cell.kind === "context_compaction");
-  const canShowProcessDisclosure = !standaloneNotice && (
+  const hasVisibleAnswer = Boolean(
+    turn.answerCell
+    && (
+      turn.answerCell.markdownSource.trim()
+      || turn.answerCell.artifacts?.length
+      || turn.answerCell.imageProgress?.length
+    ),
+  );
+  // Source SISf gates a failed turn's work disclosure on an actual reply or
+  // the explicit activity view. Failure alone does not create a heading.
+  const failedBeforeAnswer = turn.status === "failed" && !hasVisibleAnswer && !allowCollapseBeforeFinal;
+  const canShowProcessDisclosure = !standaloneNotice && !failedBeforeAnswer && (
     turn.status !== "running"
     || finalBoundaryReached
     || Boolean(allowCollapseBeforeFinal)
@@ -142,14 +153,6 @@ export const AgentTurn = memo(function AgentTurn({
   const trailingProcessCells = partitionedWorkItems
     ? (lastWorkItem?.kind === "process" ? lastWorkItem.visible : [])
     : timelineCells;
-  const hasVisibleAnswer = Boolean(
-    turn.answerCell
-    && (
-      turn.answerCell.markdownSource.trim()
-      || turn.answerCell.artifacts?.length
-      || turn.answerCell.imageProgress?.length
-    ),
-  );
   const showAwaitingThinking = turn.status === "running"
     && processExpanded
     && !hasVisibleAnswer
