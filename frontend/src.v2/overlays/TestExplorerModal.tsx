@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, FileCode2, Play, RefreshCcw } from "../lib/icons";
+import { ChevronDown, ChevronRight, FileCode2, Play, RefreshCcw, Terminal } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
 import { useFocusTrap } from "../hooks/useFocusTrap";
@@ -8,11 +8,33 @@ import { requestTerminalTaskCommand } from "../lib/workspace-tasks";
 import {
   fetchWorkspaceTests,
   filterWorkspaceTestSuites,
+  getWorkspaceTestFileState,
+  runWorkspaceTest,
+  subscribeWorkspaceTestResults,
+  type TestFramework,
   type TestFrameworkFilter,
+  type TestRunStatus,
   type WorkspaceTestSuite,
 } from "../lib/workspace-tests";
 import "./CommandPalette.css";
 import "./UnifiedSearchDialog.css";
+
+function statusDotColor(status: TestRunStatus | undefined): string {
+  switch (status) {
+    case "passed":
+      return "var(--state-success, #22c55e)";
+    case "failed":
+    case "error":
+    case "timeout":
+      return "var(--state-danger, #ef4444)";
+    case "running":
+      return "var(--accent-primary)";
+    case "skipped":
+      return "var(--text-muted)";
+    default:
+      return "var(--border-strong, var(--text-muted))";
+  }
+}
 
 export function TestExplorerModal({
   open,
@@ -34,6 +56,14 @@ export function TestExplorerModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [, setResultEpoch] = useState(0);
+  const [lastSummary, setLastSummary] = useState<{ label: string; status: TestRunStatus; durationMs: number; output: string } | null>(null);
+
+  useEffect(() => {
+    return subscribeWorkspaceTestResults(() => {
+      setResultEpoch((prev) => prev + 1);
+    });
+  }, []);
 
   const loadSuites = useCallback(async () => {
     if (!workingDirectory) {
@@ -81,12 +111,29 @@ export function TestExplorerModal({
 
   if (!open) return null;
 
-  const runTestCommand = (command: string) => {
+  const runInTerminal = (command: string) => {
     if (!command.trim()) return;
     appendOutputLog("Runtime", "info", `test: ${command}`);
     openTerminal();
     requestTerminalTaskCommand(command);
     onClose();
+  };
+
+  const runStructured = async (fw: TestFramework, path: string, caseName?: string) => {
+    if (!workingDirectory) return;
+    const label = caseName ? `${path} :: ${caseName}` : path;
+    appendOutputLog("Runtime", "info", `test: ${fw} ${label}`);
+    try {
+      const res = await runWorkspaceTest(workingDirectory, { framework: fw, path, caseName: caseName ?? null });
+      const level = res.status === "passed" || res.status === "skipped" ? "info" : "error";
+      appendOutputLog("Runtime", level, `${label}: ${res.status} (${res.duration_ms}ms)`);
+      if (res.output) appendOutputLog("Runtime", level, res.output);
+      setLastSummary({ label, status: res.status, durationMs: res.duration_ms, output: res.output });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      appendOutputLog("Runtime", "error", `${label}: ${message}`);
+      setLastSummary({ label, status: "error", durationMs: 0, output: message });
+    }
   };
 
   const openSourceLocation = (path: string, line?: number) => {
@@ -163,6 +210,7 @@ export function TestExplorerModal({
           ) : (
             filtered.map((suite) => {
               const isExpanded = Boolean(query.trim()) || Boolean(expanded[suite.path]);
+              const fileState = workingDirectory ? getWorkspaceTestFileState(workingDirectory, suite.path) : undefined;
               return (
                 <div key={suite.path} role="treeitem" aria-expanded={isExpanded}>
                   <div className="command-palette-option flex items-center gap-1.5">
@@ -174,6 +222,11 @@ export function TestExplorerModal({
                     >
                       {isExpanded ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
                     </button>
+                    <span
+                      aria-hidden="true"
+                      className="inline-block w-2 h-2 rounded-full shrink-0"
+                      style={{ background: statusDotColor(fileState?.suiteStatus) }}
+                    />
                     <button
                       type="button"
                       className="flex-1 min-w-0 text-left truncate border-0 bg-transparent p-0 cursor-pointer"
@@ -198,45 +251,86 @@ export function TestExplorerModal({
                       className="mc-icon-btn"
                       aria-label={tr("运行测试文件 {v0}", { v0: suite.path })}
                       title={tr("运行测试文件 {v0}", { v0: suite.path })}
-                      onClick={() => runTestCommand(suite.command)}
+                      onClick={() => { void runStructured(suite.framework, suite.path); }}
                     >
                       <Play size={13} aria-hidden="true" />
                     </button>
-                  </div>
-                  {isExpanded && suite.cases.map((tc) => (
-                    <div
-                      key={tc.id}
-                      className="command-palette-option flex items-center gap-2 pl-8"
-                      role="treeitem"
+                    <button
+                      type="button"
+                      className="mc-icon-btn"
+                      aria-label={tr("在终端运行 {v0}", { v0: suite.path })}
+                      title={tr("在终端运行 {v0}", { v0: suite.path })}
+                      onClick={() => runInTerminal(suite.command)}
                     >
-                      <button
-                        type="button"
-                        className="flex-1 min-w-0 text-left truncate border-0 bg-transparent p-0 cursor-pointer text-xs"
-                        style={{ color: "var(--text-secondary)" }}
-                        title={`${tc.name} (L${tc.line})`}
-                        onClick={() => openSourceLocation(suite.path, tc.line)}
+                      <Terminal size={12} aria-hidden="true" />
+                    </button>
+                  </div>
+                  {isExpanded && suite.cases.map((tc) => {
+                    const leaf = tc.name.includes(".") ? tc.name.split(".").pop() || tc.name : tc.name;
+                    const caseState = fileState?.cases[tc.name] ?? fileState?.cases[leaf];
+                    return (
+                      <div
+                        key={tc.id}
+                        className="command-palette-option flex items-center gap-2 pl-8"
+                        role="treeitem"
                       >
-                        {tc.name}
-                      </button>
-                      <span className="text-xs" style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
-                        L{tc.line}
-                      </span>
-                      <button
-                        type="button"
-                        className="mc-icon-btn"
-                        aria-label={tr("运行测试用例 {v0}", { v0: tc.name })}
-                        title={tr("运行测试用例 {v0}", { v0: tc.name })}
-                        onClick={() => runTestCommand(tc.command)}
-                      >
-                        <Play size={12} aria-hidden="true" />
-                      </button>
-                    </div>
-                  ))}
+                        <span
+                          aria-hidden="true"
+                          className="inline-block w-2 h-2 rounded-full shrink-0"
+                          style={{ background: statusDotColor(caseState?.status) }}
+                        />
+                        <button
+                          type="button"
+                          className="flex-1 min-w-0 text-left truncate border-0 bg-transparent p-0 cursor-pointer text-xs"
+                          style={{ color: "var(--text-secondary)" }}
+                          title={`${tc.name} (L${tc.line})`}
+                          onClick={() => openSourceLocation(suite.path, tc.line)}
+                        >
+                          {tc.name}
+                        </button>
+                        {typeof caseState?.durationMs === "number" && (
+                          <span className="text-[11px]" style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                            {caseState.durationMs}ms
+                          </span>
+                        )}
+                        <span className="text-xs" style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                          L{tc.line}
+                        </span>
+                        <button
+                          type="button"
+                          className="mc-icon-btn"
+                          aria-label={tr("运行测试用例 {v0}", { v0: tc.name })}
+                          title={tr("运行测试用例 {v0}", { v0: tc.name })}
+                          onClick={() => { void runStructured(suite.framework, suite.path, tc.name); }}
+                        >
+                          <Play size={12} aria-hidden="true" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })
           )}
         </div>
+        {lastSummary && (
+          <div className="border-t px-3 py-2 text-xs" style={{ borderColor: "var(--border-subtle)", background: "var(--surface-sidebar)" }}>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <span className="truncate font-mono" style={{ color: "var(--text-primary)" }}>{lastSummary.label}</span>
+              <span style={{ color: statusDotColor(lastSummary.status) }}>
+                {lastSummary.status} · {lastSummary.durationMs}ms
+              </span>
+            </div>
+            {lastSummary.output && (
+              <pre
+                className="max-h-24 overflow-auto m-0 p-1.5 rounded text-[11px]"
+                style={{ background: "var(--surface-base)", color: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}
+              >
+                {lastSummary.output.slice(-1600)}
+              </pre>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -41,6 +41,8 @@ import {
 import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
 import { fetchWorkspaceGitHeadFile, toWorkspaceRelativePath, useGitGutterDecorations } from "./useGitGutterDecorations";
 import { useGitBlameDecoration } from "./useGitBlameDecoration";
+import { useTestGutterDecorations } from "./useTestGutterDecorations";
+import { detectTestFrameworkForPath } from "../lib/workspace-tests";
 import { HexBinaryViewer } from "./HexBinaryViewer";
 import {
   applyInlineEditReplacement,
@@ -1108,6 +1110,27 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     enabled: Boolean(
       preferences.gitBlameInline
       && activeTab
+      && !canRenderMarkdown
+      && !isPreviewableMediaPath(activeTab.path)
+      && isEditablePath(activeTab.path)
+      && !activeTab.loading
+      && !activeTab.error
+      && !activeTab.largeFile,
+    ),
+  });
+
+  const isTestFile = Boolean(activeTab && detectTestFrameworkForPath(activeTab.path));
+
+  useTestGutterDecorations({
+    editorRef,
+    path: activeTab?.path,
+    content: activeTab?.content,
+    readOnly: Boolean(activeTab?.readOnly),
+    workingDirectory,
+    editorEpoch,
+    enabled: Boolean(
+      activeTab
+      && isTestFile
       && !canRenderMarkdown
       && !isPreviewableMediaPath(activeTab.path)
       && isEditablePath(activeTab.path)
@@ -2853,7 +2876,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   lineDecorationsWidth: 12,
                   renderFinalNewline: "dimmed",
                   folding: true,
-                  glyphMargin: agentEditReview.total > 0,
+                  glyphMargin: agentEditReview.total > 0 || isTestFile,
                   bracketPairColorization: { enabled: true },
                   guides: { indentation: true, bracketPairs: true },
                   smoothScrolling: !reducedMotion,

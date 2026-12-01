@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .models import (
@@ -60,6 +61,14 @@ from .editor_ai import EditorCompletionRequest, editor_completion_response
 from .delivery import GitDeliveryRequest, git_delivery_action, git_delivery_status
 from .git_message_generation import GitMessageRequest, generate_git_message
 from .environment_setup import EnvironmentSetupRequest, environment_setup_response, environment_setup_status
+
+
+class WorkspaceTestRunRequest(BaseModel):
+    workspace_root: str = Field(..., min_length=1)
+    framework: Literal["pytest", "vitest"]
+    path: str = Field(..., min_length=1)
+    case_name: str | None = None
+    timeout_seconds: float = Field(default=60.0, ge=1.0, le=180.0)
 
 
 def create_workspace_router() -> APIRouter:
@@ -418,6 +427,27 @@ def create_workspace_router() -> APIRouter:
         from .test_discovery import discover_workspace_tests
 
         return await asyncio.to_thread(discover_workspace_tests, _local_service(service).workspace_root_path())
+
+    @router.post("/tests/run")
+    async def workspace_tests_run_api(
+        request: WorkspaceTestRunRequest,
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace test execution is unavailable.")
+        from .test_discovery import run_workspace_test
+
+        try:
+            return await asyncio.to_thread(
+                run_workspace_test,
+                _local_service(service).workspace_root_path(),
+                framework=request.framework,
+                relative_path=request.path,
+                case_name=request.case_name,
+                timeout_seconds=request.timeout_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/language/servers")
     async def workspace_language_servers_api(

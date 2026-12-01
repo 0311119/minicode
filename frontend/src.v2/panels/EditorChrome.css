@@ -524,3 +524,9 @@ button.mc-editor-status-cursor:focus-visible { outline: 1px solid var(--accent-p
 .mc-editor-split-action { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border: 0; border-radius: 4px; background: transparent; color: var(--text-secondary); cursor: pointer; }
 .mc-editor-split-action:hover { background: var(--surface-hover); color: var(--text-primary); }
 .mc-editor-split-body { flex: 1 1 0; min-height: 0; min-width: 0; overflow: hidden; }
+.mc-test-gutter-icon { cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.mc-test-gutter-icon::before { content: ""; display: block; width: 8px; height: 8px; border-radius: 9999px; border: 1.5px solid var(--text-muted); background: transparent; box-sizing: border-box; }
+.mc-test-gutter-passed::before { border-color: var(--state-success, #22c55e); background: var(--state-success, #22c55e); }
+.mc-test-gutter-failed::before { border-color: var(--state-danger, #ef4444); background: var(--state-danger, #ef4444); }
+.mc-test-gutter-running::before { border-color: var(--accent-primary); background: var(--accent-primary); }
+.mc-test-gutter-skipped::before { border-color: var(--text-muted); background: transparent; opacity: 0.65; }

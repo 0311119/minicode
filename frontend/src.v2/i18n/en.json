@@ -2526,7 +2526,6 @@
   "当前对话账号尚未确认，保存仅更新 API 配置；已登录账号可在输入框模型栏切换。": "Current chat account is not confirmed, so saving updates API settings only; signed-in accounts remain selectable in the composer.",
   "ACP 目录": "ACP directory",
   "推荐新增": "Recommended",
-  "已添加": "Added",
   "本机已装": "Installed locally",
   "内置已支持": "Built-in",
   "使用本机": "Use local",
@@ -2568,7 +2567,6 @@
   "无法重新归档聊天，请重试。": "Failed to archive conversation",
   "无法撤销固定状态，请重试。": "Failed to restore pinned thread",
   "无法重做固定状态，请重试。": "Failed to update pinned thread",
-  "权限": "Permissions",
   "其他权限": "Additional permissions",
   "内容": "Content",
   "其他内容设置": "Additional content settings",
@@ -2586,7 +2584,6 @@
   "HTTPS 页面上的不安全 HTTP 子资源默认会被阻止。您可以在下方为指定网站添加允许或阻止例外。": "Insecure HTTP content on HTTPS pages is blocked by default. Add site exceptions below to allow or block specific sites.",
   "添加网站": "Add site",
   "例外行为": "Exception behavior",
-  "添加": "Add",
   "暂无当前会话": "No active conversation",
   "开始对话后，工具调用与产出会显示在这里。": "Tool calls and outputs appear here once you start a conversation.",
   "暂无上下文信息": "No context yet",
@@ -3138,5 +3135,10 @@
   "打开测试文件 {v0}": "Open test file {v0}",
   "运行测试文件 {v0}": "Run test file {v0}",
   "运行测试用例 {v0}": "Run test case {v0}",
-  "开发者工具": "Developer Tools"
+  "开发者工具": "Developer Tools",
+  "在终端运行 {v0}": "Run {v0} in terminal",
+  "通过": "Passed",
+  "已跳过": "Skipped",
+  "未运行": "Not run",
+  "点击运行此测试用例": "Click to run this test case"
 }
