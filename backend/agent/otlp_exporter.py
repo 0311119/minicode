@@ -315,3 +315,29 @@ def schedule_otlp_metrics_export(metrics: Sequence[Mapping[str, Any]]) -> bool:
     _BACKGROUND_TASKS.add(task)
     task.add_done_callback(_BACKGROUND_TASKS.discard)
     return True
+
+
+def schedule_otlp_traces_export(
+    spans: Sequence[Any],
+    *,
+    trace_id: str | None = None,
+    attributes: Mapping[str, Any] | None = None,
+) -> bool:
+    """Schedule non-blocking OTLP trace span export on the running loop when configured."""
+    if not spans or not resolve_otlp_endpoint("traces"):
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    if len(_BACKGROUND_TASKS) >= _MAX_BACKGROUND_TASKS:
+        return False
+    snapshot = list(spans)
+    attrs = dict(attributes) if attributes else None
+    task = loop.create_task(
+        export_otlp_traces(snapshot, trace_id=trace_id, attributes=attrs),
+        name="otlp-traces-export",
+    )
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return True

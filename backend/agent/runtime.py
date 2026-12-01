@@ -4386,6 +4386,7 @@ class AgentRuntime:
         conversation_id: str,
         turn_id: str,
         summary: Any,
+        spans: list[Any] | tuple[Any, ...] | None = None,
     ) -> dict[str, Any]:
         """Record a turn's DAG critical-path timing attribution metric."""
         summary_data = summary.to_dict() if hasattr(summary, "to_dict") else dict(summary)
@@ -4404,6 +4405,16 @@ class AgentRuntime:
                 batch.append(payload)
                 return payload
         self._append_metrics([payload])
+        if spans:
+            try:
+                from backend.agent.otlp_exporter import schedule_otlp_traces_export
+
+                schedule_otlp_traces_export(
+                    spans,
+                    attributes={"conversation_id": str(conversation_id), "turn_id": str(turn_id)},
+                )
+            except Exception:
+                pass
         return payload
 
     def active_subagent_snapshot(self) -> list[dict[str, Any]]:
