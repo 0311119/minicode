@@ -1,0 +1,85 @@
+# 编辑器／工作台 44 项复核
+
+日期：2026-12-01；基线 `e81e7656dd31b7b6743d4e1726c33ece2b733c9a`。共享分支 `codex/continue-page-chain-audit-20261201`。原清单：`output/parity-audit-2026-12-01-codex-gap-10f137c0/ISSUES.md` 第四节。以下行号以基线为准（语言修复使 EditorPanel 后半部分行号前移）。
+
+这是逐项静态调用链复核与一个语言修复批次，不是 44 项已经实现，也不是全部页面截图验收。Cursor 没有在此提供开源实现；原清单的「VS Code / Cursor 1:1 开源完整能力矩阵」不能作为证据。本次只对源码能证明的现状下结论。缺少某扩展能力，不自动等于 Codex 复刻缺陷；没有来源锚点的参考要求保留待查。
+
+## 需要修正的原结论
+
+- TypeScript 的 Code Actions、Inlay Hints、Document Highlights 已由 Monaco 的 `tsMode` 注册。只搜索 MiniCode 的显式 `register*` 得出缺失结论会漏掉依赖真实调用链。仍缺少部分 UI contributions、LSP 请求协议与开关，不应重写现有 TS provider。
+- 配置页已有用户／项目范围选择和打开原配置文件的完整入口。应撤销「全部不存在」的描述，只单独检查尚未覆盖的工作台偏好范围／Schema 行为。
+- Diff 已可选择最近提交并查看单次提交文件差异，不能说完全没有提交历史／单提交 Diff；缺少的是图谱和进阶写操作。
+- Diff 定向深化复核发现“隐藏空白字符”开关已存在：`ChangesToolbarActions.tsx:192,233` → `useDiffViewPreference("hideWhitespace")` → `DiffPanel` 的独立工作区 API／会话 WebSocket 请求链。此前本表第35项误将其记为缺失，现纠正；独立 viewed progress 仍需单独核实参考与缺口。
+- Windows 已有集成终端默认 Shell 选择（设置→通用→桌面偏好→PTY），并非全平台完全没有 Profile 能力。终端工具栏逐实例选择、macOS 多 Profile、OSC 633 和拖放路径仍缺。
+- `linkedEditing` 在当前 Monaco 上游默认值为 `false`。原清单写「VS Code / Cursor 默认开启」没有证据且与本地上游定义冲突。
+- BottomDock 是 `terminal / problems / git / budget / debug` 五种标签，不是原条目声称的三种。调试统计页也不等于 DAP 调试器或多通道 Output 日志。
+
+## 逐项结果
+
+状态「成立」仅表示列出的缺口在当前调用链存在；不代表已完成实现或视觉验收。「部分成立」说明原条目范围或措辞过大，需要按证据缩小。
+
+| # | Issue | 复核 | 调用链证据与边界 |
+|---|---|---|---|
+| 1 | FE-EDITOR-LSP-MULTI-LANGUAGE-AND-CUSTOM-SERVERS | 部分成立 | `editorLanguageClient.ts:24` 后端语言列表确为 python/yaml/c/cpp，`backend/workspace/editor_language.py:20,28` 同样限制语言和请求，`backend/lsp/editor.py:40,66` 绑定 Pyright/YAML/clangd。原文漏写 YAML 服务器。`monacoLanguageServices.ts:57` 还加载 TS/JS/CSS/HTML/JSON 原生服务，因此「编辑器只支持4种语言」错误；准确缺口是新增语言的后端 LSP/custom servers。 |
+| 2 | FE-EDITOR-MULTI-LANGUAGE-HIGHLIGHTING | 部分修复 | 基线 `EditorPanel.tsx:154` 的 guessLanguage 与 `lib/monaco-colorize.ts:57` 的预览语言表脱节；`code-highlighting.ts:11` 已有大量 Shiki grammar，但主编辑器先落到 plaintext。此次 `editorLanguages.ts` 统一主编辑器识别、选择器和 Monaco 原生懒加载注册，15种新增 native grammar 经真实 tokenizer 测试。Vue/Svelte/TOML/Makefile/Diff 完整编辑模式仍未补，不关闭整条。 |
+| 3 | FE-EDITOR-SPLIT-GROUPS | 成立 | `stores/editor-slice.ts:53,220` 仅一组 tabs/activeTabPath；`EditorPanel.tsx` 渲染一份 LazyMonacoEditor，SideChat 与 RightStack 并非第二 editor group。需保留脏缓冲、每组历史和跨组拖放状态才能实现。 |
+| 4 | FE-EDITOR-INLINE-AI-EDIT | 成立（前端交互） | `EditorPanel.tsx` 的 Mod+K→askAboutSelection→SideChat；未提供原地改写审阅。已有 `editorInlineCompletion.ts:102` 的 generateEditorCode(mode: edit) 和 `backend/workspace/editor_ai.py:20,58` 编辑请求能力，不能把前后端都称为零实现。 |
+| 5 | FE-EDITOR-LSP-CODE-ACTIONS | 部分成立 → 本批已修复（`c28c682e`） | `loadMiniCodeLanguageServices→tsMode.setup*` 已注册 TS CodeAction。已加载 `monacoEditorFeatures.ts` 的 `features/codeAction/register.js` 与 `lightbulb: { enabled: "onCode" }`，并补齐后端 `LSPClient` 能力、`editor_language.py`/`editor.py` `textDocument/codeAction` 路由及 `editorLanguageClient.ts` `registerCodeActionProvider`（复用 TS 原生 provider）。后端 37 passed（4 跳过）、前端 `tsc` + 218 passed；未测真实外部 Pyright/clangd 进程交互。 |
+| 6 | FE-TERMINAL-SEARCH-AND-LINKS | 成立 | `TerminalPanel.tsx:271,1019,1035` 创建 xterm、只 load FitAddon，键盘处理包含清屏/新建/复制粘贴但无搜索。没有 registerLinkProvider，也无 Search/WebLinks addon。不能因浏览器整体 Cmd+F 存在就认为终端搜索已覆盖。 |
+| 7 | FE-EDITOR-GIT-GUTTER-DECORATIONS | 成立（仅 Git 基线） | `useAgentEditReview.ts:109,137` 已画 Agent 改动的 line/glyph 装饰并支持 Keep/Undo；它按会话/turn 范围，并不持续对比 Git HEAD 与当前 dirty buffer。原条目应保留「Git」限定，不能写编辑器完全没有改动色条。 |
+| 8 | FE-EDITOR-MERGE-CONFLICT-RESOLVER | 成立 | EditorPanel 的 Monaco features、AgentEditReview、EditorActions 均无 conflict CodeLens / three-way model。Git 能报告冲突不等于内联解决器。参考截图/VS Code mergeEditor 源码尚未固定，UI 设计不能仅按清单文字自创。 |
+| 9 | FE-EDITOR-NEXT-EDIT-PREDICTION | 部分成立 | `editorInlineCompletion.ts:215` 使用光标 prefix/suffix 请求并在 `235` 返回插入范围；返回文本可以是多行，且能替换 selectedSuggestionInfo.range。准确缺口是预测其他位置的 edits / delete 和连续 next-edit 跳转，不是「只能插入一行」。 |
+| 10 | FE-FILE-TREE-INLINE-CREATE-RENAME | 成立 | `FileTree.tsx:545,581` 和 `FileTreeContextMenu.tsx:77,157` showPrompt；写入走 protocol/workspace，创建后打开 kept tab 已存在，不应回退。改成行内输入需复用范围保护。 |
+| 11 | FE-EDITOR-STATUSBAR-INDENT-ENCODING-EOL | 成立 | `EditorPanel.tsx:2037` 状态栏展示文件、语言、预测、索引、光标等，没有缩进/编码/EOL 控件；Monaco model 和 compare-write 已保留实际 EOL，不能为显示方便整文件重写。 |
+| 12 | FE-EDITOR-DIFF-TAB-IN-EDITOR-AREA | 成立 | EditorPanel openActiveFileDiff 调用右侧 diff 面板；`components/MonacoDiffView.tsx:235` readOnly。没有复用同一个 dirty model 的可写 diff 标签。 |
+| 13 | FE-TERMINAL-SPLIT-PANES | 成立 | `TerminalPanel.tsx:1007` 用 activeSession 选一个 surface，terminalViewsRef 保留各标签视图但不构建同组分屏；不可把缓存多个 xterm 当作并排分屏。 |
+| 14 | FE-EDITOR-AUTO-SAVE | 成立 | `workbench-preferences.ts:2,36` 无 autosave 参数；EditorPanel saveTab 由保存/关闭确认触发，已有草稿持久化不是自动写入源码。后续实现应复用 compare-write 冲突保护。 |
+| 15 | FE-EDITOR-REOPEN-CLOSED-TAB | 成立 → 本批已修复（`41d796cc`） | 已在 `editor-slice.ts` / `shared-helpers.ts` / `types.ts` 按工作区维护 `closedEditorTabs`（上限 20、去重、LIFO），实现 `reopenClosedEditorTab`（复用 `openEditorFile(..., { exact: true })` 与视图状态恢复），并在 `EditorPanel.tsx` / `useKeyboardShortcuts.ts` / `CommandPalette.tsx` 接入 `Mod+Shift+T` 与命令面板入口。`tsc` 与 304+57 前端测试通过；未做浏览器 E2E 截图。 |
+| 16 | FE-FILE-TREE-DRAG-DROP-AND-CLIPBOARD | 部分成立 | FileTreeNode 只有单选/展开/打开/右键；FileTreeContextMenu 无剪切复制粘贴，toolbar 无 collapse/reveal 控件。但 `FileTree.tsx:402` 已有 request→展开父目录→scroll/focus 链，且 copyPath 复制 menu.path（可能已经是相对路径），应区分现有底层能力与独立命令缺口。 |
+| 17 | FE-GIT-STASH-AND-AMEND | 成立 | GitDelivery 只提供当前 commit/push/pull/branch/PR 操作，backend/workspace/delivery 的公开操作不含 stash/amend；内部 worktree stash 不算面向用户的管理能力。 |
+| 18 | FE-EDITOR-DETECT-INDENTATION-AND-LINKED-EDITING | 部分成立 | EditorPanel 设置 `detectIndentation:false`；WorkBenchPreferences 没有 linkedEditing。但当前上游 `editorOptions.js:3245` 默认 linkedEditing=false，原条目「默认开启」应删除。detectIndentation 对已有缩进的影响与是否在保存时改写必须分别验收。 |
+| 19 | FE-QUICK-OPEN-VSCODE-PREFIXES | 成立 | `QuickOpen.tsx:70,88,127` 把完整输入作为文件 query→fsSearchFiles→openEditorFile(exact:true)，没有前缀拆分与line/column。已有 Ctrl+G 和 EditorSymbols 独立入口不等于 Quick Open 路由。 |
+| 20 | FE-EDITOR-LSP-INLAY-HINTS-AND-SEMANTIC-TOKENS | 部分成立 | TS tsMode.js:63,124 已注册 document highlights/inlay hints；默认 inlayHintsOptions 空对象，miniCode features 未加载 inlayHints/wordHighlighter contribution。LSP 端缺这类请求；SemanticTokens/type/implementation provider 另需实现。禁止照旧清单新注册重复 TS provider。 |
+| 21 | FE-EDITOR-STATUSBAR-PROBLEMS-BADGE | 成立 → 本批已修复（`41d796cc`） | 已在 `EditorPanel.tsx` 订阅 `monaco.editor.onDidChangeMarkers`（不重复启动 worker），在状态栏渲染 `.mc-editor-status-problems` 错误/警告计数按钮并点击跳转底部 `problems` 面板，`EditorChrome.css` 与 i18n 字典已同步更新。`tsc`、`check:ui-debt` 与 304+57 前端测试通过；未做浏览器 E2E 截图。 |
+| 22 | FE-BROWSER-DEVTOOLS-TOGGLE | 缺入口成立，参考行为待补 | `desktop/embedded-browser-manager.js:131` 拒绝 debugger 已被占用；BrowserPanel/BrowserPageActions/bridge 无用户 openDevTools。Codex supplied readable 未定位同名用户入口；「VS Code Simple Browser 能直接检查iframe DOM」不能仅凭印象作为标准，应先固定目标行为并考虑 CDP 占用。 |
+| 23 | FE-COMPOSER-WORKBENCH-CONTEXT-MENTIONS | 成立（指定 @ 类型） | `stores/types.ts:1043` 起 mention 联合类型及 Composer/MenuOverlay 入口没有 git/problems/terminal；已有文件、选区、diff comment、browser annotation 和工具读取内容，不等于可选的这些 context source。参考版本与数据截断策略待固定。 |
+| 24 | FE-EDITOR-EDITORCONFIG-AND-VSCODE-SNIPPETS | 缺能力成立，参考前提需改 | `editorSnippets.ts:5` 仅读 preferences.snippets；偏好手工模板 UI 也没有 workspace 文件加载。未发现 editorconfig 解析生产链。VS Code 对 EditorConfig 依赖扩展的事实不能写成内核自动默认支持；分为 workspace snippets 和可选 EditorConfig 兼容两项。 |
+| 25 | FE-EDITOR-COMPARE-WITH-AND-RULERS | 部分成立 | `EditorActions.tsx:9` 无 compare saved/clipboard，Preferences 无 rulers/columnSelection；但 `monacoEditorFeatures.ts:23` 已加载 multicursor、coreCommands 已有列选择基础操作。准确缺口是配置/切换入口及比较工作流，而不是没有任何列块选择机制。 |
+| 26 | FE-FILE-TREE-COMPACT-FOLDERS-MULTISELECT-NESTING | 成立 | `FileTreeNode.tsx:62,65` selected 仅按 activeEditorPath，visibleChildren 按目录层级递归；没有 selection set、单子链合并或 nesting规则。 |
+| 27 | FE-FILE-TREE-LOCAL-HISTORY-TIMELINE | 成立（文件级界面） | FileTree 仅树和查询，没有 Timeline；已有 `backend/workspace/worktree_snapshots.py` 是清理 worktree 前快照，不是按保存的文件历史。现有 agent checkpoints 也不能当作文件级 Timeline 已实现。 |
+| 28 | FE-TERMINAL-SHELL-INTEGRATION-AND-PROFILES | 部分成立 | TerminalPanel 缺 OSC633、逐实例 Profile 选择与文件 onDrop。但 `GeneralTab.tsx:297` Windows shell 下拉→desktop.preferences.update→`pty-manager.js:159` resolveTerminalShell 已实现默认 shell 选择；原清单不能把此链漏掉。 |
+| 29 | FE-GIT-HISTORY-GRAPH-AND-ADVANCED-OPS | 部分成立 | `DiffPanel.tsx:317` 已提交菜单调用 chooseSource('commit',sha)，`backend/workspace/api.py:671,707` 接受commit source，`delivery.py:73` 读取git log。剩余为历史图谱、较完整分页、cherry-pick/rebase/reset/tag写操作；「无单提交 Diff」是误报。 |
+| 30 | FE-WORKBENCH-TASKS-RUNNER | 成立（IDE任务配置） | `PanelKind` 的 tasks 对应 Agent TaskPanel，不扫描 .vscode/tasks.json/npm scripts；已有环境 setup 和终端执行不能冒充 IDE tasks runner。 |
+| 31 | FE-WORKBENCH-TEST-EXPLORER | 成立 | Shell panel 注册、文件树、Editor feature contributions 无用例发现树、测试 controller 或 gutter runner。工具可执行pytest不是此UI实现。需固定 framework discovery 协议后才能实现，不能只增加空面板。 |
+| 32 | FE-WORKBENCH-OUTPUT-CHANNEL-PANEL | 部分成立 | `BottomDock.tsx:17` 实际五种tab（terminal/problems/git/budget/debug）；DebugLog 仅消息数和连接状态，没有 LSP/Git/MCP/Hook 日志通道。原文tab数量错误，但多通道Output缺口成立。 |
+| 33 | FE-FILE-TREE-OPEN-EDITORS-SECTION | 成立 | FileTree 仅workspace树；open tabs在EditorPanel的tab strip，缺少单独OPEN EDITORS分区。不得以新分区为由重复打开缓存模型。 |
+| 34 | FE-EDITOR-STATUSBAR-GIT-BRANCH-AND-TAB-MENU | 成立（指定位置） | EditorPanel status/ctxMenu 无 branch/ahead-behind、Close Saved、Copy Relative。已有 GitDelivery 的分支切换与复制绝对路径行为；缺的是状态栏/菜单入口，不是整个产品没有分支切换。 |
+| 35 | FE-DIFF-VIEWED-AND-WHITESPACE-TOGGLE | 空白开关误报；viewed进度来源待补 | 本次 Diff 深化复核纠正：`ChangesToolbarActions.tsx:192,233` 的“隐藏空白字符”checkbox 已持久化 `hideWhitespace`，`DiffPanel.tsx:399,408` 独立工作区调用与会话 `requestGitComparison` 均消费该偏好，协议传 `hide_whitespace`。不能重复实现已有开关。DiffPanel expansion 是折叠状态，不能当作独立 viewed progress；后者仍须固定参考行为再评估。新动态证据见 `diff-followup/`。 |
+| 36 | FE-SETTINGS-RAW-JSON-AND-WORKSPACE-SCOPE | 主要误报／缩小 | `ConfigTab.tsx:27,41,99,170,187` 已区分 host/cwd、项目/用户范围、打开原配置。设置agent单独追踪 `openManagedSettingsTarget`。若需求是全部 editor preferences 的 workspace范围及JSON schema，应另提有明确目标的项；不应重复实现已有配置页入口。 |
+| 37 | FE-EDITOR-MONACO-HARDCODED-PREFERENCES | 成立（可配置性） | EditorPanel options 固定 fontLigatures=false、lineHeight=1.8×fontSize、renderWhitespace=selection、scrollBeyondLastLine=false；workbench-preferences 无对应key。固定默认值是否错位必须按参考图判断，不能只因可配置项少就改默认视觉。 |
+| 38 | FE-TERMINAL-WEBGL-UNICODE11-AND-COPY-ON-SELECT | 成立（扩展未接） | TerminalPanel 只load FitAddon；WorkBenchPreferences 无copyOnSelect。没有测到具体丢帧/宽字符错位，因此只能认定未接入这些扩展，不能直接宣称现有终端必然卡顿或中文错误。 |
+| 39 | FE-EDITOR-BREADCRUMBS-SYMBOLS | 成立（AST层级） | `EditorBreadcrumbs.tsx:44` 按文件路径分段，使用workspace tree picker，不接光标/DocumentSymbol；`EditorSymbols` 单独大纲已存在。参考可复用旧采集的VSCode breadcrumb DOM，但此次未获取全套symbol breadcrumbs截图。 |
+| 40 | FE-EDITOR-GIT-BLAME | 成立（UI链） | EditorPanel/EditorActions 无blame消费，workspace git公开路由无逐行blame读取；git工具可自行运行不构成当前行装饰。是否按默认常驻显示需固定Cursor版本／开关，不能声称所有VSCode原生默认如此。 |
+| 41 | FE-EDITOR-MULTI-ROOT-AND-MD-SPLIT-PREVIEW | 成立，应拆项 | 全局工作区workingDirectory单根，多个project切换≠同窗口multi-root；Markdown路径走一个LiveMarkdownEditor，独立预览面板不自动构成同步split。两项有不同状态与回归风险，不应合为一个验收。 |
+| 42 | FE-WORKBENCH-DAP-DEBUGGER | 成立 | shell panels/BottomDock DebugLog 无DAP会话、adapter连接、断点或调用栈模型；当前「调试」是会话状态，不是debugger。完整DAP属于独立功能，不能用空入口关单。 |
+| 43 | FE-CODEBASE-SEMANTIC-INDEX | 成立（指定入口） | workspace project-index是文件/TS资源索引；mention types没有codebase，无向量召回结果注入链。Agent原有文件搜索/语义推理不等于Cursor索引。此项需产品/模型兼容设计，不由菜单改动独立完成。 |
+| 44 | FE-EDITOR-HEX-BINARY-VIEWER | 成立（文件查看能力） | EditorPanel UNSUPPORTED_EDITOR_EXTENSIONS 与 editor-file-policy 拒绝二进制编辑；媒体另有预览，无分页hex视图。但VSCode Hex Editor通常是扩展，旧条目不能把它写成默认内核能力。 |
+
+## 此批语言修复
+
+- 文件：`frontend/src.v2/panels/EditorPanel.tsx`、`editorLanguages.ts`、`EditorPanel.test.tsx`、`editorLanguages.integration.test.ts`。
+- 识别基于 basename，避免 `project.go/README` 被当 Go，兼容 Windows 路径、大写扩展、`.zshrc` 与 `Dockerfile.dev`。
+- 复用 Monaco 官方原生注册器，grammar 仍按语言首次出现加载，无新增依赖和自制 tokenizer。状态栏与注册语言共用一个表，切语言不改正文/dirty buffer/undo。
+- 正式测试：`NODE_OPTIONS=--no-experimental-webstorage npm exec vitest run src.v2/panels/editorLanguages.integration.test.ts src.v2/panels/EditorPanel.test.tsx -- --maxWorkers=2`，2 files / 231 tests pass，见 `editor-language-tests.log`。新增integration包含真实Monaco model与tokenizer，新增UI测试包含自动Rust→手动Go→自动Rust且保留草稿；独立复核后以 Object.hasOwn 保护文件名/扩展映射，并增加 constructor、__proto__、toString 等10个合法文件名的真实模型回归。
+- 首次运行因Node26 webstorage及新测试未stub CSS.escape失败；修正测试环境后通过。未因此改产品存储逻辑。最终构建由主agent在共同源码上执行。
+- 尚未完成：Vue/Svelte（原生Monaco无grammar）、TOML（已有猜测但原生无注册）、Makefile/Diff 等其余语言的完整默认主题行为；不能把本批15种语言验收扩大为全部语言/LSP齐全。
+
+## 页面覆盖与未覆盖
+
+本次读取主编辑器/标签/状态栏/菜单、原生Monaco语言启动、后端LSP请求、Agent行内改动审阅、文件树/右键/定位、QuickOpen、文件/项目符号、集成终端/默认Shell、Git/提交差异、底部Problems/Debug/Usage、配置范围入口。对44条逐项完成静态复核；此次运行验收仅覆盖上述语言批次与原EditorPanel单测集。
+
+没有声称完成所有屏幕尺寸、全部语言服务器外部二进制、跨平台终端、所有真实仓库Git写操作、截图像素或网络故障态的动态验收。原清单的全量/78条全部真实调用链核实措辞应由主审计撤回，改为可追踪的分项状态与证据。
+
+## 后续整合验收补充
+
+语言修复已由主审于 `cfd72787` 提交。后续真实Electron代码模式、Rust文件与侧栏采样见 [page-smoke/REPORT.md](page-smoke/REPORT.md)；Diff稳定态及真实Git请求另在 `diff-followup/` 深化。以上动态补验追加到本报告初次源码审计范围，不替代仍未完成的全部语言服务器、Git写操作及视觉配对验收。

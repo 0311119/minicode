@@ -1,0 +1,107 @@
+# MiniCode 续审与修复：2026-12-01
+
+承接会话 `01a21144-b5f6-7f20-8d64-e970bdc29f4b`。只读本地会话记录，没有向原会话发消息。遵守根 `AGENTS.md`；目录 `/Volumes/D/MiniCode`，开工集成分支 `desktop-updates`，基线 `e81e7656dd31b7b6743d4e1726c33ece2b733c9a`，任务分支 `codex/continue-page-chain-audit-20261201`。
+
+## 当前审计结论
+
+旧清单 78 个 ID 已逐条复核：33 个后端/Harness 条目见 [backend-review.md](backend-review.md)，44 个编辑器/工作台条目见 [editor-review.md](editor-review.md)，Read Aloud 条目见下文。27 个设置注册入口及原生桥见 [settings-desktop-review.md](settings-desktop-review.md)。这些是源码/调用链的覆盖，不代表所有候选功能已实现，也不代表每个屏幕状态已做 Codex 配对截图。
+
+撤回旧清单“78 条全部已核实、全量盘点完成”的结论。已存在的 MCP 延迟启动、持续连接重试、音色列表、文件监听、模糊搜索缓存、配置作用域及原始配置打开、TS CodeAction/InlayHints providers、Diff 隐藏空白差异开关，均不应重复实现。仅缺 Codex 外部 JSON-RPC 名称、默认关闭的实验特性、平台特有能力和实际可见错误分别记录，不能互相代替。Cursor 未在此提供开源实现；不能将 VS Code 扩展能力或功能设想当作已有 Codex 默认行为。
+
+## 本批实际修复
+
+- [x] [BE-APP-SERVER-FEATURE-BOOLEAN] [P2] App Server 把关闭的开关报告为开启。
+  - `experimentalFeature/list` 对非空 `{enabled:false}` 字典取 `bool` 导致所有值为 true。修为读取内部布尔值，保留排序与协议格式。
+  - 修复 `cd204030`；`backend/tests/test_app_server_feature_projection.py` 经过真实 JsonRpcSession initialize/initialized/request 路由验证配置及环境覆盖，和 feature flags 测试合计 17 项通过；73 项既有 SDK/配置/托管策略/Hook 测试补充通过。
+- [x] [HARNESS-UNWIRED-FEATURE-FLAGS] [P2] 没有实现的 trace export 显示为可切换设置。
+  - 原来的两个 guardian 开关已经隐藏；本批仅把遗漏的 `agent_trace_export_v1` 加入已有隐藏列表。保留配置值与 overrides，不擅自删除用户设置。
+  - 同批 `cd204030`；原清单“三个都对用户可见”的说法撤回。
+- [x] [FE-SCHEDULER-HISTORY-STALE-REQUEST] [P2] 自动化运行历史的旧请求污染新选择。
+  - A→B 切换后旧请求会阻塞 B 的读取、写入迟到错误或清除 B 的 loading；A→B→A 还可接纳旧成功结果。
+  - `SchedulerTab` 增加请求代数，并在任务/工作区/显示生命周期切换时失效；成功、异常、错误 ACK 和 finally 都检查当前请求。
+  - 修复 `ba8654fa`；4 个新增回归修前全部失败、修后通过；自动化相关 4 文件共 59 项通过。详见设置报告；网络回包为受控夹具，不外推真实 Cron 长周期运行。
+- [x] [FE-CONFIG-SCOPE-FILENAME] [P2] 用户配置的说明错误显示为 config.toml。
+  - `ConfigTab` 以注册 scope.path 的真实 basename 显示文件名，兼容 Windows/POSIX；用户 settings.json、项目 config.toml、自定义管理员文件及无独立文件的管理员层分别显示。
+  - 同批 `ba8654fa`；配置、注册文件打开、作用域链共 47 项通过。没有改实际配置路径、文件内容或打开策略。
+- [x] [FE-RECONNECT-SUMMARY-GAP] [P3] 重连提示图标与文本间距偏大。
+  - 实际 App 测得 8px；参考 `az → BI7J → HBzQ → dqpP` 的 `gap-1.5` 对应 6px。精确修正一处 CSS，外层4px、Wi-Fi16px、Hc2f14px保持已有语义。
+  - 修复 `1cfae852`；新生产构建实际测得6px，429→503、刷新、切会话及两份草稿保留通过；126项组件与聚合/恢复回归通过。细节见 [reconnect-audit.md](reconnect-audit.md)。长脚本后续终态错误场景另列，不计作整体通过。
+- [x] [BE-DIFF-WHITESPACE-EMPTY-PATCH] [P2] 纯空白改动开启隐藏空白后接口500。
+  - 已有开关真实发送 `hide_whitespace=true`；Git在全部变更被过滤的 `--patch -z` 输出中返回单个NUL。解析器误当numstat记录解包，导致ValueError。仅将精确空串/单NUL识别为空差异，畸形metadata仍报错。
+  - 修复 `427f3189`；真实Git新增15例，6个full-patch负例修前失败。相关6文件125通过、22个需显式Source executor的变体跳过。真实Electron点击后接口200/files=[]，另验非Git、默认基准不可用、干净仓库、纯空白可见态。详见 [diff-followup/REPORT.md](diff-followup/REPORT.md)。
+- [x] [FE-TERMINAL-ERROR-WITHOUT-USAGE] [P2] 零token失败的原始错误被内部类别覆盖。
+  - `error` 缓存HTTP429原文，`agent.run.completed`先将消息封存为api_error，随后`done`因无usage无法更新已封存消息。修复精确message的终态补全条件，并在缺少usage时保留旧值。
+  - 修复 `7a02af40`；三个前台/后台/新回合负例修前失败。定向194项与独立复审107项通过，覆盖侧聊、旧turn、空重放、成功清错。真实App重试耗尽后单notice展示HTTP429；后端history刷新恢复仍保留原文，无api_error。见 [terminal-metadata-audit.md](terminal-metadata-audit.md)、[terminal-review.md](terminal-review.md) 和 `terminal-metadata-final/receipt.json`。未更改严格原文断言。
+- [ ] [FE-EDITOR-MULTI-LANGUAGE-HIGHLIGHTING] [P1] 主编辑器与已有语言能力未接线，已完成一批修复。
+  - 统一 basename/扩展识别、状态栏选择器与 Monaco 原生注册，新增 Rust/Go/Java/Kotlin/Swift/C#/Ruby/PHP/Shell/PowerShell/SQL/Dockerfile/XML/GraphQL/INI 等语法；不引入新依赖、自制 tokenizer 或重建缓冲。
+  - 修复 `cfd72787`；真实 Monaco model/tokenizer、脏缓冲/undo 和状态栏切换共 231 项通过（已包含新增10项）。独立复审发现并修正 constructor、__proto__ 等合法文件名落入对象原型链的回归。
+  - Vue/Svelte/TOML/Makefile/Diff 的完整默认编辑模式与新增 LSP 仍未完成，故保留原 ID 未勾选；语法高亮通过不等于语言服务器能力齐全。
+- [x] [FE-EDITOR-LSP-CODE-ACTIONS] [P1] 编辑器内灯泡与 `Cmd+.` Code Actions（补齐 Monaco 特性与后端 LSP `textDocument/codeAction` 链路）。
+  - 修复 `c28c682e`：在 `monacoEditorFeatures.ts` 接入 `features/codeAction/register.js` 与 `lightbulb.enabled = "onCode"`（直接复用 Monaco `tsMode` 已注册的 TS/JS provider）；后端 `backend/lsp/client.py` 声明 `codeAction` 能力，`backend/workspace/editor_language.py` 与 `backend/lsp/editor.py` 路由 `textDocument/codeAction`（无 `codeActionProvider` 时安全返回空数组）；`frontend/src.v2/panels/editorLanguageClient.ts` 为 Python/YAML/C/C++ 注册 `registerCodeActionProvider`（映射 markers 诊断并在跨文件编辑前加载工作区模型）。
+  - 验证：后端 6 个编辑器/LSP 测试文件 37 passed（4 项平台跳过）+ `codeAction` 协议契约脚本通过；前端 `tsc --noEmit` 通过，`editorLanguageClient.test.ts` + `EditorPanel.test.tsx` 218 passed。未运行真实外部 Pyright/clangd 进程交互点击。
+- [x] [BE-APPLY-PATCH-STREAMING-PROGRESS] [P2] `apply_patch` 流式增量解析与实时进度预览。
+  - 修复 `8fa967bf`：在 `backend/tools/apply_patch_parser.py` 新增宽容增量解析 `parse_patch_preview`（不放松正式 `parse_patch` 严格校验，丢弃未闭合尾行防抖动）；`backend/tools/streamed_input_preview.py` 与 `backend/tools/base.py` 增加按工具 opt-in 的 `stream_partial_string_preview`（默认关闭，对 `ApplyPatchTool` 开启节流增量解析）；`ApplyPatchTool.streamed_input_preview` 产出 `diff: {plus, minus, files}`，并在 `backend/agent/message.py` `AgentEvent.tool_call` 中清洗透传 `diff.files`（不泄漏原始 `patch` 文本）。
+  - 验证：后端 5 个 `apply_patch`/预览测试文件 77 passed，freeform 与 JSON-mode 未闭合字符串端到端投影脚本通过。未在真实远端 LLM 流式对话下重放。
+- [x] [FE-EDITOR-REOPEN-CLOSED-TAB] [P2] 编辑器按工作区维护已关闭标签历史栈与 `Cmd+Shift+T` / 命令面板恢复。
+  - 修复 `41d796cc`：在 `frontend/src.v2/stores/types.ts`、`shared-helpers.ts`、`editor-slice.ts` 维护按工作区隔离的 `closedEditorTabs`（上限 20、去重、LIFO），覆盖单个关闭、关闭其他、关闭全部、打开出栈与重命名路径同步，新增 `reopenClosedEditorTab()` 复用 `openEditorFile(..., { exact: true })` 与视图状态恢复；在 `EditorPanel.tsx` 修复 `Cmd+T` 吞掉 `Cmd+Shift+T` 的冲突并支持 `Mod+Shift+T`，在 `useKeyboardShortcuts.ts` 与 `CommandPalette.tsx` 接入快捷键与「重新打开已关闭的编辑器」命令。
+- [x] [FE-EDITOR-STATUSBAR-PROBLEMS-BADGE] [P2] 编辑器状态栏诊断计数徽标与点击聚焦 Problems 面板。
+  - 修复 `41d796cc`：在 `frontend/src.v2/panels/EditorPanel.tsx` 防御性订阅 `monaco.editor.onDidChangeMarkers`（不重复启动 `useWorkspaceProblems` worker），统计工作区与当前文件 Error/Warning 计数，在状态栏渲染 `.mc-editor-status-problems` 按钮（`EditorChrome.css`）并点击打开底部 `problems` 面板；同步补齐 `en.json` / `zh-CN.json` 文案键。
+  - 验证（第三批）：`tsc --noEmit` 通过，`npm run check:ui-debt` 通过，7 个前端测试文件（`CommandPalette`、`EditorPanel`、`editor-drafts`、`editor-recovery`、`editor-workspace`、`editor-tabs-contract`、`i18n/language.chain`）304/304 passed，快捷键与编辑器控件 3 个测试文件 57/57 passed。未做浏览器 E2E 截图。
+
+## 第 78 项：Read Aloud 的来源校正
+
+- [ ] [FE-ASSISTANT-READ-ALOUD] 成立，但必须保留账号、回复类型与合成服务门控。
+  - 首先读取 `readable/739301.37a39f26d6.js:18277-18284` 的 `audio.read-aloud` capability；然后继续追实际消费者，不能只凭共用按钮的 ChatGPT 文案排除 work 模式。
+  - `webview/assets/async/720744.158c9ed7b0.js` 中 `kaM7.st → o7K3.F` 的普通 assistant-message renderer，将 eN 追加到 persistentAdditionalActions。条件是 showActionRow、completed、非空清洗后的复制文本以及 `MJjm.Yr(item)`（final_answer、delivery 非 async、没有 requestUserInputAsync）。eN 使用 native-read-aloud ID 和 WORK/CODEX analytics surface，确实覆盖普通 Codex 最终回复。
+  - 仍须满足 chatgpt/chatgptAuthTokens、hasChatGptToken 与 capability。真实合成链按4096字符分块请求 `/read-aloud/synthesize`，再由共享按钮处理加载/播放/停止；不是无条件浏览器 speechSynthesis。提取后的可读函数和完整链见 [read-aloud-review.md](read-aloud-review.md)。
+  - MiniCode `chat/cells/AssistantMarkdownCell.tsx:454` 的 work 回复仅 Copy/Fork，缺该合成与播放链。现有听写是转录，realtime.appendSpeech 绑定活动会话、模型和上下文且有截断，不能直接代替逐字朗读。保留待实现；不自行伪造第一方认证能力。
+
+## 同工作树并行变更边界
+
+审计进行期间，另一任务在同一任务分支提交了 `c28c682e`（Monaco/LSP CodeAction）、`8fa967bf`（apply_patch 增量预览）与 `41d796cc`（重开关闭标签、Problems状态）。本批未编辑或暂存那些文件，也未向原聊天发消息。逐项报告按开工基线复核，故其中这些“缺口”不能直接当作并行提交后的现状；另做整合复审与验证，不归为本批实现成果。CodeAction与patch专项见 [并行集成复核](../concurrent-integration-review.md)。
+
+- [ ] [FE-CODEACTION-TARGET-VERSION] [P2 待验] 新CodeAction映射丢弃目标document version，并给Monaco edit传入undefined versionId。动作返回后目标B文件再变化，旧range可能修改新内容；尚未完成真实菜单生命周期复现，保留为源码风险。混合command/resource action的部分执行也需单独验收，不能把新入口当作完整CodeAction支持。
+
+## 页面与状态覆盖
+
+设置、模型、插件、技能、连接、环境、自动化等 27 个入口逐项表见设置报告；编辑器、文件树、QuickOpen、大纲、终端、Git、Diff、Problems、底部状态见编辑器报告。主审补读如下链路并执行前端全套现有回归：
+
+| 页面/表面 | 实际入口与消费链 | 验证范围与剩余边界 |
+| --- | --- | --- |
+| 首页/会话/项目/插件/自动化/模型 | `App.tsx` → `WorkbenchShell.tsx` → `NavigationRail.tsx` → `lib/page-navigation.ts` | 各 root 独立导航历史，聊天/设置隐藏时保留挂载；源码和现有组件测试。没有用静态路由数冒充所有用户状态。 |
+| 主聊天/代码模式/左右栏 | `MainSlots.tsx`、`SidebarRight.tsx` → panel visibility、owner-scoped tabs | 检查编辑器/主聊天切换、窄屏阈值、主副面板、隐藏而不销毁草稿；终端、浏览器、文件、产物、子agent、来源、运行详情、诊断、目标、侧聊、MCP App 均存在实际注册。 |
+| 输入/队列/用户编辑/草稿 | Composer → queued-message-edit / ws-outbox → command.result | 历史 Q3/Q4/Q6 修复仍存在；前端全套包含队列29项。后端 queue owner/steer atomic/stop/stream persistence 组合与媒体恢复共91项通过。没有将ACK等同于最终业务结果。 |
+| 消息/过程/审批/回复操作 | MessageList → ChatTurn → AgentTurn / cells → AssistantMarkdownCell | 已检查 work/chat 动作差异、末条回复、流式状态和 Copy/Fork；全文/Markdown/媒体/引用/审批现有测试随全套执行，未把 ChatGPT 的按钮泛化到 work 回复。 |
+| 会话搜索 | ChatPane → ChatSearch → historyPagination | 源码支持跨 shadow root 文本、高亮恢复与加载早期消息；`thread/searchOccurrences` RPC 缺少不等于这里没有搜索。大量历史分页/虚拟滚动的生产浏览器专项仍需独立验收。 |
+| 目标/侧聊 | GoalPanel → goal-state → updateThreadGoal；SideChatPanel → sendChatMessage / ws-outbox | owner 与源目标检查、临时附件清理、sidechat独立draft/上传/回包范围；真实远程模型与跨窗口完整场景未在此全部重放。 |
+| 后台命令/来源/诊断 | ActivityTab → BackgroundCommandDetails → conversation-resources；SourcesTab/InspectorTab/DiagnosticsTab | 既有单命令停止、输出游标、作用域监听和断连处理存在；不能把“缺少一键批量清理”写成所有进程回收不存在。 |
+| 文件/媒体/可视化/实时产物 | FileViewerPanel、MarkdownRenderer、OrdinaryVisualizationSurface、LiveArtifacts | 现有全套回归覆盖加载与文件所有权；未以空态截图认证每种媒体、音频输出或第三方MCP App。 |
+
+## 本批运行证据
+
+- 首轮前端运行因 Node 26 原生 Web Storage 遮蔽 JSDOM localStorage 而大量导入失败；使用 `NODE_OPTIONS=--no-experimental-webstorage` 后环境正常。没有改产品存储语义或降级依赖。
+- 兼容环境整套第一轮 654 文件中 653 文件、9536 项通过；唯一 4 失败为此时刚补入、尚未修复的 Scheduler 负例。修复后最终整套 **654 文件、9550/9550 tests passed**，零失败、零跳过；见 `frontend-final-results.json` 与 `frontend-final-summary.json`。1235 是 Vitest suite 数，不能误写为文件数。
+- 桌面 unit 初轮 586 项中 565 通过、18 平台跳过、3 因 `python` 不在 PATH 失败；指定现有 `MINICODE_TEST_PYTHON` 后 remote-host/remote-desktop 两文件 41/41 通过，包含实际 daemon、PTY、反向绑定与重连。同一测试重复执行不累加为独立总数。
+- 真实 Electron `electron-smoke.test.js` 1/1 通过：BrowserWindow、preload、受保护 IPC、embedded browser create/list/bounds/reload/close。它不是完整页面视觉验收。
+- 当前完整 App 在隔离 profile 与自有 loopback provider 下成功启动、真实 WS 连接、AudioWorklet 24k 注册通过，并显示首个429重试。`full-app-current/receipt.json` 保存成功范围及截图。
+- 另用实际 desktop/main.js、最终整合构建及独立后端执行逐页 smoke，保存 **53 张截图**：5 个根入口实际点击、27 个设置入口逐项记录（23 实际渲染、provider/scheduler 根页面覆盖、无安装插件时正常重定向MCP、marketplace按真实库存隐藏），另含代码模式与原生Rust高亮。0 pageerror、0 console error、0 HTTP>=400；两条字体preload警告与两个启动时主动取消请求单列。主审逐张查看三张4列contact sheet，未发现所采集状态的明显遮挡/空白崩溃。
+  - `page-smoke/REPORT.md`、`result.json`、`cleanup.json`、`contact-settings-1.png`、`contact-settings-2.png`、`contact-roots-code-panels.png`；9个自启进程全部退出。Diff在0.65秒采样仍为加载态，不能据此判通过或判卡死；后续独立真实Git补验5种状态通过，发现并修复上述空白过滤500，另保留6张修后截图。组件空态与截图数量也不等于完整Codex逐像素配对。
+- 老 `audit-ui-alignment.mjs` 的入口文件名与 CSP 断言落后于 Vite 多入口及 WASM 策略；本批修正入口/CSP、准确文案、RollingNumber aria-label、仅最新错误详情及14px Hc2f断言，保留严格6px几何要求。真实 `full-app-final/` 通过重连、刷新、切会话、最终回复及两份草稿保留，后续终态429超时促成上述实际缺陷修复。`terminal-metadata-final/receipt.json` 的独立终态+重载专项已成功，但旧长脚本仍有“处理失败文本总数为零”的后续断言：实际此文字位于独立进度status，错误alert只有一条，已补追参考状态映射，确认该失败摘要不一致，见下方开放项。未删除该断言或声称完整长脚本通过。
+- 整合构建、TypeScript、bundle budget、UI debt、协议同步、Agent边界、工具去重的结果随最终验收记录；large-files 是现有超50KB文件的警告，不是失败或本次新引入回归。
+
+## 最终固定提交验收
+
+共享工作树整合重跑654文件9553项通过后，其他任务继续编辑，因此另在项目内临时detached worktree固定 `7a02af40` 验收；该提交包含本批全部产品修复及上述三个并行提交。生产TypeScript/Vite构建、bundle budget、UI debt、协议/Agent边界/工具去重通过。large-files仅报告已有大文件警告。
+
+首次独立检出测试因共享node_modules路径不在Vite允许目录而出现Denied ID；仅通过临时`vite.audit.config.ts`允许该依赖目录，未改产品配置/断言。前端探针234项先通过后重跑全套：**654文件、9556/9556通过，零失败/跳过**，见`frontend-snapshot-summary.json`及`frontend-snapshot-final-results.json`。后端初次两项真实Pyright测试因该检出未链接已有language-services依赖返回503；补齐已有依赖链接后该文件15/15通过。16个选定后端文件合计221个不同测试通过、26个环境变体跳过，无剩余失败，见`backend-snapshot-summary.json`。
+
+共享任务分支后来继续产生 `c4f0124b`、`d2cfc754` 等编辑器偏好与LSP提交和未提交改动；它们晚于固定验收版本，保留在原分支，不混入本批验收结论。集成只快进到已验证的产品提交 `7a02af40` 加本次审计文档；在独立检出完成，不改正在开发的主工作树分支或其草稿。
+
+## 继续待验的范围
+
+1. 旧七组验收目标仍保留：Codex 同状态视觉配对、真实用户编辑准入/冷恢复、完整浏览器队列恢复、真实模型预测保存、指令/记忆/工具组合、跨平台原生交互、同负载性能对照。本批证据只能更新命中的子项。
+2. 部分参考页面末级chunk不在当前本地包中；缺失素材与第一方云端/账号/设备能力不能靠自创界面或本地替代协议补齐。
+3. [FE-PROCESS-FAILURE-SUMMARY-PARITY] 已证实、未修复：本地失败回合显示“处理失败”，而参考C4Sc.WW把failed/completed映射complete，AqC0.fW构造worked-for，G9sS.f在有完成时间时映射worked；只有本人interrupted分支显示stopped。纯失败无正文会走duration fallback或无摘要，也不生成failed文案。具体调用链见终态报告；不通过删除严格断言关单。新增逐页启动检查即使通过，也只证明页面加载和已执行交互，不证明每一控件所有状态的1:1。
+4. 仍成立的编辑器/协议功能差距未被本批全部实现。保留逐条证据、实际优先级与范围，不能因测试通过把全清单勾完。
+
+本地输出仅保存本次审计材料；产品文件按职责分配，独立复审见 [integration-review.md](integration-review.md)。不推送、不创建 PR，不修改 README，不触碰原聊天或用户未保存内容。

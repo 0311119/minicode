@@ -1,0 +1,74 @@
+# 设置、集成、自动化与桌面桥复核
+
+基线：`e81e7656dd31b7b6743d4e1726c33ece2b733c9a`。共享工作目录 `/Volumes/D/MiniCode`，任务分支 `codex/continue-page-chain-audit-20261201`。未切换分支、提交或联系原会话。产品编辑为 `SchedulerTab.tsx`、`ConfigTab.tsx`、对应已有测试与 configuration 中英文词条；其他内容为只读审计。
+
+## 已确认并修复：自动化历史请求串到后续选择
+
+`SchedulerTab.tsx` 原 162–176 行仅在成功结果之后检查工作区与任务 ID；`catch`/`finally` 不检查，错误 ACK 也先发 toast 后检查。同时切任务未清掉旧的 `historyLoading`。因此 A 的历史仍在读取时切到 B，会阻塞 B 的读取按钮；A 的迟到失败/结束会写 B 的错误与加载状态；A→B→A 后旧成功结果能穿过 ID 相等检查。
+
+现修复为有代数的请求所有权：切任务、工作区、创建页、隐藏/卸载时使旧请求失效，切选择时重置历史加载态。仅当前请求可显示结果、错误 ACK、异常及结束加载；草稿和定时任务配置不受影响。没有发新协议或替换后端历史接口。
+
+真实链：`SettingsCenter.tsx:604` → `SchedulerTab.tsx` → `sendClientCommandAwaitResult({type: "scheduler.history"})` → `backend/ws/handlers/mcp.py:1172`（按 scheduler scope 查询并回 ACK）。Codex 参考 `readable/739301.37a39f26d6.js:23745` 的 `Ro2M` 自动化数据层明确使用按账号/筛选/任务标识分开的 query key，并在等待异步请求后 `signal.throwIfAborted()` 才发布状态；此修复复用 MiniCode 现有请求方式落实同样的生命周期约束，未照搬云服务接口。
+
+回归：新增 4 个用例。修前 `scheduler-history-before.json`：10 通过、4 失败；分别覆盖旧请求 reject、错误 ACK、成功回包对新请求的隔离，以及 A→B→A。修后四个自动化相关测试文件共 59 个用例全部通过，见 `scheduler-history-after.json`。这是组件与实际 store/调度协议发包边界测试，网络返回由测试控制，不能当成 Electron 真机 UI 验收。
+
+## 旧 issue 校正
+
+`FE-SETTINGS-RAW-JSON-AND-WORKSPACE-SCOPE` 原文“前端设置面板缺少原始 JSON 编辑入口与 User/Workspace 作用域切换”不成立，至少需拆小：
+
+- `ConfigTab.tsx:27-46` 按主机及工作目录分开页面状态，区分 project/global scopes；168–184 行已有“配置范围”菜单，提供项目配置、用户配置及管理员配置。
+- `ConfigTab.tsx:100-106,188-190` 已有当前范围的“打开”按钮；`desktop/runtime.ts:1247` → `desktop/ipc-handlers.js:940` → `backend/api/routes_llm.py:195` → `agent_config_settings_service.py:85` 从后端已注册范围解析真实文件，匹配主机与工作区后打开编辑器。
+- `RegisteredSettingsTarget.chain.test.tsx` 本次通过，覆盖注册目标、原生拒绝、项目祖先范围、晚到响应与未保存编辑器内容保护。`ConfigTab.test.tsx`、`SettingsScope.chain.test.tsx` 亦通过。
+- 若需求仅指“完整 UI 偏好统一 raw JSON、JSON Schema 与 VS Code 式两个页签”，应单列这个更窄的差距，不能把已有配置文件打开与范围选择记为缺失；本轮未证明所有 JSON 配置已具有 Schema。
+- Codex 对照：已先读 `readable/885910.79b4f4977c.js:21501` 的路由表，配置页映射 `906818` chunk；`formatted/906818.dcd05d6b7a.js:1583-1666,1880-1950` 有 project/user/managed 范围与 `Open config.toml`。MiniCode 的作用域选择符合该结构。
+
+另确认并修复文件名说明错误：`ConfigTab.tsx:182-184` 原始文案始终说明打开 `config.toml`，但 `agent_config_settings_service.py:44-49` 对 project 返回 `config.toml`、对 user/admin 返回实际 `layer.source.file`，用户文件可能是 `settings.json`，管理员文件也可能有其他名称；MDM 或合并策略源则返回 null。现在根据所选 `scope.path` 的真实 basename 显示文件名，兼容 Windows/POSIX 分隔符，不伪造路径。无单独文件的管理员配置使用不限定 TOML 的说明，打开按钮的原有规则保持。已有 ConfigTab 测试增加用户 `settings.json`、项目 `config.toml`、管理员 `admin-policy.json` 的切换断言，并保留 null 管理员层不可打开的验证。
+
+## 页面覆盖清单
+
+入口以 `SettingsCenter.tsx:300-328` 的 27 个注册 tab 与 `580-620` 实际渲染为准；`provider` 重定向 `ModelsAccountsPage`，`marketplace` 复用 `PluginsTab`；不能把这两项重复计作独立加载实现。以下“覆盖”只描述这次实际完成的代码/测试范围，不宣称像素级完成。
+
+| 页面 | 本地调用链与本轮覆盖 | Codex 路由 / 参考入口 |
+|---|---|---|
+| 常规 | `GeneralTab` → `useDesktopPreferences`、`/api/llm/settings`；普通、语言、推理、无项目场景测试通过 | `general-settings` → `GeneralSettings`，readable 路由表；本地参考无 `492348` 页面 chunk，不能完整视觉复核 |
+| 外观 | `AppearanceTab` → store、字体目录、desktop preferences；桌面设置链测试含相关偏好保存，未做本次逐像素截图 | `appearance` → `543908.5ede621b78.js`，已有 formatted |
+| 通知 | `NotificationsTab:26,59` → preferences 列表/导入音效；`notification-sounds.test.js`、`notifications-source.test.js` 通过 | `notifications` → `88610.605fafe173.js` |
+| 语音 | `VoiceSettings` → `dictation` 桥、录音列表/下载与 preferences；两个 VoiceSettings 测试文件通过 | `voice` → `971635.d8ceb90522.js` |
+| 配置 | host → scope → 带版本写入 → 注册文件打开完整静态链；ConfigTab、SettingsScope、注册目标链通过 | `agent` → `906818.dcd05d6b7a.js` |
+| 个性化 | `PersonalizationTab:38-124` 按 host 缓存、写入与读请求 epoch、防止晚到读覆盖已写值；`remote-desktop.js:185` → memory/personalization API；组件及 native 测试通过 | `personalization` → `464477.6e7962c333.js`（同时包含 ChatGPT 专属内容，不宜全量移植） |
+| Mini/宠物 | `SourcePetsTab` → desktop pet bridge；SourcePetsTab、设置 desktop 链通过 | `pets` 路由；本地参考未包含最终 `566048` 页面 chunk |
+| 快捷键 | `ShortcutsTab` → shortcut bindings/native preferences；`shortcut-preferences.test.js` 持久化与修饰键检查通过 | `keyboard-shortcuts` → `150847.dbf2d97502.js` |
+| 模型与账号 | `ModelsAccountsPage` 独立页面；组件测试通过；提供商真实远程认证/付费模型未触发 | 参考配置页的模型/账号功能与 MiniCode 多提供商能力不一一同构 |
+| 导入 | `ImportSettingsTab` → `/api/settings/import`；检测、结果、注册文件打开链测试通过 | `import` → `58680.6b83fe65fa.js` |
+| 已归档 | `ArchivedTab` → conversation directory/search、archive/delete ACK；组件测试通过，未删除用户会话 | `archived-chats` → `594715.c87f62f5ef.js` |
+| 存储 | `StorageTab:40,105,119` → storage/measure/review；StorageTab.chain 与 registered target 测试通过，未清理用户数据 | `storage` → `729009.c37af37fb0.js` |
+| 插件 | `PluginsTab` → inventory/catalog/mutations、skills/MCP/runtime 刷新；组件测试通过，未安装用户插件 | `plugins-settings` 路由；最终 `79731` 页面 chunk 不在本地参考中 |
+| 插件市场 | 同一 `PluginsTab` 的 marketplaces view → `MarketplaceSettings` 删除/添加对话框；MarketplaceSettings.chain 通过 | 同上；不能因 RPC 层缺 marketplace 方法推断本地 UI 无来源管理 |
+| 技能 | `SkillsTab` / `useSkillSettings` → inventory 与启停；SkillsTab 测试通过 | `skills-settings` 路由；最终 `66134` 页面 chunk 不在本地参考中 |
+| MCP | `ConnectorsTab` → MCP 操作与状态；组件测试通过，未新连第三方 MCP | `mcp-settings` → chunk `827544` 的路由声明 |
+| 电脑操控 | `useComputerUseSettings` → preferences/API，页面按 navigation_visible gating；组件链通过 | `computer-use` → chunk `28918` |
+| 应用快照 | `AppshotsTab:25` → native setHotkey，SettingsCenter 按 supported/allowed 隐藏；appshots bridge 测试通过 | `appshots` → `795202.fa35ca592a.js` |
+| 浏览器 | `BrowserIntegrationTab` 包含 general、个人资料、站点权限、扩展与下载；general/个人资料/站点三个测试文件通过；未操作真实密码或清理浏览器数据 | `browser-use` → `977377.64ef09d49f.js`；扩展另有 `566241` 路由 |
+| 已安排 | `SchedulerTab` 与独立 `ScheduledTasksPage`、`ThreadAutomationPanel`；本次修复历史请求所有权，相关 59 测试通过 | `AutomationsLayoutPage` → `634555.1ad9ab6df3.js`；readable `Ro2M` query 生命周期 |
+| 钩子 | `HooksTab:46-69` → GET/PUT `/api/settings/hooks`，来源分组、审批 hash、注册文件打开；组件、注册目标测试通过 | `hooks-settings` → `275550.67622efa44.js` |
+| 连接 | `ConnectionsTab:90-142` list/discover 的失效检查、错误映射；`desktop.connections` → `remote-desktop`，组件与真 daemon 清理测试通过 | `connections` → `499241.47a5885a9e.js`；不把未有第一方设备配对视为 SSH/WSL 不存在 |
+| 代码审查/导航 | `CodeNavigationTab` → host-scoped `/api/settings/code-navigation`；desktop settings chain 覆盖读写/host 路由，未执行每种语言服务器 | `code-review` → `169117.19b406fd16.js` |
+| Git | `WorkspaceGitTab` / `GitPreferencesSettings` → `backend/api/routes_git_settings.py`；入口与服务路径核对，本轮未跑此页面独立全部测试 | `git-settings` → `889391.ec9eea9f87.js` |
+| 实验功能 | `FeatureFlagsTab:93,142` → `/api/settings/feature-flags`，保存后刷新 runtime capabilities；组件测试通过；开关 runtime 消费由后端审计负责 | 参考 feature/配置开关不自动等价于产品已默认开放功能 |
+| 环境 | `SourceEnvironmentsTab` → `protocol/local-environments` → `routes_local_environments.py`；组件覆盖读取/编辑/冲突，测试通过 | `local-environments` → `653089.1902cd014c.js` |
+| Worktrees | `WorktreesTab:112,168-200` → settings/managed/repositories API，删除持有 owner + abort；组件测试通过，未删用户 worktree | `worktrees` → `979178.db3f9d9060.js` |
+
+## 验证与尚未验证的边界
+
+1. 首次 14 文件测试在导入阶段失败：宿主 Node 的原生 Web Storage 没有 `--localstorage-file`，`localStorage.getItem` 的对象为 undefined，0 tests executed。未把它登记为产品功能缺陷，也未改依赖版本。用 `NODE_OPTIONS=--no-experimental-webstorage` 关闭该宿主功能后重跑。
+2. `settings-test-results-webstorage-disabled.json`：14 文件，331 tests passed。`settings-pages-results.json`：20 文件，337 tests passed。`scheduler-history-after.json`：4 文件，59 tests passed，含与首批重复运行的自动化文件，不应把 727 当作独立用例数。
+3. native 设置批次 `settings-desktop-tests.log`：86 tests，84 passed、2 因 `spawn python ENOENT` 失败。使用现有 `.venv/bin/python` 的显式 `MINICODE_TEST_PYTHON` 重跑 remote-desktop 文件后 16/16 passed，包括两个真实 daemon/native reverse-binding 在断开前等待收尾的场景；见 `settings-remote-desktop-python.log`。未修改 PATH、用户 Python 或运行时依赖。
+4. 配置文件名修复后定向重跑 ConfigTab、RegisteredSettingsTarget.chain、SettingsScope.chain，47/47 passed，见 `config-filename-results.json`；`git diff --check` 通过。
+5. 本轮未重新生成各页面 Electron 截图，未与 Codex 按每个控件的像素、hover/focus、动画时序逐项对图；这些不能标已验收。现有参考 `readable` 是路由与部分共用数据层，并非所有页面组件；缺失 chunk 需注明，不能因搜不到字符串就认定功能不存在。
+6. 外部设备、系统麦克风、云端账号、真实 SSH/WSL、真实插件市场网络与每种 LSP 的交互未全跑；本轮 tests 的 mock/runtime 替身边界应保留。
+
+结论：已完成 27 个设置入口的注册/调用链覆盖清单与相关组件/native 回归复核，确认并修复 1 个自动化竞态和 1 个配置文件名说明错误；校正旧清单中 1 个过宽“缺失”结论。整体每页面每细节的 1:1 验收仍未证实，尤其是本轮未做的视觉与外部原生交互。
+
+## 后续整合验收补充
+
+本报告前述“本轮未重新截图”指设置子任务初次源码复核阶段。主审随后完成最终前端654文件、9550项全量测试；另由隔离真实Electron逐页采集53张截图，27个设置注册入口逐项记录，具体范围见 [page-smoke/REPORT.md](page-smoke/REPORT.md) 与 [主报告](ISSUES.md)。它们补充加载和采样状态检查，仍不等于Codex同状态逐像素验收。两处设置修复已由主审于 `ba8654fa` 提交。
