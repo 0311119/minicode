@@ -3098,5 +3098,12 @@
   "恢复到此快照": "Restore snapshot",
   "保存前": "Before save",
   "正在加载时间线...": "Loading timeline...",
-  "对比时间线": "Compare timeline"
+  "对比时间线": "Compare timeline",
+  "已查看": "Viewed",
+  "已查看 {v0}/{v1}": "Viewed {v0}/{v1}",
+  "重置已查看状态": "Reset viewed state",
+  "标记为已查看": "Mark as viewed",
+  "取消已查看": "Unmark as viewed",
+  "标记 {v0} 为已查看": "Mark {v0} as viewed",
+  "取消已查看 {v0}": "Unmark {v0} as viewed"
 }

@@ -35,6 +35,7 @@ import { fileWorkspaceReviewSelection, publishFileWorkspaceReviewProjection, use
 import { compactCommitTime } from "../chat/diff/commit-relative-time";
 import { reviewNeedsSingleFile } from "../chat/diff/review-file-layout";
 import { useReviewExpansion } from "../chat/diff/review-expansion-state";
+import { useReviewViewed, type ReviewViewedFile } from "../chat/diff/review-viewed-state";
 import { ChangesFileActions } from "../chat/diff/ChangesFileActions";
 import { ChangesBranchComparison } from "../chat/diff/ChangesBranchComparison";
 import { DiffFileContextMenu, useDiffRequestChanges } from "../chat/diff/DiffFileContextMenu";
@@ -134,6 +135,7 @@ interface ChangesNavigationState {
   jump: { path: string; nonce: number } | null;
   onActivate: (path: string) => void;
   visiblePath?: string;
+  viewed?: { isViewed: (path: string) => boolean; toggleViewed: (path: string) => void };
 }
 const ChangesNavigationContext = createContext<ChangesNavigationState | null>(null);
 const DiffOpenPreferencesContext = createContext<{ preferences: DesktopPreferences | null; targets: DesktopPreferenceTargets | null }>({ preferences: null, targets: null });
@@ -264,6 +266,23 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
   useEffect(() => { setJumpAnchor(null); setScopeMenuOpen(false); }, [ownerKey]);
   const scopeKey = JSON.stringify([conversationId, workspaceRoot, visibleScope,
     visibleScope === "git" ? selection : visibleScope === "review" ? diffReview?.requestId : historyTurn?.id]);
+  const viewedTargets = useMemo<ReviewViewedFile[]>(() => files.map((file) => {
+    if (visibleScope === "git") {
+      const match = comparison?.files.find((item) => item.path === file.path);
+      return { path: file.path, status: match?.status, additions: match?.additions ?? file.additions, deletions: match?.deletions ?? file.deletions, patch: match?.patch };
+    }
+    if (visibleScope === "review") {
+      const match = diffReview?.files.find((item) => item.path === file.path);
+      return { path: file.path, additions: file.additions, deletions: file.deletions, patch: match?.patch ?? (diffReview?.files.length ? "" : diffReview?.diff) };
+    }
+    const match = historyTurn?.files.find((item) => item.path === file.path);
+    return { path: file.path, additions: match?.additions ?? file.additions, deletions: match?.deletions ?? file.deletions, patch: match?.revisions.map((rev) => rev.diff).join("\n") };
+  }), [files, visibleScope, comparison, diffReview, historyTurn]);
+  const reviewViewed = useReviewViewed(scopeKey, viewedTargets);
+  const toggleFileViewed = (path: string) => {
+    const next = reviewViewed.toggleViewed(path);
+    expansion.setFileOpen(path, !next);
+  };
   useLayoutEffect(() => { setJump(null); }, [ownerKey]);
   const jumpToFile = (path: string) => {
     expansion.setFileOpen(path, true); setActivePath(path);
@@ -292,7 +311,7 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
   const allExpanded = expansion.state.expanded;
   return <DiffReaderOwnerContext.Provider value={readerId}>
     <DiffOpenPreferencesContext.Provider value={{ preferences, targets }}>
-    <ChangesNavigationContext.Provider value={{ openPaths, setFileOpen: expansion.setFileOpen, jump, onActivate: setActivePath, visiblePath: singleFile ? activeFilePath ?? undefined : undefined }}>
+    <ChangesNavigationContext.Provider value={{ openPaths, setFileOpen: expansion.setFileOpen, jump, onActivate: setActivePath, visiblePath: singleFile ? activeFilePath ?? undefined : undefined, viewed: { isViewed: reviewViewed.isViewed, toggleViewed: toggleFileViewed } }}>
     <div ref={root} className="mc-diff-panel h-full flex flex-col min-h-0" data-diff-palette={palette ? "textmate" : "native"} style={diffPaletteStyle(palette, variant)}>
       <div className="mc-diff-toolbar flex items-center gap-2 px-2 shrink-0" style={diffToolbarStyle}>
         {diffReview?.previewReturnTarget && diffReview.conversationId === conversationId && diffReview.previewReturnTarget.conversationId === conversationId &&
@@ -324,6 +343,12 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
               { label: tr(sourceLabels.branch), checked: visibleScope === "git" && selection.source === "branch", checkType: "radio", onClick: () => chooseSource("branch") },
             ]} />}
           <span className="mc-diff-total-counts"><span>+{totals.plus}</span><span>-{totals.minus}</span></span>
+          {reviewViewed.viewedCount > 0 && (
+            <button type="button" className="mc-diff-viewed-progress" title={tr("重置已查看状态")}
+              onClick={reviewViewed.clearViewed}>
+              {tr("已查看 {v0}/{v1}", { v0: reviewViewed.viewedCount, v1: reviewViewed.totalCount })}
+            </button>
+          )}
         </div>
         {visibleScope === "git" && selection.source === "branch" && <ChangesBranchComparison currentBranch={branchOptions?.current_branch} defaultTargetBranch={branchOptions?.default_base_branch}
           targetBranch={selection.baseBranch} branches={branchOptions?.branches} loading={!branchOptions && !(optionsState?.key === optionsKey && optionsState.error)}
@@ -425,6 +450,11 @@ const FileWorkspaceChanges = ({ owner, request, workbenchOwner, readerOwnerId }:
     if (request.path) jumpToFile(request.path);
   }, [route, request.id]);
   const files = comparison?.files ?? NO_CHANGE_FILES;
+  const reviewViewed = useReviewViewed(comparisonKey, files);
+  const toggleFileViewed = (path: string) => {
+    const next = reviewViewed.toggleViewed(path);
+    expansion.setFileOpen(path, !next);
+  };
   const totals = files.reduce((total, file) => ({ plus: total.plus + file.additions, minus: total.minus + file.deletions }), { plus: 0, minus: 0 });
   const openPaths = new Set(files.filter(file => expansion.state.overrides.get(file.path)
     ?? (expansion.state.expanded && file.status !== "D")).map(file => file.path));
@@ -454,7 +484,7 @@ const FileWorkspaceChanges = ({ owner, request, workbenchOwner, readerOwnerId }:
   const selectedCommit = selection.source === "commit" ? options?.commits.find(commit => commit.sha === selection.commitSha) : undefined;
   return <DiffReaderOwnerContext.Provider value={readerId}><DiffOpenPreferencesContext.Provider value={{ preferences, targets }}>
     <FileWorkspaceReviewContext.Provider value={{ owner, root: comparisonRoot, selection, revision: comparisonKey }}>
-    <ChangesNavigationContext.Provider value={{ openPaths, setFileOpen: expansion.setFileOpen, jump, onActivate: expansion.setActivePath, visiblePath: singleFile ? activePath : undefined }}>
+    <ChangesNavigationContext.Provider value={{ openPaths, setFileOpen: expansion.setFileOpen, jump, onActivate: expansion.setActivePath, visiblePath: singleFile ? activePath : undefined, viewed: { isViewed: reviewViewed.isViewed, toggleViewed: toggleFileViewed } }}>
     <div ref={root} className="mc-diff-panel h-full flex flex-col min-h-0" data-diff-palette={palette ? "textmate" : "native"} style={diffPaletteStyle(palette, variant)}>
       <div className="mc-diff-toolbar flex items-center gap-2 px-2 shrink-0" style={diffToolbarStyle}>
         <div className="mc-diff-leading-controls"><div className="mc-diff-scope-selector relative inline-flex items-center gap-1.5 min-w-0">
@@ -472,6 +502,12 @@ const FileWorkspaceChanges = ({ owner, request, workbenchOwner, readerOwnerId }:
             { label: tr(sourceLabels.branch), checked: selection.source === "branch", checkType: "radio", onClick: () => chooseSource("branch") },
           ]} />}
           <span className="mc-diff-total-counts"><span>+{totals.plus}</span><span>-{totals.minus}</span></span>
+          {reviewViewed.viewedCount > 0 && (
+            <button type="button" className="mc-diff-viewed-progress" title={tr("重置已查看状态")}
+              onClick={reviewViewed.clearViewed}>
+              {tr("已查看 {v0}/{v1}", { v0: reviewViewed.viewedCount, v1: reviewViewed.totalCount })}
+            </button>
+          )}
         </div>{selection.source === "branch" && <ChangesBranchComparison currentBranch={options?.current_branch} defaultTargetBranch={options?.default_base_branch}
           targetBranch={selection.baseBranch} branches={options?.branches} loading={!options && !(optionsState?.key === optionsKey && optionsState.error)}
           error={optionsState?.key === optionsKey ? optionsState.error : undefined} onRetry={() => setRefresh(value => value + 1)}
@@ -1033,12 +1069,14 @@ const DiffFileSection = ({ path, oldPath, additions, deletions, open, onToggle, 
   oldPath?: string; workspaceRoot?: string; deleted?: boolean; firstLine?: number;
   label?: string; actions?: React.ReactNode; children: React.ReactNode;
 }) => {
+  const { t: tr } = useI18n();
   const contentId = useId();
   const currentWorkspace = useAppStore(state => state.workingDirectory);
   const fileReview = useContext(FileWorkspaceReviewContext);
   const { preferences } = useContext(DiffOpenPreferencesContext);
   const sectionRef = useRef<HTMLElement>(null);
   const navigation = useContext(ChangesNavigationContext);
+  const isViewed = navigation?.viewed?.isViewed(path) ?? false;
   const disclosure = useProcessDisclosure(open, true);
   useLayoutEffect(() => {
     if (navigation?.jump?.path === path) sectionRef.current!.scrollIntoView({ block: "start" });
@@ -1047,7 +1085,7 @@ const DiffFileSection = ({ path, oldPath, additions, deletions, open, onToggle, 
   return <DiffFileContextMenu path={path} workspaceRoot={workspaceRoot ?? currentWorkspace} deleted={deleted} firstChangedLine={firstLine} preferences={preferences}
     canRequestChanges={!fileReview} onOpenFile={fileReview ? line => useAppStore.getState().openWorkspaceFileTab(fileReview.owner,
       workspaceFileAbsolutePath({ ...fileReview.owner, browserRoot: fileReview.root }, path), undefined, line) : undefined}>
-    <section ref={sectionRef} className="mc-diff-file-section" data-open={open} data-path={path} aria-label={label}>
+    <section ref={sectionRef} className="mc-diff-file-section" data-open={open} data-viewed={isViewed ? "true" : undefined} data-path={path} aria-label={label}>
     <div className="mc-diff-file-section-heading">
       <button type="button" className="mc-diff-file-section-trigger" aria-label={label} title={path}
         aria-expanded={open} aria-controls={contentId} onClick={() => { navigation?.onActivate(path); onToggle(); }}>
@@ -1063,6 +1101,14 @@ const DiffFileSection = ({ path, oldPath, additions, deletions, open, onToggle, 
         </span>
         <ChevronDown className="mc-diff-file-disclosure" size={13} aria-hidden="true" />
       </button>
+      {navigation?.viewed && (
+        <label className="mc-diff-viewed-toggle" title={tr(isViewed ? "取消已查看" : "标记为已查看")}
+          onClick={(event) => event.stopPropagation()}>
+          <input type="checkbox" checked={isViewed} aria-label={tr(isViewed ? "取消已查看 {v0}" : "标记 {v0} 为已查看", { v0: path })}
+            onChange={() => navigation.viewed!.toggleViewed(path)} />
+          <span>{tr("已查看")}</span>
+        </label>
+      )}
       {actions && <div className="mc-diff-file-section-actions">{actions}</div>}
     </div>
     <div ref={disclosure.element} id={contentId} className="mc-diff-file-section-body" aria-hidden={!open}>
