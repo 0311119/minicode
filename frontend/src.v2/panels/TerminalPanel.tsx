@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { TerminalTab, type TerminalTabSummary } from "./TerminalTab";
 export type { TerminalTabSummary } from "./TerminalTab";
 import { formatHex8 } from "culori";
-import { ChevronDown, ChevronUp, Plus, RotateCcw, X } from "../lib/icons";
+import { ChevronDown, ChevronUp, Columns2, Plus, RotateCcw, X } from "../lib/icons";
 import "@xterm/xterm/css/xterm.css";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useAppStore } from "../stores";
@@ -15,6 +15,7 @@ import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult
 import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../protocol/official-agents";
 import { consumeTerminalTaskCommand, RUN_TERMINAL_TASK_EVENT } from "../lib/workspace-tasks";
 import { extractDroppedFilePaths, formatDroppedPathsForShell, hasDroppedFilePayload } from "../lib/terminal-drop-paths";
+import { focusSplitPane, resolveVisibleSplitPanes } from "./terminal-split";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import { isTerminalClearShortcut } from "../lib/shortcut-context";
@@ -279,6 +280,9 @@ export interface TerminalPanelHandle {
   close: (id: string) => Promise<boolean>;
   refresh: () => Promise<void>;
   clear: () => Promise<void>;
+  split: () => Promise<void>;
+  closeSplit: () => void;
+  hasSplit: () => boolean;
 }
 
 export interface TerminalPanelProps {
@@ -288,6 +292,7 @@ export interface TerminalPanelProps {
   tabHosts?: Record<string, HTMLElement>;
   tabInteractions?: (id: string) => HTMLAttributes<HTMLDivElement>;
   onTabsChanged?: (tabs: TerminalTabSummary[]) => void;
+  onSplitChanged?: (isSplit: boolean) => void;
   onTabClosed?: (id: string, wasActive: boolean) => void;
   onLastTabClosed?: () => void;
   onActivateTab?: () => void;
@@ -296,7 +301,7 @@ export interface TerminalPanelProps {
 }
 
 export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(function TerminalPanel({
-  visible = true, hostLocation, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
+  visible = true, hostLocation, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onSplitChanged, onTabClosed, onLastTabClosed,
   onActivateTab, tabIdPrefix = "terminal-tab", panelId = "terminal-panel",
 }, ref) {
   const { locale, t: tr } = useI18n();
@@ -317,6 +322,10 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const openTerminalSearchRef = useRef<() => void>(() => {});
   const [searchOpen, setSearchOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [splitSessionId, setSplitSessionId] = useState<string | null>(null);
+  const splitSessionRef = useRef<string | null>(null);
+  splitSessionRef.current = splitSessionId;
+  const splitActiveTerminalRef = useRef<() => Promise<void>>(async () => {});
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMatches, setSearchMatches] = useState<TerminalBufferMatch[]>([]);
   const [searchIndex, setSearchIndex] = useState(0);
@@ -364,6 +373,12 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const activeSession = terminalSessions.find((session) => (
     session.id === activeTerminalSessionId && session.conversationId === conversationId
   )) ?? null;
+  const visibleSplit = resolveVisibleSplitPanes(
+    activeTerminalSessionId,
+    splitSessionId,
+    terminalSessions.map((session) => session.id),
+  );
+  const hasSplit = Boolean(visibleSplit.secondaryId);
   const isCurrentConversation = (owner: string) => mountedRef.current
     && useAppStore.getState().conversationId === owner;
 
@@ -518,6 +533,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     autoCreateAttemptedRef.current = false;
     webLineRef.current = "";
     fallbackIntroOnlyRef.current = false;
+    setSplitSessionId(null);
     delete outputBufferRef.current["web-fallback"];
     disposeTerminalView(`fallback:${conversationId || ""}`);
     // restoreWorkbenchState has already projected the target conversation's
@@ -525,6 +541,16 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     // authoritative list for this owner arrives and reconciles the cache.
     void refreshSessionsRef.current();
   }, [conversationId, workingDirectory]);
+
+  useEffect(() => {
+    onSplitChanged?.(hasSplit);
+  }, [hasSplit, onSplitChanged]);
+
+  useEffect(() => {
+    if (!creatingRef.current && !autoCreating && splitSessionId && !visibleSplit.secondaryId) {
+      setSplitSessionId(null);
+    }
+  }, [autoCreating, splitSessionId, visibleSplit.secondaryId]);
 
   useEffect(() => {
     if (!activeTerminalSessionId && terminalSessions.length > 0) {
@@ -538,7 +564,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       safeFit();
       if (visibleRef.current) termRef.current?.focus?.();
     });
-  }, [activeTerminalSessionId, activeSession?.terminalMode, workingDirectory, conversationId]);
+  }, [activeTerminalSessionId, splitSessionId, activeSession?.terminalMode, workingDirectory, conversationId]);
 
   useEffect(() => {
     if (activeSession && statusNotice?.kind === "key" && statusNotice.key === "terminal.status.startingBackendShell") {
@@ -1171,17 +1197,13 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     }
   };
 
-  const redrawActiveSession = async () => {
-    const modules = terminalModulesRef.current;
-    if (!modules || !containerRef.current) return;
-    const requested = useAppStore.getState();
-    const fonts = requested.appearanceThemes[requested.resolvedTheme]?.fonts;
-    await prepareThemeFonts(fonts);
-    if (!containerRef.current) return;
-    const state = useAppStore.getState();
-    if (fonts !== state.appearanceThemes[state.resolvedTheme]?.fonts) return;
-    const owner = state.conversationId || "";
-    const sessionId = activeRef.current;
+  const ensureSessionView = (
+    owner: string,
+    sessionId: string | null,
+    modules: { Terminal: typeof import("@xterm/xterm").Terminal; FitAddon: typeof import("@xterm/addon-fit").FitAddon },
+    state: ReturnType<typeof useAppStore.getState>,
+    isPrimary: boolean,
+  ): TerminalView => {
     const key = sessionId || `fallback:${owner}`;
     const session = state.terminalSessions.find((item) => item.id === sessionId);
     let view = terminalViewsRef.current.get(key);
@@ -1189,9 +1211,18 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       const host = document.createElement("div");
       host.className = "mc-terminal-session-surface";
       host.dataset.terminalSession = key;
-      host.style.height = "100%";
-      host.style.width = "100%";
-      containerRef.current.appendChild(host);
+      containerRef.current!.appendChild(host);
+      if (sessionId) {
+        host.addEventListener("mousedown", () => {
+          const curState = useAppStore.getState();
+          const next = focusSplitPane(sessionId, curState.activeTerminalSessionId, splitSessionRef.current);
+          if (next.nextActiveId !== curState.activeTerminalSessionId) {
+            splitSessionRef.current = next.nextSplitId;
+            setSplitSessionId(next.nextSplitId);
+            curState.setActiveTerminalSession(next.nextActiveId);
+          }
+        });
+      }
       const term = new modules.Terminal({
         fontSize: terminalFontSize(), fontFamily: terminalFontFamily(), lineHeight: 1.2, cursorStyle: "bar",
         letterSpacing: 0, cursorBlink: true, convertEol: !sessionId || session?.terminalMode === "pipe",
@@ -1221,6 +1252,13 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         const commandKey = event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
         if (commandKey && event.key === "t") {
           event.preventDefault(); event.stopPropagation(); void createSession(); return false;
+        }
+        const splitPressed = (isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+          && !event.altKey && !event.shiftKey && event.key === "\\";
+        if (splitPressed) {
+          event.preventDefault(); event.stopPropagation();
+          void splitActiveTerminalRef.current();
+          return false;
         }
         const findPressed = (isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
           && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f";
@@ -1287,11 +1325,11 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         }
       });
     }
-    for (const [viewKey, existing] of terminalViewsRef.current) existing.host.hidden = viewKey !== key;
-    termRef.current = view.term;
-    fitRef.current = view.fit;
+    if (isPrimary) {
+      termRef.current = view.term;
+      fitRef.current = view.fit;
+    }
     view.term.options.convertEol = !sessionId || session?.terminalMode === "pipe";
-    safeFit();
     if (!sessionId) {
       const runnerOutput = outputBufferRef.current["web-fallback"];
       if (runnerOutput) {
@@ -1304,17 +1342,56 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         view.term.writeln(statusMessage || trRef.current(booting || autoCreating ? "terminal.placeholder.starting" : "terminal.placeholder.empty"));
       }
       view.hydrated = true;
-      return;
+      return view;
     }
     if (!view.hydrated) {
       writeViewOutput(view, outputBufferRef.current[sessionId] ?? "", outputCursorRef.current[sessionId]);
       view.hydrated = true;
     }
-    const queued = inputQueueRef.current[sessionId] ?? [];
-    if (queued.length > 0) {
-      inputQueueRef.current[sessionId] = [];
-      for (const chunk of queued) writeToSession(sessionId, chunk);
+    if (isPrimary) {
+      const queued = inputQueueRef.current[sessionId] ?? [];
+      if (queued.length > 0) {
+        inputQueueRef.current[sessionId] = [];
+        for (const chunk of queued) writeToSession(sessionId, chunk);
+      }
     }
+    return view;
+  };
+
+  const redrawActiveSession = async () => {
+    const modules = terminalModulesRef.current;
+    if (!modules || !containerRef.current) return;
+    const requested = useAppStore.getState();
+    const fonts = requested.appearanceThemes[requested.resolvedTheme]?.fonts;
+    await prepareThemeFonts(fonts);
+    if (!containerRef.current) return;
+    const state = useAppStore.getState();
+    if (fonts !== state.appearanceThemes[state.resolvedTheme]?.fonts) return;
+    const owner = state.conversationId || "";
+    const sessionId = activeRef.current;
+    const key = sessionId || `fallback:${owner}`;
+    const ownerSessionIds = state.terminalSessions.filter((item) => item.conversationId === owner).map((item) => item.id);
+    const { secondaryId } = resolveVisibleSplitPanes(sessionId, splitSessionRef.current, ownerSessionIds);
+
+    ensureSessionView(owner, sessionId, modules, state, true);
+    if (secondaryId) {
+      ensureSessionView(owner, secondaryId, modules, state, false);
+    }
+
+    for (const [viewKey, existing] of terminalViewsRef.current) {
+      if (viewKey === key) {
+        existing.host.hidden = false;
+        if (secondaryId) existing.host.dataset.splitPane = "primary";
+        else delete existing.host.dataset.splitPane;
+      } else if (secondaryId && viewKey === secondaryId) {
+        existing.host.hidden = false;
+        existing.host.dataset.splitPane = "secondary";
+      } else {
+        existing.host.hidden = true;
+        delete existing.host.dataset.splitPane;
+      }
+    }
+    safeFit();
   };
 
   useEffect(() => {
@@ -1392,12 +1469,19 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const sessionId = activeRef.current;
     if (sessionId !== state.activeTerminalSessionId) return;
     const owner = state.conversationId || "";
-    const view = terminalViewsRef.current.get(sessionId || `fallback:${owner}`);
-    if (!view || view.owner !== owner || view.term !== termRef.current || view.fit !== fitRef.current || view.host.hidden) return;
-    const session = state.terminalSessions.find(item => item.id === sessionId && item.conversationId === owner);
-    if (sessionId && (!session || state.terminatingTerminalSessions[sessionId])) return;
-    fitTerminalPreservingSelection(view.term, view.fit);
-    if (session?.status === "running") resizeSession(session, view);
+    const fallbackKey = `fallback:${owner}`;
+    for (const [viewKey, view] of terminalViewsRef.current) {
+      if (view.owner !== owner || view.host.hidden) continue;
+      if (viewKey === fallbackKey) {
+        if (sessionId || view.term !== termRef.current || view.fit !== fitRef.current) continue;
+        fitTerminalPreservingSelection(view.term, view.fit);
+        continue;
+      }
+      const session = state.terminalSessions.find(item => item.id === viewKey && item.conversationId === owner);
+      if (!session || state.terminatingTerminalSessions[viewKey]) continue;
+      fitTerminalPreservingSelection(view.term, view.fit);
+      if (session.status === "running") resizeSession(session, view);
+    }
   };
 
   const resizeSession = (session: TerminalSessionInfo, view: TerminalView) => {
@@ -1612,7 +1696,37 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     return true;
   };
 
-  useImperativeHandle(ref, () => ({ create: createSession, close: closeSession, refresh: () => refreshSessions(), clear: clearActiveTerminal }));
+  const closeSplitPane = () => {
+    splitSessionRef.current = null;
+    setSplitSessionId(null);
+  };
+
+  const splitActiveTerminal = async () => {
+    const state = useAppStore.getState();
+    const curActive = state.activeTerminalSessionId;
+    if (curActive) {
+      splitSessionRef.current = curActive;
+      setSplitSessionId(curActive);
+    }
+    await createSession();
+  };
+  splitActiveTerminalRef.current = splitActiveTerminal;
+
+  useImperativeHandle(ref, () => ({
+    create: createSession,
+    close: closeSession,
+    refresh: () => refreshSessions(),
+    clear: clearActiveTerminal,
+    split: splitActiveTerminal,
+    closeSplit: closeSplitPane,
+    hasSplit: () => Boolean(resolveVisibleSplitPanes(
+      useAppStore.getState().activeTerminalSessionId,
+      splitSessionRef.current,
+      useAppStore.getState().terminalSessions
+        .filter((item) => item.conversationId === useAppStore.getState().conversationId)
+        .map((item) => item.id),
+    ).secondaryId),
+  }));
 
   useEffect(() => {
     onTabsChanged?.(terminalSessions.map((session, index) => ({
@@ -1659,6 +1773,14 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       : <div ref={tabListRef} className="mc-terminal-tabs" role="tablist" aria-label={tr("终端会话")} onKeyDown={navigateTabs}>
         {terminalSessions.map(renderTab)}
         <button type="button" className="mc-icon-button" title={tr("新建终端")} aria-label={tr("新建终端")} onClick={() => void createSession()}><Plus size={16} /></button>
+        <button
+          type="button"
+          className="mc-icon-button"
+          title={hasSplit ? tr("关闭分屏") : tr("分屏终端")}
+          aria-label={hasSplit ? tr("关闭分屏") : tr("分屏终端")}
+          aria-pressed={hasSplit}
+          onClick={() => { if (hasSplit) closeSplitPane(); else void splitActiveTerminal(); }}
+        ><Columns2 size={15} /></button>
       </div>}
     {(statusMessage || removalMessage || activeSession?.status === "exited") && <div className="mc-terminal-status" role="status">
       {removalMessage && <span>{removalMessage}</span>}{removalMessage && statusMessage ? " " : null}{statusMessage}
@@ -1736,7 +1858,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       )}
       <div
         ref={containerRef}
-        className={`mc-terminal-canvas${dragOver ? " is-drag-over" : ""}`}
+        className={`mc-terminal-canvas${dragOver ? " is-drag-over" : ""}${hasSplit ? " is-split" : ""}`}
         onDragOver={(event) => {
           if (!hasDroppedFilePayload(event.dataTransfer)) return;
           event.preventDefault();

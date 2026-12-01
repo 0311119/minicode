@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Bug, CircleAlert, FileText, Gauge, GitBranch, Plus, TerminalSquare, X } from "../lib/icons";
+import { Bug, CircleAlert, Columns2, FileText, Gauge, GitBranch, Plus, TerminalSquare, X } from "../lib/icons";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
@@ -61,6 +61,7 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
   const tabListRef = useRef<HTMLDivElement>(null);
   const terminalPanelRef = useRef<TerminalPanelHandle>(null);
   const [terminalTabs, setTerminalTabs] = useState<TerminalTabSummary[]>([]);
+  const [terminalSplit, setTerminalSplit] = useState(false);
   const [terminalTabHosts, setTerminalTabHosts] = useState<Record<string, HTMLElement>>({});
   const terminalHostCallbacks = useRef(new Map<string, (node: HTMLDivElement | null) => void>());
   const terminalHostRef = (id: string) => {
@@ -212,6 +213,15 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
         </div>
         {visibleTab === "terminal" && <button type="button" className="mc-icon-button" aria-label={tr("新建终端")} title={tr("新建终端")}
           disabled={!terminalPanelRef.current} onClick={() => { void terminalPanelRef.current!.create(); }}><Plus size={16} /></button>}
+        {visibleTab === "terminal" && <button type="button" className="mc-icon-button"
+          aria-label={terminalSplit ? tr("关闭分屏") : tr("分屏终端")}
+          title={terminalSplit ? tr("关闭分屏") : tr("分屏终端")}
+          aria-pressed={terminalSplit}
+          disabled={!terminalPanelRef.current}
+          onClick={() => {
+            if (terminalSplit) terminalPanelRef.current?.closeSplit();
+            else void terminalPanelRef.current?.split();
+          }}><Columns2 size={15} /></button>}
         <div className="mc-bottom-drawer-spacer" />
         <button type="button" className="mc-icon-button" aria-label={tr("关闭底部工具")} title={tr("关闭底部工具")} onClick={closeBottomDock}>
           <X size={15} />
@@ -229,6 +239,7 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
                 <SafeBoundary fallback={<PanelErrorFallback panelName={tr("终端")} />}>
                   <LazyTerminalPanel ref={terminalPanelRef} visible={terminalVisible} hostLocation="bottom" tabHosts={terminalTabHosts}
                     tabIdPrefix="bottom-terminal-tab" panelId="bottom-dock-panel-terminal" onTabsChanged={setTerminalTabs}
+                    onSplitChanged={setTerminalSplit}
                     tabInteractions={() => ({ onKeyDown: navigateTabs })} onActivateTab={() => openBottomTab("terminal")}
                     onTabClosed={terminalTabClosed} onLastTabClosed={closeBottomDock} />
                 </SafeBoundary>

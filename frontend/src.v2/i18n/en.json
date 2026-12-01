@@ -3065,5 +3065,7 @@
   "正在生成改写...": "Generating edit...",
   "接受改写": "Accept edit",
   "改写前": "Before",
-  "改写后": "After"
+  "改写后": "After",
+  "分屏终端": "Split terminal",
+  "关闭分屏": "Close split"
 }
