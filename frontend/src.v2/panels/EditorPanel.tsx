@@ -1765,6 +1765,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       minimap={minimap}
       onToggleMinimap={() => setMinimap((value) => !value)}
       showMinimap={!canRenderMarkdown}
+      columnSelection={preferences.columnSelection}
+      onToggleColumnSelection={() => useAppStore.getState().setWorkbenchPreferences({ columnSelection: !preferences.columnSelection })}
       readOnly={Boolean(activeTab?.readOnly)}
       compact={isCodeWorkbench || compactToolbar}
       overflowItems={toolbarOverflowItems}
@@ -2077,6 +2079,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   lineHeight: Math.round(codeFontSize * (preferences.lineHeightRatio || 1.8)),
                   minimap: { enabled: minimap },
                   scrollBeyondLastLine: preferences.scrollBeyondLastLine,
+                  rulers: preferences.rulers,
+                  columnSelection: preferences.columnSelection,
                   wordWrap: wordWrap ? "on" : "off",
                   fontLigatures: preferences.fontLigatures,
                   tabSize: preferences.tabSize,

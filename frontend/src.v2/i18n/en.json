@@ -2998,5 +2998,11 @@
   "搜索终端输出": "Search terminal output",
   "搜索终端输出…": "Search terminal output…",
   "上一个匹配": "Previous match",
-  "下一个匹配": "Next match"
+  "下一个匹配": "Next match",
+  "参考标尺列": "Rulers",
+  "80 列": "80 columns",
+  "100 列": "100 columns",
+  "120 列": "120 columns",
+  "80, 120 列": "80, 120 columns",
+  "列选择模式": "Column selection mode"
 }
