@@ -8,7 +8,8 @@ export const editorLanguages = [
   ["shell", "Shell"], ["powershell", "PowerShell"], ["dockerfile", "Dockerfile"],
   ["html", "HTML"], ["xml", "XML"], ["css", "CSS"], ["scss", "SCSS"], ["less", "Less"],
   ["json", "JSON"], ["yaml", "YAML"], ["graphql", "GraphQL"], ["ini", "INI"],
-  ["markdown", "Markdown"],
+  ["markdown", "Markdown"], ["toml", "TOML"], ["makefile", "Makefile"],
+  ["diff", "Diff"], ["vue", "Vue"], ["svelte", "Svelte"],
 ] as const;
 
 const extensionLanguages: Record<string, string> = {
@@ -23,13 +24,16 @@ const extensionLanguages: Record<string, string> = {
   css: "css", scss: "scss", less: "less", json: "json", jsonc: "json",
   yml: "yaml", yaml: "yaml", graphql: "graphql", gql: "graphql", ini: "ini",
   md: "markdown", mdx: "markdown", markdown: "markdown",
-  // TOML was already detected by the editor. Preserve it until its native
-  // fallback grammar is available; selected TextMate themes support it today.
   toml: "toml",
+  vue: "vue", svelte: "svelte",
+  diff: "diff", patch: "diff",
+  mk: "makefile", mak: "makefile",
 };
 
 const filenameLanguages: Record<string, string> = {
   dockerfile: "dockerfile", containerfile: "dockerfile",
+  makefile: "makefile", gnumakefile: "makefile",
+  "cargo.lock": "toml",
   gemfile: "ruby", rakefile: "ruby",
   ".bashrc": "shell", ".bash_profile": "shell", ".bash_login": "shell", ".profile": "shell",
   ".zshrc": "shell", ".zprofile": "shell", ".zshenv": "shell", ".zlogin": "shell",
@@ -40,6 +44,7 @@ export function guessEditorLanguage(path: string): string {
   const name = path.split(/[/\\]/).pop()?.toLowerCase() ?? "";
   if (Object.hasOwn(filenameLanguages, name)) return filenameLanguages[name];
   if (/^(?:dockerfile|containerfile)\./.test(name)) return "dockerfile";
+  if (/^makefile\./.test(name)) return "makefile";
   const dot = name.lastIndexOf(".");
   const extension = dot < 0 ? "" : name.slice(dot + 1);
   return Object.hasOwn(extensionLanguages, extension) ? extensionLanguages[extension] : "plaintext";
@@ -76,6 +81,12 @@ export function loadEditorLanguages(): Promise<unknown[]> {
     import("monaco-editor/languages/definitions/ini/register.js"),
     import("monaco-editor/languages/definitions/markdown/register.js"),
     import("monaco-editor/languages/features/json/register.js"),
+    Promise.all([
+      import("./monacoRuntime"),
+      import("./editorExtraMonarchLanguages"),
+    ]).then(([monaco, { registerExtraMonarchLanguages }]) => {
+      registerExtraMonarchLanguages(monaco);
+    }),
   ]).catch(error => {
     languageDefinitions = undefined;
     throw error;
