@@ -54,6 +54,7 @@ import {
   collectVisibleTreeOrder,
   dedupePathsForBatchDelete,
   findTreeNode,
+  nestSiblingFiles,
   readExpandedPaths,
   writeExpandedPaths,
   sortNodes,
@@ -88,6 +89,24 @@ import {
   workspaceFilePathComparisonKey,
   workspaceRootsEqual,
 } from "../lib/workspace-path";
+
+function readTreeBoolPreference(key: string): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(key) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeTreeBoolPreference(key: string, value: boolean): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, String(value));
+    }
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
 
 export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const { t: tr } = useI18n();
@@ -130,13 +149,8 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const activeEditorPath = useAppStore((s) => s.activeEditorPath);
   const editorTabs = useAppStore((s) => s.editorTabs);
   const [openEditorsExpanded, setOpenEditorsExpanded] = useState(false);
-  const [compactFolders, setCompactFolders] = useState<boolean>(() => {
-    try {
-      return typeof localStorage !== "undefined" && localStorage.getItem("minicode.files.compactFolders") === "true";
-    } catch {
-      return false;
-    }
-  });
+  const [compactFolders, setCompactFolders] = useState<boolean>(() => readTreeBoolPreference("minicode.files.compactFolders"));
+  const [fileNesting, setFileNesting] = useState<boolean>(() => readTreeBoolPreference("minicode.files.fileNesting"));
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const selectionAnchorRef = useRef<string | null>(null);
   useEffect(() => {
@@ -713,6 +727,9 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
 
   const hasQuery = query.trim().length > 0;
   const children = hasQuery ? [] : filteredChildren(tree, query);
+  const topEntries = fileNesting && !hasQuery
+    ? nestSiblingFiles(children)
+    : children.map((node) => ({ node, nestedChildren: [] }));
   const visibleCount = hasQuery ? searchResults.length : countVisibleNodes(children, expandedPaths, query);
 
   const collapseAllFolders = () => {
@@ -723,13 +740,15 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const toggleCompactFolders = () => {
     setCompactFolders((prev) => {
       const next = !prev;
-      try {
-        if (typeof localStorage !== "undefined") {
-          localStorage.setItem("minicode.files.compactFolders", String(next));
-        }
-      } catch {
-        // Ignore storage quota errors.
-      }
+      writeTreeBoolPreference("minicode.files.compactFolders", next);
+      return next;
+    });
+  };
+
+  const toggleFileNesting = () => {
+    setFileNesting((prev) => {
+      const next = !prev;
+      writeTreeBoolPreference("minicode.files.fileNesting", next);
       return next;
     });
   };
@@ -741,7 +760,7 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
       return;
     }
     if (mods.shiftKey) {
-      const order = collectVisibleTreeOrder(children, expandedPaths, query, compactFolders);
+      const order = collectVisibleTreeOrder(children, expandedPaths, query, compactFolders, fileNesting);
       const anchor = selectionAnchorRef.current ?? path;
       const startIndex = order.indexOf(anchor);
       const endIndex = order.indexOf(path);
@@ -919,6 +938,19 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             style={toolbarMenuItemStyle}
           >
             <Check size={14} style={{ opacity: compactFolders ? 1 : 0 }} /><span>{tr("折叠单子目录")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={fileNesting}
+            className="btn-ghost"
+            onClick={() => {
+              setToolbarMenuOpen(false);
+              toggleFileNesting();
+            }}
+            style={toolbarMenuItemStyle}
+          >
+            <Check size={14} style={{ opacity: fileNesting ? 1 : 0 }} /><span>{tr("文件嵌套")}</span>
           </button>
         </div>
       )}
@@ -1116,8 +1148,8 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
         ) : (
           <div style={fileTreeEmptyStyle}>{tr("没有与“")}{query.trim()}{tr("”匹配的文件。")}</div>
         )
-      ) : children.length > 0 ? (
-        children.map((node) => (
+      ) : topEntries.length > 0 ? (
+        topEntries.map(({ node, nestedChildren }) => (
           <TreeNode
             key={node.path}
             node={node}
@@ -1135,6 +1167,8 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             onMovePath={handleMovePath}
             cutPath={cutPath}
             compactFolders={compactFolders}
+            fileNesting={fileNesting}
+            nestedChildren={nestedChildren}
             selectedPaths={selectedPaths}
             onMultiSelect={handleMultiSelect}
           />

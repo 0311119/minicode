@@ -27,6 +27,7 @@ import {
 } from "./fileTreeTypes";
 import {
   compactFolderChain,
+  nestSiblingFiles,
   nodeMatchesQuery,
   filteredChildren,
   isSameTreePath,
@@ -53,6 +54,8 @@ export const TreeNode = memo(({
   onMovePath,
   cutPath,
   compactFolders = false,
+  fileNesting = false,
+  nestedChildren,
   selectedPaths,
   onMultiSelect,
 }: {
@@ -71,6 +74,8 @@ export const TreeNode = memo(({
   onMovePath?: (sourcePath: string, sourceIsDir: boolean, targetDirPath: string) => void;
   cutPath?: string | null;
   compactFolders?: boolean;
+  fileNesting?: boolean;
+  nestedChildren?: WorkspaceTreeNode[];
   selectedPaths?: ReadonlySet<string>;
   onMultiSelect?: (path: string, mods: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => void;
 }) => {
@@ -87,6 +92,8 @@ export const TreeNode = memo(({
   const displayName = compacted.displayName;
   const expanded = compacted.chainPaths.some((p) => expandedPaths.has(p))
     || (hasQuery && nodeMatchesQuery(targetNode, query));
+  const hasNestedChildren = Boolean(!targetNode.is_dir && nestedChildren && nestedChildren.length > 0);
+  const nestedExpanded = hasNestedChildren && (hasQuery || expandedPaths.has(targetNode.path));
   const loading = compacted.chainPaths.some((p) => loadingPaths.has(p));
   const selected = !targetNode.is_dir && isSameTreePath(activeEditorPath, targetNode.path, workingDirectory);
   const multiSelected = Boolean(selectedPaths && selectedPaths.has(targetNode.path));
@@ -96,6 +103,12 @@ export const TreeNode = memo(({
   // filteredChildren walks + sorts the child list; compute it once per render
   // instead of twice (childCount badge + the recursive map below).
   const visibleChildren = useMemo(() => filteredChildren(targetNode, query), [targetNode, query]);
+  const visibleNestedEntries = useMemo(
+    () => (fileNesting && !hasQuery
+      ? nestSiblingFiles(visibleChildren)
+      : visibleChildren.map((child) => ({ node: child, nestedChildren: [] }))),
+    [fileNesting, hasQuery, visibleChildren],
+  );
   const childCount = targetNode.is_dir ? visibleChildren.length : 0;
   const gitStatus = gitMap.get(workspaceFilePathComparisonKey(targetNode.path, workingDirectory));
   const toggle = () => {
@@ -125,6 +138,12 @@ export const TreeNode = memo(({
     } else if (e.key === "ArrowLeft" && targetNode.is_dir && expanded) {
       e.preventDefault();
       onToggleExpanded(targetNode.path, false);
+    } else if (e.key === "ArrowRight" && hasNestedChildren && !nestedExpanded) {
+      e.preventDefault();
+      onToggleExpanded(targetNode.path, false);
+    } else if (e.key === "ArrowLeft" && hasNestedChildren && nestedExpanded) {
+      e.preventDefault();
+      onToggleExpanded(targetNode.path, false);
     }
   };
 
@@ -145,7 +164,7 @@ export const TreeNode = memo(({
         data-multi-selected={multiSelected || undefined}
         data-cut={isCut || undefined}
         data-drop-target={isDropTarget || undefined}
-        aria-expanded={targetNode.is_dir ? expanded : undefined}
+        aria-expanded={targetNode.is_dir ? expanded : hasNestedChildren ? nestedExpanded : undefined}
         aria-selected={isHighlighted}
         aria-level={depth + 1}
         data-tree-path={targetNode.path}
@@ -227,9 +246,23 @@ export const TreeNode = memo(({
           transition: "background-color var(--transition-micro), border-color var(--transition-micro), box-shadow var(--transition-micro)",
         }}
       >
-        <span className="file-tree-chevron" style={treeChevronStyle} aria-hidden="true">
+        <span className="file-tree-chevron" style={treeChevronStyle} aria-hidden={!hasNestedChildren || undefined}>
           {targetNode.is_dir ? (
             <ChevronRight size={14} style={{ transform: expanded ? "rotate(90deg)" : "rotate(0deg)", transition: "transform var(--transition-fast)" }} />
+          ) : hasNestedChildren ? (
+            <span
+              role="button"
+              tabIndex={-1}
+              aria-label={nestedExpanded ? tr("折叠嵌套文件") : tr("展开嵌套文件")}
+              aria-expanded={nestedExpanded}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleExpanded(targetNode.path, false);
+              }}
+              style={{ display: "inline-flex", alignItems: "center", justifyContent: "center" }}
+            >
+              <ChevronRight size={14} style={{ transform: nestedExpanded ? "rotate(90deg)" : "rotate(0deg)", transition: "transform var(--transition-fast)" }} />
+            </span>
           ) : (
             <span style={{ width: 14 }} />
           )}
@@ -285,7 +318,7 @@ export const TreeNode = memo(({
               pointerEvents: "none",
             }} />
           )}
-          {visibleChildren.map((child) => (
+          {visibleNestedEntries.map(({ node: child, nestedChildren: childNested }) => (
             <TreeNode
               key={child.path}
               node={child}
@@ -303,6 +336,45 @@ export const TreeNode = memo(({
               onMovePath={onMovePath}
               cutPath={cutPath}
               compactFolders={compactFolders}
+              fileNesting={fileNesting}
+              nestedChildren={childNested}
+              selectedPaths={selectedPaths}
+              onMultiSelect={onMultiSelect}
+            />
+          ))}
+        </div>
+      )}
+      {!targetNode.is_dir && nestedExpanded && nestedChildren && (
+        <div style={{ position: "relative" }}>
+          <span style={{
+            position: "absolute",
+            left: 21 + depth * 15,
+            top: 0,
+            bottom: 0,
+            width: 1,
+            background: "var(--border-subtle)",
+            opacity: 0.35,
+            pointerEvents: "none",
+          }} />
+          {nestedChildren.map((child) => (
+            <TreeNode
+              key={child.path}
+              node={child}
+              depth={depth + 1}
+              gitMap={gitMap}
+              loadingPaths={loadingPaths}
+              expandedPaths={expandedPaths}
+              query={query}
+              workingDirectory={workingDirectory}
+              activeEditorPath={activeEditorPath}
+              density={density}
+              onToggleExpanded={onToggleExpanded}
+              onContextMenu={onContextMenu}
+              onNavigate={onNavigate}
+              onMovePath={onMovePath}
+              cutPath={cutPath}
+              compactFolders={compactFolders}
+              fileNesting={fileNesting}
               selectedPaths={selectedPaths}
               onMultiSelect={onMultiSelect}
             />

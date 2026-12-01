@@ -3067,5 +3067,8 @@
   "改写前": "Before",
   "改写后": "After",
   "分屏终端": "Split terminal",
-  "关闭分屏": "Close split"
+  "关闭分屏": "Close split",
+  "文件嵌套": "File nesting",
+  "展开嵌套文件": "Expand nested files",
+  "折叠嵌套文件": "Collapse nested files"
 }
