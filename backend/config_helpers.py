@@ -90,6 +90,7 @@ class LLMSettings:
     supports_custom_tools: bool = False
     responses_websocket: bool = False
     native_compaction: bool | None = None
+    enable_request_compression: bool = False
     comp_hash: str | None = None
     model_instructions: str = ""
     parallel_tool_calls: bool | None = None

@@ -10,7 +10,7 @@ import shlex
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
@@ -870,6 +870,26 @@ def add_permission_content_rule(rule: str, *, deny: bool = False) -> list[str]:
     return rules
 
 
+def _resolve_bool_setting(
+    settings_data: Mapping[str, Any],
+    key: str,
+    env_name: str,
+    *,
+    default: bool = False,
+) -> bool:
+    value = settings_data.get(key, default)
+    if type(value) is not bool:
+        raise SettingsError(f"{key} must be a boolean")
+    raw_env = os.environ.get(env_name)
+    if raw_env is not None:
+        normalized = raw_env.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    return value
+
+
 def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_credentials: bool = True) -> AppConfig:
     """Load effective config; metadata consumers leave credentials at execution."""
     network_policy = application_network_policy()
@@ -878,26 +898,15 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     mcp_grace = settings_data.get("mcp_optional_startup_grace_ms", 1000)
     if type(mcp_grace) is not int or not 0 <= mcp_grace <= (1 << 64) - 1:
         raise SettingsError("mcp_optional_startup_grace_ms must be a non-negative integer")
-    mcp_non_prefixed = settings_data.get("mcp_non_prefixed_tool_names", False)
-    if type(mcp_non_prefixed) is not bool:
-        raise SettingsError("mcp_non_prefixed_tool_names must be a boolean")
-    env_non_prefixed = os.environ.get("MINICODE_MCP_NON_PREFIXED_TOOL_NAMES")
-    if env_non_prefixed is not None:
-        normalized_env = env_non_prefixed.strip().lower()
-        if normalized_env in {"1", "true", "yes", "on"}:
-            mcp_non_prefixed = True
-        elif normalized_env in {"0", "false", "no", "off"}:
-            mcp_non_prefixed = False
-    retain_client_dev = settings_data.get("retain_client_developer_messages", False)
-    if type(retain_client_dev) is not bool:
-        raise SettingsError("retain_client_developer_messages must be a boolean")
-    env_retain_client_dev = os.environ.get("MINICODE_RETAIN_CLIENT_DEVELOPER_MESSAGES")
-    if env_retain_client_dev is not None:
-        normalized_dev_env = env_retain_client_dev.strip().lower()
-        if normalized_dev_env in {"1", "true", "yes", "on"}:
-            retain_client_dev = True
-        elif normalized_dev_env in {"0", "false", "no", "off"}:
-            retain_client_dev = False
+    mcp_non_prefixed = _resolve_bool_setting(
+        settings_data, "mcp_non_prefixed_tool_names", "MINICODE_MCP_NON_PREFIXED_TOOL_NAMES"
+    )
+    retain_client_dev = _resolve_bool_setting(
+        settings_data, "retain_client_developer_messages", "MINICODE_RETAIN_CLIENT_DEVELOPER_MESSAGES"
+    )
+    enable_req_compression = _resolve_bool_setting(
+        settings_data, "enable_request_compression", "MINICODE_ENABLE_REQUEST_COMPRESSION"
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -913,6 +922,8 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     else:
         llm = (load_llm_settings(settings_data) if resolve_credentials
                else load_llm_settings(settings_data, resolve_credentials=False))
+    if llm.enable_request_compression != enable_req_compression:
+        llm = replace(llm, enable_request_compression=enable_req_compression)
 
     permissions = permission_settings_from_config(settings_data)
     if permissions.approval_policy is not None:
