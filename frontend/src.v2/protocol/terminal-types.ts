@@ -283,5 +283,6 @@ export interface TerminalExecCommand extends TerminalOwnedCommand {
   type: "terminal.exec";
   command: string;
   cwd?: string;
+  record_transcript?: boolean;
   local_environment_action?: { config_path: string; revision: string; index: number };
 }

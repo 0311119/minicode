@@ -31,6 +31,7 @@ import { buildContextNativeAttachments, buildContextPayload } from "./contextPay
 import {
   executeRuntimeSlashCommand,
   getActiveRuntimeSlashCommand,
+  parseComposerShellCommand,
   parseRuntimeSlashInput,
   resolveRuntimeSlashMenuSelection,
   syncRuntimeSlashPanelForDraft,
@@ -38,7 +39,7 @@ import {
 import { buildInterruptCommand, hasInterruptFence } from "../lib/interrupt-command";
 import { workspaceFilePathsEqual, workspaceRootsEqual } from "../lib/workspace-path";
 import { hasBlockingComposerPrompt, hasLocalPendingPromptForConversation } from "../lib/pending-prompts";
-import { uniqueMessageId } from "../stores/shared-helpers";
+import { uniqueMessageId, updateMessagesForConversation } from "../stores/shared-helpers";
 import { composerDraftOf, composerWorkspaceKey, isComposerConversationDeleted } from "../stores/composer-drafts";
 import type { CommandResultEvent } from "../protocol/events";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
@@ -935,6 +936,92 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     if (slashInput) {
       for (const mention of slashInput.mentions) addSelectedMention(mention);
       await executeSlashCommand(slashInput.commandLine, { attachments: readyAttachments, attachmentRefs, conversationId: sendConversationId || undefined, quotedMessage, userMessageFormat: submittedFormat }, busyBehavior);
+      return;
+    }
+
+    const shellCommand = (
+      !readyAttachments.length
+      && !quotedMessage
+      && !capturedComposer.queuedEdit
+      && !selectedSlashCommandRef.current
+    ) ? parseComposerShellCommand(finalContent) : null;
+    if (shellCommand) {
+      if (!sendConversationId || !workspaceAtSend) {
+        pushToast(tr("请先打开工作区并选择一个会话以运行 Shell 命令。"), "warning");
+        return;
+      }
+      const liveState = useAppStore.getState();
+      const targetStreaming = sendConversationId === liveState.conversationId
+        ? liveState.isStreaming
+        : liveState.sideChats[sendConversationId]?.isStreaming ?? liveState.conversationStreaming[sendConversationId] ?? false;
+      if (targetStreaming) {
+        pushToast(tr("当前会话正在运行中，请等待完成后再执行 Shell 命令。"), "warning");
+        return;
+      }
+      clearSubmittedInput(capturedComposer.draft, conversationAtSend, workspaceAtSend, capturedDraft.command, sendConversationId, capturedDraft.draftId);
+      appendPromptHistory({ conversationId: sendConversationId, workspaceRoot: workspaceAtSend }, finalContent);
+      completeSubmission(editorKey, submittedOperation);
+      const result = await sendClientCommandAwaitResult(
+        {
+          type: "terminal.exec",
+          command: shellCommand,
+          cwd: workspaceAtSend,
+          workspace_root: workspaceAtSend,
+          conversation_id: sendConversationId,
+          record_transcript: true,
+        },
+        "terminal.exec",
+      );
+      if (!commandResultSucceeded(result)) {
+        pushToast(result.message || tr("执行 Shell 命令失败"), "error", 4000);
+        return;
+      }
+      const resultData = (result.data ?? {}) as Record<string, unknown>;
+      const outputText = typeof resultData.output === "string" ? resultData.output : "";
+      const exitCode = typeof resultData.exit_code === "number" ? resultData.exit_code : 0;
+      const now = Date.now();
+      const turnId = typeof resultData.turn_id === "string" ? resultData.turn_id : uniqueMessageId("turn");
+      const userId = typeof resultData.user_message_id === "string" ? resultData.user_message_id : uniqueMessageId("u");
+      const assistantId = typeof resultData.assistant_message_id === "string" ? resultData.assistant_message_id : uniqueMessageId("a");
+      const toolCallId = typeof resultData.tool_call_id === "string" ? resultData.tool_call_id : uniqueMessageId("call");
+      useAppStore.setState((store) => updateMessagesForConversation(
+        store,
+        sendConversationId,
+        (messages) => [
+          ...messages,
+          {
+            id: userId,
+            turnId,
+            role: "user",
+            content: `!${shellCommand}`,
+            artifacts: [],
+            timestamp: now,
+          },
+          {
+            id: assistantId,
+            turnId,
+            role: "assistant",
+            content: "",
+            artifacts: [],
+            timestamp: now,
+            completedAt: now,
+            terminalStatus: exitCode === 0 ? "completed" : "failed",
+            blocks: [{
+              type: "tool_call",
+              record: {
+                id: toolCallId,
+                name: "run_command",
+                args: { command: shellCommand, cwd: workspaceAtSend },
+                status: exitCode === 0 ? "success" : "failed",
+                summary: outputText,
+                turnId,
+                startedAt: now,
+                finishedAt: now,
+              },
+            }],
+          },
+        ],
+      ));
       return;
     }
 

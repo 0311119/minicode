@@ -351,6 +351,25 @@ export const resolveRuntimeSlashMenuSelection = (
   return { kind: "execute", commandLine: value };
 };
 
+export const parseComposerShellCommand = (rawInput: string): string | null => {
+  const trimmed = rawInput.trim();
+  if (!trimmed.startsWith("!") || trimmed.startsWith("![") || trimmed.startsWith("!!")) {
+    return null;
+  }
+  const command = trimmed.slice(1).trim();
+  return command ? command : null;
+};
+
+export const formatUserShellCommandOutput = (
+  command: string,
+  output: string,
+  exitCode: number,
+): string => {
+  const body = output.trim();
+  const header = exitCode !== 0 ? `$ ${command} (exit ${exitCode})` : `$ ${command}`;
+  return body ? `${header}\n${body}` : header;
+};
+
 export const executeRuntimeSlashCommand = async (
   commandLine: string,
   deps: RuntimeSlashCommandDeps,

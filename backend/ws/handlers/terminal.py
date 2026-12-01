@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import logging
 import asyncio
+import copy
+import time
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
+from uuid import uuid4
 
 from backend.agent.message import AgentEvent
 from backend.ws.command_results import emit_command_error
@@ -585,29 +588,117 @@ async def handle_terminal_exec(session: "WebSocketSession", data: dict[str, Any]
         payload = session.build_approval_request_payload(event)
         await session.send_payload(payload, log_context="terminal.approval_request")
 
-    await session.send_payload(
-        await run_terminal_exec_command(
-            command,
-            cwd,
-            tool=tool,
-            context=ToolExecutionContext(
-                permission=target_permission,
-                session_id=session.session_id,
-                conversation_id=conversation_id,
-                workspace_root=workspace_root,
-                allow_network=sandbox_policy.allow_network,
-                sandbox_policy=sandbox_policy,
-                permission_checker=checker,
-                artifact_store=session.artifact_store,
-                background_manager=session.background_manager,
-                terminal_manager=session.terminal_manager,
-            ),
+    record_transcript = bool(data.get("record_transcript") or False)
+    if record_transcript:
+        running_fn = getattr(session, "running_agent_task_for", None)
+        has_active_turn = callable(running_fn) and running_fn(conversation_id) is not None
+        if not has_active_turn:
+            try:
+                from backend.agent.conversation_query_guard import conversation_query_guards
+
+                has_active_turn = conversation_query_guards().active_claim(conversation_id) is not None
+            except Exception:
+                has_active_turn = True
+        if has_active_turn:
+            await emit_command_error(
+                session,
+                "terminal.exec",
+                "Cannot run shell command while a turn is active on this conversation",
+            )
+            return True
+
+    started_ms = int(time.time() * 1000)
+    result_payload = await run_terminal_exec_command(
+        command,
+        cwd,
+        tool=tool,
+        context=ToolExecutionContext(
+            permission=target_permission,
+            session_id=session.session_id,
             conversation_id=conversation_id,
-            approval_handler=session.approval_handler,
-            event_handler=emit_tool_event,
+            workspace_root=workspace_root,
+            allow_network=sandbox_policy.allow_network,
+            sandbox_policy=sandbox_policy,
+            permission_checker=checker,
+            artifact_store=session.artifact_store,
+            background_manager=session.background_manager,
+            terminal_manager=session.terminal_manager,
         ),
-        log_context="terminal.output",
+        conversation_id=conversation_id,
+        approval_handler=session.approval_handler,
+        event_handler=emit_tool_event,
     )
+    await session.send_payload(result_payload, log_context="terminal.output")
+
+    if record_transcript:
+        completed_ms = int(time.time() * 1000)
+        output_text = str(result_payload.get("output") or "")
+        raw_exit = result_payload.get("exit_code")
+        exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else 0
+        is_error = exit_code != 0
+        turn_id = f"turn-{uuid4().hex[:12]}"
+        user_msg_id = f"msg-{uuid4().hex[:12]}"
+        assistant_msg_id = f"msg-{uuid4().hex[:12]}"
+        cmd_item_id = f"call-{uuid4().hex[:12]}"
+        repo = getattr(session, "conversation_repo", None)
+        if repo is not None and local_action is None:
+            def _persist_shell_turn() -> None:
+                latest = repo.get_conversation(conversation_id)
+                if latest is None:
+                    return
+                updated = copy.deepcopy(latest)
+                transcript = list(getattr(updated, "transcript", None) or [])
+                transcript.append({
+                    "id": user_msg_id,
+                    "role": "user",
+                    "content": f"!{command}",
+                    "turn_id": turn_id,
+                    "timestamp": started_ms,
+                    "startedAtMs": started_ms,
+                    "completedAtMs": started_ms,
+                })
+                transcript.append({
+                    "id": assistant_msg_id,
+                    "role": "assistant",
+                    "content": "",
+                    "turn_id": turn_id,
+                    "timestamp": completed_ms,
+                    "startedAtMs": started_ms,
+                    "completedAtMs": completed_ms,
+                    "tool_calls": [{
+                        "id": cmd_item_id,
+                        "name": "run_command",
+                        "args": {"command": command, "cwd": cwd},
+                        "status": "failed" if is_error else "success",
+                        "summary": output_text,
+                        "output": output_text,
+                        "isError": is_error,
+                        "exitCode": exit_code,
+                        "startedAtMs": started_ms,
+                        "completedAtMs": completed_ms,
+                    }],
+                })
+                updated.transcript = transcript
+                repo.save_conversation(updated)
+
+            await asyncio.to_thread(_persist_shell_turn)
+        await session.emit_command_result(
+            "terminal.exec",
+            "",
+            data={
+                "command": command,
+                "cwd": cwd,
+                "output": output_text,
+                "exit_code": exit_code,
+                "conversation_id": conversation_id,
+                "workspace_root": str(workspace_root),
+                "turn_id": turn_id,
+                "user_message_id": user_msg_id,
+                "assistant_message_id": assistant_msg_id,
+                "tool_call_id": cmd_item_id,
+                "recorded_in_transcript": True,
+            },
+        )
     return True
 
 
