@@ -2426,6 +2426,7 @@ class OpenAIAdapter(LLMAdapter):
         self._responses_turn_states: dict[tuple[str, ...], str] = {}
         self._remote_compaction_support: str | None = None
         self._compaction_image_budget = True
+        self._retain_client_developer_messages = False
         self._session_warmups: dict[tuple[str, ...], tuple[asyncio.Task, float, str]] = {}
         self._session_warmup_tasks: dict[asyncio.Task, tuple[str, ...]] = {}
         self._http_client: httpx.AsyncClient | None = http_client
@@ -2673,13 +2674,21 @@ class OpenAIAdapter(LLMAdapter):
     def native_context_origin(self) -> str:
         return responses_context_origin(_normalized_openai_base_url(self._settings.base_url)) if self._settings.wire_api == "responses" else ""
 
-    def configure_remote_compaction(self, support: str, *, charge_images: bool = True) -> None:
+    def configure_remote_compaction(
+        self,
+        support: str,
+        *,
+        charge_images: bool = True,
+        retain_client_developer_messages: bool | None = None,
+    ) -> None:
         if support not in {"unsupported", "v2"}:
             raise ValueError("Provider capabilities.remote_compaction must be unsupported or v2")
         if support == "v2" and self._settings.wire_api != "responses":
             raise ValueError("Remote compaction V2 requires the Responses API")
         self._remote_compaction_support = support
         self._compaction_image_budget = charge_images
+        if retain_client_developer_messages is not None:
+            self._retain_client_developer_messages = bool(retain_client_developer_messages)
 
     @property
     def remote_compaction_v2(self) -> bool:

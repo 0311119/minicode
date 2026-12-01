@@ -101,7 +101,22 @@ def _is_retained_client_tool_output_item(item: dict) -> bool:
     return isinstance(name, str) and bool(name.strip())
 
 
-def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_000, charge_images: bool = True) -> list[dict]:
+def _is_retained_client_developer_item(item: dict) -> bool:
+    return (
+        item.get("type") == "message"
+        and item.get("role") == "developer"
+        and bool(item.get("client_authored"))
+    )
+
+
+def retained_input(
+    adapter,
+    messages: list[LLMMessage],
+    *,
+    max_tokens: int = 64_000,
+    charge_images: bool = True,
+    retain_client_developer_messages: bool = False,
+) -> list[dict]:
     candidates = []
     for message in messages:
         windows = native_compaction_windows(message)
@@ -109,7 +124,8 @@ def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_
             candidates.extend(deepcopy(item) for window in windows for item in window["output"]
                 if item.get("role") == "user"
                 or item.get("type") == "agent_message" and _retained_agent_item(item)
-                or _is_retained_client_tool_output_item(item))
+                or _is_retained_client_tool_output_item(item)
+                or (retain_client_developer_messages and _is_retained_client_developer_item(item)))
         elif message.input_origin == "agent":
             candidates.extend(deepcopy(item) for item in message.provider_items
                 if item.get("type") == "agent_message" and _retained_agent_item(item))
@@ -127,6 +143,21 @@ def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_
                 and bool((message.name or "").strip())
             ):
                 candidates.append(_responses_function_call_output_item(message))
+            elif retain_client_developer_messages and message.role == "developer":
+                dev_items = [
+                    {**deepcopy(item), "client_authored": True}
+                    for item in message.provider_items
+                    if isinstance(item, dict) and item.get("role") == "developer"
+                ]
+                if dev_items:
+                    candidates.extend(dev_items)
+                elif (message.content or "").strip():
+                    candidates.append({
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": message.content}],
+                        "client_authored": True,
+                    })
         elif message.role == "user" and (message.is_user_input or message.input_origin == "hook"
                 or (message.accepted_input or {}).get("kind") in {"user.goal", "user.goal.omitted"}):
             accepted_id = (message.accepted_input or {}).get("model_item_id")
@@ -195,7 +226,14 @@ def prepare_request(adapter, messages, *, tools, metadata) -> PreparedCompaction
         if not payload["text"]:
             payload.pop("text")
     return PreparedCompaction(settings, payload,
-        retained_input(adapter, messages, charge_images=adapter._compaction_image_budget),
+        retained_input(
+            adapter,
+            messages,
+            charge_images=adapter._compaction_image_budget,
+            retain_client_developer_messages=bool(
+                getattr(adapter, "_retain_client_developer_messages", False)
+            ),
+        ),
         adapter.native_context_origin, adapter._responses_url(), adapter._responses_headers())
 
 

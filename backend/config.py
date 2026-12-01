@@ -387,6 +387,7 @@ class AppConfig:
     application_network_policy: ApplicationNetworkPolicy = field(default_factory=application_network_policy)
     mcp_optional_startup_grace_ms: int = 1000
     mcp_non_prefixed_tool_names: bool = False
+    retain_client_developer_messages: bool = False
     developer_instructions: str | None = None
 
 
@@ -887,6 +888,16 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
             mcp_non_prefixed = True
         elif normalized_env in {"0", "false", "no", "off"}:
             mcp_non_prefixed = False
+    retain_client_dev = settings_data.get("retain_client_developer_messages", False)
+    if type(retain_client_dev) is not bool:
+        raise SettingsError("retain_client_developer_messages must be a boolean")
+    env_retain_client_dev = os.environ.get("MINICODE_RETAIN_CLIENT_DEVELOPER_MESSAGES")
+    if env_retain_client_dev is not None:
+        normalized_dev_env = env_retain_client_dev.strip().lower()
+        if normalized_dev_env in {"1", "true", "yes", "on"}:
+            retain_client_dev = True
+        elif normalized_dev_env in {"0", "false", "no", "off"}:
+            retain_client_dev = False
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1036,6 +1047,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         application_network_policy=network_policy,
         mcp_optional_startup_grace_ms=mcp_grace,
         mcp_non_prefixed_tool_names=mcp_non_prefixed,
+        retain_client_developer_messages=retain_client_dev,
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 
