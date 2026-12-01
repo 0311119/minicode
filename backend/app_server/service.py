@@ -1302,6 +1302,8 @@ class AppServerService:
         self._loaded_threads: set[str] = set()
         self._extra_skill_roots: list[str] = []
         self._owns_skill_roots = False
+        self._fs_watches: dict[str, tuple[Any, Path, Path | None]] = {}
+        self._fuzzy_sessions: dict[str, list[Path]] = {}
 
     def bind(self, session: JsonRpcSession) -> None:
         """Register all JSON-RPC 2.0 request and notification handlers onto a session."""
@@ -1355,6 +1357,12 @@ class AppServerService:
             "fs/readDirectory": self.handle_fs_read_directory,
             "fs/createDirectory": self.handle_fs_create_directory,
             "fs/remove": self.handle_fs_remove,
+            "fs/watch": self.handle_fs_watch,
+            "fs/unwatch": self.handle_fs_unwatch,
+            "fuzzyFileSearch": self.handle_fuzzy_file_search,
+            "fuzzyFileSearch/sessionStart": self.handle_fuzzy_file_search_session_start,
+            "fuzzyFileSearch/sessionUpdate": self.handle_fuzzy_file_search_session_update,
+            "fuzzyFileSearch/sessionStop": self.handle_fuzzy_file_search_session_stop,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
@@ -1371,6 +1379,13 @@ class AppServerService:
         self._active_turns.clear()
         if self._owns_skill_roots and self.runtime_skill_roots is not None:
             await self.runtime_skill_roots.aclose()
+        for watcher, _, _ in list(self._fs_watches.values()):
+            try:
+                watcher.stop()
+            except Exception:
+                logger.debug("Ignoring error stopping fs watcher during shutdown", exc_info=True)
+        self._fs_watches.clear()
+        self._fuzzy_sessions.clear()
 
     async def handle_initialize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         del params
@@ -3114,4 +3129,177 @@ class AppServerService:
             await to_thread_cancel_safe(_remove)
         except OSError as exc:
             raise _map_fs_os_error(exc) from exc
+        return {}
+
+    async def handle_fs_watch(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        from backend.workspace.file_watcher import WorkspaceFileWatcher
+
+        target = _resolve_fs_path(params.get("path"), self.default_workspace)
+        if not target.exists():
+            raise _map_fs_os_error(FileNotFoundError(errno.ENOENT, "No such file or directory", str(target)))
+
+        raw_watch_id = params.get("watchId")
+        if raw_watch_id is not None and not isinstance(raw_watch_id, str):
+            raise JsonRpcError(INVALID_PARAMS, "watchId must be a string")
+        watch_id = (raw_watch_id or "").strip() or f"watch_{uuid.uuid4().hex[:12]}"
+
+        previous = self._fs_watches.pop(watch_id, None)
+        if previous is not None:
+            try:
+                previous[0].stop()
+            except Exception:
+                logger.debug("Ignoring error stopping replaced fs watcher %s", watch_id, exc_info=True)
+
+        if target.is_dir():
+            watch_root = target.resolve()
+            exact_file: Path | None = None
+        else:
+            watch_root = target.parent.resolve()
+            exact_file = target.resolve()
+
+        async def _on_change(changed_path: Path, _event_type: str) -> None:
+            if watch_id not in self._fs_watches:
+                return
+            if exact_file is not None and changed_path.resolve() != exact_file:
+                return
+            try:
+                await session.notify(
+                    "fs/changed",
+                    {
+                        "watchId": watch_id,
+                        "changedPaths": [str(changed_path)],
+                    },
+                )
+            except Exception:
+                logger.debug("Failed to deliver fs/changed notification for %s", watch_id, exc_info=True)
+
+        watcher = WorkspaceFileWatcher(
+            workspace_root=watch_root,
+            on_change=_on_change,
+            stability_threshold=0.2,
+        )
+        watcher.start()
+        self._fs_watches[watch_id] = (watcher, watch_root, exact_file)
+        return {"watchId": watch_id, "path": str(target)}
+
+    async def handle_fs_unwatch(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        watch_id = str(params.get("watchId") or "").strip()
+        if not watch_id:
+            raise JsonRpcError(INVALID_PARAMS, "watchId is required")
+        entry = self._fs_watches.pop(watch_id, None)
+        if entry is not None:
+            try:
+                entry[0].stop()
+            except Exception:
+                logger.debug("Ignoring error stopping fs watcher %s", watch_id, exc_info=True)
+        return {}
+
+    def _resolve_fuzzy_roots(self, raw_roots: Any) -> list[Path]:
+        if not isinstance(raw_roots, list) or not raw_roots:
+            raise JsonRpcError(INVALID_PARAMS, "roots must be a non-empty list")
+        resolved: list[Path] = []
+        seen: set[Path] = set()
+        for raw_root in raw_roots:
+            if not isinstance(raw_root, str) or not raw_root.strip():
+                raise JsonRpcError(INVALID_PARAMS, "Each root must be a non-empty string")
+            root_path = _resolve_fs_path(raw_root, self.default_workspace).resolve()
+            if not root_path.is_dir():
+                continue
+            if root_path not in seen:
+                seen.add(root_path)
+                resolved.append(root_path)
+        if not resolved:
+            raise JsonRpcError(INVALID_PARAMS, "roots must contain at least one existing directory")
+        return resolved
+
+    @staticmethod
+    def _run_fuzzy_search_across_roots(
+        roots: list[Path],
+        query: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        from backend.workspace.fuzzy_search import get_global_fuzzy_search
+
+        stripped = query.strip()
+        if not stripped:
+            return []
+        collected: list[tuple[float, str, str, dict[str, Any]]] = []
+        for root in roots:
+            engine = get_global_fuzzy_search(root)
+            matches = engine.search(stripped, max_results=limit)
+            for match in matches:
+                match_path = Path(match.path)
+                try:
+                    rel_posix = match_path.resolve().relative_to(root).as_posix()
+                except ValueError:
+                    rel_posix = Path(os.path.relpath(match_path, root)).as_posix()
+                collected.append((
+                    -float(match.score),
+                    str(root),
+                    rel_posix,
+                    {
+                        "root": str(root),
+                        "path": rel_posix,
+                        "file_name": match_path.name,
+                        "match_type": "file",
+                        "score": match.score,
+                    },
+                ))
+        collected.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in collected[:limit]]
+
+    async def handle_fuzzy_file_search(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        query = params.get("query")
+        if not isinstance(query, str):
+            raise JsonRpcError(INVALID_PARAMS, "query must be a string")
+        roots = self._resolve_fuzzy_roots(params.get("roots"))
+        files = await to_thread_cancel_safe(self._run_fuzzy_search_across_roots, roots, query)
+        return {"files": files}
+
+    async def handle_fuzzy_file_search_session_start(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        roots = self._resolve_fuzzy_roots(params.get("roots"))
+        self._fuzzy_sessions[session_id] = roots
+        return {}
+
+    async def handle_fuzzy_file_search_session_update(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        roots = self._fuzzy_sessions.get(session_id)
+        if roots is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Fuzzy file search session not found: {session_id}")
+        query = params.get("query")
+        if not isinstance(query, str):
+            raise JsonRpcError(INVALID_PARAMS, "query must be a string")
+        files = await to_thread_cancel_safe(self._run_fuzzy_search_across_roots, roots, query)
+        await session.notify(
+            "fuzzyFileSearch/sessionUpdated",
+            {"sessionId": session_id, "query": query, "files": files},
+        )
+        await session.notify(
+            "fuzzyFileSearch/sessionCompleted",
+            {"sessionId": session_id},
+        )
+        return {}
+
+    async def handle_fuzzy_file_search_session_stop(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        self._fuzzy_sessions.pop(session_id, None)
         return {}
