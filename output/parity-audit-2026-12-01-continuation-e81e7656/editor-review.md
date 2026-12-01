@@ -49,7 +49,7 @@
 | 27 | FE-FILE-TREE-LOCAL-HISTORY-TIMELINE | 成立（文件级界面） | FileTree 仅树和查询，没有 Timeline；已有 `backend/workspace/worktree_snapshots.py` 是清理 worktree 前快照，不是按保存的文件历史。现有 agent checkpoints 也不能当作文件级 Timeline 已实现。 |
 | 28 | FE-TERMINAL-SHELL-INTEGRATION-AND-PROFILES | 部分成立 | TerminalPanel 缺 OSC633、逐实例 Profile 选择与文件 onDrop。但 `GeneralTab.tsx:297` Windows shell 下拉→desktop.preferences.update→`pty-manager.js:159` resolveTerminalShell 已实现默认 shell 选择；原清单不能把此链漏掉。 |
 | 29 | FE-GIT-HISTORY-GRAPH-AND-ADVANCED-OPS | 部分成立 | `DiffPanel.tsx:317` 已提交菜单调用 chooseSource('commit',sha)，`backend/workspace/api.py:671,707` 接受commit source，`delivery.py:73` 读取git log。剩余为历史图谱、较完整分页、cherry-pick/rebase/reset/tag写操作；「无单提交 Diff」是误报。 |
-| 30 | FE-WORKBENCH-TASKS-RUNNER | 成立（IDE任务配置） | `PanelKind` 的 tasks 对应 Agent TaskPanel，不扫描 .vscode/tasks.json/npm scripts；已有环境 setup 和终端执行不能冒充 IDE tasks runner。 |
+| 30 | FE-WORKBENCH-TASKS-RUNNER | 已修复（`4ab38657`） | 新增 `workspace-tasks.ts`（按需扫描 `.vscode/tasks.json` JSONC、`package.json` scripts 与 `Makefile` 目标）与 `TaskRunnerModal.tsx`，在 `CommandPalette.tsx` 接入「运行工作区任务」并联动 `TerminalPanel.tsx` 创建/复用终端执行及记录 Output `Runtime` 日志；`BATCH22_TASK_PARSERS_PASSED` 与 141/141 前端测试通过（不支持自定义 task problemMatcher 复合依赖图）。 |
 | 31 | FE-WORKBENCH-TEST-EXPLORER | 成立 | Shell panel 注册、文件树、Editor feature contributions 无用例发现树、测试 controller 或 gutter runner。工具可执行pytest不是此UI实现。需固定 framework discovery 协议后才能实现，不能只增加空面板。 |
 | 32 | FE-WORKBENCH-OUTPUT-CHANNEL-PANEL | 已修复（`8957a94a`） | 新增 `output-channels.ts` 环形缓冲与 `OutputChannelPanel.tsx`，在 `BottomDock.tsx` 补齐独立「输出」Tab（保留原有 5 个面板标签并独立呈现 `LSP`/`Git`/`MCP`/`Hooks`/`Runtime` 多通道日志、过滤、自动滚动、复制与清空），接入 `editorLanguageClient.ts`、`GitDelivery.tsx`、`runtimeEvents.ts`、`noticeEvents.ts` 真实事件；238/238 前端测试与环形缓冲单测通过。 |
 | 33 | FE-FILE-TREE-OPEN-EDITORS-SECTION | 已修复（`6eaa15dd`、`dd503d9d`） | `FileTree.tsx` 工具栏下方已增加可折叠的「已打开的编辑器」分区，直接订阅 store `editorTabs` 展示文件名/脏标记并支持切换与关闭，惰性渲染且无障碍标签与主编辑器标签栏解耦，不重复缓存模型；263/263 前端关联测试通过。 |
@@ -63,7 +63,7 @@
 | 41 | FE-EDITOR-MULTI-ROOT-AND-MD-SPLIT-PREVIEW | 成立，应拆项 | 全局工作区workingDirectory单根，多个project切换≠同窗口multi-root；Markdown路径走一个LiveMarkdownEditor，独立预览面板不自动构成同步split。两项有不同状态与回归风险，不应合为一个验收。 |
 | 42 | FE-WORKBENCH-DAP-DEBUGGER | 成立 | shell panels/BottomDock DebugLog 无DAP会话、adapter连接、断点或调用栈模型；当前「调试」是会话状态，不是debugger。完整DAP属于独立功能，不能用空入口关单。 |
 | 43 | FE-CODEBASE-SEMANTIC-INDEX | 成立（指定入口） | workspace project-index是文件/TS资源索引；mention types没有codebase，无向量召回结果注入链。Agent原有文件搜索/语义推理不等于Cursor索引。此项需产品/模型兼容设计，不由菜单改动独立完成。 |
-| 44 | FE-EDITOR-HEX-BINARY-VIEWER | 成立（文件查看能力） | EditorPanel UNSUPPORTED_EDITOR_EXTENSIONS 与 editor-file-policy 拒绝二进制编辑；媒体另有预览，无分页hex视图。但VSCode Hex Editor通常是扩展，旧条目不能把它写成默认内核能力。 |
+| 44 | FE-EDITOR-HEX-BINARY-VIEWER | 已修复（`699147e4`） | 后端 `api.py` 增加 `GET /api/workspace/hex` 分页接口（复用 `ensure_editor_file_allowed`），前端新增 `HexBinaryViewer.tsx` 并在 `EditorPanel.tsx` 对非文本扩展渲染 16 字节行对齐 Hex/ASCII 只读视图、分页翻页、偏移跳转与字节/文本匹配高亮（远端执行环境返回 501 提示）；后端分页与前端格式化脚本、210/210 前端测试通过。 |
 
 ## 此批语言修复
 
