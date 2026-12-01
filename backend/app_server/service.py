@@ -1317,6 +1317,7 @@ class AppServerService:
             "thread/start": self.handle_thread_start,
             "thread/resume": self.handle_thread_resume,
             "thread/fork": self.handle_thread_fork,
+            "thread/rollback": self.handle_thread_rollback,
             "thread/list": self.handle_thread_list,
             "thread/read": self.handle_thread_read,
             "thread/turns/list": self.handle_thread_turns_list,
@@ -1794,6 +1795,68 @@ class AppServerService:
         response = _build_thread_lifecycle_response(thread, config=cfg)
         await session.notify("thread/started", {"thread": thread})
         return response
+
+    async def handle_thread_rollback(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        raw_num = params.get("numTurns")
+        if isinstance(raw_num, bool) or not isinstance(raw_num, int) or raw_num < 1:
+            raise JsonRpcError(INVALID_PARAMS, "numTurns must be a positive integer")
+
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        active_turn_ids = self._active_turn_ids_for(tid)
+        if active_turn_ids:
+            raise JsonRpcError(INVALID_REQUEST, f"Cannot rollback thread while a turn is active: {tid}")
+
+        slices, slice_messages = _build_turn_slices(
+            record.transcript,
+            active_turn_ids=(),
+        )
+        if raw_num > len(slices):
+            raise JsonRpcError(
+                INVALID_PARAMS,
+                f"Cannot rollback {raw_num} turn(s); thread only has {len(slices)} turn(s)",
+            )
+        if any(turn.get("status") == "inProgress" for turn in slices[len(slices) - raw_num :]):
+            raise JsonRpcError(INVALID_REQUEST, "Cannot rollback an in-progress turn")
+
+        cut_idx = len(slices) - raw_num
+        kept_transcript = [msg for group in slice_messages[:cut_idx] for msg in group]
+        dropped_transcript = [msg for group in slice_messages[cut_idx:] for msg in group]
+        effective_cwd = Path(record.execution_cwd or record.workspace_root or self.default_workspace)
+        snapshot_override, clear_compaction = await to_thread_cancel_safe(
+            _truncate_context_snapshot_for_fork,
+            record,
+            kept_transcript=kept_transcript,
+            dropped_transcript=dropped_transcript,
+            kept_turns=slices[:cut_idx],
+            cwd=effective_cwd,
+        )
+
+        updated = copy.deepcopy(record)
+        updated.transcript = kept_transcript
+        if snapshot_override is not None:
+            updated.context_snapshot = snapshot_override
+        updated.last_published_turn = str(slices[cut_idx - 1].get("id") or "") if cut_idx > 0 else ""
+        if clear_compaction:
+            updated.compaction_state = "clean"
+            updated.compaction_summary = ""
+            if isinstance(updated.context_snapshot, dict):
+                updated.context_snapshot.pop("compaction_summary", None)
+                updated.context_snapshot.pop("compaction_state", None)
+
+        saved = await to_thread_cancel_safe(self.repository.save_conversation, updated)
+        return {
+            "thread": _serialize_thread(
+                saved,
+                include_turns=True,
+                active_turn_ids=(),
+            )
+        }
 
     async def handle_thread_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         archived_filter = params.get("archived")
