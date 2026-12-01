@@ -366,6 +366,49 @@ export const parentTreePath = (path: string, workingDirectory: string): string =
 
 export const normalizeTreePath = (path: string): string => path.replace(/\\/g, "/").replace(/\/+$/, "");
 
+export type InlineRenameValidation =
+  | { ok: true; name: string }
+  | { ok: false; reason: "empty" | "unchanged" | "invalid" };
+
+export const validateInlineTreeRename = (
+  rawValue: string,
+  currentName: string,
+): InlineRenameValidation => {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  if (trimmed === currentName) return { ok: false, reason: "unchanged" };
+  if (
+    /[/\\]/.test(trimmed)
+    || trimmed === "."
+    || trimmed === ".."
+    || trimmed.startsWith("../")
+    || trimmed.startsWith("..\\")
+  ) {
+    return { ok: false, reason: "invalid" };
+  }
+  return { ok: true, name: trimmed };
+};
+
+export const renameSelectionEndIndex = (name: string, isDir: boolean): number => {
+  if (isDir) return name.length;
+  const lastDot = name.lastIndexOf(".");
+  return lastDot <= 0 ? name.length : lastDot;
+};
+
+export const buildRenamedTreePath = (
+  currentPath: string,
+  newName: string,
+  workingDirectory: string,
+): string | null => {
+  const normalizedCurrent = normalizeChangePath(currentPath);
+  const normalizedRoot = normalizeChangePath(workingDirectory || ".");
+  if (!normalizedCurrent || normalizedCurrent === "." || normalizedCurrent === normalizedRoot) {
+    return null;
+  }
+  const parent = parentTreePath(currentPath, workingDirectory);
+  return `${parent && parent !== "." ? `${parent}/` : ""}${newName}`;
+};
+
 export const isSameTreePath = (
   left?: string | null,
   right?: string | null,

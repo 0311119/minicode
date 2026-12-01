@@ -68,6 +68,7 @@ import {
   normalizeDesktopExpandedPaths,
   normalizeChangePath,
   parentTreePath,
+  buildRenamedTreePath,
   countVisibleNodes,
   shouldOpenCreatedFileInEditor,
 } from "./fileTreeHelpers";
@@ -152,9 +153,11 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const [compactFolders, setCompactFolders] = useState<boolean>(() => readTreeBoolPreference("minicode.files.compactFolders"));
   const [fileNesting, setFileNesting] = useState<boolean>(() => readTreeBoolPreference("minicode.files.fileNesting"));
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const selectionAnchorRef = useRef<string | null>(null);
   useEffect(() => {
     setSelectedPaths(new Set());
+    setRenamingPath(null);
     selectionAnchorRef.current = null;
   }, [workingDirectory, query]);
   const clipboard = useFileTreeClipboard();
@@ -665,6 +668,7 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
 
   const navigateTree = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.target instanceof HTMLElement && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")) return;
     const current = (event.target as HTMLElement).closest<HTMLElement>('[role="treeitem"]');
     if (!current) return;
     const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"]'));
@@ -855,6 +859,36 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
       .catch((err) => {
         pushToast(tr("移动失败：{v0}", { v0: err instanceof Error ? err.message : String(err) }), "error", 4000);
       });
+  };
+
+  const handleCommitInlineRename = async (sourcePath: string, newName: string): Promise<boolean> => {
+    const targetRoot = workingDirectory;
+    if (!targetRoot) return false;
+    const newPath = buildRenamedTreePath(sourcePath, newName, targetRoot);
+    if (!newPath) return false;
+    try {
+      const moved = await moveWorkspaceTreePath({
+        sourcePath,
+        newPath,
+        workingDirectory: targetRoot,
+        shouldContinue: () => workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory),
+      });
+      if (!moved) return false;
+      setRenamingPath(null);
+      if (clipboard && clipboard.mode === "cut" && isSameTreePath(clipboard.path, sourcePath, targetRoot)) {
+        clearFileTreeClipboard();
+      }
+      await refresh();
+      window.setTimeout(() => {
+        if (workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) {
+          scrollToTreePath(newPath);
+        }
+      }, 80);
+      return true;
+    } catch (err) {
+      pushToast(tr("重命名失败：{v0}", { v0: err instanceof Error ? err.message : String(err) }), "error", 4000);
+      return false;
+    }
   };
 
   const revealActiveFileInTree = async () => {
@@ -1171,6 +1205,10 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             nestedChildren={nestedChildren}
             selectedPaths={selectedPaths}
             onMultiSelect={handleMultiSelect}
+            renamingPath={renamingPath}
+            onStartInlineRename={setRenamingPath}
+            onCancelInlineRename={() => setRenamingPath(null)}
+            onCommitInlineRename={handleCommitInlineRename}
           />
         ))
       ) : !hasQuery ? (

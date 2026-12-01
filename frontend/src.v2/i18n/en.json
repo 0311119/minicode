@@ -2052,6 +2052,7 @@
   "名称无效": "Invalid name",
   "文件名不能包含路径分隔符或遍历模式。": "File names cannot contain path separators or traversal patterns.",
   "重命名失败": "Rename failed",
+  "重命名失败：{v0}": "Rename failed: {v0}",
   "在编辑器中打开": "Open in editor",
   "在预览面板中打开": "Open in preview",
   "新建文件…": "New file…",

@@ -1,8 +1,9 @@
 import { useI18n } from "../i18n";
-import { memo, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { ChevronRight, LoaderCircle } from "../lib/icons";
 import type { WorkspaceTreeNode } from "../protocol/workspace";
 import { useAppStore } from "../stores";
+import { pushToast } from "../overlays/ToastContainer";
 import { workspaceFilePathComparisonKey, workspaceRootsEqual } from "../lib/workspace-path";
 import {
   clearActiveTreeDrag,
@@ -31,6 +32,8 @@ import {
   nodeMatchesQuery,
   filteredChildren,
   isSameTreePath,
+  renameSelectionEndIndex,
+  validateInlineTreeRename,
   formatFileMeta,
   formatBytes,
   iconColor,
@@ -58,6 +61,10 @@ export const TreeNode = memo(({
   nestedChildren,
   selectedPaths,
   onMultiSelect,
+  renamingPath,
+  onStartInlineRename,
+  onCancelInlineRename,
+  onCommitInlineRename,
 }: {
   node: WorkspaceTreeNode;
   depth: number;
@@ -78,9 +85,16 @@ export const TreeNode = memo(({
   nestedChildren?: WorkspaceTreeNode[];
   selectedPaths?: ReadonlySet<string>;
   onMultiSelect?: (path: string, mods: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => void;
+  renamingPath?: string | null;
+  onStartInlineRename?: (path: string) => void;
+  onCancelInlineRename?: () => void;
+  onCommitInlineRename?: (sourcePath: string, newName: string) => Promise<boolean>;
 }) => {
   const { t: tr } = useI18n();
   const [isDropTarget, setIsDropTarget] = useState(false);
+  const [draftName, setDraftName] = useState("");
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const submittingRenameRef = useRef(false);
   const hasQuery = query.trim().length > 0;
   const compacted = useMemo(
     () => (compactFolders && node.is_dir && !hasQuery
@@ -90,6 +104,19 @@ export const TreeNode = memo(({
   );
   const targetNode = compacted.leafNode;
   const displayName = compacted.displayName;
+  const isRenaming = Boolean(renamingPath && isSameTreePath(renamingPath, targetNode.path, workingDirectory));
+  useEffect(() => {
+    if (!isRenaming) return;
+    setDraftName(targetNode.name);
+    submittingRenameRef.current = false;
+    const raf = requestAnimationFrame(() => {
+      const input = renameInputRef.current;
+      if (!input) return;
+      input.focus();
+      input.setSelectionRange(0, renameSelectionEndIndex(targetNode.name, targetNode.is_dir));
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [isRenaming, targetNode.is_dir, targetNode.name]);
   const expanded = compacted.chainPaths.some((p) => expandedPaths.has(p))
     || (hasQuery && nodeMatchesQuery(targetNode, query));
   const hasNestedChildren = Boolean(!targetNode.is_dir && nestedChildren && nestedChildren.length > 0);
@@ -129,7 +156,17 @@ export const TreeNode = memo(({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" || e.key === " ") {
+    if (isRenaming) return;
+    if (
+      e.key === "F2"
+      && onStartInlineRename
+      && targetNode.path !== "."
+      && !isSameTreePath(targetNode.path, workingDirectory, workingDirectory)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      onStartInlineRename(targetNode.path);
+    } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       targetNode.is_dir ? toggle() : openFile();
     } else if (e.key === "ArrowRight" && targetNode.is_dir && !expanded) {
@@ -274,19 +311,81 @@ export const TreeNode = memo(({
               : folderIcon(false, 18, targetNode.name)
             : fileIcon(targetNode.name)}
         </span>
-        <span style={{
-          flex: 1,
-          overflow: "hidden",
-          textOverflow: "ellipsis",
-          whiteSpace: "nowrap",
-          fontSize: "var(--text-sm)",
-          lineHeight: "20px",
-          fontFamily: "var(--font-ui)",
-          color: gitStatus ? GIT_STATUS_COLOR[gitStatus] : undefined,
-          fontWeight: isHighlighted ? 620 : targetNode.is_dir ? 540 : 440,
-        }}>
-          {displayName}
-        </span>
+        {isRenaming ? (
+          <input
+            ref={renameInputRef}
+            type="text"
+            value={draftName}
+            aria-label={tr("重命名")}
+            data-inline-rename-input="true"
+            onChange={(e) => setDraftName(e.target.value)}
+            onClick={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                const treeRow = e.currentTarget.closest<HTMLElement>('[role="treeitem"]');
+                onCancelInlineRename?.();
+                treeRow?.focus();
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                if (submittingRenameRef.current) return;
+                const result = validateInlineTreeRename(draftName, targetNode.name);
+                if (!result.ok) {
+                  if (result.reason === "invalid") {
+                    pushToast(tr("文件名不能包含路径分隔符或遍历模式。"), "warning", 3000);
+                    return;
+                  }
+                  const treeRow = e.currentTarget.closest<HTMLElement>('[role="treeitem"]');
+                  onCancelInlineRename?.();
+                  treeRow?.focus();
+                  return;
+                }
+                submittingRenameRef.current = true;
+                void (async () => {
+                  try {
+                    const renamed = await onCommitInlineRename?.(targetNode.path, result.name);
+                    if (renamed === false) renameInputRef.current?.focus();
+                  } finally {
+                    submittingRenameRef.current = false;
+                  }
+                })();
+              }
+            }}
+            onBlur={() => {
+              if (!submittingRenameRef.current) onCancelInlineRename?.();
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 22,
+              padding: "0 6px",
+              fontSize: "var(--text-sm)",
+              lineHeight: "20px",
+              fontFamily: "var(--font-ui)",
+              color: "var(--text-primary)",
+              background: "var(--surface-input)",
+              border: "1px solid var(--accent-primary)",
+              borderRadius: 4,
+              outline: "none",
+            }}
+          />
+        ) : (
+          <span style={{
+            flex: 1,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+            fontSize: "var(--text-sm)",
+            lineHeight: "20px",
+            fontFamily: "var(--font-ui)",
+            color: gitStatus ? GIT_STATUS_COLOR[gitStatus] : undefined,
+            fontWeight: isHighlighted ? 620 : targetNode.is_dir ? 540 : 440,
+          }}>
+            {displayName}
+          </span>
+        )}
         {targetNode.is_dir && childCount > 0 && density === "comfortable" && (
           <span style={folderCountStyle}>{childCount}</span>
         )}
@@ -340,6 +439,10 @@ export const TreeNode = memo(({
               nestedChildren={childNested}
               selectedPaths={selectedPaths}
               onMultiSelect={onMultiSelect}
+              renamingPath={renamingPath}
+              onStartInlineRename={onStartInlineRename}
+              onCancelInlineRename={onCancelInlineRename}
+              onCommitInlineRename={onCommitInlineRename}
             />
           ))}
         </div>
@@ -377,6 +480,10 @@ export const TreeNode = memo(({
               fileNesting={fileNesting}
               selectedPaths={selectedPaths}
               onMultiSelect={onMultiSelect}
+              renamingPath={renamingPath}
+              onStartInlineRename={onStartInlineRename}
+              onCancelInlineRename={onCancelInlineRename}
+              onCommitInlineRename={onCommitInlineRename}
             />
           ))}
         </div>
