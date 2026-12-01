@@ -3004,5 +3004,11 @@
   "100 列": "100 columns",
   "120 列": "120 columns",
   "80, 120 列": "80, 120 columns",
-  "列选择模式": "Column selection mode"
+  "列选择模式": "Column selection mode",
+  "全部折叠": "Collapse all",
+  "定位当前文件": "Reveal active file",
+  "已打开的编辑器（{count}）": "Open editors ({count})",
+  "关闭 {name}": "Close {name}",
+  "相对路径": "Relative path",
+  "已复制相对路径": "Copied relative path"
 }

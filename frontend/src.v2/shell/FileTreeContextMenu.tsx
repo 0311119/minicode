@@ -15,7 +15,7 @@ import type { WorkspaceTreeNode } from "../protocol/workspace";
 import { useAppStore } from "../stores";
 import { reconcileRestoredEditorTabs, restoreWorkspaceEditorDrafts } from "../stores/shared-helpers";
 import { isDesktop, desktop, revealPath } from "../desktop/runtime";
-import { workspaceRootsEqual } from "../lib/workspace-path";
+import { normalizeWorkspacePath, workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import { isTextMediaType } from "../lib/media-types";
 import { pushToast } from "../overlays/ToastContainer";
 import { copyText } from "../lib/clipboard";
@@ -61,6 +61,17 @@ export const FileContextMenu = ({
   };
   const copyPath = () => {
     void copyText(menu.path, tr("路径"), tr("已复制路径"));
+  };
+
+  const copyRelativePath = () => {
+    const normalized = normalizeWorkspacePath(menu.path);
+    const isAbsolute = normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized);
+    let relative = normalizeChangePath(menu.path);
+    if (isAbsolute && workingDirectory && workspacePathWithin(normalized, workingDirectory)) {
+      const rootNorm = normalizeWorkspacePath(workingDirectory).replace(/\/+$/, "");
+      relative = normalized.length === rootNorm.length ? "." : normalized.slice(rootNorm.length + 1);
+    }
+    void copyText(relative, tr("相对路径"), tr("已复制相对路径"));
   };
 
   const openInEditor = () => {
@@ -218,6 +229,7 @@ export const FileContextMenu = ({
     ] : []),
     ...(isDesktop() ? [{ label: tr("在文件资源管理器中显示"), action: revealInExplorer, icon: <FolderOpen size={14} /> }] : []),
     { label: tr("复制路径"), action: copyPath, icon: <Copy size={14} /> },
+    { label: tr("复制相对路径"), action: copyRelativePath, icon: <Copy size={14} /> },
     { label: tr("重命名…"), action: renameFile, icon: <Pencil size={14} /> },
     { label: tr("删除"), action: deleteFile, icon: <Trash2 size={14} />, danger: true },
   ];

@@ -1,12 +1,15 @@
 import { useI18n } from "../i18n";
 import { useEffect, useLayoutEffect, useMemo, useState, useCallback, useRef } from "react";
 import {
+  Crosshair,
   FilePlus2,
+  FoldVertical,
   FolderOpen,
   FolderPlus,
   MoreHorizontal,
   RefreshCw,
   Search,
+  X,
 } from "../lib/icons";
 import {
   listWorkspaceTree,
@@ -111,6 +114,7 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const fileTreeRevealRequests = useAppStore((s) => s.fileTreeRevealRequests);
   const consumeFileTreeRevealRequest = useAppStore((s) => s.consumeFileTreeRevealRequest);
   const activeEditorPath = useAppStore((s) => s.activeEditorPath);
+  const editorTabs = useAppStore((s) => s.editorTabs);
   const listRef = useRef<HTMLDivElement | null>(null);
   const focusedTreePathRef = useRef<string | null>(null);
   const restoredScrollKeyRef = useRef<string | null>(null);
@@ -399,11 +403,12 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
     row.focus({ preventScroll: true });
   }, [workingDirectory]);
 
-  const revealFolderRequest = useCallback(async (request: FileTreeRevealRequest): Promise<boolean> => {
-    if (!workspaceRootsEqual(request.workspaceRoot, workingDirectory)) return true;
-    const isCurrent = () => workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)
-      && useAppStore.getState().fileTreeRevealRequests.includes(request);
-    const target = normalizeRevealFolderPath(request.path);
+  const expandFolderChainAndScroll = useCallback(async (
+    rawFolderPath: string,
+    scrollTarget: string,
+    isCurrent: () => boolean,
+  ): Promise<boolean> => {
+    const target = normalizeRevealFolderPath(rawFolderPath);
     if (!target) return true;
     setQuery("");
     const chain = folderRevealChain(target);
@@ -426,10 +431,17 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
       });
     }
     window.setTimeout(() => {
-      if (workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)) scrollToTreePath(target);
+      if (workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)) scrollToTreePath(scrollTarget);
     }, 80);
     return true;
   }, [folderRevealChain, loadDirectory, normalizeRevealFolderPath, scrollToTreePath, workingDirectory]);
+
+  const revealFolderRequest = useCallback(async (request: FileTreeRevealRequest): Promise<boolean> => {
+    if (!workspaceRootsEqual(request.workspaceRoot, workingDirectory)) return true;
+    const isCurrent = () => workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)
+      && useAppStore.getState().fileTreeRevealRequests.includes(request);
+    return expandFolderChainAndScroll(request.path, request.path, isCurrent);
+  }, [expandFolderChainAndScroll, workingDirectory]);
 
   const treeReady = Boolean(tree);
 
@@ -671,6 +683,30 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const children = hasQuery ? [] : filteredChildren(tree, query);
   const visibleCount = hasQuery ? searchResults.length : countVisibleNodes(children, expandedPaths, query);
 
+  const collapseAllFolders = () => {
+    setExpandedPaths(new Set());
+    writeExpandedPaths(workingDirectory || ".", new Set());
+  };
+
+  const revealActiveFileInTree = async () => {
+    const activePath = activeEditorPath;
+    if (!activePath) return;
+    const normalized = normalizeRevealFolderPath(activePath);
+    if (!normalized) return;
+    const parent = parentTreePath(normalized, workingDirectory);
+    if (!parent || parent === ".") {
+      setQuery("");
+      scrollToTreePath(activePath);
+      return;
+    }
+    await expandFolderChainAndScroll(
+      parent,
+      activePath,
+      () => workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)
+        && useAppStore.getState().activeEditorPath === activePath,
+    );
+  };
+
   const renderToolbarMenu = () => (
     <div style={toolbarMenuWrapStyle}>
       <button type="button" title={tr("更多文件操作")} aria-label={tr("更多文件操作")}
@@ -692,6 +728,34 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
           </button>
           <button type="button" role="menuitem" className="btn-ghost" onClick={() => { setToolbarMenuOpen(false); void createFolder(); }} style={toolbarMenuItemStyle}>
             <FolderPlus size={14} /><span>{tr("新建文件夹")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="btn-ghost"
+            aria-disabled={!activeEditorPath || undefined}
+            onClick={() => {
+              if (!activeEditorPath) return;
+              setToolbarMenuOpen(false);
+              void revealActiveFileInTree();
+            }}
+            style={!activeEditorPath ? { ...toolbarMenuItemStyle, opacity: 0.45, cursor: "default" } : toolbarMenuItemStyle}
+          >
+            <Crosshair size={14} /><span>{tr("定位当前文件")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="btn-ghost"
+            aria-disabled={expandedPaths.size === 0 || undefined}
+            onClick={() => {
+              if (expandedPaths.size === 0) return;
+              setToolbarMenuOpen(false);
+              collapseAllFolders();
+            }}
+            style={expandedPaths.size === 0 ? { ...toolbarMenuItemStyle, opacity: 0.45, cursor: "default" } : toolbarMenuItemStyle}
+          >
+            <FoldVertical size={14} /><span>{tr("全部折叠")}</span>
           </button>
         </div>
       )}
@@ -721,6 +785,57 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
         </button>
         {renderToolbarMenu()}
       </div>
+      {!hasQuery && editorTabs.length > 0 && (
+        <details className="file-tree-open-editors" style={{ padding: "4px 8px", borderBottom: "1px solid var(--border-subtle)", fontSize: "var(--text-xs)" }}>
+          <summary style={{ cursor: "pointer", userSelect: "none", color: "var(--text-secondary)", fontWeight: 500 }}>
+            {tr("已打开的编辑器（{count}）", { count: editorTabs.length })}
+          </summary>
+          <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 4 }}>
+            {editorTabs.map((tab) => {
+              const isDirty = !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original;
+              const isActive = Boolean(activeEditorPath && isSameTreePath(tab.path, activeEditorPath, workingDirectory));
+              const label = tab.path.split(/[/\\]/).filter(Boolean).pop() || tab.path;
+              return (
+                <div key={tab.path} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    aria-current={isActive ? "page" : undefined}
+                    onClick={() => {
+                      useAppStore.getState().openEditorFile(tab.path, label, { exact: true });
+                      onNavigate?.();
+                    }}
+                    style={{
+                      flex: 1,
+                      minWidth: 0,
+                      justifyContent: "flex-start",
+                      textAlign: "left",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                      fontWeight: isActive ? 600 : 400,
+                      padding: "2px 4px",
+                      fontSize: "var(--text-xs)",
+                    }}
+                    title={tab.path}
+                  >
+                    {isDirty ? "● " : ""}{label}
+                  </button>
+                  <button
+                    type="button"
+                    className="mc-icon-button mc-icon-button-compact"
+                    aria-label={tr("关闭 {name}", { name: label })}
+                    title={tr("关闭 {name}", { name: label })}
+                    onClick={() => useAppStore.getState().closeEditorTab(tab.path)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </details>
+      )}
       {error && (
         <div role="alert" style={{ padding: "8px 12px", fontSize: "var(--text-xs)", color: "var(--state-danger)", overflowWrap: "anywhere" }}>
           <div>{error}</div>
