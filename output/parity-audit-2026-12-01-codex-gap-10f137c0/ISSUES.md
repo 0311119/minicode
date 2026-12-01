@@ -6,9 +6,9 @@
 - Codex 桌面端参考：`.tmp/codex-desktop-reference/readable/`
 - 编辑器参考：VS Code / Cursor 开源编辑器标准交互
 
-已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
+已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`backend/network/approval.py` 网络交互审批、`backend/conversations/compression.py` zstd 压缩、`backend/realtime/transport.py` WebRTC、`backend/agent/prompt_cache.py` `tool_delta`、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
 
-本清单共登记 **34 条已核实的真实差距**（6 条 P1、21 条 P2、7 条 P3），全部基于真实源码调用链核对：
+本清单共登记 **42 条已核实的真实差距**（6 条 P1、27 条 P2、9 条 P3），全部基于真实源码调用链核对：
 
 ## 一、Codex Core 与 App-Server 后端差距（11 条）
 
@@ -67,7 +67,7 @@
   - MiniCode 现状：`backend/app_server/service.py` 仅暴露 `plugin/list`、`plugin/install`、`plugin/uninstall`，缺少 `marketplace/add`、`marketplace/remove` 与 `marketplace/upgrade` 市场索引升级能力。
   - 验收标准：支持刷新并升级已注册的 Git/远程插件市场索引与已安装插件版本，校验版本冲突与清单完整性，并在 `AppServerService` 暴露对应 RPC。
 
-## 二、Agent Harness 核心运行时差距（5 条）
+## 二、Agent Harness 核心运行时差距（8 条）
 
 - [ ] [HARNESS-COMPACT-MODEL-FALLBACK] [P2] 上下文压缩失败时缺少自动回退当前模型的重试机制
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/compact_model_fallback.rs:10-20`（`should_retry_with_current_model`：会话切换模型后若沿用旧模型压缩失败且非取消/中断错误，自动回退当前模型重试压缩）。
@@ -89,10 +89,25 @@
   - MiniCode 现状：后端无 `command_sessions_world_state` 机制，模型无法在每轮增量世界状态中自动感知当前存活的后台命令/PTY 会话列表及状态，容易重复拉起或遗忘后台进程。
   - 验收标准：在世界状态增量快照中发布当前会话关联的存活后台命令会话（ID、命令摘要、运行状态与最近输出时间），在进程启动/退出时按 delta 更新并控制上下文 token 开销。
 
+- [ ] [HARNESS-SHELL-SNAPSHOT] [P2] 本地执行器不支持 Shell 快照（`shell_snapshot` 显式抛错，无法保留登录 Shell 环境／函数／别名）
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/shell_snapshot.rs` 与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::ShellSnapshot`，默认开启）。
+  - MiniCode 现状：`backend/workspace/executor_local.py:363-364` 直接 `raise ExecutorProtocolError("local executor shell snapshots are not supported")`，且 `_info()` 第 434 行返回 `shellSnapshotV2: False`。
+  - 验收标准：实现本地执行器 Shell 快照捕获、策略过滤与复用机制（兼容 zsh/bash），在不泄漏敏感环境变量的前提下加速命令启动并保持用户登录 Shell 环境一致。
+
+- [ ] [HARNESS-DEFERRED-EXECUTOR-WAIT-FOR-ENV] [P2] 缺少延迟执行器启动与 `wait_for_environment` 内置工具
+  - Codex 参考：`.tmp/codex-src/codex-rs/core/src/tools/handlers/wait_for_environment.rs:1-25` 与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::DeferredExecutor`）。
+  - MiniCode 现状：后端无 `deferred_executor` 与 `wait_for_environment` 工具，当远端/容器执行环境尚在启动中时无法先开始回合并让模型按需等待环境就绪。
+  - 验收标准：支持在选定执行环境处于 `starting` 状态时允许回合启动并在 `<environment_context>` 标注状态，向模型暴露 `wait_for_environment` 工具按需等待环境就绪或降级继续。
+
 - [ ] [HARNESS-SKILL-CATALOG-DELTAS] [P3] Harness 缺少会话内技能目录增量同步（`skill_catalog_deltas`）
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/mod.rs:4406`（`Feature::SkillCatalogDeltas`）。
   - MiniCode 现状：会话进行中新增或编辑技能文件后，缺少在累计上下文预算内以增量 delta 方式向模型通报技能目录变更的机制。
   - 验收标准：实现技能目录变更检测与预算受限的增量 delta 注入，使会话运行中新增/修改的技能无需重启会话即可被模型感知。
+
+- [ ] [HARNESS-RETAIN-CLIENT-DEVELOPER-MESSAGES] [P3] 上下文压缩缺少保留客户端注入 `developer` 消息的策略（`retain_client_developer_messages`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::RetainClientDeveloperMessages`）。
+  - MiniCode 现状：`backend/agent/compaction.py` 与 `backend/agent/context.py` 未实现跨压缩窗口保留客户端注入的 `developer` 消息。
+  - 验收标准：支持在上下文压缩时识别并按预算保留客户端注入的 `developer` 级指令消息，防止多轮压缩后丢失宿主应用约束。
 
 ## 三、Codex 桌面端交互差距（1 条）
 
@@ -101,7 +116,7 @@
   - MiniCode 现状：前端已有语音听写与实时语音，但助手消息操作栏无 Read Aloud 朗读按钮与播放／停止状态管理。
   - 验收标准：在助手消息操作栏提供朗读入口，支持播放、停止与切换消息时自动停止前一条朗读，清理 Markdown 标记后朗读纯文本。
 
-## 四、VS Code / Cursor 1:1 编辑器与工作台差距（17 条）
+## 四、VS Code / Cursor 1:1 编辑器与工作台差距（22 条）
 
 - [ ] [FE-EDITOR-SPLIT-GROUPS] [P1] 编辑器不支持 Split Editor（向右／向下拆分多编辑组与跨组拖放标签）
   - 参考：VS Code / Cursor 编辑器支持多 Editor Group（`Cmd+\` 向右拆分、向右/向下拆分菜单、跨组拖拽标签、各组独立激活文件与焦点边框）。
@@ -178,6 +193,26 @@
   - MiniCode 现状：`frontend/src.v2/overlays/QuickOpen.tsx:58-150` 仅将输入作为纯文件名搜索，不支持 `>` / `@` / `#` / `:` 前缀路由与 `path:line` 跳转。
   - 验收标准：在 `QuickOpen.tsx` 中支持 `>`（命令面板）、`@`（当前文件大纲符号）、`#`（项目符号）、`:line[:col]`（当前文件跳行）及 `query:line`（打开匹配文件并跳转到指定行）。
 
+- [ ] [FE-EDITOR-LSP-INLAY-HINTS-AND-SEMANTIC-TOKENS] [P2] 编辑器缺少 LSP／TS 语义高亮、Inlay Hints（参数名／推断类型内联提示）与符号高亮／类型定义跳转
+  - 参考：VS Code / Cursor 通过 Monaco 注册 `DocumentSemanticTokensProvider`、`InlayHintsProvider`、`DocumentHighlightProvider`、`TypeDefinitionProvider`、`ImplementationProvider` 提供语义级着色、行内参数/类型提示与同名符号高亮。
+  - MiniCode 现状：`frontend/src.v2/panels/editorLanguageClient.ts` 与 `monacoLanguageServices.ts` 未注册上述任何 Provider。
+  - 验收标准：接入 TS Worker 与后端 LSP 的 semantic tokens、inlay hints、document highlight 与 type/implementation definition，并在编辑器偏好设置中提供 Inlay Hints 开关。
+
+- [ ] [FE-EDITOR-STATUSBAR-PROBLEMS-BADGE] [P2] 编辑器状态栏缺少可点击的错误／警告诊断计数徽标（`⊗ E ⚠ W`）
+  - 参考：VS Code / Cursor 状态栏常驻显示当前工作区/文件的错误与警告数量，点击直接展开并聚焦底部 Problems 面板。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx` 状态栏未订阅 `workspaceProblems`，无错误/警告计数徽标与一键跳转 Problems 面板的入口。
+  - 验收标准：在编辑器状态栏展示实时错误与警告计数（区分全局/当前文件），点击直接打开并聚焦底部 `problems` 面板。
+
+- [ ] [FE-BROWSER-DEVTOOLS-TOGGLE] [P2] 内置浏览器面板缺少打开／切换开发者工具（DevTools）入口
+  - 参考：VS Code Simple Browser / Cursor 内置浏览器支持一键打开页面 DevTools 检查 DOM、Console 与 Network。
+  - MiniCode 现状：`desktop/embedded-browser-manager.js:131` 仅检测 `isDevToolsOpened()` 防止与 CDP 调试器冲突，未向用户暴露 `openDevTools` / `toggleDevTools`；`BrowserPanel.tsx` 与 `BrowserPageActions.tsx` 也无 DevTools 入口。
+  - 验收标准：在桌面端内置浏览器页头/更多菜单提供「打开开发者工具」入口，妥善处理与 CDP 自动化代理的独占冲突提示。
+
+- [ ] [FE-COMPOSER-WORKBENCH-CONTEXT-MENTIONS] [P2] 对话输入框 `@` 引用缺少 Cursor 风格的 `@git` / `@problems` / `@terminal` 工作台上下文源
+  - 参考：Cursor / VS Code Chat 在输入框输入 `@` 可直接引用 `@git`（当前改动/最近提交）、`@problems`（当前代码诊断）与 `@terminal`（终端最近输出）。
+  - MiniCode 现状：`frontend/src.v2/composer/Composer.tsx` 与 `MenuOverlay.tsx` 的 `@` 引用仅支持文件/文件夹、`skill`、`plugin`、`conversation`、`url`、`diff_comment`、`browser_annotation`，不支持 `@git`、`@problems`、`@terminal`。
+  - 验收标准：在 Composer `@` 补全菜单中新增 `@git`、`@problems` 与 `@terminal` 结构化上下文引用并支持在回合前安全截断注入。
+
 - [ ] [FE-EDITOR-BREADCRUMBS-SYMBOLS] [P3] 编辑器面包屑缺少当前光标所在的 AST 符号层级与下拉跳转
   - 参考：VS Code / Cursor 面包屑在文件名右侧追加当前光标所在符号链（如 `EditorPanel > mountTextSurface > syncSelection`），点击可展开同级符号树并跳转。
   - MiniCode 现状：`frontend/src.v2/panels/EditorBreadcrumbs.tsx:44-47` 仅展示相对文件路径段，未接入 Monaco `DocumentSymbol`。
@@ -187,3 +222,8 @@
   - 参考：VS Code / Cursor 在编辑器当前行尾提供轻量 Git Blame 注解（作者、相对时间、提交摘要）及悬浮查看完整 commit 信息。
   - MiniCode 现状：前后端均无 `git blame` 接口与编辑器内 Blame 装饰。
   - 验收标准：支持按需读取当前文件 `git blame`（缓存并随保存/分支切换失效），在当前光标行尾显示可关闭的轻量 Blame 注解与悬浮详情。
+
+- [ ] [FE-EDITOR-MULTI-ROOT-AND-MD-SPLIT-PREVIEW] [P3] 工作台缺少多根工作区（Multi-Root Workspace）与 Markdown 左右分屏实时预览
+  - 参考：VS Code / Cursor 支持单窗口添加多个项目根目录（Multi-Root Explorer）以及 Markdown 源码与渲染预览左右联动分屏（`Cmd+K V`）。
+  - MiniCode 现状：前端全局仅支持单一 `workingDirectory`（无 `workspaceFolders` 多根模型）；Markdown 仅支持单一 `LiveMarkdownEditor` 视图，无源码/预览并排同步滚动模式。
+  - 验收标准：支持 Markdown 编辑器一键切换「源码 + 预览左右联动分屏」，并支持多根工作区文件夹挂载（Explorer 多根分组与跨根搜索）。
