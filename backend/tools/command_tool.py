@@ -11,7 +11,9 @@ import asyncio
 import logging
 from copy import deepcopy
 from dataclasses import replace
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -69,6 +71,48 @@ def _command_timeout(args, context):
     # The process runners use zero for an unbounded lifetime. Source's zero
     # completion timeout instead terminates immediately after startup.
     return max(milliseconds / 1000, 0.000001)
+
+
+async def _resolve_shell_snapshot_for_command(
+    context: Any,
+    workspace: Path | None,
+    *,
+    shell: str | None = None,
+) -> Path | None:
+    """Capture or reuse a session POSIX shell snapshot when opt-in enabled."""
+    if sys.platform == "win32":
+        return None
+    turn_env = getattr(context, "turn_environment", None) if context is not None else None
+    if turn_env is not None and getattr(turn_env, "is_remote", False):
+        return None
+    from backend.config import load_config
+    from backend.tools.shell_snapshot import capture_shell_snapshot
+
+    cfg = getattr(getattr(getattr(context, "run_context", None), "model_execution", None), "config", None)
+    if cfg is None:
+        cfg = load_config(cwd=workspace)
+    if not getattr(cfg, "enable_shell_snapshot", False):
+        return None
+    if not command_login_allowed(workspace):
+        return None
+
+    shell_name = Path(shell or os.environ.get("SHELL") or "").stem.lower()
+    if shell_name not in {"bash", "zsh"}:
+        shell_name = "zsh" if sys.platform == "darwin" else "bash"
+    program = shell or f"/bin/{shell_name}"
+    if not Path(program).is_file():
+        return None
+    session_id = str(getattr(context, "command_scope_id", "") or getattr(context, "conversation_id", "") or "default")
+    snapshot_dir = Path(tempfile.gettempdir()) / "minicode_shell_snapshots"
+    existing = snapshot_dir / f"{session_id}_{shell_name}.sh"
+    if existing.is_file():
+        return existing
+    return await capture_shell_snapshot(
+        program,
+        shell_name,
+        snapshot_dir=snapshot_dir,
+        session_id=session_id,
+    )
 
 
 def _with_network_approval_context(policy, context):
@@ -614,10 +658,12 @@ class RunCommandTool(BaseTool):
             if native is not None:
                 argv = list(native.command.argv)
             else:
+                snapshot_path = await _resolve_shell_snapshot_for_command(context, workspace, shell=shell)
                 argv = command_shell_argv(
                     command, shell=shell, login=login,
                     allow_login_shell=command_login_allowed(workspace),
                     native_windows_sandbox=capability.backend == "windows-elevated-wfp",
+                    shell_snapshot_path=snapshot_path,
                 )
             background_kwargs: dict[str, Any] = {
                 # Preserve the model/user command for UI, persistence, and
@@ -804,10 +850,12 @@ class RunCommandTool(BaseTool):
             if native is not None:
                 argv = list(native.command.argv)
             else:
+                snapshot_path = await _resolve_shell_snapshot_for_command(context, workspace, shell=shell)
                 argv = command_shell_argv(
                     command, shell=shell, login=login,
                     allow_login_shell=command_login_allowed(workspace),
                     native_windows_sandbox=runner.capability(cwd=cwd).backend == "windows-elevated-wfp",
+                    shell_snapshot_path=snapshot_path,
                 )
         except ValueError as exc:
             return self._error_result(str(exc))

@@ -336,3 +336,51 @@ class CredentialMaskingHttpProxy:
                 await writer.wait_closed()
             except Exception:
                 pass
+
+
+def build_rules_from_config(
+    config: Any,
+    env: Mapping[str, str],
+) -> list[CredentialRule]:
+    """Derive credential masking rules from configured allowlists and process env."""
+    if not getattr(config, "enable_network_credential_masking", False):
+        return []
+    net_policy = getattr(config, "application_network_policy", None)
+    allowed_hosts = tuple(getattr(net_policy, "allowed_domains", ()) or ())
+    if not allowed_hosts:
+        return []
+    candidate_env_vars = (
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "NPM_TOKEN",
+    )
+    rules: list[CredentialRule] = []
+    for var_name in candidate_env_vars:
+        secret_value = str(env.get(var_name) or "")
+        if secret_value:
+            rules.append(
+                CredentialRule(
+                    env_var=var_name,
+                    secret_value=secret_value,
+                    allowed_hosts=allowed_hosts,
+                )
+            )
+    return rules
+
+
+def prepare_masked_process_env(
+    env: Mapping[str, str],
+    *,
+    broker: CredentialBroker,
+    proxy_url: str = "",
+) -> dict[str, str]:
+    """Return a child process environment with credentials replaced by dummy placeholders."""
+    masked = broker.mask_environment(env)
+    if proxy_url:
+        masked["HTTP_PROXY"] = proxy_url
+        masked["HTTPS_PROXY"] = proxy_url
+        masked["http_proxy"] = proxy_url
+        masked["https_proxy"] = proxy_url
+    return masked

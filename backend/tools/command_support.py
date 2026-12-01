@@ -354,6 +354,31 @@ def stdin_wait_ms(value: Any, *, chars: str, context: Any) -> int:
     return min(max(5000, wait_ms), maximum)
 
 
+def apply_optional_credential_masking(
+    env: dict[str, str],
+    config: Any,
+    *,
+    broker: Any = None,
+    proxy_url: str = "",
+) -> dict[str, str]:
+    """Mask configured credentials in child env when credential masking is enabled."""
+    if not getattr(config, "enable_network_credential_masking", False):
+        return env
+    from backend.network.credential_broker import (
+        CredentialBroker,
+        build_rules_from_config,
+        prepare_masked_process_env,
+    )
+
+    active_broker = broker
+    if active_broker is None:
+        rules = build_rules_from_config(config, env)
+        if not rules:
+            return env
+        active_broker = CredentialBroker(rules)
+    return prepare_masked_process_env(env, broker=active_broker, proxy_url=proxy_url)
+
+
 def current_terminal_policy(context: Any) -> SandboxPolicy:
     if context.turn_environment is not None:
         from backend.permissions.environment_command import EnvironmentCommandPolicy
