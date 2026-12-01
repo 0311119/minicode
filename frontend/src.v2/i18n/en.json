@@ -3122,5 +3122,20 @@
   "关闭拆分编辑器": "Close split editor",
   "在右侧拆分编辑器": "Split editor right",
   "在右侧拆分打开": "Open to the right",
-  "该文件类型暂不支持在拆分栏中预览": "This file type cannot be previewed in the split pane"
+  "该文件类型暂不支持在拆分栏中预览": "This file type cannot be previewed in the split pane",
+  "测试资源管理器": "Test Explorer",
+  "扫描工作区测试失败": "Failed to scan workspace tests",
+  "搜索测试文件或用例...": "Search test files or cases...",
+  "刷新测试列表": "Refresh test list",
+  "筛选测试框架": "Filter test framework",
+  "{v0} 套件 · {v1} 用例": "{v0} suites · {v1} cases",
+  "结果已截断": "Truncated",
+  "工作区测试列表": "Workspace test list",
+  "正在扫描测试...": "Scanning tests...",
+  "未检测到工作区测试": "No workspace tests found",
+  "折叠测试套件": "Collapse test suite",
+  "展开测试套件": "Expand test suite",
+  "打开测试文件 {v0}": "Open test file {v0}",
+  "运行测试文件 {v0}": "Run test file {v0}",
+  "运行测试用例 {v0}": "Run test case {v0}"
 }

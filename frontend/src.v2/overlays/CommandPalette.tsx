@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Fragment, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { Fragment, lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { useAppStore } from "../stores";
 import { sendClientCommand } from "../protocol/ws-outbox";
 import { sendChatMessage } from "../chat/sendChatMessage";
@@ -27,6 +27,10 @@ import { cancelEditorTextFocus, requestEditorTextFocus } from "../panels/editorT
 import { TaskRunnerModal } from "./TaskRunnerModal";
 import "./CommandPalette.css";
 import "./UnifiedSearchDialog.css";
+
+const LazyTestExplorerModal = lazy(() =>
+  import("./TestExplorerModal").then((module) => ({ default: module.TestExplorerModal })),
+);
 
 const EMPTY_CONVERSATIONS: never[] = [];
 
@@ -117,16 +121,31 @@ function FileContentCommandMenu({ target }: { target: WorkspaceFileSearchTarget 
 export const CommandPalette = () => {
   const target = useAppStore(state => state.workspaceSearchTarget);
   const [taskRunnerOpen, setTaskRunnerOpen] = useState(false);
+  const [testExplorerOpen, setTestExplorerOpen] = useState(false);
   if (target) return <FileContentCommandMenu target={target} />;
   return (
     <>
-      <CommandPaletteActions onOpenTaskRunner={() => queueMicrotask(() => setTaskRunnerOpen(true))} />
+      <CommandPaletteActions
+        onOpenTaskRunner={() => queueMicrotask(() => setTaskRunnerOpen(true))}
+        onOpenTestExplorer={() => queueMicrotask(() => setTestExplorerOpen(true))}
+      />
       <TaskRunnerModal open={taskRunnerOpen} onClose={() => setTaskRunnerOpen(false)} />
+      {testExplorerOpen && (
+        <Suspense fallback={null}>
+          <LazyTestExplorerModal open={testExplorerOpen} onClose={() => setTestExplorerOpen(false)} />
+        </Suspense>
+      )}
     </>
   );
 };
 
-const CommandPaletteActions = ({ onOpenTaskRunner }: { onOpenTaskRunner?: () => void }) => {
+const CommandPaletteActions = ({
+  onOpenTaskRunner,
+  onOpenTestExplorer,
+}: {
+  onOpenTaskRunner?: () => void;
+  onOpenTestExplorer?: () => void;
+}) => {
   const { t: tr } = useI18n();
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const appMode = useAppStore((s) => s.appMode);
@@ -519,6 +538,14 @@ const CommandPaletteActions = ({ onOpenTaskRunner }: { onOpenTaskRunner?: () => 
       hint: "npm / tasks.json / make",
       group: "工作区",
       run: () => onOpenTaskRunner?.(),
+    },
+    {
+      id: "workspace.test-explorer",
+      codeOnly: true,
+      label: tr("测试资源管理器"),
+      hint: "pytest / vitest",
+      group: "工作区",
+      run: () => onOpenTestExplorer?.(),
     },
     ...(globalSearchEnabled ? [{
       id: "quick.open",

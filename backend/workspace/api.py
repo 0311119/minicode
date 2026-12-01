@@ -408,6 +408,17 @@ def create_workspace_router() -> APIRouter:
         target = service if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote else _local_service(service)
         return await editor_language_http_request(http_request, target, request, binding_token=window_binding_token)
 
+    @router.get("/tests")
+    async def workspace_tests_api(
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace test discovery is unavailable.")
+        from .test_discovery import discover_workspace_tests
+
+        return await asyncio.to_thread(discover_workspace_tests, _local_service(service).workspace_root_path())
+
     @router.get("/language/servers")
     async def workspace_language_servers_api(
         workspace_root: str = Query(..., min_length=1),
