@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict
-from typing import Literal
+import re
+from typing import Any, Literal
 
 from fastapi import HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from .service import WorkspaceService
@@ -21,6 +22,17 @@ class EditorCompletionRequest(BaseModel):
     model: str = ""
     provider: str = ""
     max_tokens: int = Field(default=256, ge=32, le=4096)
+
+
+class EditorNextEditRequest(BaseModel):
+    path: str
+    content: str = Field(max_length=32000)
+    cursor_line: int = Field(default=1, ge=1)
+    cursor_column: int = Field(default=1, ge=1)
+    recent_edits: list[str] = Field(default_factory=list, max_length=6)
+    model: str = ""
+    provider: str = ""
+    max_tokens: int = Field(default=512, ge=64, le=4096)
 
 
 def editor_completion_response(
@@ -115,3 +127,149 @@ def _completion_response(request, config, file, *, identity=None):
     return StreamingResponse(
         generate(), media_type="application/json", headers={"Cache-Control": "no-store"}
     )
+
+
+_FENCE_JSON_RE = re.compile(r"^```(?:json)?\s*\n(.*?)\n```\s*$", re.DOTALL)
+
+
+def parse_next_edit_response(raw_text: str, original_content: str) -> dict[str, Any] | None:
+    """Parse and validate a cross-line Next-Edit prediction payload."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    fenced = _FENCE_JSON_RE.match(text)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or data.get("no_edit") is True:
+        return None
+
+    start_line = data.get("start_line")
+    end_line = data.get("end_line")
+    replacement = data.get("replacement")
+    reason = data.get("reason", "")
+    if isinstance(start_line, bool) or not isinstance(start_line, int):
+        return None
+    if isinstance(end_line, bool) or not isinstance(end_line, int):
+        return None
+    if not isinstance(replacement, str):
+        return None
+
+    lines = original_content.splitlines()
+    max_line = max(1, len(lines))
+    if start_line < 1 or end_line < start_line or end_line > max_line:
+        return None
+
+    original_segment = "\n".join(lines[start_line - 1 : end_line]) if lines else ""
+    if replacement == original_segment:
+        return None
+
+    return {
+        "start_line": start_line,
+        "end_line": end_line,
+        "replacement": replacement,
+        "reason": str(reason or "").strip()[:160],
+    }
+
+
+async def editor_next_edit_response(
+    service: WorkspaceService, request: EditorNextEditRequest
+):
+    from backend.config import load_config
+
+    root = service.workspace_root_path()
+    path = service.resolve_workspace_path(request.path)
+    service.ensure_editor_file_allowed(
+        root / service.normalize_workspace_relative(request.path),
+        operation="read",
+        resolved_path=path,
+    )
+    config = load_config(cwd=root)
+    return await _next_edit_response(request, config, str(path.relative_to(root)))
+
+
+async def executor_editor_next_edit_response(service, request: EditorNextEditRequest):
+    path = await service.allowed(request.path)
+    return await _next_edit_response(
+        request,
+        service.application_config,
+        service.display(path),
+        identity=service.identity(path),
+    )
+
+
+async def _next_edit_response(request: EditorNextEditRequest, config, file: str, *, identity=None):
+    from backend.llm.base import LLMMessage, LLMTurnContext, SideQueryOptions
+    from backend.llm.model_registry import create_session_llm
+
+    try:
+        adapter = create_session_llm(
+            config, request.model or None, provider_override=request.provider or None
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    numbered_lines = "\n".join(
+        f"{idx + 1}: {line}"
+        for idx, line in enumerate(request.content.splitlines()[:600])
+    )
+    system_prompt = (
+        "You predict the next code edit (edit, refactor, or line deletion) in the file, "
+        "which may be at or away from the cursor. Return ONLY strict JSON with either "
+        '{"no_edit": true} or {"start_line": int, "end_line": int, "replacement": string, "reason": string}. '
+        'To delete lines start_line..end_line, set "replacement" to "". Do not include line numbers in replacement.'
+    )
+    user_payload = json.dumps(
+        {
+            "file": file,
+            "cursor_line": request.cursor_line,
+            "cursor_column": request.cursor_column,
+            "recent_edits": request.recent_edits,
+            "numbered_content": numbered_lines,
+        },
+        ensure_ascii=False,
+    )
+
+    context = LLMTurnContext()
+    try:
+        raw_text = await adapter.side_query(
+            [
+                LLMMessage(role="system", content=system_prompt),
+                LLMMessage(role="user", content=user_payload),
+            ],
+            options=SideQueryOptions(
+                operation="editor_next_edit",
+                max_tokens=request.max_tokens,
+                disable_reasoning=True,
+                enable_prompt_cache=False,
+                preserve_whitespace=True,
+                attempt_timeout_seconds=30,
+                max_retries=0,
+            ),
+            turn_context=context,
+        )
+        prediction = parse_next_edit_response(raw_text, request.content)
+        return JSONResponse(
+            {
+                "prediction": prediction,
+                "usage": asdict(context.usage),
+                "model": request.model or config.llm.model,
+                **(identity or {}),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+    except Exception as exc:
+        if isinstance(exc, TimeoutError):
+            message = str(exc).strip() or "Next-Edit 预测请求超时（30 秒），请重试。"
+        else:
+            message = str(exc).strip() or f"{type(exc).__name__}: Next-Edit 预测失败，请重试。"
+        return JSONResponse(
+            {"error": message},
+            status_code=200,
+            headers={"Cache-Control": "no-store"},
+        )
+    finally:
+        await adapter.aclose()

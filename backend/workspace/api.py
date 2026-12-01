@@ -57,7 +57,12 @@ from .text_search import WorkspaceTextSearchRequest, search_workspace_text
 from .file_content_search import WorkspaceFileContentSearchRequest, file_search_directory, resolve_file_search_roots, stream_file_content_search
 from .file_search_ripgrep import RemoteRipgrep
 from .editor_language import EditorLanguageRequest, EditorLanguageLifecycleOperation, editor_language_request, editor_language_lifecycle
-from .editor_ai import EditorCompletionRequest, editor_completion_response
+from .editor_ai import (
+    EditorCompletionRequest,
+    EditorNextEditRequest,
+    editor_completion_response,
+    editor_next_edit_response,
+)
 from .delivery import GitDeliveryRequest, git_delivery_action, git_delivery_status
 from .git_message_generation import GitMessageRequest, generate_git_message
 from .environment_setup import EnvironmentSetupRequest, environment_setup_response, environment_setup_status
@@ -200,7 +205,7 @@ def create_workspace_router() -> APIRouter:
                     if editor_root is None and browser and not conversation.workspace_root and not conversation.worktree_path and conversation.projectless_browser_root:
                         editor_root = ExecutorPath.parse(_browser_service(session_id, conversation_id, root).workspace_root_path().as_uri())
                 application_config = session.config
-                if request.url.path == "/api/workspace/inline-completion":
+                if request.url.path in {"/api/workspace/inline-completion", "/api/workspace/next-edit"}:
                     from backend.config import load_config
                     workspace_root = session.session_lifecycle.workspace_root_for_conversation(conversation)
                     application_config = await to_thread_cancel_safe(load_config, cwd=workspace_root)
@@ -510,6 +515,17 @@ def create_workspace_router() -> APIRouter:
             from .editor_ai import executor_editor_completion_response
             return await executor_editor_completion_response(service, request)
         return editor_completion_response(service, request)
+
+    @router.post("/next-edit")
+    async def workspace_next_edit_api(
+        request: EditorNextEditRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        if isinstance(service, ExecutorEditorService):
+            from .editor_ai import executor_editor_next_edit_response
+            return await executor_editor_next_edit_response(service, request)
+        return await editor_next_edit_response(service, request)
 
     @router.get("/git/delivery")
     async def workspace_git_delivery_status(workspace_root: str = Query(..., min_length=1), service=Depends(_request_service)):

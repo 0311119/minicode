@@ -42,6 +42,7 @@ import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
 import { fetchWorkspaceGitHeadFile, toWorkspaceRelativePath, useGitGutterDecorations } from "./useGitGutterDecorations";
 import { useGitBlameDecoration } from "./useGitBlameDecoration";
 import { useTestGutterDecorations } from "./useTestGutterDecorations";
+import { useNextEditPrediction } from "./useNextEditPrediction";
 import { detectTestFrameworkForPath } from "../lib/workspace-tests";
 import { HexBinaryViewer } from "./HexBinaryViewer";
 import {
@@ -1139,6 +1140,27 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       && !activeTab.largeFile,
     ),
   });
+
+  const nextEdit = useNextEditPrediction({
+    editorRef,
+    path: activeTab?.path,
+    content: activeTab?.content,
+    readOnly: Boolean(activeTab?.readOnly),
+    workingDirectory,
+    editorEpoch,
+    enabled: Boolean(
+      activeTab
+      && !activeTab.readOnly
+      && !canRenderMarkdown
+      && !isPreviewableMediaPath(activeTab.path)
+      && isEditablePath(activeTab.path)
+      && !activeTab.loading
+      && !activeTab.error
+      && !activeTab.largeFile,
+    ),
+  });
+  const nextEditRef = useRef(nextEdit);
+  nextEditRef.current = nextEdit;
 
   useEffect(() => {
     setSaveStatus("idle");
@@ -2826,8 +2848,23 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   const tabAcceptance = registerInlinePredictionTabAcceptance(monacoRef.current!, editor, tr("接受代码预测"));
                   setPredictionReady(true);
                   const keyDownSubscription = editor.onKeyDown?.((event) => {
+                    const hasModifier = event.ctrlKey || event.metaKey || event.altKey || event.shiftKey;
+                    if (!hasModifier && nextEditRef.current.prediction) {
+                      if (event.browserEvent?.key === "Tab" || event.keyCode === monacoRef.current?.KeyCode.Tab) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        nextEditRef.current.accept();
+                        return;
+                      }
+                      if (event.browserEvent?.key === "Escape" || event.keyCode === monacoRef.current?.KeyCode.Escape) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        nextEditRef.current.dismiss();
+                        return;
+                      }
+                    }
                     if ((event.browserEvent?.key === "Escape" || event.keyCode === monacoRef.current?.KeyCode.Escape)
-                      && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+                      && !hasModifier
                       && hasPendingInlinePrediction(editor.getModel?.())) {
                       cancelInlinePrediction(editor);
                     }
@@ -2844,6 +2881,12 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   editor.addAction({ id: "minicode.predict", label: tr("代码预测"),
                     keybindings: [monacoRef.current!.KeyMod.Alt | monacoRef.current!.KeyCode.Backslash],
                     run: (target) => { triggerInlinePrediction(target); },
+                  });
+                  editor.addAction({
+                    id: "minicode.editor.nextEditPrediction",
+                    label: tr("下一步编辑预测"),
+                    keybindings: [monacoRef.current!.KeyMod.Alt | monacoRef.current!.KeyMod.Shift | monacoRef.current!.KeyCode.KeyE],
+                    run: () => { void nextEditRef.current.trigger(); },
                   });
                 }}
                 options={{
@@ -2903,6 +2946,24 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
               onUndo={agentEditReview.undo}
               onKeepAll={agentEditReview.keepAll}
             />}
+            {!activeTab.loading && nextEdit.prediction && (
+              <div className="mc-next-edit-banner" role="status" aria-live="polite">
+                <span className="mc-next-edit-badge">
+                  L{nextEdit.prediction.startLine}–L{nextEdit.prediction.endLine}
+                </span>
+                <span className="mc-next-edit-reason">
+                  {nextEdit.prediction.reason || (nextEdit.prediction.replacement === "" ? tr("删除行") : tr("跨行改写"))}
+                </span>
+                <div className="mc-next-edit-actions">
+                  <button type="button" className="mc-next-edit-btn-accept" onClick={nextEdit.accept}>
+                    {tr("接受 (Tab)")}
+                  </button>
+                  <button type="button" className="mc-next-edit-btn-dismiss" onClick={nextEdit.dismiss}>
+                    {tr("忽略 (Esc)")}
+                  </button>
+                </div>
+              </div>
+            )}
             </div>
           )
         ) : (

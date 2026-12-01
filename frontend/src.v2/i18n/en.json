@@ -3141,5 +3141,11 @@
   "已跳过": "Skipped",
   "未运行": "Not run",
   "点击运行此测试用例": "Click to run this test case",
-  "按问题语义检索相关代码片段": "Semantic search over indexed workspace code"
+  "按问题语义检索相关代码片段": "Semantic search over indexed workspace code",
+  "暂无下一步编辑预测": "No next-edit prediction available",
+  "下一步编辑预测": "Next-Edit Prediction",
+  "删除行": "Delete lines",
+  "跨行改写": "Multi-line edit",
+  "接受 (Tab)": "Accept (Tab)",
+  "忽略 (Esc)": "Dismiss (Esc)"
 }

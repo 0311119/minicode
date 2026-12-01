@@ -530,3 +530,13 @@ button.mc-editor-status-cursor:focus-visible { outline: 1px solid var(--accent-p
 .mc-test-gutter-failed::before { border-color: var(--state-danger, #ef4444); background: var(--state-danger, #ef4444); }
 .mc-test-gutter-running::before { border-color: var(--accent-primary); background: var(--accent-primary); }
 .mc-test-gutter-skipped::before { border-color: var(--text-muted); background: transparent; opacity: 0.65; }
+.mc-next-edit-replace { background: color-mix(in oklch, var(--accent-primary) 16%, transparent); }
+.mc-next-edit-delete { background: color-mix(in oklch, var(--diff-del-text, #ef4444) 16%, transparent); text-decoration: line-through; }
+.mc-next-edit-banner { position: absolute; right: 16px; bottom: 12px; z-index: 20; display: flex; align-items: center; gap: 8px; max-width: min(460px, calc(100% - 32px)); padding: 6px 10px; border: 1px solid var(--border-subtle); border-radius: 6px; background: var(--surface-raised); box-shadow: var(--shadow-strong-overlay); font-size: var(--text-xs); color: var(--text-primary); }
+.mc-next-edit-badge { font-family: var(--font-mono); color: var(--accent-primary); white-space: nowrap; }
+.mc-next-edit-reason { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.mc-next-edit-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.mc-next-edit-btn-accept,
+.mc-next-edit-btn-dismiss { padding: 2px 8px; border-radius: 4px; font-size: var(--text-xs); cursor: pointer; border: 1px solid var(--border-subtle); }
+.mc-next-edit-btn-accept { background: var(--accent-primary); color: var(--surface-base); border-color: var(--accent-primary); }
+.mc-next-edit-btn-dismiss { background: var(--surface-base); color: var(--text-secondary); }
