@@ -267,6 +267,11 @@ def _serialize_thread(
             payload["approvalPolicy"] = policy["approval_policy"]
         if policy.get("sandbox_mode"):
             payload["sandbox"] = policy["sandbox_mode"]
+    git_branch = str(getattr(summary_or_record, "git_branch", "") or "").strip()
+    if git_branch:
+        payload["gitInfo"] = {"branch": git_branch, "sha": None, "originUrl": None}
+    if isinstance(snapshot, dict) and "daybreak_enabled" in snapshot:
+        payload["daybreakEnabled"] = snapshot["daybreak_enabled"]
     if include_turns and hasattr(summary_or_record, "transcript"):
         turns, _ = _transcript_to_turns_with_entries(
             getattr(summary_or_record, "transcript", []),
@@ -1316,6 +1321,7 @@ class AppServerService:
             "config/read": self.handle_config_read,
             "config/value/write": self.handle_config_value_write,
             "config/batchWrite": self.handle_config_batch_write,
+            "configRequirements/read": self.handle_config_requirements_read,
             "thread/start": self.handle_thread_start,
             "thread/resume": self.handle_thread_resume,
             "thread/fork": self.handle_thread_fork,
@@ -1327,6 +1333,8 @@ class AppServerService:
             "thread/searchOccurrences": self.handle_thread_search_occurrences,
             "thread/backgroundTerminals/clean": self.handle_thread_background_terminals_clean,
             "thread/name/set": self.handle_thread_name_set,
+            "thread/metadata/update": self.handle_thread_metadata_update,
+            "thread/settings/update": self.handle_thread_settings_update,
             "thread/archive": self.handle_thread_archive,
             "thread/unarchive": self.handle_thread_unarchive,
             "thread/delete": self.handle_thread_delete,
@@ -1353,6 +1361,7 @@ class AppServerService:
             "mcpServer/tool/call": self.handle_mcp_tool_call,
             "fs/readFile": self.handle_fs_read_file,
             "fs/writeFile": self.handle_fs_write_file,
+            "fs/copy": self.handle_fs_copy,
             "fs/getMetadata": self.handle_fs_get_metadata,
             "fs/readDirectory": self.handle_fs_read_directory,
             "fs/createDirectory": self.handle_fs_create_directory,
@@ -3303,3 +3312,127 @@ class AppServerService:
             raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
         self._fuzzy_sessions.pop(session_id, None)
         return {}
+
+    async def handle_fs_copy(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        src = _resolve_fs_path(params.get("sourcePath"), self.default_workspace)
+        dst = _resolve_fs_path(params.get("destinationPath"), self.default_workspace)
+        src_resolved = src.resolve()
+        dst_resolved = dst.resolve()
+        if src_resolved == dst_resolved or (src.is_dir() and dst_resolved.is_relative_to(src_resolved)):
+            raise JsonRpcError(INVALID_PARAMS, "Cannot copy a path onto or inside itself")
+        if not src.exists():
+            raise _map_fs_os_error(FileNotFoundError(errno.ENOENT, "No such file or directory", str(src)))
+
+        def _copy() -> None:
+            if src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+        try:
+            await to_thread_cancel_safe(_copy)
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
+        return {}
+
+    async def handle_config_requirements_read(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        del params
+        from backend.config import get_config_requirements
+
+        payload = await to_thread_cancel_safe(lambda: get_config_requirements().to_payload())
+        return {"requirements": payload}
+
+    async def handle_thread_metadata_update(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        updated = copy.deepcopy(record)
+        git_info = params.get("gitInfo")
+        if git_info is not None:
+            if not isinstance(git_info, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "gitInfo must be an object")
+            if "branch" in git_info:
+                branch = git_info.get("branch")
+                if branch is not None and not isinstance(branch, str):
+                    raise JsonRpcError(INVALID_PARAMS, "gitInfo.branch must be a string")
+                updated.git_branch = branch.strip() if isinstance(branch, str) else ""
+
+        if "daybreakEnabled" in params:
+            daybreak = params.get("daybreakEnabled")
+            if daybreak is not None and not isinstance(daybreak, bool):
+                raise JsonRpcError(INVALID_PARAMS, "daybreakEnabled must be a boolean or null")
+            if not isinstance(updated.context_snapshot, dict):
+                updated.context_snapshot = {}
+            if daybreak is None:
+                updated.context_snapshot.pop("daybreak_enabled", None)
+            else:
+                updated.context_snapshot["daybreak_enabled"] = daybreak
+
+        saved = await to_thread_cancel_safe(self.repository.save_conversation, updated)
+        return {
+            "thread": _serialize_thread(
+                saved,
+                include_turns=False,
+                active_turn_ids=self._active_turn_ids_for(tid),
+            )
+        }
+
+    async def handle_thread_settings_update(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        try:
+            model_updates = resolve_model_override_params(params)
+            mode, approval_policy, sandbox_mode = resolve_thread_policy(params, existing_record=record)
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+        updated = copy.deepcopy(record)
+        if model_updates:
+            updated.model_selection = {**dict(updated.model_selection or {}), **model_updates}
+        if mode and str(mode).strip():
+            updated.permission_mode = str(mode).strip()
+        if not isinstance(updated.context_snapshot, dict):
+            updated.context_snapshot = {}
+        updated.context_snapshot["app_server_policy"] = {
+            "approval_policy": approval_policy,
+            "sandbox_mode": sandbox_mode,
+        }
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+            candidate_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+            if not candidate_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+            updated.execution_cwd = str(candidate_cwd)
+
+        saved = await to_thread_cancel_safe(self.repository.save_conversation, updated)
+        thread_payload = _serialize_thread(
+            saved,
+            include_turns=False,
+            active_turn_ids=self._active_turn_ids_for(tid),
+        )
+        await session.notify("thread/settings/updated", {"threadId": tid, "thread": thread_payload})
+        return {"thread": thread_payload}
