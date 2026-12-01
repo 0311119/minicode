@@ -1,14 +1,16 @@
-# MiniCode 对照 Codex 源码、Codex 桌面端与 VS Code／Cursor 编辑器的全量差距审计
+# MiniCode 对照 Codex 源码、桌面端与编辑器的候选差距清单
+
+> 2026-12-01 续审勘误：下列 78 条是历史候选，不能再视作“全量盘点完成／全部已核实”。续审发现已有 MCP 延迟启动、持续连接重试、音色枚举、配置作用域、原始配置打开及 TS providers 被遗漏，多项实验特性也被误当作默认产品要求。原 ID 和原文保留用于追溯，当前结论以 [续审 Issue 与逐项复核](../parity-audit-2026-12-01-continuation-e81e7656/ISSUES.md) 为准；不能按此旧清单重复建设已有功能。
 
 日期：2026-12-01。目录 `/Volumes/D/MiniCode`，分支 `desktop-updates`，基线 HEAD `10f137c0`。
 对照来源：
 - Codex Core 源码：`.tmp/codex-src/codex-rs`（全量 213 项 `FeatureSpec`、内置工具、Harness、App-Server、Hooks、Sandbox、Network Proxy）
 - Codex 桌面端参考：`.tmp/codex-desktop-reference/readable/`（全量 154 个 RPC 映射、页面路由与桌面交互）
-- 编辑器与工作台参考：VS Code / Cursor 1:1 开源编辑器与 IDE 工作台完整能力矩阵
+- 编辑器与工作台参考：VS Code 开源实现、已有本地 Monaco 依赖与 Cursor 行为需求；未提供 Cursor 开源实现或完整版本化截图，不能据此宣称 1:1
 
 已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重，并排除 OpenAI 第一方云端/账号体系专属项（如 `account/rateLimitResetCredit/consume`、`CliDaybreak`、`Psp` 等）。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`backend/network/approval.py` 网络交互审批、`backend/conversations/compression.py` zstd 压缩、`backend/realtime/transport.py` WebRTC、`backend/agent/prompt_cache.py` `tool_delta`、`backend/agent/checkpoint.py` 检查点恢复、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
 
-本清单已完成全量盘点，共登记 **78 条已核实的真实差距**（11 条 P1、49 条 P2、18 条 P3），全部基于真实源码调用链核对：
+本清单共登记 **78 条历史候选**（原标注 11 条 P1、49 条 P2、18 条 P3）。优先级、适用范围与是否实际缺失均须以续审逐项证据重新判定；以下原始描述不代表当前验收结论：
 
 ## 一、Codex Core 与 App-Server 后端差距（18 条）
 
