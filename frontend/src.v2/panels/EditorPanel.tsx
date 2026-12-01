@@ -45,7 +45,7 @@ import { openImagePreviewOverlay } from "../components/image-preview/image-previ
 import type { EditorTextSurface } from "./editor-text-surface";
 import type { MarkdownEditorSession } from "./LiveMarkdownEditor";
 import { EditorActions, type EditorAction } from "./EditorActions";
-import { EditorBreadcrumbs } from "./EditorBreadcrumbs";
+import { EditorBreadcrumbs, type BreadcrumbSymbol } from "./EditorBreadcrumbs";
 import { FileTree } from "../shell/FileTree";
 import { defineMiniCodeMonacoTheme, miniCodeMonacoThemeName } from "./monacoTheme";
 import { configureMiniCodeMonacoWorkers, editorModelUri, loadMiniCodeLanguageServices, registerMiniCodeEditorOpener } from "./monacoLanguageServices";
@@ -458,6 +458,30 @@ const samePendingFileRead = (left: EditorTab, right: EditorTab) => left.id === r
   && left.content === right.content && left.original === right.original && left.contentHash === right.contentHash
   && left.recoveryPending === right.recoveryPending;
 
+function findSymbolTrailAtPosition(
+  symbols: readonly import("monaco-editor").languages.DocumentSymbol[],
+  line: number,
+  column: number,
+): BreadcrumbSymbol[] {
+  for (const sym of symbols) {
+    const r = sym.range;
+    if (!r) continue;
+    const inRange = line >= r.startLineNumber && line <= r.endLineNumber
+      && (line > r.startLineNumber || column >= r.startColumn)
+      && (line < r.endLineNumber || column <= r.endColumn);
+    if (!inRange) continue;
+    const sel = sym.selectionRange ?? r;
+    const entry: BreadcrumbSymbol = {
+      name: sym.name,
+      line: sel.startLineNumber,
+      column: sel.startColumn,
+    };
+    const childTrail = sym.children?.length ? findSymbolTrailAtPosition(sym.children, line, column) : [];
+    return [entry, ...childTrail];
+  }
+  return [];
+}
+
 export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" } = {}) => {
   const { t: tr } = useI18n();
   const explorerId = useId();
@@ -583,8 +607,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   }), [navigation, workingDirectory]);
   const [symbolMode, setSymbolMode] = useState<"file" | "project" | null>(null);
   const [symbolInitialQuery, setSymbolInitialQuery] = useState("");
+  const [documentSymbolsState, setDocumentSymbolsState] = useState<import("monaco-editor").languages.DocumentSymbol[]>([]);
   const [predictionReady, setPredictionReady] = useState(false);
-  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); }, [workingDirectory, activeTabPath]);
+  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); }, [workingDirectory, activeTabPath]);
   useEffect(() => {
     const onOpenSymbols = (event: Event) => {
       const detail = (event as CustomEvent<{ mode?: "file" | "project"; query?: string }>).detail;
@@ -736,6 +761,47 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const canAskAboutSelection = Boolean(activeTab && !activeTab.loading && !activeTab.error && !activeTab.largeFile
     && !isPreviewableMediaPath(activeTab.path));
   const showEditorToolbar = canRenderMarkdown || canAskAboutSelection;
+  useEffect(() => {
+    const monacoApi = monacoRef.current;
+    const model = editorRef.current?.getModel?.() as import("monaco-editor").editor.ITextModel | null | undefined;
+    if (
+      !activeTab
+      || canRenderMarkdown
+      || isPreviewableMediaPath(activeTab.path)
+      || !isEditablePath(activeTab.path)
+      || activeTab.loading
+      || activeTab.error
+      || activeTab.largeFile
+      || !monacoApi
+      || typeof monacoApi.CancellationTokenSource !== "function"
+      || !model
+      || model.isDisposed?.()
+    ) {
+      setDocumentSymbolsState([]);
+      return;
+    }
+    let cancelled = false;
+    let cts: import("monaco-editor").CancellationTokenSource | null = null;
+    const timer = window.setTimeout(() => {
+      void import("./editorNativeServices").then(async ({ documentSymbols }) => {
+        if (cancelled || model.isDisposed?.()) return;
+        cts = new monacoApi.CancellationTokenSource();
+        const symbols = await documentSymbols(model, cts.token);
+        if (!cancelled) setDocumentSymbolsState(symbols);
+      }).catch(() => {
+        if (!cancelled) setDocumentSymbolsState([]);
+      });
+    }, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      cts?.dispose(true);
+    };
+  }, [activeTab?.path, activeTab?.content, activeTab?.loading, activeTab?.error, activeTab?.largeFile, canRenderMarkdown, editorEpoch]);
+  const breadcrumbSymbols = useMemo(
+    () => findSymbolTrailAtPosition(documentSymbolsState, cursor.line, cursor.column),
+    [documentSymbolsState, cursor.line, cursor.column],
+  );
   const activeDisplayPath = activeTab ? toWorkspaceDisplayPath(activeTab.path, workingDirectory) : "";
   const activeMonacoUri = activeTab ? editorModelUri(activeTab.path, workingDirectory) : "";
   const activeModelPath = canRenderMarkdown ? `/${activeTab?.id}` : activeMonacoUri ? decodeURIComponent(new URL(activeMonacoUri).pathname) : "";
@@ -1929,7 +1995,15 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             </div>
           )}
           <EditorBreadcrumbs path={activeTab!.path} displayPath={activeDisplayPath} workspaceRoot={workingDirectory}
-            owner={resolveEditorWorkspaceOwner(activeTab!.workspaceOwner, activeTab!.path, workingDirectory)} interactive={isCodeWorkbench} />
+            owner={resolveEditorWorkspaceOwner(activeTab!.workspaceOwner, activeTab!.path, workingDirectory)} interactive={isCodeWorkbench}
+            symbols={breadcrumbSymbols}
+            onSelectSymbol={(sym) => {
+              const ed = editorRef.current;
+              if (!ed) return;
+              ed.setPosition?.({ lineNumber: sym.line, column: sym.column });
+              ed.revealLineInCenter?.(sym.line);
+              ed.focus();
+            }} />
           {!isCodeWorkbench && editorToolbarActions}
         </div>
       )}

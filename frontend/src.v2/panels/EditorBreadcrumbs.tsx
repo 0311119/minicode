@@ -11,6 +11,7 @@ import { workspaceHasConversation, workspaceRequestOwner, type WorkspaceRequestO
 import { joinWorkspacePath, nodesFromEntries, sortNodes } from "../shell/fileTreeHelpers";
 import { usePanelVisible } from "../shell/panelVisibility";
 
+export type BreadcrumbSymbol = { name: string; line: number; column: number };
 type Breadcrumb = { name: string; path: string };
 type Picker = { anchor: HTMLButtonElement; path: string; identity: object; returnFocus: HTMLElement | null };
 type TreeRow = { node: WorkspaceTreeNode; depth: number; parent?: string };
@@ -22,12 +23,14 @@ const parentPath = (path: string) => {
 
 /** A file breadcrumb picker uses the current workspace's existing filesystem
  * and editor-open chains; it never changes the Explorer's global root. */
-export function EditorBreadcrumbs({ path, displayPath, workspaceRoot, owner, interactive = false }: {
+export function EditorBreadcrumbs({ path, displayPath, workspaceRoot, owner, interactive = false, symbols, onSelectSymbol }: {
   path: string;
   displayPath: string;
   workspaceRoot: string;
   owner?: WorkspaceRequestOwner;
   interactive?: boolean;
+  symbols?: readonly BreadcrumbSymbol[];
+  onSelectSymbol?: (symbol: BreadcrumbSymbol) => void;
 }) {
   const { t: tr } = useI18n();
   const visible = usePanelVisible();
@@ -220,6 +223,22 @@ export function EditorBreadcrumbs({ path, displayPath, workspaceRoot, owner, int
               else if (event.key === "Escape" && currentPicker) { event.preventDefault(); close(true); }
             }}>{index === breadcrumbs.length - 1 && <span className="mc-editor-breadcrumb-file-icon" style={{ color: fileGlyphColor(path) }} aria-hidden="true">{fileIcon(path, { size: 16 })}</span>}<span>{item.name}</span></button> : <span className="overflow-hidden text-ellipsis whitespace-nowrap">{item.name}</span>}
         </li>)}
+        {symbols && symbols.length > 0 && symbols.map((sym, symIndex) => (
+          <li key={`sym:${symIndex}:${sym.name}:${sym.line}`} className="inline-flex items-center min-w-0">
+            <span className="mc-editor-breadcrumb-separator shrink-0" aria-hidden="true">
+              {interactive ? <ChevronRight size={14} /> : "/"}
+            </span>
+            <button
+              type="button"
+              className="mc-editor-breadcrumb-item mc-editor-breadcrumb-symbol"
+              title={`${sym.name} (Ln ${sym.line})`}
+              tabIndex={-1}
+              onClick={() => onSelectSymbol?.(sym)}
+            >
+              <span>{sym.name}</span>
+            </button>
+          </li>
+        ))}
       </ol>
     </div></div>
     {currentPicker && createPortal(<div ref={popupRef} tabIndex={-1} className="mc-editor-breadcrumb-picker" id={popupId}
