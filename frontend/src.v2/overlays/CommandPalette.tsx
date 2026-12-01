@@ -547,6 +547,14 @@ const CommandPaletteActions = ({
       group: "工作区",
       run: () => onOpenTestExplorer?.(),
     },
+    {
+      id: "workspace.dap-debugger",
+      codeOnly: true,
+      label: tr("打开调试器 (DAP)"),
+      hint: "breakpoints / step / stack",
+      group: "工作区",
+      run: () => openBottomTab("debug"),
+    },
     ...(globalSearchEnabled ? [{
       id: "quick.open",
       label: tr("快速打开文件"),

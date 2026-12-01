@@ -33,6 +33,9 @@ const LazyProblemsWorkspace = lazy(() => import("../panels/ProblemsWorkspace").t
 const LazyOutputChannelPanel = lazy(() =>
   import("../panels/OutputChannelPanel").then((module) => ({ default: module.OutputChannelPanel })),
 );
+const LazyDapDebugPanel = lazy(() =>
+  import("../panels/DapDebugPanel").then((module) => ({ default: module.DapDebugPanel })),
+);
 
 export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
   const { t: tr } = useI18n();
@@ -277,7 +280,13 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
               </Suspense>
             </ChunkErrorBoundary>
           )}
-          {isOpen && visibleTab === "debug" && <div className="p-3"><DebugLog /></div>}
+          {isOpen && visibleTab === "debug" && (
+            <ChunkErrorBoundary>
+              <Suspense fallback={<div className="p-3"><DebugLog /></div>}>
+                <LazyDapDebugPanel />
+              </Suspense>
+            </ChunkErrorBoundary>
+          )}
       </div>
     </section>
   );

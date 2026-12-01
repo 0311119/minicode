@@ -42,8 +42,10 @@ import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
 import { fetchWorkspaceGitHeadFile, toWorkspaceRelativePath, useGitGutterDecorations } from "./useGitGutterDecorations";
 import { useGitBlameDecoration } from "./useGitBlameDecoration";
 import { useTestGutterDecorations } from "./useTestGutterDecorations";
+import { useDebugGutterDecorations } from "./useDebugGutterDecorations";
 import { useNextEditPrediction } from "./useNextEditPrediction";
 import { detectTestFrameworkForPath } from "../lib/workspace-tests";
+import { getActiveDebugSession, syncDebugBreakpoints, toggleDebugBreakpoint } from "../lib/workspace-debug";
 import { HexBinaryViewer } from "./HexBinaryViewer";
 import {
   applyInlineEditReplacement,
@@ -1161,6 +1163,39 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   });
   const nextEditRef = useRef(nextEdit);
   nextEditRef.current = nextEdit;
+
+  const isDebugEditableFile = Boolean(
+    activeTab
+    && !activeTab.readOnly
+    && !canRenderMarkdown
+    && !isPreviewableMediaPath(activeTab.path)
+    && isEditablePath(activeTab.path)
+    && !activeTab.loading
+    && !activeTab.error
+    && !activeTab.largeFile,
+  );
+
+  useDebugGutterDecorations({
+    editorRef,
+    path: activeTab?.path,
+    content: activeTab?.content,
+    readOnly: Boolean(activeTab?.readOnly),
+    workingDirectory,
+    editorEpoch,
+    enabled: isDebugEditableFile,
+  });
+  const toggleBreakpointRef = useRef<(() => void) | null>(null);
+  toggleBreakpointRef.current = () => {
+    if (!isDebugEditableFile || !activeTab?.path || !workingDirectory) return;
+    const rel = toWorkspaceRelativePath(activeTab.path, workingDirectory);
+    const line = editorRef.current?.getPosition?.()?.lineNumber;
+    if (!rel || !line) return;
+    const updated = toggleDebugBreakpoint(workingDirectory, rel, line);
+    const currentSession = getActiveDebugSession();
+    if (currentSession && (currentSession.status === "paused" || currentSession.status === "running")) {
+      void syncDebugBreakpoints(workingDirectory, currentSession.session_id, rel, updated).catch(() => {});
+    }
+  };
 
   useEffect(() => {
     setSaveStatus("idle");
@@ -2888,6 +2923,12 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                     keybindings: [monacoRef.current!.KeyMod.Alt | monacoRef.current!.KeyMod.Shift | monacoRef.current!.KeyCode.KeyE],
                     run: () => { void nextEditRef.current.trigger(); },
                   });
+                  editor.addAction({
+                    id: "minicode.debug.toggleBreakpoint",
+                    label: tr("切换断点"),
+                    keybindings: [monacoRef.current!.KeyCode.F9],
+                    run: () => { toggleBreakpointRef.current?.(); },
+                  });
                 }}
                 options={{
                   ...miniCodeCodeEditingOptions,
@@ -2919,7 +2960,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   lineDecorationsWidth: 12,
                   renderFinalNewline: "dimmed",
                   folding: true,
-                  glyphMargin: agentEditReview.total > 0 || isTestFile,
+                  glyphMargin: agentEditReview.total > 0 || isTestFile || isDebugEditableFile,
                   bracketPairColorization: { enabled: true },
                   guides: { indentation: true, bracketPairs: true },
                   smoothScrolling: !reducedMotion,
