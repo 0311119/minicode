@@ -1797,9 +1797,15 @@ class ContextBuilder:
                     + (f"Read them using {references}, or retry with a supported model." if references
                        else "Retry with a supported model to inspect the retained media.")
                 )
+                typed_size_placeholder = (
+                    "[media-size recovery] image content omitted from this request "
+                    "after a provider size rejection; original media is retained."
+                )
+                had_inline_media = bool(message.images or message.documents)
+                message = message.without_image_inputs(typed_placeholder=typed_size_placeholder)
                 message = replace(
-                    message, images=[], documents=[],
-                    content=message.content + "\n\n" + notice,
+                    message, documents=[],
+                    content=(message.content + "\n\n" + notice) if had_inline_media else message.content,
                 )
             if message.documents and not supports_pdf:
                 pdf_refs = [ref for ref in message.attachment_refs if ref.get("media_type") == "application/pdf"]
@@ -3805,12 +3811,14 @@ class ContextBuilder:
         for index, message in enumerate(self._history):
             if index in protected or message.timestamp_ms in self._withheld_media_timestamps:
                 continue
-            if not message.images and not message.documents:
+            image_count = message.image_input_count()
+            document_count = len(message.documents)
+            if not image_count and not document_count:
                 continue
             self._withheld_media_timestamps.add(message.timestamp_ms)
             stats["messages"] += 1
-            stats["images"] += len(message.images)
-            stats["documents"] += len(message.documents)
+            stats["images"] += image_count
+            stats["documents"] += document_count
         if stats["messages"]:
             self._last_actual_prompt_tokens = 0
             self._last_estimated_prompt_tokens = 0

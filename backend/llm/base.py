@@ -761,16 +761,25 @@ class LLMMessage:
     content_kind: str = ""
     content_metadata: dict[str, Any] = field(default_factory=dict)
 
+    def image_input_count(self) -> int:
+        """Count ordinary pixels and provider-native typed tool image blocks."""
+        typed_count = sum(
+            sum(1 for item in output if isinstance(item, dict) and item.get("type") == "input_image")
+            for output in (self.code_mode_output, self.mcp_output, self.history_notes_output, self.native_tool_output)
+            if isinstance(output, list)
+        )
+        return len(self.images) + typed_count
+
     def has_image_inputs(self) -> bool:
         """Recognize ordinary pixels and provider-native tool image blocks."""
-        return bool(self.images) or any(
-            isinstance(output, list) and any(
-                isinstance(item, dict) and item.get("type") == "input_image" for item in output
-            )
-            for output in (self.code_mode_output, self.mcp_output, self.history_notes_output, self.native_tool_output)
-        )
+        return self.image_input_count() > 0
 
-    def without_image_inputs(self, *, image_hints: list[str] | None = None) -> LLMMessage:
+    def without_image_inputs(
+        self,
+        *,
+        image_hints: list[str] | None = None,
+        typed_placeholder: str = "image content omitted because you do not support image input",
+    ) -> LLMMessage:
         """Project this request without changing canonical media or typed bodies."""
         if not self.has_image_inputs():
             return self
@@ -784,7 +793,7 @@ class LLMMessage:
             ):
                 # Source context/unsupported_media.rs replaces each image in order.
                 updates[name] = [
-                    {"type": "input_text", "text": "image content omitted because you do not support image input"}
+                    {"type": "input_text", "text": typed_placeholder}
                     if isinstance(item, dict) and item.get("type") == "input_image" else deepcopy(item)
                     for item in output
                 ]
