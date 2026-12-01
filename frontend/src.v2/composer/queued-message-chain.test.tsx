@@ -530,3 +530,124 @@ it("keeps queued edit draft when queue restore during cancel fails", async () =>
   expect(useAppStore.getState().draft).toBe("unsaved queued edit");
   expect(useAppStore.getState().queuedEdit?.original.id).toBe(first.id);
 });
+
+it("Q3: preserves new input typed during a failed cancel when a subsequent retry succeeds, and restores backup once consumed", async () => {
+  const disposeRecovery = installQueuedEditRecovery();
+  try {
+    useAppStore.setState({ draft: "original backup draft" });
+    await beginQueuedMessageEdit(owner, first);
+    hold = true;
+
+    // First cancel attempt: user types new draft while add is pending, then add fails.
+    const firstCancel = cancelQueuedMessageEdit();
+    await waitFor(() => expect(wire.commands.filter(c => c.type === "user_message.queue.add")).toHaveLength(1));
+    const firstAdd = wire.commands.filter(c => c.type === "user_message.queue.add")[0];
+    useAppStore.getState().setDraft("NEW_TYPED_WHILE_CANCEL_PENDING");
+    pending.length = 0;
+    acknowledge(firstAdd, { queued: false }, "error");
+    expect(await firstCancel).toBe(false);
+    expect(useAppStore.getState().draft).toBe("NEW_TYPED_WHILE_CANCEL_PENDING");
+    expect(wire.commands.filter(c => c.type === "user_message.queue.reorder")).toHaveLength(0);
+
+    // Retry cancel without typing anything further: new draft must stay protected.
+    const retryCancel = cancelQueuedMessageEdit();
+    let settled = false;
+    void retryCancel.then(() => { settled = true; });
+    while (!settled) {
+      if (pending.length) pending.shift()!();
+      else await Promise.resolve();
+    }
+    expect(await retryCancel).toBe(true);
+    const addCommands = wire.commands.filter(c => c.type === "user_message.queue.add");
+    expect(addCommands).toHaveLength(2);
+    expect(addCommands[1].client_command_id).not.toBe(addCommands[0].client_command_id);
+    expect(queue.map(message => message.queueMessageId)).toEqual([first.queueMessageId, second.queueMessageId]);
+    expect(useAppStore.getState().draft).toBe("NEW_TYPED_WHILE_CANCEL_PENDING");
+    expect(useAppStore.getState().queuedEdit?.completed).toBe(true);
+
+    // Once the new draft is genuinely consumed/cleared, the old backup returns.
+    useAppStore.setState({ draft: "", attachments: [], quotedMessage: null, selectedMentions: [], selectedSkills: [] });
+    await waitFor(() => expect(useAppStore.getState().draft).toBe("original backup draft"));
+    expect(useAppStore.getState().queuedEdit).toBeUndefined();
+  } finally {
+    disposeRecovery();
+  }
+});
+
+it("Q3 control: ordinary edit before first cancel still restores backup after failed cancel retry with no pending input", async () => {
+  useAppStore.setState({ draft: "original backup draft" });
+  await beginQueuedMessageEdit(owner, first);
+  useAppStore.getState().setDraft("ordinary edit before escape");
+  hold = true;
+
+  const firstCancel = cancelQueuedMessageEdit();
+  await waitFor(() => expect(wire.commands.filter(c => c.type === "user_message.queue.add")).toHaveLength(1));
+  const firstAdd = wire.commands.filter(c => c.type === "user_message.queue.add")[0];
+  pending.length = 0;
+  acknowledge(firstAdd, { queued: false }, "error");
+  expect(await firstCancel).toBe(false);
+
+  const retryCancel = cancelQueuedMessageEdit();
+  let settled = false;
+  void retryCancel.then(() => { settled = true; });
+  while (!settled) {
+    if (pending.length) pending.shift()!();
+    else await Promise.resolve();
+  }
+  expect(await retryCancel).toBe(true);
+  expect(useAppStore.getState().draft).toBe("original backup draft");
+  expect(useAppStore.getState().queuedEdit).toBeUndefined();
+});
+
+it("Q4: restores owner backup and diff comments after snapshotWorkbenchState A->B switch with no new input on A", async () => {
+  const other = "queue-edit-other-b";
+  const backupFile = new File(["A backup file bytes"], "backup-a.txt", { type: "text/plain" });
+  const scopeA = getDiffCommentScope(owner, root);
+  setDiffComments(scopeA, [{
+    type: "comment",
+    position: { path: "a.ts", side: "right", line: 3 },
+    content: [{ content_type: "text", text: "A backup comment" }],
+  }]);
+  useAppStore.setState({
+    draft: "A backup draft",
+    attachments: [{ id: "a-file", name: backupFile.name, type: backupFile.type, size: backupFile.size, status: "ready", localFile: backupFile }],
+    quotedMessage: { id: "a-quote", role: "assistant", content: "A backup quote" },
+    conversations: [
+      { id: owner, title: "A", updatedAt: "now", workspaceRoot: root },
+      { id: other, title: "B", updatedAt: "now", workspaceRoot: root },
+    ],
+  });
+
+  await beginQueuedMessageEdit(owner, first);
+  hold = true;
+  const cancelPromise = cancelQueuedMessageEdit();
+  await waitFor(() => expect(pending).toHaveLength(1));
+
+  // Real workbench snapshot + switch to B (which clones attachments/mentions/skills/quote arrays/objects)
+  useAppStore.getState().snapshotWorkbenchState(owner);
+  useAppStore.setState({ conversationId: other });
+  useAppStore.getState().restoreWorkbenchState(other);
+  useAppStore.getState().setDraft("B fresh draft");
+
+  let settled = false;
+  void cancelPromise.then(() => { settled = true; });
+  while (!settled) {
+    if (pending.length) pending.shift()!();
+    else await Promise.resolve();
+  }
+  expect(await cancelPromise).toBe(true);
+
+  // B's live draft is completely untouched
+  expect(useAppStore.getState().conversationId).toBe(other);
+  expect(useAppStore.getState().draft).toBe("B fresh draft");
+  expect(useAppStore.getState().queuedEdit).toBeUndefined();
+
+  // A's cached workbench state restored its full backup + diff comments + queue order
+  const cachedA = useAppStore.getState().conversationWorkbenchStates[owner];
+  expect(cachedA.draft).toBe("A backup draft");
+  expect(cachedA.queuedEdit).toBeUndefined();
+  expect(cachedA.attachments[0].localFile).toBe(backupFile);
+  expect(cachedA.quotedMessage?.content).toBe("A backup quote");
+  expect(readDiffCommentState(scopeA).comments[0]?.content[0]?.text).toBe("A backup comment");
+  expect(queue.map(message => message.queueMessageId)).toEqual([first.queueMessageId, second.queueMessageId]);
+});

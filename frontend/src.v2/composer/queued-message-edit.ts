@@ -18,19 +18,36 @@ import { restoreComposerDocument, richDocumentState } from "./rich-composer-docu
 // The captured original stays stable while uploads replace the mutable backup.
 const editUndoActions = new WeakMap<ChatMessage, ReturnType<typeof recordQueuedMessageUndo>>();
 const pendingCancelEdits = new WeakSet<ChatMessage>();
+const cancelModifiedOwners = new WeakSet<ChatMessage>();
+
+const shallowEqualRecord = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true;
+  if (!left || !right || typeof left !== "object" || typeof right !== "object") return false;
+  const leftKeys = Object.keys(left as Record<string, unknown>);
+  const rightKeys = Object.keys(right as Record<string, unknown>);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key) =>
+    Object.prototype.hasOwnProperty.call(right, key)
+    && Object.is((left as Record<string, unknown>)[key], (right as Record<string, unknown>)[key]),
+  );
+};
+
+const shallowEqualList = <T,>(left: readonly T[], right: readonly T[]): boolean => (
+  left === right || (left.length === right.length && left.every((item, index) => shallowEqualRecord(item, right[index])))
+);
 
 const hasOwnerDraftChanged = (before: ComposerDraft, after: ComposerDraft) => (
   after.draft !== before.draft
   || after.richDraft !== before.richDraft
-  || after.attachments !== before.attachments
-  || after.selectedMentions !== before.selectedMentions
-  || after.selectedSkills !== before.selectedSkills
-  || after.quotedMessage !== before.quotedMessage
+  || !shallowEqualList(before.attachments, after.attachments)
+  || !shallowEqualList(before.selectedMentions, after.selectedMentions)
+  || !shallowEqualList(before.selectedSkills, after.selectedSkills)
+  || !shallowEqualRecord(before.quotedMessage, after.quotedMessage)
   || after.goalMode !== before.goalMode
   || after.retainedInputEdit !== before.retainedInputEdit
   || after.queuedEdit?.original !== before.queuedEdit?.original
   || after.agentMode !== before.agentMode
-  || after.allowedRemoteImageDomains !== before.allowedRemoteImageDomains
+  || !shallowEqualList(before.allowedRemoteImageDomains, after.allowedRemoteImageDomains)
 );
 
 const isOwnerDraftEmpty = (draft: ComposerDraft, edit: QueuedMessageEdit) => (
@@ -204,15 +221,20 @@ export const cancelQueuedMessageEdit = async () => {
   pendingCancelEdits.add(edit.original);
   const initialDraft = ownerDraft(edit.ownerId);
   const initialComments = readDiffCommentState(commentScope(edit)).comments;
-  let ownerChanged = false;
+  let ownerChanged = cancelModifiedOwners.has(edit.original);
+  const markOwnerChanged = () => {
+    ownerChanged = true;
+    cancelModifiedOwners.add(edit.original);
+  };
   const unsubscribe = useAppStore.subscribe(() => {
-    if (hasOwnerDraftChanged(initialDraft, ownerDraft(edit.ownerId))) ownerChanged = true;
+    if (hasOwnerDraftChanged(initialDraft, ownerDraft(edit.ownerId))) markOwnerChanged();
   });
   const unsubscribeComments = subscribeDiffComments(() => {
-    if (readDiffCommentState(commentScope(edit)).comments !== initialComments) ownerChanged = true;
+    if (readDiffCommentState(commentScope(edit)).comments !== initialComments) markOwnerChanged();
   });
   try {
     await restoreQueuedMessage(edit);
+    cancelModifiedOwners.delete(edit.original);
     editUndoActions.get(edit.original)?.invalidate();
     const current = ownerDraft(edit.ownerId);
     if (current.queuedEdit?.original === edit.original) {
@@ -247,6 +269,7 @@ export const submitQueuedMessageEdit = async (options: SendChatMessageOptions): 
       ...((options.codeReview ?? edit.original.codeReview) ? { code_review: options.codeReview ?? edit.original.codeReview } : {}) },
     "user_message.queue.add", { silent: true });
     if (!commandResultSucceeded(result) || result.data?.queued !== true) throw new Error(result.message);
+    cancelModifiedOwners.delete(edit.original);
     editUndoActions.get(edit.original)?.invalidate();
     options.onAdmission?.(result);
     options.onModelAccepted?.();
