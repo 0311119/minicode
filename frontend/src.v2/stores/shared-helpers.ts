@@ -497,6 +497,7 @@ type CachedEditorWorkspace = {
 // The live cache preserves buffers during workspace switches. Dirty text and
 // disk baselines are also persisted, separately from the open-file path index.
 const editorWorkspaceBuffers = new Map<string, CachedEditorWorkspace>();
+const editorWorkspaceClosedTabs = new Map<string, string[]>();
 const editorWorkspaceBufferKey = (workspace: string | null | undefined) => windowDraftWorkspaceKey(editorWorkspaceKey(workspace));
 
 /** Dirty buffers include workspaces that are currently hidden from the editor. */
@@ -536,8 +537,16 @@ export const cacheEditorStateForWorkspace = (
   });
 };
 
+export const cacheClosedEditorTabsForWorkspace = (
+  workspace: string | null | undefined,
+  closedEditorTabs: string[],
+) => {
+  editorWorkspaceClosedTabs.set(editorWorkspaceBufferKey(workspace), [...closedEditorTabs]);
+};
+
 export const clearEditorWorkspaceBufferCacheForTests = () => {
   editorWorkspaceBuffers.clear();
+  editorWorkspaceClosedTabs.clear();
 };
 
 const legacyEditorWorkspaceIndex = (workspace?: string | null, includeBrowserLegacy = false): EditorWorkspaceIndex | undefined => {
@@ -650,11 +659,13 @@ export async function restoreWorkspaceEditorDrafts(workspace: string, initialLoc
 }
 
 export const editorStateForWorkspace = (workspace: string | null | undefined) => {
+  const closedEditorTabs = [...(editorWorkspaceClosedTabs.get(editorWorkspaceBufferKey(workspace)) ?? [])];
   const cached = editorWorkspaceBuffers.get(editorWorkspaceBufferKey(workspace));
   if (cached) {
     const editorTabs = cached.tabs.map((tab) => ({ ...tab }));
     return {
       editorTabs,
+      closedEditorTabs,
       activeTabPath: cached.activeTabPath && editorTabs.some((tab) => editorPathsEqual(tab.path, cached.activeTabPath, workspace ?? ""))
         ? cached.activeTabPath
         : editorTabs[0]?.path ?? null,
@@ -667,6 +678,7 @@ export const editorStateForWorkspace = (workspace: string | null | undefined) =>
   const location = editorWorkspaceRecoveryLocation(workspace);
   return {
     editorTabs,
+    closedEditorTabs,
     activeTabPath: editorTabs.find((tab) => location?.activeTabPath && editorPathsEqual(tab.path, location.activeTabPath, workspace ?? ""))?.path ?? editorTabs[0]?.path ?? null,
     activeEditorPath: editorTabs.find((tab) => location?.activeEditorPath && editorPathsEqual(tab.path, location.activeEditorPath, workspace ?? ""))?.path ?? null,
     editorOpenRequests: [],

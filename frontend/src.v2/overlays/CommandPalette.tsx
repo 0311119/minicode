@@ -338,6 +338,14 @@ const CommandPaletteActions = () => {
       run: () =>
         addPanel({ id: `editor-${Date.now()}`, kind: "editor", label: "Editor" }),
     },
+    {
+      id: "editor.reopenClosedTab",
+      codeOnly: true,
+      label: tr("重新打开已关闭的编辑器"),
+      hint: formatShortcut("Mod+Shift+T"),
+      group: "工作区",
+      run: () => { useAppStore.getState().reopenClosedEditorTab(); },
+    },
     ...(globalSearchEnabled ? [{
       id: "workspace.search.content",
       codeOnly: true,

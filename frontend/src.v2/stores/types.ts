@@ -2472,6 +2472,7 @@ export interface EditorSlice {
   keepEditorTab: (path: string) => void;
   moveEditorTab: (tabId: string, targetIndex: number, workspaceRoot?: string) => void;
   editorTabs: EditorTab[];
+  closedEditorTabs: string[];
   activeTabPath: string | null;
   editorExplorerOpen: boolean;
   setEditorExplorerOpen: (open: boolean) => void;
@@ -2487,6 +2488,7 @@ export interface EditorSlice {
   closeEditorTab: (path: string) => void;
   closeOtherEditorTabs: (path: string) => void;
   closeAllEditorTabs: () => void;
+  reopenClosedEditorTab: () => string | null;
   renameEditorPath: (
     path: string,
     newPath: string,

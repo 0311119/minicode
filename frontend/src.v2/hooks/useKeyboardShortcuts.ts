@@ -223,6 +223,10 @@ export const useKeyboardShortcuts = () => {
       if (match("saveFile")) { e.preventDefault(); window.dispatchEvent(new Event("editor:save")); return; }
       if (match("saveAllFiles")) { e.preventDefault(); window.dispatchEvent(new Event("editor:save-all")); return; }
       if (match("closeEditor")) { e.preventDefault(); window.dispatchEvent(new Event("editor:close-tab")); return; }
+      if (!completedAction && s.appMode === "code" && !isVisibleTerminalFocused(e.target)
+        && matchesShortcut(e, "Mod+Shift+T") && !SHORTCUT_DEFINITIONS.some(shortcut => match(shortcut.id))) {
+        if (s.reopenClosedEditorTab()) { e.preventDefault(); e.stopPropagation(); return; }
+      }
       if (match("browserAddress")) { e.preventDefault(); focusBrowserAddressBar(); return; }
       const reverseConversation = !completedAction && s.shortcutBindings.nextConversation.some(binding =>
         matchesShiftedShortcutVariant(e, binding) && shortcutBindingAllowedInContext(e, binding));

@@ -2,7 +2,7 @@ import { useI18n, type Translate } from "../i18n";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { lazy, Suspense } from "react";
 import type { EditorProps as MonacoEditorProps } from "@monaco-editor/react";
-import { ArrowLeft, ArrowRight, Braces, Circle, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, MoreHorizontal, Pin, RefreshCw, Sparkles, X } from "../lib/icons";
+import { ArrowLeft, ArrowRight, Braces, Circle, CircleAlert, CircleX, FileCode2, FileWarning, FolderTree, GitCompare, Image, LockKeyhole, MessageSquare, MoreHorizontal, Pin, RefreshCw, Sparkles, X } from "../lib/icons";
 import { fileGlyphColor, fileIcon } from "../lib/file-icons";
 import { defaultUrlTransform } from "react-markdown";
 import { useAppStore } from "../stores";
@@ -51,6 +51,7 @@ import { defineMiniCodeMonacoTheme, miniCodeMonacoThemeName } from "./monacoThem
 import { configureMiniCodeMonacoWorkers, editorModelUri, loadMiniCodeLanguageServices, registerMiniCodeEditorOpener } from "./monacoLanguageServices";
 import { renameMonacoModel } from "./monacoModelRename";
 import { useWorkspaceModelIndex } from "./useWorkspaceModelIndex";
+import { isDependencyIndexPath } from "./workspaceModelIndex";
 import { registerWorkspaceEditorSurface, retainsWorkspaceBufferEditModel } from "./applyWorkspaceBufferEdits";
 import { miniCodeCodeEditingOptions } from "./monacoEditorFeatures";
 import { codeFontFamily, THEME_FONTS_READY } from "../lib/theme-fonts";
@@ -648,6 +649,47 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const setMinimap = (change: (value: boolean) => boolean) => useAppStore.getState().setWorkbenchPreferences({ minimap: change(minimap) });
   const markdownSessions = useRef(new Map<string, MarkdownEditorSession>());
   const [editorEpoch, setEditorEpoch] = useState(0);
+  const [problemsSummary, setProblemsSummary] = useState({ errors: 0, warnings: 0, activeErrors: 0, activeWarnings: 0 });
+  useEffect(() => {
+    const monaco = monacoRef.current;
+    const compute = () => {
+      if (!monaco?.editor?.getModelMarkers || !monaco?.MarkerSeverity || !workingDirectory) {
+        setProblemsSummary((prev) => (prev.errors === 0 && prev.warnings === 0 && prev.activeErrors === 0 && prev.activeWarnings === 0
+          ? prev
+          : { errors: 0, warnings: 0, activeErrors: 0, activeWarnings: 0 }));
+        return;
+      }
+      let errors = 0;
+      let warnings = 0;
+      let activeErrors = 0;
+      let activeWarnings = 0;
+      const markers = monaco.editor.getModelMarkers({}) ?? [];
+      for (const marker of markers) {
+        if (marker.resource?.scheme !== "file" || !marker.resource?.fsPath) continue;
+        if (!workspacePathWithin(marker.resource.fsPath, workingDirectory) || isDependencyIndexPath(marker.resource.fsPath)) continue;
+        const isError = marker.severity === monaco.MarkerSeverity.Error;
+        const isWarning = marker.severity === monaco.MarkerSeverity.Warning;
+        if (!isError && !isWarning) continue;
+        if (isError) errors += 1;
+        else warnings += 1;
+        if (activeTabPath && editorPathsEqual(normalizeWorkspacePath(marker.resource.fsPath), activeTabPath, workingDirectory)) {
+          if (isError) activeErrors += 1;
+          else activeWarnings += 1;
+        }
+      }
+      setProblemsSummary((prev) => (
+        prev.errors === errors && prev.warnings === warnings
+        && prev.activeErrors === activeErrors && prev.activeWarnings === activeWarnings
+          ? prev
+          : { errors, warnings, activeErrors, activeWarnings }
+      ));
+    };
+    compute();
+    const subscription = monaco?.editor?.onDidChangeMarkers?.(() => compute());
+    return () => {
+      subscription?.dispose?.();
+    };
+  }, [workingDirectory, activeTabPath, editorEpoch]);
   const pendingRevealRef = useRef<PendingEditorTarget | null>(null);
   useEffect(() => () => {
     pendingRevealRef.current = null;
@@ -1662,7 +1704,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       if (!event.defaultPrevented && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229
         && matchesShortcut(event.nativeEvent, "Mod+K") && hasActiveSelection) {
         event.preventDefault(); event.stopPropagation(); askAboutSelection(editorRef.current!);
-      } else if ((event.ctrlKey || event.metaKey) && (event.key.toLowerCase() === "t" || (event.shiftKey && event.key.toLowerCase() === "o")) && !canRenderMarkdown) {
+      } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === "t") {
+        event.preventDefault(); event.stopPropagation(); useAppStore.getState().reopenClosedEditorTab();
+      } else if ((event.ctrlKey || event.metaKey) && (((event.key.toLowerCase() === "t") && !event.shiftKey && !event.altKey) || (event.shiftKey && event.key.toLowerCase() === "o")) && !canRenderMarkdown) {
         event.preventDefault(); event.stopPropagation(); setSymbolMode(event.key.toLowerCase() === "t" ? "project" : "file");
       } else if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyZ") {
         event.preventDefault();
@@ -2078,6 +2122,42 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
               <span className="mc-editor-status-file" data-dirty={dirty || undefined}>
                 {activeTabPath ? basename(activeTabPath) : tr("未打开文件")}{dirty ? tr(" · 已修改") : ""}
               </span>
+              {workingDirectory && (() => {
+                const problemTitle = activeTabPath && (problemsSummary.activeErrors > 0 || problemsSummary.activeWarnings > 0)
+                  ? tr("工作区：{v0} 错误 · {v1} 警告（当前文件：{v2} 错误 · {v3} 警告）· 点击打开问题面板", {
+                    v0: problemsSummary.errors,
+                    v1: problemsSummary.warnings,
+                    v2: problemsSummary.activeErrors,
+                    v3: problemsSummary.activeWarnings,
+                  })
+                  : tr("工作区：{v0} 错误 · {v1} 警告 · 点击打开问题面板", {
+                    v0: problemsSummary.errors,
+                    v1: problemsSummary.warnings,
+                  });
+                return (
+                  <button
+                    type="button"
+                    className="mc-editor-status-problems"
+                    data-has-errors={problemsSummary.errors > 0 || undefined}
+                    data-has-warnings={problemsSummary.warnings > 0 || undefined}
+                    aria-label={problemTitle}
+                    title={problemTitle}
+                    onClick={() => {
+                      setStatusOverflowOpen(false);
+                      useAppStore.getState().openBottomTab("problems");
+                    }}
+                  >
+                    <span className="mc-editor-status-problems-item" data-severity="error">
+                      <CircleX size={12} aria-hidden="true" />
+                      <span>{problemsSummary.errors}</span>
+                    </span>
+                    <span className="mc-editor-status-problems-item" data-severity="warning">
+                      <CircleAlert size={12} aria-hidden="true" />
+                      <span>{problemsSummary.warnings}</span>
+                    </span>
+                  </button>
+                );
+              })()}
               {!compactStatus && secondaryStatus}
               {saveStatus === "saved" && <span className="mc-editor-status-save" style={{ color: "var(--state-success)" }}>{tr("已保存")}</span>}
               {saveStatus === "error" && <span className="mc-editor-status-save" style={{ color: "var(--state-danger)" }}>{tr("保存失败")}</span>}

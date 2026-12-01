@@ -4,6 +4,7 @@ import {
   editorPathsEqual,
   editorPathComparisonKey,
   editorWorkspaceKey,
+  cacheClosedEditorTabsForWorkspace,
   cacheEditorStateForWorkspace,
   collapseLeftSidebarForCodeEntry,
   editorStateForWorkspace,
@@ -29,6 +30,26 @@ import { applyWorkbenchPreferences, migrateWorkbenchPreferences, persistedWorkbe
 import { translateApp } from "../i18n";
 import { dismissToast, pushToast } from "../overlays/ToastContainer";
 
+const MAX_CLOSED_EDITOR_TABS = 20;
+
+const pushClosedEditorTabs = (existing: string[], paths: string[], workspaceRoot: string): string[] => {
+  let next = [...existing];
+  for (const rawPath of paths) {
+    const normalized = normalizeEditorPath(rawPath, workspaceRoot);
+    if (!normalized) continue;
+    next = next.filter((entry) => !editorPathsEqual(entry, normalized, workspaceRoot));
+    next.push(normalized);
+  }
+  return next.length > MAX_CLOSED_EDITOR_TABS ? next.slice(next.length - MAX_CLOSED_EDITOR_TABS) : next;
+};
+
+const removeClosedEditorTab = (existing: string[], path: string, workspaceRoot: string): string[] => {
+  const normalized = normalizeEditorPath(path, workspaceRoot);
+  if (!normalized) return existing;
+  const filtered = existing.filter((entry) => !editorPathsEqual(entry, normalized, workspaceRoot));
+  return filtered.length === existing.length ? existing : filtered;
+};
+
 const panelSlotsAfterClosingLastEditor = (state: AppStore) => {
   if (state.appMode !== "code") {
     return normalizePanelSlots(state.panelSlots.filter((slot) => slot.kind !== "editor"));
@@ -50,7 +71,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
   const workbenchPreferences = migrateWorkbenchPreferences(storedPreferences);
   if ("speechVocabulary" in storedPreferences) writeLS("minicode.workbench.preferences", JSON.stringify(workbenchPreferences));
   let preferenceErrorToast: string | null = null;
-  type WorkspaceEditorState = Pick<AppStore, "editorTabs" | "activeTabPath" | "activeEditorPath" | "editorOpenRequests">;
+  type WorkspaceEditorState = Pick<AppStore, "editorTabs" | "closedEditorTabs" | "activeTabPath" | "activeEditorPath" | "editorOpenRequests">;
   const updateWorkspace = (workspaceRoot: string, update: (state: WorkspaceEditorState) => Partial<WorkspaceEditorState>) => {
     set((state) => {
       if (workspaceRootsEqual(workspaceRoot, state.workingDirectory)) return update(state);
@@ -58,6 +79,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
       const next = { ...cached, ...update(cached) };
       persistEditorTabs(next.editorTabs, workspaceRoot, next);
       cacheEditorStateForWorkspace(workspaceRoot, next.editorTabs, next.activeTabPath, next.activeEditorPath);
+      cacheClosedEditorTabsForWorkspace(workspaceRoot, next.closedEditorTabs);
       return {};
     });
   };
@@ -145,6 +167,10 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
       set((s) => {
         const normalizedPath = normalizeEditorPath(path, s.workingDirectory);
         if (!normalizedPath) return {};
+        const closedEditorTabs = removeClosedEditorTab(s.closedEditorTabs, normalizedPath, s.workingDirectory);
+        if (closedEditorTabs !== s.closedEditorTabs) {
+          cacheClosedEditorTabsForWorkspace(s.workingDirectory, closedEditorTabs);
+        }
         const existing = s.editorTabs.find((t) => editorPathsEqual(t.path, normalizedPath, s.workingDirectory));
         const selection = activate ? {
           activeTabPath: existing?.path ?? normalizedPath,
@@ -158,6 +184,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           if (retryOnError && !existing.loading && Boolean(existing.error) && !hasUnsavedEdits) {
             return {
               ...selection,
+              closedEditorTabs,
               editorTabs: s.editorTabs.map((tab) => (
                 tab === existing
                   ? {
@@ -176,6 +203,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           if (!existing.externalChanged || !isPreviewableMediaPath(normalizedPath)) {
             return {
               ...selection,
+              closedEditorTabs,
               editorTabs: s.editorTabs.map((tab) => (
                 tab === existing
                   ? {
@@ -190,6 +218,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           }
           return {
             ...selection,
+            closedEditorTabs,
             editorTabs: s.editorTabs.map((tab) => (
               editorPathsEqual(tab.path, existing.path, s.workingDirectory)
                 ? { ...tab, ...(workspaceOwner ? { workspaceOwner } : {}), externalChanged: false }
@@ -215,7 +244,7 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         };
         const next = [...s.editorTabs.filter((entry) => !tab.preview || !entry.preview || entry.pinned || entry.content !== entry.original), tab];
         persistEditorTabs(next, s.workingDirectory);
-        return { editorTabs: next, ...selection };
+        return { editorTabs: next, closedEditorTabs, ...selection };
       }),
     closeEditorTab: (path) =>
       set((s) => {
@@ -223,6 +252,8 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         const idx = s.editorTabs.findIndex((t) => editorPathsEqual(t.path, normalizedPath, s.workingDirectory));
         if (idx === -1) return {};
         const targetPath = s.editorTabs[idx].path;
+        const closedEditorTabs = pushClosedEditorTabs(s.closedEditorTabs, [targetPath], s.workingDirectory);
+        cacheClosedEditorTabsForWorkspace(s.workingDirectory, closedEditorTabs);
         const editorOpenRequests = s.editorOpenRequests.filter((request) => !editorPathsEqual(request.path, targetPath, s.workingDirectory));
         const activeEditorOpenRequestId = editorOpenRequests.some((request) => request.id === s.activeEditorOpenRequestId)
           ? s.activeEditorOpenRequestId : null;
@@ -233,11 +264,12 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           activeTabPath = [...next].sort((a, b) => (b.lastActivated ?? 0) - (a.lastActivated ?? 0))[0]?.path ?? null;
         }
         const activeEditorPath = editorPathsEqual(s.activeEditorPath, targetPath, s.workingDirectory) ? activeTabPath : s.activeEditorPath;
-        if (next.length > 0) return { editorTabs: next, activeTabPath, activeEditorPath, editorOpenRequests, activeEditorOpenRequestId };
+        if (next.length > 0) return { editorTabs: next, closedEditorTabs, activeTabPath, activeEditorPath, editorOpenRequests, activeEditorOpenRequestId };
         const panelSlots = panelSlotsAfterClosingLastEditor(s);
         persistPanelSlots(panelSlots);
         return {
           editorTabs: next,
+          closedEditorTabs,
           activeTabPath,
           activeEditorPath,
           editorOpenRequests,
@@ -250,11 +282,15 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
         const normalizedPath = normalizeEditorPath(path, s.workingDirectory);
         const selected = s.editorTabs.find((t) => editorPathsEqual(t.path, normalizedPath, s.workingDirectory));
         if (!selected) return {};
+        const closedPaths = s.editorTabs.filter((tab) => tab !== selected && !tab.pinned).map((tab) => tab.path);
+        const closedEditorTabs = pushClosedEditorTabs(s.closedEditorTabs, closedPaths, s.workingDirectory);
+        cacheClosedEditorTabsForWorkspace(s.workingDirectory, closedEditorTabs);
         const next = s.editorTabs.filter((tab) => tab === selected || tab.pinned)
           .map((tab) => tab === selected && tab.preview ? { ...tab, preview: false } : tab);
         persistEditorTabs(next, s.workingDirectory);
         return {
           editorTabs: next,
+          closedEditorTabs,
           activeTabPath: selected.path,
           editorOpenRequests: [],
           activeEditorOpenRequestId: null,
@@ -263,6 +299,9 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
       }),
     closeAllEditorTabs: () =>
       set((s) => {
+        const closedPaths = s.editorTabs.filter((tab) => !tab.pinned).map((tab) => tab.path);
+        const closedEditorTabs = pushClosedEditorTabs(s.closedEditorTabs, closedPaths, s.workingDirectory);
+        cacheClosedEditorTabsForWorkspace(s.workingDirectory, closedEditorTabs);
         const next = s.editorTabs.filter((tab) => tab.pinned);
         persistEditorTabs(next, s.workingDirectory);
         if (next.length) {
@@ -273,12 +312,13 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           const editorOpenRequests = s.editorOpenRequests.filter((request) => next.some((tab) => editorPathsEqual(tab.path, request.path, s.workingDirectory)));
           const activeEditorOpenRequestId = editorOpenRequests.some((request) => request.id === s.activeEditorOpenRequestId)
             ? s.activeEditorOpenRequestId : null;
-          return { editorTabs: next, activeTabPath, activeEditorPath, editorOpenRequests, activeEditorOpenRequestId };
+          return { editorTabs: next, closedEditorTabs, activeTabPath, activeEditorPath, editorOpenRequests, activeEditorOpenRequestId };
         }
         const panelSlots = panelSlotsAfterClosingLastEditor(s);
         persistPanelSlots(panelSlots);
         return {
           editorTabs: [],
+          closedEditorTabs,
           activeTabPath: null,
           activeEditorPath: null,
           editorOpenRequests: [],
@@ -286,6 +326,24 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
           panelSlots,
         };
       }),
+    reopenClosedEditorTab: () => {
+      const state = get();
+      if (!state.closedEditorTabs.length) return null;
+      const remaining = [...state.closedEditorTabs];
+      let target: string | null = null;
+      while (remaining.length > 0) {
+        const candidate = remaining.pop()!;
+        if (!state.editorTabs.some((tab) => editorPathsEqual(tab.path, candidate, state.workingDirectory))) {
+          target = candidate;
+          break;
+        }
+      }
+      set({ closedEditorTabs: remaining });
+      cacheClosedEditorTabsForWorkspace(state.workingDirectory, remaining);
+      if (!target) return null;
+      state.openEditorFile(target, undefined, { exact: true });
+      return target;
+    },
     renameEditorPath: (path, newPath, workspaceRoot, renamedOwner) => {
       const source = normalizeEditorPath(path, workspaceRoot);
       const destination = normalizeEditorPath(newPath, workspaceRoot);
@@ -318,9 +376,14 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
             recoveryPath: tab.recoveryPending ? tab.recoveryPath ?? tab.path : undefined,
           };
         });
+        const closedEditorTabs = state.closedEditorTabs.map(renamedPath);
+        if (workspaceRootsEqual(workspaceRoot, get().workingDirectory)) {
+          cacheClosedEditorTabsForWorkspace(workspaceRoot, closedEditorTabs);
+        }
         persistEditorTabs(editorTabs, workspaceRoot);
         return {
           editorTabs,
+          closedEditorTabs,
           activeTabPath: state.activeTabPath && renamedPath(state.activeTabPath),
           activeEditorPath: state.activeEditorPath && renamedPath(state.activeEditorPath),
           editorOpenRequests: state.editorOpenRequests.map((request) => {
