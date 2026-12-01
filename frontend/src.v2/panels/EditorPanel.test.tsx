@@ -1866,6 +1866,25 @@ describe("EditorPanel", () => {
     expect(editorMocks.editOperations).toEqual([]);
   });
 
+  it("detects Rust files and switches another language without changing the draft", async () => {
+    const content = 'fn main() { println!("hello"); }';
+    useAppStore.setState({
+      editorTabs: [{ id: "rust-file", path: "src/main.rs", content, original: "", loading: false }],
+      activeTabPath: "src/main.rs",
+    });
+    render(<EditorPanel />);
+    const editor = await screen.findByTestId("monaco-editor");
+    expect(editor.getAttribute("data-language")).toBe("rust");
+    fireEvent.click(screen.getByRole("button", { name: "文件语言，当前：自动 · Rust" }));
+    fireEvent.click(screen.getByRole("option", { name: "Go", exact: true }));
+    expect(editor.getAttribute("data-language")).toBe("go");
+    expect(useAppStore.getState().editorTabs[0]).toMatchObject({ language: "go", content, original: "" });
+    fireEvent.click(screen.getByRole("button", { name: "文件语言，当前：Go" }));
+    fireEvent.click(screen.getByRole("option", { name: "自动 · Rust" }));
+    expect(editor.getAttribute("data-language")).toBe("rust");
+    expect(editorMocks.editOperations).toEqual([]);
+  });
+
   it("offers selection chat only for nonempty code and reads the current selection when clicked", async () => {
     const code = "  const answer = 42;  ";
     useAppStore.setState({

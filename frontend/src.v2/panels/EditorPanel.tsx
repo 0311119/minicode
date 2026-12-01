@@ -58,6 +58,7 @@ import "./EditorChrome.css";
 import { EditorNavigation, editorHistoryShortcuts } from "./editorNavigation";
 import { formatEditorModel } from "./editorNativeServices";
 import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePredictionTabAcceptance, triggerInlinePrediction } from "./editorInlineCompletion";
+import { editorLanguages, guessEditorLanguage as guessLanguage, loadEditorLanguages } from "./editorLanguages";
 const LazyEditorSymbols = lazy(() => import("./EditorSymbols").then((module) => ({ default: module.EditorSymbols })));
 
 const LazyMonacoEditor = lazy(async () => {
@@ -66,15 +67,7 @@ const LazyMonacoEditor = lazy(async () => {
   const [reactMonaco] = await Promise.all([
     import("@monaco-editor/react"),
     loadMiniCodeLanguageServices(),
-    import("monaco-editor/languages/definitions/typescript/register.js"),
-    import("monaco-editor/languages/definitions/javascript/register.js"),
-    import("monaco-editor/languages/definitions/css/register.js"),
-    import("monaco-editor/languages/definitions/scss/register.js"),
-    import("monaco-editor/languages/definitions/less/register.js"),
-    import("monaco-editor/languages/definitions/html/register.js"),
-    import("monaco-editor/languages/definitions/markdown/register.js"),
-    import("monaco-editor/languages/definitions/python/register.js"),
-    import("monaco-editor/languages/definitions/yaml/register.js"),
+    loadEditorLanguages(),
   ]);
   reactMonaco.loader?.config?.({ monaco });
   return {
@@ -158,28 +151,6 @@ type PendingEditorTarget = EditorTarget & {
 };
 type SaveResult = { path: string; status: "saved" | "conflict" | "failed" | "ignored" };
 
-const guessLanguage = (path: string): string => {
-  const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  if (["ts", "tsx", "mts", "cts"].includes(ext)) return "typescript";
-  if (["js", "jsx", "mjs", "cjs"].includes(ext)) return "javascript";
-  if (ext === "py") return "python";
-  if (["cpp", "cc", "cxx", "hpp", "hh", "hxx"].includes(ext)) return "cpp";
-  if (["c", "h"].includes(ext)) return "c";
-  if (ext === "json" || ext === "jsonc") return "json";
-  if (ext === "md" || ext === "mdx") return "markdown";
-  if (["css", "scss", "less"].includes(ext)) return ext;
-  if (ext === "html" || ext === "htm") return "html";
-  if (["yml", "yaml"].includes(ext)) return "yaml";
-  if (ext === "toml") return "toml";
-  return "plaintext";
-};
-
-const editorLanguages = [
-  ["plaintext", "纯文本"], ["cpp", "C++"], ["c", "C"],
-  ["typescript", "TypeScript"], ["javascript", "JavaScript"], ["python", "Python"],
-  ["html", "HTML"], ["css", "CSS"], ["scss", "SCSS"], ["less", "Less"],
-  ["json", "JSON"], ["yaml", "YAML"],
-] as const;
 const editorLanguageName = (language: string, tr: Translate) => language === "plaintext" ? tr("纯文本") : editorLanguages.find(([id]) => id === language)?.[1] ?? language;
 
 const basename = (path: string) => path.split(/[/\\]/).filter(Boolean).pop() ?? path;
