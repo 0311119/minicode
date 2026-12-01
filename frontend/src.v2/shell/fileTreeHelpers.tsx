@@ -409,6 +409,39 @@ export const buildRenamedTreePath = (
   return `${parent && parent !== "." ? `${parent}/` : ""}${newName}`;
 };
 
+export type InlineCreateKind = "file" | "folder";
+
+export type InlineCreateValidation =
+  | { ok: true; relativePath: string }
+  | { ok: false; reason: "empty" | "invalid" };
+
+export const validateInlineTreeCreate = (rawValue: string): InlineCreateValidation => {
+  const normalized = rawValue.trim().replace(/\\/g, "/");
+  if (!normalized) return { ok: false, reason: "empty" };
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const parts = normalized.split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) {
+    return { ok: false, reason: "invalid" };
+  }
+  return { ok: true, relativePath: parts.join("/") };
+};
+
+export const resolveInlineCreateTargetPath = (
+  parentDir: string,
+  relativeName: string,
+  workingDirectory: string,
+  desktopMode: boolean,
+): string => {
+  const trimmedParent = parentDir.trim().replace(/[\\/]+$/, "");
+  const isRootParent = !trimmedParent
+    || trimmedParent === "."
+    || isSameTreePath(trimmedParent, workingDirectory, workingDirectory);
+  const combined = isRootParent ? relativeName : `${trimmedParent}/${relativeName}`;
+  return desktopMode ? joinWorkspacePath(workingDirectory, combined) : combined;
+};
+
 export const isSameTreePath = (
   left?: string | null,
   right?: string | null,

@@ -69,6 +69,9 @@ import {
   normalizeChangePath,
   parentTreePath,
   buildRenamedTreePath,
+  type InlineCreateKind,
+  validateInlineTreeCreate,
+  resolveInlineCreateTargetPath,
   countVisibleNodes,
   shouldOpenCreatedFileInEditor,
 } from "./fileTreeHelpers";
@@ -154,12 +157,26 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const [fileNesting, setFileNesting] = useState<boolean>(() => readTreeBoolPreference("minicode.files.fileNesting"));
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [inlineCreate, setInlineCreate] = useState<{ kind: InlineCreateKind; parentDir: string } | null>(null);
+  const [inlineCreateDraft, setInlineCreateDraft] = useState("");
+  const inlineCreateInputRef = useRef<HTMLInputElement | null>(null);
+  const submittingCreateRef = useRef(false);
   const selectionAnchorRef = useRef<string | null>(null);
   useEffect(() => {
     setSelectedPaths(new Set());
     setRenamingPath(null);
+    setInlineCreate(null);
     selectionAnchorRef.current = null;
   }, [workingDirectory, query]);
+  useEffect(() => {
+    if (!inlineCreate) return;
+    setInlineCreateDraft("");
+    submittingCreateRef.current = false;
+    const raf = window.requestAnimationFrame(() => {
+      inlineCreateInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [inlineCreate]);
   const clipboard = useFileTreeClipboard();
   const cutPath = clipboard && clipboard.mode === "cut" && workspaceRootsEqual(clipboard.workspaceRoot, workingDirectory)
     ? clipboard.path
@@ -670,6 +687,20 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
     if (event.target instanceof HTMLElement && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")) return;
     const current = (event.target as HTMLElement).closest<HTMLElement>('[role="treeitem"]');
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "n" && query.trim().length === 0 && workingDirectory) {
+      event.preventDefault();
+      event.stopPropagation();
+      const rowPath = current?.dataset.treePath;
+      const targetNode = rowPath ? findTreeNode(tree, rowPath) : null;
+      const parentDir = !rowPath || !targetNode
+        ? "."
+        : targetNode.is_dir
+          ? targetNode.path
+          : parentTreePath(targetNode.path, workingDirectory);
+      setRenamingPath(null);
+      setInlineCreate({ kind: event.shiftKey ? "folder" : "file", parentDir });
+      return;
+    }
     if (!current) return;
     const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"]'));
     const index = rows.indexOf(current);
@@ -888,6 +919,72 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
     } catch (err) {
       pushToast(tr("重命名失败：{v0}", { v0: err instanceof Error ? err.message : String(err) }), "error", 4000);
       return false;
+    }
+  };
+
+  const handleCommitInlineCreate = async () => {
+    if (!inlineCreate || submittingCreateRef.current) return;
+    const validation = validateInlineTreeCreate(inlineCreateDraft);
+    if (!validation.ok) {
+      if (validation.reason === "invalid") {
+        pushToast(tr("文件名不能包含路径分隔符或遍历模式。"), "warning", 3000);
+        return;
+      }
+      setInlineCreate(null);
+      return;
+    }
+    const targetRoot = workingDirectory;
+    if (!workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) {
+      pushToast(
+        inlineCreate.kind === "file"
+          ? tr("工作区已切换，新建文件已取消；请在当前工作区重新选择。")
+          : tr("工作区已切换，新建文件夹已取消；请在当前工作区重新选择。"),
+        "warning",
+      );
+      setInlineCreate(null);
+      return;
+    }
+    const createConversationId = useAppStore.getState().conversationId;
+    const createOwner = workspaceRequestOwner();
+    const targetPath = resolveInlineCreateTargetPath(inlineCreate.parentDir, validation.relativePath, targetRoot, isDesktop());
+    submittingCreateRef.current = true;
+    try {
+      if (inlineCreate.kind === "file") {
+        await writeWorkspaceFile(targetPath, "", targetRoot);
+      } else {
+        await createWorkspaceDirectory(targetPath, targetRoot);
+      }
+      setInlineCreate(null);
+      await refresh();
+      const current = useAppStore.getState();
+      const currentOwner = workspaceRequestOwner();
+      if (
+        inlineCreate.kind === "file"
+        && shouldOpenCreatedFileInEditor(targetPath)
+        && workspaceRootsEqual(targetRoot, current.workingDirectory)
+        && current.conversationId === createConversationId
+        && currentOwner?.session_id === createOwner?.session_id
+        && currentOwner?.conversation_id === createOwner?.conversation_id
+      ) {
+        const label = targetPath.split(/[/\\]/).filter(Boolean).pop() ?? targetPath;
+        current.openEditorFile(targetPath, label, {
+          exact: true,
+          preview: false,
+          ...(createOwner ? { workspaceOwner: createOwner } : {}),
+        });
+        onNavigate?.();
+      } else {
+        window.setTimeout(() => {
+          if (workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) {
+            scrollToTreePath(targetPath);
+          }
+        }, 80);
+      }
+    } catch (err) {
+      pushToast(`${tr("创建失败")}: ${err instanceof Error ? err.message : String(err)}`, "error", 4000);
+      inlineCreateInputRef.current?.focus();
+    } finally {
+      submittingCreateRef.current = false;
     }
   };
 
@@ -1159,6 +1256,58 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
           }
         }}
       >
+      {!hasQuery && inlineCreate && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "4px 10px",
+            margin: "2px 7px",
+            borderRadius: 6,
+            background: "var(--surface-soft)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          {inlineCreate.kind === "file" ? <FilePlus2 size={14} /> : <FolderPlus size={14} />}
+          <input
+            ref={inlineCreateInputRef}
+            type="text"
+            value={inlineCreateDraft}
+            data-inline-create-input="true"
+            aria-label={inlineCreate.kind === "file" ? tr("新建文件") : tr("新建文件夹")}
+            placeholder={inlineCreate.kind === "file" ? "example.ts" : "new-folder"}
+            onChange={(e) => setInlineCreateDraft(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setInlineCreate(null);
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                void handleCommitInlineCreate();
+              }
+            }}
+            onBlur={() => {
+              if (!submittingCreateRef.current) setInlineCreate(null);
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 22,
+              padding: "0 6px",
+              fontSize: "var(--text-sm)",
+              lineHeight: "20px",
+              fontFamily: "var(--font-ui)",
+              color: "var(--text-primary)",
+              background: "var(--surface-input)",
+              border: "1px solid var(--accent-primary)",
+              borderRadius: 4,
+              outline: "none",
+            }}
+          />
+        </div>
+      )}
       {hasQuery ? (
         searchLoading ? (
           <div style={fileTreeEmptyStyle}>{tr("正在搜索工作区…")}</div>
