@@ -62,6 +62,7 @@ type XtermLike = TerminalForSelectionFit & {
   };
   hasSelection?: () => boolean;
   attachCustomKeyEventHandler?: (handler: (event: KeyboardEvent) => boolean) => void;
+  unicode?: { activeVersion: string };
   loadAddon: (addon: unknown) => void;
   onData: (handler: (input: string) => void) => void;
   onTitleChange: (handler: (title: string) => void) => void;
@@ -341,7 +342,12 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const [searchMatches, setSearchMatches] = useState<TerminalBufferMatch[]>([]);
   const [searchIndex, setSearchIndex] = useState(0);
   const terminalViewsRef = useRef(new Map<string, TerminalView>());
-  const terminalModulesRef = useRef<{ Terminal: typeof import("@xterm/xterm").Terminal; FitAddon: typeof import("@xterm/addon-fit").FitAddon } | null>(null);
+  const terminalModulesRef = useRef<{
+    Terminal: typeof import("@xterm/xterm").Terminal;
+    FitAddon: typeof import("@xterm/addon-fit").FitAddon;
+    Unicode11Addon?: typeof import("@xterm/addon-unicode11").Unicode11Addon;
+    WebglAddon?: typeof import("@xterm/addon-webgl").WebglAddon;
+  } | null>(null);
   const outputBufferRef = useRef<Record<string, string>>({});
   const outputCursorRef = useRef<Record<string, number>>({});
   const refreshEpochRef = useRef(0);
@@ -440,10 +446,20 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   useEffect(() => {
     mountedRef.current = true;
     let disposed = false;
-    Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")])
-      .then(async ([{ Terminal }, { FitAddon }]) => {
+    Promise.all([
+      import("@xterm/xterm"),
+      import("@xterm/addon-fit"),
+      import("@xterm/addon-unicode11").catch(() => null),
+      import("@xterm/addon-webgl").catch(() => null),
+    ])
+      .then(async ([{ Terminal }, { FitAddon }, unicodeMod, webglMod]) => {
         if (disposed || !containerRef.current) return;
-        terminalModulesRef.current = { Terminal, FitAddon };
+        terminalModulesRef.current = {
+          Terminal,
+          FitAddon,
+          Unicode11Addon: unicodeMod?.Unicode11Addon,
+          WebglAddon: webglMod?.WebglAddon,
+        };
         await redrawActiveSession();
         if (disposed || !containerRef.current) return;
         setTerminalReady(true);
@@ -1234,7 +1250,12 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const ensureSessionView = (
     owner: string,
     sessionId: string | null,
-    modules: { Terminal: typeof import("@xterm/xterm").Terminal; FitAddon: typeof import("@xterm/addon-fit").FitAddon },
+    modules: {
+      Terminal: typeof import("@xterm/xterm").Terminal;
+      FitAddon: typeof import("@xterm/addon-fit").FitAddon;
+      Unicode11Addon?: typeof import("@xterm/addon-unicode11").Unicode11Addon;
+      WebglAddon?: typeof import("@xterm/addon-webgl").WebglAddon;
+    },
     state: ReturnType<typeof useAppStore.getState>,
     isPrimary: boolean,
   ): TerminalView => {
@@ -1264,7 +1285,31 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       }) as unknown as XtermWithOptions;
       const fit = new modules.FitAddon() as FitAddonLike;
       term.loadAddon(fit);
+      if (modules.Unicode11Addon) {
+        try {
+          const unicode11 = new modules.Unicode11Addon();
+          term.loadAddon(unicode11);
+          if (term.unicode) term.unicode.activeVersion = "11";
+        } catch {
+          // Safe fallback to default unicode width tables.
+        }
+      }
       term.open(host);
+      if (modules.WebglAddon && typeof WebGL2RenderingContext !== "undefined") {
+        try {
+          const webgl = new modules.WebglAddon();
+          webgl.onContextLoss?.(() => {
+            try {
+              webgl.dispose();
+            } catch {
+              // Ignore teardown races on context loss.
+            }
+          });
+          term.loadAddon(webgl);
+        } catch {
+          // Safe fallback to default DOM/canvas renderer.
+        }
+      }
       const writeInput = (input: string) => {
         if (!isCurrentConversation(owner)) return;
         if (sessionId) writeToSession(sessionId, input);
