@@ -4329,6 +4329,9 @@ class AgentRuntime:
                         )
                 finally:
                     os.close(descriptor)
+            from backend.agent.otlp_exporter import schedule_otlp_metrics_export
+
+            schedule_otlp_metrics_export(metrics)
         except Exception as exc:
             # Metrics are observational and must not alter run authority, but
             # a failed append is still runtime evidence. Keep a bounded
