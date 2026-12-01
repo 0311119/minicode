@@ -157,6 +157,30 @@ interface UseGitGutterDecorationsArgs {
   enabled: boolean;
 }
 
+export async function fetchWorkspaceGitHeadFile(
+  relativePath: string,
+  workingDirectory: string,
+  owner?: WorkspaceRequestOwner,
+  signal?: AbortSignal,
+): Promise<string | null> {
+  if (typeof fetch !== "function") return null;
+  const url = new URL("/api/workspace/git/file", apiBase());
+  url.searchParams.set("file", relativePath);
+  url.searchParams.set("source", "uncommitted");
+  url.searchParams.set("side", "old");
+  url.searchParams.set("format", "raw");
+  url.searchParams.set("workspace_root", workingDirectory);
+  appendWorkspaceOwner(url, owner);
+
+  const response = await fetchWithTimeout(
+    url,
+    { signal, headers: authHeaders() },
+    { timeoutMs: isDesktop() ? 8000 : 12000 },
+  );
+  if (!response.ok) return null;
+  return response.text();
+}
+
 export function useGitGutterDecorations({
   editorRef,
   path,
@@ -178,23 +202,7 @@ export function useGitGutterDecorations({
       return;
     }
     const controller = new AbortController();
-    const url = new URL("/api/workspace/git/file", apiBase());
-    url.searchParams.set("file", relativePath);
-    url.searchParams.set("source", "uncommitted");
-    url.searchParams.set("side", "old");
-    url.searchParams.set("format", "raw");
-    url.searchParams.set("workspace_root", workingDirectory);
-    appendWorkspaceOwner(url, owner);
-
-    void fetchWithTimeout(
-      url,
-      { signal: controller.signal, headers: authHeaders() },
-      { timeoutMs: isDesktop() ? 8000 : 12000 },
-    )
-      .then(async (response) => {
-        if (!response.ok) return null;
-        return response.text();
-      })
+    void fetchWorkspaceGitHeadFile(relativePath, workingDirectory, owner, controller.signal)
       .then((text) => {
         if (controller.signal.aborted) return;
         setHeadBaseline(text === null ? null : { path, root: workingDirectory, text });

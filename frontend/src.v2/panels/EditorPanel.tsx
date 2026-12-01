@@ -39,7 +39,7 @@ import {
   markdownHeadingSlug,
 } from "../lib/markdown";
 import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
-import { useGitGutterDecorations } from "./useGitGutterDecorations";
+import { fetchWorkspaceGitHeadFile, toWorkspaceRelativePath, useGitGutterDecorations } from "./useGitGutterDecorations";
 import { useGitBlameDecoration } from "./useGitBlameDecoration";
 import { HexBinaryViewer } from "./HexBinaryViewer";
 import {
@@ -617,7 +617,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const [symbolMode, setSymbolMode] = useState<"file" | "project" | null>(null);
   const [symbolInitialQuery, setSymbolInitialQuery] = useState("");
   const [documentSymbolsState, setDocumentSymbolsState] = useState<import("monaco-editor").languages.DocumentSymbol[]>([]);
-  const [compareView, setCompareView] = useState<{ path: string; title: string; original: string; modified: string } | null>(null);
+  const [compareView, setCompareView] = useState<{ path: string; title: string; original: string; modified: string; editable?: boolean } | null>(null);
   const [predictionReady, setPredictionReady] = useState(false);
   useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); }, [workingDirectory, activeTabPath]);
   useEffect(() => {
@@ -1929,6 +1929,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
           title: tr("对比已保存内容"),
           original: activeTab.original,
           modified: activeTab.content,
+          editable: !activeTab.readOnly,
         });
       }}
       onCompareClipboard={() => {
@@ -1936,18 +1937,57 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         const targetPath = activeTab.path;
         const targetContent = activeTab.content;
         const targetRoot = workingDirectory;
+        const targetReadOnly = Boolean(activeTab.readOnly);
         void navigator.clipboard.readText().then((text) => {
           const current = useAppStore.getState();
           if (!workspaceRootsEqual(current.workingDirectory, targetRoot)) return;
+          const latestTab = current.editorTabs.find((tab) => editorPathsEqual(tab.path, targetPath, targetRoot));
           setCompareView({
             path: targetPath,
             title: tr("对比剪贴板"),
             original: text,
-            modified: current.editorTabs.find((tab) => editorPathsEqual(tab.path, targetPath, targetRoot))?.content ?? targetContent,
+            modified: latestTab?.content ?? targetContent,
+            editable: !targetReadOnly && !(latestTab?.readOnly),
           });
         }).catch(() => {
           pushToast(tr("无法读取剪贴板内容"), "error", 3000);
         });
+      }}
+      onCompareGitHead={() => {
+        if (!activeTab || !workingDirectory) {
+          pushToast(tr("无法读取 Git HEAD 基线"), "error", 3000);
+          return;
+        }
+        const relativePath = toWorkspaceRelativePath(activeTab.path, workingDirectory);
+        if (!relativePath) {
+          pushToast(tr("无法读取 Git HEAD 基线"), "error", 3000);
+          return;
+        }
+        const targetPath = activeTab.path;
+        const targetContent = activeTab.content;
+        const targetRoot = workingDirectory;
+        const targetReadOnly = Boolean(activeTab.readOnly);
+        const owner = resolveEditorWorkspaceOwner(activeTab.workspaceOwner, targetPath, targetRoot);
+        void fetchWorkspaceGitHeadFile(relativePath, targetRoot, owner)
+          .then((headText) => {
+            if (headText === null) {
+              pushToast(tr("无法读取 Git HEAD 基线"), "error", 3000);
+              return;
+            }
+            const current = useAppStore.getState();
+            if (!workspaceRootsEqual(current.workingDirectory, targetRoot)) return;
+            const latestTab = current.editorTabs.find((tab) => editorPathsEqual(tab.path, targetPath, targetRoot));
+            setCompareView({
+              path: targetPath,
+              title: tr("对比 Git HEAD"),
+              original: headText,
+              modified: latestTab?.content ?? targetContent,
+              editable: !targetReadOnly && !(latestTab?.readOnly),
+            });
+          })
+          .catch(() => {
+            pushToast(tr("无法读取 Git HEAD 基线"), "error", 3000);
+          });
       }}
       readOnly={Boolean(activeTab?.readOnly)}
       compact={isCodeWorkbench || compactToolbar}
@@ -2191,6 +2231,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   language={language}
                   headerLabel={compareView.title}
                   height="100%"
+                  readOnly={!compareView.editable}
+                  onChangeModified={compareView.editable ? (nextValue) => updateTabContent(activeTab.path, nextValue) : undefined}
                 />
               </Suspense>
             </div>

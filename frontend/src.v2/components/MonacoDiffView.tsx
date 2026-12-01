@@ -127,6 +127,10 @@ interface MonacoDiffViewProps {
   modifiedContent?: string;
   /** Optional label overriding the default header status text. */
   headerLabel?: string;
+  /** Whether the modified pane is read-only (defaults to true). */
+  readOnly?: boolean;
+  /** Called whenever the modified pane content changes while editable. */
+  onChangeModified?: (value: string) => void;
 }
 
 export function MonacoDiffView({
@@ -137,10 +141,24 @@ export function MonacoDiffView({
   originalContent,
   modifiedContent,
   headerLabel,
+  readOnly = true,
+  onChangeModified,
 }: MonacoDiffViewProps) {
   const { t: tr } = useI18n();
   const monacoRef = useRef<typeof Monaco | null>(null);
   const diffEditorRef = useRef<Monaco.editor.IStandaloneDiffEditor | null>(null);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const onChangeModifiedRef = useRef(onChangeModified);
+  onChangeModifiedRef.current = onChangeModified;
+  const contentListenerRef = useRef<{ dispose: () => void } | null>(null);
+  useEffect(() => () => {
+    contentListenerRef.current?.dispose();
+    contentListenerRef.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    diffEditorRef.current?.updateOptions({ readOnly });
+  }, [readOnly]);
   const instanceId = useId();
   const theme = useAppStore((state) => state.resolvedTheme);
   const appearanceColors = useAppStore((state) => state.appearanceColors);
@@ -254,7 +272,7 @@ export function MonacoDiffView({
           modifiedModelPath={`${viewPath}/modified${scriptExtension}`}
           theme={miniCodeMonacoThemeName(theme)}
           options={{
-            readOnly: true,
+            readOnly,
             renderSideBySide: true,
             minimap: { enabled: false },
             scrollBeyondLastLine: false,
@@ -272,7 +290,16 @@ export function MonacoDiffView({
             monacoRef.current = monaco;
             defineMiniCodeMonacoTheme(monaco, useAppStore.getState().resolvedTheme);
           }}
-          onMount={(editor: Monaco.editor.IStandaloneDiffEditor) => { onOwnedMount(editor); diffEditorRef.current = editor; applySourceLineNumbers(editor); }}
+          onMount={(editor: Monaco.editor.IStandaloneDiffEditor) => {
+            onOwnedMount(editor);
+            diffEditorRef.current = editor;
+            applySourceLineNumbers(editor);
+            contentListenerRef.current?.dispose();
+            contentListenerRef.current = editor.getModifiedEditor().onDidChangeModelContent(() => {
+              if (readOnlyRef.current) return;
+              onChangeModifiedRef.current?.(editor.getModifiedEditor().getValue());
+            });
+          }}
         />
       </Suspense></div>
     </div>

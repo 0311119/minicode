@@ -3045,5 +3045,8 @@
   "正在扫描任务...": "正在扫描任务...",
   "未检测到工作区任务": "未检测到工作区任务",
   "分栏预览": "分栏预览",
-  "Markdown 实时预览": "Markdown 实时预览"
+  "Markdown 实时预览": "Markdown 实时预览",
+  "与 Git HEAD 对比": "与 Git HEAD 对比",
+  "对比 Git HEAD": "对比 Git HEAD",
+  "无法读取 Git HEAD 基线": "无法读取 Git HEAD 基线"
 }

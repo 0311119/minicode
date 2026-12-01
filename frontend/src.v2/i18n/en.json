@@ -3045,5 +3045,8 @@
   "正在扫描任务...": "Scanning tasks...",
   "未检测到工作区任务": "No workspace tasks found",
   "分栏预览": "Split preview",
-  "Markdown 实时预览": "Markdown live preview"
+  "Markdown 实时预览": "Markdown live preview",
+  "与 Git HEAD 对比": "Compare with Git HEAD",
+  "对比 Git HEAD": "Compare with Git HEAD",
+  "无法读取 Git HEAD 基线": "Unable to read Git HEAD baseline"
 }
