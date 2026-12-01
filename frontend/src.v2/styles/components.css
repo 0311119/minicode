@@ -1555,3 +1555,24 @@ html[data-reduced-motion="true"] .mc-loading-indicator {
   font-size: var(--text-base);
   line-height: 1.7;
 }
+
+.mc-merge-current-header {
+  background: rgba(34, 197, 94, 0.22);
+}
+
+.mc-merge-current-body {
+  background: rgba(34, 197, 94, 0.1);
+}
+
+.mc-merge-incoming-header {
+  background: rgba(59, 130, 246, 0.22);
+}
+
+.mc-merge-incoming-body {
+  background: rgba(59, 130, 246, 0.1);
+}
+
+.mc-merge-separator {
+  background: rgba(148, 163, 184, 0.16);
+}
+

@@ -49,6 +49,14 @@ import {
   type InlineEditRange,
 } from "./EditorInlineEditBar";
 import {
+  applyConflictResolution,
+  mergeConflictMonacoEdit,
+  parseMergeConflicts,
+  resolveAllMergeConflicts,
+  type MergeConflictBlock,
+  type MergeConflictChoice,
+} from "./editorMergeConflict";
+import {
   invalidateWorkspaceEditorConfigCache,
   resolveEditorConfigForFile,
 } from "./workspaceEditorConfig";
@@ -633,7 +641,10 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     range: InlineEditRange;
   } | null>(null);
   const [predictionReady, setPredictionReady] = useState(false);
-  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); setInlineEditSession(null); }, [workingDirectory, activeTabPath]);
+  const [conflictIndex, setConflictIndex] = useState(0);
+  const mergeConflictDecorationsRef = useRef<{ clear: () => void } | null>(null);
+  const resolveConflictBlockRef = useRef<(block: MergeConflictBlock, choice: MergeConflictChoice) => void>(() => {});
+  useEffect(() => { setSymbolMode(null); setSymbolInitialQuery(""); setDocumentSymbolsState([]); setCompareView(null); setInlineEditSession(null); setConflictIndex(0); }, [workingDirectory, activeTabPath]);
   useEffect(() => {
     const onOpenSymbols = (event: Event) => {
       const detail = (event as CustomEvent<{ mode?: "file" | "project"; query?: string }>).detail;
@@ -1072,6 +1083,184 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   useEffect(() => {
     setSaveStatus("idle");
   }, [activeTabPath, workingDirectory]);
+
+  const mergeConflicts = useMemo<MergeConflictBlock[]>(() => {
+    if (
+      !activeTab
+      || activeTab.loading
+      || activeTab.error
+      || activeTab.largeFile
+      || canRenderMarkdown
+      || !isEditablePath(activeTab.path)
+      || !activeTab.content.includes("<<<<<<<")
+    ) {
+      return [];
+    }
+    return parseMergeConflicts(activeTab.content);
+  }, [activeTab?.path, activeTab?.content, activeTab?.loading, activeTab?.error, activeTab?.largeFile, canRenderMarkdown]);
+
+  const activeConflictIndex = mergeConflicts.length > 0
+    ? Math.min(conflictIndex, mergeConflicts.length - 1)
+    : 0;
+  const activeConflict = mergeConflicts[activeConflictIndex] ?? null;
+
+  const resolveConflictBlock = (block: MergeConflictBlock, choice: MergeConflictChoice) => {
+    if (!activeTab || activeTab.readOnly) return;
+    const editor = editorRef.current as unknown as {
+      getModel?: () => { getValue?: () => string } | null;
+      executeEdits?: (source: string, edits: Array<{ range: InlineEditRange; text: string; forceMoveMarkers?: boolean }>) => boolean;
+      focus?: () => void;
+    } | null;
+    const currentText = editor?.getModel?.()?.getValue?.() ?? activeTab.content;
+    const edit = mergeConflictMonacoEdit(currentText, block, choice);
+    const applied = Boolean(editor?.executeEdits?.("minicode-merge-conflict", [
+      { range: edit.range, text: edit.text, forceMoveMarkers: true },
+    ]));
+    if (!applied) {
+      updateTabContent(activeTab.path, applyConflictResolution(currentText, block, choice));
+    }
+    editor?.focus?.();
+  };
+  resolveConflictBlockRef.current = resolveConflictBlock;
+
+  const resolveAllConflicts = (choice: MergeConflictChoice) => {
+    if (!activeTab || activeTab.readOnly || mergeConflicts.length === 0) return;
+    const editor = editorRef.current as unknown as {
+      getModel?: () => { getValue?: () => string } | null;
+      executeEdits?: (source: string, edits: Array<{ range: InlineEditRange; text: string; forceMoveMarkers?: boolean }>) => boolean;
+      focus?: () => void;
+    } | null;
+    const currentText = editor?.getModel?.()?.getValue?.() ?? activeTab.content;
+    const nextText = resolveAllMergeConflicts(currentText, choice);
+    const lines = currentText.split("\n");
+    const lastLine = lines[lines.length - 1] ?? "";
+    const lastLen = lastLine.endsWith("\r") ? lastLine.length - 1 : lastLine.length;
+    const fullRange: InlineEditRange = {
+      startLineNumber: 1,
+      startColumn: 1,
+      endLineNumber: Math.max(1, lines.length),
+      endColumn: lastLen + 1,
+    };
+    const applied = Boolean(editor?.executeEdits?.("minicode-merge-conflict-all", [
+      { range: fullRange, text: nextText, forceMoveMarkers: true },
+    ]));
+    if (!applied) {
+      updateTabContent(activeTab.path, nextText);
+    }
+    editor?.focus?.();
+  };
+
+  const jumpToConflict = (nextIdx: number) => {
+    if (mergeConflicts.length === 0) return;
+    const normalized = ((nextIdx % mergeConflicts.length) + mergeConflicts.length) % mergeConflicts.length;
+    setConflictIndex(normalized);
+    const block = mergeConflicts[normalized];
+    const editor = editorRef.current as unknown as {
+      revealLineInCenter?: (lineNumber: number) => void;
+      setPosition?: (position: { lineNumber: number; column: number }) => void;
+      focus?: () => void;
+    } | null;
+    editor?.revealLineInCenter?.(block.startLine);
+    editor?.setPosition?.({ lineNumber: block.startLine, column: 1 });
+    editor?.focus?.();
+  };
+
+  useEffect(() => {
+    const editor = editorRef.current as unknown as {
+      createDecorationsCollection?: (decorations: Array<{ range: InlineEditRange; options: { isWholeLine?: boolean; className?: string } }>) => { clear: () => void };
+    } | null;
+    mergeConflictDecorationsRef.current?.clear();
+    mergeConflictDecorationsRef.current = null;
+    if (!editor?.createDecorationsCollection || mergeConflicts.length === 0) return;
+
+    const decorations: Array<{ range: InlineEditRange; options: { isWholeLine?: boolean; className?: string } }> = [];
+    for (const block of mergeConflicts) {
+      const currentBodyEnd = block.baseMarkerLine !== undefined ? block.baseMarkerLine - 1 : block.separatorLine - 1;
+      decorations.push({
+        range: { startLineNumber: block.startLine, startColumn: 1, endLineNumber: block.startLine, endColumn: 1 },
+        options: { isWholeLine: true, className: "mc-merge-current-header" },
+      });
+      if (currentBodyEnd >= block.startLine + 1) {
+        decorations.push({
+          range: { startLineNumber: block.startLine + 1, startColumn: 1, endLineNumber: currentBodyEnd, endColumn: 1 },
+          options: { isWholeLine: true, className: "mc-merge-current-body" },
+        });
+      }
+      decorations.push({
+        range: { startLineNumber: block.separatorLine, startColumn: 1, endLineNumber: block.separatorLine, endColumn: 1 },
+        options: { isWholeLine: true, className: "mc-merge-separator" },
+      });
+      if (block.endLine - 1 >= block.separatorLine + 1) {
+        decorations.push({
+          range: { startLineNumber: block.separatorLine + 1, startColumn: 1, endLineNumber: block.endLine - 1, endColumn: 1 },
+          options: { isWholeLine: true, className: "mc-merge-incoming-body" },
+        });
+      }
+      decorations.push({
+        range: { startLineNumber: block.endLine, startColumn: 1, endLineNumber: block.endLine, endColumn: 1 },
+        options: { isWholeLine: true, className: "mc-merge-incoming-header" },
+      });
+    }
+    mergeConflictDecorationsRef.current = editor.createDecorationsCollection(decorations);
+    return () => {
+      mergeConflictDecorationsRef.current?.clear();
+      mergeConflictDecorationsRef.current = null;
+    };
+  }, [mergeConflicts, editorEpoch, activeTab?.path]);
+
+  useEffect(() => {
+    const monaco = monacoRef.current as unknown as {
+      languages?: {
+        registerCodeLensProvider?: (
+          selector: string,
+          provider: {
+            provideCodeLenses: (model: { uri?: { toString?: () => string }; getValue?: () => string }) => {
+              lenses: Array<{
+                range: InlineEditRange;
+                command?: { id: string; title: string; arguments?: unknown[] };
+              }>;
+              dispose: () => void;
+            };
+          },
+        ) => { dispose: () => void };
+      };
+    } | null;
+    const editor = editorRef.current as unknown as {
+      addCommand?: (keybinding: number, handler: (_ctx: unknown, ...args: unknown[]) => void) => string | null;
+      getModel?: () => { uri?: { toString?: () => string }; getValue?: () => string } | null;
+    } | null;
+    if (mergeConflicts.length === 0 || !activeTab || activeTab.readOnly || !monaco?.languages?.registerCodeLensProvider || !editor?.addCommand) {
+      return;
+    }
+    const resolveCmdId = editor.addCommand(0, (_ctx, startLineArg, choiceArg) => {
+      const targetStart = Number(startLineArg);
+      const choice = choiceArg as MergeConflictChoice;
+      const content = editor.getModel?.()?.getValue?.() ?? "";
+      const block = parseMergeConflicts(content).find((item) => item.startLine === targetStart);
+      if (block) resolveConflictBlockRef.current(block, choice);
+    });
+    if (!resolveCmdId) return;
+    const activeUri = editor.getModel?.()?.uri?.toString?.();
+    const registration = monaco.languages.registerCodeLensProvider("*", {
+      provideCodeLenses(model) {
+        if (activeUri && model.uri?.toString?.() !== activeUri) {
+          return { lenses: [], dispose: () => {} };
+        }
+        const blocks = parseMergeConflicts(model.getValue?.() ?? "");
+        const lenses: Array<{ range: InlineEditRange; command: { id: string; title: string; arguments: unknown[] } }> = [];
+        for (const block of blocks) {
+          const range = { startLineNumber: block.startLine, startColumn: 1, endLineNumber: block.startLine, endColumn: 1 };
+          lenses.push(
+            { range, command: { id: resolveCmdId, title: tr("采用当前更改"), arguments: [block.startLine, "current"] } },
+            { range, command: { id: resolveCmdId, title: tr("采用传入更改"), arguments: [block.startLine, "incoming"] } },
+            { range, command: { id: resolveCmdId, title: tr("保留双方更改"), arguments: [block.startLine, "both"] } },
+          );
+        }
+        return { lenses, dispose: () => {} };
+      },
+    });
+    return () => registration.dispose();
+  }, [mergeConflicts.length > 0, editorEpoch, activeTab?.path, activeTab?.readOnly, tr]);
 
   useEffect(() => setCtxMenu(null), [workingDirectory]);
 
@@ -2223,6 +2412,91 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       )}
 
       <div className="flex-1 min-h-0 overflow-hidden flex flex-col relative" style={{ background: "var(--surface-base)" }}>
+        {mergeConflicts.length > 0 && activeTab && !activeTab.readOnly && (
+          <div
+            role="region"
+            aria-label={tr("合并冲突")}
+            className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b"
+            style={{ borderColor: "var(--border-subtle)", background: "var(--surface-soft)", fontSize: "var(--text-xs)" }}
+          >
+            <div className="flex items-center gap-2">
+              <span className="font-medium" style={{ color: "var(--state-warning, var(--text-primary))" }}>
+                {tr("检测到 {count} 处合并冲突", { count: mergeConflicts.length })}
+              </span>
+              <span style={{ color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                {`${activeConflictIndex + 1}/${mergeConflicts.length}`}
+              </span>
+              <button
+                type="button"
+                aria-label={tr("上一处冲突")}
+                title={tr("上一处冲突")}
+                className="px-1.5 py-0.5 border rounded-[4px] cursor-pointer"
+                style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-primary)" }}
+                onClick={() => jumpToConflict(activeConflictIndex - 1)}
+              >
+                <ArrowLeft size={12} />
+              </button>
+              <button
+                type="button"
+                aria-label={tr("下一处冲突")}
+                title={tr("下一处冲突")}
+                className="px-1.5 py-0.5 border rounded-[4px] cursor-pointer"
+                style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-primary)" }}
+                onClick={() => jumpToConflict(activeConflictIndex + 1)}
+              >
+                <ArrowRight size={12} />
+              </button>
+            </div>
+            {activeConflict && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  className="px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-primary)" }}
+                  onClick={() => resolveConflictBlock(activeConflict, "current")}
+                >
+                  {tr("采用当前更改")}
+                </button>
+                <button
+                  type="button"
+                  className="px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-primary)" }}
+                  onClick={() => resolveConflictBlock(activeConflict, "incoming")}
+                >
+                  {tr("采用传入更改")}
+                </button>
+                <button
+                  type="button"
+                  className="px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                  style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-primary)" }}
+                  onClick={() => resolveConflictBlock(activeConflict, "both")}
+                >
+                  {tr("保留双方更改")}
+                </button>
+                {mergeConflicts.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      className="px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                      style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-secondary)" }}
+                      onClick={() => resolveAllConflicts("current")}
+                    >
+                      {tr("全部采用当前")}
+                    </button>
+                    <button
+                      type="button"
+                      className="px-2 py-0.5 border rounded-[4px] cursor-pointer"
+                      style={{ borderColor: "var(--border-subtle)", background: "var(--surface-raised)", color: "var(--text-secondary)" }}
+                      onClick={() => resolveAllConflicts("incoming")}
+                    >
+                      {tr("全部采用传入")}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
         {inlineEditSession && activeTab && editorPathsEqual(inlineEditSession.path, activeTab.path, workingDirectory) && (
           <EditorInlineEditBar
             workingDirectory={workingDirectory}

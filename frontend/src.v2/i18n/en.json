@@ -3070,5 +3070,14 @@
   "关闭分屏": "Close split",
   "文件嵌套": "File nesting",
   "展开嵌套文件": "Expand nested files",
-  "折叠嵌套文件": "Collapse nested files"
+  "折叠嵌套文件": "Collapse nested files",
+  "合并冲突": "Merge conflicts",
+  "检测到 {count} 处合并冲突": "{count} merge conflicts detected",
+  "上一处冲突": "Previous conflict",
+  "下一处冲突": "Next conflict",
+  "采用当前更改": "Accept Current",
+  "采用传入更改": "Accept Incoming",
+  "保留双方更改": "Accept Both",
+  "全部采用当前": "Accept All Current",
+  "全部采用传入": "Accept All Incoming"
 }
