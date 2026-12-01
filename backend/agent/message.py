@@ -648,8 +648,32 @@ class AgentEvent:
         if isinstance(diff, dict) and diff:
             plus = max(0, int(diff.get("plus") or 0))
             minus = max(0, int(diff.get("minus") or 0))
-            if plus or minus:
-                data["diff"] = {"plus": plus, "minus": minus}
+            raw_files = diff.get("files")
+            sanitized_files: list[dict[str, Any]] = []
+            if isinstance(raw_files, list):
+                for item in raw_files[:200]:
+                    if not isinstance(item, dict):
+                        continue
+                    file_path = str(item.get("path") or "").strip()
+                    if not file_path:
+                        continue
+                    entry: dict[str, Any] = {
+                        "path": file_path[:1024],
+                        "plus": max(0, int(item.get("plus") or 0)),
+                        "minus": max(0, int(item.get("minus") or 0)),
+                    }
+                    status_val = str(item.get("status") or "").strip().lower()
+                    if status_val in {"added", "modified", "deleted", "renamed"}:
+                        entry["status"] = status_val
+                    old_path = str(item.get("old_path") or "").strip()
+                    if old_path:
+                        entry["old_path"] = old_path[:1024]
+                    sanitized_files.append(entry)
+            if plus or minus or sanitized_files:
+                payload_diff: dict[str, Any] = {"plus": plus, "minus": minus}
+                if sanitized_files:
+                    payload_diff["files"] = sanitized_files
+                data["diff"] = payload_diff
         return cls(type="tool_call", data=data)
 
     @classmethod

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import re
+import time
 from typing import Any
 
 from pydantic_core import from_json
@@ -17,10 +18,13 @@ _STRING_MARKERS = re.compile(r'["\\]')
 class StreamedInputPreviewConsumer:
     hook: Callable[..., dict[str, Any]]
     context: Any | None = None
+    parse_partial_strings: bool = False
+    throttle_seconds: float = 0.25
     _arguments: str = field(default="", init=False)
     _prior: dict[str, Any] | None = field(default=None, init=False)
     _in_string: bool = field(default=False, init=False)
     _escaped: bool = field(default=False, init=False)
+    _last_partial_parse_at: float = field(default=0.0, init=False)
 
     def consume(self, arguments: str) -> dict[str, Any] | None:
         if arguments == self._arguments:
@@ -32,11 +36,26 @@ class StreamedInputPreviewConsumer:
             # from that snapshot while keeping the tool's last published state.
             start = 0
             self._in_string = self._escaped = False
+            self._last_partial_parse_at = 0.0
         self._arguments = arguments
-        if not self._advance(arguments, start):
-            return None
+        changed = self._advance(arguments, start)
+        allow_partial: bool | str = True
+        if not changed:
+            if not self.parse_partial_strings:
+                return None
+            new_slice = arguments[start:]
+            if "\n" not in new_slice and "\\n" not in new_slice:
+                return None
+            now = time.monotonic()
+            if self._last_partial_parse_at > 0.0 and (now - self._last_partial_parse_at) < self.throttle_seconds:
+                return None
+            self._last_partial_parse_at = now
+            allow_partial = "trailing-strings"
+        elif self.parse_partial_strings:
+            self._last_partial_parse_at = time.monotonic()
+            allow_partial = "trailing-strings"
         try:
-            parsed = from_json(arguments, allow_partial=True)
+            parsed = from_json(arguments, allow_partial=allow_partial)
         except ValueError:
             parsed = {}
         return self._update(parsed) if isinstance(parsed, dict) else None

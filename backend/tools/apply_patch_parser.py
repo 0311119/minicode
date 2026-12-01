@@ -80,6 +80,73 @@ class FileChange:
     hunks: list[PatchHunk] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class PatchFilePreview:
+    """Best-effort file-level summary extracted from a streaming patch prefix."""
+
+    path: str
+    status: str
+    plus: int = 0
+    minus: int = 0
+    old_path: str | None = None
+
+
+def parse_patch_preview(text: str) -> list[PatchFilePreview]:
+    """Incrementally parse a partial or complete apply_patch string for live UI preview.
+
+    Unlike ``parse_patch``, this never raises on incomplete prefixes or malformed
+    intermediate lines, and drops a trailing unterminated line (except ``*** End Patch``)
+    so partial file paths do not flicker before a newline arrives.
+    """
+    if not text:
+        return []
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+    if not normalized.endswith("\n"):
+        if lines and lines[-1].strip() != END_PATCH:
+            lines.pop()
+    entries: list[PatchFilePreview] = []
+    current: PatchFilePreview | None = None
+    for row in lines:
+        stripped = row.strip()
+        if stripped in {BEGIN_PATCH, END_PATCH}:
+            continue
+        if row.startswith(ADD_FILE):
+            path = row[len(ADD_FILE):].strip()
+            current = PatchFilePreview(path=path, status="added") if path else None
+            if current is not None:
+                entries.append(current)
+        elif row.startswith(DELETE_FILE):
+            path = row[len(DELETE_FILE):].strip()
+            current = PatchFilePreview(path=path, status="deleted") if path else None
+            if current is not None:
+                entries.append(current)
+        elif row.startswith(UPDATE_FILE):
+            path = row[len(UPDATE_FILE):].strip()
+            current = PatchFilePreview(path=path, status="modified") if path else None
+            if current is not None:
+                entries.append(current)
+        elif row.startswith(MOVE_TO) and current is not None and current.status in {"modified", "renamed"}:
+            dest = row[len(MOVE_TO):].strip()
+            if dest:
+                if current.old_path is None:
+                    current.old_path = current.path
+                current.path = dest
+                current.status = "renamed"
+        elif current is not None:
+            if row == CHANGE_MARKER or row.startswith(CHANGE_MARKER + " ") or stripped == END_OF_FILE:
+                continue
+            if current.status == "added":
+                if row.startswith("+"):
+                    current.plus += 1
+            elif current.status in {"modified", "renamed"}:
+                if row.startswith("+"):
+                    current.plus += 1
+                elif row.startswith("-"):
+                    current.minus += 1
+    return entries
+
+
 def parse_patch(text: str) -> list[FileChange]:
     """Parse a full apply_patch envelope into a list of FileChange.
 

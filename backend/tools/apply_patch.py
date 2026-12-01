@@ -29,6 +29,7 @@ from backend.tools.apply_patch_parser import (
     FileChange,
     apply_update_hunks,
     parse_patch,
+    parse_patch_preview,
     patch_target_paths,
 )
 from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
@@ -75,6 +76,7 @@ class ApplyPatchTool(BaseTool):
     activity_kind = "fileChange"
     display_label = "Apply patch"
     search_hint = "patch diff apply_patch edit multi-file rename"
+    stream_partial_string_preview = True
     description = (
         "Apply a MiniCode patch envelope to add, update, delete, or rename files in one call. "
         "Prefer for multi-file edits/renames; use edit_file for one targeted replacement and write_file for whole new files.\n\n"
@@ -194,6 +196,55 @@ class ApplyPatchTool(BaseTool):
         if not isinstance(patch, str) or not patch.strip():
             return "apply_patch requires a non-empty 'patch' string."
         return ""
+
+    def streamed_input_preview(
+        self,
+        args: dict[str, Any],
+        context: Any | None = None,
+        prior: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        patch = args.get("patch")
+        if not isinstance(patch, str) or not patch:
+            return {}
+        files = parse_patch_preview(patch)
+        if not files:
+            return {}
+        prior_state = prior if isinstance(prior, dict) else {}
+        raw_baselines = prior_state.get("_delete_baselines")
+        baselines: dict[str, int] = dict(raw_baselines) if isinstance(raw_baselines, dict) else {}
+        diff_files: list[dict[str, Any]] = []
+        for item in files:
+            minus = item.minus
+            if item.status == "deleted" and minus == 0:
+                cached = baselines.get(item.path)
+                if cached is None and context is not None:
+                    try:
+                        resolved = _resolve_path(item.path, context)
+                        cached = len(resolved.read_text(encoding="utf-8", errors="replace").splitlines()) if resolved.is_file() else 0
+                    except (PathTraversalError, OSError, UnicodeDecodeError):
+                        cached = 0
+                    baselines[item.path] = cached
+                if isinstance(cached, int):
+                    minus = cached
+            entry: dict[str, Any] = {
+                "path": item.path,
+                "plus": item.plus,
+                "minus": minus,
+                "status": item.status,
+            }
+            if item.old_path:
+                entry["old_path"] = item.old_path
+            diff_files.append(entry)
+        preview: dict[str, Any] = {
+            "diff": {
+                "plus": sum(int(entry["plus"]) for entry in diff_files),
+                "minus": sum(int(entry["minus"]) for entry in diff_files),
+                "files": diff_files,
+            },
+        }
+        if baselines:
+            preview["_delete_baselines"] = baselines
+        return preview
 
     @staticmethod
     def _partial_apply_message(reason: str, committed_paths: list[str]) -> str:

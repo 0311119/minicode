@@ -829,6 +829,8 @@ class BaseTool(ABC):
         """
         return ""
 
+    stream_partial_string_preview: bool = False
+
     def create_streamed_input_preview_consumer(
         self,
         context: Any | None = None,
@@ -838,7 +840,11 @@ class BaseTool(ABC):
             return None
         from backend.tools.streamed_input_preview import StreamedInputPreviewConsumer
 
-        return StreamedInputPreviewConsumer(self.streamed_input_preview, context)
+        return StreamedInputPreviewConsumer(
+            self.streamed_input_preview,
+            context,
+            parse_partial_strings=self.stream_partial_string_preview,
+        )
 
     def streamed_input_preview(
         self,
