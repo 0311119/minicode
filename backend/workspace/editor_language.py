@@ -40,6 +40,7 @@ class EditorLanguageRequest(BaseModel):
         "diagnostics",
         "codeAction",
         "inlayHint",
+        "semanticTokens",
     ]
     documents: list[EditorDocument] = Field(min_length=1, max_length=1000)
     line: int = Field(default=0, ge=0)
@@ -205,6 +206,8 @@ async def editor_language_request(
             },
             "context": context_payload,
         }
+    elif request.method == "semanticTokens":
+        params = {"textDocument": {"uri": path.uri if executor else path.as_uri()}}
     elif request.method == "inlayHint":
         end_line = request.line if request.end_line is None else request.end_line
         end_character = request.character if request.end_character is None else request.end_character

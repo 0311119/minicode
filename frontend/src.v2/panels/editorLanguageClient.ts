@@ -32,6 +32,17 @@ type TargetModelSnapshot = { model: Monaco.editor.ITextModel; version: number };
 type LspDocumentHighlight = { range: Range; kind?: number };
 type LspInlayHintLabelPart = { value: string; tooltip?: string | { value: string } };
 type LspInlayHint = { position: Position; label: string | LspInlayHintLabelPart[]; kind?: number; textEdits?: TextEdit[]; tooltip?: string | { value: string }; paddingLeft?: boolean; paddingRight?: boolean };
+type LspSemanticTokensResult = { data?: number[]; resultId?: string };
+const SEMANTIC_TOKEN_TYPES = [
+  "namespace", "type", "class", "enum", "interface", "struct",
+  "typeParameter", "parameter", "variable", "property", "enumMember",
+  "event", "function", "method", "macro", "keyword", "modifier",
+  "comment", "string", "number", "regexp", "operator", "decorator",
+] as const;
+const SEMANTIC_TOKEN_MODIFIERS = [
+  "declaration", "definition", "readonly", "static", "deprecated",
+  "abstract", "async", "modification", "documentation", "defaultLibrary",
+] as const;
 const serverLanguages = ["python", "yaml", "c", "cpp"];
 const isCpp = (language: string) => language === "c" || language === "cpp";
 const SERVER_ID_LANGUAGES: Record<CodeNavigationServerId, readonly string[]> = {
@@ -262,7 +273,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     if (token.isCancellationRequested) throw new CancellationError();
     const controller = new AbortController();
     const subscription = token.onCancellationRequested(() => controller.abort(new CancellationError()));
-    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal, !["documentSymbol", "formatting", "codeAction", "documentHighlight", "inlayHint"].includes(method)); }
+    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal, !["documentSymbol", "formatting", "codeAction", "documentHighlight", "inlayHint", "semanticTokens"].includes(method)); }
     catch (error) {
       if (error instanceof EditorLanguageDisabledError) {
         pushToast(error.message, "info");
@@ -522,6 +533,23 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
           return { hints, dispose() {} };
         },
       }),
+      ...(typeof monaco.languages.registerDocumentSemanticTokensProvider === "function"
+        ? [monaco.languages.registerDocumentSemanticTokensProvider(language, {
+          getLegend: () => ({
+            tokenTypes: [...SEMANTIC_TOKEN_TYPES],
+            tokenModifiers: [...SEMANTIC_TOKEN_MODIFIERS],
+          }),
+          async provideDocumentSemanticTokens(model, _lastResultId, token) {
+            const result = await request<LspSemanticTokensResult | null>(model, "semanticTokens", token);
+            if (!result || !Array.isArray(result.data) || result.data.length === 0) return null;
+            return {
+              data: new Uint32Array(result.data),
+              ...(result.resultId ? { resultId: result.resultId } : {}),
+            };
+          },
+          releaseDocumentSemanticTokens() {},
+        })]
+        : []),
     );
     if (language === "python" || isCpp(language)) disposables.push(
       monaco.languages.registerDefinitionProvider(language, { async provideDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "definition", token, position)); } }),

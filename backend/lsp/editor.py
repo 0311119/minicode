@@ -25,6 +25,87 @@ from backend.subprocesses import communicate, spawn_exec, terminate_process_tree
 
 _CLANGD_DIR_VERSION_RE = re.compile(r"clangd[_-]([0-9]+(?:\.[0-9]+)*)")
 
+_SEMANTIC_TOKEN_TYPES = (
+    "namespace", "type", "class", "enum", "interface", "struct",
+    "typeParameter", "parameter", "variable", "property", "enumMember",
+    "event", "function", "method", "macro", "keyword", "modifier",
+    "comment", "string", "number", "regexp", "operator", "decorator",
+)
+_SEMANTIC_TOKEN_TYPE_INDEX = {name: idx for idx, name in enumerate(_SEMANTIC_TOKEN_TYPES)}
+
+_SEMANTIC_TOKEN_MODIFIERS = (
+    "declaration", "definition", "readonly", "static", "deprecated",
+    "abstract", "async", "modification", "documentation", "defaultLibrary",
+)
+_SEMANTIC_TOKEN_MODIFIER_INDEX = {name: idx for idx, name in enumerate(_SEMANTIC_TOKEN_MODIFIERS)}
+
+
+def _remap_semantic_tokens(raw_result: Any, server_legend: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_result, dict):
+        return None
+    raw_data = raw_result.get("data")
+    if not isinstance(raw_data, list):
+        return None
+
+    legend = server_legend if isinstance(server_legend, dict) else {}
+    server_types = legend.get("tokenTypes") if isinstance(legend.get("tokenTypes"), list) else None
+    server_mods = legend.get("tokenModifiers") if isinstance(legend.get("tokenModifiers"), list) else None
+
+    type_map: list[int | None] | None = None
+    if server_types is not None:
+        type_map = [_SEMANTIC_TOKEN_TYPE_INDEX.get(str(name)) for name in server_types]
+
+    mod_masks: list[int] | None = None
+    if server_mods is not None:
+        mod_masks = [
+            (1 << _SEMANTIC_TOKEN_MODIFIER_INDEX[str(name)])
+            if str(name) in _SEMANTIC_TOKEN_MODIFIER_INDEX
+            else 0
+            for name in server_mods
+        ]
+
+    remapped: list[int] = []
+    carry_line = 0
+    carry_start = 0
+    limit = len(raw_data) - (len(raw_data) % 5)
+    for idx in range(0, limit, 5):
+        dl, ds, length, token_type, token_mods = (
+            int(raw_data[idx]),
+            int(raw_data[idx + 1]),
+            int(raw_data[idx + 2]),
+            int(raw_data[idx + 3]),
+            int(raw_data[idx + 4]),
+        )
+        eff_line = carry_line + dl
+        eff_start = (carry_start + ds) if dl == 0 else ds
+
+        if type_map is not None:
+            mapped_type = type_map[token_type] if 0 <= token_type < len(type_map) else None
+        else:
+            mapped_type = token_type if 0 <= token_type < len(_SEMANTIC_TOKEN_TYPES) else None
+
+        if mapped_type is None or length <= 0:
+            carry_line = eff_line
+            carry_start = eff_start
+            continue
+
+        if mod_masks is not None:
+            mapped_mods = 0
+            for bit_idx, mask in enumerate(mod_masks):
+                if mask and (token_mods & (1 << bit_idx)):
+                    mapped_mods |= mask
+        else:
+            mapped_mods = token_mods & ((1 << len(_SEMANTIC_TOKEN_MODIFIERS)) - 1)
+
+        remapped.extend((eff_line, eff_start, length, mapped_type, mapped_mods))
+        carry_line = 0
+        carry_start = 0
+
+    payload: dict[str, Any] = {"data": remapped}
+    if isinstance(raw_result.get("resultId"), str) and raw_result["resultId"]:
+        payload["resultId"] = raw_result["resultId"]
+    return payload
+
 
 def _language_services_directory() -> Path:
     resources = os.environ.get("MINICODE_APP_RESOURCES_DIR")
@@ -452,6 +533,19 @@ class EditorLanguageServers:
                 result = []
             elif method == "inlayHint" and not client.capabilities.get("inlayHintProvider"):
                 result = []
+            elif method == "semanticTokens":
+                provider = client.capabilities.get("semanticTokensProvider")
+                supports_full = isinstance(provider, dict) and bool(provider.get("full"))
+                if not supports_full:
+                    result = None
+                else:
+                    raw = await self._await_document_operation(
+                        key,
+                        documents,
+                        snapshot_revision,
+                        lambda: client._send_request("textDocument/semanticTokens/full", params),
+                    )
+                    result = _remap_semantic_tokens(raw, provider.get("legend"))
             else:
                 result = await self._await_document_operation(key, documents, snapshot_revision, lambda: client._send_request(f"textDocument/{method}", params))
             self._check_snapshot(key, documents, snapshot_revision)
