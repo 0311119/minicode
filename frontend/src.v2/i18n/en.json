@@ -3020,5 +3020,13 @@
   "无法读取剪贴板内容": "Unable to read clipboard",
   "行内 Git Blame": "Inline Git Blame",
   "显示行内 Git Blame": "Show inline Git Blame",
-  "尚未提交": "Not Committed Yet"
+  "尚未提交": "Not Committed Yet",
+  "选择输出通道": "Select output channel",
+  "过滤输出": "Filter output",
+  "过滤输出...": "Filter output...",
+  "自动滚动": "Auto scroll",
+  "复制日志": "Copy log",
+  "清空当前输出": "Clear output",
+  "当前通道暂无输出": "No output in this channel",
+  "已复制输出日志": "Output log copied"
 }

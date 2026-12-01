@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { Bug, CircleAlert, Gauge, GitBranch, Plus, TerminalSquare, X } from "../lib/icons";
+import { Bug, CircleAlert, FileText, Gauge, GitBranch, Plus, TerminalSquare, X } from "../lib/icons";
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useAppStore } from "../stores";
 import type { TerminalPanelHandle, TerminalTabSummary } from "../panels/TerminalPanel";
@@ -16,6 +16,7 @@ import "./BottomDock.css";
 const TABS = [
   { id: "terminal", label: "终端", icon: TerminalSquare },
   { id: "problems", label: "问题", icon: CircleAlert },
+  { id: "output", label: "输出", icon: FileText },
   { id: "git", label: "Git", icon: GitBranch },
   { id: "budget", label: "用量", icon: Gauge },
   { id: "debug", label: "调试", icon: Bug },
@@ -28,6 +29,9 @@ const LazyGitPanel = lazy(() =>
   import("../panels/GitPanel").then((module) => ({ default: module.GitPanel })),
 );
 const LazyProblemsWorkspace = lazy(() => import("../panels/ProblemsWorkspace").then((module) => ({ default: module.ProblemsWorkspace })));
+const LazyOutputChannelPanel = lazy(() =>
+  import("../panels/OutputChannelPanel").then((module) => ({ default: module.OutputChannelPanel })),
+);
 
 export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
   const { t: tr } = useI18n();
@@ -248,6 +252,13 @@ export const BottomDock = ({ visible = true }: { visible?: boolean } = {}) => {
             </ChunkErrorBoundary>
           )}
           {(problemsVisited || problemsVisible) && <div className="h-full" hidden={!problemsVisible} aria-hidden={!problemsVisible}><Suspense fallback={<PanelSkeleton kind="inspector" />}><LazyProblemsWorkspace visible={problemsVisible} onErrorCount={updateProblemsCount} /></Suspense></div>}
+          {isOpen && visibleTab === "output" && (
+            <ChunkErrorBoundary>
+              <Suspense fallback={<PanelSkeleton kind="inspector" />}>
+                <LazyOutputChannelPanel />
+              </Suspense>
+            </ChunkErrorBoundary>
+          )}
           {isOpen && visibleTab === "debug" && <div className="p-3"><DebugLog /></div>}
       </div>
     </section>

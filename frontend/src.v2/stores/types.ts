@@ -931,7 +931,7 @@ export interface WorkspaceSlice {
   gitReviewRequest: GitReviewRequest | null;
   dockHeight: number;
   dockCollapsed: boolean;
-  activeBottomTab: "terminal" | "git" | "tasks" | "timeline" | "debug" | "budget" | "problems";
+  activeBottomTab: "terminal" | "git" | "tasks" | "timeline" | "debug" | "output" | "budget" | "problems";
   panelSlots: PanelSlot[];
   sideChatOpen: boolean;
   activeSideChatId: string | null;

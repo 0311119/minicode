@@ -5,6 +5,7 @@ import { useAppStore } from "../stores";
 import { apiBase, authHeaders, fetchWithTimeout, errorMessageFromResponseText } from "../protocol/api";
 import { workspacePathsEqual, workspacePathWithin } from "../lib/workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
+import { appendOutputLog } from "../lib/output-channels";
 import { EditorLanguageDisabledError, attachEditorLanguageDisabled, getEditorLanguageDisabled } from "./editorLanguageDisabled";
 import {
   CODE_NAVIGATION_SETTINGS_CHANGED_EVENT,
@@ -246,6 +247,7 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
       workspaceEditDocumentVersions.set(payload.result, versions);
     }
     if (payload.disabled === true && ["documentSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
+      appendOutputLog("LSP", "info", `${primaryLanguage} ${method}: ${payload.disabled_reason ?? "language_disabled"}`);
       const error = new EditorLanguageDisabledError(payload.disabled_reason ?? "language_disabled", primaryLanguage, root);
       if (reportDisabled) throw error;
       return attachEditorLanguageDisabled([], error) as T;
@@ -278,6 +280,9 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       if (error instanceof EditorLanguageDisabledError) {
         pushToast(error.message, "info");
         throw new CancellationError();
+      }
+      if (!isCancellationError(error)) {
+        appendOutputLog("LSP", "error", `${model.getLanguageId()} ${method}: ${error instanceof Error ? error.message : String(error)}`);
       }
       throw error;
     }

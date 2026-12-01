@@ -10,6 +10,7 @@ import { readLS, writeLS } from "../stores/shared-helpers";
 import { safeJsonParse } from "../lib/safe-parse";
 import { SelectMenu } from "../components/SelectMenu";
 import { openSettings } from "../lib/settings-navigation";
+import { appendOutputLog } from "../lib/output-channels";
 import type { GitPreferences } from "../protocol/git-preferences";
 
 interface DeliveryStatus extends Partial<WorkspaceRequestOwner> {
@@ -155,6 +156,7 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
       const result = await response.json() as { message: string; url?: string };
       if (!owns(snapshot) || controller.signal.aborted) return;
       setFeedback(result.message || tr("操作完成")); setUrl(result.url ?? "");
+      appendOutputLog("Git", "info", `${action}: ${result.message || "ok"}`);
       if (action === "commit") {
         setMessage("");
         setAmend(false);
@@ -162,7 +164,13 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         setStashMessage("");
       }
       setRevision((value) => value + 1); onChanged();
-    } catch (reason) { if (owns(snapshot) && !controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) {
+      if (owns(snapshot) && !controller.signal.aborted) {
+        const msg = reason instanceof Error ? reason.message : String(reason);
+        appendOutputLog("Git", "error", `${action}: ${msg}`);
+        setError(msg);
+      }
+    }
     finally {
       if (operation.current === controller) {
         operation.current = null;
@@ -190,7 +198,13 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         setTitle((current) => current.trim() ? current : result.title);
         setBody((current) => current.trim() ? current : result.body);
       }
-    } catch (reason) { if (owns(snapshot) && !controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) {
+      if (owns(snapshot) && !controller.signal.aborted) {
+        const msg = reason instanceof Error ? reason.message : String(reason);
+        appendOutputLog("Git", "error", `generate ${kind}: ${msg}`);
+        setError(msg);
+      }
+    }
     finally {
       if (operation.current === controller) {
         operation.current = null;
