@@ -2,6 +2,7 @@ import { apiBase, authHeaders, fetchWithTimeout } from "../protocol/api";
 import { uploadAttachment } from "../protocol/api";
 import type { MessageAttachmentRef, MessageContextRef } from "../stores/types";
 import { MAX_IMAGE_SOURCE_BYTES, prepareNativeImageFile } from "./imagePreparation";
+import { collectWorkbenchContextSnapshot } from "./workbenchContextSources";
 import { workspaceFilePathComparisonKey } from "../lib/workspace-path";
 import { mediaTypeForPath } from "../lib/media-types";
 import { formatBytes } from "../lib/format-bytes";
@@ -24,7 +25,7 @@ interface NativeContextAttachments {
 
 export const buildContextPayload = async (refs: MessageContextRef[]): Promise<string> => {
   if (refs.length === 0) return "";
-  const blocks = refs.map(contextBlockForRef);
+  const blocks = await Promise.all(refs.map((ref) => resolveContextBlockForRef(ref)));
   return blocks.filter(Boolean).join("\n\n");
 };
 
@@ -132,8 +133,19 @@ const contextBlockForRef = (ref: MessageContextRef): string => {
     ].filter(Boolean).join("\n");
   }
   if (ref.kind === "folder") return `Directory reference: ${ref.path}`;
+  if (ref.kind === "workbench") {
+    return ref.snapshot?.trim()
+      ? `Workbench context (${ref.source}):\n${ref.snapshot.trim()}`
+      : "";
+  }
   const range = ref.range ? `:${ref.range.startLineNumber}:${ref.range.startColumn}-${ref.range.endLineNumber}:${ref.range.endColumn}` : "";
   return [`File reference: ${ref.path}${range}`, ref.text ? `Selected code:\n${ref.text}` : ""].filter(Boolean).join("\n\n");
+};
+
+const resolveContextBlockForRef = async (ref: MessageContextRef): Promise<string> => {
+  if (ref.kind !== "workbench") return contextBlockForRef(ref);
+  const snapshot = ref.snapshot?.trim() || await collectWorkbenchContextSnapshot(ref.source);
+  return snapshot ? `Workbench context (${ref.source}):\n${snapshot}` : "";
 };
 
 interface NativeContextCandidate {

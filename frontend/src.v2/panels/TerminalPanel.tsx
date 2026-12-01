@@ -16,6 +16,7 @@ import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../pr
 import { consumeTerminalTaskCommand, RUN_TERMINAL_TASK_EVENT } from "../lib/workspace-tasks";
 import { extractDroppedFilePaths, formatDroppedPathsForShell, hasDroppedFilePayload } from "../lib/terminal-drop-paths";
 import { focusSplitPane, resolveVisibleSplitPanes } from "./terminal-split";
+import { registerTerminalSnapshotReader } from "../composer/workbenchContextSources";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import { isTerminalClearShortcut } from "../lib/shortcut-context";
@@ -350,6 +351,29 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   // xterm views. Subscribing to the full conversation objects makes every
   // streamed message re-render this panel, even while it is hidden.
   const conversationIdsKey = useAppStore((s) => s.conversations.map((conversation) => conversation.id).join("\0"));
+  const activeTerminalIdRef = useRef<string | null>(activeTerminalSessionId);
+  activeTerminalIdRef.current = activeTerminalSessionId;
+  const conversationIdSnapshotRef = useRef<string | null>(conversationId);
+  conversationIdSnapshotRef.current = conversationId;
+  useEffect(() => registerTerminalSnapshotReader(() => {
+    const activeId = activeTerminalIdRef.current;
+    const ownerId = conversationIdSnapshotRef.current || "";
+    const view = (activeId ? terminalViewsRef.current.get(activeId) : undefined)
+      ?? terminalViewsRef.current.get(`fallback:${ownerId}`);
+    if (!view) return "";
+    const buffer = view.term.buffer?.active;
+    if (buffer && typeof buffer.length === "number" && typeof buffer.getLine === "function" && buffer.length > 0) {
+      const start = Math.max(0, buffer.length - 120);
+      const lines: string[] = [];
+      for (let i = start; i < buffer.length; i += 1) {
+        lines.push(buffer.getLine(i)?.translateToString(true) ?? "");
+      }
+      while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+      const text = lines.join("\n").trim();
+      if (text) return text;
+    }
+    return (view.output || "").trim();
+  }), []);
   const [booting, setBooting] = useState(true);
   const [loadedConversationId, setLoadedConversationId] = useState<string | null>(null);
   const [autoCreating, setAutoCreating] = useState(false);

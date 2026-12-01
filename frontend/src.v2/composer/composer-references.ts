@@ -1,13 +1,15 @@
-import type { FileContextRef, PluginContextRef, SkillContextRef, SkillInfo } from "../stores/types";
+import type { FileContextRef, PluginContextRef, SkillContextRef, SkillInfo, WorkbenchContextRef } from "../stores/types";
 import type { ComposerPlugin } from "./useComposerPlugins";
 import type { ComposerSelection } from "./inputSelection";
 import { workspaceFilePathComparisonKey } from "../lib/workspace-path";
 
-export type InlineComposerReference = FileContextRef | PluginContextRef | SkillContextRef;
+export type InlineComposerReference = FileContextRef | PluginContextRef | SkillContextRef | WorkbenchContextRef;
 export interface ComposerReferenceInsertion { reference: InlineComposerReference; selection: ComposerSelection }
 
-export const composerReferenceKey = (reference: InlineComposerReference) => `${reference.kind}:${reference.kind === "file" || reference.kind === "folder" || reference.kind === "skill"
-  ? workspaceFilePathComparisonKey(reference.path ?? reference.name, "") : reference.path}`;
+export const composerReferenceKey = (reference: InlineComposerReference) => reference.kind === "workbench"
+  ? `workbench:${reference.source}`
+  : `${reference.kind}:${reference.kind === "file" || reference.kind === "folder" || reference.kind === "skill"
+    ? workspaceFilePathComparisonKey(reference.path ?? reference.name, "") : reference.path}`;
 
 export const composerPluginReference = (plugin: ComposerPlugin, labels?: { computerUse: string }): PluginContextRef => ({
   kind: "plugin", name: plugin.id === "computer-use@minicode-bundled" && plugin.marketplace === "minicode-bundled" && labels
@@ -22,6 +24,7 @@ export const composerSkillReference = (skill: SkillInfo): SkillContextRef => ({
 });
 
 export function composerReferenceLabel(reference: InlineComposerReference): string {
+  if (reference.kind === "workbench") return reference.name;
   if (reference.kind === "skill") return reference.displayName || reference.name;
   if (reference.kind !== "file" || !reference.range) return reference.name;
   const { startLineNumber, endLineNumber, endColumn } = reference.range;
@@ -53,7 +56,7 @@ export function composerReferenceTextParts(text: string, references: InlineCompo
 }
 
 export function composerReferenceMarkdown(reference: InlineComposerReference): string {
-  const label = reference.kind === "skill" ? `$${reference.name}` : reference.kind === "plugin" ? `@${reference.name}` : composerReferenceLabel(reference);
+  const label = reference.kind === "skill" ? `$${reference.name}` : (reference.kind === "plugin" || reference.kind === "workbench") ? `@${reference.name}` : composerReferenceLabel(reference);
   const originalPath = reference.kind === "folder" && !/[\\/]$/.test(reference.path) ? `${reference.path}/` : reference.path ?? "";
   const path = reference.kind === "file" || reference.kind === "folder" || reference.kind === "skill" ? originalPath.replaceAll("\\", "/") : originalPath;
   return `[${label.replace(/[\\[\]]/g, "\\$&")}](${/[\s<>]/.test(path) ? `<${path}>` : path.replace(/[\\()]/g, "\\$&")})`;
@@ -61,6 +64,11 @@ export function composerReferenceMarkdown(reference: InlineComposerReference): s
 
 export function composerReferenceFromLink(label: string, path: string): InlineComposerReference | null {
   if (path.startsWith("plugin://")) return { kind: "plugin", name: label.replace(/^@/, ""), configName: path.slice("plugin://".length), path };
+  const workbenchMatch = /^workbench:\/\/(problems|git|terminal)$/.exec(path);
+  if (workbenchMatch) {
+    const source = workbenchMatch[1] as WorkbenchContextRef["source"];
+    return { kind: "workbench", source, name: label.replace(/^@/, "") || source, path };
+  }
   if (label.startsWith("$")) return { kind: "skill", name: label.slice(1), path: path || undefined };
   if (conversationIdFromReference(path)) return { kind: "url", name: label, path };
   if (/^(?:file:|[a-z]:[/\\]|\.{0,2}[/\\])/i.test(path) || (path && !path.startsWith("#") && !/^[a-z][a-z\d+.-]*:/i.test(path))) {

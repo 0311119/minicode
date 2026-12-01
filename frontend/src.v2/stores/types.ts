@@ -1094,7 +1094,15 @@ export interface DiffCommentContextRef {
   comment: import("../lib/diff-comments").DiffComment;
 }
 
-export type MessageContextRef = FileContextRef | SkillContextRef | PluginContextRef | BrowserAnnotationContextRef | DiffCommentContextRef;
+export interface WorkbenchContextRef {
+  kind: "workbench";
+  source: "problems" | "git" | "terminal";
+  name: string;
+  path: string;
+  snapshot?: string;
+}
+
+export type MessageContextRef = FileContextRef | SkillContextRef | PluginContextRef | BrowserAnnotationContextRef | DiffCommentContextRef | WorkbenchContextRef;
 
 export interface MessageAttachmentRef {
   id: string;
@@ -1935,7 +1943,7 @@ export interface ComposerSlice {
   prStatusIssue: { message: string; code: string } | null;
   actionChip: { label: string; description?: string } | null;
   mentionResults: { path: string; name: string; kind: "file" | "folder"; score?: number }[];
-  selectedMentions: Array<FileContextRef | PluginContextRef | BrowserAnnotationContextRef>;
+  selectedMentions: Array<FileContextRef | PluginContextRef | BrowserAnnotationContextRef | WorkbenchContextRef>;
   selectedSkills: SkillContextRef[];
   slashPanelOpen: boolean;
   mentionPanelOpen: boolean;

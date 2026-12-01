@@ -15,6 +15,7 @@ import { useComposerPlugins } from "./useComposerPlugins";
 import { recentGuardianDenials, useGuardianApprovalState } from "../chat/guardianApprovalState";
 import { ComposerReferenceIcon } from "./ComposerReferenceIcon";
 import { composerPluginReference, type InlineComposerReference } from "./composer-references";
+import { workbenchContextReference } from "./workbenchContextSources";
 import type { ConversationMeta, SlashCommand } from "../stores/types";
 import { ContextUsageGlyph, projectContextUsage } from "../shell/UsageRing";
 import { rankComposerSuggestions, type ComposerSuggestionCandidate, type ComposerSuggestionSection } from "./composer-suggestion-match";
@@ -52,7 +53,7 @@ type FileItem = MentionFileItem;
 interface MenuItem {
   name: string;
   description: string;
-  type?: "file" | "folder" | "plugin" | "skill" | "command" | "argument" | "conversation";
+  type?: "file" | "folder" | "plugin" | "skill" | "command" | "argument" | "conversation" | "workbench";
   path?: string;
   section?: string;
   keywords?: string[];
@@ -236,6 +237,46 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
     .map(conversation => ({ name: conversation.title, description: conversation.workspaceRoot || "", type: "conversation" as const,
       section: tr("聊天"), path: `conversation:${conversation.id}`, reference: { kind: "url" as const, name: conversation.title,
         path: `minicode://conversation?conversation_id=${encodeURIComponent(conversation.id)}` } })) : [];
+  const normalizedWorkbenchQuery = mentionSearchQuery.trim().toLowerCase();
+  const allWorkbenchItems: MenuItem[] = [
+    {
+      name: variant === "add" ? "problems" : "@problems",
+      displayName: "problems",
+      description: tr("当前工作区诊断错误与警告"),
+      type: "workbench",
+      section: tr("工作台"),
+      path: "workbench://problems",
+      keywords: ["problems", "diagnostics", "errors", "warnings", "代码问题", "诊断"],
+      reference: workbenchContextReference("problems", "problems"),
+    },
+    {
+      name: variant === "add" ? "git" : "@git",
+      displayName: "git",
+      description: tr("当前 Git 分支与变更摘要"),
+      type: "workbench",
+      section: tr("工作台"),
+      path: "workbench://git",
+      keywords: ["git", "diff", "status", "branch", "变更", "分支"],
+      reference: workbenchContextReference("git", "git"),
+    },
+    {
+      name: variant === "add" ? "terminal" : "@terminal",
+      displayName: "terminal",
+      description: tr("当前活跃终端最近输出"),
+      type: "workbench",
+      section: tr("工作台"),
+      path: "workbench://terminal",
+      keywords: ["terminal", "shell", "output", "console", "终端", "输出"],
+      reference: workbenchContextReference("terminal", "terminal"),
+    },
+  ];
+  const mentionWorkbenchItems: MenuItem[] = kind === "mention" && !source
+    ? (normalizedWorkbenchQuery
+        ? allWorkbenchItems.filter((item) =>
+            [item.displayName ?? item.name, ...(item.keywords ?? [])]
+              .some((term) => term.toLowerCase().includes(normalizedWorkbenchQuery)))
+        : allWorkbenchItems)
+    : [];
 
   const selectionScope = `${open}:${kind}:${filter ?? ""}:${workingDirectory}:${ownerKey ?? guardianOwner}:${source ?? "root"}`;
   useEffect(() => {
@@ -392,6 +433,7 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
     { id: "plugins", title: tr("插件"), showTitle: true, items: mentionPluginItems.map(candidate) },
     { id: "files", title: tr("文件"), showTitle: true, queryMatchMode: "source-ranked", items: fileResults.map(candidate) },
     { id: "threads", title: tr("聊天"), showTitle: true, items: mentionConversationItems.map(candidate) },
+    ...(mentionWorkbenchItems.length ? [{ id: "workbench", title: tr("工作台"), showTitle: true, items: mentionWorkbenchItems.map(candidate) }] : []),
   ];
   const leadingCandidates: ComposerSuggestionCandidate<MenuItem>[] = leadingItems.map(item => ({
     key: item.key, label: item.label, detail: item.detail, searchTerms: item.searchTerms, searchKeywords: item.searchKeywords, group: tr("添加"),
