@@ -193,9 +193,11 @@ def _responses_function_call_output_item(message: LLMMessage) -> dict[str, Any]:
         wire_output = output
     payload: dict[str, Any] = {
         "type": "function_call_output",
-        "call_id": call_id,
+        "call_id": None if (message.client_authored and not call_id and (message.name or "").strip()) else call_id,
         "output": wire_output,
     }
+    if message.client_authored and not call_id and (message.name or "").strip():
+        payload["name"] = message.name.strip()
     if status:
         payload["status"] = status
     return payload

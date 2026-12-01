@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from backend.llm.base import LLMMessage, SideQueryOptions, estimate_responses_item_tokens
 from backend.llm.native_compaction import NATIVE_COMPACTION_TYPE, native_compaction_windows, validate_compaction_window
+from backend.llm.responses_input import _responses_function_call_output_item
 from backend.mcp.result_projection import _truncate_text
 
 if TYPE_CHECKING:
@@ -90,16 +91,42 @@ def _retained_agent_item(item: dict) -> bool:
     return estimate_responses_item_tokens(item) <= 10_000
 
 
+def _is_retained_client_tool_output_item(item: dict) -> bool:
+    if item.get("type") != "function_call_output":
+        return False
+    call_id = item.get("call_id")
+    if call_id is not None and (not isinstance(call_id, str) or call_id.strip()):
+        return False
+    name = item.get("name")
+    return isinstance(name, str) and bool(name.strip())
+
+
 def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_000, charge_images: bool = True) -> list[dict]:
     candidates = []
     for message in messages:
         windows = native_compaction_windows(message)
         if windows:
             candidates.extend(deepcopy(item) for window in windows for item in window["output"]
-                if item.get("role") == "user" or item.get("type") == "agent_message" and _retained_agent_item(item))
+                if item.get("role") == "user"
+                or item.get("type") == "agent_message" and _retained_agent_item(item)
+                or _is_retained_client_tool_output_item(item))
         elif message.input_origin == "agent":
             candidates.extend(deepcopy(item) for item in message.provider_items
                 if item.get("type") == "agent_message" and _retained_agent_item(item))
+        elif message.client_authored:
+            retained_items = [
+                deepcopy(item)
+                for item in message.provider_items
+                if isinstance(item, dict) and _is_retained_client_tool_output_item(item)
+            ]
+            if retained_items:
+                candidates.extend(retained_items)
+            elif (
+                message.role == "tool"
+                and not (message.tool_call_id or "").strip()
+                and bool((message.name or "").strip())
+            ):
+                candidates.append(_responses_function_call_output_item(message))
         elif message.role == "user" and (message.is_user_input or message.input_origin == "hook"
                 or (message.accepted_input or {}).get("kind") in {"user.goal", "user.goal.omitted"}):
             accepted_id = (message.accepted_input or {}).get("model_item_id")
@@ -113,20 +140,21 @@ def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_
     for item in reversed(candidates):
         if remaining <= 0:
             break
+        item_type = item.get("type")
+        if item_type in {"agent_message", "function_call_output"}:
+            count = max(1, estimate_responses_item_tokens(item))
+            if count <= remaining:
+                retained.append(item)
+                remaining -= count
+            continue
         content = item["content"]
         if isinstance(content, str):
             content = [{"type": "input_text", "text": content}]
             item = {**item, "content": content}
         count = max(1, sum(_part_tokens(part, charge_images=charge_images) for part in content))
-        if item.get("type") == "agent_message":
-            count = max(1, estimate_responses_item_tokens(item))
         if count <= remaining:
             retained.append(item)
             remaining -= count
-            continue
-        if item.get("type") == "agent_message":
-            # Source only truncates Message content; attributed agent inputs
-            # stay whole, including encrypted input that cannot be rewritten.
             continue
         bounded_parts = _bounded_parts(content, remaining, charge_images=charge_images)
         positions = [index for index, _ in bounded_parts]
