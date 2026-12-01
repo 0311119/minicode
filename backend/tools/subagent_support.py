@@ -314,6 +314,51 @@ def _exclusive_parallel_task_scopes(tasks: list[dict[str, Any]], workspace_root:
     return scopes
 
 
+def _clear_inherited_context_window_overrides(
+    child_config: AppConfig,
+    *,
+    model_changed: bool,
+    role_overrides: Mapping[str, Any] | None = None,
+) -> AppConfig:
+    """Clear inherited explicit context-window overrides when switching subagent models."""
+    enabled = bool(getattr(child_config, "subagent_clear_inherited_context_window", False))
+    if not enabled and getattr(child_config, "feature_flags", None) is not None:
+        enabled = child_config.feature_flags.enabled("subagent_clear_inherited_context_window")
+    if not enabled or not model_changed:
+        return child_config
+
+    overrides = role_overrides if isinstance(role_overrides, Mapping) else {}
+    clear_window = "model_context_window" not in overrides
+    clear_compact = "model_auto_compact_token_limit" not in overrides
+    if not clear_window and not clear_compact:
+        return child_config
+
+    def _strip(cw_cfg: Any) -> Any:
+        if cw_cfg is None:
+            return None
+        updates: dict[str, Any] = {}
+        if clear_window and getattr(cw_cfg, "model_context_window", None) is not None:
+            updates["model_context_window"] = None
+        if clear_compact and getattr(cw_cfg, "model_auto_compact_token_limit", None) is not None:
+            updates["model_auto_compact_token_limit"] = None
+        return replace(cw_cfg, **updates) if updates else cw_cfg
+
+    next_cw = _strip(getattr(child_config, "context_window_config", None))
+    startup = getattr(child_config, "token_budget_startup_config", None)
+    next_startup = (
+        replace(startup, token_budget=_strip(startup.token_budget))
+        if startup is not None and getattr(startup, "token_budget", None) is not None
+        else startup
+    )
+    if next_cw is getattr(child_config, "context_window_config", None) and next_startup is startup:
+        return child_config
+    return replace(
+        child_config,
+        context_window_config=next_cw,
+        token_budget_startup_config=next_startup,
+    )
+
+
 def _available_agent_types() -> list[str]:
     """Return built-in plus discovered custom subagent types for model schema."""
     return available_agent_types(discover_agents)
@@ -681,6 +726,11 @@ async def _resolve_subagent_llm(
         model_runtime=model_runtime,
         provider=target_provider,
         model=target_model,
+    )
+    child_config = _clear_inherited_context_window_overrides(
+        child_config,
+        model_changed=model_changed,
+        role_overrides=source_overrides,
     )
     if source_policy_active:
         request_policy = resolve_model_request_policy(parent_config, model=target_model, definition=runtime_model, root_service_tier=root_service_tier())

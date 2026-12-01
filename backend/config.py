@@ -390,6 +390,7 @@ class AppConfig:
     mcp_non_prefixed_tool_names: bool = False
     retain_client_developer_messages: bool = False
     guardian_denial_reconsideration: bool = False
+    subagent_clear_inherited_context_window: bool = False
     developer_instructions: str | None = None
 
 
@@ -915,6 +916,11 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     image_resize_notice = _resolve_bool_setting(
         settings_data, "image_resize_notice", "MINICODE_IMAGE_RESIZE_NOTICE"
     )
+    subagent_clear_inherited_context_window = _resolve_bool_setting(
+        settings_data,
+        "subagent_clear_inherited_context_window",
+        "MINICODE_SUBAGENT_CLEAR_INHERITED_CONTEXT_WINDOW",
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1069,6 +1075,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         mcp_non_prefixed_tool_names=mcp_non_prefixed,
         retain_client_developer_messages=retain_client_dev,
         guardian_denial_reconsideration=guardian_denial_reconsideration,
+        subagent_clear_inherited_context_window=subagent_clear_inherited_context_window,
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 
