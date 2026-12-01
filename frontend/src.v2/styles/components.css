@@ -1306,6 +1306,29 @@ html[data-reduced-motion="true"] .mc-loading-indicator {
   background: var(--accent-primary);
 }
 
+.mc-git-gutter-add::before,
+.mc-git-gutter-modify::before,
+.mc-git-gutter-delete::before {
+  content: "";
+  display: block;
+  width: 2px;
+  height: 100%;
+  margin-left: 2px;
+  border-radius: var(--radius-full);
+}
+.mc-git-gutter-add::before {
+  background: var(--diff-add-text);
+}
+.mc-git-gutter-modify::before {
+  background: var(--accent-primary);
+}
+.mc-git-gutter-delete::before {
+  height: 4px;
+  margin-top: calc(100% - 4px);
+  width: 6px;
+  background: var(--diff-del-text);
+}
+
 .agent-edit-review-bar {
   position: absolute;
   right: 18px;

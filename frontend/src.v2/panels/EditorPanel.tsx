@@ -39,6 +39,7 @@ import {
   markdownHeadingSlug,
 } from "../lib/markdown";
 import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
+import { useGitGutterDecorations } from "./useGitGutterDecorations";
 import { AgentEditReviewBar } from "../components/AgentEditReviewBar";
 import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
 import { openImagePreviewOverlay } from "../components/image-preview/image-preview-state";
@@ -968,6 +969,25 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     turnDiff,
     workingDirectory,
     editorEpoch,
+  });
+
+  useGitGutterDecorations({
+    editorRef,
+    path: activeTab?.path,
+    content: activeTab?.content,
+    readOnly: Boolean(activeTab?.readOnly),
+    workingDirectory,
+    owner: activeTab ? resolveEditorWorkspaceOwner(activeTab.workspaceOwner, activeTab.path, workingDirectory) : undefined,
+    editorEpoch,
+    enabled: Boolean(
+      activeTab
+      && !canRenderMarkdown
+      && !isPreviewableMediaPath(activeTab.path)
+      && isEditablePath(activeTab.path)
+      && !activeTab.loading
+      && !activeTab.error
+      && !activeTab.largeFile,
+    ),
   });
 
   useEffect(() => {
