@@ -69,13 +69,97 @@ def installed(config, artifacts):
     return registry
 
 
-def policy_for(registry, config, *, info=None, child=False, background=False, mode="confirm", base=None):
-    snapshot = ModelExecutionSnapshot(config=config, llm=None, provider="custom", model="runtime-gates", model_info=info)
+def policy_for(registry, config, *, info=None, child=False, background=False, mode="confirm", base=None, model="runtime-gates"):
+    snapshot = ModelExecutionSnapshot(config=config, llm=None, provider="custom", model=model, model_info=info)
     if child:
         base = subagent_toolset_policy(execution_profile=build_agent_execution_profile(background=background), permission_mode=mode)
     return effective_toolset_policy(base_policy=base, tool_registry=registry, disabled_tools=set(),
         requires_explicit_workspace=False, workspace_root=None, permission_mode=mode,
         model_execution=snapshot, is_subagent=child)
+
+
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("features,metadata,shell_available,patch_available", [
+    ({}, {}, True, True),
+    ({"shell_tool": False}, {}, False, True),
+    ({}, {"shell_type": "disabled"}, False, True),
+    ({"shell_tool": True}, {"shell_type": "disabled"}, False, True),
+    ({}, {"shell_type": "unified_exec", "apply_patch_tool_type": "freeform"}, True, True),
+    ({}, {"apply_patch_tool_type": None}, True, False),
+    ({}, {"apply_patch_tool_type": "function"}, True, True),
+])
+def test_shell_and_patch_source_gates_cover_schema_discovery_and_execution(
+    artifacts, child, features, metadata, shell_available, patch_available,
+):
+    from backend.tools.apply_patch import ApplyPatchTool
+    from backend.tools.command_tool import RunCommandTool
+    from backend.tools.monitor_tool import MonitorTool
+
+    config = configured({"features": features})
+    registry = installed(config, artifacts)
+    for tool in (RunCommandTool(artifacts), MonitorTool(), ApplyPatchTool()):
+        registry.register(tool)
+    info = replace(model_info(), extra=metadata)
+    policy = policy_for(registry, config, info=info, child=child)
+    expected = {"run_command": shell_available, "monitor": shell_available, "apply_patch": patch_available}
+    for nested in (False, True):
+        surface = replace(policy.with_active_tool_selection(expected), nested_surface=nested, code_mode_only=False)
+        names = {schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=surface)}
+        context = ToolExecutionContext(permission=PermissionContext(), metadata={ACTIVE_TOOLSET_POLICY_METADATA_KEY: surface})
+        for name, available in expected.items():
+            assert (name in names) is available
+            view = registry.get_schema_view(name, toolset_policy=surface)
+            assert bool(view and (view.direct or view.code_mode_available)) is available
+            assert (not toolset_policy_guard_reason(ToolCallEvent("gate", name, {}), registry, context)) is available
+
+
+def test_shell_and_patch_gates_recompute_at_step_boundary_without_mutating_admitted_policy(artifacts):
+    from backend.tools.apply_patch import ApplyPatchTool
+    from backend.tools.command_tool import RunCommandTool
+    from backend.tools.monitor_tool import MonitorTool
+
+    registry = ToolRegistry()
+    for tool in (RunCommandTool(artifacts), MonitorTool(), ApplyPatchTool()):
+        registry.register(tool)
+    enabled = configured()
+    disabled = configured({"features": {"shell_tool": False}})
+    admitted = policy_for(registry, enabled, info=model_info())
+    later = policy_for(registry, disabled, info=replace(model_info(), extra={"apply_patch_tool_type": None}))
+    restored = policy_for(registry, enabled, info=model_info())
+    names = lambda policy: {schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=policy)}
+    gated = {"run_command", "monitor", "apply_patch"}
+    assert gated <= names(admitted)
+    assert not gated & names(later)
+    assert gated <= names(restored)
+    assert gated <= names(admitted)
+
+
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("overrides,available", [
+    ({}, True),
+    ({"shell_type": "disabled", "apply_patch_tool_type": None}, False),
+])
+def test_receiving_model_overrides_catalog_execution_capabilities(artifacts, child, overrides, available):
+    from backend.llm.model_request_policy import source_model_request_capabilities
+    from backend.tools.apply_patch import ApplyPatchTool
+    from backend.tools.command_tool import RunCommandTool
+    from backend.tools.monitor_tool import MonitorTool
+
+    model = "gpt-6-astra"
+    config = configured()
+    registry = ToolRegistry()
+    for tool in (RunCommandTool(artifacts), MonitorTool(), ApplyPatchTool()):
+        registry.register(tool)
+    info = replace(model_info(), id=model, extra=overrides)
+    capabilities = source_model_request_capabilities(model, info)
+    assert capabilities["shell_type"] == overrides.get("shell_type", "shell_command")
+    assert capabilities["apply_patch_tool_type"] == overrides.get("apply_patch_tool_type", "freeform")
+    policy = policy_for(registry, config, info=info, child=child, model=model)
+    names = {schema["function"]["name"] for schema in registry.get_schemas(toolset_policy=policy)}
+    context = ToolExecutionContext(permission=PermissionContext(), metadata={ACTIVE_TOOLSET_POLICY_METADATA_KEY: policy})
+    for name in ("run_command", "monitor", "apply_patch"):
+        assert (name in names) is available
+        assert (not toolset_policy_guard_reason(ToolCallEvent("catalog", name, {}), registry, context)) is available
 
 
 @pytest.mark.parametrize("supported,features,expected", [

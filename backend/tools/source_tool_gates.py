@@ -6,6 +6,26 @@ from typing import Any
 from backend.llm.model_request_policy import source_model_request_capabilities
 
 
+def source_execution_tool_denials(config: Any, registry: Any, *, model: str = "",
+                                  definition: Any = None) -> set[str]:
+    """Apply source model/config gates to every receiving step's tool surface.
+
+    A third-party model with no declaration retains MiniCode's compatibility
+    surface. Explicit null patch support and disabled shells remain authoritative.
+    """
+    supported = source_model_request_capabilities(model or config.llm.model, definition)
+    shell_available = config.feature_flags.enabled("shell_tool") and supported.get("shell_type") != "disabled"
+    denied = {
+        name for name in registry.list_tools()
+        if not shell_available and (
+            registry.get_tool_spec(name).capability.startswith("shell.") or name == "monitor"
+        )
+    }
+    if "apply_patch_tool_type" in supported and supported["apply_patch_tool_type"] is None:
+        denied.add("apply_patch")
+    return denied
+
+
 def source_utility_tool_gates(config: Any, *, model: str = "", definition: Any = None,
                               is_subagent: bool = False) -> dict[str, bool]:
     effective = config.config_layer_stack.effective_config() if config.config_layer_stack is not None else {}

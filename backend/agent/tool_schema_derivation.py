@@ -124,6 +124,9 @@ def effective_toolset_policy(
     model_info = model_execution.model_info if model_execution is not None else model_info
     if config is not None:
         from backend.tools.catalog import tool_spec_from_instance
+        from backend.tools.source_tool_gates import source_execution_tool_denials
+
+        denied.update(source_execution_tool_denials(config, tool_registry, model=model_name, definition=model_info))
 
         registration_policy = (base_policy or ToolsetPolicy.default()).with_disabled_tools(disabled_tools)
 
