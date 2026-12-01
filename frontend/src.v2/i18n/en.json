@@ -3028,5 +3028,15 @@
   "复制日志": "Copy log",
   "清空当前输出": "Clear output",
   "当前通道暂无输出": "No output in this channel",
-  "已复制输出日志": "Output log copied"
+  "已复制输出日志": "Output log copied",
+  "十六进制视图": "Hex view",
+  "文件大小": "Size",
+  "偏移量": "Offset",
+  "跳转": "Go",
+  "搜索字节或文本": "Search hex or text",
+  "未找到匹配": "No match",
+  "第 {from}–{to} 字节 / 共 {total} 字节": "Bytes {from}–{to} of {total}",
+  "正在加载二进制内容...": "Loading binary content...",
+  "无法加载十六进制内容": "Unable to load binary content",
+  "空文件": "Empty file"
 }

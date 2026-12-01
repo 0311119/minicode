@@ -3,6 +3,7 @@ from __future__ import annotations
 from backend.async_cleanup import to_thread_cancel_safe
 
 import asyncio
+import base64
 from contextlib import aclosing, asynccontextmanager, suppress
 import json
 from pathlib import Path
@@ -556,6 +557,42 @@ def create_workspace_router() -> APIRouter:
     ) -> dict[str, object]:
         """Return a bounded, parser-backed preview for a workspace deliverable."""
         return await _call(service, "preview_file", path)
+
+    @router.get("/hex")
+    async def workspace_hex_file_api(
+        path: str = Query(..., min_length=1),
+        workspace_root: str = Query(..., min_length=1),
+        offset: int = Query(0, ge=0),
+        limit: int = Query(4096, ge=1, le=16384),
+        service=Depends(_request_service),
+    ) -> dict[str, object]:
+        """Return a bounded paginated binary slice encoded as base64 for Hex viewer."""
+        if isinstance(service, ExecutorEditorService):
+            raise HTTPException(status_code=501, detail="远端执行环境暂不支持分页十六进制读取。")
+
+        def _read_page() -> dict[str, object]:
+            resolved = service.resolve_workspace_path(path, follow_final_symlink=False)
+            service.ensure_editor_file_allowed(
+                service.workspace_root_path() / service.normalize_workspace_relative(path),
+                operation="read",
+                resolved_path=resolved,
+            )
+            if not resolved.is_file():
+                raise HTTPException(status_code=404, detail=f"未找到文件：{path}")
+            size_bytes = resolved.stat().st_size
+            clamped_offset = min(max(0, offset), size_bytes)
+            with resolved.open("rb") as fh:
+                fh.seek(clamped_offset)
+                chunk = fh.read(limit)
+            return {
+                "path": path,
+                "size_bytes": size_bytes,
+                "offset": clamped_offset,
+                "limit": limit,
+                "bytes_b64": base64.b64encode(chunk).decode("ascii"),
+            }
+
+        return await to_thread_cancel_safe(_read_page)
 
     @router.put("/file", response_model=WorkspaceFileResponse)
     async def workspace_write_file_api(

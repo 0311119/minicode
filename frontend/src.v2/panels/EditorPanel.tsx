@@ -41,6 +41,7 @@ import {
 import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
 import { useGitGutterDecorations } from "./useGitGutterDecorations";
 import { useGitBlameDecoration } from "./useGitBlameDecoration";
+import { HexBinaryViewer } from "./HexBinaryViewer";
 import {
   invalidateWorkspaceEditorConfigCache,
   resolveEditorConfigForFile,
@@ -1134,12 +1135,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       if (!currentTab?.loading || !samePendingFileRead(currentTab, tab)) return;
       callback();
     };
-    if (isImagePath(path) || isPdfPath(path)) {
-      commit(() => markTabLoaded(path, "", null));
-      return;
-    }
-    if (!isEditablePath(path)) {
-      commit(() => markTabLoaded(path, "", `${basename(path)} is not a text file that can be edited here.`));
+    if (isImagePath(path) || isPdfPath(path) || !isEditablePath(path)) {
+      commit(() => markTabLoaded(path, "", null, undefined, !isEditablePath(path) ? { readOnly: true } : undefined));
       return;
     }
     try {
@@ -2208,6 +2205,12 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             <ImageViewer path={activeTab.path} workingDirectory={workingDirectory} />
           ) : isPdfPath(activeTab.path) ? (
             <PdfViewer path={activeTab.path} workingDirectory={workingDirectory} />
+          ) : !isEditablePath(activeTab.path) ? (
+            <HexBinaryViewer
+              path={activeTab.path}
+              workingDirectory={workingDirectory}
+              owner={resolveEditorWorkspaceOwner(activeTab.workspaceOwner, activeTab.path, workingDirectory)}
+            />
           ) : !activeTab.loading && activeTab.largeFile ? (
             <LargeFileNotice tab={activeTab} />
           ) : canRenderMarkdown ? (
