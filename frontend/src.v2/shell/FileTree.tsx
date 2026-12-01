@@ -21,7 +21,7 @@ import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
 import type { FileTreeRevealRequest } from "../stores/types";
 import { isDesktop, fsListTree, fsSearchFiles, trustWorkspace } from "../desktop/runtime";
-import { workspaceHasConversation } from "../protocol/workspace-owner";
+import { workspaceHasConversation, workspaceRequestOwner } from "../protocol/workspace-owner";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import {
   type GitStatus,
@@ -59,6 +59,7 @@ import {
   normalizeChangePath,
   parentTreePath,
   countVisibleNodes,
+  shouldOpenCreatedFileInEditor,
 } from "./fileTreeHelpers";
 import { TreeNode } from "./FileTreeNode";
 import { FileContextMenu } from "./FileTreeContextMenu";
@@ -548,10 +549,29 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
       pushToast(tr("工作区已切换，新建文件已取消；请在当前工作区重新选择。"), "warning");
       return;
     }
+    const createConversationId = useAppStore.getState().conversationId;
+    const createOwner = workspaceRequestOwner();
     const targetPath = isDesktop() ? joinWorkspacePath(workingDirectory, path) : path;
     try {
       await writeWorkspaceFile(targetPath, "", workingDirectory);
       void refresh();
+      const current = useAppStore.getState();
+      const currentOwner = workspaceRequestOwner();
+      if (
+        shouldOpenCreatedFileInEditor(targetPath)
+        && workspaceRootsEqual(workingDirectory, current.workingDirectory)
+        && current.conversationId === createConversationId
+        && currentOwner?.session_id === createOwner?.session_id
+        && currentOwner?.conversation_id === createOwner?.conversation_id
+      ) {
+        const label = targetPath.split(/[/\\]/).filter(Boolean).pop() ?? targetPath;
+        current.openEditorFile(targetPath, label, {
+          exact: true,
+          preview: false,
+          ...(createOwner ? { workspaceOwner: createOwner } : {}),
+        });
+        onNavigate?.();
+      }
     } catch (error) {
       await showAlert({ title: tr("创建失败"), message: error instanceof Error ? error.message : String(error) });
     }
@@ -790,6 +810,7 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
           menu={contextMenu}
           workingDirectory={contextMenu.workspaceRoot}
           onRefresh={() => void refresh()}
+          onNavigate={onNavigate}
           onClose={() => setContextMenu(null)}
         />
       )}

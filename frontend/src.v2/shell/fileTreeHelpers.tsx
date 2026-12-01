@@ -10,6 +10,7 @@ import {
 } from "../lib/workspace-path";
 import {
   isPreviewableMediaPath,
+  isTextMediaType,
   mediaTypeForPath,
 } from "../lib/media-types";
 import { formatBytes } from "../lib/format-bytes";
@@ -215,6 +216,14 @@ export { mediaTypeForPath };
 
 export const isPreviewableFile = (path: string): boolean =>
   isPreviewableMediaPath(path);
+
+export const shouldOpenCreatedFileInEditor = (path: string): boolean => {
+  if (isTextMediaType("", path)) return true;
+  const name = path.split(/[/\\]/).filter(Boolean).pop() ?? "";
+  if (!name) return false;
+  const dot = name.lastIndexOf(".");
+  return dot <= 0;
+};
 
 export const isHiddenSearchResult = (result: FileSearchResult): boolean => {
   const parts = result.path.split(/[/\\]/).filter(Boolean);

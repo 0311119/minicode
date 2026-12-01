@@ -1,5 +1,5 @@
 import { useI18n } from "../i18n";
-import { workspaceFileOwner, workspaceHasConversation } from "../protocol/workspace-owner";
+import { workspaceFileOwner, workspaceHasConversation, workspaceRequestOwner } from "../protocol/workspace-owner";
 import { ContextMenu } from "../components/ContextMenu";
 import {
   Copy,
@@ -35,17 +35,20 @@ import {
   joinWorkspacePath,
   parentTreePath,
   normalizeChangePath,
+  shouldOpenCreatedFileInEditor,
 } from "./fileTreeHelpers";
 
 export const FileContextMenu = ({
   menu,
   workingDirectory,
   onRefresh,
+  onNavigate,
   onClose,
 }: {
   menu: ContextMenuState;
   workingDirectory: string;
   onRefresh: () => void;
+  onNavigate?: () => void;
   onClose: () => void;
 }) => {
   const { t: tr } = useI18n();
@@ -79,12 +82,31 @@ export const FileContextMenu = ({
     const name = await showPrompt({ title: tr("新建文件"), message: tr("文件名："), placeholder: "example.ts" });
     if (!name) return;
     if (!continueMenuAction()) return;
+    const createConversationId = useAppStore.getState().conversationId;
+    const createOwner = workspaceRequestOwner();
     const base = menu.path === "." ? "" : menu.path.replace(/[\\/]+$/, "");
     const path = base ? `${base}/${name}` : name;
     const targetPath = isDesktop() ? joinWorkspacePath(workingDirectory, path) : path;
     try {
       await writeWorkspaceFile(targetPath, "", workingDirectory);
       onRefresh();
+      const current = useAppStore.getState();
+      const currentOwner = workspaceRequestOwner();
+      if (
+        shouldOpenCreatedFileInEditor(targetPath)
+        && workspaceRootsEqual(workingDirectory, current.workingDirectory)
+        && current.conversationId === createConversationId
+        && currentOwner?.session_id === createOwner?.session_id
+        && currentOwner?.conversation_id === createOwner?.conversation_id
+      ) {
+        const label = targetPath.split(/[/\\]/).filter(Boolean).pop() ?? targetPath;
+        current.openEditorFile(targetPath, label, {
+          exact: true,
+          preview: false,
+          ...(createOwner ? { workspaceOwner: createOwner } : {}),
+        });
+        onNavigate?.();
+      }
     } catch (error) {
       await showAlert({ title: tr("创建失败"), message: error instanceof Error ? error.message : String(error) });
     }
