@@ -20,6 +20,7 @@ export function loadMiniCodeEditorFeatures(): Promise<unknown[]> {
     import("monaco-editor/features/inlineCompletions/register.js"),
     import("monaco-editor/features/contextmenu/register.js"),
     import("monaco-editor/features/bracketMatching/register.js"),
+    import("monaco-editor/features/linkedEditing/register.js"),
     import("monaco-editor/features/indentation/register.js"),
     import("monaco-editor/features/multicursor/register.js"),
     import("monaco-editor/features/linesOperations/register.js"),

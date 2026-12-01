@@ -650,6 +650,11 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const markdownSessions = useRef(new Map<string, MarkdownEditorSession>());
   const [editorEpoch, setEditorEpoch] = useState(0);
   const [problemsSummary, setProblemsSummary] = useState({ errors: 0, warnings: 0, activeErrors: 0, activeWarnings: 0 });
+  const [bufferFormat, setBufferFormat] = useState<{ insertSpaces: boolean; tabSize: number; eol: "LF" | "CRLF" }>({
+    insertSpaces: preferences.insertSpaces,
+    tabSize: preferences.tabSize,
+    eol: "LF",
+  });
   useEffect(() => {
     const monaco = monacoRef.current;
     const compute = () => {
@@ -1048,6 +1053,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   };
 
   const handleSetActive = (path: string, target?: EditorTarget) => {
+    if (activeTabPath && !editorPathsEqual(path, activeTabPath, workingDirectory)) {
+      saveTabOnBlurRef.current(activeTabPath);
+    }
     persistReadingPositionRef.current();
     if (target?.line && !navigating.current) {
       const position = editorRef.current?.getPosition();
@@ -1168,6 +1176,37 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     savingPathsRef.current.set(tab.id, request);
     return request;
   };
+  const saveTabRef = useRef(saveTab);
+  saveTabRef.current = saveTab;
+  const saveTabOnBlurRef = useRef<(targetPath?: string | null) => void>(() => {});
+  saveTabOnBlurRef.current = (targetPath) => {
+    const state = useAppStore.getState();
+    if (state.workbenchPreferences.autoSave !== "onFocusChange" || !state.workingDirectory) return;
+    const lookupPath = targetPath ?? state.activeTabPath;
+    if (!lookupPath) return;
+    const target = state.editorTabs.find((entry) => editorPathsEqual(entry.path, lookupPath, state.workingDirectory));
+    if (!target || target.readOnly || target.loading || target.error || target.largeFile
+      || target.externalChanged || target.content === target.original) return;
+    void saveTabRef.current(target, state.workingDirectory, false);
+  };
+  useEffect(() => {
+    if (preferences.autoSave !== "afterDelay" || !workingDirectory) return;
+    const delay = Math.max(200, Number(preferences.autoSaveDelay) || 1000);
+    const dirtyTabs = tabs.filter((tab) => (
+      !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile
+      && !tab.externalChanged && tab.content !== tab.original
+    ));
+    if (!dirtyTabs.length) return;
+    const timers = dirtyTabs.map((tab) => window.setTimeout(() => {
+      const current = useAppStore.getState();
+      if (!workspaceRootsEqual(current.workingDirectory, workingDirectory)) return;
+      const latest = current.editorTabs.find((entry) => entry.id === tab.id);
+      if (!latest || latest.readOnly || latest.loading || latest.error || latest.largeFile
+        || latest.externalChanged || latest.content === latest.original) return;
+      void saveTabRef.current(latest, workingDirectory, false);
+    }, delay));
+    return () => { timers.forEach((id) => window.clearTimeout(id)); };
+  }, [preferences.autoSave, preferences.autoSaveDelay, tabs, workingDirectory]);
 
   const save = async () => {
     if (!activeTab) {
@@ -1239,6 +1278,39 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     // Reload cached buffers once when their workspace becomes visible again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workingDirectory]);
+
+  useEffect(() => {
+    if (!activeTab) {
+      setBufferFormat({ insertSpaces: preferences.insertSpaces, tabSize: preferences.tabSize, eol: "LF" });
+      return;
+    }
+    const monaco = monacoRef.current;
+    const rawModel = (editorRef.current?.getModel?.() as import("monaco-editor").editor.ITextModel | null | undefined)
+      ?? (monaco?.editor?.getModel && activeMonacoUri ? monaco.editor.getModel(monaco.Uri.parse(activeMonacoUri)) : null);
+    const model = rawModel && !(rawModel as { isDisposed?: () => boolean }).isDisposed?.() ? rawModel : null;
+    const sync = () => {
+      const fallbackEol: "LF" | "CRLF" = (activeTab.content ?? "").includes("\r\n") ? "CRLF" : "LF";
+      if (!model || typeof model.getOptions !== "function") {
+        setBufferFormat({ insertSpaces: preferences.insertSpaces, tabSize: preferences.tabSize, eol: fallbackEol });
+        return;
+      }
+      const opts = model.getOptions();
+      const eolSeq = typeof model.getEndOfLineSequence === "function" ? model.getEndOfLineSequence() : undefined;
+      const eol: "LF" | "CRLF" = eolSeq === 1 ? "CRLF" : eolSeq === 0 ? "LF" : fallbackEol;
+      setBufferFormat({
+        insertSpaces: typeof opts?.insertSpaces === "boolean" ? opts.insertSpaces : preferences.insertSpaces,
+        tabSize: typeof opts?.tabSize === "number" ? opts.tabSize : preferences.tabSize,
+        eol,
+      });
+    };
+    sync();
+    const optSub = model && typeof model.onDidChangeOptions === "function" ? model.onDidChangeOptions(sync) : undefined;
+    const contentSub = model && typeof model.onDidChangeContent === "function" ? model.onDidChangeContent(sync) : undefined;
+    return () => {
+      optSub?.dispose?.();
+      contentSub?.dispose?.();
+    };
+  }, [activeTab, activeMonacoUri, editorEpoch, preferences.insertSpaces, preferences.tabSize]);
 
   const reloadFileFromDisk = async (
     path: string,
@@ -1969,7 +2041,11 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                       cancelInlinePrediction(editor);
                     }
                   });
+                  const blurSubscription = (editor as unknown as { onDidBlurEditorText?: (cb: () => void) => { dispose: () => void } }).onDidBlurEditorText?.(() => {
+                    saveTabOnBlurRef.current();
+                  });
                   editor.onDidDispose(() => {
+                    blurSubscription?.dispose();
                     tabAcceptance?.dispose();
                     keyDownSubscription?.dispose();
                     setPredictionReady(false);
@@ -1986,19 +2062,20 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   readOnly: Boolean(activeTab.readOnly),
                   fontFamily: codeFontFamily(),
                   fontSize: codeFontSize,
-                  lineHeight: Math.round(codeFontSize * 1.8),
+                  lineHeight: Math.round(codeFontSize * (preferences.lineHeightRatio || 1.8)),
                   minimap: { enabled: minimap },
-                  scrollBeyondLastLine: false,
+                  scrollBeyondLastLine: preferences.scrollBeyondLastLine,
                   wordWrap: wordWrap ? "on" : "off",
-                  fontLigatures: false,
+                  fontLigatures: preferences.fontLigatures,
                   tabSize: preferences.tabSize,
                   insertSpaces: preferences.insertSpaces,
-                  detectIndentation: false,
+                  detectIndentation: preferences.detectIndentation,
+                  linkedEditing: preferences.linkedEditing,
                   lineNumbers: preferences.lineNumbers ? "on" : "off",
                   cursorBlinking: reducedMotion ? "solid" : "smooth",
                   cursorSmoothCaretAnimation: reducedMotion ? "off" : "on",
                   renderLineHighlight: "all",
-                  renderWhitespace: "selection",
+                  renderWhitespace: preferences.renderWhitespace,
                   roundedSelection: false,
                   padding: { top: 0, bottom: 16 },
                   lineNumbersMinChars: 1,
@@ -2054,6 +2131,59 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             {activeTab?.readOnly && (
               <span className="inline-flex items-center gap-1" title={tr("MiniCode 生成的只读工具结果")}>
                 <LockKeyhole size={14} /> {tr("只读")}</span>
+            )}
+            {activeTab && !canRenderMarkdown && !isImagePath(activeTab.path) && !isPdfPath(activeTab.path) && (
+              <>
+                <SelectMenu
+                  className="mc-editor-indent-select"
+                  ariaLabel={tr("缩进模式与宽度")}
+                  title={bufferFormat.insertSpaces ? tr("Spaces: {v0}", { v0: bufferFormat.tabSize }) : tr("Tabs: {v0}", { v0: bufferFormat.tabSize })}
+                  align="end"
+                  value={`${bufferFormat.insertSpaces ? "spaces" : "tabs"}:${bufferFormat.tabSize}`}
+                  onValueChange={(value) => {
+                    const [mode, rawSize] = value.split(":");
+                    const insertSpaces = mode !== "tabs";
+                    const tabSize = Number(rawSize) || 4;
+                    const monaco = monacoRef.current;
+                    const model = (editorRef.current?.getModel?.() as import("monaco-editor").editor.ITextModel | null | undefined)
+                      ?? (monaco?.editor?.getModel && activeMonacoUri ? monaco.editor.getModel(monaco.Uri.parse(activeMonacoUri)) : null);
+                    if (model && typeof model.updateOptions === "function" && !(model as { isDisposed?: () => boolean }).isDisposed?.()) {
+                      model.updateOptions({ insertSpaces, tabSize });
+                    }
+                    useAppStore.getState().setWorkbenchPreferences({ insertSpaces, tabSize });
+                    setBufferFormat((prev) => ({ ...prev, insertSpaces, tabSize }));
+                  }}
+                >
+                  {[2, 4, 8].map((size) => <option key={`spaces:${size}`} value={`spaces:${size}`}>{tr("Spaces: {v0}", { v0: size })}</option>)}
+                  {[2, 4, 8].map((size) => <option key={`tabs:${size}`} value={`tabs:${size}`}>{tr("Tabs: {v0}", { v0: size })}</option>)}
+                </SelectMenu>
+                <span className="mc-editor-status-encoding" title={tr("文件编码")}>UTF-8</span>
+                {activeTab.readOnly ? (
+                  <span className="mc-editor-status-eol">{bufferFormat.eol}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="mc-editor-status-eol"
+                    title={tr("行尾序列：点击切换为 {v0}", { v0: bufferFormat.eol === "LF" ? "CRLF" : "LF" })}
+                    aria-label={tr("行尾序列：点击切换为 {v0}", { v0: bufferFormat.eol === "LF" ? "CRLF" : "LF" })}
+                    onClick={() => {
+                      const nextEol: "LF" | "CRLF" = bufferFormat.eol === "LF" ? "CRLF" : "LF";
+                      const monaco = monacoRef.current;
+                      const model = (editorRef.current?.getModel?.() as import("monaco-editor").editor.ITextModel | null | undefined)
+                        ?? (monaco?.editor?.getModel && activeMonacoUri ? monaco.editor.getModel(monaco.Uri.parse(activeMonacoUri)) : null);
+                      if (model && typeof model.pushEOL === "function" && !(model as { isDisposed?: () => boolean }).isDisposed?.()) {
+                        model.pushEOL(nextEol === "CRLF" ? 1 : 0);
+                      } else {
+                        const converted = (activeTab.content ?? "").replace(/\r\n|\r|\n/g, nextEol === "CRLF" ? "\r\n" : "\n");
+                        updateTabContent(activeTab.path, converted);
+                      }
+                      setBufferFormat((prev) => ({ ...prev, eol: nextEol }));
+                    }}
+                  >
+                    {bufferFormat.eol}
+                  </button>
+                )}
+              </>
             )}
             {activeTab && canAskAboutSelection && !canRenderMarkdown ? (
               <SelectMenu

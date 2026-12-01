@@ -15,6 +15,14 @@ export interface WorkbenchPreferences {
   minimap: boolean;
   tabSize: number;
   insertSpaces: boolean;
+  detectIndentation: boolean;
+  linkedEditing: boolean;
+  fontLigatures: boolean;
+  lineHeightRatio: number;
+  renderWhitespace: "none" | "boundary" | "selection" | "trailing" | "all";
+  scrollBeyondLastLine: boolean;
+  autoSave: "off" | "afterDelay" | "onFocusChange";
+  autoSaveDelay: number;
   formatOnSave: boolean;
   lineNumbers: boolean;
   stickyScroll: boolean;
@@ -38,6 +46,8 @@ export const defaultWorkbenchPreferences: WorkbenchPreferences = {
   aiEnabled: false, aiModel: "", aiProvider: "", aiMaxTokens: 256,
   proseSize: 14,
   wordWrap: true, minimap: true, tabSize: 4, insertSpaces: true,
+  detectIndentation: true, linkedEditing: false, fontLigatures: false, lineHeightRatio: 1.8,
+  renderWhitespace: "selection", scrollBeyondLastLine: false, autoSave: "off", autoSaveDelay: 1000,
   formatOnSave: false, lineNumbers: true, stickyScroll: true, previewTabs: true, snippets: [],
 };
 export function migrateWorkbenchPreferences(stored: Partial<WorkbenchPreferences> & { speechVocabulary?: string }): WorkbenchPreferences {

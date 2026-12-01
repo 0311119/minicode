@@ -265,6 +265,31 @@
 .mc-editor-status-file { flex: 1 1 0; min-width: 40px; overflow: hidden; text-overflow: ellipsis; }
 .mc-editor-status-file[data-dirty] { color: var(--state-warning); }
 .mc-editor-status-size { font-variant-numeric: tabular-nums; }
+.mc-editor-status-encoding { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.mc-editor-status-eol { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+button.mc-editor-status-eol {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+button.mc-editor-status-eol:hover { background: var(--surface-hover); color: var(--text-primary); }
+button.mc-editor-status-eol:focus-visible { outline: 1px solid var(--accent-primary); outline-offset: -1px; }
+.mc-editor-indent-select .mc-select-trigger {
+  height: 22px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.mc-editor-indent-select .mc-select-trigger:hover { background: var(--surface-hover); color: var(--text-primary); }
 .mc-editor-status-save { flex: 0 0 auto; }
 .mc-editor-status-cursor { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 button.mc-editor-status-cursor {
