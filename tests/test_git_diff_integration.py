@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from backend.diff.git_integration import GitCommandError, get_working_tree_diff, is_git_worktree
+from backend.diff.git_integration import GitCommandError, get_uncommitted_diff, get_working_tree_diff, is_git_worktree
 from backend.diff.git_integration import get_staged_diff, get_untracked_files, stage_file, unstage_all, unstage_file
 from backend.services.workspace_api_service import workspace_git_diff_payload, workspace_git_status_payload, workspace_git_worktree_payload
 from backend.workspace.worktree import WorktreeManager
@@ -356,6 +356,57 @@ def test_structured_diff_keeps_unicode_and_renamed_paths(audit_repo: Path) -> No
     assert working.total_additions == 1
     assert working.total_deletions == 1
     assert working.raw.startswith("diff --git ")
+
+
+@pytest.mark.parametrize("reader, staged", [
+    (get_working_tree_diff, False),
+    (get_staged_diff, True),
+    (get_uncommitted_diff, False),
+])
+@pytest.mark.parametrize("binary", [False, True])
+@pytest.mark.parametrize("summary_only", [False, True])
+def test_structured_diff_hides_an_entirely_whitespace_only_change(
+    audit_repo: Path, reader, staged: bool, binary: bool, summary_only: bool,
+) -> None:
+    (audit_repo / "plain.txt").write_text(" before  \n", encoding="utf-8")
+    if staged:
+        _git(audit_repo, "add", "plain.txt")
+
+    shown = asyncio.run(reader(str(audit_repo), hide_whitespace=False, binary=binary, summary_only=summary_only))
+    assert [item.path for item in shown.files] == ["plain.txt"]
+    assert shown.total_additions == shown.total_deletions == 1
+    if not summary_only:
+        assert "+ before  \n" in shown.files[0].patch
+
+    hidden = asyncio.run(reader(str(audit_repo), hide_whitespace=True, binary=binary, summary_only=summary_only))
+    assert hidden.files == []
+    assert hidden.total_additions == hidden.total_deletions == 0
+    assert hidden.raw == ""
+    assert (audit_repo / "plain.txt").read_text(encoding="utf-8") == " before  \n"
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_structured_diff_whitespace_filter_preserves_real_edits_and_renames(audit_repo: Path, binary: bool) -> None:
+    (audit_repo / "plain.txt").write_text("real change\n", encoding="utf-8")
+    (audit_repo / "wild1.txt").write_text(" before  \n", encoding="utf-8")
+    _git(audit_repo, "mv", "old name.txt", "已重命名 文档.txt")
+
+    result = asyncio.run(get_uncommitted_diff(str(audit_repo), hide_whitespace=True, binary=binary))
+
+    files = {item.path: item for item in result.files}
+    assert set(files) == {"plain.txt", "已重命名 文档.txt"}
+    assert "+real change\n" in files["plain.txt"].patch
+    assert files["已重命名 文档.txt"].status == "R"
+    assert files["已重命名 文档.txt"].old_path == "old name.txt"
+    assert "rename from old name.txt" in files["已重命名 文档.txt"].patch
+    assert result.total_additions == result.total_deletions == 1
+
+
+def test_structured_diff_does_not_accept_malformed_metadata_as_empty() -> None:
+    from backend.diff.git_integration import _parse_diff_output
+
+    with pytest.raises(ValueError):
+        _parse_diff_output("invalid metadata\0", hide_whitespace=True)
 
 
 def test_staging_and_unstaging_only_affect_the_selected_literal_filename(audit_repo: Path) -> None:

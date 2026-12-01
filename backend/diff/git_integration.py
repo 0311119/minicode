@@ -56,7 +56,9 @@ _INDEX_RE = re.compile(r"^index ([0-9a-f]+)\.\.([0-9a-f]+)(?: [0-9]{6})?$", re.M
 
 
 def _parse_diff_output(output: str, *, hide_whitespace: bool = False, summary_only: bool = False) -> StructuredDiff:
-    if not output:
+    # With --patch -z, Git emits a lone separator when whitespace filtering
+    # removes every change. It contains neither metadata nor patch records.
+    if output in ("", "\0"):
         return StructuredDiff()
 
     # --raw -z and --patch describe the same Git snapshot. Take filenames
