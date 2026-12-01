@@ -356,6 +356,7 @@ class AgentSettings:
     # Expose only the code orchestration entry points to the model while
     # retaining ordinary tools for nested tool_exec calls.
     code_mode_only: bool = True
+    image_resize_notice: bool = False
 
 @dataclass(frozen=True)
 class UISettings:
@@ -911,6 +912,9 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     guardian_denial_reconsideration = _resolve_bool_setting(
         settings_data, "guardian_denial_reconsideration", "MINICODE_GUARDIAN_DENIAL_RECONSIDERATION"
     )
+    image_resize_notice = _resolve_bool_setting(
+        settings_data, "image_resize_notice", "MINICODE_IMAGE_RESIZE_NOTICE"
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1017,6 +1021,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
             if agent_data.get("approval_timeout_seconds") is not None
             else None
         ),
+        image_resize_notice=image_resize_notice,
     )
 
     # Token 预算

@@ -1604,6 +1604,7 @@ class ContextBuilder:
             conversation_id=str(getattr(state, "conversation_id", "") or ""),
             workspace_root=str(workspace_root or ""),
             retain_native_media=True,
+            emit_resize_notice=bool(getattr(self._agent_settings, "image_resize_notice", False)),
         )
         if attachment_plan.unavailable:
             raise AttachmentUnavailableError(attachment_plan.unavailable)
