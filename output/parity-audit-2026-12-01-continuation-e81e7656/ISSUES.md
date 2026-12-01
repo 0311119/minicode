@@ -81,6 +81,14 @@
   - 修复 `a9fa8bb4`：在 `EditorBreadcrumbs.tsx` 与 `EditorPanel.tsx` 复用 `documentSymbols` 防抖解析当前文档符号树并随光标追踪嵌套路径，点击符号面包屑即定位居中，出错/未启用服务时静默回退不弹干扰提示。`tsc --noEmit`、`check:ui-debt` 与 6 个前端套件 263/263 passed。
 - [ ] [BE-APP-SERVER-CORE-RPC-PARITY] [P2] AppServer 核心 RPC 增量补齐（本批补充 4 个高优先级 RPC，保留全量对照剩余边界）。
   - 修复 `6f1891d8`：在 `backend/app_server/service.py` 补齐 `fs/copy`（含自包含递归复制防护）、`configRequirements/read`、`thread/metadata/update`（更新 `gitInfo.branch` 与 `daybreakEnabled` 并在 `_serialize_thread` 回传）及 `thread/settings/update`（同步发送 `thread/settings/updated` 通知）。3 个 pytest 文件 63 passed，真实 `JsonRpcSession` 端到端校验脚本通过；其余少见 Codex v2 RPC 仍保留未完全覆盖边界。
+- [x] [FE-EDITOR-GIT-GUTTER-DECORATIONS] [P2] 编辑器 Git HEAD 基线装订线 Diff 装饰（新增/修改/删除三类行级标记）。
+  - 修复 `d83ebdd9`：新增 `frontend/src.v2/panels/useGitGutterDecorations.ts` 与 `components.css` 装订线样式，复用 `/api/workspace/git/file?source=uncommitted&side=old&format=raw` 获取工作区 Git 基线并通过动态规划最小编辑切片实时绘制 `mc-git-gutter-add|modify|delete` 装饰（不与 `useAgentEditReview` 会话审阅冲突；仅限装订线展示，未做点击行级还原弹窗）。`tsc --noEmit`、`check:ui-debt` 与 2 个前端套件（`EditorPanel.test.tsx` 205 + `EditorPanel.editor-controls.chain.test.tsx` 8）213/213 passed。
+- [x] [FE-EDITOR-EDITORCONFIG-AND-VSCODE-SNIPPETS] [P2] 工作区 `.editorconfig` 自动缩进解析与 `.vscode/*.code-snippets` / `.minicode/snippets.json` 代码片段按需加载。
+  - 修复 `a567e7bf`：新增 `frontend/src.v2/panels/workspaceEditorConfig.ts` 实现 `.editorconfig` 父级目录链合并（`root = true`、glob 与 brace 扩展、`indent_style`/`indent_size`/`tab_width`）与 JSONC 代码片段解析；在 `EditorPanel.tsx` 应用缩进选项并随工作区文件变更失效缓存，在 `editorSnippets.ts` 扩展全语言片段补全并在触发补全时按需加载工作区片段（避免打开无配置工作区时产生冗余读取）。`tsc --noEmit`、`check:ui-debt`、2 个前端套件（`EditorPanel.test.tsx` 205 + `EditorPreferencesSettings.persistence.chain.test.tsx` 7）212/212 passed，另通过 Vite SSR 加载验证 `.editorconfig`/JSONC 解析单测（`BATCH15_PURE_LOGIC_PASSED`）。
+- [ ] [BE-MARKETPLACE-UPGRADE] [P2] AppServer 插件市场增删与刷新升级 RPC（协议层已补齐，保留已装插件自动批量升级边界）。
+  - 修复 `5cb19200`：在 `backend/app_server/service.py` 复用 `MarketplaceRegistry` 与策略校验注册 `marketplace/add`、`marketplace/remove` 与 `marketplace/upgrade`（支持指定名称或批量刷新用户已注册市场并报告成功/失败列表；内置仅读市场保持只读）。4 个插件/AppServer pytest 文件 57 passed，真实 `JsonRpcSession` 增/升/删脚本通过；`marketplace/upgrade` 刷新市场目录索引而非自动重装升级所有已安装插件，故保留未勾全边界。
+- [ ] [HARNESS-USER-SHELL-COMMAND] [P2] AppServer 用户显式 Shell 命令执行与 Transcript 持久化（协议链已补齐，保留 Composer UI 入口边界）。
+  - 修复 `5cb19200`：在 `backend/app_server/service.py` 注册并实现 `thread/shellCommand`，在无活跃轮次时直接执行 shell 命令并限制输出大小/超时，通过 `session.notify` 推送 `turn/started`、`item/started`、`item/completed`、`turn/completed`，同步写入 user（`!command`）与 assistant `tool_calls` transcript 并可经 `thread/read(includeTurns=True)` 投影为 `commandExecution` item，无需请求 LLM。4 个 pytest 文件 57 passed + `JsonRpcSession` 实测（含非零退出码、transcript 持久化与活跃轮次拦截）通过；Composer 交互入口尚未接入 `thread/shellCommand`，故保留未勾全边界。
 
 ## 第 78 项：Read Aloud 的来源校正
 
