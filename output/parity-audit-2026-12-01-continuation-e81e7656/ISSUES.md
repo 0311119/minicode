@@ -73,10 +73,14 @@
   - 修复 `d5716568`：在 `backend/workspace/delivery.py` 与 `executor_delivery.py` 增加 `amend` 与 `stash_push/apply/pop/drop`（含 `validate_stash_ref` 参数校验与 `stashes` 列表），并在 `GitDelivery.tsx` 与 i18n 中提供修订复选与 Stash 面板及危险确认。真实临时 Git 仓库脚本通过，2 个 Git 相关 pytest 文件 18 passed（1 跳过），`tsc --noEmit`、`check:ui-debt` 与 3 个 Vitest 文件 33/33 passed（远端执行器分支未接真实远端虚拟机运行）。
 - [x] [FE-TERMINAL-SEARCH-AND-LINKS] [P2] 集成终端缓冲区搜索、可点击链接与选中自动复制。
   - 修复 `60b6ae79`：基于 `@xterm/xterm` 原生 `buffer.active`、`registerLinkProvider` 与 `onSelectionChange` 实现 `Mod+F` 搜索条、HTTP/HTTPS 与工作区 `file:line[:col]` 链接跳转以及 `terminalCopyOnSelect` 偏好控制（未引入新 npm 依赖；WebGL/Unicode11 插件未接入）。`tsc --noEmit`、`check:ui-debt` 与 4 个 Vitest 文件 93/93 passed。
-- [ ] [FE-EDITOR-COMPARE-WITH-AND-RULERS] [P2] 参考标尺列（`rulers`）与列选择模式（`columnSelection`）配置与菜单入口（保留对比工作流边界）。
-  - 修复 `6209c586`：在 `workbench-preferences.ts`、`EditorPreferencesSettings.tsx`、`EditorPanel.tsx` 与 `EditorActions.tsx` 接入 `rulers` 与 `columnSelection` 配置及菜单切换；`tsc --noEmit`、`check:ui-debt` 与 4 个 Vitest 文件 225/225 passed。编辑器内对比已保存/剪贴板工作流未实施，保留未勾全。
+- [x] [FE-EDITOR-COMPARE-WITH-AND-RULERS] [P2] 参考标尺列（`rulers`）、列选择模式（`columnSelection`）与编辑器对比工作流。
+  - 修复 `6209c586` + `da4698d8`：在 `workbench-preferences.ts`、`EditorPreferencesSettings.tsx`、`EditorPanel.tsx` 与 `EditorActions.tsx` 接入 `rulers` 与 `columnSelection` 配置及菜单切换，并复用 `MonacoDiffView.tsx` 在编辑器内实现「与已保存内容对比 / 与剪贴板对比」（保持底层 dirty model 挂载不销毁）。`tsc --noEmit`、`check:ui-debt` 与 `EditorPanel.test.tsx` 等回归测试（`6209c586` 225/225、`da4698d8` 218/218）全通过；未做真机 Playwright 截图。
 - [x] [FE-FILE-TREE-OPEN-EDITORS-SECTION] [P2] 文件树「已打开的编辑器」折叠分区、工具栏「全部折叠 / 定位当前文件」与右键「复制相对路径」。
-  - 修复 `6eaa15dd`：直接复用 `editorTabs` 与共享目录展开链在 `FileTree.tsx` 和 `FileTreeContextMenu.tsx` 接入上述能力（菜单禁用项用 `aria-disabled` 保持键盘导航可达性；文件拖拽与剪切粘贴仍保留在原条目待补）。`tsc --noEmit`、`check:ui-debt` 与 7 个 Vitest 文件 89/89 passed。
+  - 修复 `6eaa15dd` + `dd503d9d`：直接复用 `editorTabs` 与共享目录展开链在 `FileTree.tsx` 和 `FileTreeContextMenu.tsx` 接入上述能力，并以受控展开懒挂载及独立关闭按钮 `aria-label` 修复编辑器标签查找回归（菜单禁用项用 `aria-disabled` 保留键盘焦点可达性；文件拖拽与剪切粘贴仍保留在原条目待补）。`tsc --noEmit`、`check:ui-debt` 与 6 个关联前端套件 263/263 passed。
+- [x] [FE-EDITOR-BREADCRUMBS-SYMBOLS] [P2] 编辑器文件路径面包屑实时展示 AST 符号路径与跳转。
+  - 修复 `a9fa8bb4`：在 `EditorBreadcrumbs.tsx` 与 `EditorPanel.tsx` 复用 `documentSymbols` 防抖解析当前文档符号树并随光标追踪嵌套路径，点击符号面包屑即定位居中，出错/未启用服务时静默回退不弹干扰提示。`tsc --noEmit`、`check:ui-debt` 与 6 个前端套件 263/263 passed。
+- [ ] [BE-APP-SERVER-CORE-RPC-PARITY] [P2] AppServer 核心 RPC 增量补齐（本批补充 4 个高优先级 RPC，保留全量对照剩余边界）。
+  - 修复 `6f1891d8`：在 `backend/app_server/service.py` 补齐 `fs/copy`（含自包含递归复制防护）、`configRequirements/read`、`thread/metadata/update`（更新 `gitInfo.branch` 与 `daybreakEnabled` 并在 `_serialize_thread` 回传）及 `thread/settings/update`（同步发送 `thread/settings/updated` 通知）。3 个 pytest 文件 63 passed，真实 `JsonRpcSession` 端到端校验脚本通过；其余少见 Codex v2 RPC 仍保留未完全覆盖边界。
 
 ## 第 78 项：Read Aloud 的来源校正
 
