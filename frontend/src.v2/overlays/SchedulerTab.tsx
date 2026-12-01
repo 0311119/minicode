@@ -105,6 +105,15 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
   const [historyPage, setHistoryPage] = useState<{ runs: typeof scheduledTaskRuns; has_more: boolean; next_offset: number } | null>(null);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyError, setHistoryError] = useState("");
+  const historyRequest = useRef(0);
+  const resetHistory = () => {
+    historyRequest.current += 1;
+    setHistoryPage(null); setHistoryCount(8); setHistoryError(""); setHistoryLoading(false);
+  };
+  useLayoutEffect(() => {
+    if (!active) setHistoryLoading(false);
+    return () => { historyRequest.current += 1; };
+  }, [active]);
   const effectiveSchedule = useMemo(
     () => presetSchedule(schedulePreset, scheduleTime, newTaskSchedule),
     [newTaskSchedule, schedulePreset, scheduleTime],
@@ -135,7 +144,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
     draftScope.current = scopeKey;
     const scope = scopedDrafts.current.get(scopeKey);
     applyDraft(scope?.drafts.get(scope.selected) || emptyDraft);
-    setHistoryPage(null); setHistoryCount(8); setHistoryError("");
+    resetHistory();
   }, [scopeKey]);
   const editTask = (task: typeof scheduledTasks[number]) => {
     const cached = scopedDrafts.current.get(scopeKey)?.drafts.get(task.id);
@@ -143,7 +152,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
     applyDraft(cached || { newTaskName: task.name, newTaskPrompt: task.prompt, newTaskSchedule: task.schedule,
       schedulePreset: preset, scheduleTime: time, timezone: task.timezone || localTimezone, isolation: task.isolation || "workspace",
       taskMode: task.conversation_id ? "heartbeat" : "standalone", taskConversationId: task.conversation_id || "", editingTaskId: task.id, taskPermissionMode: task.permission_mode });
-    setHistoryPage(null); setHistoryCount(8); setHistoryError("");
+    resetHistory();
     editorRef.current?.scrollIntoView?.({ block: "nearest" });
   };
   useLayoutEffect(() => {
@@ -154,7 +163,7 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
   }, [settingsIntent]);
   const createTask = () => {
     applyDraft(scopedDrafts.current.get(scopeKey)?.drafts.get("new") || emptyDraft);
-    setHistoryPage(null); setHistoryCount(8); setHistoryError("");
+    resetHistory();
   };
   const localRuns = scheduledTaskRuns.filter((run) => !editingTaskId || run.task_id === editingTaskId);
   const historyRuns = historyPage ? [...localRuns, ...historyPage.runs].filter((run, index, rows) => rows.findIndex((row) => row.id === run.id) === index)
@@ -163,17 +172,19 @@ const SchedulerSettingsTab = ({ title, description = "", active = true }: Omit<S
     if (!historyPage && historyCount < localRuns.length) { setHistoryCount((count) => count + 20); return; }
     setHistoryLoading(true); setHistoryError("");
     const requestedTask = editingTaskId;
+    const request = ++historyRequest.current;
+    const isCurrent = () => historyRequest.current === request && draftScope.current === scopeKey
+      && draftRef.current.editingTaskId === requestedTask;
     try {
       const result = await sendClientCommandAwaitResult({ type: "scheduler.history", task_id: editingTaskId || undefined,
         task_workspace_root: editingTaskId ? scheduledTasks.find(task => task.id === editingTaskId)?.workspace_root : undefined,
         offset: historyPage?.next_offset ?? localRuns.length, limit: 50, ...ownerScope }, "scheduler.history");
-      if (reportCommandFailure(result, tr("读取运行历史"))) return;
-      if (draftScope.current !== scopeKey || draftRef.current.editingTaskId !== requestedTask) return;
+      if (!isCurrent() || reportCommandFailure(result, tr("读取运行历史"))) return;
       const page = result.data as unknown as { runs: typeof scheduledTaskRuns; has_more: boolean; next_offset: number };
       setHistoryPage((previous) => ({ ...page, runs: [...(previous?.runs || []), ...page.runs] }));
       setHistoryCount((count) => count + 50);
-    } catch (error) { setHistoryError(operationError(tr, error)); }
-    finally { setHistoryLoading(false); }
+    } catch (error) { if (isCurrent()) setHistoryError(operationError(tr, error)); }
+    finally { if (isCurrent()) setHistoryLoading(false); }
   };
   const scopeIsCurrent = () => {
     const current = useAppStore.getState();

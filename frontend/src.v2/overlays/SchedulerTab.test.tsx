@@ -142,6 +142,51 @@ describe("SchedulerTab", () => {
     expect(screen.getByPlaceholderText("任务名称")).toHaveProperty("value", "A的草稿");
   });
 
+  it.each(["reject", "command-error", "success"])("keeps a new task's history request independent of a late %s", async outcome => {
+    const tasks = ["A", "B"].map(id => ({ id, name: `任务${id}`, prompt: "检查", schedule: "0 * * * *", permission_mode: "auto", enabled: true }));
+    useAppStore.setState({ scheduledTasks: tasks });
+    const requests: Array<{ resolve: (value: unknown) => void; reject: (reason: Error) => void }> = [];
+    sendClientCommandAwaitResult.mockImplementation((command: { type: string }) => command.type === "scheduler.history"
+      ? new Promise((resolve, reject) => requests.push({ resolve, reject }))
+      : Promise.resolve({ type: "command.result", command: command.type, level: "success", data: {} }));
+    render(<SchedulerTab />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑 任务A" }));
+    fireEvent.click(screen.getByRole("button", { name: "显示更多运行记录" }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑 任务B" }));
+    expect(screen.getByRole("button", { name: "显示更多运行记录" })).toHaveProperty("disabled", false);
+    fireEvent.click(screen.getByRole("button", { name: "显示更多运行记录" }));
+    expect(requests).toHaveLength(2);
+    await act(async () => {
+      if (outcome === "reject") requests[0].reject(new Error("A history failed"));
+      else requests[0].resolve({ type: "command.result", command: "scheduler.history", level: outcome === "command-error" ? "error" : "success",
+        message: "A history failed", data: { runs: [{ id: "old-A", task_id: "A", status: "completed", scheduled_at: "2026-01-01T00:00:00Z", result_summary: "A stale history" }], next_offset: 1, has_more: false } });
+    });
+    expect(screen.getByRole("button", { name: "正在读取…" })).toHaveProperty("disabled", true);
+    expect(screen.queryByText("A stale history")).toBeNull();
+    expect(screen.queryByText("A history failed")).toBeNull();
+    expect(toast).not.toHaveBeenCalled();
+    await act(async () => requests[1].resolve({ type: "command.result", command: "scheduler.history", level: "success",
+      data: { runs: [{ id: "current-B", task_id: "B", status: "completed", scheduled_at: "2026-01-02T00:00:00Z", result_summary: "B current history" }], next_offset: 1, has_more: false } }));
+    expect(screen.getByText("B current history")).toBeTruthy();
+  });
+
+  it("discards an old history response after leaving and returning to the same task", async () => {
+    useAppStore.setState({ scheduledTasks: ["A", "B"].map(id => ({ id, name: `任务${id}`, prompt: "检查", schedule: "0 * * * *", permission_mode: "auto", enabled: true })) });
+    let resolveHistory!: (value: unknown) => void;
+    sendClientCommandAwaitResult.mockImplementation((command: { type: string }) => command.type === "scheduler.history"
+      ? new Promise(resolve => { resolveHistory = resolve; })
+      : Promise.resolve({ type: "command.result", command: command.type, level: "success", data: {} }));
+    render(<SchedulerTab />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑 任务A" }));
+    fireEvent.click(screen.getByRole("button", { name: "显示更多运行记录" }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑 任务B" }));
+    fireEvent.click(screen.getByRole("button", { name: "编辑 任务A" }));
+    await act(async () => resolveHistory({ type: "command.result", command: "scheduler.history", level: "success",
+      data: { runs: [{ id: "old-A", task_id: "A", status: "completed", scheduled_at: "2026-01-01T00:00:00Z", result_summary: "A stale history" }], next_offset: 1, has_more: false } }));
+    expect(screen.queryByText("A stale history")).toBeNull();
+    expect(screen.getByRole("button", { name: "显示更多运行记录" })).toHaveProperty("disabled", false);
+  });
+
   it("loads older task-specific history even when absent from the recent snapshot", async () => {
     useAppStore.setState({ scheduledTasks: [{ id: "task_old", name: "旧任务", prompt: "检查", schedule: "0 * * * *", permission_mode: "auto", enabled: true }] });
     sendClientCommandAwaitResult.mockImplementation(async (command: { type: string }) => ({ type: "command.result", command: command.type, level: "success", message: "", data: command.type === "scheduler.history" ? { runs: [{ id: "old_run", task_id: "task_old", status: "completed", scheduled_at: "2026-01-01T00:00:00Z", result_summary: "更早的结果" }], next_offset: 1, has_more: false } : {} }));

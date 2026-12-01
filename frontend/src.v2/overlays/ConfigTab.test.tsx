@@ -489,12 +489,24 @@ it("dispatches independent host queues while keeping queued edits on their captu
   expect(useAppStore.getState().draft).toBe("Unsent chat");
 });
 
-it("exposes the actual target file path on the open button tooltip", async () => {
+it("shows the actual file name and target path for each selected configuration scope", async () => {
   const userSettings = snapshot();
-  userSettings.scopes[0] = { ...userSettings.scopes[0], path: "C:/Profile/settings.json" };
+  userSettings.scopes[0] = { ...userSettings.scopes[0], path: "C:\\Profile\\settings.json" };
+  userSettings.scopes.push(projectScope("C:/A"), {
+    id: "managed", kind: "managed", path: "/etc/minicode/admin-policy.json", version: "managed-v1", readonly: true,
+    workspace_root: null, disabled_reason: null,
+    source: { type: "policy", file: "/etc/minicode/admin-policy.json", display: "policy" }, values: {},
+  });
   mocks.fetch.mockImplementation(async () => Response.json(userSettings));
   render(<ConfigTab active />); await ready();
-  expect(screen.getByRole("button", { name: "打开" }).getAttribute("title")).toBe("C:/Profile/settings.json");
+  expect(screen.getByText("查看当前所选配置对应的 settings.json 文件")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "打开" }).getAttribute("title")).toBe("C:\\Profile\\settings.json");
+  choose("配置范围", "A");
+  expect(screen.getByText("查看当前所选配置对应的 config.toml 文件")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "打开" }).getAttribute("title")).toBe("C:/A/.minicode/config.toml");
+  choose("配置范围", "管理员配置");
+  expect(screen.getByText("查看当前所选配置对应的 admin-policy.json 文件")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "打开" }).getAttribute("title")).toBe("/etc/minicode/admin-policy.json");
 });
 
 it("keeps the saved config when a read started during the write returns after revisiting settings", async () => {
@@ -535,6 +547,6 @@ it("renders separate Agent configuration scope/file rows above Agent defaults", 
   expect(openBtn.classList.contains("settings-action-button")).toBe(true);
   expect(openBtn).toHaveProperty("disabled", false);
   choose("配置范围", "管理员配置");
-  expect(screen.getByText("此管理员配置不使用本地 config.toml 文件。")).toBeTruthy();
+  expect(screen.getByText("此管理员配置没有可单独打开的本地配置文件。")).toBeTruthy();
   expect(screen.getByRole("button", { name: "打开" })).toHaveProperty("disabled", true);
 });

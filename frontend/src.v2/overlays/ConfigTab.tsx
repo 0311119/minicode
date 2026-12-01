@@ -180,8 +180,10 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
             <div className="settings-row-title">{t("配置文件")}</div>
             <div className="settings-row-description">
               {scope?.kind === "managed" && !scope.path
-                ? t("此管理员配置不使用本地 config.toml 文件。")
-                : t("查看当前所选配置对应的 config.toml 文件")}
+                ? t("此管理员配置没有可单独打开的本地配置文件。")
+                : scope?.path
+                  ? t("查看当前所选配置对应的 {fileName} 文件", { fileName: scope.path.split(/[/\\]/).at(-1)! })
+                  : t("查看当前所选配置对应的配置文件")}
             </div>
           </div>
           <button type="button" className="settings-action-button config-open-button" title={scope?.path ?? undefined} disabled={!scope?.path} onClick={openConfig}>
