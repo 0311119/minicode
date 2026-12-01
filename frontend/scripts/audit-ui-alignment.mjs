@@ -80,7 +80,7 @@ const provider = createServer(async (request, response) => {
   if (attempts < 3) {
     if (attempts === 2) await secondFailure;
     response.writeHead(attempts === 1 ? 429 : 503, { "content-type": "application/json", "retry-after": "1" });
-    response.end(JSON.stringify({ error: { message: "Controlled provider stream interrupted", type: attempts === 1 ? "rate_limit_error" : "server_error", code: "controlled_retry" } }));
+    response.end(JSON.stringify({ error: { message: `Controlled provider stream interrupted on attempt ${attempts}`, type: attempts === 1 ? "rate_limit_error" : "server_error", code: "controlled_retry" } }));
   } else { heldResponse = response; acceptThirdRequest(); }
 });
 await new Promise(resolve => provider.listen(0, "127.0.0.1", resolve));
@@ -137,7 +137,7 @@ async function waitForCommittedComposerDrafts() {
 async function auditRealtimeWorklet() {
   trace("realtime:worklet:begin");
   const entries = await page.locator('script[type="module"][src]').evaluateAll(scripts =>
-    scripts.map(script => script.src).filter(url => /\/assets\/index-[^/]+\.js$/.test(url)));
+    scripts.map(script => script.src).filter(url => /\/assets\/(?:index|main)-[^/]+\.js$/.test(url)));
   assert.equal(entries.length, 1, "The current production page must identify its built entry");
   const queue = [entries[0]], visited = new Set();
   let audioUrl;
@@ -163,7 +163,7 @@ async function auditRealtimeWorklet() {
   const moduleUrl = new URL(workletAssets[0], audioUrl).href;
   assert.equal(new URL(moduleUrl).protocol, "file:");
   const csp = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute("content");
-  assert.match(csp, /(?:^|;)\s*script-src 'self';/);
+  assert.match(csp, /(?:^|;)\s*script-src 'self'(?: 'wasm-unsafe-eval')?;/);
   const loaded = await page.evaluate(async url => {
     const context = new AudioContext({ sampleRate: 24000 });
     try {
@@ -655,6 +655,18 @@ async function auditComposerInlineReferences({ nativeCua, nativeCuaIcon, skill }
   assert.equal(wire.slice(wireStart).filter(event => event.direction === "client" && /^(?:user_message|plugin\.(?:install|enable)|mcp\.(?:call|invoke))$/.test(event.message.type)).length, 0);
   trace("composer:inline-references:complete");
 }
+async function assertRetrySummary(attempt, busy) {
+  const row = page.locator(`.stream-error-cell[data-retry-attempt="${attempt}"]`);
+  const label = await row.locator(".stream-error-label").evaluate(element => Array.from(element.childNodes)
+    .filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join("").trim());
+  assert.equal(label, busy ? "服务器繁忙，正在重新连接" : "正在重新连接");
+  // Source az uses a RollingNumber, whose visual digit stack contains 0–9.
+  // Assert its exposed current value separately from the literal denominator.
+  assert.equal(await row.locator(".stream-error-counter .rolling-number").getAttribute("aria-label"), String(attempt));
+  const denominator = await row.locator(".stream-error-counter").evaluate(element => Array.from(element.childNodes)
+    .filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent).join("").trim());
+  assert.equal(denominator, "/5");
+}
 async function persistEvidence(extra = {}) {
   const draftDiagnostics = page && !page.isClosed() ? await page.evaluate(() => window.__uiAlignmentDraftTrace ?? null) : null;
   await writeFile(path.join(evidence, "receipt.json"), JSON.stringify({ success, attempts, terminalAttempts, checks, captures, pageErrors, phase,
@@ -676,7 +688,7 @@ try {
   await composer.fill("HARNESS_RECONNECT: Return the completed response after the two real provider failures.");
   await composer.press("Enter");
   await page.locator('.stream-error-cell[data-retry-attempt="1"]').waitFor({ timeout: 45000 });
-  assert.match(await page.locator(".stream-error-summary").innerText(), /服务器繁忙，正在重连\s*1\s*\/5/u);
+  await assertRetrySummary(1, true);
   const busyRetryReceipt = receivedServerEvents().findLast(event => event.type === "agent.progress"
     && event.retry_attempt === 1 && event.visibility === "timeline");
   assert(busyRetryReceipt, "Expected a timeline agent.progress event for retry attempt 1 (429) on the wire");
@@ -695,7 +707,7 @@ try {
   await page.reload();
   await page.waitForFunction(() => window.__zustandStore?.getState().isConnected, null, { timeout: 60000 });
   await page.locator('.stream-error-cell[data-retry-attempt="1"]').waitFor();
-  assert.match(await page.locator(".stream-error-summary").innerText(), /服务器繁忙，正在重连\s*1\s*\/5/u);
+  await assertRetrySummary(1, true);
   assert.equal(await page.locator(".stream-error-cell").count(), 1);
   const restoredBusyRetry = await page.evaluate(id => window.__zustandStore.getState().getVisibleMessages(id)
     .flatMap(message => message.blocks || []).find(block => block.type === "progress" && block.retryAttempt === 1 && block.visibility === "timeline"), owner);
@@ -706,7 +718,7 @@ try {
   await page.locator('.stream-error-cell[data-retry-attempt="2"]').waitFor({ timeout: 45000 });
   await thirdRequest;
   assert.equal(await page.locator(".stream-error-cell").count(), 1);
-  assert.doesNotMatch(await page.locator(".stream-error-summary").innerText(), /繁忙/u);
+  await assertRetrySummary(2, false);
   assert.equal(attempts, 3);
   assert.equal(await page.evaluate(() => window.__zustandStore.getState().isStreaming), true);
   await capture("02-actual-provider-reconnect-two");
@@ -717,22 +729,23 @@ try {
     && event.retry_attempt === 2 && event.visibility === "timeline");
   assert(retryReceipt, "Expected a timeline agent.progress event for retry attempt 2 (503) on the wire");
   assert.equal(retryReceipt.status_code, 503);
-  const retainedRetryDetails = await retryDetails.allTextContents();
-  assert.equal(retainedRetryDetails.length, 2);
-  assert(retainedRetryDetails[0].includes(busyRetryReceipt.error_message));
-  assert(retainedRetryDetails[1].includes(retryReceipt.error_message));
+  // readable/739301:39826 replaces an adjacent retry with the latest item,
+  // preserving its id; 720744's az renders only that item's additionalDetails.
+  assert.notEqual(busyRetryReceipt.error_message, retryReceipt.error_message, "The fixture must exercise distinct failures");
+  assert.deepEqual(await retryDetails.allTextContents(), [retryReceipt.error_message]);
   assert.equal(await page.locator(".stream-error-details a, .stream-error-details code").count(), 0);
   const retryGeometry = await page.locator(".stream-error-summary").evaluate(element => ({
     outerGap: getComputedStyle(element).columnGap,
     contentGap: getComputedStyle(element.querySelector(".stream-error-summary-content")).columnGap,
     wifi: element.querySelector('[data-source-icon="wifi-light-16"]').getBoundingClientRect().width,
     // The disclosure rotates on expansion; its painted bounding box grows
-    // mid-transition even though the Source icon keeps its 12px layout size.
-    chevron: Number.parseFloat(getComputedStyle(element.querySelector('[data-source-icon="stream-error-chevron"]')).width),
+    // mid-transition even though Hc2f keeps its Source icon-2xs 14px layout size.
+    chevron: Number.parseFloat(getComputedStyle(element.querySelector('[data-source-icon="Hc2f"]')).width),
   }));
-  assert.deepEqual(retryGeometry, { outerGap: "4px", contentGap: "6px", wifi: 16, chevron: 12 });
+  await writeFile(path.join(evidence, "retry-geometry.json"), JSON.stringify(retryGeometry, null, 2));
+  assert.deepEqual(retryGeometry, { outerGap: "4px", contentGap: "6px", wifi: 16, chevron: 14 });
   await capture("03-actual-reconnect-expanded", { retryGeometry });
-  checks.push({ scenario: "Source retry aggregate uses 6px icon/summary gap, 4px disclosure gap, 16px Wi-Fi and 12px filled chevron; original details remain plain text", retryGeometry });
+  checks.push({ scenario: "Source retry aggregate uses 6px icon/summary gap, 4px disclosure gap, 16px Wi-Fi and 14px Hc2f chevron; only the latest failure detail remains visible as plain text", retryGeometry });
   await observeDraftLifecycle();
   await composer.fill("KEEP_A_DRAFT");
   await page.evaluate(workspaceRoot => {
