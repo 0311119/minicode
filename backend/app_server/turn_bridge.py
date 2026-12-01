@@ -519,6 +519,7 @@ async def run_thread_turn(
     record: Any | None = None
     status = "completed"
     error_payload: dict[str, Any] | None = None
+    recoverable_error_payload: dict[str, Any] | None = None
     completed_emitted = False
 
     started_messages: set[str] = set()
@@ -939,18 +940,33 @@ async def run_thread_turn(
                     done_status = str(data.get("status") or "").strip().lower()
                     if done_status == "cancelled":
                         status = "interrupted"
+                        error_payload = None
                     elif done_status == "failed":
                         status = "failed"
                         if error_payload is None:
-                            error_payload = {"message": str(data.get("reason") or "Turn failed")}
+                            error_payload = recoverable_error_payload or {"message": str(data.get("reason") or "Turn failed")}
+                    elif done_status == "partial" and recoverable_error_payload is not None:
+                        # A retained partial reply after a provider error did
+                        # not recover successfully. Preserve the existing v2
+                        # failure projection and its original diagnostic.
+                        status = "failed"
+                        error_payload = error_payload or recoverable_error_payload
+                    recoverable_error_payload = None
                 elif etype == "error":
-                    status = "failed"
-                    error_payload = {"message": str(data.get("message") or data.get("error") or "Turn failed")}
+                    event_error = {"message": str(data.get("message") or data.get("error") or "Turn failed")}
+                    # Source StreamError notifies the client without failing
+                    # the turn. Keep its detail only if the SDK later seals
+                    # this operation as failed; terminal errors remain final.
+                    if bool(data.get("recoverable")):
+                        recoverable_error_payload = event_error
+                    else:
+                        status = "failed"
+                        error_payload = event_error
                     await session.notify("error", {
                         "threadId": thread_id,
                         "turnId": turn_id,
                         "willRetry": bool(data.get("recoverable")),
-                        "error": error_payload,
+                        "error": event_error,
                     })
 
             if active_turn.cancel_event.is_set() or status != "completed":
@@ -989,6 +1005,10 @@ async def run_thread_turn(
         active_turn.turn_input_queue.seal_and_drain_commands()
         if active_turn.cancel_event.is_set() and status == "completed":
             status = "interrupted"
+        if status == "interrupted":
+            # Cancellation owns this outcome. Earlier provider errors are
+            # already notified and are not an error attached to the abort.
+            error_payload = None
         if sdk_session is not None:
             try:
                 await sdk_session.aclose()
