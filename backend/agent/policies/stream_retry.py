@@ -51,6 +51,29 @@ CONNECTION_RETRY_INITIAL_DELAY_SECONDS = 5.0
 CONNECTION_RETRY_MAX_DELAY_SECONDS = 60.0
 
 
+def capture_connection_retry_enabled(settings, *, llm, tool_context, request_metadata) -> bool:
+    """Capture Source's unbounded-connection gate for one sampling request.
+
+    Remote compaction and other side operations use the separate bounded
+    auxiliary-call owner. A spawned agent remains a sampling session; only
+    Source's Guardian and memory-consolidation session kinds are internal.
+    """
+    execution = getattr(tool_context, "model_execution", None)
+    flags = execution.config.feature_flags if execution is not None else None
+    owner = getattr(tool_context, "run_context", None)
+    internal_sources = ("guardian", "memory_consolidation")
+    # The selected adapter's settings own AWS transport. config.llm can still
+    # describe the default provider after a different model was selected.
+    provider_settings = getattr(llm, "_settings", None)
+    return bool(
+        getattr(settings, "stream_connection_retries_enabled", True)
+        and (flags is None or flags.enabled("unbounded_connection_retries", True))
+        and request_metadata.get("internal_session_source") not in internal_sources
+        and getattr(owner, "session_source", "") not in internal_sources
+        and getattr(provider_settings, "aws", None) is None
+    )
+
+
 def plan_connection_retry(
     state: StreamRetryState,
     *,

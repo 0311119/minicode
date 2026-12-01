@@ -49,7 +49,7 @@ from backend.agent.provider_stream_transport import (
     handle_provider_transport_failure,
 )
 from backend.agent.stream_attempt import StreamAttemptState, StreamTextState
-from backend.agent.policies.stream_retry import StreamRetryState
+from backend.agent.policies.stream_retry import StreamRetryState, capture_connection_retry_enabled
 from backend.agent.stream_sanitizer import ThinkingStreamSanitizer
 from backend.agent.provider_text_projection import finish_provider_text_item
 from backend.agent.loop_process_events import model_process_text_event
@@ -114,6 +114,9 @@ async def stream_provider_response(
     recovery_error = None
     failure_received_at = None
     query_source = str(llm_request_metadata.get("query_source") or "user").strip()
+    connection_retries_enabled = capture_connection_retry_enabled(
+        settings, llm=llm, tool_context=tool_context, request_metadata=llm_request_metadata,
+    )
     stream_recovery_attempted = False
     retry_budget_boundary = None
     rebuild_context_and_retry = False
@@ -214,6 +217,7 @@ async def stream_provider_response(
                         usage=usage, degrade_and_finish=degrade_and_finish, query_source=query_source, retry_state=retry_state,
                         progress_id=provider_progress_key, max_retries=max_retries, close_stream=_close_stream,
                         switch_transport=getattr(llm, "try_fallback_transport", lambda: False),
+                        connection_retries_enabled=connection_retries_enabled,
                     ):
                         if isinstance(transport_update, ProviderTransportFailureResult):
                             transport_result = transport_update
@@ -327,7 +331,7 @@ async def stream_provider_response(
                         query_source=query_source, retry_state=retry_state, progress_id=provider_progress_key, tool_tracker=tool_tracker,
                         close_stream=_close_stream,
                         refresh_auth=partial(refresh_request_auth, tool_context, context_builder, budget_runtime) if auth_retry else None,
-                        connection_retries_enabled=bool(getattr(settings, "stream_connection_retries_enabled", True)),
+                        connection_retries_enabled=connection_retries_enabled,
                     ):
                         if isinstance(error_update, ProviderErrorBranchResult):
                             error_branch = error_update
