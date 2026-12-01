@@ -1036,6 +1036,9 @@ describe("ChatTurn", () => {
     }} />);
     expect(screen.getByText("用时 3秒")).toBeTruthy();
     expect(screen.getByText("Saved answer text")).toBeTruthy();
+    expect(screen.queryByText("Read the actual sources")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+    expect(screen.getByText("Read the actual sources")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
     expect(screen.queryByText("Read the actual sources")).toBeNull();
     expect(screen.getByRole("alert").textContent).toContain("HTTP 429: Controlled provider remained rate-limited");

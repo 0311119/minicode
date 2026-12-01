@@ -82,6 +82,36 @@ describe("agent-loop process detail projection", () => {
     expect(partial.initialProcessExpanded).toBe(true);
   });
 
+  it("keeps an authoritative final-answer boundary after a failed terminal turn", () => {
+    const turn: ChatTurnState = {
+      ...baseTurn(), status: "failed",
+      finalAnswerCell: { kind: "assistant_markdown", id: "answer", markdownSource: "The final response is retained.",
+        phase: "final", source: "model_final", copyable: true, createdAt: 2, failureMessage: "A later provider request failed." },
+    };
+    const projected = projectChatTurnToAgentLoop(turn);
+    expect(projected.status).toBe("failed");
+    expect(projected.failureMessage).toBe("A later provider request failed.");
+    expect(projected.hasFinalAnswerStarted).toBe(true);
+    expect(projected.hasCompleteFinalAnswer).toBe(true);
+    expect(projected.initialProcessExpanded).toBe(false);
+
+    expect(projectChatTurnToAgentLoop({ ...turn, finalAnswerCell: null }).hasFinalAnswerStarted).toBe(false);
+    expect(projectChatTurnToAgentLoop({ ...turn, finalAnswerCell: { ...turn.finalAnswerCell!, markdownSource: " " } }).hasFinalAnswerStarted).toBe(false);
+  });
+
+  it("does not qualify unfinished failed plans or image work as a final boundary", () => {
+    const turn: ChatTurnState = { ...baseTurn(), status: "failed", finalAnswerCell: {
+      kind: "assistant_markdown", id: "answer", markdownSource: "<proposed_plan>\n1. Incomplete plan", copyable: true, createdAt: 2,
+    } };
+    expect(projectChatTurnToAgentLoop(turn).hasFinalAnswerStarted).toBe(false);
+    for (const status of ["running", "failed", "partial"] as const) {
+      const result = projectChatTurnToAgentLoop({ ...turn, finalAnswerCell: { ...turn.finalAnswerCell!, markdownSource: "Image result",
+        imageProgress: [{ type: "progress", id: "image", stage: "image_generation", status, message: "Image work", timestamp: 1 }] } });
+      expect(result.hasCompleteFinalAnswer).toBe(false);
+      expect(result.initialProcessExpanded).toBe(true);
+    }
+  });
+
   it("keeps a pending item live without final-answer actions or a completed process state", () => {
     const turn: ChatTurnState = { ...baseTurn(), status: "streaming", committedCells: [],
       activeCell: { kind: "streaming_assistant_tail", id: "pending", partialMarkdown: "Working text", source: "pending", updatedAt: 3 } };

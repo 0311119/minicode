@@ -96,13 +96,12 @@ export const AgentTurn = memo(function AgentTurn({
       || turn.answerCell.imageProgress?.length
     ),
   );
-  // Source SISf gates a failed turn's work disclosure on an actual reply or
-  // the explicit activity view. Failure alone does not create a heading.
-  const failedBeforeAnswer = turn.status === "failed" && !hasVisibleAnswer && !allowCollapseBeforeFinal;
-  const canShowProcessDisclosure = !standaloneNotice && !failedBeforeAnswer && (
-    turn.status !== "running"
-    || finalBoundaryReached
-    || Boolean(allowCollapseBeforeFinal)
+  // Source SISf keeps cancelled turns inline even with a saved collapse.
+  // Its explicit activity view may opt into folding before a final answer.
+  const failedBeforeFinal = turn.status === "failed" && !finalBoundaryReached;
+  const canShowProcessDisclosure = !standaloneNotice && (
+    allowCollapseBeforeFinal
+    || turn.status !== "stopped" && !failedBeforeFinal && (turn.status !== "running" || finalBoundaryReached)
   );
   const processExpanded = !canShowProcessDisclosure
     ? true
@@ -182,13 +181,13 @@ export const AgentTurn = memo(function AgentTurn({
     turn.hasProcessContent &&
     (timelineCells.length > 0 || hasMoreHistory);
   const firstProcessItemId = partitionedWorkItems?.find((entry) => entry.kind === "process")?.item.id;
-  const showProcessSummary = canShowProcessDisclosure
+  const showProcessSummary = (canShowProcessDisclosure || turn.status === "stopped")
     && (hasTimelineItems || (turn.status !== "running" && turn.hasProcessContent));
   const processSummary = showProcessSummary ? (
     <AgentProcessSummary
       status={turn.status}
       processExpanded={processExpanded}
-      hasTimelineItems={hasTimelineItems}
+      hasTimelineItems={canShowProcessDisclosure && hasTimelineItems}
       durationMs={turn.durationMs}
       startedAt={turn.startedAt}
       position="top"
