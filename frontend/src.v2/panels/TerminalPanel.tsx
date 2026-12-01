@@ -4,12 +4,12 @@ import { createPortal } from "react-dom";
 import { TerminalTab, type TerminalTabSummary } from "./TerminalTab";
 export type { TerminalTabSummary } from "./TerminalTab";
 import { formatHex8 } from "culori";
-import { Plus, RotateCcw } from "../lib/icons";
+import { ChevronDown, ChevronUp, Plus, RotateCcw, X } from "../lib/icons";
 import "@xterm/xterm/css/xterm.css";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useAppStore } from "../stores";
 import { useShallow } from "zustand/react/shallow";
-import { desktop, isDesktop, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, ptyRestart, ptySnapshot, ptySpawn, ptyWrite } from "../desktop/runtime";
+import { desktop, isDesktop, openExternal, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, ptyRestart, ptySnapshot, ptySpawn, ptyWrite } from "../desktop/runtime";
 import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../protocol/official-agents";
@@ -18,6 +18,14 @@ import { terminalSessionLabel } from "../lib/terminal-session-title";
 import { isTerminalClearShortcut } from "../lib/shortcut-context";
 import { fitTerminalPreservingSelection, type TerminalForSelectionFit } from "../lib/terminal-fit-selection";
 import "./TerminalPanel.css";
+
+type TerminalBufferMatch = { line: number; col: number; length: number };
+
+type TerminalLinkDescriptor = {
+  range: { start: { x: number; y: number }; end: { x: number; y: number } };
+  text: string;
+  activate: (event: MouseEvent, text: string) => void;
+};
 
 type XtermLike = TerminalForSelectionFit & {
   cols: number;
@@ -31,12 +39,23 @@ type XtermLike = TerminalForSelectionFit & {
   select: (column: number, row: number, length: number) => void;
   scrollToLine: (line: number) => void;
   scrollToBottom: () => void;
-  buffer: TerminalForSelectionFit["buffer"] & { active: { viewportY: number; baseY: number } };
+  buffer: TerminalForSelectionFit["buffer"] & {
+    active: {
+      viewportY: number;
+      baseY: number;
+      length?: number;
+      getLine?: (line: number) => { translateToString: (trimRight?: boolean) => string } | undefined;
+    };
+  };
   hasSelection?: () => boolean;
   attachCustomKeyEventHandler?: (handler: (event: KeyboardEvent) => boolean) => void;
   loadAddon: (addon: unknown) => void;
   onData: (handler: (input: string) => void) => void;
   onTitleChange: (handler: (title: string) => void) => void;
+  onSelectionChange?: (handler: () => void) => { dispose: () => void } | void;
+  registerLinkProvider?: (provider: {
+    provideLinks: (bufferLineNumber: number, callback: (links: TerminalLinkDescriptor[] | undefined) => void) => void;
+  }) => { dispose: () => void } | void;
   open: (element: HTMLElement) => void;
   paste: (data: string) => void;
   write: (data: string, onParsed?: () => void) => void;
@@ -158,6 +177,100 @@ const terminalTheme = (): Record<string, string> => {
   };
 };
 
+const MAX_TERMINAL_SEARCH_MATCHES = 2000;
+const TERMINAL_URL_PATTERN = /https?:\/\/[^\s<>"')\]}]+/g;
+const TERMINAL_FILE_LINK_PATTERN = /(?:[A-Za-z]:[\\/]|[/.]|\b[\w.-]+[\\/])[\w./\\-]+\.[A-Za-z0-9_-]+(?::(\d+)(?::(\d+))?)?/g;
+
+function findTerminalBufferMatches(term: XtermLike | null, query: string): TerminalBufferMatch[] {
+  const needle = query.trim().toLowerCase();
+  const active = term?.buffer?.active;
+  if (!needle || !active || typeof active.length !== "number" || typeof active.getLine !== "function") {
+    return [];
+  }
+  const matches: TerminalBufferMatch[] = [];
+  for (let line = 0; line < active.length; line++) {
+    const text = active.getLine(line)?.translateToString(true);
+    if (!text) continue;
+    const lower = text.toLowerCase();
+    let from = 0;
+    while (from <= lower.length - needle.length) {
+      const col = lower.indexOf(needle, from);
+      if (col < 0) break;
+      matches.push({ line, col, length: needle.length });
+      if (matches.length >= MAX_TERMINAL_SEARCH_MATCHES) return matches;
+      from = col + needle.length;
+    }
+  }
+  return matches;
+}
+
+function resolveTerminalTargetPath(rawPath: string, workingDirectory: string): string {
+  const cleaned = rawPath.trim();
+  const isAbsolute = cleaned.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cleaned);
+  if (isAbsolute || !workingDirectory) return cleaned;
+  const base = workingDirectory.replace(/[\\/]+$/, "");
+  const rel = cleaned.replace(/^\.\//, "").replace(/^\.\\/, "");
+  return `${base}/${rel}`;
+}
+
+function extractTerminalLineLinks(
+  lineText: string,
+  bufferLineNumber: number,
+  workingDirectory: string,
+): TerminalLinkDescriptor[] {
+  if (!lineText) return [];
+  const links: TerminalLinkDescriptor[] = [];
+  const covered: Array<[number, number]> = [];
+
+  TERMINAL_URL_PATTERN.lastIndex = 0;
+  let urlMatch: RegExpExecArray | null;
+  while ((urlMatch = TERMINAL_URL_PATTERN.exec(lineText)) !== null) {
+    const raw = urlMatch[0].replace(/[.,;:!?]+$/, "");
+    if (!raw) continue;
+    const startIdx = urlMatch.index;
+    const endIdx = startIdx + raw.length;
+    covered.push([startIdx, endIdx]);
+    links.push({
+      range: {
+        start: { x: startIdx + 1, y: bufferLineNumber },
+        end: { x: endIdx, y: bufferLineNumber },
+      },
+      text: raw,
+      activate: () => { void openExternal(raw); },
+    });
+  }
+
+  TERMINAL_FILE_LINK_PATTERN.lastIndex = 0;
+  let fileMatch: RegExpExecArray | null;
+  while ((fileMatch = TERMINAL_FILE_LINK_PATTERN.exec(lineText)) !== null) {
+    const full = fileMatch[0];
+    const startIdx = fileMatch.index;
+    const endIdx = startIdx + full.length;
+    if (covered.some(([cStart, cEnd]) => startIdx < cEnd && endIdx > cStart)) continue;
+    const suffixMatch = /:(\d+)(?::(\d+))?$/.exec(full);
+    const rawPath = suffixMatch ? full.slice(0, full.length - suffixMatch[0].length) : full;
+    const line = suffixMatch ? Number(suffixMatch[1]) : undefined;
+    const column = suffixMatch?.[2] ? Number(suffixMatch[2]) : undefined;
+    links.push({
+      range: {
+        start: { x: startIdx + 1, y: bufferLineNumber },
+        end: { x: endIdx, y: bufferLineNumber },
+      },
+      text: full,
+      activate: () => {
+        const targetPath = resolveTerminalTargetPath(rawPath, workingDirectory);
+        const label = targetPath.split(/[/\\]/).filter(Boolean).pop() ?? targetPath;
+        useAppStore.getState().openEditorFile(targetPath, label, {
+          ...(line ? { line } : {}),
+          ...(column ? { column } : {}),
+          exact: true,
+        });
+      },
+    });
+  }
+  return links;
+}
+
 
 export interface TerminalPanelHandle {
   create: () => Promise<void>;
@@ -198,6 +311,12 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const clearActiveTerminalRef = useRef<() => Promise<void>>(async () => {});
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const openTerminalSearchRef = useRef<() => void>(() => {});
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMatches, setSearchMatches] = useState<TerminalBufferMatch[]>([]);
+  const [searchIndex, setSearchIndex] = useState(0);
   const terminalViewsRef = useRef(new Map<string, TerminalView>());
   const terminalModulesRef = useRef<{ Terminal: typeof import("@xterm/xterm").Terminal; FitAddon: typeof import("@xterm/addon-fit").FitAddon } | null>(null);
   const outputBufferRef = useRef<Record<string, string>>({});
@@ -1046,6 +1165,13 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         if (commandKey && event.key === "t") {
           event.preventDefault(); event.stopPropagation(); void createSession(); return false;
         }
+        const findPressed = (isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+          && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f";
+        if (findPressed) {
+          event.preventDefault(); event.stopPropagation();
+          openTerminalSearchRef.current();
+          return false;
+        }
         if (!isMacOS) {
           const key = event.key.toLowerCase();
           const controlKey = event.ctrlKey && !event.shiftKey && !event.altKey && !event.metaKey;
@@ -1082,6 +1208,20 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         return true;
       });
       term.onData(writeInput);
+      term.onSelectionChange?.(() => {
+        if (useAppStore.getState().workbenchPreferences.terminalCopyOnSelect && term.hasSelection?.()) {
+          void copyTerminalSelection(term);
+        }
+      });
+      term.registerLinkProvider?.({
+        provideLinks(bufferLineNumber, callback) {
+          const line = term.buffer?.active?.getLine?.(bufferLineNumber - 1);
+          const lineText = line?.translateToString(true) ?? "";
+          const root = useAppStore.getState().workingDirectory;
+          const links = extractTerminalLineLinks(lineText, bufferLineNumber, root);
+          callback(links.length ? links : undefined);
+        },
+      });
       view = { owner, term, fit, host, hydrated: false, output: "" };
       terminalViewsRef.current.set(key, view);
       if (sessionId) term.onTitleChange((title) => {
@@ -1360,6 +1500,49 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   };
   clearActiveTerminalRef.current = clearActiveTerminal;
 
+  const focusMatch = (matches: TerminalBufferMatch[], index: number) => {
+    if (!matches.length) {
+      setSearchIndex(0);
+      return;
+    }
+    const normalized = ((index % matches.length) + matches.length) % matches.length;
+    setSearchIndex(normalized);
+    const hit = matches[normalized];
+    termRef.current?.scrollToLine?.(Math.max(0, hit.line - 2));
+    termRef.current?.select?.(hit.col, hit.line, hit.length);
+  };
+
+  const openTerminalSearch = () => {
+    setSearchOpen(true);
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  };
+  openTerminalSearchRef.current = openTerminalSearch;
+
+  const closeTerminalSearch = () => {
+    setSearchOpen(false);
+    termRef.current?.focus?.();
+  };
+
+  useEffect(() => {
+    setSearchOpen(false);
+  }, [visible, conversationId, activeTerminalSessionId]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const matches = findTerminalBufferMatches(termRef.current, searchQuery);
+    setSearchMatches(matches);
+    if (matches.length > 0) {
+      setSearchIndex(0);
+      termRef.current?.scrollToLine?.(Math.max(0, matches[0].line - 2));
+      termRef.current?.select?.(matches[0].col, matches[0].line, matches[0].length);
+    } else {
+      setSearchIndex(0);
+    }
+  }, [searchOpen, searchQuery, activeTerminalSessionId]);
+
   const closeSession = async (id: string): Promise<boolean> => {
     const state = useAppStore.getState();
     const owner = state.conversationId || "";
@@ -1438,6 +1621,63 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         }}>{tr("重新加载")}</button>}
       {activeSession?.status === "exited" && <button type="button" aria-label={tr("重新启动终端")} onClick={() => void restartSession(activeSession.id)}><RotateCcw size={14} />{tr("重新启动终端")}</button>}
     </div>}
-    <div className="mc-terminal-output"><div ref={containerRef} className="mc-terminal-canvas" /></div>
+    <div className="mc-terminal-output">
+      {searchOpen && (
+        <div className="mc-terminal-search" role="search" aria-label={tr("搜索终端输出")}>
+          <input
+            ref={searchInputRef}
+            type="search"
+            aria-label={tr("搜索终端输出")}
+            placeholder={tr("搜索终端输出…")}
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeTerminalSearch();
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                event.stopPropagation();
+                focusMatch(searchMatches, searchIndex + (event.shiftKey ? -1 : 1));
+              }
+            }}
+          />
+          <span className="mc-terminal-search-count">
+            {searchMatches.length ? `${searchIndex + 1}/${searchMatches.length}` : "0/0"}
+          </span>
+          <button
+            type="button"
+            className="mc-icon-button mc-icon-button-compact"
+            aria-label={tr("上一个匹配")}
+            title={tr("上一个匹配")}
+            disabled={searchMatches.length === 0}
+            onClick={() => focusMatch(searchMatches, searchIndex - 1)}
+          >
+            <ChevronUp size={14} />
+          </button>
+          <button
+            type="button"
+            className="mc-icon-button mc-icon-button-compact"
+            aria-label={tr("下一个匹配")}
+            title={tr("下一个匹配")}
+            disabled={searchMatches.length === 0}
+            onClick={() => focusMatch(searchMatches, searchIndex + 1)}
+          >
+            <ChevronDown size={14} />
+          </button>
+          <button
+            type="button"
+            className="mc-icon-button mc-icon-button-compact"
+            aria-label={tr("关闭搜索")}
+            title={tr("关闭搜索")}
+            onClick={closeTerminalSearch}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      <div ref={containerRef} className="mc-terminal-canvas" />
+    </div>
   </div>;
 });

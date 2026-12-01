@@ -28,6 +28,7 @@ export interface WorkbenchPreferences {
   lineNumbers: boolean;
   stickyScroll: boolean;
   previewTabs: boolean;
+  terminalCopyOnSelect: boolean;
   snippets: CodeSnippet[];
 }
 export type DictationPreferences = Pick<WorkbenchPreferences, "speechEnabled" | "speechProvider" | "speechModel" | "speechLanguage" | "microphoneId" | "dictationDictionary">;
@@ -49,7 +50,7 @@ export const defaultWorkbenchPreferences: WorkbenchPreferences = {
   wordWrap: true, minimap: true, tabSize: 4, insertSpaces: true,
   detectIndentation: true, linkedEditing: false, inlayHints: true, fontLigatures: false, lineHeightRatio: 1.8,
   renderWhitespace: "selection", scrollBeyondLastLine: false, autoSave: "off", autoSaveDelay: 1000,
-  formatOnSave: false, lineNumbers: true, stickyScroll: true, previewTabs: true, snippets: [],
+  formatOnSave: false, lineNumbers: true, stickyScroll: true, previewTabs: true, terminalCopyOnSelect: false, snippets: [],
 };
 export function migrateWorkbenchPreferences(stored: Partial<WorkbenchPreferences> & { speechVocabulary?: string }): WorkbenchPreferences {
   const { speechVocabulary, ...preferences } = stored;

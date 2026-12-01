@@ -2993,5 +2993,10 @@
   "应用": "Apply",
   "弹出": "Pop",
   "删除贮藏": "Drop stash",
-  "确认永久删除贮藏 {ref}？": "Drop stash {ref} permanently?"
+  "确认永久删除贮藏 {ref}？": "Drop stash {ref} permanently?",
+  "终端选中自动复制": "Copy terminal selection automatically",
+  "搜索终端输出": "Search terminal output",
+  "搜索终端输出…": "Search terminal output…",
+  "上一个匹配": "Previous match",
+  "下一个匹配": "Next match"
 }
