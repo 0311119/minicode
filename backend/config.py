@@ -391,6 +391,7 @@ class AppConfig:
     retain_client_developer_messages: bool = False
     guardian_denial_reconsideration: bool = False
     subagent_clear_inherited_context_window: bool = False
+    mcp_lazy_startup: bool = False
     developer_instructions: str | None = None
 
 
@@ -921,6 +922,9 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         "subagent_clear_inherited_context_window",
         "MINICODE_SUBAGENT_CLEAR_INHERITED_CONTEXT_WINDOW",
     )
+    mcp_lazy_startup = _resolve_bool_setting(
+        settings_data, "mcp_lazy_startup", "MINICODE_MCP_LAZY_STARTUP"
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -1076,6 +1080,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         retain_client_developer_messages=retain_client_dev,
         guardian_denial_reconsideration=guardian_denial_reconsideration,
         subagent_clear_inherited_context_window=subagent_clear_inherited_context_window,
+        mcp_lazy_startup=mcp_lazy_startup,
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 
