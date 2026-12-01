@@ -8,9 +8,9 @@
 
 已与历史 663 条已关闭清单（`2026-11-25` 405 条 + `2026-11-27` 258 条）及今天刚修的 3 条缺陷（`631f90f5`、`79c08cbb`、`abf5cb09`）去重，并排除 OpenAI 第一方云端/账号体系专属项（如 `account/rateLimitResetCredit/consume`、`CliDaybreak`、`Psp` 等）。同时核实 MiniCode **已具备**以下能力，不重复提单：防休眠（`desktop/task-presence.js:58` `powerSaveBlocker`）、全局快捷键窗（`desktop/popout-window.js`）、全局听写快捷键（`desktop/dictation-hotkeys.js`）、Electron 深链/托盘/原生菜单/多窗口（`desktop/main.js`）、外部代理记忆导入（`backend/services/external_agent_import.py`）、`rollout_budget`、`network_proxy`、`backend/network/approval.py` 网络交互审批、`backend/conversations/compression.py` zstd 压缩、`backend/realtime/transport.py` WebRTC、`backend/agent/prompt_cache.py` `tool_delta`、`backend/agent/checkpoint.py` 检查点恢复、`thread_section`、`approveGuardianDeniedAction`（`backend/ws/handlers/guardian.py`）、MCP OAuth 与 `mcp_tool_list_changed`（`backend/mcp/manager.py`）、`SessionEnd` / `Interrupt` Hook（`backend/hooks/manager.py`、`interrupt.py`）、`mailbox_wake` 子智能体唤醒（`backend/agent/mailbox_delivery.py:829`）、`review/start` 代码审阅、`DiffAnnotations` 评论编辑删除、`WorkspaceSearchPanel` 包含/排除 glob 与替换预览、`Cmd+T` 项目符号 / `Cmd+Shift+O` 大纲、标签固定/拖拽排序/关闭其他与右侧、Minimap、Sticky Scroll、`Alt+Z` 自动换行、Format on Save、`Ctrl+G` 跳行与前进后退导航历史。
 
-本清单已完成全量盘点，共登记 **65 条已核实的真实差距**（9 条 P1、41 条 P2、15 条 P3），全部基于真实源码调用链核对：
+本清单已完成全量盘点，共登记 **73 条已核实的真实差距**（10 条 P1、46 条 P2、17 条 P3），全部基于真实源码调用链核对：
 
-## 一、Codex Core 与 App-Server 后端差距（16 条）
+## 一、Codex Core 与 App-Server 后端差距（17 条）
 
 - [ ] [BE-NETWORK-PROXY-CREDENTIAL-MASKING] [P1] 沙箱网络代理缺少凭据掩码与出站注入（Credential Broker）
   - Codex 参考：`.tmp/codex-src/codex-rs/network-proxy/src/credential_broker.rs:48-65`（`CredentialBroker`、`CredentialMaskingFailureMode::Warn/Deny/Error`）与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::CredentialMasking`）。
@@ -92,7 +92,12 @@
   - MiniCode 现状：后端 `backend/realtime/` 未提供实时语音音色枚举与动态切换列表接口。
   - 验收标准：提供实时语音可用音色列表查询接口并在前端实时语音设置中支持动态选择音色。
 
-## 二、Agent Harness 核心运行时差距（13 条）
+- [ ] [BE-OTEL-TRACING-AND-METRICS-EXPORT] [P3] 后端缺少原生 OpenTelemetry（OTLP）链路追踪与指标导出
+  - Codex 参考：`.tmp/codex-src/codex-rs/otel` 与 `otel-trace-websocket`。
+  - MiniCode 现状：后端仅在 `backend/runtime_env.py` 透传 `OTEL_EXPORTER` 环境变量，Python 后端本身未实现 OTLP Span/Metric 采集与导出。
+  - 验收标准：支持按配置启用 OTLP 导出（HTTP/gRPC），记录 Turn、LLM 调用、工具执行与 Compaction 关键路径 Span 与指标。
+
+## 二、Agent Harness 核心运行时差距（14 条）
 
 - [ ] [HARNESS-INSTANT-INTERRUPT-AND-UNBOUNDED-RETRY] [P1] 缺少新用户输入即时抢占推理（`instant_interrupt`）与断网恢复前的持续连接重试（`unbounded_connection_retries`）
   - Codex 参考：`.tmp/codex-src/codex-rs/core/src/session/mod.rs:4602`（`Feature::InstantInterrupt`，默认开启）与 `.tmp/codex-src/codex-rs/core/src/responses_retry.rs:97`（`Feature::UnboundedConnectionRetries`，Stable 默认开启）。
@@ -159,6 +164,11 @@
   - MiniCode 现状：后端未对所有图片采用统一的像素与 token 预算，也未在图片被缩放后向模型注入明确的原尺寸/缩放尺寸说明。
   - 验收标准：对所有会话图片统一应用共享像素/token 预算，缩放后自动附加原尺寸与目标尺寸说明以提升坐标/UI 定位精度。
 
+- [ ] [HARNESS-CRITICAL-PATH-TIMING-AND-METRICS] [P3] Harness 缺少工具关键路径耗时归因（`critical_path_timing`）与运行时指标快照（`runtime_metrics`）
+  - Codex 参考：`.tmp/codex-src/codex-rs/direct-tool-timing` 与 `.tmp/codex-src/codex-rs/features/src/lib.rs`（`Feature::CriticalPathTiming`、`Feature::RuntimeMetrics`）。
+  - MiniCode 现状：后端无直接工具依赖关键路径计时与运行时指标手动快照读取接口，难以量化并发工具批次与模型等待的瓶颈分布。
+  - 验收标准：记录每轮并发工具调用的关键路径耗时归因并暴露只读运行时指标快照接口。
+
 ## 三、Codex 桌面端交互差距（1 条）
 
 - [ ] [FE-ASSISTANT-READ-ALOUD] [P3] 助手消息缺少 Read Aloud 朗读能力
@@ -166,7 +176,12 @@
   - MiniCode 现状：前端已有语音听写与实时语音，但助手消息操作栏无 Read Aloud 朗读按钮与播放／停止状态管理。
   - 验收标准：在助手消息操作栏提供朗读入口，支持播放、停止与切换消息时自动停止前一条朗读，清理 Markdown 标记后朗读纯文本。
 
-## 四、VS Code / Cursor 1:1 编辑器与工作台差距（35 条）
+## 四、VS Code / Cursor 1:1 编辑器与工作台差距（41 条）
+
+- [ ] [FE-EDITOR-MULTI-LANGUAGE-HIGHLIGHTING] [P1] 编辑器语言识别与语法高亮仅覆盖 12 种语言，主流语言（Rust／Go／Java／Kotlin／Swift／Shell／SQL／Ruby／PHP／Dockerfile／XML／Vue／Svelte 等）全部退化为纯文本
+  - 参考：VS Code / Cursor 原生通过 TextMate 语法高亮几乎全部主流编程语言与配置文件。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx:125-146` 的 `guessLanguage` 与 `editorLanguages` 仅覆盖 `ts/js/py/c/cpp/json/md/css/scss/less/html/yaml/toml`，其余后缀全部返回 `"plaintext"`，导致 `monacoTextMate.ts:29` 直接跳过 Shiki TextMate 高亮且状态栏无法切换。
+  - 验收标准：扩展 `guessLanguage`、Monaco 语言注册与状态栏语言选择器，接入 Shiki TextMate 覆盖 Rust、Go、Java、Kotlin、Swift、C#、Ruby、PHP、SQL、Bash/Zsh、Dockerfile、XML、GraphQL、TOML、INI、Vue、Svelte、Diff 等主流开发语言。
 
 - [ ] [FE-EDITOR-SPLIT-GROUPS] [P1] 编辑器不支持 Split Editor（向右／向下拆分多编辑组与跨组拖放标签）
   - 参考：VS Code / Cursor 编辑器支持多 Editor Group（`Cmd+\` 向右拆分、向右/向下拆分菜单、跨组拖拽标签、各组独立激活文件与焦点边框）。
@@ -312,6 +327,31 @@
   - 参考：VS Code / Cursor 提供 Test Explorer 侧边栏，自动发现 Vitest/Jest/Pytest 测试用例、在编辑器行号槽显示通过/失败图标与一键重跑单个用例。
   - MiniCode 现状：无 Test Explorer 面板与编辑器内测试用例行号槽运行能力。
   - 验收标准：自动发现并树形展示项目测试文件/用例，支持运行全部/单文件/单用例、在行号槽显示结果并跳转失败堆栈。
+
+- [ ] [FE-WORKBENCH-OUTPUT-CHANNEL-PANEL] [P2] 底部停靠栏缺少 VS Code 风格的 Output 日志通道面板（集中查看 LSP／Git／MCP／Hook 日志）
+  - 参考：VS Code / Cursor 底部面板提供 Output 标签与多通道选择器（LSP、Git、MCP、Hooks、Extension 日志）。
+  - MiniCode 现状：`frontend/src.v2/shell/BottomDock.tsx` 仅包含 `terminal`、`problems`、`git` 三个标签，无 `Output` 日志通道面板。
+  - 验收标准：在 `BottomDock` 新增 `Output` 面板，支持按通道筛选、日志级别着色、清空、锁定滚动与关键字过滤。
+
+- [ ] [FE-FILE-TREE-OPEN-EDITORS-SECTION] [P2] 资源管理器缺少 VS Code 风格的「已打开的编辑器（OPEN EDITORS）」折叠分区
+  - 参考：VS Code / Cursor Explorer 顶部提供可折叠的 OPEN EDITORS 列表，展示所有打开标签、脏状态与一键全部保存/关闭。
+  - MiniCode 现状：`frontend/src.v2/shell/FileTree.tsx` 仅展示文件树，无 OPEN EDITORS 侧边栏列表。
+  - 验收标准：在 Explorer 顶部提供可折叠的「已打开的编辑器」列表，同步显示未保存标记、当前激活项与一键全部保存/关闭操作。
+
+- [ ] [FE-EDITOR-STATUSBAR-GIT-BRANCH-AND-TAB-MENU] [P2] 编辑器状态栏缺少 Git 分支快速切换／同步状态，标签右键菜单缺少「关闭已保存标签页」与「复制相对路径」
+  - 参考：VS Code / Cursor 状态栏左下角固定展示当前 Git 分支与 ahead/behind 同步按钮；标签右键菜单提供「Close Saved（`Cmd+K U`）」与「Copy Relative Path」。
+  - MiniCode 现状：`frontend/src.v2/panels/EditorPanel.tsx` 状态栏无 Git 分支切换入口；标签右键菜单（`EditorPanel.tsx:2143-2177`）缺少「关闭已保存的标签页」与「复制相对路径」。
+  - 验收标准：状态栏增加可点击的 Git 分支与同步状态徽标（弹出分支切换/新建菜单），并在标签右键菜单补齐「关闭已保存的标签页」与「复制相对路径」。
+
+- [ ] [FE-DIFF-VIEWED-AND-WHITESPACE-TOGGLE] [P2] Diff 审阅面板缺少「标记文件已审阅（Viewed）」勾选与「忽略空白改动（Ignore Whitespace）」切换
+  - 参考：VS Code / GitHub / Cursor Diff 审阅支持逐文件勾选 Viewed 自动折叠并统计进度，以及一键忽略空白字符差异。
+  - MiniCode 现状：`frontend/src.v2/panels/DiffPanel.tsx` 无 Viewed 勾选进度与 `ignoreTrimWhitespace` 开关。
+  - 验收标准：在 Diff 文件头新增「已审阅」复选框（勾选后自动折叠并展示 `已审阅 X/Y` 进度）与全局「忽略空白差异」开关。
+
+- [ ] [FE-SETTINGS-RAW-JSON-AND-WORKSPACE-SCOPE] [P2] 设置界面缺少「打开 `settings.json` 原始 JSON 编辑」与「用户／工作区」作用域切换页签
+  - 参考：VS Code / Cursor 设置页右上角提供一键切换原始 `settings.json` 编辑，并清晰区分 User 与 Workspace 配置作用域。
+  - MiniCode 现状：后端 `backend/config_layers.py` 已支持分层 `settings.json`，但前端设置面板缺少原始 JSON 编辑入口与 User/Workspace 作用域切换页签。
+  - 验收标准：在设置页右上角提供「打开 settings.json」入口（直接在主编辑器打开并带 JSON Schema 校验），支持切换查看与编辑用户级／工作区级配置。
 
 - [ ] [FE-EDITOR-BREADCRUMBS-SYMBOLS] [P3] 编辑器面包屑缺少当前光标所在的 AST 符号层级与下拉跳转
   - 参考：VS Code / Cursor 面包屑在文件名右侧追加当前光标所在符号链（如 `EditorPanel > mountTextSurface > syncSelection`），点击可展开同级符号树并跳转。
