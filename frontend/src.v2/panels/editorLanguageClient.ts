@@ -21,7 +21,10 @@ type DocumentSymbol = { name: string; detail?: string; kind: number; range: Rang
 type SymbolInformation = { name: string; kind: number; containerName?: string; location: { uri: string; range: Range } };
 type CompletionItem = { label: string; kind?: number; detail?: string; documentation?: string | { value: string }; insertText?: string; insertTextFormat?: number; textEdit?: TextEdit; additionalTextEdits?: TextEdit[]; filterText?: string; sortText?: string };
 type Diagnostic = { range: Range; message: string; severity?: number; code?: string | number; source?: string };
-type LspWorkspaceEdit = { changes?: Record<string, TextEdit[]>; documentChanges?: Array<{ textDocument?: { uri: string }; edits?: TextEdit[] }> };
+type LspTextDocumentEdit = { textDocument?: { uri?: string; version?: number | null }; edits?: TextEdit[] };
+type LspResourceOperation = { kind?: string };
+type LspWorkspaceEdit = { changes?: Record<string, TextEdit[]>; documentChanges?: Array<LspTextDocumentEdit | LspResourceOperation> };
+type WorkspaceEditPlanEntry = { uri: string; edits: TextEdit[]; lspVersion?: number | null };
 type LspCodeAction = { title?: string; kind?: string; diagnostics?: Diagnostic[]; isPreferred?: boolean; disabled?: { reason?: string } | string; edit?: LspWorkspaceEdit; command?: unknown };
 type LspDocumentHighlight = { range: Range; kind?: number };
 type LspInlayHintLabelPart = { value: string; tooltip?: string | { value: string } };
@@ -282,13 +285,77 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     [monaco.MarkerSeverity.Error, monaco.MarkerSeverity.Warning, monaco.MarkerSeverity.Info, monaco.MarkerSeverity.Hint][(severity ?? 1) - 1]
     ?? monaco.MarkerSeverity.Info
   );
-  const extractEditEntries = (edit?: LspWorkspaceEdit): Array<readonly [string, TextEdit[]]> => {
-    if (!edit) return [];
-    const fromChanges = Object.entries(edit.changes ?? {});
-    const fromDocChanges = (edit.documentChanges ?? [])
-      .filter((doc): doc is { textDocument: { uri: string }; edits: TextEdit[] } => Boolean(doc?.textDocument?.uri && Array.isArray(doc?.edits)))
-      .map((doc) => [doc.textDocument.uri, doc.edits] as const);
-    return [...fromChanges, ...fromDocChanges];
+  const extractWorkspaceEditPlan = (
+    edit?: LspWorkspaceEdit,
+  ): { entries: WorkspaceEditPlanEntry[]; hasUnsupportedResourceOps: boolean } => {
+    if (!edit) return { entries: [], hasUnsupportedResourceOps: false };
+    const fromChanges: WorkspaceEditPlanEntry[] = Object.entries(edit.changes ?? {})
+      .filter(([, textEdits]) => Array.isArray(textEdits))
+      .map(([uri, textEdits]) => ({ uri, edits: textEdits }));
+    let hasUnsupportedResourceOps = false;
+    const fromDocChanges: WorkspaceEditPlanEntry[] = [];
+    for (const doc of edit.documentChanges ?? []) {
+      if (
+        doc
+        && "textDocument" in doc
+        && typeof doc.textDocument?.uri === "string"
+        && doc.textDocument.uri.length > 0
+        && Array.isArray(doc.edits)
+      ) {
+        fromDocChanges.push({
+          uri: doc.textDocument.uri,
+          edits: doc.edits,
+          lspVersion: doc.textDocument.version,
+        });
+      } else if (doc != null) {
+        hasUnsupportedResourceOps = true;
+      }
+    }
+    return { entries: [...fromChanges, ...fromDocChanges], hasUnsupportedResourceOps };
+  };
+  const collectTargetModelSnapshots = (
+    plans: ReadonlyArray<ReadonlyArray<WorkspaceEditPlanEntry>>,
+  ): { uris: Monaco.Uri[]; initialTargetVersions: Map<string, number> } => {
+    const uriMap = new Map<string, Monaco.Uri>();
+    const initialTargetVersions = new Map<string, number>();
+    for (const entries of plans) {
+      for (const entry of entries) {
+        const parsed = monaco.Uri.parse(entry.uri);
+        const key = parsed.toString();
+        uriMap.set(key, parsed);
+        const existing = monaco.editor.getModel(parsed);
+        if (existing && !existing.isDisposed()) {
+          initialTargetVersions.set(key, existing.getVersionId());
+        }
+      }
+    }
+    return { uris: [...uriMap.values()], initialTargetVersions };
+  };
+  const materializeWorkspaceTextEdits = (
+    entries: readonly WorkspaceEditPlanEntry[],
+    sourceModelUri: string,
+    sourceModelVersion: number,
+    initialTargetVersions: ReadonlyMap<string, number>,
+  ): Monaco.languages.IWorkspaceTextEdit[] | null => {
+    const edits: Monaco.languages.IWorkspaceTextEdit[] = [];
+    for (const entry of entries) {
+      const resource = monaco.Uri.parse(entry.uri);
+      const key = resource.toString();
+      const targetModel = monaco.editor.getModel(resource);
+      if (!targetModel || targetModel.isDisposed()) return null;
+      const targetVersion = targetModel.getVersionId();
+      if (key === sourceModelUri && targetVersion !== sourceModelVersion) return null;
+      const priorVersion = initialTargetVersions.get(key);
+      if (priorVersion !== undefined && targetVersion !== priorVersion) return null;
+      for (const edit of entry.edits) {
+        edits.push({
+          resource,
+          textEdit: { range: fromLspRange(edit.range), text: edit.newText },
+          versionId: targetVersion,
+        });
+      }
+    }
+    return edits.length > 0 ? edits : null;
   };
   const kinds = monaco.languages.CompletionItemKind;
   const kindMap = [kinds.Text, kinds.Method, kinds.Function, kinds.Constructor, kinds.Field, kinds.Variable, kinds.Class,
@@ -341,6 +408,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       }),
       monaco.languages.registerCodeActionProvider(language, {
         async provideCodeActions(model, range, context, token) {
+          const sourceModelVersion = model.getVersionId();
           const diagnostics = context.markers.map((marker) => ({
             range: toLspRange(marker),
             message: marker.message,
@@ -363,37 +431,46 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
               trigger_kind: context.trigger,
             },
           );
-          if (token.isCancellationRequested || !Array.isArray(result) || result.length === 0) {
+          if (
+            token.isCancellationRequested
+            || model.isDisposed()
+            || model.getVersionId() !== sourceModelVersion
+            || !Array.isArray(result)
+            || result.length === 0
+          ) {
             return { actions: [], dispose() {} };
           }
-          const actionable = result.filter(
-            (item): item is LspCodeAction & { title: string; edit: LspWorkspaceEdit } => (
-              Boolean(item && typeof item.title === "string" && item.title.length > 0 && item.edit)
-            ),
-          );
+          const actionable = result
+            .filter(
+              (item): item is LspCodeAction & { title: string; edit: LspWorkspaceEdit } => Boolean(
+                item
+                && typeof item.title === "string"
+                && item.title.length > 0
+                && item.edit
+                && !item.command,
+              ),
+            )
+            .map((item) => ({ item, plan: extractWorkspaceEditPlan(item.edit) }))
+            .filter(({ plan }) => !plan.hasUnsupportedResourceOps && plan.entries.length > 0);
           if (actionable.length === 0) return { actions: [], dispose() {} };
-          const allUris = new Map<string, Monaco.Uri>();
-          for (const item of actionable) {
-            for (const [uriText] of extractEditEntries(item.edit)) {
-              const parsed = monaco.Uri.parse(uriText);
-              allUris.set(parsed.toString(), parsed);
+          const { uris, initialTargetVersions } = collectTargetModelSnapshots(actionable.map(({ plan }) => plan.entries));
+          if (uris.length > 0) {
+            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
+            await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, uris);
+            if (
+              token.isCancellationRequested
+              || model.isDisposed()
+              || model.getVersionId() !== sourceModelVersion
+            ) {
+              return { actions: [], dispose() {} };
             }
           }
-          if (allUris.size > 0) {
-            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-            await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, [...allUris.values()]);
-            if (token.isCancellationRequested) return { actions: [], dispose() {} };
-          }
-          const actions: Monaco.languages.CodeAction[] = actionable.map((item) => {
-            const entries = extractEditEntries(item.edit);
-            const edits: Monaco.languages.IWorkspaceTextEdit[] = entries.flatMap(([uriText, textEdits]) =>
-              textEdits.map((edit) => ({
-                resource: monaco.Uri.parse(uriText),
-                textEdit: { range: fromLspRange(edit.range), text: edit.newText },
-                versionId: undefined,
-              })),
-            );
-            return {
+          const sourceUri = model.uri.toString();
+          const actions: Monaco.languages.CodeAction[] = [];
+          for (const { item, plan } of actionable) {
+            const edits = materializeWorkspaceTextEdits(plan.entries, sourceUri, sourceModelVersion, initialTargetVersions);
+            if (!edits) continue;
+            actions.push({
               title: item.title,
               kind: item.kind,
               isPreferred: item.isPreferred,
@@ -406,8 +483,8 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
                 code: diag.code?.toString(),
               })),
               edit: { edits },
-            };
-          }).filter((action) => (action.edit?.edits.length ?? 0) > 0);
+            });
+          }
           return { actions, dispose() {} };
         },
       }),
@@ -463,14 +540,29 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       monaco.languages.registerReferenceProvider(language, { async provideReferences(model, position, _context, token) { return asLocations(await request<Location[] | null>(model, "references", token, position)); } }),
       monaco.languages.registerRenameProvider(language, {
         async provideRenameEdits(model, position, newName, token) {
-          const result = await request<{ changes?: Record<string, TextEdit[]>; documentChanges?: Array<{ textDocument: { uri: string }; edits: TextEdit[] }> } | null>(model, "rename", token, position, { new_name: newName });
-          const changes = [...Object.entries(result?.changes ?? {}), ...(result?.documentChanges ?? []).map((doc) => [doc.textDocument.uri, doc.edits] as const)];
+          const sourceModelVersion = model.getVersionId();
+          const result = await request<LspWorkspaceEdit | null>(model, "rename", token, position, { new_name: newName });
+          const plan = extractWorkspaceEditPlan(result ?? undefined);
+          if (
+            token.isCancellationRequested
+            || model.isDisposed()
+            || model.getVersionId() !== sourceModelVersion
+            || plan.hasUnsupportedResourceOps
+            || plan.entries.length === 0
+          ) {
+            return { edits: [] };
+          }
+          const { uris, initialTargetVersions } = collectTargetModelSnapshots([plan.entries]);
           // A rename may touch documents that are not open; load them into
           // tracked buffers so the bulk edit can apply and the user sees the result.
           const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-          await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, changes.map(([uri]) => monaco.Uri.parse(uri)));
-          if (token.isCancellationRequested) return { edits: [] };
-          return { edits: changes.flatMap(([uri, edits]) => edits.map((edit) => ({ resource: monaco.Uri.parse(uri), textEdit: { range: fromLspRange(edit.range), text: edit.newText }, versionId: undefined }))) };
+          await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, uris);
+          if (token.isCancellationRequested || model.isDisposed() || model.getVersionId() !== sourceModelVersion) {
+            return { edits: [] };
+          }
+          return {
+            edits: materializeWorkspaceTextEdits(plan.entries, model.uri.toString(), sourceModelVersion, initialTargetVersions) ?? [],
+          };
         },
       }),
       monaco.languages.registerSignatureHelpProvider(language, {
