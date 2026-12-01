@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, GitBranch, GitCommitHorizontal, GitPullRequest, Sparkles, Upload } from "../lib/icons";
+import { computeGitHistoryGraph, GIT_GRAPH_PALETTE } from "./gitHistoryGraph";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { appendWorkspaceOwner, workspaceFileOwner, workspaceRequestOwner, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import { showConfirm } from "../overlays/DialogService";
@@ -67,6 +68,7 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
   const conversationId = useAppStore((state) => state.conversationId);
   const loaded = useRef<LoadedDelivery | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const historyGraph = useMemo(() => computeGitHistoryGraph(historyCommits), [historyCommits]);
   const owns = (snapshot: LoadedDelivery) => Boolean(loaded.current
     && loaded.current.value.registration_id === snapshot.value.registration_id
     && loaded.current.value.environment_id === snapshot.value.environment_id
@@ -399,8 +401,50 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
           <p role="status">{tr("正在加载提交历史...")}</p>
         )}
         {historyError && <p role="alert">{historyError}</p>}
-        {historyCommits.map((item) => (
-          <div key={item.hash} className="mc-git-delivery-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}>
+        {historyCommits.map((item) => {
+          const graphRow = historyGraph.get(item.hash);
+          const laneStep = 12;
+          const svgWidth = Math.max(16, (graphRow?.laneCount ?? 1) * laneStep + 4);
+          const svgHeight = 28;
+          const midY = svgHeight / 2;
+          const nodeX = (graphRow?.lane ?? 0) * laneStep + 8;
+          const nodeColor = GIT_GRAPH_PALETTE[(graphRow?.colorIndex ?? 0) % GIT_GRAPH_PALETTE.length];
+          return (
+          <div key={item.hash} className="mc-git-delivery-row" style={{ flexDirection: "row", alignItems: "stretch", gap: 6 }}>
+            {graphRow && (
+              <svg
+                width={svgWidth}
+                height={svgHeight}
+                viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+                aria-hidden="true"
+                style={{ flex: "0 0 auto", alignSelf: "center", overflow: "visible" }}
+              >
+                {graphRow.incomingLanes.map((inc) => {
+                  const x = inc.lane * laneStep + 8;
+                  const stroke = GIT_GRAPH_PALETTE[inc.colorIndex % GIT_GRAPH_PALETTE.length];
+                  return <line key={`in-${inc.lane}`} x1={x} y1={0} x2={x} y2={midY} stroke={stroke} strokeWidth={1.6} />;
+                })}
+                {graphRow.outgoingEdges.map((edge, idx) => {
+                  const x1 = edge.fromLane * laneStep + 8;
+                  const x2 = edge.toLane * laneStep + 8;
+                  const stroke = GIT_GRAPH_PALETTE[edge.colorIndex % GIT_GRAPH_PALETTE.length];
+                  if (x1 === x2) {
+                    return <line key={`out-${idx}`} x1={x1} y1={midY} x2={x2} y2={svgHeight} stroke={stroke} strokeWidth={1.6} />;
+                  }
+                  return (
+                    <path
+                      key={`out-${idx}`}
+                      d={`M ${x1} ${midY} C ${x1} ${svgHeight * 0.8}, ${x2} ${midY + 2}, ${x2} ${svgHeight}`}
+                      fill="none"
+                      stroke={stroke}
+                      strokeWidth={1.5}
+                    />
+                  );
+                })}
+                <circle cx={nodeX} cy={midY} r={3.5} fill={nodeColor} stroke="var(--surface-base)" strokeWidth={1.2} />
+              </svg>
+            )}
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               <code>{item.short_hash}</code>
               {item.parents.length > 1 && <span>[{tr("合并提交")}]</span>}
@@ -428,8 +472,10 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
                 </button>
               </div>
             </div>
+            </div>
           </div>
-        ))}
+          );
+        })}
         {historyHasMore && (
           <button type="button" disabled={historyLoading} onClick={() => void loadHistory(historyCommits.length, true)}>
             {tr("加载更多")}
