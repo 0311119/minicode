@@ -276,6 +276,24 @@ class LSPClient:
                     "references": {"dynamicRegistration": False},
                     "hover": {"dynamicRegistration": False},
                     "documentSymbol": {"dynamicRegistration": False, "hierarchicalDocumentSymbolSupport": True},
+                    "codeAction": {
+                        "dynamicRegistration": False,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": [
+                                    "",
+                                    "quickfix",
+                                    "refactor",
+                                    "refactor.extract",
+                                    "refactor.inline",
+                                    "refactor.rewrite",
+                                    "source",
+                                    "source.organizeImports",
+                                    "source.fixAll",
+                                ]
+                            }
+                        },
+                    },
                     "completion": {"completionItem": {"snippetSupport": True}},
                     "signatureHelp": {},
                     "publishDiagnostics": {"versionSupport": True},

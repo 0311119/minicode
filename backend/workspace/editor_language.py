@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import os
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -35,10 +35,16 @@ class EditorLanguageRequest(BaseModel):
         "documentSymbol",
         "formatting",
         "diagnostics",
+        "codeAction",
     ]
     documents: list[EditorDocument] = Field(min_length=1, max_length=1000)
     line: int = Field(default=0, ge=0)
     character: int = Field(default=0, ge=0)
+    end_line: int | None = Field(default=None, ge=0)
+    end_character: int | None = Field(default=None, ge=0)
+    diagnostics: list[dict[str, Any]] = Field(default_factory=list)
+    only: list[str] | None = None
+    trigger_kind: int | None = None
     new_name: str = ""
     tab_size: int = Field(default=4, ge=1, le=8)
     insert_spaces: bool = True
@@ -108,7 +114,7 @@ async def editor_language_lifecycle(request: EditorLanguageLifecycleOperation, *
 
 
 def _empty_language_result(method: str):
-    if method in {"diagnostics", "completion", "references", "documentSymbol", "formatting"}:
+    if method in {"diagnostics", "completion", "references", "documentSymbol", "formatting", "codeAction"}:
         return []
     if method == "rename":
         return {}
@@ -168,19 +174,36 @@ async def editor_language_request(
         for doc in documents
         if doc["language"] == language or (language in {"c", "cpp"} and doc["language"] in {"c", "cpp"})
     ]
-    params = {
-        "textDocument": {"uri": path.uri if executor else path.as_uri()},
-        "position": {"line": request.line, "character": request.character},
-    }
-    if request.method == "references":
-        params["context"] = {"includeDeclaration": True}
-    elif request.method == "rename":
-        params["newName"] = request.new_name
-    elif request.method == "formatting":
-        params["options"] = {
-            "tabSize": request.tab_size,
-            "insertSpaces": request.insert_spaces,
+    if request.method == "codeAction":
+        end_line = request.line if request.end_line is None else request.end_line
+        end_character = request.character if request.end_character is None else request.end_character
+        context_payload: dict[str, Any] = {"diagnostics": request.diagnostics}
+        if request.only:
+            context_payload["only"] = request.only
+        if request.trigger_kind is not None:
+            context_payload["triggerKind"] = request.trigger_kind
+        params = {
+            "textDocument": {"uri": path.uri if executor else path.as_uri()},
+            "range": {
+                "start": {"line": request.line, "character": request.character},
+                "end": {"line": end_line, "character": end_character},
+            },
+            "context": context_payload,
         }
+    else:
+        params = {
+            "textDocument": {"uri": path.uri if executor else path.as_uri()},
+            "position": {"line": request.line, "character": request.character},
+        }
+        if request.method == "references":
+            params["context"] = {"includeDeclaration": True}
+        elif request.method == "rename":
+            params["newName"] = request.new_name
+        elif request.method == "formatting":
+            params["options"] = {
+                "tabSize": request.tab_size,
+                "insertSpaces": request.insert_spaces,
+            }
     try:
         options = {}
         if executor:

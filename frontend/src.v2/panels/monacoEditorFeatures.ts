@@ -14,6 +14,7 @@ export function loadMiniCodeEditorFeatures(): Promise<unknown[]> {
     import("monaco-editor/features/referenceSearch/register.js"),
     import("monaco-editor/features/rename/register.js"),
     import("monaco-editor/features/hover/register.js"),
+    import("monaco-editor/features/codeAction/register.js"),
     import("monaco-editor/features/parameterHints/register.js"),
     import("monaco-editor/features/snippet/register.js"),
     import("monaco-editor/features/inlineCompletions/register.js"),
@@ -43,6 +44,7 @@ export const miniCodeCodeEditingOptions = {
   snippetSuggestions: "inline",
   parameterHints: { enabled: true },
   hover: { enabled: "on", delay: 350 },
+  lightbulb: { enabled: "onCode" as Monaco.editor.ShowLightbulbIconMode },
   suggest: { showStatusBar: true },
   fixedOverflowWidgets: true,
 } satisfies Monaco.editor.IStandaloneEditorConstructionOptions;

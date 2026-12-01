@@ -442,6 +442,8 @@ class EditorLanguageServers:
                         raise RuntimeError(stderr.decode("utf-8", errors="replace").strip())
                     return {"text": stdout.decode("utf-8")}
                 result = await self._await_document_operation(key, documents, snapshot_revision, format_python)
+            elif method == "codeAction" and not client.capabilities.get("codeActionProvider"):
+                result = []
             else:
                 result = await self._await_document_operation(key, documents, snapshot_revision, lambda: client._send_request(f"textDocument/{method}", params))
             self._check_snapshot(key, documents, snapshot_revision)
