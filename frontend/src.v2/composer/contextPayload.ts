@@ -23,9 +23,12 @@ interface NativeContextAttachments {
   conversationId?: string;
 }
 
-export const buildContextPayload = async (refs: MessageContextRef[]): Promise<string> => {
+export const buildContextPayload = async (
+  refs: MessageContextRef[],
+  options?: { query?: string; workspaceRoot?: string },
+): Promise<string> => {
   if (refs.length === 0) return "";
-  const blocks = await Promise.all(refs.map((ref) => resolveContextBlockForRef(ref)));
+  const blocks = await Promise.all(refs.map((ref) => resolveContextBlockForRef(ref, options)));
   return blocks.filter(Boolean).join("\n\n");
 };
 
@@ -142,9 +145,12 @@ const contextBlockForRef = (ref: MessageContextRef): string => {
   return [`File reference: ${ref.path}${range}`, ref.text ? `Selected code:\n${ref.text}` : ""].filter(Boolean).join("\n\n");
 };
 
-const resolveContextBlockForRef = async (ref: MessageContextRef): Promise<string> => {
+const resolveContextBlockForRef = async (
+  ref: MessageContextRef,
+  options?: { query?: string; workspaceRoot?: string },
+): Promise<string> => {
   if (ref.kind !== "workbench") return contextBlockForRef(ref);
-  const snapshot = ref.snapshot?.trim() || await collectWorkbenchContextSnapshot(ref.source);
+  const snapshot = ref.snapshot?.trim() || await collectWorkbenchContextSnapshot(ref.source, options?.workspaceRoot, options?.query);
   return snapshot ? `Workbench context (${ref.source}):\n${snapshot}` : "";
 };
 

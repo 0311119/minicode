@@ -1096,7 +1096,7 @@ export interface DiffCommentContextRef {
 
 export interface WorkbenchContextRef {
   kind: "workbench";
-  source: "problems" | "git" | "terminal";
+  source: "problems" | "git" | "terminal" | "codebase";
   name: string;
   path: string;
   snapshot?: string;

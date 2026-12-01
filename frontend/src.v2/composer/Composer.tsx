@@ -79,7 +79,7 @@ const selectedContextReferences = (state: Pick<AppStore, "richDraft" | "selected
 // and guards against conversation switches mid-upload. Returns null when the
 // send must abort (a toast has already been shown).
 const buildOutgoingContext = async (requestedConversationId: string, tr: Translate, stateAtSend = useAppStore.getState(),
-  submittedComments?: readonly DiffComment[], onFailure?: (reason: string) => void) => {
+  submittedComments?: readonly DiffComment[], onFailure?: (reason: string) => void, queryText?: string) => {
   const targetConversationId = String(
     requestedConversationId || stateAtSend.conversationId || "",
   ).trim();
@@ -87,7 +87,10 @@ const buildOutgoingContext = async (requestedConversationId: string, tr: Transla
   const comments = cloneDiffComments(submittedComments ?? readDiffCommentState(getDiffCommentScope(
     targetConversationId || stateAtSend.activeConversationDraftId, stateAtSend.workingDirectory)).comments);
   const skillInvocations = stateAtSend.richDraft ? "" : buildSkillInvocationLine(stateAtSend.selectedSkills);
-  const contextPayload = await buildContextPayload(contextRefs);
+  const hasCodebaseRef = contextRefs.some((ref) => ref.kind === "workbench" && ref.source === "codebase");
+  const contextPayload = hasCodebaseRef
+    ? await buildContextPayload(contextRefs, { query: queryText, workspaceRoot: stateAtSend.workingDirectory })
+    : await buildContextPayload(contextRefs);
   let nativeContext: Awaited<ReturnType<typeof buildContextNativeAttachments>> = {
     attachments: [] as Record<string, unknown>[],
     attachmentRefs: [] as MessageAttachmentRef[],
@@ -563,7 +566,7 @@ export const Composer = ({ minimal = false }: { minimal?: boolean } = {}) => {
     const expectedTurnId = options && Object.hasOwn(options, "expectedTurnId") ? options.expectedTurnId
       : options?.allowWhileStreaming && options.busyBehavior === "steer"
         ? captureSteerTurnId(useAppStore.getState(), options.conversationId) : undefined;
-    const outgoing = await buildOutgoingContext(owner, tr, capturedState, comments, options?.onRejected);
+    const outgoing = await buildOutgoingContext(owner, tr, capturedState, comments, options?.onRejected, content);
     if (owner && isComposerConversationDeleted(owner)) return false;
     if (!outgoing) return false;
     const mergedAttachments = [...readyAttachments, ...outgoing.attachments];

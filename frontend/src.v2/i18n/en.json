@@ -3140,5 +3140,6 @@
   "通过": "Passed",
   "已跳过": "Skipped",
   "未运行": "Not run",
-  "点击运行此测试用例": "Click to run this test case"
+  "点击运行此测试用例": "Click to run this test case",
+  "按问题语义检索相关代码片段": "Semantic search over indexed workspace code"
 }

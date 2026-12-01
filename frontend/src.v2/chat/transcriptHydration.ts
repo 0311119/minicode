@@ -788,7 +788,7 @@ export const normalizeMessageContextRefs = (value: unknown): MessageContextRef[]
       refs.push({ kind, name, path, comment: item.comment as import("../lib/diff-comments").DiffComment });
       return refs;
     }
-    if (kind === "workbench" && name && path && (item.source === "problems" || item.source === "git" || item.source === "terminal")) {
+    if (kind === "workbench" && name && path && (item.source === "problems" || item.source === "git" || item.source === "terminal" || item.source === "codebase")) {
       refs.push({
         kind,
         source: item.source,

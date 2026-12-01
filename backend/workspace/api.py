@@ -449,6 +449,24 @@ def create_workspace_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @router.get("/semantic-search")
+    async def workspace_semantic_search_api(
+        workspace_root: str = Query(..., min_length=1),
+        query: str = Query(default=""),
+        limit: int = Query(default=8, ge=1, le=20),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace semantic search is unavailable.")
+        from .semantic_index import search_workspace_semantic
+
+        return await asyncio.to_thread(
+            search_workspace_semantic,
+            _local_service(service).workspace_root_path(),
+            query,
+            limit=limit,
+        )
+
     @router.get("/language/servers")
     async def workspace_language_servers_api(
         workspace_root: str = Query(..., min_length=1),

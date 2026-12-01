@@ -1,4 +1,4 @@
-import { Box, Bug, Folder, GitBranch, Globe, MessageCircle, Terminal } from "../lib/icons";
+import { Box, Bug, Folder, GitBranch, Globe, MessageCircle, Search, Terminal } from "../lib/icons";
 import { BrandIcon } from "../components/BrandIcon";
 import { fileIcon } from "../lib/file-icons";
 import { pluginAssetResourceUrlWithToken, skillAssetResourceUrlWithToken } from "../protocol/api";
@@ -8,6 +8,7 @@ export function ComposerReferenceIcon({ reference, workspaceRoot, size = 16 }: {
   if (reference.kind === "workbench") {
     if (reference.source === "problems") return <Bug size={size} aria-hidden="true" />;
     if (reference.source === "git") return <GitBranch size={size} aria-hidden="true" />;
+    if (reference.source === "codebase") return <Search size={size} aria-hidden="true" />;
     return <Terminal size={size} aria-hidden="true" />;
   }
   if (reference.kind === "file") return fileIcon(reference.name, { size, className: "composer-context-icon-svg" });

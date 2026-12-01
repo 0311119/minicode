@@ -269,6 +269,16 @@ export const MenuOverlay = ({ open, kind, filter, onSelect, placement = "above",
       keywords: ["terminal", "shell", "output", "console", "终端", "输出"],
       reference: workbenchContextReference("terminal", "terminal"),
     },
+    {
+      name: variant === "add" ? "codebase" : "@codebase",
+      displayName: "codebase",
+      description: tr("按问题语义检索相关代码片段"),
+      type: "workbench",
+      section: tr("工作台"),
+      path: "workbench://codebase",
+      keywords: ["codebase", "semantic", "search", "index", "代码库", "语义检索"],
+      reference: workbenchContextReference("codebase", "codebase"),
+    },
   ];
   const explicitMentionPrefix = (filter ?? "").startsWith("@");
   const mentionWorkbenchItems: MenuItem[] = kind === "mention" && !source
