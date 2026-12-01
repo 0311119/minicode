@@ -819,6 +819,7 @@ class ContextBuilder:
         self._history_notes_backend = None
         self._history_notes_hint: dict[str, Any] = {}
         self._consecutive_autocompact_failures = 0
+        self._announced_skill_catalog: dict[str, Any] | None = None
         # Keep a stable timezone default; explicit host context takes precedence.
         # The runtime date is projected at request time for long-lived sessions.
         session_now = datetime.now().astimezone()
@@ -879,6 +880,27 @@ class ContextBuilder:
         if turn_id:
             self._skill_snapshot_turn_id = turn_id
         self._skill_executor = SkillExecutor(self._skill_manager)
+
+    def reset_skill_catalog_delta(self) -> None:
+        self._announced_skill_catalog = None
+
+    def consume_skill_catalog_delta(self, *, max_chars: int = 2000) -> str:
+        """Return bounded skill catalog changes since the previous sampling step."""
+        if self._skill_manager is None:
+            return ""
+        from backend.skills.catalog_delta import (
+            compute_skill_catalog_delta,
+            format_skill_catalog_delta,
+            snapshot_skill_catalog,
+        )
+
+        current = snapshot_skill_catalog(self._skill_manager)
+        if self._announced_skill_catalog is None:
+            self._announced_skill_catalog = current
+            return ""
+        delta = compute_skill_catalog_delta(self._announced_skill_catalog, current)
+        self._announced_skill_catalog = current
+        return format_skill_catalog_delta(delta, max_chars=max_chars)
 
     def configure_skill_stack(self, stack: Any) -> None:
         self._skill_config_stack = stack
