@@ -1404,8 +1404,8 @@ class AppServerService:
         stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd)
         payload = feature_flags_payload(stack.effective_config(), managed_requirements=stack.requirements.feature_requirements)
         features = [
-            {"name": name, "enabled": bool(enabled), "stage": "experimental"}
-            for name, enabled in sorted(payload.items())
+            {"name": name, "enabled": bool(feature["enabled"]), "stage": "experimental"}
+            for name, feature in sorted(payload.items())
         ]
         return {"data": features, "nextCursor": None}
 

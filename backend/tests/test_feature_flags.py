@@ -237,3 +237,16 @@ def test_table_feature_override_uses_enabled_and_preserves_other_options(monkeyp
     plugins = next(flag for flag in payload["flags"] if flag["name"] == "plugins")
     assert plugins["override"] is False and plugins["enabled"] is False
     assert settings.read_text(encoding="utf-8") == authored
+
+
+def test_unimplemented_trace_flag_keeps_config_without_a_desktop_switch(monkeypatch, tmp_path):
+    settings = tmp_path / "settings.json"
+    authored = json.dumps({"features": {"agent_trace_export_v1": True}})
+    settings.write_text(authored, encoding="utf-8")
+    monkeypatch.setattr("backend.config_helpers.SETTINGS_FILE", settings)
+    monkeypatch.delenv("MINICODE_FEATURE_AGENT_TRACE_EXPORT_V1", raising=False)
+    payload = get_feature_flag_settings()
+    assert "agent_trace_export_v1" not in {flag["name"] for flag in payload["flags"]}
+    assert payload["effective"]["agent_trace_export_v1"] == {"enabled": True}
+    assert payload["overrides"]["agent_trace_export_v1"] is True
+    assert settings.read_text(encoding="utf-8") == authored

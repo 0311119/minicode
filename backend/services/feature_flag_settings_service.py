@@ -59,6 +59,7 @@ def get_feature_flag_settings() -> dict[str, Any]:
             "guardianv2_decisions_comparison", "guardian_root_handoff_context",
             "guardian_enhanced_node_repl_transcripts", "guardian_node_repl_transcript_images",
             "guardian_conversation_history_tools",
+            "agent_trace_export_v1",
             "step_model_switching",
         }:
             continue
