@@ -40,6 +40,10 @@ import {
 } from "../lib/markdown";
 import { editorTurnDiff, useAgentEditReview } from "./useAgentEditReview";
 import { useGitGutterDecorations } from "./useGitGutterDecorations";
+import {
+  invalidateWorkspaceEditorConfigCache,
+  resolveEditorConfigForFile,
+} from "./workspaceEditorConfig";
 import { AgentEditReviewBar } from "../components/AgentEditReviewBar";
 import { ImagePreviewWorkspace } from "../components/image-preview/ImagePreviewWorkspace";
 import { openImagePreviewOverlay } from "../components/image-preview/image-preview-state";
@@ -970,6 +974,42 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     workingDirectory,
     editorEpoch,
   });
+
+  const fileTreeVersion = useAppStore((state) => state.fileTreeVersion);
+  useEffect(() => {
+    invalidateWorkspaceEditorConfigCache(workingDirectory);
+  }, [workingDirectory, fileTreeVersion]);
+
+  useEffect(() => {
+    const model = editorRef.current?.getModel?.() as { updateOptions?: (opts: { insertSpaces?: boolean; tabSize?: number }) => void; isDisposed?: () => boolean } | null | undefined;
+    if (
+      !activeTab
+      || activeTab.readOnly
+      || activeTab.loading
+      || activeTab.error
+      || activeTab.largeFile
+      || !workingDirectory
+      || !model
+      || model.isDisposed?.()
+      || typeof model.updateOptions !== "function"
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const targetPath = activeTab.path;
+    const targetRoot = workingDirectory;
+    void resolveEditorConfigForFile(targetRoot, targetPath).then((resolved) => {
+      if (cancelled || model.isDisposed?.()) return;
+      const updates: { insertSpaces?: boolean; tabSize?: number } = {};
+      if (resolved.indentStyle !== undefined) updates.insertSpaces = resolved.indentStyle === "space";
+      const tabSize = resolved.indentSize ?? resolved.tabWidth;
+      if (tabSize !== undefined) updates.tabSize = tabSize;
+      if (updates.insertSpaces !== undefined || updates.tabSize !== undefined) {
+        model.updateOptions?.(updates);
+      }
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [activeTab?.path, activeTab?.readOnly, activeTab?.loading, activeTab?.error, activeTab?.largeFile, workingDirectory, editorEpoch, fileTreeVersion]);
 
   useGitGutterDecorations({
     editorRef,
