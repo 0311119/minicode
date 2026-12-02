@@ -1826,6 +1826,33 @@ class TaskTool(BaseTool):
             subagent_metadata["_resume_worktree_continuation"] = continuation_resource
         if resume_workspace_root is not None:
             subagent_metadata["_resume_worktree_branch"] = previous_config["worktree_branch"]
+        captured_config = (
+            context.model_execution.config
+            if context is not None and context.model_execution is not None
+            else self._schema_config
+        )
+        coordination = (
+            source_agent_options(
+                captured_config,
+                model=context.model_execution.model,
+                definition=context.model_execution.model_info,
+                version=getattr(context.run_context, "multi_agent_version", None),
+            )
+            if context is not None and context.model_execution is not None
+            else source_agent_options(captured_config)
+            if captured_config is not None
+            else None
+        )
+        if coordination is not None:
+            if not coordination["enabled"]:
+                raise RuntimeError("Multi-agent tools are disabled by the current configuration")
+            if coordination["max_children"] == 0:
+                raise RuntimeError("The configured agent thread limit leaves no child execution slots")
+            runtime.configure_subagent_limit(
+                context.conversation_id if context is not None else "",
+                coordination["max_children"],
+                source_v2=coordination["version"] == "v2",
+            )
         llm_resolution = await self._prepare_subagent_llm_resolution(
             context=context,
             agent_type=agent_type,
