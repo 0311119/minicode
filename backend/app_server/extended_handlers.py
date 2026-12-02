@@ -1410,3 +1410,248 @@ class AppServerExtendedHandlersMixin:
         all_owners = await to_thread_cancel_safe(_scan)
         page, next_cursor = _paginate_slice(all_owners, start=start, limit=limit)
         return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_rollout_compress(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Compress eligible JSONL history files via ConversationRepository.compress_history_file."""
+        import time
+
+        raw_tid = params.get("threadId") if isinstance(params, Mapping) else None
+        target_tid = str(raw_tid).strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+        raw_cutoff = params.get("cutoffNs") if isinstance(params, Mapping) else None
+        if raw_cutoff is not None:
+            if isinstance(raw_cutoff, bool) or not isinstance(raw_cutoff, int) or raw_cutoff < 0:
+                raise JsonRpcError(INVALID_PARAMS, "cutoffNs must be a non-negative integer")
+            cutoff_ns = raw_cutoff
+        else:
+            cutoff_ns = time.time_ns() + 1
+
+        def _compress_all() -> int:
+            compressed = 0
+            if target_tid is not None:
+                conv_ids = [target_tid]
+            else:
+                conv_ids = [str(s.id) for s in self.repository.list_conversations()]
+            for cid in conv_ids:
+                for path in self.repository.history_paths(cid):
+                    if path.suffix in {".gz", ".zst"} or not path.is_file():
+                        continue
+                    try:
+                        if self.repository.compress_history_file(path, cutoff_ns=cutoff_ns):
+                            compressed += 1
+                    except Exception:
+                        continue
+            return compressed
+
+        compressed_count = await to_thread_cancel_safe(_compress_all)
+        return {"compressedCount": compressed_count}
+
+    async def handle_thread_inject_items(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        """Inject client-authored items into a thread's durable transcript."""
+        import time
+
+        tid = await self._require_existing_thread(params)
+        raw_items = params.get("items")
+        if not isinstance(raw_items, list) or not raw_items or not all(isinstance(x, Mapping) for x in raw_items):
+            raise JsonRpcError(INVALID_PARAMS, "items must be a non-empty array of objects")
+
+        turn_id = str(params.get("turnId") or f"turn-inject-{uuid.uuid4().hex[:8]}").strip()
+        now_ms = int(time.time() * 1000)
+
+        def _persist() -> list[dict[str, Any]]:
+            injected: list[dict[str, Any]] = []
+            for raw in raw_items:
+                item_id = str(raw.get("id") or f"item_{uuid.uuid4().hex[:12]}").strip()
+                role = str(raw.get("role") or "user").strip() or "user"
+                if role not in {"user", "assistant", "developer", "system"}:
+                    role = "user"
+                content = raw.get("content")
+                if content is None and isinstance(raw.get("text"), str):
+                    content = raw["text"]
+                msg = {
+                    "id": item_id,
+                    "role": role,
+                    "content": copy.deepcopy(content if content is not None else ""),
+                    "turn_id": turn_id,
+                    "client_authored": True,
+                    "created_at_ms": now_ms,
+                }
+                if "name" in raw:
+                    msg["name"] = raw["name"]
+                if "call_id" in raw:
+                    msg["call_id"] = raw["call_id"]
+                self.repository.append_transcript_message(tid, msg)
+                injected.append(copy.deepcopy(msg))
+            return injected
+
+        injected_items = await to_thread_cancel_safe(_persist)
+        for item in injected_items:
+            await session.notify("item/started", {"threadId": tid, "turnId": turn_id, "item": item})
+            await session.notify("item/completed", {"threadId": tid, "turnId": turn_id, "item": item})
+        return {"threadId": tid, "injectedCount": len(injected_items), "items": injected_items}
+
+    async def handle_thread_guardian_review(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Return latest guardian assessment metadata recorded on a thread."""
+        tid = await self._require_existing_thread(params)
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        snap = getattr(record, "context_snapshot", None)
+        if isinstance(snap, Mapping):
+            reviews = snap.get("guardian_reviews")
+            if isinstance(reviews, list) and reviews:
+                latest = reviews[-1]
+                if isinstance(latest, Mapping):
+                    return {
+                        "callId": str(latest.get("callId") or latest.get("call_id") or ""),
+                        "assessment": copy.deepcopy(latest.get("assessment") or latest),
+                    }
+        for row in reversed(list(getattr(record, "transcript", []) or [])):
+            if not isinstance(row, Mapping):
+                continue
+            for call in list(row.get("tool_calls") or []):
+                if isinstance(call, Mapping) and isinstance(call.get("guardian"), Mapping):
+                    return {
+                        "callId": str(call.get("id") or ""),
+                        "assessment": copy.deepcopy(dict(call["guardian"])),
+                    }
+        return {"callId": "", "assessment": None}
+
+    async def handle_thread_approve_guardian_denied_action(
+        self, params: dict[str, Any], session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Record explicit user override approval for a guardian-denied action."""
+        import time
+
+        tid = await self._require_existing_thread(params)
+        raw_event = params.get("event")
+        if not isinstance(raw_event, Mapping) or not raw_event:
+            raise JsonRpcError(INVALID_PARAMS, "event must be a non-empty object")
+        approval_entry = {
+            "event": copy.deepcopy(dict(raw_event)),
+            "approvedAtMs": int(time.time() * 1000),
+        }
+
+        def _save() -> None:
+            rec = self.repository.get_conversation(tid)
+            snap = getattr(rec, "context_snapshot", None) if rec is not None else None
+            existing = list(snap.get("guardian_approved_actions") or []) if isinstance(snap, Mapping) else []
+            existing.append(approval_entry)
+            self.repository.patch_context_snapshot(tid, {"guardian_approved_actions": existing})
+
+        await to_thread_cancel_safe(_save)
+        await session.notify("thread/guardianActionApproved", {"threadId": tid, "event": approval_entry["event"]})
+        return {"threadId": tid}
+
+    async def handle_mcp_server_event_stream_start(
+        self, params: dict[str, Any], session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Register a thread-scoped MCP server event stream subscription."""
+        import time
+
+        tid = await self._require_existing_thread(params)
+        server = _non_empty_str(params.get("server"), "server")
+        name = _non_empty_str(params.get("name"), "name")
+        raw_sub = params.get("subscriptionId")
+        sub_id = str(raw_sub).strip() if isinstance(raw_sub, str) and raw_sub.strip() else f"mcpsub_{uuid.uuid4().hex[:12]}"
+        if sub_id in self._mcp_event_streams:
+            raise JsonRpcError(INVALID_PARAMS, f"Subscription already active: {sub_id}")
+        args = params.get("arguments")
+        meta = params.get("meta")
+        if meta is not None and not isinstance(meta, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "meta must be an object")
+
+        self._mcp_event_streams[sub_id] = {
+            "subscriptionId": sub_id,
+            "threadId": tid,
+            "server": server,
+            "name": name,
+            "arguments": copy.deepcopy(args),
+            "meta": copy.deepcopy(dict(meta)) if isinstance(meta, Mapping) else None,
+            "startedAtMs": int(time.time() * 1000),
+        }
+        await session.notify(
+            "mcpServer/event/stream/started",
+            {"subscriptionId": sub_id, "threadId": tid, "server": server, "name": name},
+        )
+        return {"subscriptionId": sub_id}
+
+    async def handle_mcp_server_event_stream_stop(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Stop an active MCP server event stream subscription."""
+        sub_id = _non_empty_str(params.get("subscriptionId"), "subscriptionId")
+        removed = self._mcp_event_streams.pop(sub_id, None)
+        return {
+            "method": "mcpServer/event/stream/stopped",
+            "params": {"subscriptionId": sub_id, "stopped": removed is not None},
+        }
+
+    async def handle_thread_prediction_request(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Look up or return structured unavailability for cached turn predictions."""
+        tid = await self._require_existing_thread(params)
+        source_turn_id = _non_empty_str(params.get("sourceTurnId"), "sourceTurnId")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        snap = getattr(record, "context_snapshot", None) if record is not None else None
+        cached = (
+            snap.get("thread_predictions", {}).get(source_turn_id)
+            if isinstance(snap, Mapping) and isinstance(snap.get("thread_predictions"), Mapping)
+            else None
+        )
+        result = (
+            copy.deepcopy(dict(cached))
+            if isinstance(cached, Mapping)
+            else {"status": "unavailable", "text": None}
+        )
+        return {"threadId": tid, "sourceTurnId": source_turn_id, "result": result}
+
+    async def handle_thread_sample(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Execute one direct side-sample via configured llm_factory without fabricating responses."""
+        import asyncio
+        from backend.app_server.protocol import INVALID_REQUEST
+        from backend.llm.base import LLMMessage
+
+        tid = await self._require_existing_thread(params)
+        expected_turn_id = _non_empty_str(params.get("expectedTurnId"), "expectedTurnId")
+        prompt = _non_empty_str(params.get("prompt"), "prompt")
+        if not callable(self.llm_factory):
+            raise JsonRpcError(INVALID_REQUEST, "No LLM adapter configured for thread/sample")
+
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        cwd_str = str(getattr(record, "execution_cwd", "") or getattr(record, "workspace_root", "") or self.default_workspace)
+        cfg = await to_thread_cancel_safe(load_config, cwd=Path(cwd_str), resolve_credentials=False)
+        adapter = self.llm_factory(cfg)
+        if adapter is None or not callable(getattr(adapter, "simple_chat", None)):
+            raise JsonRpcError(INVALID_REQUEST, "No LLM adapter configured for thread/sample")
+
+        request_key = str(params.get("requestId") or f"sample_{uuid.uuid4().hex[:12]}")
+        coro = adapter.simple_chat([LLMMessage(role="user", content=prompt)])
+        task = asyncio.create_task(coro)
+        self._sample_tasks[request_key] = task
+        try:
+            text = await task
+        finally:
+            self._sample_tasks.pop(request_key, None)
+
+        return {
+            "sourceTurnId": expected_turn_id,
+            "responseId": request_key,
+            "text": str(text or ""),
+            "inputTokens": None,
+            "cachedInputTokens": 0,
+            "outputTokens": None,
+        }
+
+    async def handle_thread_sample_cancel(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Cancel an in-flight thread/sample task by requestId."""
+        raw_id = params.get("requestId")
+        if raw_id is None or (isinstance(raw_id, str) and not raw_id.strip()):
+            raise JsonRpcError(INVALID_PARAMS, "requestId is required")
+        key = str(raw_id).strip()
+        task = self._sample_tasks.pop(key, None)
+        cancelled = False
+        if task is not None and not task.done():
+            task.cancel()
+            cancelled = True
+        return {"cancelled": cancelled, "requestId": key}

@@ -1338,6 +1338,8 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._environments: dict[str, dict[str, Any]] = {}
         self._import_histories: list[dict[str, Any]] = []
         self._project_store_cache: Any | None = None
+        self._mcp_event_streams: dict[str, dict[str, Any]] = {}
+        self._sample_tasks: dict[str, asyncio.Task[Any]] = {}
         self._started_monotonic = time.monotonic()
 
     def bind(self, session: JsonRpcSession) -> None:
@@ -1495,6 +1497,15 @@ class AppServerService(AppServerExtendedHandlersMixin):
             "thread/attachment/add": self.handle_thread_attachment_add,
             "thread/attachment/remove": self.handle_thread_attachment_remove,
             "thread/attachmentOwner/list": self.handle_thread_attachment_owner_list,
+            "rollout/compress": self.handle_rollout_compress,
+            "thread/inject_items": self.handle_thread_inject_items,
+            "thread/guardianReview": self.handle_thread_guardian_review,
+            "thread/approveGuardianDeniedAction": self.handle_thread_approve_guardian_denied_action,
+            "mcpServer/event/stream/start": self.handle_mcp_server_event_stream_start,
+            "mcpServer/event/stream/stop": self.handle_mcp_server_event_stream_stop,
+            "thread/prediction/request": self.handle_thread_prediction_request,
+            "thread/sample": self.handle_thread_sample,
+            "thread/sample/cancel": self.handle_thread_sample_cancel,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
@@ -1538,6 +1549,14 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._realtime_sessions.clear()
         self._environments.clear()
         self._import_histories.clear()
+        self._mcp_event_streams.clear()
+        sample_tasks = list(self._sample_tasks.values())
+        for task in sample_tasks:
+            if not task.done():
+                task.cancel()
+        if sample_tasks:
+            await asyncio.gather(*sample_tasks, return_exceptions=True)
+        self._sample_tasks.clear()
 
     async def handle_initialize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         del params
@@ -2995,6 +3014,8 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 self._queued_messages.pop(tid, None)
                 self._elicitation_counts.pop(tid, None)
                 self._realtime_sessions.pop(tid, None)
+                for sid in [k for k, v in self._mcp_event_streams.items() if v.get("threadId") == tid]:
+                    self._mcp_event_streams.pop(sid, None)
                 if ws_manager is not None:
                     ctx = ws_manager.execution_contexts.context_for(tid)
                     if ctx is not None and ctx.thread_runtime.store_identity == store_id:
