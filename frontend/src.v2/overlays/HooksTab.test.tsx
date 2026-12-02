@@ -224,3 +224,65 @@ it("shows the complete MCP input alongside its server and tool before trusting i
   expect(within(dialog).getByRole("switch")).toHaveProperty("disabled", true);
   expect(mocks.fetch.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(false);
 });
+
+it("scopes hook load warnings and errors into source rows, collapsible detail banners, and Unknown source", async () => {
+  const diagnosticSnapshot = {
+    hooks: [{ ...hook, trust_status: "untrusted" }],
+    warnings: ["Invalid hook handler skipped"],
+    errors: [{ path: "/repo/.minicode/hooks.json", message: "invalid JSON: Expecting value" }],
+    entries: [
+      {
+        source: "user",
+        hooks: [{ ...hook, trust_status: "untrusted" }],
+        warnings: ["Invalid hook handler skipped"],
+        errors: [],
+      },
+      {
+        source: "project",
+        cwd: "/repo",
+        hooks: [],
+        warnings: [],
+        errors: [{ path: "/repo/.minicode/hooks.json", message: "invalid JSON: Expecting value" }],
+      },
+    ],
+  };
+  let call = 0;
+  mocks.fetch.mockImplementation(async () => response(++call === 1 ? diagnosticSnapshot : { hooks: [], warnings: [], errors: [], entries: [] }));
+  render(<HooksTab />);
+
+  // Source rows show per-source issue + review badges without flat top-level warning paragraphs.
+  const userRow = await screen.findByRole("button", { name: "用户配置", exact: true });
+  expect(within(userRow).getByText("1 个问题 · 1 个需要审查")).toBeTruthy();
+  expect(document.querySelector(".settings-hooks-warning")).toBeNull();
+  expect(screen.queryByText("未找到钩子")).toBeNull();
+
+  // Diagnostic-only entry merges into "未知来源" under "其他来源".
+  const unknownRow = screen.getByRole("button", { name: "未知来源", exact: true });
+  expect(within(unknownRow).getByText("0 个钩子")).toBeTruthy();
+  expect(within(unknownRow).getByText("1 个问题")).toBeTruthy();
+
+  // Opening User config shows collapsed-by-default collapsible issues box that expands to show warnings.
+  const userDialog = await openSource("用户配置");
+  const userIssuesToggle = within(userDialog).getByRole("button", { name: "加载此来源的钩子时出现 1 个问题" });
+  expect(userIssuesToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(within(userDialog).queryByText("Invalid hook handler skipped")).toBeNull();
+  fireEvent.click(userIssuesToggle);
+  expect(userIssuesToggle.getAttribute("aria-expanded")).toBe("true");
+  expect(within(userDialog).getByText("Invalid hook handler skipped")).toBeTruthy();
+  fireEvent.click(within(userDialog).getByRole("button", { name: "关闭" }));
+
+  // Switching to "未知来源" resets expansion to collapsed, omits event cards, and reveals path: message on expand.
+  const unknownDialog = await openSource("未知来源");
+  expect(within(unknownDialog).getByText("全部项目")).toBeTruthy();
+  expect(within(unknownDialog).queryByRole("region")).toBeNull();
+  const unknownIssuesToggle = within(unknownDialog).getByRole("button", { name: "加载此来源的钩子时出现 1 个问题" });
+  expect(unknownIssuesToggle.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(unknownIssuesToggle);
+  expect(within(unknownDialog).getByText("/repo/.minicode/hooks.json: invalid JSON: Expecting value")).toBeTruthy();
+
+  // Refreshing after diagnostics are fixed closes the vanished "未知来源" dialog cleanly and shows empty state.
+  fireEvent.click(refresh());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(await screen.findByText("未找到钩子")).toBeTruthy();
+});
+

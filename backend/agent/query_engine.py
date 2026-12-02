@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import AsyncExitStack, aclosing
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -1005,6 +1005,12 @@ class QueryEngine:
                 user_message=submission.user_message,
                 max_iterations=max_iterations_limit,
             )
+            if isinstance(metadata, Mapping) and metadata.get("selected_skills"):
+                state.prompt_context["selected_skills"] = [
+                    dict(item)
+                    for item in metadata["selected_skills"]
+                    if isinstance(item, Mapping)
+                ]
         # Permission checker with workspace root.
         permission_checker = session.permission_checker
         if isinstance(permission_checker, PermissionChecker):

@@ -286,3 +286,114 @@ async def test_executor_skill_read_enforces_package_containment_before_file_open
         assert win_fs.read_calls == 0
     finally:
         await fs.close()
+
+
+@pytest.mark.asyncio
+async def test_executor_skill_read_unique_name_fallback_and_ambiguity_guards(tmp_path):
+    """H-SKILLS-READ-UNIQUE-NAME: unique model-visible bare skill names resolve, while ambiguous/disabled/hidden names fail safely."""
+    from types import SimpleNamespace
+    from backend.skills.environment_catalog import ExecutorCapabilityRoot, ExecutorRootDiscovery
+    from backend.workspace.executor_local_fs import LocalExecutorFileSystem
+
+    root_a = tmp_path / "root_a"
+    root_b = tmp_path / "root_b"
+    for base, folder, name, body, extra_yaml in (
+        (root_a, "unique-pkg", "unique-skill", "UNIQUE_BODY_CONTENT\nline2\nline3\n", None),
+        (root_a, "dup-a", "dup-skill", "DUP_A_BODY\n", None),
+        (root_b, "dup-b", "dup-skill", "DUP_B_BODY\n", None),
+        (root_a, "hidden-pkg", "hidden-skill", "HIDDEN_BODY\n", "policy:\n  allow_implicit_invocation: false\n"),
+    ):
+        pkg_dir = base / folder
+        pkg_dir.mkdir(parents=True)
+        doc = f"---\nname: {name}\ndescription: {name} desc\n---\n{body}"
+        (pkg_dir / "SKILL.md").write_text(doc, encoding="utf-8")
+        if extra_yaml:
+            (pkg_dir / "agents").mkdir()
+            (pkg_dir / "agents" / "openai.yaml").write_text(extra_yaml, encoding="utf-8")
+
+    fs = LocalExecutorFileSystem()
+    try:
+        cap_a = ExecutorCapabilityRoot("auth-a", "local-a", root_a.as_uri(), SimpleNamespace(filesystem=fs), None, "macos", True, False)
+        cap_b = ExecutorCapabilityRoot("auth-b", "local-b", root_b.as_uri(), SimpleNamespace(filesystem=fs), None, "macos", True, False)
+        disc_a = ExecutorRootDiscovery(
+            cap_a,
+            {
+                "skills": [
+                    {
+                        "instructions": {
+                            "path": (root_a / "unique-pkg" / "SKILL.md").as_uri(),
+                            "contents": (root_a / "unique-pkg" / "SKILL.md").read_text(encoding="utf-8"),
+                        }
+                    },
+                    {
+                        "instructions": {
+                            "path": (root_a / "dup-a" / "SKILL.md").as_uri(),
+                            "contents": (root_a / "dup-a" / "SKILL.md").read_text(encoding="utf-8"),
+                        }
+                    },
+                    {
+                        "instructions": {
+                            "path": (root_a / "hidden-pkg" / "SKILL.md").as_uri(),
+                            "contents": (root_a / "hidden-pkg" / "SKILL.md").read_text(encoding="utf-8"),
+                        },
+                        "metadata": {
+                            "path": (root_a / "hidden-pkg" / "agents" / "openai.yaml").as_uri(),
+                            "contents": "policy:\n  allow_implicit_invocation: false\n",
+                        },
+                    },
+                ]
+            },
+        )
+        disc_b = ExecutorRootDiscovery(
+            cap_b,
+            {
+                "skills": [
+                    {
+                        "instructions": {
+                            "path": (root_b / "dup-b" / "SKILL.md").as_uri(),
+                            "contents": (root_b / "dup-b" / "SKILL.md").read_text(encoding="utf-8"),
+                        }
+                    }
+                ]
+            },
+        )
+        catalog = ExecutorSkillCatalog((disc_a, disc_b))
+        tool = ReadSkillTool(catalog)
+
+        # 1. Unique model-visible bare name succeeds in both read() and read_page() via ReadSkillTool.
+        ok = await tool.execute({"package": "unique-skill"})
+        assert not ok.is_error
+        payload = json.loads(ok.content)
+        assert "UNIQUE_BODY_CONTENT" in payload["contents"]
+
+        paged = await catalog.read_page("unique-skill")
+        assert "UNIQUE_BODY_CONTENT" in paged["contents"]
+
+        # 2. Ambiguous bare name returns an actionable ambiguity error.
+        ambiguous = await tool.execute({"package": "dup-skill"})
+        assert ambiguous.is_error
+        assert "ambiguous" in ambiguous.content.lower()
+        assert "skills.list" in ambiguous.content.lower()
+
+        # 3. Non-model-visible (allow_implicit_invocation=False) skill is NOT resolved by bare name.
+        hidden = await tool.execute({"package": "hidden-skill"})
+        assert hidden.is_error
+        assert "not available" in hidden.content.lower()
+
+        # 4. Disabled skill is NOT resolved by bare name.
+        disabled_catalog = ExecutorSkillCatalog(
+            (disc_a, disc_b),
+            disabled_paths={"local-a": {(root_a / "unique-pkg" / "SKILL.md").as_uri()}},
+        )
+        disabled_tool = ReadSkillTool(disabled_catalog)
+        disabled_res = await disabled_tool.execute({"package": "unique-skill"})
+        assert disabled_res.is_error
+        assert "not available" in disabled_res.content.lower()
+
+        # 5. Missing root alias fails cleanly without fuzzy matching.
+        missing_alias = await tool.execute({"package": "e0/does-not-exist"})
+        assert missing_alias.is_error
+        assert "not available" in missing_alias.content.lower()
+    finally:
+        await fs.close()
+

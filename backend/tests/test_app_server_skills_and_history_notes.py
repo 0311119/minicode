@@ -479,3 +479,139 @@ def test_app_server_native_history_notes_hint_503_and_disabled_gate(tmp_path: Pa
     assert len(model_reqs_off) == 1
     assert PRIVATE_NAMES.isdisjoint(_extract_tool_names(model_reqs_off[0]["body"]))
     assert note_reqs_off == []
+
+
+@pytest.mark.asyncio
+async def test_app_server_turn_start_and_steer_activate_skill_inputs_and_preserve_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-APP-SKILL-INPUT-DROPPED: structured skill input items activate skills on turn/start and turn/steer and round-trip in thread/read."""
+    from backend.llm.base import LLMAdapter, StreamEvent, StreamEventType, ToolCallEvent, UsageInfo
+
+    _patch_skill_dirs(monkeypatch, tmp_path)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    primary_skill = _write_skill(
+        ws / ".agents" / "skills",
+        "orchard-notes",
+        name="orchard-notes",
+        description="Orchard field notes workflow.",
+    )
+    primary_skill.write_text(
+        "---\nname: orchard-notes\ndescription: Orchard field notes workflow.\n---\n\nPRIMARY_SKILL_BODY_MARKER_136\n",
+        encoding="utf-8",
+    )
+    steer_skill = _write_skill(
+        ws / ".agents" / "skills",
+        "harvest-check",
+        name="harvest-check",
+        description="Harvest verification checklist.",
+    )
+    steer_skill.write_text(
+        "---\nname: harvest-check\ndescription: Harvest verification checklist.\n---\n\nSTEER_SKILL_BODY_MARKER_136\n",
+        encoding="utf-8",
+    )
+    (ws / "sample.txt").write_text("apple\n", encoding="utf-8")
+
+    observed_prompts: list[str] = []
+    steer_gate = asyncio.Event()
+    proceed_after_steer = asyncio.Event()
+
+    class _SkillCaptureLLM(LLMAdapter):
+        model = "gpt-5.4"
+        provider = "openai"
+
+        def __init__(self, steps: list[dict]) -> None:
+            self._steps = list(steps)
+
+        async def stream_chat(self, messages, tools=None, **kwargs):
+            observed_prompts.append("\n".join(str(m.get("content") if isinstance(m, dict) else getattr(m, "content", "")) for m in messages))
+            step = self._steps.pop(0) if self._steps else {"text": "done"}
+            if step.get("wait_for_steer"):
+                steer_gate.set()
+                await asyncio.wait_for(proceed_after_steer.wait(), timeout=5.0)
+            if "tool_call" in step:
+                tc = step["tool_call"]
+                yield StreamEvent(
+                    type=StreamEventType.TOOL_CALL,
+                    tool_calls=[ToolCallEvent(id=tc["id"], name=tc["name"], arguments=tc["arguments"])],
+                    tool_calls_final=True,
+                )
+                yield StreamEvent(type=StreamEventType.DONE, usage=UsageInfo())
+                return
+            yield StreamEvent(type=StreamEventType.TEXT_CHUNK, content=step.get("text", "done"))
+            yield StreamEvent(type=StreamEventType.DONE, usage=UsageInfo())
+
+        async def simple_chat(self, messages, **kwargs) -> str:
+            return "ok"
+
+        def count_tokens(self, text: str) -> int:
+            return max(1, len(text) // 4)
+
+    current_llm: list[LLMAdapter] = []
+    repo = ConversationRepository(tmp_path / "store")
+    service = AppServerService(repository=repo, default_workspace=ws, llm_factory=lambda _cfg: current_llm[0])
+    rpc_session = _RpcSessionRecorder()
+
+    thread_id = (await service.handle_thread_start({"cwd": str(ws)}, rpc_session))["thread"]["id"]
+
+    # 1. Skill-only turn/start using a relative path resolves against cwd and activates the skill body.
+    rel_primary = str(primary_skill.relative_to(ws))
+    current_llm[:] = [
+        _SkillCaptureLLM([
+            {"tool_call": {"id": "tc-read", "name": "read_file", "arguments": {"file_path": "sample.txt"}}, "wait_for_steer": True},
+            {"text": "Finished with both skills."},
+        ])
+    ]
+    start_res = await service.handle_turn_start(
+        {
+            "threadId": thread_id,
+            "cwd": str(ws),
+            "input": [{"type": "skill", "name": "orchard-notes", "path": rel_primary}],
+        },
+        rpc_session,
+    )
+    turn_id = start_res["turn"]["id"]
+
+    # 2. Mid-turn skill-only turn/steer (no text) is accepted and injects the steered skill body on next iteration.
+    await asyncio.wait_for(steer_gate.wait(), timeout=5.0)
+    steer_res = await service.handle_turn_steer(
+        {
+            "threadId": thread_id,
+            "expectedTurnId": turn_id,
+            "input": [{"type": "skill", "name": "harvest-check", "path": str(steer_skill)}],
+        },
+        rpc_session,
+    )
+    assert steer_res["turnId"] == turn_id
+    proceed_after_steer.set()
+
+    active_tasks = [a.task for a in service._active_turns.values() if a.task is not None]
+    assert active_tasks
+    await asyncio.wait_for(asyncio.gather(*active_tasks), timeout=10.0)
+
+    assert len(observed_prompts) >= 2
+    assert "PRIMARY_SKILL_BODY_MARKER_136" in observed_prompts[0]
+    assert "STEER_SKILL_BODY_MARKER_136" in observed_prompts[-1]
+
+    # 3. thread/read preserves structured skill input parts for both initial and steered user messages.
+    read_res = await service.handle_thread_read({"threadId": thread_id, "includeTurns": True}, rpc_session)
+    turns = read_res["thread"]["turns"]
+    assert len(turns) == 1
+    user_items = [item for item in turns[0]["items"] if item["type"] == "userMessage"]
+    skill_parts = [part for item in user_items for part in item["content"] if part.get("type") == "skill"]
+    assert {"type": "skill", "name": "orchard-notes", "path": str(primary_skill.resolve())} in skill_parts
+    assert {"type": "skill", "name": "harvest-check", "path": str(steer_skill.resolve())} in skill_parts
+
+    # 4. Empty skill path is rejected (does not fall back to name-only loading).
+    with pytest.raises(Exception):
+        await service.handle_turn_start(
+            {
+                "threadId": thread_id,
+                "cwd": str(ws),
+                "input": [{"type": "skill", "name": "orchard-notes", "path": ""}],
+            },
+            rpc_session,
+        )
+

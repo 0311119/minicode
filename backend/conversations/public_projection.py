@@ -1106,6 +1106,7 @@ def project_public_transcript_message(value: Any, *, defer_turn_diff: bool = Fal
         ("artifacts", "artifacts", True),
         ("attachments", "attachments", True),
         ("attachmentRefs", "attachmentRefs", True),
+        ("skills", "skills", False),
         ("context_refs", "context_refs", False),
         ("contextRefs", "context_refs", False),
         ("quoted_message", "quoted_message", False),

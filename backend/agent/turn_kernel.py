@@ -963,9 +963,14 @@ class TurnKernel:
             content=content,
             attachments=attachments,
             consumed_steer=consumed_steer,
-            has_new_input=bool(content.strip()) or bool(attachments) or (
+            has_new_input=bool(content.strip()) or bool(attachments) or bool(
+                consumed_steer is not None
+                and (consumed_steer.selected_skills or consumed_steer.selected_plugins)
+            ) or (
                 initial_turn_pending and bool(
                     self.state.attachments
+                    or self.state.prompt_context.get("selected_skills")
+                    or self.state.prompt_context.get("plugin_injections")
                     or self.state.prompt_context.get("agent_input_messages")
                     or self.state.prompt_context.get("app_turn_input")
                 )

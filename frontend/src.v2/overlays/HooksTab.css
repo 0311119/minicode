@@ -22,7 +22,16 @@
 .settings-hooks-trust-banner > svg { flex-shrink: 0; color: var(--state-warning); }
 .settings-hooks-trust-banner > span { flex: 1; }
 .settings-hooks-trust-banner > button { flex-shrink: 0; }
-.settings-hooks-dialog-content { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
+.settings-hooks-dialog-content { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
+.settings-hooks-issues { flex-shrink: 0; overflow: hidden; border: 1px solid color-mix(in srgb, var(--state-warning) 30%, transparent); border-radius: 8px; }
+.settings-hooks-issues-toggle { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 8px 12px; border: 0; background: transparent; color: var(--text-primary); text-align: left; font: inherit; font-size: var(--text-sm); line-height: 20px; cursor: pointer; }
+.settings-hooks-issues-toggle:hover { background: var(--surface-hover); }
+.settings-hooks-issues-summary { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.settings-hooks-issues-summary > svg { flex-shrink: 0; color: var(--state-warning); }
+.settings-hooks-issues-summary > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.settings-hooks-issues-chevron { flex-shrink: 0; color: var(--text-secondary); transition: transform var(--motion-duration-fast, 140ms) var(--motion-ease-standard, ease); }
+.settings-hooks-issues-chevron[data-expanded="true"] { transform: rotate(180deg); }
+.settings-hooks-issues-body { display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; border-top: 1px solid color-mix(in srgb, var(--state-warning) 20%, transparent); color: var(--text-secondary); font-size: var(--text-sm); line-height: 20px; overflow-wrap: anywhere; }
 .settings-hooks-dialog .settings-card { overflow: hidden; border: 1px solid var(--border-subtle); border-radius: 16px; }
 .settings-hooks-event + .settings-hooks-event { border-top: 1px solid var(--border-subtle); }
 .settings-hooks-event-heading { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }

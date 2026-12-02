@@ -1597,7 +1597,10 @@ class ContextBuilder:
             self._prepared_prompt_state = state
             return admitted_message
         app_turn_input = state.prompt_context.pop("app_turn_input", None)
-        if not user_message.strip() and not state.attachments and app_turn_input is None:
+        has_pending_skills = bool(
+            isinstance(state.prompt_context, dict) and state.prompt_context.get("skill_injections")
+        )
+        if not user_message.strip() and not state.attachments and app_turn_input is None and not has_pending_skills:
             return
         invoked_paths = []
         skill_injections = self._consume_skill_injections(state, invoked_paths=invoked_paths)
@@ -1623,21 +1626,29 @@ class ContextBuilder:
             )
         runtime_context = self._build_runtime_context_prefix(state).strip()
         user_turn_content = self._build_user_turn_content(user_turn_content, state)
-        if (
-            not user_turn_content.strip()
-            and not attachment_plan.images
-            and not attachment_plan.documents
-            and app_turn_input is None
-        ):
+        has_user_body = bool(
+            user_turn_content.strip()
+            or attachment_plan.images
+            or attachment_plan.documents
+            or app_turn_input is not None
+        )
+        if not has_user_body and not skill_injections:
             return
 
         self._withheld_media_timestamps.clear()
         self._compact_old_user_runtime_context_for_cache()
-        for skill_injection in skill_injections:
-            self._history_store.append(
-                LLMMessage(role="user", content=skill_injection),
-                raw_content=skill_injection,
+        last_skill_message: LLMMessage | None = None
+        for idx, skill_injection in enumerate(skill_injections):
+            is_last_skill_only = not has_user_body and idx == len(skill_injections) - 1
+            skill_msg = LLMMessage(
+                role="user",
+                content=skill_injection,
+                runtime_context=runtime_context if is_last_skill_only else "",
+                is_user_input=is_last_skill_only,
+                invoked_user_owned_skill_paths=tuple(invoked_paths) if is_last_skill_only else (),
             )
+            self._history_store.append(skill_msg, raw_content=skill_injection)
+            last_skill_message = skill_msg
         retrieved_context = self._consume_retrieved_context(state)
         if retrieved_context:
             rendered_retrieval = wrap_untrusted_content(retrieved_context, "retrieval")
@@ -1648,6 +1659,14 @@ class ContextBuilder:
                 ),
                 raw_content=rendered_retrieval,
             )
+        if not has_user_body:
+            self._record_reference_context_item(state)
+            self._compact_old_user_runtime_context_for_cache(
+                keep_recent_user_turns=RUNTIME_CONTEXT_STRIP_KEEP_RECENT_USER_TURNS,
+            )
+            self._prepared_prompt_parts = prompt_parts
+            self._prepared_prompt_state = state
+            return last_skill_message
         app_images = []
         app_input_items = []
         if app_turn_input is not None:

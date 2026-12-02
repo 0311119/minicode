@@ -407,7 +407,12 @@ class TurnInputQueue:
                 mode=mode,
                 target_message_id=target_message_id,
             )
-            if not item.content.strip() and not item.attachments:
+            if (
+                not item.content.strip()
+                and not item.attachments
+                and not item.selected_skills
+                and not item.selected_plugins
+            ):
                 return None
             if before_publish is not None and before_publish(item) is False:
                 return None

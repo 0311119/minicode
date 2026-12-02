@@ -406,3 +406,57 @@ async def test_goal_ordinary_turn_accounting_budget_and_isolation(
         assert (await rpc.rpc("thread/goal/get", {"threadId": tid_unbounded}))["goal"]["tokensUsed"] == 360
     finally:
         await rpc.close()
+
+
+@pytest.mark.asyncio
+async def test_goal_debug_tools_are_suppressed_from_live_and_persisted_items(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """H-APP-GOAL-DEBUG-ITEMS: debug/model-only goal tools must never emit commandExecution items or appear in thread/read."""
+    monkeypatch.setenv("MINICODE_FEATURE_GOALS", "true")
+    store_dir = tmp_path / "store"
+    active_llm: list[_ScriptedLLM] = []
+
+    def _factory(_cfg: Any) -> LLMAdapter:
+        return active_llm[0]
+
+    repo = ConversationRepository(store_dir)
+    service = AppServerService(repository=repo, default_workspace=tmp_path, llm_factory=_factory)
+    rpc = _RpcHarness(service)
+    try:
+        await rpc.init()
+        ws = str(tmp_path)
+        tid = (await rpc.rpc("thread/start", {"cwd": ws}))["thread"]["id"]
+        await rpc.rpc("thread/goal/set", {"threadId": tid, "objective": "Initial goal", "tokenBudget": 800})
+
+        llm = _ScriptedLLM([
+            {"tool_call": {"id": "tc-get-goal", "name": "get_goal", "arguments": {}}},
+            {"tool_call": {"id": "tc-update-goal", "name": "update_goal", "arguments": {"status": "paused"}}},
+            {"text": "Goal updated cleanly."},
+        ])
+        active_llm[:] = [llm]
+        before = len(rpc.transport.all_messages)
+        await rpc.rpc("turn/start", {"threadId": tid, "input": [{"type": "text", "text": "Update the goal"}]})
+        completed = await rpc.wait_for_notification("turn/completed", after_index=before)
+        assert completed["params"]["turn"]["status"] == "completed"
+        assert len(llm.observed_tool_results) == 2
+
+        live_started = rpc.notifications("item/started", after_index=before)
+        live_completed = rpc.notifications("item/completed", after_index=before)
+        live_deltas = rpc.notifications("item/commandExecution/outputDelta", after_index=before)
+        assert live_deltas == []
+        for notif in live_started + live_completed:
+            item = notif["params"]["item"]
+            assert item["id"] not in {"tc-get-goal", "tc-update-goal"}
+            assert item["type"] != "commandExecution"
+
+        read_res = await rpc.rpc("thread/read", {"threadId": tid, "includeTurns": True})
+        turns = read_res["thread"]["turns"]
+        assert len(turns) == 1
+        item_types = [item["type"] for item in turns[0]["items"]]
+        assert item_types == ["userMessage", "agentMessage"]
+        assert all(item["id"] not in {"tc-get-goal", "tc-update-goal"} for item in turns[0]["items"])
+    finally:
+        await rpc.close()
+

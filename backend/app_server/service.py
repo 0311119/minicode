@@ -78,6 +78,8 @@ from .protocol import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JsonRpcEr
 from .turn_bridge import (
     ActiveTurn,
     _format_turn_input,
+    _is_hidden_visibility,
+    _parse_turn_input,
     build_restored_context_builder,
     build_v2_tool_item,
     resolve_model_override_params,
@@ -833,6 +835,12 @@ def _extract_transcript_turns(
                     kind = str(attachment.get("type") or "")
                     if kind in {"image", "localImage"}:
                         content_parts.append(dict(attachment))
+            for skill in msg.get("skills") or ():
+                if isinstance(skill, dict):
+                    spath = str(skill.get("path") or "").strip()
+                    sname = str(skill.get("name") or "").strip()
+                    if spath:
+                        content_parts.append({"type": "skill", "name": sname, "path": spath})
             if not content_parts:
                 content_parts.append({"type": "text", "text": ""})
             _append_item(
@@ -898,6 +906,8 @@ def _extract_transcript_turns(
                 )
 
             for t_idx, call in enumerate(_transcript_tool_calls(msg)):
+                if _is_hidden_visibility(call):
+                    continue
                 call_id = str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or f"{msg_id}_tool_{t_idx}")
                 tool_name = str(call.get("name") or call.get("tool_name") or call.get("toolName") or "run_command")
                 args = call.get("args") if isinstance(call.get("args"), dict) else (
@@ -4108,8 +4118,9 @@ class AppServerService(AppServerExtendedHandlersMixin):
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
         if getattr(record, "archived", False):
             raise JsonRpcError(INVALID_PARAMS, f"Thread is archived: {tid}")
+        turn_cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or self.default_workspace)
         try:
-            _format_turn_input(params.get("input"))
+            _parse_turn_input(params.get("input"), cwd=turn_cwd)
             resolve_thread_policy(params, existing_record=record)
             resolve_model_override_params(params)
         except ValueError as exc:
@@ -4120,7 +4131,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
 
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
         cancel_event = asyncio.Event()
-        active = ActiveTurn(thread_id=tid, turn_id=turn_id, cancel_event=cancel_event)
+        active = ActiveTurn(thread_id=tid, turn_id=turn_id, cancel_event=cancel_event, cwd=turn_cwd)
         active.turn_input_queue.begin_turn(turn_id)
         conflict = _THREAD_COORDINATOR.try_register_turn(store_id, tid, active)
         if conflict is not None:
@@ -4166,18 +4177,24 @@ class AppServerService(AppServerExtendedHandlersMixin):
         if not active.accepting_steer or active.cancel_event.is_set() or active.turn_input_queue.sealed:
             raise JsonRpcError(INVALID_PARAMS, f"Turn can no longer accept steer: {tid}/{turn_id}")
         try:
-            steer_text, steer_attachments = _format_turn_input(params.get("input"))
+            steer_text, steer_attachments, steer_skills = _parse_turn_input(
+                params.get("input"),
+                cwd=active.cwd or self.default_workspace,
+            )
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
-        if not steer_text.strip() and not steer_attachments:
+        if not steer_text.strip() and not steer_attachments and not steer_skills:
             raise JsonRpcError(INVALID_PARAMS, "Steer input cannot be empty")
+        cmd_data: dict[str, Any] = {
+            "content": steer_text,
+            "attachments": steer_attachments,
+            "user_message_id": f"usr_{uuid.uuid4().hex}",
+        }
+        if steer_skills:
+            cmd_data["skills"] = steer_skills
         cmd = UserCommand(
             type="user_message",
-            data={
-                "content": steer_text,
-                "attachments": steer_attachments,
-                "user_message_id": f"usr_{uuid.uuid4().hex}",
-            },
+            data=cmd_data,
         )
         enqueued = active.turn_input_queue.enqueue_command(cmd, expected_turn_id=turn_id)
         if enqueued is None:

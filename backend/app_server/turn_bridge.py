@@ -62,6 +62,19 @@ class ActiveTurn:
     turn_input_queue: TurnInputQueue = field(default_factory=TurnInputQueue)
     accepting_steer: bool = True
     termination_reason: str = ""
+    cwd: Path | None = None
+
+
+_HIDDEN_VISIBILITIES = frozenset({"debug", "hidden", "internal", "redacted"})
+
+
+def _is_hidden_visibility(data: Mapping[str, Any] | None) -> bool:
+    if not isinstance(data, Mapping):
+        return False
+    if data.get("private_model_only") is True:
+        return True
+    visibility = str(data.get("visibility") or "").strip().lower()
+    return visibility in _HIDDEN_VISIBILITIES
 
 
 def normalize_sandbox_mode(raw: Any) -> str:
@@ -567,6 +580,7 @@ def build_restored_context_builder(
     llm: Any,
     workspace_root: Path,
     config: Any,
+    skill_manager: Any | None = None,
 ) -> Any:
     """Create a ContextBuilder hydrated from persisted context_snapshot or transcript."""
     from backend.agent.context import ContextBuilder
@@ -606,6 +620,7 @@ def build_restored_context_builder(
         developer_instructions=developer_instructions,
         personality=personality,
         base_instructions=base_instructions,
+        skill_manager=skill_manager,
         skill_config_stack=layer_stack,
     )
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
@@ -648,14 +663,20 @@ def build_restored_context_builder(
     return builder
 
 
-def _format_turn_input(raw_input: Any) -> tuple[str, list[dict[str, Any]]]:
-    """Convert Codex v2 turn/start or turn/steer `input` items into MiniCode prompt text + attachments."""
+def _parse_turn_input(
+    raw_input: Any,
+    *,
+    cwd: Path | None = None,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, str]]]:
+    """Convert Codex v2 turn/start or turn/steer `input` items into prompt text, attachments, and selected skills."""
     if isinstance(raw_input, str):
-        return raw_input, []
+        return raw_input, [], []
     if not isinstance(raw_input, list):
         raise ValueError("turn input must be a list of input items")
     text_parts: list[str] = []
     attachments: list[dict[str, Any]] = []
+    skills: list[dict[str, str]] = []
+    seen_skill_paths: set[str] = set()
     for item in raw_input:
         if not isinstance(item, dict):
             raise ValueError("each turn input item must be an object")
@@ -666,9 +687,30 @@ def _format_turn_input(raw_input: Any) -> tuple[str, list[dict[str, Any]]]:
                 text_parts.append(text)
         elif kind in {"localImage", "image"}:
             attachments.append(dict(item))
+        elif kind == "skill":
+            raw_path = str(item.get("path") or "").strip()
+            if not raw_path:
+                raise ValueError("skill input item requires a non-empty path")
+            resolved = Path(raw_path).expanduser()
+            if not resolved.is_absolute() and cwd is not None:
+                resolved = cwd / resolved
+            normalized_path = str(resolved)
+            dedup_key = normalized_path.casefold()
+            if dedup_key in seen_skill_paths:
+                continue
+            seen_skill_paths.add(dedup_key)
+            raw_name = str(item.get("name") or "").strip()
+            skill_name = raw_name or resolved.parent.name or resolved.stem
+            skills.append({"name": skill_name, "path": normalized_path})
         elif item.get("text"):
             text_parts.append(str(item["text"]))
-    return "\n\n".join(text_parts), attachments
+    return "\n\n".join(text_parts), attachments, skills
+
+
+def _format_turn_input(raw_input: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Convert Codex v2 turn/start or turn/steer `input` items into MiniCode prompt text + attachments."""
+    prompt, attachments, _skills = _parse_turn_input(raw_input)
+    return prompt, attachments
 
 
 def _approval_decision_to_minicode(method: str, response: Any) -> dict[str, Any]:
@@ -1090,8 +1132,9 @@ async def run_thread_turn(
             status = "interrupted"
             return
 
-        prompt, attachments = _format_turn_input(params.get("input"))
         cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or service.default_workspace)
+        active_turn.cwd = cwd
+        prompt, attachments, selected_skills = _parse_turn_input(params.get("input"), cwd=cwd)
         config = await to_thread_cancel_safe(load_config, cwd=cwd)
 
         selection = dict(getattr(record, "model_selection", None) or {})
@@ -1250,28 +1293,46 @@ async def run_thread_turn(
             collab_dev_inst = None
         is_plan_collaboration_mode = collab_mode == "plan"
 
+        from backend.skills.loader import SkillLoader
+        from backend.skills.manager import SkillManager
+
+        skill_loader = SkillLoader(cwd)
+        skill_loader._config_stack = config.config_layer_stack
+        runtime_skill_roots = getattr(service, "runtime_skill_roots", None)
+        if runtime_skill_roots is not None:
+            turn_skill_manager = SkillManager(skill_loader, runtime_roots=runtime_skill_roots)
+        else:
+            extra_skill_roots = getattr(service, "_extra_skill_roots", None) or ()
+            if extra_skill_roots:
+                skill_loader.set_extra_roots(tuple(Path(p) for p in extra_skill_roots))
+            turn_skill_manager = SkillManager(skill_loader)
+
         # Hydrate prior context strictly before appending the new user turn to transcript.
         context_builder = build_restored_context_builder(
             record,
             llm=llm_adapter,
             workspace_root=cwd,
             config=config,
+            skill_manager=turn_skill_manager,
         )
 
         if active_turn.cancel_event.is_set():
             status = "interrupted"
             return
 
+        user_transcript_entry: dict[str, Any] = {
+            "id": f"usr_{uuid.uuid4().hex}",
+            "role": "user",
+            "content": prompt,
+            "attachments": attachments,
+            "turn_id": turn_id,
+        }
+        if selected_skills:
+            user_transcript_entry["skills"] = [dict(item) for item in selected_skills]
         await to_thread_cancel_safe(
             repo.append_transcript_message,
             thread_id,
-            {
-                "id": f"usr_{uuid.uuid4().hex}",
-                "role": "user",
-                "content": prompt,
-                "attachments": attachments,
-                "turn_id": turn_id,
-            },
+            user_transcript_entry,
         )
 
         if active_turn.cancel_event.is_set():
@@ -1377,23 +1438,36 @@ async def run_thread_turn(
 
         active_turn.turn_input_queue.begin_turn(turn_id)
 
-        async def _persist_steered_user(steer_content: str, steer_attachments: tuple[dict[str, Any], ...] | list[dict[str, Any]], user_msg_id: str) -> None:
+        async def _persist_steered_user(
+            steer_content: str,
+            steer_attachments: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+            user_msg_id: str,
+            steer_skills: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+        ) -> None:
             _pop_steer_mirror(active_turn.steer_queue, steer_content)
+            steer_entry: dict[str, Any] = {
+                "id": user_msg_id or f"usr_{uuid.uuid4().hex}",
+                "role": "user",
+                "content": steer_content,
+                "attachments": [dict(a) for a in steer_attachments],
+                "turn_id": turn_id,
+                "steered": True,
+            }
+            if steer_skills:
+                steer_entry["skills"] = [dict(s) for s in steer_skills]
             await to_thread_cancel_safe(
                 repo.append_transcript_message,
                 thread_id,
-                {
-                    "id": user_msg_id or f"usr_{uuid.uuid4().hex}",
-                    "role": "user",
-                    "content": steer_content,
-                    "attachments": [dict(a) for a in steer_attachments],
-                    "turn_id": turn_id,
-                    "steered": True,
-                },
+                steer_entry,
             )
 
         async def _on_steer_consumed(item: TurnInput) -> None:
-            await _persist_steered_user(item.content, item.attachments, item.user_message_id)
+            await _persist_steered_user(
+                item.content,
+                item.attachments,
+                item.user_message_id,
+                item.selected_skills,
+            )
 
         goals_enabled = config.feature_flags.enabled("goals")
         if not goals_enabled:
@@ -1463,6 +1537,7 @@ async def run_thread_turn(
             conversation_repository=repo,
             environment_thread_runtime=thread_runtime,
             goal_accounting=goal_accounting,
+            skill_manager=turn_skill_manager,
         )
 
         async def _persist_compaction_item(cid: str, source_label: str = "automatic") -> None:
@@ -1759,6 +1834,7 @@ async def run_thread_turn(
 
         current_prompt = prompt
         current_attachments = attachments
+        current_selected_skills = list(selected_skills)
         while True:
             query_kwargs: dict[str, Any] = {
                 "run_context": run_context,
@@ -1766,6 +1842,8 @@ async def run_thread_turn(
             }
             if current_attachments:
                 query_kwargs["attachments"] = current_attachments
+            if current_selected_skills:
+                query_kwargs["metadata"] = {"selected_skills": current_selected_skills}
             async for event in sdk_session.query(current_prompt, **query_kwargs):
                 etype = event.type
                 data = event.data or {}
@@ -1819,13 +1897,19 @@ async def run_thread_turn(
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     tname = str(data.get("name") or data.get("tool_name") or "run_command")
                     targs = dict(data.get("args") if isinstance(data.get("args"), dict) else (data.get("arguments") or {}))
+                    tool_visibility = str(data.get("visibility") or "").strip().lower()
+                    tool_private_only = data.get("private_model_only") is True
+                    tool_hidden = _is_hidden_visibility(data)
                     active_tool_items[call_id] = {
                         "id": call_id,
                         "name": tname,
                         "args": targs,
                         "output_chunks": [],
+                        "visibility": tool_visibility,
+                        "private_model_only": tool_private_only,
+                        "hidden": tool_hidden,
                     }
-                    if map_tool_name_to_v2_item_type(tname) != "imageView":
+                    if not tool_hidden and map_tool_name_to_v2_item_type(tname) != "imageView":
                         await session.notify("item/started", {
                             "threadId": thread_id,
                             "turnId": turn_id,
@@ -1834,14 +1918,17 @@ async def run_thread_turn(
                 elif etype == "tool_output_delta":
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     delta = str(data.get("output") if data.get("output") is not None else (data.get("delta") or ""))
+                    prior = active_tool_items.get(call_id) or {}
                     if call_id in active_tool_items and delta:
                         active_tool_items[call_id]["output_chunks"].append(delta)
-                    await session.notify("item/commandExecution/outputDelta", {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "itemId": call_id,
-                        "delta": delta,
-                    })
+                    tool_hidden = bool(prior.get("hidden")) or _is_hidden_visibility(data)
+                    if not tool_hidden:
+                        await session.notify("item/commandExecution/outputDelta", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": call_id,
+                            "delta": delta,
+                        })
                 elif etype == "tool_result":
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     prior = active_tool_items.get(call_id) or {}
@@ -1862,42 +1949,46 @@ async def run_thread_turn(
                     is_error = bool(data.get("is_error")) or str(data.get("status") or "").strip().lower() in {"failed", "error"}
                     item_status = "failed" if is_error else "completed"
                     exit_code = data.get("exit_code", data.get("exitCode"))
+                    tool_visibility = str(data.get("visibility") or prior.get("visibility") or "").strip().lower()
+                    tool_private_only = bool(prior.get("private_model_only")) or (data.get("private_model_only") is True)
+                    tool_hidden = bool(prior.get("hidden")) or _is_hidden_visibility(data)
                     v2_item_type = map_tool_name_to_v2_item_type(tname)
                     if v2_item_type == "fileChange" and isinstance(data.get("diff"), Mapping):
                         resolved_changes = _structured_diff_to_v2_changes(data.get("diff"))
                         if resolved_changes:
                             targs["changes"] = resolved_changes
-                    is_image_view = v2_item_type == "imageView"
-                    if is_image_view:
-                        if not is_error:
-                            resolved_path = _extract_image_view_path(targs, data, output_text)
-                            if resolved_path:
-                                targs["path"] = resolved_path
-                        started_item = build_v2_tool_item(
-                            call_id,
-                            tname,
-                            targs,
-                            status="inProgress",
-                            is_error=is_error,
-                        )
-                        await session.notify("item/started", {
+                    if not tool_hidden:
+                        is_image_view = v2_item_type == "imageView"
+                        if is_image_view:
+                            if not is_error:
+                                resolved_path = _extract_image_view_path(targs, data, output_text)
+                                if resolved_path:
+                                    targs["path"] = resolved_path
+                            started_item = build_v2_tool_item(
+                                call_id,
+                                tname,
+                                targs,
+                                status="inProgress",
+                                is_error=is_error,
+                            )
+                            await session.notify("item/started", {
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "item": started_item,
+                            })
+                        await session.notify("item/completed", {
                             "threadId": thread_id,
                             "turnId": turn_id,
-                            "item": started_item,
+                            "item": build_v2_tool_item(
+                                call_id,
+                                tname,
+                                targs,
+                                status=item_status,
+                                output=output_text,
+                                is_error=is_error,
+                                exit_code=exit_code if isinstance(exit_code, int) else None,
+                            ),
                         })
-                    await session.notify("item/completed", {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "item": build_v2_tool_item(
-                            call_id,
-                            tname,
-                            targs,
-                            status=item_status,
-                            output=output_text,
-                            is_error=is_error,
-                            exit_code=exit_code if isinstance(exit_code, int) else None,
-                        ),
-                    })
                     call_record: dict[str, Any] = {
                         "id": call_id,
                         "name": tname,
@@ -1906,6 +1997,10 @@ async def run_thread_turn(
                         "summary": output_text,
                         "isError": is_error,
                     }
+                    if tool_visibility:
+                        call_record["visibility"] = tool_visibility
+                    if tool_private_only:
+                        call_record["private_model_only"] = True
                     if isinstance(exit_code, int):
                         call_record["exitCode"] = exit_code
                     turn_tool_calls.append(call_record)
@@ -1984,9 +2079,15 @@ async def run_thread_turn(
             next_steer = active_turn.turn_input_queue.pop_steer()
             if next_steer is None:
                 break
-            await _persist_steered_user(next_steer.content, next_steer.attachments, next_steer.user_message_id)
+            await _persist_steered_user(
+                next_steer.content,
+                next_steer.attachments,
+                next_steer.user_message_id,
+                next_steer.selected_skills,
+            )
             current_prompt = next_steer.content
             current_attachments = list(next_steer.attachments)
+            current_selected_skills = list(next_steer.selected_skills)
 
         for pending_msg_id, pending_parser in list(plan_parsers_by_msg_id.items()):
             plan_parsers_by_msg_id.pop(pending_msg_id, None)
