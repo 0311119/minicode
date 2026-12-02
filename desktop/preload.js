@@ -209,6 +209,7 @@ const runtimeConfig = {
       listFonts: () => ipcRenderer.invoke("minicode:window:fonts"),
       consumeInitialNavigation: () => ipcRenderer.sendSync("minicode:window:initialNavigation:consume"),
       openConversation: (conversationId) => ipcRenderer.invoke("minicode:window:openConversation", conversationId),
+      detachTarget: (payload) => ipcRenderer.invoke("minicode:window:detachTarget", payload),
       getState: () => ipcRenderer.invoke("minicode:window:state"),
       getAppearance: () => ipcRenderer.invoke("minicode:window:appearance:get"),
       setAppearance: (options) => ipcRenderer.invoke("minicode:window:appearance:set", options),

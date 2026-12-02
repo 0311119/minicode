@@ -389,6 +389,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const [inspectorError, setInspectorError] = useState("");
   const [settingsPage, setSettingsPage] = useState<string | null>(null);
   const [designModePage, setDesignModePage] = useState<string | null>(null);
+  const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const deviceResizeActive = useRef(false);
   const [deviceDimensionsRevision, setDeviceDimensionsRevision] = useState(0);
@@ -1655,11 +1656,71 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     }}>
       {!externalTabs && <div className="mc-browser-tabs" role="tablist" aria-label="浏览器标签页" onKeyDown={navigateTabList}>
         <div className="mc-browser-tabs-scroll">
-          {tabs.map(tab => <BrowserTabFace key={tab.id} tab={{ ...tab, active: tab.id === activeId }} selected={tab.id === activeId}
-            onActivate={() => setActiveId(tab.id)} onClose={() => void closeTab(tab.id)} />)}
+          {tabs.map(tab => {
+            const canDetach = Boolean(tab.url && /^https?:\/\//i.test(tab.url) && desktop()?.windowControls?.detachTarget);
+            const detachTab = () => {
+              const detach = desktop()?.windowControls?.detachTarget;
+              if (!detach || !tab.url || !/^https?:\/\//i.test(tab.url)) return;
+              const workspaceRoot = useAppStore.getState().workingDirectory || "";
+              void detach({ kind: "browser", url: tab.url, workspaceRoot }).then(() => closeTab(tab.id));
+            };
+            return (
+              <BrowserTabFace
+                key={tab.id}
+                tab={{ ...tab, active: tab.id === activeId }}
+                selected={tab.id === activeId}
+                interactions={{
+                  draggable: canDetach,
+                  onDragEnd: (event) => {
+                    if (!canDetach) return;
+                    if (event.clientX === 0 && event.clientY === 0) return;
+                    const margin = 24;
+                    if (
+                      event.clientX < -margin
+                      || event.clientX > window.innerWidth + margin
+                      || event.clientY < -margin
+                      || event.clientY > window.innerHeight + margin
+                    ) {
+                      detachTab();
+                    }
+                  },
+                  onContextMenu: (event) => {
+                    event.preventDefault();
+                    setTabMenu({ id: tab.id, x: event.clientX, y: event.clientY });
+                  },
+                }}
+                onActivate={() => setActiveId(tab.id)}
+                onClose={() => void closeTab(tab.id)}
+              />
+            );
+          })}
         </div>
         <button type="button" className="mc-browser-new-tab" aria-label={t("新建标签页")} title={t("新建标签页")} onClick={() => openTab()}><Plus size={16} /></button>
       </div>}
+      {tabMenu && (() => {
+        const targetTab = tabs.find(item => item.id === tabMenu.id);
+        if (!targetTab) return null;
+        const canDetach = Boolean(targetTab.url && /^https?:\/\//i.test(targetTab.url) && desktop()?.windowControls?.detachTarget);
+        return (
+          <ContextMenu
+            position={tabMenu}
+            ariaLabel={t("标签页操作")}
+            onClose={() => setTabMenu(null)}
+            items={[
+              ...(canDetach ? [{
+                label: t("在新窗口中打开"),
+                onClick: () => {
+                  const detach = desktop()?.windowControls?.detachTarget;
+                  if (!detach || !targetTab.url) return;
+                  const workspaceRoot = useAppStore.getState().workingDirectory || "";
+                  void detach({ kind: "browser", url: targetTab.url, workspaceRoot }).then(() => closeTab(targetTab.id));
+                },
+              }] : []),
+              { label: t("关闭"), onClick: () => { void closeTab(targetTab.id); } },
+            ]}
+          />
+        );
+      })()}
 
       <div className="mc-browser-toolbar">
         <div className="mc-browser-navigation">

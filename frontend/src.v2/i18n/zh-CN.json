@@ -3237,5 +3237,6 @@
   "编译 LaTeX (PDF)": "编译 LaTeX (PDF)",
   "正在编译 LaTeX...": "正在编译 LaTeX...",
   "LaTeX 编译成功（{v0}）": "LaTeX 编译成功（{v0}）",
-  "LaTeX 编译失败": "LaTeX 编译失败"
+  "LaTeX 编译失败": "LaTeX 编译失败",
+  "在新窗口中打开": "在新窗口中打开"
 }

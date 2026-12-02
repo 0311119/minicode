@@ -642,6 +642,18 @@ function normalizeDeepLinkTarget(target) {
     return rawPath && path.isAbsolute(rawPath) ? { kind: "file", path: path.resolve(rawPath) } : null;
   }
 
+  if (typeof target === "object" && target.kind === "browser") {
+    const rawUrl = typeof target.url === "string" ? target.url.trim() : "";
+    if (!rawUrl) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      const protocol = parsed.protocol.toLowerCase();
+      return protocol === "http:" || protocol === "https:" ? { kind: "browser", url: parsed.href } : null;
+    } catch {
+      return null;
+    }
+  }
+
   const urlStr = String(target);
   const configuredDeepLinkHosts = new Set(
     String(process.env.MINICODE_DEEP_LINK_ALLOWED_HOSTS || "")

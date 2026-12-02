@@ -5,16 +5,27 @@ import { useAppStore } from "../stores";
 import type { WorkspaceFileTab } from "../stores/types";
 import { fileWorkspaceScope } from "../protocol/file-workspace";
 import { fileIcon } from "../lib/file-icons";
+import { desktop, isDesktop } from "../desktop/runtime";
 import { useI18n, type Translate } from "../i18n";
 import "./WorkspaceFileTabs.css";
+
+async function detachWorkspaceFileTab(tab: WorkspaceFileTab, closeTab: () => void): Promise<void> {
+  const detach = desktop()?.windowControls?.detachTarget;
+  if (!isDesktop() || !detach || !tab.path) return;
+  const workspaceRoot = useAppStore.getState().workingDirectory || "";
+  await detach({ kind: "file", path: tab.path, workspaceRoot });
+  closeTab();
+}
 
 export function workspaceFileTabMenuItems(tab: WorkspaceFileTab, t: Translate, actions: {
   close: () => void; closeOthers: () => void; closeRight: () => void; otherCount: number; rightCount: number;
   move?: (pane: "left" | "right") => void;
 }): ContextMenuItem[] {
   const move = actions.move ?? ((pane: "left" | "right") => useAppStore.getState().moveWorkspaceFileTab(tab.id, pane));
+  const canDetach = isDesktop() && Boolean(desktop()?.windowControls?.detachTarget);
   return [
     { label: t(tab.pinned ? "取消置顶到侧边栏" : "置顶到侧边栏"), onClick: () => useAppStore.getState().pinWorkspaceFileTab(tab.id, !tab.pinned) },
+    ...(canDetach ? [{ label: t("在新窗口中打开"), onClick: () => { void detachWorkspaceFileTab(tab, actions.close); } }] : []),
     { label: "", separator: true },
     { label: t("移至左侧面板"), disabled: useAppStore.getState().appMode === "cowork", onClick: () => move("left") },
     { label: t("移至右侧面板"), onClick: () => move("right") },
@@ -37,7 +48,25 @@ export function WorkspaceFileTabs({ pane, activeTabId }: { pane: "left" | "right
   const right = selected ? tabs.slice(tabs.indexOf(selected) + 1) : [];
   return <>
     <div className="mc-sidebar-right-tabs" role="tablist" aria-label={t("文件标签页")}>
-      {tabs.map(tab => <div key={tab.id} className="mc-sidebar-right-tab-frame" data-active={tab.id === activeTabId} onContextMenu={event => {
+      {tabs.map(tab => <div
+        key={tab.id}
+        className="mc-sidebar-right-tab-frame"
+        data-active={tab.id === activeTabId}
+        draggable={isDesktop()}
+        onDragEnd={(event) => {
+          if (!isDesktop() || !desktop()?.windowControls?.detachTarget) return;
+          if (event.clientX === 0 && event.clientY === 0) return;
+          const margin = 24;
+          if (
+            event.clientX < -margin
+            || event.clientX > window.innerWidth + margin
+            || event.clientY < -margin
+            || event.clientY > window.innerHeight + margin
+          ) {
+            void detachWorkspaceFileTab(tab, () => close([tab.id]));
+          }
+        }}
+        onContextMenu={event => {
         event.preventDefault(); setMenu({ id: tab.id, x: event.clientX, y: event.clientY });
       }}>
         <button type="button" role="tab" aria-selected={tab.id === activeTabId} className="mc-sidebar-right-tab" onClick={() => useAppStore.getState().activateWorkspaceFileTab(tab.id)}>

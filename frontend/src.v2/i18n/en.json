@@ -3237,5 +3237,6 @@
   "编译 LaTeX (PDF)": "Compile LaTeX (PDF)",
   "正在编译 LaTeX...": "Compiling LaTeX...",
   "LaTeX 编译成功（{v0}）": "LaTeX compiled to PDF ({v0})",
-  "LaTeX 编译失败": "LaTeX compilation failed"
+  "LaTeX 编译失败": "LaTeX compilation failed",
+  "在新窗口中打开": "Open in new window"
 }

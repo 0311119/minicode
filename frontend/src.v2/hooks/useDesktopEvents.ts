@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { useAppStore } from "../stores";
 import { desktopNotificationConversationVisible, isDesktop, onEmbeddedBrowserEvent, openManagedSettingsTarget, runtime } from "../desktop/runtime";
-import { discardClosedBrowserPresentation, discardInactiveBrowserPresentation, focusBrowserAddressBar, openNewBrowserTab, presentExistingBrowserPage, projectBrowserRequestEvent } from "../chat/openWebInBrowser";
+import { discardClosedBrowserPresentation, discardInactiveBrowserPresentation, focusBrowserAddressBar, openNewBrowserTab, openWebInBrowser, presentExistingBrowserPage, projectBrowserRequestEvent } from "../chat/openWebInBrowser";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import { openSettings } from "../lib/settings-navigation";
 import { useDesktopTerminalMirror } from "./useDesktopTerminalMirror";
@@ -365,6 +365,8 @@ export const useDesktopEvents = () => {
         await useAppStore.getState().requestConversationSwitch(payload.target.conversationId);
       } else if (payload.target.kind === "file" && payload.target.path) {
         await useAppStore.getState().openEditorFile(payload.target.path, undefined, { exact: true, preview: false });
+      } else if (payload.target.kind === "browser" && /^https?:\/\//i.test(payload.target.url)) {
+        openWebInBrowser(payload.target.url);
       } else if (payload.target.kind === "url" && /^https?:\/\//i.test(payload.target.url)) {
         await desktopRuntime.openExternal(payload.target.url);
       }

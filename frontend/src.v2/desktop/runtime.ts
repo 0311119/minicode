@@ -708,6 +708,11 @@ export interface MiniCodeDesktop {
     listFonts(): Promise<string[]>;
     consumeInitialNavigation(): boolean;
     openConversation(conversationId: string): Promise<{ windowOwnerId: string; windowInstanceId: string }>;
+    detachTarget?(payload:
+      | { kind: "file"; path: string; workspaceRoot?: string }
+      | { kind: "browser"; url: string; workspaceRoot?: string; conversationId?: string }
+      | { kind: "conversation"; conversationId: string }
+    ): Promise<{ windowOwnerId: string; windowInstanceId: string }>;
     getState(): Promise<DesktopWindowState>;
     getAppearance(): Promise<WindowAppearanceState>;
     setAppearance(options: { themeMode: "system" | "light" | "dark"; opaqueWindows: boolean }): Promise<WindowAppearanceState>;
@@ -734,7 +739,7 @@ export interface MiniCodeDesktop {
   hideNotifications(selector: { conversationId: string; requestId?: string; onlyIfFocused?: boolean; turnId?: string; messageId?: string; taskId?: string }): Promise<number>;
   onDeepLink(callback: (payload: {
     id: string;
-    target: { kind: "conversation"; conversationId: string } | { kind: "url"; url: string } | { kind: "file"; path: string };
+    target: { kind: "conversation"; conversationId: string } | { kind: "url"; url: string } | { kind: "file"; path: string } | { kind: "browser"; url: string };
   }) => void): (() => void) | void;
   ackDeepLink(id: string): Promise<boolean>;
   updates: {

@@ -363,6 +363,7 @@ const IPC_CAPABILITIES = new Set([
   "minicode:window:fonts",
   "minicode:window:unload:capture", "minicode:window:unload:resume",
   "minicode:window:openConversation",
+  "minicode:window:detachTarget",
   "minicode:window:initialNavigation:consume",
   "minicode:runtime:get",
   "minicode:realtimeVoice:claim", "minicode:realtimeVoice:update", "minicode:realtimeVoice:release",
