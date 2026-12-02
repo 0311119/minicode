@@ -3013,9 +3013,15 @@ class ContextBuilder:
         )
 
     def _build_collaboration_mode_block(self, state: AgentState) -> str:
-        mode = "plan" if ContextBuilder._prompt_context(state).get("collaboration_mode") == "plan" else "default"
+        prompt_context = ContextBuilder._prompt_context(state)
+        mode = "plan" if prompt_context.get("collaboration_mode") == "plan" else "default"
+        custom_instructions = prompt_context.get("collaboration_mode_developer_instructions")
         model_messages, _ = self._captured_prompt_model_messages()
-        return codex_collaboration_mode(mode, model_messages)
+        return codex_collaboration_mode(
+            mode,
+            model_messages,
+            developer_instructions=custom_instructions if isinstance(custom_instructions, str) else None,
+        )
 
     @staticmethod
     def _build_agent_mode_block(state: AgentState) -> str:

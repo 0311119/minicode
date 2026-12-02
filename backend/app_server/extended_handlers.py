@@ -78,31 +78,19 @@ class AppServerExtendedHandlersMixin:
         return root
 
     async def handle_collaboration_mode_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        """List supported collaboration mode presets grounded in active runtime config."""
-        raw_cwd = params.get("cwd")
-        cwd = Path(raw_cwd.strip()).expanduser() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
-        cfg = await to_thread_cancel_safe(load_config, cwd=cwd, resolve_credentials=False)
-        default_model = str(params.get("model") or getattr(cfg.llm, "model", "") or "").strip() or None
-        raw_effort = params.get("reasoningEffort", getattr(cfg.llm, "reasoning_effort", None))
-        default_effort = str(raw_effort).strip() if isinstance(raw_effort, str) and raw_effort.strip() else None
+        """List Codex built-in collaboration mode presets (Plan, Default)."""
         presets = [
-            {
-                "name": "Code",
-                "mode": "code",
-                "model": default_model,
-                "reasoningEffort": default_effort,
-            },
             {
                 "name": "Plan",
                 "mode": "plan",
-                "model": default_model,
-                "reasoningEffort": default_effort,
+                "model": None,
+                "reasoning_effort": "medium",
             },
             {
-                "name": "Ask",
+                "name": "Default",
                 "mode": "default",
-                "model": default_model,
-                "reasoningEffort": None,
+                "model": None,
+                "reasoning_effort": None,
             },
         ]
         requested_mode = str(params.get("mode") or "").strip().lower()

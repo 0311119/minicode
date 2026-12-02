@@ -1170,13 +1170,63 @@ async def run_thread_turn(
             thread_id=thread_id,
         )
         raw_collab = params.get("collaborationMode")
-        if isinstance(raw_collab, dict) and raw_collab.get("mode") is not None:
-            is_plan_collaboration_mode = str(raw_collab.get("mode") or "").strip().lower() == "plan"
-        else:
-            is_plan_collaboration_mode = (
-                str(getattr(record, "agent_mode", "") or "").strip().lower() == "plan"
-                or str(getattr(permission_context, "permission_mode", "") or "").strip().lower() == "plan"
+        stored_snapshot = getattr(record, "context_snapshot", None)
+        stored_settings = (
+            stored_snapshot.get("app_server_settings")
+            if isinstance(stored_snapshot, dict) and isinstance(stored_snapshot.get("app_server_settings"), dict)
+            else {}
+        )
+        stored_collab = (
+            stored_settings.get("collaboration_mode")
+            if isinstance(stored_settings.get("collaboration_mode"), dict)
+            else None
+        )
+        if isinstance(raw_collab, dict):
+            collab_mode = "plan" if str(raw_collab.get("mode") or "").strip().lower() == "plan" else "default"
+            raw_collab_settings = raw_collab.get("settings") if isinstance(raw_collab.get("settings"), dict) else {}
+            raw_collab_dev_inst = raw_collab_settings.get("developer_instructions")
+            collab_dev_inst = raw_collab_dev_inst if isinstance(raw_collab_dev_inst, str) and raw_collab_dev_inst else None
+            # Persist explicit turn/start collaborationMode onto thread settings (Codex turn_processor parity).
+            updated_settings = copy.deepcopy(dict(stored_settings))
+            updated_settings["collaboration_mode"] = {
+                "mode": collab_mode,
+                "settings": {
+                    "model": str(raw_collab_settings.get("model") or selected_model or ""),
+                    "reasoning_effort": (
+                        raw_collab_settings.get("reasoning_effort")
+                        if "reasoning_effort" in raw_collab_settings
+                        else (
+                            raw_collab_settings.get("reasoningEffort")
+                            if "reasoningEffort" in raw_collab_settings
+                            else (selected_effort or None)
+                        )
+                    ),
+                    "developer_instructions": collab_dev_inst,
+                },
+            }
+            if not isinstance(record.context_snapshot, dict):
+                record.context_snapshot = {}
+            record.context_snapshot["app_server_settings"] = updated_settings
+            record.agent_mode = "plan" if collab_mode == "plan" else "build"
+            await to_thread_cancel_safe(repo.save_conversation, record)
+        elif stored_collab is not None:
+            collab_mode = "plan" if str(stored_collab.get("mode") or "").strip().lower() == "plan" else "default"
+            stored_collab_settings = (
+                stored_collab.get("settings") if isinstance(stored_collab.get("settings"), dict) else {}
             )
+            raw_collab_dev_inst = stored_collab_settings.get("developer_instructions")
+            collab_dev_inst = raw_collab_dev_inst if isinstance(raw_collab_dev_inst, str) and raw_collab_dev_inst else None
+        else:
+            collab_mode = (
+                "plan"
+                if (
+                    str(getattr(record, "agent_mode", "") or "").strip().lower() == "plan"
+                    or str(getattr(permission_context, "permission_mode", "") or "").strip().lower() == "plan"
+                )
+                else "default"
+            )
+            collab_dev_inst = None
+        is_plan_collaboration_mode = collab_mode == "plan"
 
         # Hydrate prior context strictly before appending the new user turn to transcript.
         context_builder = build_restored_context_builder(
@@ -1285,6 +1335,12 @@ async def run_thread_turn(
                 "conversation_id": thread_id,
                 "run_id": turn_id,
                 "assistant_message_id": assistant_msg_id,
+                "collaboration_mode": collab_mode,
+                **(
+                    {"collaboration_mode_developer_instructions": collab_dev_inst}
+                    if collab_dev_inst is not None
+                    else {}
+                ),
             },
         )
 

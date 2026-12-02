@@ -56,18 +56,48 @@ class SleepTool(BaseTool):
 
 
 class CurrentTimeTool(BaseTool):
-    name = "curr_time"
+    name = "clock__curr_time"
     should_defer = False
-    description = "Return the current time in UTC, formatted as YYYY-MM-DD HH:MM:SS UTC."
+    description = "Return the current time in UTC."
     permission = PermissionLevel.AUTO
     read_only = True
     result_kind = "status"
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "current_time": {
+                "type": "string",
+                "description": "Current UTC time formatted as YYYY-MM-DD HH:MM:SS UTC.",
+            }
+        },
+        "required": ["current_time"],
+        "additionalProperties": False,
+    }
 
     def get_spec(self):
-        return ToolSpec(name=self.name, capability="time.read", toolset="core", exposure="core")
+        return ToolSpec(
+            name=self.name,
+            capability="time.read",
+            toolset="core",
+            exposure="core",
+            namespace="clock",
+        )
 
     def get_schema(self):
-        return ToolSchema(name=self.name, description=self.description, parameters={"type": "object", "properties": {}, "additionalProperties": False})
+        return ToolSchema(
+            name=self.name,
+            description=self.description,
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            namespace="clock",
+            namespace_description="Tools for reading and waiting on time.",
+            namespace_tool_name="curr_time",
+            output_schema=self.output_schema,
+        )
 
     async def execute(self, args, context=None):
-        return ToolResult(content=json.dumps({"current_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}), result_kind="status")
+        payload = {"current_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")}
+        return ToolResult(
+            content=json.dumps(payload),
+            result_kind="status",
+            runtime_metadata={"code_mode_result": payload},
+        )

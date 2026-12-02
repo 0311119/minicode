@@ -143,7 +143,7 @@ def build_tool_registry(
         if utility_gates[name]:
             registry.register(GoalTool(name, config_snapshot))
     from backend.tools.agent_user_tools import RequestUserInputAsyncTool, SendMessageToUserAsyncTool
-    if utility_gates["curr_time"]:
+    if utility_gates["clock__curr_time"]:
         registry.register(CurrentTimeTool())
     if utility_gates["request_user_input_async"]:
         registry.register(RequestUserInputAsyncTool())
