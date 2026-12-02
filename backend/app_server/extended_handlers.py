@@ -710,10 +710,14 @@ class AppServerExtendedHandlersMixin:
     def _external_import_service(self) -> Any:
         from backend.services.external_agent_import import ExternalAgentImportService
 
-        return ExternalAgentImportService(
-            repository=self.repository,
-            state_dir=self._app_server_state_dir() / "external_agent_import",
-        )
+        cached = getattr(self, "_external_import_svc", None)
+        if cached is None:
+            cached = ExternalAgentImportService(
+                repository=self.repository,
+                state_dir=self._app_server_state_dir() / "external_agent_import",
+            )
+            self._external_import_svc = cached
+        return cached
 
     async def handle_external_agent_config_detect(
         self, params: dict[str, Any], _session: JsonRpcSession
@@ -753,31 +757,87 @@ class AppServerExtendedHandlersMixin:
             "connectors": list(detected.get("connectors") or []),
         }
 
+    @staticmethod
+    def _map_migration_item_type(raw_type: Any) -> str | None:
+        raw = str(raw_type or "").strip()
+        upper = raw.upper()
+        mapping = {
+            "AGENTS_MD": "instructions",
+            "INSTRUCTIONS": "instructions",
+            "CONFIG": "settings",
+            "SETTINGS": "settings",
+            "MCP_SERVER_CONFIG": "mcp",
+            "MCP": "mcp",
+            "SKILLS": "skills",
+            "COMMANDS": "commands",
+            "PLUGINS": "plugins",
+            "SESSIONS": "sessions",
+            "MEMORY": "memory",
+            "PROJECTS": "projects",
+            "AGENTS": "agents",
+            "HOOKS": "hooks",
+        }
+        if upper in mapping:
+            return mapping[upper]
+        lowered = raw.lower()
+        return lowered if lowered in set(mapping.values()) else None
+
+    @staticmethod
+    def _summarize_import_results(
+        results: list[Mapping[str, Any]],
+        *,
+        fallback_type_map: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        buckets: dict[str, dict[str, Any]] = {}
+        for row in results:
+            if not isinstance(row, Mapping):
+                continue
+            raw_type = str(row.get("item_type") or row.get("itemType") or "config").strip()
+            out_type = (fallback_type_map or {}).get(raw_type, raw_type)
+            bucket = buckets.setdefault(
+                out_type,
+                {"itemType": out_type, "importedCount": 0, "skippedCount": 0, "failedCount": 0},
+            )
+            status = str(row.get("status") or "").strip().lower()
+            if status == "success":
+                bucket["importedCount"] += 1
+            elif status == "error":
+                bucket["failedCount"] += 1
+            else:
+                bucket["skippedCount"] += 1
+        return list(buckets.values())
+
     async def handle_external_agent_config_import(
         self, params: dict[str, Any], _session: JsonRpcSession
     ) -> dict[str, Any]:
-        """Import detected external agent migration items or record structured migration batch."""
+        """Execute real external agent config migration and record observed outcome counts."""
         import time
 
         detection_id = str(params.get("detectionId") or "").strip()
         raw_item_ids = params.get("itemIds")
         migration_items = params.get("migrationItems")
+        svc = self._external_import_service()
 
         if detection_id and isinstance(raw_item_ids, list) and raw_item_ids:
-            svc = self._external_import_service()
-            res = await to_thread_cancel_safe(
-                lambda: svc.import_items(
+            try:
+                res = await svc.import_items(
                     detection_id,
                     [str(x) for x in raw_item_ids],
                     workspace_root=str(self.default_workspace),
                 )
+            except ValueError as exc:
+                raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+            history = res.get("history") if isinstance(res, Mapping) else None
+            results = list(res.get("results") or []) if isinstance(res, Mapping) else []
+            import_id = str(
+                (history.get("id") if isinstance(history, Mapping) else None) or f"imp_{uuid.uuid4().hex[:12]}"
             )
-            import_id = str(res.get("importId") or res.get("import_id") or f"imp_{uuid.uuid4().hex[:12]}")
             self._append_external_import_history(
                 {
                     "importId": import_id,
                     "providerId": str(params.get("providerId") or params.get("source") or "external"),
-                    "itemTypeResults": list(res.get("results") or []),
+                    "itemTypeResults": self._summarize_import_results(results),
+                    "results": copy.deepcopy(results),
                     "recordedAtMs": int(time.time() * 1000),
                 }
             )
@@ -785,20 +845,87 @@ class AppServerExtendedHandlersMixin:
 
         if not isinstance(migration_items, list) or not migration_items:
             raise JsonRpcError(INVALID_PARAMS, "migrationItems or (detectionId + itemIds) is required")
+
+        requested_specs: list[tuple[str | None, str, str]] = []
+        cwds: list[str] = []
+        include_home = False
+        reverse_type_label: dict[str, str] = {}
+        for item in migration_items:
+            if not isinstance(item, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "Each migrationItems entry must be an object")
+            raw_label = str(item.get("itemType") or "").strip()
+            mapped_type = self._map_migration_item_type(raw_label)
+            if mapped_type is None:
+                raise JsonRpcError(INVALID_PARAMS, f"Unsupported migration itemType: {raw_label!r}")
+            reverse_type_label.setdefault(mapped_type, raw_label or mapped_type)
+            raw_cwd = item.get("cwd")
+            norm_cwd = (
+                str(Path(raw_cwd.strip()).expanduser().resolve())
+                if isinstance(raw_cwd, str) and raw_cwd.strip()
+                else None
+            )
+            if norm_cwd is not None and norm_cwd not in cwds:
+                cwds.append(norm_cwd)
+            if norm_cwd is None:
+                include_home = True
+            requested_specs.append((norm_cwd, mapped_type, raw_label or mapped_type))
+
+        source = str(params.get("source") or params.get("migrationSource") or "").strip()
+        provider_id = str(params.get("providerId") or source or "external").strip() or "external"
+        provider_ids = [source] if source else None
+
+        detected = await to_thread_cancel_safe(
+            lambda: svc.detect(
+                workspace_roots=cwds or None,
+                provider_ids=provider_ids,
+                include_home=include_home,
+            )
+        )
+        matched_ids: list[str] = []
+        seen_ids: set[str] = set()
+        for candidate in detected.get("items") or []:
+            if not isinstance(candidate, Mapping) or not candidate.get("supported", False):
+                continue
+            cand_type = str(candidate.get("item_type") or "")
+            cand_cwd_raw = str(candidate.get("workspace_root") or "").strip()
+            cand_cwd = str(Path(cand_cwd_raw).resolve()) if cand_cwd_raw else None
+            for req_cwd, req_type, _ in requested_specs:
+                if cand_type == req_type and (req_cwd is None or cand_cwd == req_cwd):
+                    cid = str(candidate.get("id") or "")
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        matched_ids.append(cid)
+                    break
+
+        results: list[dict[str, Any]] = []
         import_id = f"imp_{uuid.uuid4().hex[:12]}"
-        provider_id = str(params.get("providerId") or params.get("source") or "external").strip() or "external"
+        if matched_ids:
+            try:
+                res = await svc.import_items(
+                    str(detected["detection_id"]),
+                    matched_ids,
+                    workspace_root=cwds[0] if len(cwds) == 1 else str(self.default_workspace),
+                )
+            except ValueError as exc:
+                raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+            results = list(res.get("results") or []) if isinstance(res, Mapping) else []
+            history = res.get("history") if isinstance(res, Mapping) else None
+            if isinstance(history, Mapping) and history.get("id"):
+                import_id = str(history["id"])
+
+        summary_rows = self._summarize_import_results(results, fallback_type_map=reverse_type_label)
+        if not summary_rows:
+            summary_rows = [
+                {"itemType": raw_label, "importedCount": 0, "skippedCount": 0, "failedCount": 0}
+                for _, _, raw_label in requested_specs
+            ]
         await to_thread_cancel_safe(
             self._append_external_import_history,
             {
                 "importId": import_id,
                 "providerId": provider_id,
-                "itemTypeResults": [
-                    {
-                        "itemType": str(item.get("itemType") or "config") if isinstance(item, Mapping) else "config",
-                        "importedCount": 1,
-                    }
-                    for item in migration_items
-                ],
+                "itemTypeResults": summary_rows,
+                "results": copy.deepcopy(results),
                 "recordedAtMs": int(time.time() * 1000),
             },
         )

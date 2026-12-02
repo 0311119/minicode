@@ -3444,8 +3444,10 @@ class AppServerService(AppServerExtendedHandlersMixin):
                         "description": meta.short_description or meta.description,
                         "path": str(meta.source_path),
                         "scope": meta.source_level,
+                        "enabled": bool(skill_enabled),
+                        "pluginId": getattr(meta, "plugin_id", None) or None,
                     }
-                    for meta in mgr.list_metas()
+                    for meta, skill_enabled in loader.list_settings_metas()
                 ]
                 entries.append({"cwd": cwd_text, "skills": skills, "errors": []})
             except Exception as exc:
@@ -5318,33 +5320,95 @@ class AppServerService(AppServerExtendedHandlersMixin):
 
     async def handle_skills_config_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         from backend.services import skills_api_service
+        from backend.skills.manager import SkillManager
 
         raw_path = params.get("path")
-        if not isinstance(raw_path, str) or not raw_path.strip():
-            raise JsonRpcError(INVALID_PARAMS, "path must be a non-empty string")
+        raw_name = params.get("name")
+        has_path = "path" in params and raw_path is not None
+        has_name = "name" in params and raw_name is not None
+        if has_path == has_name:
+            raise JsonRpcError(INVALID_PARAMS, "Specify exactly one of path or name")
+
         enabled = params.get("enabled")
         if not isinstance(enabled, bool):
             raise JsonRpcError(INVALID_PARAMS, "enabled must be a boolean")
 
-        requested = Path(raw_path).expanduser().resolve()
         settings_file = skills_api_service.SETTINGS_FILE
         settings_root = settings_file.parent
 
-        def apply(settings: dict[str, Any]) -> None:
-            skills_cfg = settings.setdefault("skills", {})
-            rules = []
-            for entry in skills_cfg.get("config", []):
-                entry_path = entry.get("path") if isinstance(entry, dict) else None
-                if entry_path is None:
-                    rules.append(entry)
-                    continue
-                if (settings_root / Path(str(entry_path)).expanduser()).resolve() != requested:
-                    rules.append(entry)
-            rules.append({"path": str(requested), "enabled": enabled})
-            skills_cfg["config"] = rules
+        if has_path:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise JsonRpcError(INVALID_PARAMS, "path must be a non-empty string")
+            requested = Path(raw_path).expanduser().resolve()
 
-        await to_thread_cancel_safe(lambda: skills_api_service._update_settings_json(apply, settings_file=settings_file))
-        return {"path": str(requested), "enabled": enabled}
+            def apply_path(settings: dict[str, Any]) -> None:
+                skills_cfg = settings.setdefault("skills", {})
+                rules = []
+                for entry in skills_cfg.get("config", []):
+                    entry_path = entry.get("path") if isinstance(entry, dict) else None
+                    if entry_path is None:
+                        rules.append(entry)
+                        continue
+                    if (settings_root / Path(str(entry_path)).expanduser()).resolve() != requested:
+                        rules.append(entry)
+                rules.append({"path": str(requested), "enabled": enabled})
+                skills_cfg["config"] = rules
+
+            await to_thread_cancel_safe(
+                lambda: skills_api_service._update_settings_json(apply_path, settings_file=settings_file)
+            )
+            selector_key, selector_value = "path", str(requested)
+        else:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise JsonRpcError(INVALID_PARAMS, "name must be a non-empty string")
+            skill_name = raw_name.strip()
+
+            def apply_name(settings: dict[str, Any]) -> None:
+                skills_cfg = settings.setdefault("skills", {})
+                rules = []
+                for entry in skills_cfg.get("config", []):
+                    entry_name = entry.get("name") if isinstance(entry, dict) else None
+                    if isinstance(entry_name, str) and entry_name.strip() == skill_name:
+                        continue
+                    rules.append(entry)
+                rules.append({"name": skill_name, "enabled": enabled})
+                skills_cfg["config"] = rules
+
+            await to_thread_cancel_safe(
+                lambda: skills_api_service._update_settings_json(apply_name, settings_file=settings_file)
+            )
+            selector_key, selector_value = "name", skill_name
+
+        effective_enabled = enabled
+        raw_cwd = params.get("cwd")
+        cwd_path = Path(raw_cwd).expanduser() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        if cwd_path.exists():
+            try:
+                stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd_path)
+                loader = SkillLoader(cwd_path)
+                loader._config_stack = stack
+                if self.runtime_skill_roots is not None:
+                    mgr = SkillManager(loader, runtime_roots=self.runtime_skill_roots)
+                else:
+                    if self._extra_skill_roots:
+                        loader.set_extra_roots(tuple(Path(p) for p in self._extra_skill_roots))
+                    mgr = SkillManager(loader)
+                await to_thread_cancel_safe(mgr.discover)
+                for meta, skill_enabled in loader.list_settings_metas():
+                    if has_path and Path(str(meta.source_path)).expanduser().resolve() == requested:
+                        effective_enabled = bool(skill_enabled)
+                        break
+                    if has_name and meta.name == skill_name:
+                        effective_enabled = bool(skill_enabled)
+                        break
+            except Exception:
+                effective_enabled = enabled
+
+        return {
+            selector_key: selector_value,
+            "enabled": enabled,
+            "effectiveEnabled": effective_enabled,
+        }
 
     async def _is_git_repo(self, cwd: Path) -> bool:
         from backend.diff.git_integration import is_not_git_repository

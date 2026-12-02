@@ -30,6 +30,7 @@ _FILE_CHANGE_TOOLS = frozenset({
     "filechange",
 })
 _WEB_SEARCH_TOOLS = frozenset({"web_search", "websearch"})
+_IMAGE_VIEW_TOOLS = frozenset({"view_image", "imageview"})
 _MCP_BRIDGE_TOOLS = frozenset({
     "list_mcp_resources",
     "read_mcp_resource",
@@ -218,11 +219,43 @@ def map_tool_name_to_v2_item_type(tool_name: str) -> str:
         return "commandExecution"
     if lowered in _FILE_CHANGE_TOOLS:
         return "fileChange"
+    if lowered in _IMAGE_VIEW_TOOLS:
+        return "imageView"
     if lowered in _WEB_SEARCH_TOOLS:
         return "webSearch"
     if normalized.startswith("mcp__") or lowered in _MCP_BRIDGE_TOOLS or normalized in _MCP_BRIDGE_TOOLS:
         return "mcpToolCall"
     return "dynamicToolCall"
+
+
+def _extract_image_view_path(
+    args: dict[str, Any] | None,
+    data: dict[str, Any] | None,
+    output_text: str,
+) -> str:
+    """Resolve the displayed image path from view_image result metadata or args."""
+    if isinstance(data, dict):
+        display_summary = str(data.get("display_summary") or data.get("displaySummary") or "").strip()
+        if display_summary:
+            return display_summary
+        output_files = data.get("output_files") or data.get("outputFiles")
+        if isinstance(output_files, list):
+            for entry in output_files:
+                if isinstance(entry, dict):
+                    candidate = str(entry.get("path") or "").strip()
+                    if candidate:
+                        return candidate
+                elif isinstance(entry, str) and entry.strip():
+                    return entry.strip()
+    if isinstance(args, dict):
+        for key in ("path", "file_path", "filePath", "image_path", "imagePath"):
+            candidate = str(args.get(key) or "").strip()
+            if candidate:
+                return candidate
+    stripped = str(output_text or "").strip()
+    if stripped.startswith("Loaded image: "):
+        return stripped[len("Loaded image: "):].strip()
+    return ""
 
 
 def build_v2_tool_item(
@@ -314,6 +347,21 @@ def build_v2_tool_item(
             item["aggregatedOutput"] = output
         return item
 
+    if item_type == "imageView" and not is_error:
+        resolved_path = str(
+            arg_map.get("path")
+            or arg_map.get("file_path")
+            or arg_map.get("filePath")
+            or arg_map.get("image_path")
+            or arg_map.get("imagePath")
+            or ""
+        ).strip()
+        return {
+            "id": item_id,
+            "type": "imageView",
+            "path": resolved_path,
+        }
+
     item = {
         "id": item_id,
         "type": "dynamicToolCall",
@@ -338,6 +386,19 @@ def build_restored_context_builder(
     """Create a ContextBuilder hydrated from persisted context_snapshot or transcript."""
     from backend.agent.context import ContextBuilder
 
+    effective_cfg: dict[str, Any] = {}
+    layer_stack = getattr(config, "config_layer_stack", None)
+    if layer_stack is not None and callable(getattr(layer_stack, "effective_config", None)):
+        raw_effective = layer_stack.effective_config()
+        if isinstance(raw_effective, dict):
+            effective_cfg = raw_effective
+    raw_personality = effective_cfg.get("personality")
+    personality = (
+        str(raw_personality).strip()
+        if isinstance(raw_personality, str) and raw_personality.strip()
+        else None
+    )
+
     builder = ContextBuilder(
         token_budget=config.token_budget,
         agent_settings=config.agent,
@@ -345,6 +406,7 @@ def build_restored_context_builder(
         conversation_id=str(getattr(record, "id", "") or ""),
         workspace_root=workspace_root,
         developer_instructions=config.developer_instructions,
+        personality=personality,
     )
     raw_snapshot = getattr(record, "context_snapshot", None)
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
@@ -851,11 +913,12 @@ async def run_thread_turn(
                         "args": targs,
                         "output_chunks": [],
                     }
-                    await session.notify("item/started", {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "item": build_v2_tool_item(call_id, tname, targs, status="inProgress"),
-                    })
+                    if map_tool_name_to_v2_item_type(tname) != "imageView":
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": build_v2_tool_item(call_id, tname, targs, status="inProgress"),
+                        })
                 elif etype == "tool_output_delta":
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     delta = str(data.get("output") if data.get("output") is not None else (data.get("delta") or ""))
@@ -871,7 +934,7 @@ async def run_thread_turn(
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     prior = active_tool_items.get(call_id) or {}
                     tname = str(prior.get("name") or data.get("tool_name") or data.get("name") or "run_command")
-                    targs = prior.get("args") if isinstance(prior.get("args"), dict) else {}
+                    targs = dict(prior.get("args") if isinstance(prior.get("args"), dict) else (data.get("args") if isinstance(data.get("args"), dict) else {}))
                     raw_summary = data.get("summary")
                     raw_content = data.get("content")
                     raw_output = data.get("output")
@@ -887,6 +950,23 @@ async def run_thread_turn(
                     is_error = bool(data.get("is_error")) or str(data.get("status") or "").strip().lower() in {"failed", "error"}
                     item_status = "failed" if is_error else "completed"
                     exit_code = data.get("exit_code", data.get("exitCode"))
+                    is_image_view = map_tool_name_to_v2_item_type(tname) == "imageView"
+                    if is_image_view:
+                        resolved_path = _extract_image_view_path(targs, data, output_text)
+                        if resolved_path:
+                            targs["path"] = resolved_path
+                        started_item = build_v2_tool_item(
+                            call_id,
+                            tname,
+                            targs,
+                            status="inProgress",
+                            is_error=is_error,
+                        )
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": started_item,
+                        })
                     await session.notify("item/completed", {
                         "threadId": thread_id,
                         "turnId": turn_id,
