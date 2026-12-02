@@ -646,6 +646,40 @@ def _extract_transcript_turns(
                     completed_at_ms=tool_completed_ms,
                 )
 
+            for b_idx, block in enumerate(blocks if isinstance(blocks, list) else ()):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and block.get("delivery") == "async":
+                    aid = str(block.get("itemId") or block.get("item_id") or block.get("id") or f"{msg_id}_async_{b_idx}")
+                    if aid not in {str(existing.get("id") or "") for existing in turn["items"]}:
+                        async_item: dict[str, Any] = {
+                            "id": aid,
+                            "type": "agentMessage",
+                            "text": str(block.get("content") or ""),
+                            "phase": str(block.get("phase") or "final_answer"),
+                            "delivery": "async",
+                        }
+                        if isinstance(block.get("questions"), list):
+                            async_item["questions"] = copy.deepcopy(block["questions"])
+                        _append_item(
+                            turn,
+                            async_item,
+                            started_at_ms=msg_started_ms,
+                            completed_at_ms=msg_completed_ms,
+                        )
+                elif block.get("type") == "async_agent_message" and isinstance(block.get("item"), dict):
+                    async_item = copy.deepcopy(block["item"])
+                    aid = str(async_item.get("id") or f"{msg_id}_async_{b_idx}")
+                    if aid not in {str(existing.get("id") or "") for existing in turn["items"]}:
+                        async_item["id"] = aid
+                        async_item.setdefault("type", "agentMessage")
+                        _append_item(
+                            turn,
+                            async_item,
+                            started_at_ms=msg_started_ms,
+                            completed_at_ms=msg_completed_ms,
+                        )
+
             text = str(msg.get("content") or "")
             if text:
                 _append_item(
@@ -662,14 +696,16 @@ def _extract_transcript_turns(
 
         if role == "system":
             blocks = msg.get("blocks")
-            if isinstance(blocks, list) and any(
-                isinstance(b, dict) and b.get("itemKind") == "context_compaction"
-                for b in blocks
-            ):
+            compaction_block = next(
+                (b for b in (blocks if isinstance(blocks, list) else ()) if isinstance(b, dict) and b.get("itemKind") == "context_compaction"),
+                None,
+            )
+            if compaction_block is not None:
+                cid = str(compaction_block.get("id") or msg_id)
                 _append_item(
                     turn,
                     {
-                        "id": msg_id,
+                        "id": cid,
                         "type": "contextCompaction",
                     },
                     started_at_ms=msg_started_ms,

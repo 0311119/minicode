@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -291,6 +292,134 @@ def _extract_image_view_path(
     return ""
 
 
+def _build_v2_agent_message_item(
+    msg_id: str,
+    text: str,
+    raw_item: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": msg_id,
+        "type": "agentMessage",
+        "text": text,
+    }
+    if isinstance(raw_item, Mapping):
+        if raw_item.get("phase") is not None:
+            item["phase"] = raw_item["phase"]
+        if raw_item.get("delivery") is not None:
+            item["delivery"] = raw_item["delivery"]
+        if raw_item.get("questions") is not None:
+            item["questions"] = copy.deepcopy(raw_item["questions"])
+    return item
+
+
+def _extract_patch_diff_lines(patch: str, prefix: str) -> str:
+    """Reconstruct added or deleted file body from a unified diff chunk."""
+    lines: list[str] = []
+    no_trailing_newline = False
+    for line in str(patch or "").splitlines():
+        if line.startswith("--- ") or line.startswith("+++ ") or line.startswith("@@"):
+            continue
+        if line == "\\ No newline at end of file":
+            no_trailing_newline = True
+            continue
+        if line.startswith(prefix):
+            lines.append(line[1:])
+    if not lines:
+        return ""
+    body = "\n".join(lines)
+    return body if no_trailing_newline else body + "\n"
+
+
+def _patch_text_to_v2_changes(patch_text: str) -> list[dict[str, Any]]:
+    """Build Codex v2 FileUpdateChange list from apply_patch input text."""
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        return []
+    try:
+        import difflib
+        from backend.tools.apply_patch_parser import ChangeKind, parse_patch
+
+        parsed = parse_patch(patch_text)
+    except Exception:
+        return []
+    changes: list[dict[str, Any]] = []
+    for entry in parsed:
+        if entry.kind == ChangeKind.ADD:
+            changes.append({
+                "path": entry.path,
+                "kind": {"type": "add"},
+                "diff": str(entry.new_content or ""),
+            })
+        elif entry.kind == ChangeKind.DELETE:
+            changes.append({
+                "path": entry.path,
+                "kind": {"type": "delete"},
+                "diff": "",
+            })
+        elif entry.kind == ChangeKind.UPDATE:
+            hunk_parts: list[str] = []
+            for hunk in entry.hunks:
+                diff_lines = list(
+                    difflib.unified_diff(
+                        hunk.old_lines,
+                        hunk.new_lines,
+                        fromfile=f"a/{entry.path}",
+                        tofile=f"b/{entry.move_to or entry.path}",
+                        lineterm="",
+                    )
+                )
+                if diff_lines:
+                    hunk_parts.append("\n".join(diff_lines))
+            changes.append({
+                "path": entry.path,
+                "kind": {"type": "update", "move_path": entry.move_to},
+                "diff": "\n".join(hunk_parts),
+            })
+    changes.sort(key=lambda item: str(item.get("path") or ""))
+    return changes
+
+
+def _structured_diff_to_v2_changes(diff_payload: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Convert committed structured diff (`tool_result.diff`) to Codex FileUpdateChange items."""
+    if not isinstance(diff_payload, Mapping):
+        return []
+    raw_files = diff_payload.get("files")
+    if not isinstance(raw_files, list):
+        return []
+    changes: list[dict[str, Any]] = []
+    for entry in raw_files:
+        if not isinstance(entry, Mapping):
+            continue
+        file_path = str(entry.get("path") or "").strip()
+        if not file_path:
+            continue
+        status = str(entry.get("status") or "modified").strip().lower()
+        patch = str(entry.get("patch") or "")
+        if status == "added":
+            changes.append({
+                "path": file_path,
+                "kind": {"type": "add"},
+                "diff": _extract_patch_diff_lines(patch, "+"),
+            })
+        elif status == "deleted":
+            changes.append({
+                "path": file_path,
+                "kind": {"type": "delete"},
+                "diff": _extract_patch_diff_lines(patch, "-"),
+            })
+        else:
+            old_path = entry.get("old_path")
+            changes.append({
+                "path": file_path,
+                "kind": {
+                    "type": "update",
+                    "move_path": file_path if status == "renamed" or old_path else None,
+                },
+                "diff": patch,
+            })
+    changes.sort(key=lambda item: str(item.get("path") or ""))
+    return changes
+
+
 def build_v2_tool_item(
     call_id: str,
     tool_name: str,
@@ -331,9 +460,13 @@ def build_v2_tool_item(
 
     if item_type == "fileChange":
         changes = arg_map.get("changes") or arg_map.get("files")
-        if not isinstance(changes, list):
-            path = str(arg_map.get("file_path") or arg_map.get("path") or "").strip()
-            changes = [{"path": path, "kind": "update"}] if path else []
+        if not isinstance(changes, list) or not changes:
+            patch_changes = _patch_text_to_v2_changes(str(arg_map.get("patch") or ""))
+            if patch_changes:
+                changes = patch_changes
+            else:
+                path = str(arg_map.get("file_path") or arg_map.get("path") or "").strip()
+                changes = [{"path": path, "kind": {"type": "update", "move_path": None}, "diff": ""}] if path else []
         item = {
             "id": item_id,
             "type": "fileChange",
@@ -454,6 +587,7 @@ def build_restored_context_builder(
         developer_instructions=developer_instructions,
         personality=personality,
         base_instructions=base_instructions,
+        skill_config_stack=layer_stack,
     )
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
     existing_history = snapshot.get("history")
@@ -637,11 +771,15 @@ async def run_thread_turn(
 
     started_messages: set[str] = set()
     completed_messages: set[str] = set()
+    started_compactions: set[str] = set()
+    completed_compactions: set[str] = set()
     message_text_by_id: dict[str, list[str]] = {}
     final_chunks: list[str] = []
     reasoning_chunks: list[str] = []
     active_tool_items: dict[str, dict[str, Any]] = {}
     turn_tool_calls: list[dict[str, Any]] = []
+    turn_async_items: list[dict[str, Any]] = []
+    seen_async_item_ids: set[str] = set()
 
     async def _safe_notify(method: str, payload: dict[str, Any]) -> None:
         try:
@@ -670,6 +808,7 @@ async def run_thread_turn(
             persist_empty_assistant
             or assistant_text
             or turn_tool_calls
+            or turn_async_items
             or reasoning_text
             or terminal_status != "completed"
             or bool(error_obj)
@@ -684,6 +823,18 @@ async def run_thread_turn(
                 })
             for call in turn_tool_calls:
                 blocks.append({"type": "tool_call", "record": call})
+            for async_item in turn_async_items:
+                text_block: dict[str, Any] = {
+                    "type": "text",
+                    "itemId": str(async_item.get("id") or ""),
+                    "content": str(async_item.get("text") or ""),
+                    "source": "async",
+                    "status": "completed",
+                    "delivery": "async",
+                }
+                if async_item.get("questions") is not None:
+                    text_block["questions"] = copy.deepcopy(async_item["questions"])
+                blocks.append(text_block)
             if assistant_text:
                 blocks.append({
                     "type": "text",
@@ -943,10 +1094,146 @@ async def run_thread_turn(
             acknowledge_consumed_turn_input=_on_steer_consumed,
         )
 
+        async def _persist_compaction_item(cid: str, source_label: str = "automatic") -> None:
+            if record is None or active_turn.termination_reason == "deleted":
+                return
+            now_ms = int(time.time() * 1000)
+            try:
+                await to_thread_cancel_safe(
+                    repo.upsert_transcript_message,
+                    thread_id,
+                    {
+                        "id": cid,
+                        "role": "system",
+                        "content": "",
+                        "turn_id": turn_id,
+                        "timestamp": now_ms,
+                        "blocks": [
+                            {
+                                "type": "process",
+                                "id": cid,
+                                "itemKind": "context_compaction",
+                                "content": "",
+                                "source": source_label,
+                                "status": "completed",
+                            }
+                        ],
+                    },
+                )
+            except Exception:
+                pass
+            await _persist_turn_progress("in_progress")
+
+        async def _handle_runtime_item_event(phase_event: str, event_data: Mapping[str, Any]) -> None:
+            raw_item = dict(event_data.get("item") or {})
+            fallback_id = str(event_data.get("item_id") or event_data.get("tool_call_id") or event_data.get("id") or f"msg_{turn_id}")
+            msg_id = str(raw_item.get("id") or fallback_id)
+            raw_type = str(raw_item.get("type") or "agentMessage")
+            norm_type = (
+                "agentMessage"
+                if raw_type in {"agent_message", "agentMessage"}
+                else "contextCompaction"
+                if raw_type in {"context_compaction", "contextCompaction"}
+                else raw_type
+            )
+
+            if norm_type == "contextCompaction":
+                src = str(raw_item.get("source") or "automatic")
+                if phase_event in {"agent_message.started", "item.started"}:
+                    if msg_id in started_compactions:
+                        return
+                    started_compactions.add(msg_id)
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": {"id": msg_id, "type": "contextCompaction", "completed": False},
+                    })
+                    return
+                if msg_id in completed_compactions:
+                    return
+                if msg_id not in started_compactions:
+                    started_compactions.add(msg_id)
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": {"id": msg_id, "type": "contextCompaction", "completed": False},
+                    })
+                completed_compactions.add(msg_id)
+                await session.notify("item/completed", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": msg_id, "type": "contextCompaction"},
+                })
+                await _persist_compaction_item(msg_id, src)
+                return
+
+            if norm_type == "agentMessage":
+                if phase_event in {"agent_message.started", "item.started"}:
+                    if msg_id in started_messages:
+                        return
+                    started_messages.add(msg_id)
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": _build_v2_agent_message_item(msg_id, str(raw_item.get("text") or ""), raw_item),
+                    })
+                    return
+
+                if msg_id in completed_messages:
+                    return
+                text_val = str(raw_item.get("text") or "")
+                streamed_chunks = message_text_by_id.pop(msg_id, None)
+                is_async_delivery = (
+                    str(raw_item.get("delivery") or "").strip().lower() == "async"
+                    or raw_item.get("questions") is not None
+                )
+                if not is_async_delivery and text_val and streamed_chunks is None:
+                    source = str(raw_item.get("source") or "model_final")
+                    if source in {"model_final", "reply", "partial"}:
+                        final_chunks.append(text_val)
+                final_item_text = "".join(streamed_chunks or []) or text_val
+                started_messages.discard(msg_id)
+                completed_messages.add(msg_id)
+                v2_item = _build_v2_agent_message_item(msg_id, final_item_text, raw_item)
+                if is_async_delivery and msg_id not in seen_async_item_ids:
+                    seen_async_item_ids.add(msg_id)
+                    turn_async_items.append(copy.deepcopy(v2_item))
+                await session.notify("item/completed", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": v2_item,
+                })
+                await _persist_turn_progress("in_progress")
+                return
+
+            if phase_event in {"agent_message.started", "item.started"}:
+                await session.notify("item/started", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {**raw_item, "id": msg_id, "type": norm_type},
+                })
+            else:
+                await session.notify("item/completed", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": raw_item,
+                })
+
+        async def _on_runtime_emit(event_type: str, event_data: Mapping[str, Any]) -> None:
+            if event_type in {"item.started", "item.completed"} and isinstance(event_data, Mapping):
+                raw_item = event_data.get("item")
+                if isinstance(raw_item, Mapping):
+                    rtype = str(raw_item.get("type") or "")
+                    if rtype in {"agent_message", "agentMessage", "context_compaction", "contextCompaction"}:
+                        await _handle_runtime_item_event(event_type, event_data)
+
         current_prompt = prompt
         current_attachments = attachments
         while True:
-            query_kwargs: dict[str, Any] = {"run_context": run_context}
+            query_kwargs: dict[str, Any] = {
+                "run_context": run_context,
+                "emit_event": _on_runtime_emit,
+            }
             if current_attachments:
                 query_kwargs["attachments"] = current_attachments
             async for event in sdk_session.query(current_prompt, **query_kwargs):
@@ -976,24 +1263,15 @@ async def run_thread_turn(
                     if "command" in data and data["command"] is not None and "command" not in merged_spec:
                         merged_spec["command"] = data["command"]
                     approval_specs[req_id] = (tname, merged_spec)
-                elif etype in {"agent_message.started", "item.started"}:
-                    raw_item = dict(data.get("item") or {})
-                    msg_id = str(raw_item.get("id") or item_id)
-                    raw_type = str(raw_item.get("type") or "agentMessage")
-                    norm_type = "agentMessage" if raw_type in {"agent_message", "agentMessage"} else raw_type
-                    if norm_type == "agentMessage":
-                        started_messages.add(msg_id)
-                        await session.notify("item/started", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": {"id": msg_id, "type": "agentMessage", "text": str(raw_item.get("text") or "")},
-                        })
-                    else:
-                        await session.notify("item/started", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": {**raw_item, "id": msg_id, "type": norm_type},
-                        })
+                elif etype in {"agent_message.started", "item.started", "item.completed"}:
+                    await _handle_runtime_item_event(etype, data)
+                elif etype == "context_compacted":
+                    cid = str(data.get("compaction_item_id") or f"compact_{uuid.uuid4().hex[:8]}")
+                    src = str(data.get("source") or "automatic")
+                    await _handle_runtime_item_event(
+                        "item.completed",
+                        {"item": {"id": cid, "type": "context_compaction", "source": src}},
+                    )
                 elif etype in {"agent_message.delta", "text_chunk"}:
                     delta = str(data.get("delta") if data.get("delta") is not None else (data.get("content") or ""))
                     if delta:
@@ -1011,36 +1289,6 @@ async def run_thread_turn(
                             "turnId": turn_id,
                             "itemId": item_id,
                             "delta": delta,
-                        })
-                elif etype == "item.completed":
-                    raw_item = dict(data.get("item") or {})
-                    msg_id = str(raw_item.get("id") or item_id)
-                    raw_type = str(raw_item.get("type") or "")
-                    if raw_type in {"agent_message", "agentMessage"}:
-                        text_val = str(raw_item.get("text") or "")
-                        streamed_chunks = message_text_by_id.pop(msg_id, None)
-                        if text_val and streamed_chunks is None:
-                            source = str(raw_item.get("source") or "model_final")
-                            if source in {"model_final", "reply", "partial"}:
-                                final_chunks.append(text_val)
-                        final_item_text = "".join(streamed_chunks or []) or text_val
-                        started_messages.discard(msg_id)
-                        completed_messages.add(msg_id)
-                        await session.notify("item/completed", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": {
-                                "id": msg_id,
-                                "type": "agentMessage",
-                                "text": final_item_text,
-                            },
-                        })
-                        await _persist_turn_progress("in_progress")
-                    else:
-                        await session.notify("item/completed", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": raw_item,
                         })
                 elif etype in {"thinking", "thinking_delta"}:
                     visibility = str(data.get("visibility") or "").strip().lower()
@@ -1100,7 +1348,12 @@ async def run_thread_turn(
                     is_error = bool(data.get("is_error")) or str(data.get("status") or "").strip().lower() in {"failed", "error"}
                     item_status = "failed" if is_error else "completed"
                     exit_code = data.get("exit_code", data.get("exitCode"))
-                    is_image_view = map_tool_name_to_v2_item_type(tname) == "imageView"
+                    v2_item_type = map_tool_name_to_v2_item_type(tname)
+                    if v2_item_type == "fileChange" and isinstance(data.get("diff"), Mapping):
+                        resolved_changes = _structured_diff_to_v2_changes(data.get("diff"))
+                        if resolved_changes:
+                            targs["changes"] = resolved_changes
+                    is_image_view = v2_item_type == "imageView"
                     if is_image_view:
                         if not is_error:
                             resolved_path = _extract_image_view_path(targs, data, output_text)

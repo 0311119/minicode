@@ -680,11 +680,17 @@ def build_compaction_prompt(
     *,
     focus: str = "",
     previous_summary: str = "",
+    custom_prompt: str | None = None,
 ) -> str:
+    custom = str(custom_prompt or "").strip()
     instructions = (
-        COMPACTION_UPDATE_INSTRUCTIONS
-        if previous_summary.strip()
-        else COMPACTION_SUMMARY_INSTRUCTIONS
+        custom
+        if custom
+        else (
+            COMPACTION_UPDATE_INSTRUCTIONS
+            if previous_summary.strip()
+            else COMPACTION_SUMMARY_INSTRUCTIONS
+        )
     )
     if focus:
         instructions += f"\n\nAdditional focus: {str(focus).strip()}"

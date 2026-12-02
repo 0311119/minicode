@@ -2456,6 +2456,7 @@ class OpenAIAdapter(LLMAdapter):
         self._responses_turn_states: dict[tuple[str, ...], str] = {}
         self._remote_compaction_support: str | None = None
         self._compaction_image_budget = True
+        self._compaction_stream_max_retries: int | None = None
         self._retain_client_developer_messages = False
         self._session_warmups: dict[tuple[str, ...], tuple[asyncio.Task, float, str]] = {}
         self._session_warmup_tasks: dict[asyncio.Task, tuple[str, ...]] = {}
@@ -2710,6 +2711,7 @@ class OpenAIAdapter(LLMAdapter):
         *,
         charge_images: bool = True,
         retain_client_developer_messages: bool | None = None,
+        stream_max_retries: int | None = None,
     ) -> None:
         if support not in {"unsupported", "v2"}:
             raise ValueError("Provider capabilities.remote_compaction must be unsupported or v2")
@@ -2719,6 +2721,8 @@ class OpenAIAdapter(LLMAdapter):
         self._compaction_image_budget = charge_images
         if retain_client_developer_messages is not None:
             self._retain_client_developer_messages = bool(retain_client_developer_messages)
+        if stream_max_retries is not None and not isinstance(stream_max_retries, bool):
+            self._compaction_stream_max_retries = max(0, int(stream_max_retries))
 
     @property
     def remote_compaction_v2(self) -> bool:

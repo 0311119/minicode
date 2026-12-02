@@ -477,12 +477,19 @@ def _bind_config_model_request_policy(adapter: LLMAdapter, config: "AppConfig", 
             if settings.provider in {"openai", "gcp"} or settings.aws is not None or azure:
                 support = "v2"
         if support is not None:
+            raw_stream_retries = provider.get("stream_max_retries")
+            stream_retries = (
+                int(raw_stream_retries)
+                if isinstance(raw_stream_retries, int) and not isinstance(raw_stream_retries, bool)
+                else None
+            )
             adapter.configure_remote_compaction(
                 support,
                 charge_images=config.feature_flags.enabled("compaction_image_budget"),
                 retain_client_developer_messages=bool(
                     getattr(config, "retain_client_developer_messages", False)
                 ),
+                stream_max_retries=stream_retries,
             )
     definition = adapter.provider_adapter_spec.model if adapter.provider_adapter_spec is not None else None
     policy = config.model_request_policy or resolve_model_request_policy(config, model=model, definition=definition,

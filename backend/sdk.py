@@ -406,6 +406,7 @@ async def query(
     lifecycle_cleanup_waiters: set[asyncio.Task] | None = None,
     workspace_root: str | Path | None = None,
     max_iterations: int | None = None,
+    emit_event: Callable[[str, dict[str, Any]], Any] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Run one SDK turn under MiniCode's process-wide conversation fence."""
@@ -483,6 +484,7 @@ async def query(
             run_context=run_context,
             workspace_root=workspace_root,
             max_iterations=max_iterations,
+            emit_event=emit_event,
             metadata=effective_metadata,
         )) as stream:
             async for event in stream:
@@ -521,6 +523,7 @@ async def _query_unclaimed(
     run_context: RunContext,
     workspace_root: str | Path | None = None,
     max_iterations: int | None = None,
+    emit_event: Callable[[str, dict[str, Any]], Any] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Run MiniCode programmatically and yield the same AgentEvent stream as WS.
@@ -642,6 +645,7 @@ async def _query_unclaimed(
             workspace_root=resolved_workspace_root,
             session_id=session_id,
             background_manager=background_manager,
+            emit_event=emit_event,
             metadata=effective_metadata,
             run_context=run_context,
         ),

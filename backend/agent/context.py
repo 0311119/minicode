@@ -792,6 +792,8 @@ class ContextBuilder:
         skill_config_stack: Any | None = None,
         role_features: dict[str, bool] | None = None,
         source_agent_role: bool = False,
+        compact_prompt: str | None = None,
+        experimental_compact_prompt_file: str | None = None,
     ) -> None:
         self._budget = token_budget or TokenBudget()
         self._agent_settings = agent_settings or AgentSettings()
@@ -815,6 +817,8 @@ class ContextBuilder:
         self._base_instructions = base_instructions
         self._skill_role_config = skill_config or {}
         self._skill_config_stack = skill_config_stack
+        self._compact_prompt_inline = str(compact_prompt or "").strip() or None
+        self._compact_prompt_file = str(experimental_compact_prompt_file or "").strip() or None
         self._skill_role_features = role_features or {}
         self._source_agent_role = source_agent_role
         self._skill_snapshot_source: tuple[int, str, str | None] | None = None
@@ -4892,6 +4896,43 @@ class ContextBuilder:
         """Overflow recovery uses the same session compaction contract."""
         return await self.compact(restore_state=restore_state)
 
+    def _resolve_custom_compaction_prompt(self) -> str | None:
+        """Resolve Codex manual compaction custom prompt (`compact_prompt` > `experimental_compact_prompt_file`)."""
+        effective: dict[str, Any] = {}
+        for source in (
+            getattr(self._context_window_source_config, "config_layer_stack", None),
+            getattr(self, "_skill_config_stack", None),
+        ):
+            if source is not None and callable(getattr(source, "effective_config", None)):
+                raw = source.effective_config()
+                if isinstance(raw, dict) and raw:
+                    effective = raw
+                    break
+        inline_raw = (
+            self._compact_prompt_inline
+            if self._compact_prompt_inline is not None
+            else effective.get("compact_prompt")
+        )
+        if isinstance(inline_raw, str) and inline_raw.strip():
+            return inline_raw.strip()
+
+        file_raw = (
+            self._compact_prompt_file
+            if self._compact_prompt_file is not None
+            else effective.get("experimental_compact_prompt_file")
+        )
+        if isinstance(file_raw, str) and file_raw.strip():
+            candidate = Path(file_raw.strip()).expanduser()
+            if not candidate.is_absolute() and self._workspace_root is not None:
+                candidate = (self._workspace_root / candidate).resolve()
+            try:
+                content = candidate.read_text(encoding="utf-8")
+                if content.strip():
+                    return content.strip()
+            except OSError as exc:
+                logger.warning("Failed to read experimental_compact_prompt_file %s: %s", candidate, exc)
+        return None
+
     async def _summarize_early(self, early: list[LLMMessage], focus: str = "", *, max_tokens: int | None = None) -> str:
         previous_summary, current_messages = self._split_previous_compaction_summary(
             early
@@ -4905,6 +4946,7 @@ class ContextBuilder:
                     raw_text,
                     focus=focus,
                     previous_summary=previous_summary,
+                    custom_prompt=self._resolve_custom_compaction_prompt(),
                 )
 
                 cache_messages = [

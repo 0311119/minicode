@@ -242,8 +242,14 @@ async def compact(adapter, messages, *, tools, metadata, turn_context, backgroun
 
     request = prepared if prepared is not None else prepare_request(adapter, messages, tools=tools, metadata=metadata)
     settings, payload = request.settings, request.payload
+    raw_stream_limit = getattr(adapter, "_compaction_stream_max_retries", None)
+    foreground_retries = (
+        2
+        if raw_stream_limit is None or isinstance(raw_stream_limit, bool)
+        else min(max(0, int(raw_stream_limit)), 2)
+    )
     options = SideQueryOptions(operation="compact", enable_prompt_cache=False,
-        max_retries=0 if background else 2, query_source="compact")
+        max_retries=0 if background else foreground_retries, query_source="compact")
 
     async def complete(_messages, *, context):
         adapter.annotate_side_call(context, provider=settings.provider, model_id=settings.model)
