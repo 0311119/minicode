@@ -566,6 +566,22 @@ def _project_block(value: Any) -> dict[str, Any] | None:
             if isinstance(value.get("questions"), list):
                 block["questions"] = _public_json(value["questions"])
         return block
+    if block_type == "plan":
+        raw_content = value.get("content") if value.get("content") is not None else value.get("text")
+        block = {
+            "type": "plan",
+            "content": public_text(raw_content, max_chars=4_194_304),
+        }
+        for source_key, target_key, maximum in (
+            ("itemId", "itemId", 1_024),
+            ("item_id", "itemId", 1_024),
+            ("id", "itemId", 1_024),
+            ("status", "status", 64),
+        ):
+            text = public_text(value.get(source_key), max_chars=maximum, single_line=True)
+            if text and target_key not in block:
+                block[target_key] = text
+        return block
     if block_type == "thinking":
         visibility = public_text(value.get("visibility"), max_chars=64, single_line=True).lower()
         source = public_text(value.get("source"), max_chars=128, single_line=True).lower()

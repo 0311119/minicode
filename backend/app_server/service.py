@@ -113,7 +113,7 @@ def _extract_item_search_text(item: dict[str, Any]) -> str:
             if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"]:
                 parts.append(block["text"])
         return "\n".join(parts)
-    if item_type == "agentMessage":
+    if item_type in {"agentMessage", "plan"}:
         return str(item.get("text") or "")
     if item_type == "reasoning":
         for key in ("summary", "content"):
@@ -232,7 +232,7 @@ def _project_turn_items_view(items: list[dict[str, Any]], items_view: str) -> li
     for raw_item in items:
         item = copy.deepcopy(raw_item)
         itype = item.get("type")
-        if itype == "agentMessage" and "text" in item:
+        if itype in {"agentMessage", "plan"} and "text" in item:
             item["text"] = _truncate_summary_text(item["text"])
         elif itype == "userMessage" and isinstance(item.get("content"), list):
             for part in item["content"]:
@@ -838,6 +838,19 @@ def _extract_transcript_turns(
                         _append_item(
                             turn,
                             async_item,
+                            started_at_ms=msg_started_ms,
+                            completed_at_ms=msg_completed_ms,
+                        )
+                elif block.get("type") == "plan":
+                    pid = str(block.get("itemId") or block.get("item_id") or block.get("id") or f"{turn['id']}-plan")
+                    if pid not in {str(existing.get("id") or "") for existing in turn["items"]}:
+                        _append_item(
+                            turn,
+                            {
+                                "id": pid,
+                                "type": "plan",
+                                "text": str(block.get("content") or block.get("text") or ""),
+                            },
                             started_at_ms=msg_started_ms,
                             completed_at_ms=msg_completed_ms,
                         )

@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
 import uuid
@@ -751,6 +752,125 @@ def _pop_steer_mirror(queue: list[str], text: str) -> None:
             queue.pop(0)
 
 
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_POTENTIAL_FENCE_PREFIX_RE = re.compile(r"^[ \t]*(?:`+|~+)?$")
+_OPEN_PLAN_TAG = "<proposed_plan>"
+_CLOSE_PLAN_TAG = "</proposed_plan>"
+
+
+class ProposedPlanStreamParser:
+    """Line-aware streaming splitter for `<proposed_plan>...</proposed_plan>` blocks.
+
+    Code fences (` ``` ` or `~~~`) prevent XML examples from triggering plan items.
+    Ordinary text outside tags is emitted as `("normal", text)`, while interior
+    plan text is emitted via `("plan_start", "")`, `("plan_delta", text)`, and
+    `("plan_end", "")` with exact newlines preserved.
+    """
+
+    def __init__(self) -> None:
+        self._fence: tuple[str, int] | None = None
+        self._in_plan = False
+        self._plan_completed = False
+        self._pending = ""
+        self._at_line_start = True
+
+    def _could_be_special_prefix(self, buf: str) -> bool:
+        if not buf:
+            return False
+        if _POTENTIAL_FENCE_PREFIX_RE.match(buf):
+            return True
+        if _FENCE_RE.match(buf):
+            return True
+        if self._fence is None:
+            if not self._in_plan and not self._plan_completed:
+                if _OPEN_PLAN_TAG.startswith(buf):
+                    return True
+                if buf.startswith(_OPEN_PLAN_TAG) and buf[len(_OPEN_PLAN_TAG):].rstrip(" \t\r") == "":
+                    return True
+            elif self._in_plan:
+                if _CLOSE_PLAN_TAG.startswith(buf):
+                    return True
+                if buf.startswith(_CLOSE_PLAN_TAG) and buf[len(_CLOSE_PLAN_TAG):].rstrip(" \t\r") == "":
+                    return True
+        return False
+
+    def _handle_complete_line(self, line: str, out: list[tuple[str, str]]) -> None:
+        body = line[:-1].rstrip("\r")
+        fence_match = _FENCE_RE.match(body)
+        if fence_match:
+            marker = fence_match.group(1)
+            ch, length = marker[0], len(marker)
+            if self._fence is None:
+                self._fence = (ch, length)
+            elif ch == self._fence[0] and length >= self._fence[1] and body[fence_match.end():].strip() == "":
+                self._fence = None
+            out.append(("plan_delta" if self._in_plan else "normal", line))
+            return
+
+        if self._fence is None and not self._in_plan and not self._plan_completed and body.rstrip() == _OPEN_PLAN_TAG:
+            self._in_plan = True
+            out.append(("plan_start", ""))
+            return
+
+        if self._fence is None and self._in_plan and body.rstrip() == _CLOSE_PLAN_TAG:
+            self._in_plan = False
+            self._plan_completed = True
+            out.append(("plan_end", ""))
+            return
+
+        out.append(("plan_delta" if self._in_plan else "normal", line))
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        out: list[tuple[str, str]] = []
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            nl = chunk.find("\n", pos)
+            if nl != -1:
+                piece = chunk[pos : nl + 1]
+                pos = nl + 1
+                if self._at_line_start:
+                    line = self._pending + piece
+                    self._pending = ""
+                    self._handle_complete_line(line, out)
+                else:
+                    out.append(("plan_delta" if self._in_plan else "normal", piece))
+                    self._at_line_start = True
+            else:
+                tail = chunk[pos:]
+                pos = n
+                if not self._at_line_start:
+                    out.append(("plan_delta" if self._in_plan else "normal", tail))
+                else:
+                    self._pending += tail
+                    if not self._could_be_special_prefix(self._pending):
+                        out.append(("plan_delta" if self._in_plan else "normal", self._pending))
+                        self._pending = ""
+                        self._at_line_start = False
+        return out
+
+    def finish(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        if self._pending:
+            buf = self._pending
+            self._pending = ""
+            stripped = buf.rstrip("\r")
+            if self._at_line_start and self._fence is None and self._in_plan and stripped.rstrip() == _CLOSE_PLAN_TAG:
+                self._in_plan = False
+                self._plan_completed = True
+                out.append(("plan_end", ""))
+            else:
+                out.append(("plan_delta" if self._in_plan else "normal", buf))
+            self._at_line_start = False
+        if self._in_plan:
+            self._in_plan = False
+            self._plan_completed = True
+            out.append(("plan_end", ""))
+        return out
+
+
 async def run_thread_turn(
     *,
     session: JsonRpcSession,
@@ -797,6 +917,13 @@ async def run_thread_turn(
     turn_tool_calls: list[dict[str, Any]] = []
     turn_async_items: list[dict[str, Any]] = []
     seen_async_item_ids: set[str] = set()
+    turn_plan_items: list[dict[str, Any]] = []
+    plan_parsers_by_msg_id: dict[str, ProposedPlanStreamParser] = {}
+    pending_agent_message_meta: dict[str, dict[str, Any]] = {}
+    active_plan_item_id: str | None = None
+    active_plan_chunks: list[str] = []
+    plan_item_counter = 0
+    is_plan_collaboration_mode = False
 
     async def _safe_notify(method: str, payload: dict[str, Any]) -> None:
         try:
@@ -826,6 +953,7 @@ async def run_thread_turn(
             or assistant_text
             or turn_tool_calls
             or turn_async_items
+            or turn_plan_items
             or reasoning_text
             or terminal_status != "completed"
             or bool(error_obj)
@@ -852,6 +980,13 @@ async def run_thread_turn(
                 if async_item.get("questions") is not None:
                     text_block["questions"] = copy.deepcopy(async_item["questions"])
                 blocks.append(text_block)
+            for plan_item in turn_plan_items:
+                blocks.append({
+                    "type": "plan",
+                    "itemId": str(plan_item.get("id") or f"{turn_id}-plan"),
+                    "content": str(plan_item.get("text") or ""),
+                    "status": "completed" if plan_item.get("completed") else "in_progress",
+                })
             if assistant_text:
                 blocks.append({
                     "type": "text",
@@ -1030,6 +1165,14 @@ async def run_thread_turn(
             cwd=cwd,
             thread_id=thread_id,
         )
+        raw_collab = params.get("collaborationMode")
+        if isinstance(raw_collab, dict) and raw_collab.get("mode") is not None:
+            is_plan_collaboration_mode = str(raw_collab.get("mode") or "").strip().lower() == "plan"
+        else:
+            is_plan_collaboration_mode = (
+                str(getattr(record, "agent_mode", "") or "").strip().lower() == "plan"
+                or str(getattr(permission_context, "permission_mode", "") or "").strip().lower() == "plan"
+            )
 
         # Hydrate prior context strictly before appending the new user turn to transcript.
         context_builder = build_restored_context_builder(
@@ -1200,6 +1343,79 @@ async def run_thread_turn(
                 pass
             await _persist_turn_progress("in_progress")
 
+        async def _emit_plan_stream_events(
+            msg_id: str,
+            events: list[tuple[str, str]],
+            *,
+            record_final: bool = True,
+        ) -> None:
+            nonlocal active_plan_item_id, active_plan_chunks, plan_item_counter
+            for kind, piece in events:
+                if kind == "normal" and piece:
+                    if msg_id not in started_messages:
+                        started_messages.add(msg_id)
+                        meta = pending_agent_message_meta.get(msg_id)
+                        started_item = (
+                            _build_v2_agent_message_item(msg_id, "", meta)
+                            if meta is not None
+                            else {"id": msg_id, "type": "agentMessage", "text": ""}
+                        )
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": started_item,
+                        })
+                    message_text_by_id.setdefault(msg_id, []).append(piece)
+                    if record_final:
+                        final_chunks.append(piece)
+                    await session.notify("item/agentMessage/delta", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": msg_id,
+                        "delta": piece,
+                    })
+                elif kind == "plan_start":
+                    plan_item_counter += 1
+                    pid = f"{turn_id}-plan" if plan_item_counter == 1 else f"{turn_id}-plan-{plan_item_counter}"
+                    active_plan_item_id = pid
+                    active_plan_chunks = []
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": {"id": pid, "type": "plan", "text": ""},
+                    })
+                elif kind == "plan_delta" and piece:
+                    if active_plan_item_id is None:
+                        plan_item_counter += 1
+                        pid = f"{turn_id}-plan" if plan_item_counter == 1 else f"{turn_id}-plan-{plan_item_counter}"
+                        active_plan_item_id = pid
+                        active_plan_chunks = []
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": pid, "type": "plan", "text": ""},
+                        })
+                    active_plan_chunks.append(piece)
+                    await session.notify("item/plan/delta", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": active_plan_item_id,
+                        "delta": piece,
+                    })
+                elif kind == "plan_end":
+                    if active_plan_item_id is not None:
+                        pid = active_plan_item_id
+                        plan_text = "".join(active_plan_chunks)
+                        active_plan_item_id = None
+                        active_plan_chunks = []
+                        turn_plan_items.append({"id": pid, "text": plan_text, "completed": True})
+                        await session.notify("item/completed", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": pid, "type": "plan", "text": plan_text},
+                        })
+                        await _persist_turn_progress("in_progress")
+
         async def _handle_runtime_item_event(phase_event: str, event_data: Mapping[str, Any]) -> None:
             raw_item = dict(event_data.get("item") or {})
             fallback_id = str(event_data.get("item_id") or event_data.get("tool_call_id") or event_data.get("id") or f"msg_{turn_id}")
@@ -1244,8 +1460,15 @@ async def run_thread_turn(
                 return
 
             if norm_type == "agentMessage":
+                is_async_delivery = (
+                    str(raw_item.get("delivery") or "").strip().lower() == "async"
+                    or raw_item.get("questions") is not None
+                )
                 if phase_event in {"agent_message.started", "item.started"}:
                     if msg_id in started_messages:
+                        return
+                    if is_plan_collaboration_mode and not is_async_delivery and not str(raw_item.get("text") or ""):
+                        pending_agent_message_meta[msg_id] = dict(raw_item)
                         return
                     started_messages.add(msg_id)
                     await session.notify("item/started", {
@@ -1258,11 +1481,36 @@ async def run_thread_turn(
                 if msg_id in completed_messages:
                     return
                 text_val = str(raw_item.get("text") or "")
+                if is_plan_collaboration_mode and not is_async_delivery:
+                    source = str(raw_item.get("source") or "model_final")
+                    record_final = source in {"model_final", "reply", "partial"}
+                    parser = plan_parsers_by_msg_id.pop(msg_id, None)
+                    if parser is not None:
+                        await _emit_plan_stream_events(msg_id, parser.finish(), record_final=record_final)
+                    elif text_val and msg_id not in message_text_by_id:
+                        fresh = ProposedPlanStreamParser()
+                        await _emit_plan_stream_events(
+                            msg_id,
+                            fresh.feed(text_val) + fresh.finish(),
+                            record_final=record_final,
+                        )
+                    pending_agent_message_meta.pop(msg_id, None)
+                    streamed_chunks = message_text_by_id.pop(msg_id, None)
+                    final_item_text = "".join(streamed_chunks or [])
+                    was_started = msg_id in started_messages
+                    started_messages.discard(msg_id)
+                    completed_messages.add(msg_id)
+                    if was_started or final_item_text:
+                        v2_item = _build_v2_agent_message_item(msg_id, final_item_text, raw_item)
+                        await session.notify("item/completed", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": v2_item,
+                        })
+                    await _persist_turn_progress("in_progress")
+                    return
+
                 streamed_chunks = message_text_by_id.pop(msg_id, None)
-                is_async_delivery = (
-                    str(raw_item.get("delivery") or "").strip().lower() == "async"
-                    or raw_item.get("questions") is not None
-                )
                 if not is_async_delivery and text_val and streamed_chunks is None:
                     source = str(raw_item.get("source") or "model_final")
                     if source in {"model_final", "reply", "partial"}:
@@ -1351,21 +1599,25 @@ async def run_thread_turn(
                 elif etype in {"agent_message.delta", "text_chunk"}:
                     delta = str(data.get("delta") if data.get("delta") is not None else (data.get("content") or ""))
                     if delta:
-                        if item_id not in started_messages:
-                            started_messages.add(item_id)
-                            await session.notify("item/started", {
+                        if is_plan_collaboration_mode:
+                            parser = plan_parsers_by_msg_id.setdefault(item_id, ProposedPlanStreamParser())
+                            await _emit_plan_stream_events(item_id, parser.feed(delta), record_final=True)
+                        else:
+                            if item_id not in started_messages:
+                                started_messages.add(item_id)
+                                await session.notify("item/started", {
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "item": {"id": item_id, "type": "agentMessage", "text": ""},
+                                })
+                            message_text_by_id.setdefault(item_id, []).append(delta)
+                            final_chunks.append(delta)
+                            await session.notify("item/agentMessage/delta", {
                                 "threadId": thread_id,
                                 "turnId": turn_id,
-                                "item": {"id": item_id, "type": "agentMessage", "text": ""},
+                                "itemId": item_id,
+                                "delta": delta,
                             })
-                        message_text_by_id.setdefault(item_id, []).append(delta)
-                        final_chunks.append(delta)
-                        await session.notify("item/agentMessage/delta", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "itemId": item_id,
-                            "delta": delta,
-                        })
                 elif etype in {"thinking", "thinking_delta"}:
                     visibility = str(data.get("visibility") or "").strip().lower()
                     delta = str(data.get("content") if data.get("content") is not None else (data.get("delta") or ""))
@@ -1538,6 +1790,10 @@ async def run_thread_turn(
             await _persist_steered_user(next_steer.content, next_steer.attachments, next_steer.user_message_id)
             current_prompt = next_steer.content
             current_attachments = list(next_steer.attachments)
+
+        for pending_msg_id, pending_parser in list(plan_parsers_by_msg_id.items()):
+            plan_parsers_by_msg_id.pop(pending_msg_id, None)
+            await _emit_plan_stream_events(pending_msg_id, pending_parser.finish(), record_final=True)
 
         for msg_id in started_messages:
             if msg_id not in completed_messages:
