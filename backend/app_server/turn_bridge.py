@@ -421,12 +421,17 @@ def _structured_diff_to_v2_changes(diff_payload: Mapping[str, Any] | None) -> li
                 "diff": _extract_patch_diff_lines(patch, "-"),
             })
         else:
-            old_path = entry.get("old_path")
+            raw_old_path = str(entry.get("old_path") or "").strip()
+            is_rename = bool(raw_old_path and raw_old_path != file_path) or (
+                status == "renamed" and bool(raw_old_path)
+            )
+            source_path = raw_old_path if is_rename else file_path
+            move_path = file_path if is_rename else None
             changes.append({
-                "path": file_path,
+                "path": source_path,
                 "kind": {
                     "type": "update",
-                    "move_path": file_path if status == "renamed" or old_path else None,
+                    "move_path": move_path,
                 },
                 "diff": patch,
             })
@@ -674,11 +679,20 @@ def _approval_decision_to_minicode(method: str, response: Any) -> dict[str, Any]
     if method == "item/permissions/requestApproval":
         perms = response.get("permissions")
         if isinstance(perms, dict) and perms:
-            return {
+            result: dict[str, Any] = {
                 "action": "approve",
                 "permissions": perms,
                 "scope": response.get("scope", "turn"),
             }
+            if "strictAutoReview" in response:
+                strict = response.get("strictAutoReview")
+            elif "strict_auto_review" in response:
+                strict = response.get("strict_auto_review")
+            else:
+                strict = None
+            if strict is not None:
+                result["strict_auto_review"] = strict
+            return result
         return {"action": "reject"}
     decision = str(response.get("decision") or "").strip()
     if decision in {"accept", "acceptForSession"}:
@@ -717,13 +731,21 @@ def _minicode_approval_to_codex_request(
             "changes": args.get("changes") or args.get("files") or [],
         }
     if tool_name == "request_permissions":
-        return "item/permissions/requestApproval", {
+        payload: dict[str, Any] = {
             "threadId": thread_id,
             "turnId": turn_id,
             "itemId": request_id,
             "reason": args.get("reason") or "",
             "permissions": args.get("permissions") or {},
         }
+        if args.get("cwd"):
+            payload["cwd"] = str(args["cwd"])
+        if args.get("environment_id"):
+            payload["environmentId"] = str(args["environment_id"])
+        started_at_ms = args.get("started_at_ms")
+        if started_at_ms is not None and not isinstance(started_at_ms, bool):
+            payload["startedAtMs"] = int(started_at_ms)
+        return "item/permissions/requestApproval", payload
     raw_command = args.get("display_command") if args.get("display_command") is not None else args.get("command")
     if isinstance(raw_command, list):
         command_str = " ".join(str(part) for part in raw_command)
@@ -1280,7 +1302,14 @@ async def run_thread_turn(
                 return decision
             spec = approval_specs.get(request_id) or ("run_command", {})
             method, req_params = _minicode_approval_to_codex_request(thread_id, turn_id, request_id, spec[0], spec[1])
-            req_task = asyncio.create_task(session.send_request(method, req_params))
+            next_req_id = getattr(session, "next_request_id", None)
+            if callable(next_req_id):
+                rpc_request_id = str(next_req_id())
+                req_coro = session.send_request(method, req_params, request_id=rpc_request_id)
+            else:
+                rpc_request_id = request_id
+                req_coro = session.send_request(method, req_params)
+            req_task = asyncio.create_task(req_coro)
             cancel_task = asyncio.create_task(active_turn.cancel_event.wait())
             try:
                 done, _ = await asyncio.wait(
@@ -1307,16 +1336,17 @@ async def run_thread_turn(
                 if not cancel_task.done():
                     cancel_task.cancel()
                     await asyncio.gather(cancel_task, return_exceptions=True)
+                await _safe_notify("serverRequest/resolved", {"threadId": thread_id, "requestId": rpc_request_id})
             digest = spec[1].get("request_digest")
             if digest and "request_digest" not in decision:
                 decision["request_digest"] = str(digest)
-            await _safe_notify("serverRequest/resolved", {"threadId": thread_id, "turnId": turn_id, "itemId": request_id})
             if not fut.done():
                 fut.set_result(decision)
             return decision
 
         runtime = default_runtime()
         store_id = await to_thread_cancel_safe(repo.store_instance_id)
+        thread_runtime = service.thread_runtime(store_id, thread_id)
         journal = runtime.execution_journal(
             execution_journal_owner("conversation", store_id, thread_id)
         )
@@ -1327,6 +1357,7 @@ async def run_thread_turn(
             artifact_store=artifact_store,
             permission_checker=permission_checker,
             permission_context=permission_context,
+            permission_grants=thread_runtime.permission_grants,
             approval_handler=approval_handler,
             context_builder=context_builder,
             workspace_root=cwd,
@@ -1364,7 +1395,6 @@ async def run_thread_turn(
         async def _on_steer_consumed(item: TurnInput) -> None:
             await _persist_steered_user(item.content, item.attachments, item.user_message_id)
 
-        thread_runtime = service.thread_runtime(store_id, thread_id)
         goals_enabled = config.feature_flags.enabled("goals")
         if not goals_enabled:
             wall_clock = thread_runtime.goal_wall_clock
@@ -1665,8 +1695,49 @@ async def run_thread_turn(
                     "item": raw_item,
                 })
 
+        def _record_approval_spec(event_type: str, data: Mapping[str, Any], fallback_item_id: str = "") -> None:
+            req_id = str(data.get("tool_call_id") or data.get("request_id") or data.get("item_id") or data.get("id") or fallback_item_id)
+            if not req_id:
+                return
+            tname = "request_user_input" if event_type == "request_user_input" else str(data.get("tool_name") or data.get("name") or "run_command")
+            raw_args = data.get("args")
+            merged_spec = dict(raw_args) if isinstance(raw_args, dict) and raw_args else dict(data)
+            for key in (
+                "display_command",
+                "cwd",
+                "reason",
+                "request_digest",
+                "proposed_execpolicy_amendment",
+                "available_decisions",
+                "questions",
+                "changes",
+                "files",
+                "permissions",
+                "environment_id",
+                "started_at_ms",
+            ):
+                if key not in data or data[key] is None:
+                    continue
+                if key == "permissions":
+                    if isinstance(data[key], Mapping) and data[key]:
+                        merged_spec[key] = dict(data[key])
+                elif key == "started_at_ms":
+                    if not isinstance(data[key], bool):
+                        merged_spec[key] = data[key]
+                elif key in {"cwd", "environment_id"}:
+                    if data[key]:
+                        merged_spec[key] = data[key]
+                elif not merged_spec.get(key):
+                    merged_spec[key] = data[key]
+            if "command" in data and data["command"] is not None and "command" not in merged_spec:
+                merged_spec["command"] = data["command"]
+            approval_specs[req_id] = (tname, merged_spec)
+
         async def _on_runtime_emit(event_type: str, event_data: Mapping[str, Any]) -> None:
             if not isinstance(event_data, Mapping):
+                return
+            if event_type in {"approval_request", "request_user_input"}:
+                _record_approval_spec(event_type, event_data)
                 return
             if event_type == "goal.updated":
                 raw_goal = event_data.get("goal")
@@ -1701,27 +1772,7 @@ async def run_thread_turn(
                 item_id = str(data.get("item_id") or data.get("tool_call_id") or data.get("id") or f"msg_{turn_id}")
 
                 if etype in {"approval_request", "request_user_input"}:
-                    req_id = str(data.get("tool_call_id") or data.get("request_id") or item_id)
-                    tname = "request_user_input" if etype == "request_user_input" else str(data.get("tool_name") or data.get("name") or "run_command")
-                    raw_args = data.get("args")
-                    merged_spec = dict(raw_args) if isinstance(raw_args, dict) and raw_args else dict(data)
-                    for key in (
-                        "display_command",
-                        "cwd",
-                        "reason",
-                        "request_digest",
-                        "proposed_execpolicy_amendment",
-                        "available_decisions",
-                        "questions",
-                        "changes",
-                        "files",
-                        "permissions",
-                    ):
-                        if key in data and data[key] is not None and not merged_spec.get(key):
-                            merged_spec[key] = data[key]
-                    if "command" in data and data["command"] is not None and "command" not in merged_spec:
-                        merged_spec["command"] = data["command"]
-                    approval_specs[req_id] = (tname, merged_spec)
+                    _record_approval_spec(etype, data, fallback_item_id=item_id)
                 elif etype in {"agent_message.started", "item.started", "item.completed"}:
                     await _handle_runtime_item_event(etype, data)
                 elif etype == "context_compacted":

@@ -19,6 +19,8 @@ def generate_unified_diff(
     old_content: str,
     new_content: str,
     context_lines: int = 3,
+    *,
+    old_file_path: str | None = None,
 ) -> str:
     """
     生成 unified diff 格式的差异。
@@ -28,14 +30,16 @@ def generate_unified_diff(
         old_content: 修改前的内容
         new_content: 修改后的内容
         context_lines: 上下文行数
+        old_file_path: 重命名时的源文件路径（可选）
 
     Returns:
         unified diff 字符串
     """
+    from_path = old_file_path or file_path
     diff = iter_unified_diff(
         old_content,
         new_content,
-        fromfile=f"a/{file_path}",
+        fromfile=f"a/{from_path}",
         tofile=f"b/{file_path}",
         context_lines=context_lines,
     )

@@ -654,7 +654,12 @@ def _plans_diff_payload(plans: list[_ChangePlan]) -> dict[str, Any] | None:
             else "renamed" if plan.move_to_path is not None
             else "modified"
         )
-        patch = generate_unified_diff(plan.display_path, plan.old_content, plan.new_content)
+        patch = generate_unified_diff(
+            plan.display_path,
+            plan.old_content,
+            plan.new_content,
+            old_file_path=plan.raw_path if plan.move_to_path is not None else None,
+        )
         if plan.move_to_path is not None and not patch.strip():
             patch = f"--- a/{plan.raw_path}\n+++ b/{plan.display_path}\n"
         payload = build_structured_diff_payload(

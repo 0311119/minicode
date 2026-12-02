@@ -3911,6 +3911,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 updated = await to_thread_cancel_safe(self.repository.set_archived, tid, True)
                 if updated is None:
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+                self._thread_runtimes.pop((store_id, tid), None)
                 if ws_manager is not None:
                     ctx = ws_manager.execution_contexts.context_for(tid)
                     if ctx is not None and ctx.thread_runtime.store_identity == store_id:
@@ -3923,6 +3924,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
                 self._loaded_threads.discard(tid)
                 self._unsubscribe_thread(tid)
+                self._thread_runtimes.pop((store_id, tid), None)
                 if self._queued_messages.pop(tid, None) is not None:
                     self._save_persisted_queues()
                 self._elicitation_counts.pop(tid, None)

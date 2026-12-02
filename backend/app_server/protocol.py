@@ -239,18 +239,23 @@ class JsonRpcSession:
         payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
         await self._transport.write_message(json.dumps(payload, ensure_ascii=False))
 
+    def next_request_id(self) -> str:
+        """Allocate the next outbound JSON-RPC server request id."""
+        self._counter += 1
+        return f"srv_{self._counter}"
+
     async def send_request(
         self,
         method: str,
         params: dict[str, Any] | None = None,
         *,
         timeout: float | None = 300.0,
+        request_id: str | None = None,
     ) -> Any:
         """Issue a bidirectional server request (e.g. approval/user input) and await client reply."""
         if self._closed:
             raise RuntimeError("JSON-RPC session is closed")
-        self._counter += 1
-        req_id = f"srv_{self._counter}"
+        req_id = request_id if request_id is not None else self.next_request_id()
         future: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
         self._pending_outbound[req_id] = future
         payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params or {}}

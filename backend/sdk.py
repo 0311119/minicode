@@ -31,6 +31,7 @@ from backend.feature_flags import feature_enabled
 from backend.llm.base import LLMAdapter, ToolCallEvent
 from backend.permissions.checker import PermissionChecker
 from backend.permissions.context import PermissionContext, ToolExecutionContext
+from backend.permissions.grants import PermissionGrantStore
 from backend.sandbox.policy import SandboxPolicy
 from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
 from backend.tools.registry import ToolRegistry
@@ -153,6 +154,7 @@ class SDKSession:
         self.lifecycle_cleanup_tasks: set[asyncio.Task] = set()
         self._lifecycle_cleanup_waiters: set[asyncio.Task] = set()
         self._code_stores: dict[str, CodeExecutionStore] = {}
+        self._permission_grants: dict[str, PermissionGrantStore] = {}
         self._commands = BackgroundCommandManager(session_id=session_id)
         self._environment_manager = self._query_kwargs.pop("environment_manager", None)
         self._environment_manager_lease: EnvironmentManagerLease | None = None
@@ -192,6 +194,7 @@ class SDKSession:
         if self._environment_manager_lease is not None:
             await self._environment_manager_lease.aclose()
         self._code_stores.clear()
+        self._permission_grants.clear()
         self._active_query = False
         self._active_query_task = None
         self._active_query_stream = None
@@ -253,6 +256,13 @@ class SDKSession:
             code_owner = str(metadata.get("conversation_id") or session_id)
             if "code_store" not in run_kwargs:
                 run_kwargs["code_store"] = self._code_stores.setdefault(code_owner, CodeExecutionStore())
+            if "permission_grants" not in run_kwargs:
+                thread_grants = getattr(run_context.environment_thread_runtime, "permission_grants", None)
+                run_kwargs["permission_grants"] = (
+                    thread_grants
+                    if thread_grants is not None
+                    else self._permission_grants.setdefault(code_owner, PermissionGrantStore())
+                )
             stream = query(
                 message,
                 session_id=session_id,
@@ -390,6 +400,7 @@ async def query(
     artifact_store: ArtifactStore | None = None,
     permission_checker: PermissionChecker | None = None,
     permission_context: PermissionContext | None = None,
+    permission_grants: PermissionGrantStore | None = None,
     approval_handler: Callable[[str], Any] | None = None,
     tools: Iterable[BaseTool] | None = None,
     config: AppConfig | None = None,
@@ -471,6 +482,7 @@ async def query(
             artifact_store=artifact_store,
             permission_checker=permission_checker,
             permission_context=permission_context,
+            permission_grants=permission_grants,
             approval_handler=approval_handler,
             tools=tools,
             config=config,
@@ -510,6 +522,7 @@ async def _query_unclaimed(
     artifact_store: ArtifactStore | None = None,
     permission_checker: PermissionChecker | None = None,
     permission_context: PermissionContext | None = None,
+    permission_grants: PermissionGrantStore | None = None,
     approval_handler: Callable[[str], Any] | None = None,
     tools: Iterable[BaseTool] | None = None,
     config: AppConfig | None = None,
@@ -622,6 +635,12 @@ async def _query_unclaimed(
         if selected_snapshot is not None and selected_snapshot.llm is llm
         else ModelExecutionSnapshot.capture(issuing_config, llm)
     )
+    effective_permission_grants = (
+        permission_grants
+        if permission_grants is not None
+        else getattr(run_context.environment_thread_runtime, "permission_grants", None)
+        or PermissionGrantStore()
+    )
     submission = QuerySubmission(
         user_message=message,
         session=AgentSession(
@@ -636,11 +655,13 @@ async def _query_unclaimed(
             context_builder=context_builder,
             code_store=code_store or CodeExecutionStore(),
             owns_code_store=code_store is None,
+            permission_grants=effective_permission_grants,
             lifecycle_cleanup_tasks=run_context.lifecycle_cleanup_tasks,
         ),
         state=state,
         runtime=AgentLoopSessionContext(
             permission_context=permission_context,
+            permission_grants=effective_permission_grants,
             cancel_event=run_context.cancel_event,
             workspace_root=resolved_workspace_root,
             session_id=session_id,

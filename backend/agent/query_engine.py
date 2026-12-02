@@ -855,7 +855,12 @@ class QueryEngine:
             raise TypeError("QuerySubmission session was not initialized")
         sc = submission.runtime
         if sc.permission_grants is None:
-            sc.permission_grants = session.permission_grants
+            thread_grants = getattr(
+                sc.run_context.environment_thread_runtime if sc.run_context is not None else None,
+                "permission_grants",
+                None,
+            )
+            sc.permission_grants = thread_grants if thread_grants is not None else session.permission_grants
 
         # Unpack session_context — the loop kernel no longer needs to do this.
         skill_manager = sc.skill_manager
