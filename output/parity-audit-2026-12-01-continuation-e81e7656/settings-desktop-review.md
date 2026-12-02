@@ -72,3 +72,11 @@
 ## 后续整合验收补充
 
 本报告前述“本轮未重新截图”指设置子任务初次源码复核阶段。主审随后完成最终前端654文件、9550项全量测试；另由隔离真实Electron逐页采集53张截图，27个设置注册入口逐项记录，具体范围见 [page-smoke/REPORT.md](page-smoke/REPORT.md) 与 [主报告](ISSUES.md)。它们补充加载和采样状态检查，仍不等于Codex同状态逐像素验收。两处设置修复已由主审于 `ba8654fa` 提交。
+
+Wave 28 (`067c2348`) 进一步接回此前被隐藏/孤立的设置模块并修补细节：
+- `ConfigTab.tsx` 新增「实验功能」管理入口跳转到 `FeatureFlagsTab`；
+- `ImportSettingsTab.tsx` 底部新增默认折叠、按需懒加载的 `MigrationSettings`（偏好 JSON 与会话备份）；
+- `SourceEnvironmentsTab.tsx` 底部新增默认折叠、按需懒加载的 `AdvancedTab`（环境检测、Windows 沙箱、诊断导出、环境变量及 GitHub 连接）；
+- `CodeNavigationTab.tsx` 顶部新增「审查指令」分组（支持在工作区打开 `AGENTS.md` / `SECURITY.md`）；
+- `GeneralTab.tsx` / `settingsSearch.ts` 修复「打开源许可证」→「开源许可证」翻译；
+- `desktop/open-targets.js` 补齐 Linux 平台外部编辑器/文件管理器探测（`linuxTargets`）。`desktop/open-targets.test.js`（17/17）、`tsc`/`build`/`check:ui-debt` 与 7 个 Vitest 套件（208/208 passed）全通过。
