@@ -1479,6 +1479,22 @@ class AppServerService(AppServerExtendedHandlersMixin):
             "environment/info": self.handle_environment_info,
             "environment/add": self.handle_environment_add,
             "windowsSandbox/readiness": self.handle_windows_sandbox_readiness,
+            "project/list": self.handle_project_list,
+            "project/read": self.handle_project_read,
+            "project/create": self.handle_project_create,
+            "project/update": self.handle_project_update,
+            "project/delete": self.handle_project_delete,
+            "project/move": self.handle_project_move,
+            "project/import": self.handle_project_import,
+            "threadSection/list": self.handle_thread_section_list,
+            "threadSection/create": self.handle_thread_section_create,
+            "threadSection/update": self.handle_thread_section_update,
+            "threadSection/delete": self.handle_thread_section_delete,
+            "thread/section/move": self.handle_thread_section_move,
+            "thread/attachment/list": self.handle_thread_attachment_list,
+            "thread/attachment/add": self.handle_thread_attachment_add,
+            "thread/attachment/remove": self.handle_thread_attachment_remove,
+            "thread/attachmentOwner/list": self.handle_thread_attachment_owner_list,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)

@@ -959,3 +959,454 @@ class AppServerExtendedHandlersMixin:
             return {"status": "unsupported"}
         writable = os.access(self.default_workspace, os.W_OK)
         return {"status": "ready" if writable else "setupRequired"}
+
+    def _project_store(self) -> Any:
+        from backend.workspace.recent_projects import RecentProjectStore
+
+        if self._project_store_cache is None:
+            self._project_store_cache = RecentProjectStore(store_path=self._app_server_state_dir() / "projects.json")
+        return self._project_store_cache
+
+    def _project_meta_path(self) -> Path:
+        return self._app_server_state_dir() / "project_meta.json"
+
+    def _load_project_meta(self) -> dict[str, Any]:
+        import json
+
+        path = self._project_meta_path()
+        if not path.is_file():
+            return {"byId": {}, "byIdem": {}, "order": []}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"byId": {}, "byIdem": {}, "order": []}
+        if not isinstance(raw, Mapping):
+            return {"byId": {}, "byIdem": {}, "order": []}
+        return {
+            "byId": dict(raw.get("byId") or {}),
+            "byIdem": dict(raw.get("byIdem") or {}),
+            "order": list(raw.get("order") or []),
+        }
+
+    def _save_project_meta(self, meta: Mapping[str, Any]) -> None:
+        import json
+
+        path = self._project_meta_path()
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(dict(meta), ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    @staticmethod
+    def _normalize_project_roots(raw_roots: Any) -> list[str]:
+        if not isinstance(raw_roots, list) or not raw_roots:
+            raise JsonRpcError(INVALID_PARAMS, "roots must be a non-empty array")
+        resolved: list[str] = []
+        for entry in raw_roots:
+            if isinstance(entry, str):
+                raw_path = entry
+            elif isinstance(entry, Mapping):
+                raw_path = entry.get("path")
+            else:
+                raw_path = None
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise JsonRpcError(INVALID_PARAMS, "each root must contain a non-empty path")
+            resolved.append(str(Path(raw_path.strip()).expanduser().resolve()))
+        return list(dict.fromkeys(resolved))
+
+    def _ensure_project_meta_entry(
+        self, proj: Any, meta: dict[str, Any], *, pid_override: str | None = None
+    ) -> tuple[str, dict[str, Any], bool]:
+        by_id = meta["byId"]
+        for existing_id, rec in by_id.items():
+            if isinstance(rec, Mapping) and rec.get("path") == proj.path:
+                return existing_id, dict(rec), False
+        pid = pid_override or f"proj_{uuid.uuid4().hex[:12]}"
+        rec = {"id": pid, "path": proj.path, "metadata": {}}
+        by_id[pid] = rec
+        if pid not in meta["order"]:
+            meta["order"].append(pid)
+        return pid, rec, True
+
+    @staticmethod
+    def _serialize_project(pid: str, proj: Any, meta_rec: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "id": pid,
+            "name": proj.name,
+            "path": proj.path,
+            "roots": [{"path": root} for root in proj.workspace_roots],
+            "metadata": copy.deepcopy(dict(meta_rec.get("metadata") or {})),
+            "lastOpenedMs": int(float(getattr(proj, "last_opened", 0.0) or 0.0) * 1000),
+        }
+
+    def _find_project_by_id(self, project_id: str) -> tuple[str, Any, dict[str, Any], dict[str, Any]]:
+        store = self._project_store()
+        meta = self._load_project_meta()
+        projects = store.list()
+        rec = meta["byId"].get(project_id)
+        target_path = rec.get("path") if isinstance(rec, Mapping) else None
+        for proj in projects:
+            if (target_path and proj.path == target_path) or proj.path == project_id:
+                pid, ensured, changed = self._ensure_project_meta_entry(proj, meta)
+                if changed:
+                    self._save_project_meta(meta)
+                return pid, proj, ensured, meta
+        raise JsonRpcError(INVALID_PARAMS, f"Project not found: {project_id}")
+
+    async def handle_project_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """List workspace projects backed by RecentProjectStore."""
+        start = _parse_offset_cursor(params.get("cursor"))
+        limit = _parse_page_limit(params.get("limit"), default=50, maximum=200)
+        sort_dir = str(params.get("sortDirection") or "asc").strip().lower()
+        if sort_dir not in {"asc", "desc"}:
+            raise JsonRpcError(INVALID_PARAMS, "sortDirection must be asc or desc")
+        sort_key = str(params.get("sortKey") or "").strip()
+
+        def _list() -> list[dict[str, Any]]:
+            store = self._project_store()
+            meta = self._load_project_meta()
+            items: list[dict[str, Any]] = []
+            dirty = False
+            for proj in store.list():
+                pid, rec, changed = self._ensure_project_meta_entry(proj, meta)
+                dirty = dirty or changed
+                items.append(self._serialize_project(pid, proj, rec))
+            if dirty:
+                self._save_project_meta(meta)
+            order_index = {pid: idx for idx, pid in enumerate(meta["order"])}
+            if sort_key == "name":
+                items.sort(key=lambda item: item["name"].lower(), reverse=(sort_dir == "desc"))
+            elif sort_key in {"lastOpened", "updatedAt"}:
+                items.sort(key=lambda item: item["lastOpenedMs"], reverse=(sort_dir == "desc"))
+            else:
+                items.sort(key=lambda item: order_index.get(item["id"], 10**9), reverse=(sort_dir == "desc"))
+            return items
+
+        all_items = await to_thread_cancel_safe(_list)
+        page, next_cursor = _paginate_slice(all_items, start=start, limit=limit)
+        return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_project_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Read one project by projectId."""
+        pid_arg = _non_empty_str(params.get("projectId"), "projectId")
+        pid, proj, rec, _ = await to_thread_cancel_safe(self._find_project_by_id, pid_arg)
+        return {"project": self._serialize_project(pid, proj, rec)}
+
+    def _create_or_import_project_sync(
+        self, params: Mapping[str, Any], *, bind_threads: bool
+    ) -> dict[str, Any]:
+        name = _non_empty_str(params.get("name"), "name")
+        roots = self._normalize_project_roots(params.get("roots"))
+        raw_meta = params.get("metadata")
+        if raw_meta is not None and not isinstance(raw_meta, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "metadata must be an object")
+        idem = str(params.get("idempotencyKey") or "").strip()
+
+        store = self._project_store()
+        meta = self._load_project_meta()
+        if idem and idem in meta["byIdem"]:
+            existing_id = meta["byIdem"][idem]
+            rec = meta["byId"].get(existing_id)
+            if isinstance(rec, Mapping):
+                proj = store.project_for_root(str(rec.get("path") or ""))
+                if proj is not None:
+                    return self._serialize_project(existing_id, proj, rec)
+
+        try:
+            proj = store.create(name, roots)
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+        pid, rec, _ = self._ensure_project_meta_entry(proj, meta)
+        if isinstance(raw_meta, Mapping):
+            rec["metadata"] = {str(k): copy.deepcopy(v) for k, v in raw_meta.items()}
+            meta["byId"][pid] = rec
+        if idem:
+            meta["byIdem"][idem] = pid
+        self._save_project_meta(meta)
+
+        if bind_threads and isinstance(params.get("threads"), list):
+            for raw_tid in params["threads"]:
+                if isinstance(raw_tid, str) and raw_tid.strip():
+                    self.repository.set_conversation_project(raw_tid.strip(), proj.path)
+        return self._serialize_project(pid, proj, rec)
+
+    async def handle_project_create(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Create a project idempotently using RecentProjectStore."""
+        project = await to_thread_cancel_safe(self._create_or_import_project_sync, params, bind_threads=False)
+        return {"project": project}
+
+    async def handle_project_import(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Import a project and optionally assign listed threads to it."""
+        project = await to_thread_cancel_safe(self._create_or_import_project_sync, params, bind_threads=True)
+        return {"project": project}
+
+    async def handle_project_update(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Update project name, roots, or metadata."""
+        pid_arg = _non_empty_str(params.get("projectId"), "projectId")
+
+        def _update() -> dict[str, Any]:
+            pid, proj, rec, meta = self._find_project_by_id(pid_arg)
+            updates: dict[str, Any] = {}
+            if "name" in params and params["name"] is not None:
+                updates["name"] = _non_empty_str(params["name"], "name")
+            if "roots" in params and params["roots"] is not None:
+                updates["source_folders"] = self._normalize_project_roots(params["roots"])
+            updated_proj = self._project_store().update(proj.path, updates) if updates else proj
+            if "metadata" in params:
+                raw_meta = params.get("metadata")
+                if raw_meta is not None and not isinstance(raw_meta, Mapping):
+                    raise JsonRpcError(INVALID_PARAMS, "metadata must be an object")
+                rec["metadata"] = {str(k): copy.deepcopy(v) for k, v in raw_meta.items()} if raw_meta else {}
+            rec["path"] = updated_proj.path
+            meta["byId"][pid] = rec
+            self._save_project_meta(meta)
+            return self._serialize_project(pid, updated_proj, rec)
+
+        project = await to_thread_cancel_safe(_update)
+        return {"project": project}
+
+    async def handle_project_delete(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Delete a project and clear its conversation project memberships."""
+        pid_arg = _non_empty_str(params.get("projectId"), "projectId")
+
+        def _delete() -> None:
+            pid, proj, _, meta = self._find_project_by_id(pid_arg)
+            self._project_store().remove(proj.path)
+            meta["byId"].pop(pid, None)
+            meta["order"] = [item for item in meta["order"] if item != pid]
+            meta["byIdem"] = {k: v for k, v in meta["byIdem"].items() if v != pid}
+            self._save_project_meta(meta)
+            self.repository.remove_project_memberships(proj.path, tuple(proj.workspace_roots))
+
+        await to_thread_cancel_safe(_delete)
+        return {}
+
+    async def handle_project_move(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Reorder a project before beforeProjectId (or append to end when None)."""
+        pid_arg = _non_empty_str(params.get("projectId"), "projectId")
+        raw_before = params.get("beforeProjectId")
+        before_arg = str(raw_before).strip() if isinstance(raw_before, str) and raw_before.strip() else None
+
+        def _move() -> str:
+            pid, proj, _, meta = self._find_project_by_id(pid_arg)
+            before_pid = None
+            before_path = None
+            if before_arg is not None:
+                before_pid, before_proj, _, _ = self._find_project_by_id(before_arg)
+                before_path = before_proj.path
+            order = [item for item in meta["order"] if item != pid]
+            for store_proj in self._project_store().list():
+                spid, _, _ = self._ensure_project_meta_entry(store_proj, meta)
+                if spid != pid and spid not in order:
+                    order.append(spid)
+            if before_pid is not None and before_pid in order:
+                order.insert(order.index(before_pid), pid)
+            else:
+                order.append(pid)
+            meta["order"] = order
+            self._save_project_meta(meta)
+            visible_paths = [
+                str(meta["byId"][item]["path"])
+                for item in order
+                if item in meta["byId"] and isinstance(meta["byId"][item], Mapping)
+            ]
+            self.repository.reorder_sidebar_projects(proj.path, before_path, visible_paths, visible_paths)
+            return pid
+
+        pid = await to_thread_cancel_safe(_move)
+        return {"projectId": pid}
+
+    async def handle_thread_section_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """List persisted sidebar thread sections."""
+        start = _parse_offset_cursor(params.get("cursor"))
+        limit = _parse_page_limit(params.get("limit"), default=50, maximum=200)
+        sections = await to_thread_cancel_safe(self.repository.thread_sections.list)
+        page, next_cursor = _paginate_slice(list(sections), start=start, limit=limit)
+        return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_thread_section_create(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Create a new thread section via ThreadSectionStore."""
+        name = _non_empty_str(params.get("name"), "name")
+        appearance = params.get("appearance")
+        if appearance is not None and not isinstance(appearance, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "appearance must be an object")
+        try:
+            section = await to_thread_cancel_safe(
+                lambda: self.repository.thread_sections.create(
+                    name,
+                    appearance=copy.deepcopy(dict(appearance)) if isinstance(appearance, Mapping) else None,
+                )
+            )
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {"section": section}
+
+    async def handle_thread_section_update(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Update an existing thread section via ThreadSectionStore."""
+        section_id = _non_empty_str(params.get("sectionId"), "sectionId")
+        name = _non_empty_str(params.get("name"), "name")
+        updates: dict[str, Any] = {}
+        if "appearance" in params:
+            app = params.get("appearance")
+            if app is not None and not isinstance(app, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "appearance must be an object or null")
+            updates["appearance"] = copy.deepcopy(dict(app)) if isinstance(app, Mapping) else None
+        try:
+            section = await to_thread_cancel_safe(
+                lambda: self.repository.thread_sections.update(section_id, name, **updates)
+            )
+        except (ValueError, KeyError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {"section": section}
+
+    async def handle_thread_section_delete(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Delete a thread section via ThreadSectionStore."""
+        section_id = _non_empty_str(params.get("sectionId"), "sectionId")
+        try:
+            await to_thread_cancel_safe(self.repository.thread_sections.delete, section_id)
+        except (ValueError, KeyError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {"deleted": True}
+
+    async def handle_thread_section_move(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Move a thread into/between thread sections via ThreadSectionStore."""
+        tid = await self._require_existing_thread(params)
+        raw_sid = params.get("sectionId")
+        section_id = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+        raw_before = params.get("beforeThreadId")
+        before_key = (
+            f"thread:{raw_before.strip()}" if isinstance(raw_before, str) and raw_before.strip() else None
+        )
+        try:
+            await to_thread_cancel_safe(
+                lambda: self.repository.thread_sections.move_thread(tid, section_id, before_item_key=before_key)
+            )
+        except (ValueError, KeyError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {"threadId": tid, "sectionId": section_id}
+
+    async def handle_thread_attachment_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """List attachments persisted on a thread's context snapshot."""
+        tid = await self._require_existing_thread(params)
+        start = _parse_offset_cursor(params.get("cursor"))
+        limit = _parse_page_limit(params.get("limit"), default=50, maximum=200)
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        snapshot = getattr(record, "context_snapshot", None) if record is not None else None
+        raw_list = snapshot.get("app_server_attachments") if isinstance(snapshot, Mapping) else None
+        items = [copy.deepcopy(x) for x in raw_list if isinstance(x, Mapping)] if isinstance(raw_list, list) else []
+        page, next_cursor = _paginate_slice(items, start=start, limit=limit)
+        return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_thread_attachment_add(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Upsert a typed keyed attachment onto a thread."""
+        import time
+
+        tid = await self._require_existing_thread(params)
+        attachment_type = _non_empty_str(params.get("attachmentType"), "attachmentType")
+        identity_key = _non_empty_str(params.get("identityKey"), "identityKey")
+        if "payload" not in params:
+            raise JsonRpcError(INVALID_PARAMS, "payload is required")
+        payload = copy.deepcopy(params.get("payload"))
+
+        def _upsert() -> tuple[str, dict[str, Any]]:
+            rec = self.repository.get_conversation(tid)
+            snap = getattr(rec, "context_snapshot", None) if rec is not None else None
+            existing = list(snap.get("app_server_attachments") or []) if isinstance(snap, Mapping) else []
+            now_ms = int(time.time() * 1000)
+            entry = {
+                "threadId": tid,
+                "attachmentType": attachment_type,
+                "identityKey": identity_key,
+                "payload": payload,
+                "updatedAtMs": now_ms,
+            }
+            replaced = False
+            next_items: list[dict[str, Any]] = []
+            for item in existing:
+                if (
+                    isinstance(item, Mapping)
+                    and item.get("attachmentType") == attachment_type
+                    and item.get("identityKey") == identity_key
+                ):
+                    next_items.append(entry)
+                    replaced = True
+                else:
+                    next_items.append(dict(item))
+            if not replaced:
+                next_items.append(entry)
+            self.repository.patch_context_snapshot(tid, {"app_server_attachments": next_items})
+            return ("updated" if replaced else "created"), entry
+
+        outcome, attachment = await to_thread_cancel_safe(_upsert)
+        return {"outcome": outcome, "attachment": attachment}
+
+    async def handle_thread_attachment_remove(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Remove a typed keyed attachment from a thread."""
+        tid = await self._require_existing_thread(params)
+        attachment_type = _non_empty_str(params.get("attachmentType"), "attachmentType")
+        identity_key = _non_empty_str(params.get("identityKey"), "identityKey")
+
+        def _remove() -> None:
+            rec = self.repository.get_conversation(tid)
+            snap = getattr(rec, "context_snapshot", None) if rec is not None else None
+            existing = list(snap.get("app_server_attachments") or []) if isinstance(snap, Mapping) else []
+            kept = [
+                dict(item)
+                for item in existing
+                if not (
+                    isinstance(item, Mapping)
+                    and item.get("attachmentType") == attachment_type
+                    and item.get("identityKey") == identity_key
+                )
+            ]
+            if len(kept) != len(existing):
+                self.repository.patch_context_snapshot(tid, {"app_server_attachments": kept})
+
+        await to_thread_cancel_safe(_remove)
+        return {}
+
+    async def handle_thread_attachment_owner_list(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """List threads owning a matching (attachmentType, identityKey) attachment."""
+        attachment_type = _non_empty_str(params.get("attachmentType"), "attachmentType")
+        identity_key = _non_empty_str(params.get("identityKey"), "identityKey")
+        archived_filter = params.get("archived")
+        if archived_filter is not None and not isinstance(archived_filter, bool):
+            raise JsonRpcError(INVALID_PARAMS, "archived must be a boolean")
+        start = _parse_offset_cursor(params.get("cursor"))
+        limit = _parse_page_limit(params.get("limit"), default=50, maximum=200)
+
+        def _scan() -> list[dict[str, Any]]:
+            owners: list[dict[str, Any]] = []
+            for summary in self.repository.list_conversations():
+                if archived_filter is not None and bool(getattr(summary, "archived", False)) is not archived_filter:
+                    continue
+                rec = self.repository.get_conversation(summary.id)
+                snap = getattr(rec, "context_snapshot", None) if rec is not None else None
+                raw_list = snap.get("app_server_attachments") if isinstance(snap, Mapping) else None
+                if not isinstance(raw_list, list):
+                    continue
+                match = next(
+                    (
+                        copy.deepcopy(dict(item))
+                        for item in raw_list
+                        if isinstance(item, Mapping)
+                        and item.get("attachmentType") == attachment_type
+                        and item.get("identityKey") == identity_key
+                    ),
+                    None,
+                )
+                if match is not None:
+                    owners.append(
+                        {
+                            "threadId": str(summary.id),
+                            "archived": bool(getattr(summary, "archived", False)),
+                            "attachment": match,
+                        }
+                    )
+            return owners
+
+        all_owners = await to_thread_cancel_safe(_scan)
+        page, next_cursor = _paginate_slice(all_owners, start=start, limit=limit)
+        return {"data": page, "nextCursor": next_cursor}
