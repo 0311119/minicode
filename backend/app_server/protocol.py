@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 from dataclasses import dataclass
 import inspect
 import json
@@ -11,6 +12,10 @@ import threading
 from typing import Any, Awaitable, BinaryIO, Callable, Protocol
 
 logger = logging.getLogger(__name__)
+_AFTER_RESPONSE_HOOKS: ContextVar[list[Callable[[], Awaitable[None] | None]] | None] = ContextVar(
+    "_after_response_hooks",
+    default=None,
+)
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -212,6 +217,22 @@ class JsonRpcSession:
         if self._gate.initialize_started:
             self._gate.initialized_complete = True
 
+    def after_response(self, callback: Callable[[], Awaitable[None] | None]) -> None:
+        """Schedule a callback to run immediately after the active RPC response is sent."""
+        hooks = _AFTER_RESPONSE_HOOKS.get()
+        if hooks is not None:
+            hooks.append(callback)
+        else:
+            task = asyncio.create_task(self._run_after_callback(callback))
+            self._inbound_tasks.add(task)
+            task.add_done_callback(self._inbound_tasks.discard)
+
+    @staticmethod
+    async def _run_after_callback(callback: Callable[[], Awaitable[None] | None]) -> None:
+        res = callback()
+        if inspect.isawaitable(res):
+            await res
+
     async def notify(self, method: str, params: dict[str, Any] | None = None) -> None:
         if self._closed:
             return
@@ -317,6 +338,8 @@ class JsonRpcSession:
             )
             return
 
+        hooks: list[Callable[[], Awaitable[None] | None]] = []
+        token = _AFTER_RESPONSE_HOOKS.set(hooks)
         try:
             outcome = handler(params, self)
             if inspect.isawaitable(outcome):
@@ -324,6 +347,11 @@ class JsonRpcSession:
             if method == "initialize":
                 self.mark_initialize_completed()
             await self._send_response(req_id, result=outcome)
+            for callback in hooks:
+                try:
+                    await self._run_after_callback(callback)
+                except Exception:
+                    logger.exception("Error in after-response hook for %s", method)
         except JsonRpcError as exc:
             await self._send_response(req_id, error=exc)
         except ValueError as exc:
@@ -331,6 +359,8 @@ class JsonRpcSession:
         except Exception as exc:
             logger.exception("Unhandled error executing app-server method %s", method)
             await self._send_response(req_id, error=JsonRpcError(INTERNAL_ERROR, str(exc)))
+        finally:
+            _AFTER_RESPONSE_HOOKS.reset(token)
 
     async def _dispatch_notification(self, message: dict[str, Any]) -> None:
         method = str(message.get("method") or "")

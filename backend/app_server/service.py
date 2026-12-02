@@ -79,6 +79,7 @@ from .turn_bridge import (
     build_restored_context_builder,
     build_v2_tool_item,
     resolve_model_override_params,
+    resolve_thread_instruction_overrides,
     resolve_thread_policy,
     run_thread_turn,
 )
@@ -1865,6 +1866,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         try:
             mode, approval_policy, sandbox_mode = resolve_thread_policy(params)
             model_selection = resolve_model_override_params(params)
+            instruction_overrides = resolve_thread_instruction_overrides(params)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         record = await to_thread_cancel_safe(
@@ -1878,6 +1880,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 "app_server_policy": {
                     "approval_policy": approval_policy,
                     "sandbox_mode": sandbox_mode,
+                    **instruction_overrides,
                 }
             },
         )
@@ -1898,12 +1901,21 @@ class AppServerService(AppServerExtendedHandlersMixin):
         try:
             model_updates = resolve_model_override_params(params)
             mode, approval_policy, sandbox_mode = resolve_thread_policy(params, existing_record=record)
+            instruction_overrides = resolve_thread_instruction_overrides(params, existing_record=record)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         raw_cwd = str(params.get("cwd") or "").strip()
         has_policy_change = any(
             key in params and params[key] is not None and params[key] != ""
-            for key in ("approvalPolicy", "sandbox", "sandboxPolicy", "permissionMode")
+            for key in (
+                "approvalPolicy",
+                "sandbox",
+                "sandboxPolicy",
+                "permissionMode",
+                "baseInstructions",
+                "developerInstructions",
+                "personality",
+            )
         )
         merged_selection = (
             {**(dict(record.model_selection or {})), **model_updates}
@@ -1919,6 +1931,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 app_server_policy={
                     "approval_policy": approval_policy,
                     "sandbox_mode": sandbox_mode,
+                    **instruction_overrides,
                 },
                 model_selection=merged_selection,
             )
@@ -1947,6 +1960,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         try:
             model_updates = resolve_model_override_params(params)
             mode, approval_policy, sandbox_mode = resolve_thread_policy(params, existing_record=source)
+            instruction_overrides = resolve_thread_instruction_overrides(params, existing_record=source)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
 
@@ -2014,6 +2028,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             app_server_policy_override={
                 "approval_policy": approval_policy,
                 "sandbox_mode": sandbox_mode,
+                **instruction_overrides,
             },
             model_selection_override=merged_selection,
         )

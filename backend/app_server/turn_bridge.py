@@ -88,6 +88,38 @@ def normalize_approval_policy(raw: Any) -> str | dict[str, Any]:
     return ApprovalPolicy.parse(raw, label="approvalPolicy").to_wire()
 
 
+def resolve_thread_instruction_overrides(
+    params: dict[str, Any] | None = None,
+    *,
+    existing_record: Any | None = None,
+) -> dict[str, str]:
+    """Preserve or update stored baseInstructions, developerInstructions, and personality."""
+    data = params or {}
+    snapshot = getattr(existing_record, "context_snapshot", None) if existing_record is not None else None
+    stored = snapshot.get("app_server_policy") if isinstance(snapshot, dict) else None
+    stored = stored if isinstance(stored, dict) else {}
+
+    resolved: dict[str, str] = {}
+    for wire_key, stored_key in (
+        ("baseInstructions", "base_instructions"),
+        ("developerInstructions", "developer_instructions"),
+        ("personality", "personality"),
+    ):
+        if wire_key in data and data[wire_key] is not None:
+            raw_val = data[wire_key]
+            if not isinstance(raw_val, str):
+                raise ValueError(f"{wire_key} must be a string")
+            if wire_key == "personality":
+                cleaned = raw_val.strip()
+                if cleaned:
+                    resolved[stored_key] = cleaned
+            else:
+                resolved[stored_key] = raw_val
+        elif isinstance(stored.get(stored_key), str):
+            resolved[stored_key] = stored[stored_key]
+    return resolved
+
+
 def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[str, str]:
     """Validate and resolve camelCase/legacy model, provider, and effort overrides."""
     from backend.config import SettingsError, get_provider_profile_settings
@@ -235,9 +267,6 @@ def _extract_image_view_path(
 ) -> str:
     """Resolve the displayed image path from view_image result metadata or args."""
     if isinstance(data, dict):
-        display_summary = str(data.get("display_summary") or data.get("displaySummary") or "").strip()
-        if display_summary:
-            return display_summary
         output_files = data.get("output_files") or data.get("outputFiles")
         if isinstance(output_files, list):
             for entry in output_files:
@@ -255,6 +284,10 @@ def _extract_image_view_path(
     stripped = str(output_text or "").strip()
     if stripped.startswith("Loaded image: "):
         return stripped[len("Loaded image: "):].strip()
+    if isinstance(data, dict):
+        display_summary = str(data.get("display_summary") or data.get("displaySummary") or "").strip()
+        if display_summary and display_summary.lower() not in {"view image", "view_image"}:
+            return display_summary
     return ""
 
 
@@ -392,11 +425,24 @@ def build_restored_context_builder(
         raw_effective = layer_stack.effective_config()
         if isinstance(raw_effective, dict):
             effective_cfg = raw_effective
-    raw_personality = effective_cfg.get("personality")
+    raw_snapshot = getattr(record, "context_snapshot", None)
+    stored_policy = raw_snapshot.get("app_server_policy") if isinstance(raw_snapshot, dict) else None
+    stored_policy = stored_policy if isinstance(stored_policy, dict) else {}
+    raw_personality = stored_policy.get("personality") if isinstance(stored_policy.get("personality"), str) else effective_cfg.get("personality")
     personality = (
         str(raw_personality).strip()
         if isinstance(raw_personality, str) and raw_personality.strip()
         else None
+    )
+    base_instructions = (
+        stored_policy["base_instructions"]
+        if isinstance(stored_policy.get("base_instructions"), str)
+        else None
+    )
+    developer_instructions = (
+        stored_policy["developer_instructions"]
+        if isinstance(stored_policy.get("developer_instructions"), str)
+        else config.developer_instructions
     )
 
     builder = ContextBuilder(
@@ -405,10 +451,10 @@ def build_restored_context_builder(
         llm=llm,
         conversation_id=str(getattr(record, "id", "") or ""),
         workspace_root=workspace_root,
-        developer_instructions=config.developer_instructions,
+        developer_instructions=developer_instructions,
         personality=personality,
+        base_instructions=base_instructions,
     )
-    raw_snapshot = getattr(record, "context_snapshot", None)
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
     existing_history = snapshot.get("history")
     if isinstance(existing_history, list) and existing_history:
@@ -952,9 +998,10 @@ async def run_thread_turn(
                     exit_code = data.get("exit_code", data.get("exitCode"))
                     is_image_view = map_tool_name_to_v2_item_type(tname) == "imageView"
                     if is_image_view:
-                        resolved_path = _extract_image_view_path(targs, data, output_text)
-                        if resolved_path:
-                            targs["path"] = resolved_path
+                        if not is_error:
+                            resolved_path = _extract_image_view_path(targs, data, output_text)
+                            if resolved_path:
+                                targs["path"] = resolved_path
                         started_item = build_v2_tool_item(
                             call_id,
                             tname,

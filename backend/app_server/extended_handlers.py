@@ -807,8 +807,151 @@ class AppServerExtendedHandlersMixin:
                 bucket["skippedCount"] += 1
         return list(buckets.values())
 
+    @staticmethod
+    def _resolve_import_provider_ids(raw_migration_source: Any) -> list[str] | None:
+        raw = str(raw_migration_source or "").strip().lower()
+        mapping = {
+            "claude": "claude",
+            "claude-code": "claude",
+            "claude_code": "claude",
+            "cursor": "cursor",
+        }
+        mapped = mapping.get(raw)
+        return [mapped] if mapped else None
+
+    @staticmethod
+    def _codex_import_item_type(raw_type: Any) -> str:
+        raw = str(raw_type or "").strip()
+        upper = raw.upper()
+        known_enums = {
+            "AGENTS_MD",
+            "CONFIG",
+            "SKILLS",
+            "PLUGINS",
+            "MCP_SERVER_CONFIG",
+            "SUBAGENTS",
+            "HOOKS",
+            "COMMANDS",
+            "MEMORY",
+            "SESSIONS",
+        }
+        if upper in known_enums:
+            return upper
+        to_codex = {
+            "instructions": "AGENTS_MD",
+            "settings": "CONFIG",
+            "skills": "SKILLS",
+            "plugins": "PLUGINS",
+            "mcp": "MCP_SERVER_CONFIG",
+            "agents": "SUBAGENTS",
+            "hooks": "HOOKS",
+            "commands": "COMMANDS",
+            "memory": "MEMORY",
+            "sessions": "SESSIONS",
+        }
+        return to_codex.get(raw.lower(), "CONFIG")
+
+    @staticmethod
+    def _normalize_import_result_rows(results: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        normalized: list[dict[str, Any]] = []
+        for row in results:
+            if not isinstance(row, Mapping):
+                continue
+            item = copy.deepcopy(dict(row))
+            code = str(item.get("code") or "").strip().lower()
+            error_type = str(item.get("error_type") or item.get("errorType") or "").strip().lower()
+            message = str(item.get("message") or item.get("reason") or "").strip()
+            if code == "already_present" or error_type == "already_present" or "destination already exists" in message.lower():
+                item["status"] = "skipped"
+                if message and not item.get("reason"):
+                    item["reason"] = message
+            normalized.append(item)
+        return normalized
+
+    @classmethod
+    def _build_import_notification_type_results(
+        cls,
+        results: list[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        grouped: dict[str, dict[str, Any]] = {}
+        order_index = {
+            "CONFIG": 0,
+            "SKILLS": 1,
+            "AGENTS_MD": 2,
+            "PLUGINS": 3,
+            "MCP_SERVER_CONFIG": 4,
+            "SUBAGENTS": 5,
+            "HOOKS": 6,
+            "COMMANDS": 7,
+            "SESSIONS": 8,
+            "MEMORY": 9,
+        }
+        for row in results:
+            if not isinstance(row, Mapping):
+                continue
+            item_type = cls._codex_import_item_type(row.get("item_type") or row.get("itemType"))
+            bucket = grouped.setdefault(
+                item_type,
+                {"itemType": item_type, "successes": [], "failures": []},
+            )
+            cwd_val = str(row.get("workspace_root") or row.get("cwd") or "").strip() or None
+            source_val = str(row.get("source_path") or row.get("source") or "").strip() or None
+            target_val = str(row.get("target_path") or row.get("target") or "").strip() or None
+            status = str(row.get("status") or "").strip().lower()
+            if status == "success":
+                bucket["successes"].append(
+                    {
+                        "itemType": item_type,
+                        "cwd": cwd_val,
+                        "source": source_val,
+                        "target": target_val,
+                        "title": row.get("title") if item_type == "SESSIONS" else None,
+                    }
+                )
+            else:
+                bucket["failures"].append(
+                    {
+                        "itemType": item_type,
+                        "errorType": row.get("error_type") or row.get("errorType") or row.get("code") or "skipped",
+                        "subErrorType": row.get("sub_error_type") or row.get("subErrorType") or None,
+                        "failureStage": str(row.get("failure_stage") or row.get("failureStage") or "import"),
+                        "message": str(row.get("message") or row.get("reason") or "Import item skipped"),
+                        "cwd": cwd_val,
+                        "source": source_val,
+                    }
+                )
+        return sorted(grouped.values(), key=lambda entry: order_index.get(entry["itemType"], 99))
+
+    @classmethod
+    def _schedule_import_notifications(
+        cls,
+        session: JsonRpcSession,
+        *,
+        import_id: str,
+        results: list[Mapping[str, Any]],
+    ) -> None:
+        type_results = cls._build_import_notification_type_results(results)
+        if not type_results:
+            return
+
+        async def _emit() -> None:
+            for item_result in type_results:
+                await session.notify(
+                    "externalAgentConfig/import/progress",
+                    {"importId": import_id, "itemTypeResults": [item_result]},
+                )
+            await session.notify(
+                "externalAgentConfig/import/completed",
+                {"importId": import_id, "itemTypeResults": type_results},
+            )
+
+        if hasattr(session, "after_response"):
+            session.after_response(_emit)
+        else:
+            asyncio.create_task(_emit())
+
     async def handle_external_agent_config_import(
-        self, params: dict[str, Any], _session: JsonRpcSession
+        self, params: dict[str, Any], session: JsonRpcSession
     ) -> dict[str, Any]:
         """Execute real external agent config migration and record observed outcome counts."""
         import time
@@ -828,19 +971,22 @@ class AppServerExtendedHandlersMixin:
             except ValueError as exc:
                 raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
             history = res.get("history") if isinstance(res, Mapping) else None
-            results = list(res.get("results") or []) if isinstance(res, Mapping) else []
+            results = self._normalize_import_result_rows(
+                list(res.get("results") or []) if isinstance(res, Mapping) else []
+            )
             import_id = str(
                 (history.get("id") if isinstance(history, Mapping) else None) or f"imp_{uuid.uuid4().hex[:12]}"
             )
             self._append_external_import_history(
                 {
                     "importId": import_id,
-                    "providerId": str(params.get("providerId") or params.get("source") or "external"),
+                    "providerId": str(params.get("providerId") or "external"),
                     "itemTypeResults": self._summarize_import_results(results),
                     "results": copy.deepcopy(results),
                     "recordedAtMs": int(time.time() * 1000),
                 }
             )
+            self._schedule_import_notifications(session, import_id=import_id, results=results)
             return {"importId": import_id}
 
         if not isinstance(migration_items, list) or not migration_items:
@@ -870,9 +1016,8 @@ class AppServerExtendedHandlersMixin:
                 include_home = True
             requested_specs.append((norm_cwd, mapped_type, raw_label or mapped_type))
 
-        source = str(params.get("source") or params.get("migrationSource") or "").strip()
-        provider_id = str(params.get("providerId") or source or "external").strip() or "external"
-        provider_ids = [source] if source else None
+        provider_id = str(params.get("providerId") or "external").strip() or "external"
+        provider_ids = self._resolve_import_provider_ids(params.get("migrationSource"))
 
         detected = await to_thread_cancel_safe(
             lambda: svc.detect(
@@ -884,7 +1029,7 @@ class AppServerExtendedHandlersMixin:
         matched_ids: list[str] = []
         seen_ids: set[str] = set()
         for candidate in detected.get("items") or []:
-            if not isinstance(candidate, Mapping) or not candidate.get("supported", False):
+            if not isinstance(candidate, Mapping):
                 continue
             cand_type = str(candidate.get("item_type") or "")
             cand_cwd_raw = str(candidate.get("workspace_root") or "").strip()
@@ -908,7 +1053,9 @@ class AppServerExtendedHandlersMixin:
                 )
             except ValueError as exc:
                 raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
-            results = list(res.get("results") or []) if isinstance(res, Mapping) else []
+            results = self._normalize_import_result_rows(
+                list(res.get("results") or []) if isinstance(res, Mapping) else []
+            )
             history = res.get("history") if isinstance(res, Mapping) else None
             if isinstance(history, Mapping) and history.get("id"):
                 import_id = str(history["id"])
@@ -929,6 +1076,7 @@ class AppServerExtendedHandlersMixin:
                 "recordedAtMs": int(time.time() * 1000),
             },
         )
+        self._schedule_import_notifications(session, import_id=import_id, results=results)
         return {"importId": import_id}
 
     async def handle_external_agent_config_import_read_histories(

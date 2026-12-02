@@ -713,6 +713,7 @@ class PromptBuilderV2:
         model_instructions: str = "",
         model_slug: str = "",
         personality: str | None = None,
+        base_instructions: str | None = None,
         captured_model_messages: Any = None,
         has_captured_model: bool = False,
         include_host_context: bool = True,
@@ -729,6 +730,7 @@ class PromptBuilderV2:
                 model_instructions=model_instructions,
                 model_slug=model_slug,
                 personality=personality,
+                base_instructions=base_instructions,
                 captured_model_messages=captured_model_messages,
                 has_captured_model=has_captured_model,
                 include_host_context=include_host_context,
@@ -748,6 +750,7 @@ class PromptBuilderV2:
         model_instructions: str = "",
         model_slug: str = "",
         personality: str | None = None,
+        base_instructions: str | None = None,
         captured_model_messages: Any = None,
         has_captured_model: bool = False,
         include_host_context: bool = True,
@@ -769,12 +772,20 @@ class PromptBuilderV2:
             "explore",
             "plan",
         }
-        stable_cache_key = f"codex:{model_slug}:{personality}:{has_captured_model}:{_json_fingerprint(captured_model_messages)}"
+        if base_instructions is not None:
+            stable_cache_key = f"base:{base_instructions}"
+            stable_renderer = lambda text=base_instructions: text
+        else:
+            stable_cache_key = f"codex:{model_slug}:{personality}:{has_captured_model}:{_json_fingerprint(captured_model_messages)}"
+            stable_renderer = lambda: (
+                codex_model_instructions(model_slug, personality, model_messages=captured_model_messages)
+                if has_captured_model
+                else build_stable_prompt(model_slug=model_slug, personality=personality)
+            )
         sections: list[PromptSection] = [
             system_prompt_section(
                 "stable_system",
-                lambda: (codex_model_instructions(model_slug, personality, model_messages=captured_model_messages)
-                    if has_captured_model else build_stable_prompt(model_slug=model_slug, personality=personality)),
+                stable_renderer,
                 layer="stable",
                 cache_key=stable_cache_key,
             ),

@@ -42,11 +42,13 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     numberDescription: `Use ${primary}1–9 to switch ${preferences?.primaryNumberShortcutTarget === "sidebar" ? "chats" : "tabs"} and ${secondary}1–9 to switch ${preferences?.primaryNumberShortcutTarget === "sidebar" ? "tabs" : "chats"}`,
     external: "Open web link in default browser", externalDescription: "Hold the assigned keys while clicking a web link to open it in your default system browser",
     unassigned: "Unassigned", conflicts: "Some number shortcuts are already assigned to other actions",
+    saveError: "Could not save shortcut preference",
   } : {
     number: "数字快捷键", tabs: `${primary}1–9 切换标签页`, chats: `${primary}1–9 选择聊天`,
     numberDescription: `使用 ${primary}1–9 切换${preferences?.primaryNumberShortcutTarget === "sidebar" ? "聊天" : "标签页"}，使用 ${secondary}1–9 切换${preferences?.primaryNumberShortcutTarget === "sidebar" ? "标签页" : "聊天"}`,
     external: "在默认浏览器中打开网页链接", externalDescription: "按住指定按键并点击网页链接，即可在系统默认浏览器中打开。",
     unassigned: "未分配", conflicts: "部分数字快捷键已分配给其他操作",
+    saveError: "保存快捷键设置失败，请重试。",
   };
   const externalLabels: Record<ExternalBrowserLinkShortcut, string> = {
     unassigned: copy.unassigned, primary: mac ? "⌘+Click" : "Ctrl+Click", alt: mac ? "⌥+Click" : "Alt+Click",
@@ -61,10 +63,8 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     setSavingPreferences(true);
     try {
       await update(patch, { silent: false, rethrow: true });
-    } catch (error) {
-      const message = error instanceof Error && error.message.trim()
-        ? error.message.trim()
-        : tr("保存快捷键设置失败，请重试。");
+    } catch {
+      const message = copy.saveError;
       if (kind === "number") setNumberPrefError(message);
       else setExternalPrefError(message);
     } finally {

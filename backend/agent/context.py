@@ -787,6 +787,7 @@ class ContextBuilder:
         developer_instructions: str | None = None,
         include_skill_instructions: bool = True,
         personality: str | None = None,
+        base_instructions: str | None = None,
         skill_config: dict[str, Any] | None = None,
         skill_config_stack: Any | None = None,
         role_features: dict[str, bool] | None = None,
@@ -811,6 +812,7 @@ class ContextBuilder:
         self._developer_instructions = developer_instructions
         self._include_skill_instructions = include_skill_instructions
         self._role_personality = personality
+        self._base_instructions = base_instructions
         self._skill_role_config = skill_config or {}
         self._skill_config_stack = skill_config_stack
         self._skill_role_features = role_features or {}
@@ -2503,6 +2505,7 @@ class ContextBuilder:
             persistent_context=self._build_persistent_context(),
             model_slug=self._llm.model_id() if isinstance(self._llm, LLMAdapter) else "",
             personality=self._role_personality,
+            base_instructions=self._base_instructions,
             captured_model_messages=model_messages,
             has_captured_model=has_model,
             include_host_context=environment_snapshot is None,
