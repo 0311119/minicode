@@ -230,7 +230,7 @@ describe("overlay transaction chains", () => {
     await act(async () => confirmed.resolve(approved));
     if (approved) {
       expect((screen.getByRole("button", { name: "恢复 归档" }) as HTMLButtonElement).disabled).toBe(true);
-      expect(mocks.deleteConversation).toHaveBeenCalledWith({ type: "conversation.delete", conversation_id: "old", cleanup_worktree: true });
+      expect(mocks.deleteConversation).toHaveBeenCalledWith({ type: "conversation.delete", conversation_id: "old", cleanup_worktree: true, require_archived: true });
       await act(async () => removed.resolve(false));
       expect(mocks.toast).not.toHaveBeenCalled();
     } else expect(mocks.deleteConversation).not.toHaveBeenCalled();

@@ -69,6 +69,7 @@ class ConversationDeleteRequest:
     force_cleanup: bool
     client_resource_cleanup: bool = False
     storage_review: dict[str, Any] | None = None
+    require_archived: bool = False
 
 
 @dataclass(frozen=True)
@@ -217,6 +218,7 @@ def parse_conversation_delete_request(data: dict[str, Any]) -> ConversationDelet
         force_cleanup=parse_request_flag(data, "force"),
         client_resource_cleanup=parse_request_flag(data, "client_resource_cleanup"),
         storage_review=deepcopy(storage_review),
+        require_archived=parse_request_flag(data, "require_archived"),
     )
 
 

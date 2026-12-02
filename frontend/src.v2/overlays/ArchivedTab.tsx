@@ -156,11 +156,22 @@ export const ArchivedTab = ({ toolbarHost, active = true }: { toolbarHost?: HTML
         confirmLabel: t("删除"), danger: true,
       });
       if (!confirmed || isStale()) return;
+      const latestConversations = new Map(useAppStore.getState().conversations.map(item => [item.id, item]));
+      items = items.filter((item) => {
+        const current = latestConversations.get(item.id);
+        return current ? current.archived : true;
+      });
+      if (items.length === 0) return;
       confirmedIds = items.map(item => item.id);
       setDeletingIds(current => ({ ...current, ...Object.fromEntries(confirmedIds.map(id => [id, true])) }));
       for (const conversation of items) {
         if (isStale()) return;
-        const deleted = await sendConversationDeleteCommand({ type: "conversation.delete", conversation_id: conversation.id, cleanup_worktree: Boolean(conversation.gitIsolated) });
+        const deleted = await sendConversationDeleteCommand({
+          type: "conversation.delete",
+          conversation_id: conversation.id,
+          cleanup_worktree: Boolean(conversation.gitIsolated),
+          require_archived: true,
+        });
         if (deleted) bodySearch.removeConversationIds([conversation.id]);
         if (!deleted || isStale()) return;
       }

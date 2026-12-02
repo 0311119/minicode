@@ -75,7 +75,13 @@ import { EditorBreadcrumbs, type BreadcrumbSymbol } from "./EditorBreadcrumbs";
 import { FileTree } from "../shell/FileTree";
 import { defineMiniCodeMonacoTheme, miniCodeMonacoThemeName } from "./monacoTheme";
 import { configureMiniCodeMonacoWorkers, editorModelUri, loadMiniCodeLanguageServices, registerMiniCodeEditorOpener } from "./monacoLanguageServices";
-import { renameMonacoModel } from "./monacoModelRename";
+import {
+  captureMonacoUndoService,
+  rebindMonacoModelUndoStack,
+  renameDisposedMonacoModelHistory,
+  renameMonacoModel,
+  type MonacoUndoService,
+} from "./monacoModelRename";
 import { useWorkspaceModelIndex } from "./useWorkspaceModelIndex";
 import { isDependencyIndexPath } from "./workspaceModelIndex";
 import { registerWorkspaceEditorSurface, retainsWorkspaceBufferEditModel } from "./applyWorkspaceBufferEdits";
@@ -727,6 +733,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   }, []);
   const monacoRef = useRef<typeof import("monaco-editor") | null>(null);
   const monacoOpenerRef = useRef<{ dispose: () => void } | null>(null);
+  const monacoUndoServiceRef = useRef<MonacoUndoService | null>(null);
   const monacoModelPaths = useRef(new Map<string, string>());
   const pendingModelRename = useRef<{
     original: import("monaco-editor").editor.ITextModel;
@@ -1019,11 +1026,19 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       if (monaco && previousPath && previousPath !== nextPath) {
         const original = monaco.editor.getModel(monaco.Uri.parse(previousPath));
         if (original) {
+          monacoUndoServiceRef.current = captureMonacoUndoService(original) ?? monacoUndoServiceRef.current;
           const active = editorRef.current?.getModel() === original;
           const viewState = active ? editorRef.current?.saveViewState?.() : null;
           const renamed = renameMonacoModel(monaco, original, monaco.Uri.parse(nextPath));
           if (active) pendingModelRename.current = { original, renamed, viewState };
           else original.dispose();
+        } else {
+          renameDisposedMonacoModelHistory(
+            monaco,
+            monaco.Uri.parse(previousPath),
+            monaco.Uri.parse(nextPath),
+            monacoUndoServiceRef.current,
+          );
         }
       }
       monacoModelPaths.current.set(key, nextPath);
@@ -2143,10 +2158,19 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       persistReadingPosition();
     });
     mountedEditor.onDidScrollChange?.(persistReadingPosition);
+    const initialModel = mountedEditor.getModel();
+    monacoUndoServiceRef.current = captureMonacoUndoService(initialModel ?? mountedEditor) ?? monacoUndoServiceRef.current;
+    if (initialModel && "uri" in initialModel && initialModel.uri) {
+      rebindMonacoModelUndoStack(initialModel as unknown as import("monaco-editor").editor.ITextModel, monacoUndoServiceRef.current);
+    }
     mountedEditor.onDidChangeModel(() => {
       activePredictionModelDispose?.dispose();
       cancelInlinePrediction({ getModel: () => activePredictionModel });
       activePredictionModel = mountedEditor.getModel() as typeof activePredictionModel;
+      monacoUndoServiceRef.current = captureMonacoUndoService(activePredictionModel ?? mountedEditor) ?? monacoUndoServiceRef.current;
+      if (activePredictionModel && "uri" in activePredictionModel && (activePredictionModel as { uri?: unknown }).uri) {
+        rebindMonacoModelUndoStack(activePredictionModel as unknown as import("monaco-editor").editor.ITextModel, monacoUndoServiceRef.current);
+      }
       activePredictionModelDispose = activePredictionModel?.onWillDispose?.(() => {
         cancelInlinePrediction({ getModel: () => activePredictionModel });
       });
@@ -2915,6 +2939,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                 }}
                 onMount={(editor) => {
                   editor.getContribution("editor.contrib.inlineCompletionsController");
+                  monacoUndoServiceRef.current = captureMonacoUndoService(editor) ?? monacoUndoServiceRef.current;
                   mountTextSurface(editor as MonacoEditorInstance);
                   const tabAcceptance = registerInlinePredictionTabAcceptance(monacoRef.current!, editor, tr("接受代码预测"));
                   setPredictionReady(true);

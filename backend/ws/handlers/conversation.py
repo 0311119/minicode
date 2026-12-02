@@ -1930,6 +1930,19 @@ async def _handle_conversation_delete_owned(session: "WebSocketSession", request
         )
         return True
 
+    if request.require_archived and not bool(getattr(target, "archived", False)):
+        await session.emit_command_result(
+            "conversation.delete",
+            "Chat was restored from archive; it was kept.",
+            level="warning",
+            data={
+                "conversation_id": request.conversation_id,
+                "deleted": False,
+                "reason": "conversation_not_archived",
+            },
+        )
+        return True
+
     if request.storage_review is not None:
         from backend.services.storage_settings_service import storage_review_changed
         if await to_thread_cancel_safe(storage_review_changed, session.conversation_repo, request.conversation_id, request.storage_review):
