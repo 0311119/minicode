@@ -88,10 +88,36 @@ def _slug(value: str) -> str:
     return slug or "mcp-provider"
 
 
+def _find_catalog_skill(catalog: dict[str, Any], skill_name: str) -> dict[str, Any] | None:
+    normalized = _safe_skill_name(skill_name)
+    for skill in catalog.get("skills", []):
+        if not isinstance(skill, dict):
+            continue
+        if skill.get("name") == normalized or skill.get("id") == normalized:
+            return skill
+    return None
+
+
+def _curated_dir_for_catalog_skill(entry: dict[str, Any]) -> str:
+    raw_path = str(entry.get("path") or "").strip()
+    if raw_path:
+        return _safe_skill_name(Path(raw_path).name)
+    return _safe_skill_name(str(entry.get("id") or entry.get("name") or ""))
+
+
 def bundled_skills_marketplace(installed_names: set[str] | None = None) -> dict[str, Any]:
     catalog = json.loads(PUBLIC_SKILLS_CATALOG.read_text(encoding="utf-8"))
     installed = installed_names or set()
-    skills = [{**skill, "installed": skill["name"] in installed} for skill in catalog["skills"]]
+    skills = [
+        {
+            **skill,
+            "installed": (
+                skill["name"] in installed
+                or (isinstance(skill.get("id"), str) and skill["id"] in installed)
+            ),
+        }
+        for skill in catalog["skills"]
+    ]
     return {"skills": skills, "source_status": {"openai_skills": {
         "source": "bundled", "ok": True, "count": len(skills), "revision": catalog["revision"],
     }}, "generated_at": _utc_now_iso()}
@@ -102,9 +128,11 @@ def bundled_skill_detail(skill_name: str) -> dict[str, str]:
 
     name = _safe_skill_name(skill_name)
     catalog = json.loads(PUBLIC_SKILLS_CATALOG.read_text(encoding="utf-8"))
-    if not any(skill["name"] == name for skill in catalog["skills"]):
+    entry = _find_catalog_skill(catalog, name)
+    if entry is None:
         raise KeyError(name)
-    raw = (PUBLIC_SKILLS_CATALOG.parent / "curated" / name / "SKILL.md").read_text(encoding="utf-8-sig")
+    curated_dir = _curated_dir_for_catalog_skill(entry)
+    raw = (PUBLIC_SKILLS_CATALOG.parent / "curated" / curated_dir / "SKILL.md").read_text(encoding="utf-8-sig")
     return {"content": SkillLoader._extract_body(raw), "raw_content": raw}
 
 
@@ -210,7 +238,11 @@ def _apply_installed_flags(
     result = copy.deepcopy(payload)
     for skill in result.get("skills", []):
         if isinstance(skill, dict):
-            skill["installed"] = str(skill.get("name", "")) in installed_skill_names
+            skill_id = str(skill.get("id") or "")
+            skill["installed"] = (
+                str(skill.get("name", "")) in installed_skill_names
+                or (bool(skill_id) and skill_id in installed_skill_names)
+            )
     for entry in result.get("mcp", []):
         if isinstance(entry, dict):
             provider_name = str(entry.get("provider_name") or "")
@@ -283,7 +315,26 @@ async def install_marketplace_skill(
     skill_name: str,
     skills_dir: Path | None = None,
 ) -> dict[str, Any]:
-    normalized_name = _safe_skill_name(skill_name)
+    requested_name = _safe_skill_name(skill_name)
+    catalog = json.loads(PUBLIC_SKILLS_CATALOG.read_text(encoding="utf-8"))
+    catalog_entry = _find_catalog_skill(catalog, requested_name)
+    normalized_name = (
+        _safe_skill_name(str(catalog_entry.get("name") or requested_name))
+        if catalog_entry is not None
+        else requested_name
+    )
+    repo_path = (
+        str(catalog_entry.get("path") or f"skills/.curated/{normalized_name}")
+        if catalog_entry is not None
+        else f"skills/.curated/{normalized_name}"
+    )
+    local_bundle: Path | None = None
+    if catalog_entry is not None and catalog_entry.get("bundledLocal"):
+        curated_dir = _curated_dir_for_catalog_skill(catalog_entry)
+        candidate = PUBLIC_SKILLS_CATALOG.parent / "curated" / curated_dir
+        if (candidate / "SKILL.md").is_file():
+            local_bundle = candidate
+
     target_root = skills_dir or USER_SKILLS_DIR
     skill_dir = target_root / normalized_name
     skill_file = skill_dir / "SKILL.md"
@@ -300,26 +351,49 @@ async def install_marketplace_skill(
         with file_mutation_locks([skill_file]):
             if skill_dir.exists() or skill_dir.is_symlink():
                 raise FileExistsError(f"Skill '{normalized_name}' is already installed.")
-            materialize_source(
-                {"source": "github", "repo": "openai/skills", "sha": json.loads(PUBLIC_SKILLS_CATALOG.read_text(encoding="utf-8"))["revision"],
-                 "path": f"skills/.curated/{normalized_name}"},
-                skill_dir,
-                overwrite=False,
-                validate=validate_bundle,
-                timeout_seconds=90,
-            )
+            if local_bundle is not None:
+                materialize_source(
+                    {"source": "directory", "path": str(local_bundle)},
+                    skill_dir,
+                    overwrite=False,
+                    copy_local_directory=True,
+                    validate=validate_bundle,
+                )
+            else:
+                materialize_source(
+                    {
+                        "source": "github",
+                        "repo": "openai/skills",
+                        "sha": catalog["revision"],
+                        "path": repo_path,
+                    },
+                    skill_dir,
+                    overwrite=False,
+                    validate=validate_bundle,
+                    timeout_seconds=90,
+                )
 
     await to_thread_cancel_safe(install_bundle)
 
+    skill_payload: dict[str, Any] = {
+        "name": normalized_name,
+        "title": (
+            str(catalog_entry.get("title") or "")
+            if catalog_entry is not None
+            else ""
+        ) or metadata.get("title") or normalized_name,
+        "description": metadata.get("description") or (
+            str(catalog_entry.get("description") or "") if catalog_entry is not None else ""
+        ),
+        "installed": True,
+        "source": "openai",
+    }
+    if catalog_entry is not None and isinstance(catalog_entry.get("id"), str):
+        skill_payload["id"] = catalog_entry["id"]
+
     return {
         "installed": True,
-        "skill": {
-            "name": normalized_name,
-            "title": metadata.get("title") or normalized_name,
-            "description": metadata.get("description") or "",
-            "installed": True,
-            "source": "openai",
-        },
+        "skill": skill_payload,
         "path": str(skill_file),
     }
 

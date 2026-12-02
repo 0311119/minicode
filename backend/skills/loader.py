@@ -16,7 +16,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from collections import deque
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 from typing import Any
 
 from backend.agent.instruction_discovery import _get_managed_minicode_dir
@@ -73,14 +73,37 @@ class SkillFull:
         return len(self.content) // 4
 
 
+_PARSE_ERROR_STATE = local()
+
+
+def _parse_frontmatter_collecting_errors(
+    loader: SkillLoader,
+    path: Path,
+    level: str,
+    errors: list[dict[str, str]],
+) -> SkillMeta | None:
+    prev = getattr(_PARSE_ERROR_STATE, "sink", None)
+    _PARSE_ERROR_STATE.sink = errors
+    try:
+        return loader._parse_frontmatter(path, level)
+    finally:
+        _PARSE_ERROR_STATE.sink = prev
+
+
 class SkillDiscoveryCache:
     """Share physical root reads only within one settings inventory request."""
 
     def __init__(self) -> None:
-        self._roots: dict[tuple[str, Path, bool], Future[list[SkillMeta]]] = {}
+        self._roots: dict[tuple[str, Path, bool], Future[tuple[list[SkillMeta], list[dict[str, str]]]]] = {}
         self._lock = Lock()
 
-    def read(self, loader: SkillLoader, level: str, root: Path, direct_children: bool) -> list[SkillMeta]:
+    def read_with_errors(
+        self,
+        loader: SkillLoader,
+        level: str,
+        root: Path,
+        direct_children: bool,
+    ) -> tuple[list[SkillMeta], list[dict[str, str]]]:
         key = (level, root, direct_children)
         with self._lock:
             future = self._roots.get(key)
@@ -89,12 +112,22 @@ class SkillDiscoveryCache:
                 future = self._roots[key] = Future()
         if owner:
             try:
-                future.set_result([meta for path in loader.skill_files_for_root(root, direct_children=direct_children)
-                    if (meta := loader._parse_frontmatter(path, level)) is not None])
+                errors: list[dict[str, str]] = []
+                metas = [
+                    meta
+                    for path in loader.skill_files_for_root(root, direct_children=direct_children)
+                    if (meta := _parse_frontmatter_collecting_errors(loader, path, level, errors)) is not None
+                ]
+                future.set_result((metas, errors))
             except BaseException as error:
                 future.set_exception(error)
         # Each project applies its own enablement, plugin and role policy.
-        return deepcopy(future.result())
+        metas, errors = future.result()
+        return deepcopy(metas), deepcopy(errors)
+
+    def read(self, loader: SkillLoader, level: str, root: Path, direct_children: bool) -> list[SkillMeta]:
+        metas, _errors = self.read_with_errors(loader, level, root, direct_children)
+        return metas
 
 
 class SkillLoader:
@@ -124,6 +157,7 @@ class SkillLoader:
         self._config_stack = None
         self._discovery_config_fingerprint: str | None = None
         self._extra_roots: tuple[Path, ...] = ()
+        self._discovery_errors: list[dict[str, str]] = []
 
     def set_extra_roots(self, roots: tuple[Path, ...]) -> None:
         self._extra_roots = roots
@@ -132,6 +166,11 @@ class SkillLoader:
         self._settings_catalog.clear()
         self._path_cache.clear()
         self._full_cache.clear()
+        self._discovery_errors.clear()
+
+    @property
+    def discovery_errors(self) -> list[dict[str, str]]:
+        return [dict(item) for item in self._discovery_errors]
 
     @property
     def skills_configuration(self) -> SkillsConfiguration:
@@ -333,6 +372,8 @@ class SkillLoader:
         """
         catalog: list[tuple[SkillMeta, str]] = []
         seen_paths: set[str] = set()
+        seen_error_paths: set[str] = set()
+        discovery_errors: list[dict[str, str]] = []
         from backend.config import load_config_layer_stack
 
         stack = self._config_stack if self._config_stack is not None else load_config_layer_stack(cwd=self._project_root)
@@ -350,11 +391,24 @@ class SkillLoader:
             root_key = self._path_key(base_dir)
             agent_plugin = root_key in self._direct_skill_roots
             plugin_enabled = root_key not in self._disabled_plugin_roots
+            root_errors: list[dict[str, str]] = []
             if discovery_cache is None:
-                metas = (self._parse_frontmatter(path, level)
-                    for path in self.skill_files_for_root(base_dir, direct_children=agent_plugin))
+                metas = [
+                    meta
+                    for path in self.skill_files_for_root(base_dir, direct_children=agent_plugin)
+                    if (meta := _parse_frontmatter_collecting_errors(self, path, level, root_errors)) is not None
+                ]
             else:
-                metas = discovery_cache.read(self, level, base_dir, agent_plugin)
+                metas, root_errors = discovery_cache.read_with_errors(self, level, base_dir, agent_plugin)
+            for err in root_errors:
+                err_path = str(err.get("path") or "").strip()
+                if not err_path:
+                    continue
+                err_key = self._path_key(Path(err_path))
+                if err_key in seen_error_paths:
+                    continue
+                seen_error_paths.add(err_key)
+                discovery_errors.append({"path": err_path, "message": str(err.get("message") or "Invalid skill")})
             for meta in metas:
                 if meta:
                     meta.alias_root = base_dir
@@ -388,6 +442,7 @@ class SkillLoader:
         catalog = [(meta, path_key) for meta, path_key in catalog if meta.plugin_enabled and path_key not in disabled_paths]
 
         self._catalog = [meta for meta, _path_key in catalog]
+        self._discovery_errors = discovery_errors
         self._discovered = True
         self._discovery_config_fingerprint = stack.fingerprint
         self._path_cache = {path_key: meta for meta, path_key in catalog}
@@ -597,7 +652,11 @@ class SkillLoader:
 
     # ── 解析辅助 ──────────────────────────────────────
 
-    def _parse_frontmatter(self, skill_file: Path, level: str) -> SkillMeta | None:
+    def _parse_frontmatter(
+        self,
+        skill_file: Path,
+        level: str,
+    ) -> SkillMeta | None:
         """
         解析 SKILL.md 的 YAML frontmatter。
 
@@ -609,6 +668,9 @@ class SkillLoader:
             )
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             logger.warning("Ignoring invalid skill %s: %s", skill_file, exc)
+            sink = getattr(_PARSE_ERROR_STATE, "sink", None)
+            if isinstance(sink, list):
+                sink.append({"path": str(skill_file), "message": str(exc) or type(exc).__name__})
             return None
         name = fm["name"]
         description = fm["description"]

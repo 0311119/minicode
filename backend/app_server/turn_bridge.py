@@ -762,11 +762,14 @@ async def run_thread_turn(
 ) -> None:
     """Execute one MiniCode SDK turn and emit Codex v2 notifications on `session`."""
     from backend.agent.execution_journal import execution_journal_owner
+    from backend.agent.model_execution import ModelExecutionSnapshot
     from backend.agent.run_context import RunContext
     from backend.agent.runtime import default_runtime
     from backend.artifact.store import ArtifactStore
     from backend.config import load_config
     from backend.llm.model_registry import create_session_llm
+    from backend.llm.model_runtime import ModelRuntime
+    from backend.llm.provider_contracts import ProviderRegistrationError
     from backend.permissions.checker import PermissionChecker
     from backend.sdk import create_session
     from backend.services.tool_registry_factory import build_tool_registry
@@ -775,6 +778,7 @@ async def run_thread_turn(
     sdk_session: Any | None = None
     artifact_store: ArtifactStore | None = None
     context_builder: Any | None = None
+    owned_model_runtime: ModelRuntime | None = None
     record: Any | None = None
     assistant_msg_id = f"ast_{uuid.uuid4().hex}"
     status = "completed"
@@ -944,9 +948,67 @@ async def run_thread_turn(
                 llm_updates["reasoning_effort"] = selected_effort
             config = replace(config, llm=replace(config.llm, **llm_updates))
 
+        turn_model_runtime = getattr(service, "model_runtime", None)
         llm_adapter = service.llm_factory(config) if callable(service.llm_factory) else None
         if llm_adapter is None:
-            llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+            if turn_model_runtime is None:
+                settings_snapshot = (
+                    config.config_layer_stack.effective_config()
+                    if config.config_layer_stack is not None
+                    else None
+                )
+                network_policy = (
+                    config.application_network_policy
+                    if getattr(config, "application_network_policy", None) is not None
+                    and getattr(config.application_network_policy, "managed", False)
+                    else None
+                )
+                candidate_runtime = await to_thread_cancel_safe(
+                    lambda: ModelRuntime(
+                        settings_snapshot=settings_snapshot,
+                        cwd=cwd,
+                        network_policy=network_policy,
+                    )
+                )
+                if candidate_runtime.get_model(config.llm.provider, config.llm.model) is not None:
+                    turn_model_runtime = candidate_runtime
+                    owned_model_runtime = candidate_runtime
+                else:
+                    candidate_runtime.retire()
+            if (
+                turn_model_runtime is not None
+                and turn_model_runtime.get_model(config.llm.provider, config.llm.model) is not None
+            ):
+                try:
+                    refresh_oauth = getattr(turn_model_runtime, "refresh_oauth_credentials", None)
+                    if callable(refresh_oauth):
+                        await refresh_oauth(config.llm.provider)
+                    refresh_auth = getattr(turn_model_runtime, "refresh_provider_auth", None)
+                    if callable(refresh_auth):
+                        await refresh_auth(config.llm.provider, publish_snapshot=False)
+                    llm_adapter = await to_thread_cancel_safe(
+                        create_session_llm,
+                        config,
+                        provider_override=config.llm.provider,
+                        model_override=config.llm.model,
+                        model_runtime=turn_model_runtime,
+                    )
+                except (ProviderRegistrationError, ValueError):
+                    llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+            else:
+                llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+
+        model_execution = ModelExecutionSnapshot.capture(config, llm_adapter)
+        if model_execution.model_runtime is None and turn_model_runtime is not None:
+            resolved_info = model_execution.model_info or turn_model_runtime.get_model(
+                model_execution.provider,
+                model_execution.model,
+            )
+            model_execution = replace(
+                model_execution,
+                model_runtime=turn_model_runtime,
+                model_info=resolved_info,
+            )
 
         if active_turn.cancel_event.is_set():
             status = "interrupted"
@@ -1105,6 +1167,7 @@ async def run_thread_turn(
             execution_journal=journal,
             turn_input_queue=active_turn.turn_input_queue,
             acknowledge_consumed_turn_input=_on_steer_consumed,
+            model_execution=model_execution,
         )
 
         async def _persist_compaction_item(cid: str, source_label: str = "automatic") -> None:
@@ -1515,6 +1578,11 @@ async def run_thread_turn(
         if artifact_store is not None:
             try:
                 artifact_store.shutdown()
+            except Exception:
+                pass
+        if owned_model_runtime is not None:
+            try:
+                owned_model_runtime.retire()
             except Exception:
                 pass
 

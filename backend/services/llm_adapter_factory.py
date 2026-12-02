@@ -228,6 +228,7 @@ def build_provider_adapter(
         spec = model_runtime.resolve_adapter_spec(normalized, model_id)
         adapter = _build_registered_provider_adapter(spec, network_policy=network_policy)
         adapter.provider_adapter_spec = spec
+        adapter._model_runtime = model_runtime
         cost_models = [spec.model]
         if spec.small_fast_model and spec.small_fast_model != model_id:
             cost_models.append(model_runtime.get_model(normalized, spec.small_fast_model))

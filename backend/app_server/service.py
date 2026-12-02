@@ -1613,6 +1613,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         runtime_skill_roots: RuntimeSkillRoots | None = None,
         default_workspace: Path | None = None,
         llm_factory: Callable[[Any], Any] | None = None,
+        model_runtime: Any | None = None,
         drain_timeout: float = CANCELLATION_DRAIN_TIMEOUT_SECONDS,
         mcp_apps: Any | None = None,
         on_plugin_changed: Callable[[], Any] | None = None,
@@ -1624,6 +1625,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self.runtime_skill_roots = runtime_skill_roots
         self.default_workspace = (default_workspace or Path.cwd()).resolve()
         self.llm_factory = llm_factory
+        self.model_runtime = model_runtime
         self._drain_timeout = max(0.05, float(drain_timeout))
         self._mcp_apps = mcp_apps
         self._on_plugin_changed = on_plugin_changed
@@ -1648,7 +1650,11 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._project_store_cache: Any | None = None
         self._mcp_event_streams: dict[str, dict[str, Any]] = {}
         self._sample_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._skills_list_cache: dict[str, dict[str, Any]] = {}
         self._started_monotonic = time.monotonic()
+
+    def _invalidate_skills_cache(self) -> None:
+        self._skills_list_cache.clear()
 
     def bind(self, session: JsonRpcSession) -> None:
         """Register all JSON-RPC 2.0 request and notification handlers onto a session."""
@@ -2217,6 +2223,24 @@ class AppServerService(AppServerExtendedHandlersMixin):
             "overriddenMetadata": None,
         }
 
+    @staticmethod
+    def _config_edits_affect_skills(edits: list[Any]) -> bool:
+        for edit in edits:
+            if not isinstance(edit, Mapping):
+                continue
+            key_path = str(edit.get("keyPath") or edit.get("key_path") or "").strip().lower()
+            if (
+                key_path == "skills"
+                or key_path.startswith("skills.")
+                or key_path == "plugins"
+                or key_path.startswith("plugins.")
+                or key_path == "features.plugins"
+                or key_path == "customization"
+                or key_path.startswith("customization.")
+            ):
+                return True
+        return False
+
     async def handle_config_value_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         raw_cwd = params.get("cwd")
         cwd = Path(raw_cwd.strip()).expanduser().resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
@@ -2225,24 +2249,31 @@ class AppServerService(AppServerExtendedHandlersMixin):
             "value": params.get("value"),
             "mergeStrategy": params.get("mergeStrategy") or "upsert",
         }
-        return await self._apply_config_writes(
+        result = await self._apply_config_writes(
             [edit],
             file_path=params.get("filePath"),
             expected_version=params.get("expectedVersion"),
             reload_user_config=bool(params.get("reloadUserConfig", True)),
             cwd=cwd,
         )
+        if self._config_edits_affect_skills([edit]):
+            self._invalidate_skills_cache()
+        return result
 
     async def handle_config_batch_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         raw_cwd = params.get("cwd")
         cwd = Path(raw_cwd.strip()).expanduser().resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
-        return await self._apply_config_writes(
-            params.get("edits") if isinstance(params.get("edits"), list) else [],
+        edits = params.get("edits") if isinstance(params.get("edits"), list) else []
+        result = await self._apply_config_writes(
+            edits,
             file_path=params.get("filePath"),
             expected_version=params.get("expectedVersion"),
             reload_user_config=bool(params.get("reloadUserConfig", True)),
             cwd=cwd,
         )
+        if self._config_edits_affect_skills(edits):
+            self._invalidate_skills_cache()
+        return result
 
     def _store_id(self) -> str:
         return self.repository.store_instance_id()
@@ -3823,6 +3854,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             raise JsonRpcError(INVALID_PARAMS, "pluginName is required")
         manager = PluginManager(workspace_root=self.default_workspace)
         result = await manager.install_marketplace_plugin(marketplace, plugin_name)
+        self._invalidate_skills_cache()
         return {"result": result}
 
     async def handle_plugin_uninstall(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -3850,6 +3882,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             runtime_refresh = await _maybe_await(self._on_plugin_changed())
             if isinstance(result, dict) and isinstance(runtime_refresh, dict):
                 result["runtime_refresh"] = runtime_refresh
+        self._invalidate_skills_cache()
         return result
 
     async def handle_plugin_skill_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -3978,8 +4011,69 @@ class AppServerService(AppServerExtendedHandlersMixin):
             raise JsonRpcError(INVALID_PARAMS, f"App connector not found: {app_id}")
         return {"app": match}
 
+    @staticmethod
+    def _serialize_skill_scope(source_level: str) -> str:
+        level = str(source_level or "").strip().lower()
+        if level in {"workspace", "repo", "project"}:
+            return "repo"
+        if level in {"builtin", "system"}:
+            return "system"
+        if level in {"managed", "admin"}:
+            return "admin"
+        return "user"
+
+    @classmethod
+    def _serialize_skill_metadata(cls, meta: Any, skill_enabled: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": meta.name,
+            "description": meta.description,
+            "path": str(meta.source_path),
+            "scope": cls._serialize_skill_scope(getattr(meta, "source_level", "")),
+            "enabled": bool(skill_enabled),
+            "pluginId": getattr(meta, "plugin_id", None) or None,
+        }
+        short_desc = str(getattr(meta, "short_description", "") or "").strip()
+        if short_desc:
+            payload["shortDescription"] = short_desc
+
+        display_name = str(getattr(meta, "display_name", "") or "").strip()
+        icon_small = str(getattr(meta, "icon", "") or "").strip()
+        icon_large = str(getattr(meta, "icon_large", "") or "").strip()
+        brand_color = str(getattr(meta, "brand_color", "") or "").strip()
+        default_prompt = str(getattr(meta, "default_prompt", "") or "").strip()
+        if any((display_name, short_desc, icon_small, icon_large, brand_color, default_prompt)):
+            payload["interface"] = {
+                "displayName": display_name or None,
+                "shortDescription": short_desc or None,
+                "iconSmall": icon_small or None,
+                "iconLarge": icon_large or None,
+                "iconSmallUrl": None,
+                "iconLargeUrl": None,
+                "brandColor": brand_color or None,
+                "defaultPrompt": default_prompt or None,
+            }
+
+        dep_specs = getattr(meta, "mcp_dependency_specs", None)
+        if isinstance(dep_specs, list) and dep_specs:
+            tools = [
+                {
+                    "type": "mcp",
+                    "value": str(spec.get("value") or "").strip(),
+                    "description": spec.get("description") or None,
+                    "transport": spec.get("transport") or None,
+                    "command": spec.get("command") or None,
+                    "url": spec.get("url") or None,
+                }
+                for spec in dep_specs
+                if isinstance(spec, Mapping) and str(spec.get("value") or "").strip()
+            ]
+            if tools:
+                payload["dependencies"] = {"tools": tools}
+
+        return payload
+
     async def handle_skills_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        target_cwds, _force_reload = _parse_skills_list_params(params, self.default_workspace)
+        target_cwds, force_reload = _parse_skills_list_params(params, self.default_workspace)
         discovery_cache = SkillDiscoveryCache()
         entries: list[dict[str, Any]] = []
 
@@ -3995,6 +4089,22 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 )
                 continue
             try:
+                cache_key = os.path.normcase(str(cwd_path.resolve()))
+            except OSError:
+                cache_key = os.path.normcase(str(cwd_path.absolute()))
+
+            if not force_reload and cache_key in self._skills_list_cache:
+                cached = self._skills_list_cache[cache_key]
+                entries.append(
+                    {
+                        "cwd": cwd_text,
+                        "skills": copy.deepcopy(cached["skills"]),
+                        "errors": copy.deepcopy(cached["errors"]),
+                    }
+                )
+                continue
+
+            try:
                 stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd_path)
                 loader = SkillLoader(cwd_path)
                 loader._config_stack = stack
@@ -4006,17 +4116,15 @@ class AppServerService(AppServerExtendedHandlersMixin):
                     mgr = SkillManager(loader)
                 await to_thread_cancel_safe(mgr.discover, discovery_cache=discovery_cache)
                 skills = [
-                    {
-                        "name": meta.name,
-                        "description": meta.short_description or meta.description,
-                        "path": str(meta.source_path),
-                        "scope": meta.source_level,
-                        "enabled": bool(skill_enabled),
-                        "pluginId": getattr(meta, "plugin_id", None) or None,
-                    }
+                    self._serialize_skill_metadata(meta, skill_enabled)
                     for meta, skill_enabled in loader.list_settings_metas()
                 ]
-                entries.append({"cwd": cwd_text, "skills": skills, "errors": []})
+                errors = loader.discovery_errors
+                self._skills_list_cache[cache_key] = {
+                    "skills": copy.deepcopy(skills),
+                    "errors": copy.deepcopy(errors),
+                }
+                entries.append({"cwd": cwd_text, "skills": skills, "errors": errors})
             except Exception as exc:
                 entries.append(
                     {
@@ -4052,6 +4160,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             raise
         if not self._owns_skill_roots:
             await session.notify("skills/changed", {"roots": list(self._extra_skill_roots)})
+        self._invalidate_skills_cache()
         return {}
 
     async def handle_mcp_status_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -6066,6 +6175,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             )
             selector_key, selector_value = "name", skill_name
 
+        self._invalidate_skills_cache()
         effective_enabled = enabled
         raw_cwd = params.get("cwd")
         cwd_path = Path(raw_cwd).expanduser() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace

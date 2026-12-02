@@ -1256,6 +1256,7 @@ class AppServerExtendedHandlersMixin:
             return pm, mk
 
         pm_res, mk_res = await to_thread_cancel_safe(_reconcile)
+        self._invalidate_skills_cache()
         if callable(self._on_plugin_changed):
             try:
                 maybe_coro = self._on_plugin_changed()

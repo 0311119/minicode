@@ -41,11 +41,29 @@ class ModelExecutionSnapshot:
     def capture(cls, config: AppConfig, llm: LLMAdapter) -> ModelExecutionSnapshot:
         """Adapt an SDK-supplied model once, at the host boundary."""
         capabilities = capabilities_for_adapter(llm)
+        provider = capabilities.provider if capabilities.provider != "unknown" else config.llm.provider
+        model = capabilities.model or config.llm.model
+        spec = getattr(llm, "provider_adapter_spec", None)
+        model_info = getattr(spec, "model", None) if spec is not None else None
+        model_runtime = getattr(llm, "_model_runtime", None)
+        if model_info is None and model_runtime is not None and callable(getattr(model_runtime, "get_model", None)):
+            if provider and model:
+                model_info = model_runtime.get_model(provider, model)
+        thinking_fn = getattr(llm, "current_reasoning_effort", None)
+        thinking_level = (
+            (thinking_fn() if callable(thinking_fn) else None)
+            or capabilities.effective_reasoning_effort
+            or config.llm.reasoning_effort
+            or "off"
+        )
         return cls(
-            config=config, llm=llm,
-            provider=(capabilities.provider if capabilities.provider != "unknown" else config.llm.provider),
-            model=capabilities.model or config.llm.model,
-            thinking_level=llm.current_reasoning_effort() or capabilities.effective_reasoning_effort or config.llm.reasoning_effort or "off",
+            config=config,
+            llm=llm,
+            provider=provider,
+            model=model,
+            thinking_level=thinking_level,
+            model_runtime=model_runtime,
+            model_info=model_info,
         )
 
 

@@ -214,6 +214,16 @@
       "iconAsset": "apps/skill-logos/5eef1e62d96a3d09bc9d.png"
     },
     {
+      "id": "onboard-new-user",
+      "name": "setup-codex",
+      "title": "Setup Codex",
+      "description": "Guide a user through a Codex setup prototype that personalizes Codex around their role, helps them choose a first real task, gathers concise task details, and creates a first artifact. Use when the user starts setup with setup-codex, asks to personalize Codex, wants onboarding around their job or role, or needs a first-task Codex setup flow using role pickers, onboarding input forms, progress panels, and existing artifact surfaces.",
+      "shortDescription": "Personalize Codex around your role and start a first task",
+      "source": "openai",
+      "path": "skills/.curated/onboard-new-user",
+      "bundledLocal": true
+    },
+    {
       "name": "openai-docs",
       "title": "OpenAI Docs",
       "description": "Use when the user asks how to build with OpenAI products or APIs, asks about Codex itself or choosing Codex surfaces, needs up-to-date official documentation with citations, help choosing the latest model for a use case, or model upgrade and prompt-upgrade guidance; use OpenAI docs MCP tools for non-Codex docs questions, use the Codex manual helper first for broad Codex self-knowledge, and restrict fallback browsing to official OpenAI domains.",
