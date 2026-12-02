@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import { ChevronDown, ChevronRight, Copy, Download, Info, MoreHorizontal, Play, Plus, Square, Trash2 } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
-import { saveDictationPreferences } from "../lib/dictation-preferences";
+import { DictationPreferencesPersistError, saveDictationPreferences } from "../lib/dictation-preferences";
 import type { DictationPreferences } from "../lib/workbench-preferences";
 import { SelectMenu } from "../components/SelectMenu";
 import { ContextMenu } from "../components/ContextMenu";
@@ -21,7 +21,13 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings,
   const { t: tr, locale } = useI18n();
   const settings = useAppStore((state) => state.workbenchPreferences);
   const realtime = useAppStore((state) => state.runtimeCapabilities?.realtime);
-  const update = (patch: Partial<DictationPreferences>) => { void saveDictationPreferences(patch).catch(reason => pushToast(reason instanceof Error ? reason.message : String(reason), "error")); };
+  const update = (patch: Partial<DictationPreferences>) => {
+    void saveDictationPreferences(patch).catch(reason => {
+      if (!(reason instanceof DictationPreferencesPersistError && reason.alreadyNotified)) {
+        pushToast(reason instanceof Error ? reason.message : String(reason), "error");
+      }
+    });
+  };
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [deviceError, setDeviceError] = useState("");
   const [devicesLoading, setDevicesLoading] = useState(true);
@@ -77,6 +83,7 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings,
   const [busy, setBusy] = useState<string | null>(null);
   const [menu, setMenu] = useState<{ record: DictationRecording; anchor: HTMLButtonElement } | null>(null);
   const [dictionaryDraft, setDictionaryDraft] = useState<string[] | null>(null);
+  const [dictionaryError, setDictionaryError] = useState("");
   const entryRefs = useRef<Array<HTMLInputElement | null>>([]);
   const skipBlur = useRef(false);
   const dictionary = dictionaryDraft ?? (settings.dictationDictionary.length ? settings.dictationDictionary : [""]);
@@ -158,11 +165,19 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings,
     finally { setBusy(null); if (action !== "copy") changed(); }
   };
   const saveDictionary = async (entries: string[]) => {
-    setDictionaryDraft(entries);
+    const nextDraft = entries.length ? entries : [""];
+    setDictionaryDraft(nextDraft);
     try {
-      await saveDictationPreferences({ dictationDictionary: entries.map(value => value.trim()).filter(Boolean) });
-      setDictionaryDraft(current => current === entries ? null : current);
-    } catch (reason) { pushToast(reason instanceof Error ? reason.message : String(reason), "error"); }
+      await saveDictationPreferences({ dictationDictionary: nextDraft.map(value => value.trim()).filter(Boolean) });
+      setDictionaryError("");
+      setDictionaryDraft(current => current === nextDraft ? null : current);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setDictionaryError(message);
+      if (!(reason instanceof DictationPreferencesPersistError && reason.alreadyNotified)) {
+        pushToast(message, "error");
+      }
+    }
   };
   const addEntry = (index: number) => {
     const next = [...dictionary.slice(0, index), "", ...dictionary.slice(index)];
@@ -253,6 +268,7 @@ export function VoiceSettings({ active = true, recordingId, onShowAllRecordings,
     <section className="settings-group"><div className="settings-card">
       <div className="settings-row"><div className="settings-row-copy"><div className="settings-row-title">{tr("听写词典")}</div><div className="settings-row-description">{tr("听写时应识别的词语或短语。")}</div></div>
         <button type="button" className="settings-action-button" onMouseDown={event => event.preventDefault()} onClick={() => addEntry(dictionary.length)}><Plus size={14} />{tr("添加条目")}</button></div>
+      {dictionaryError && <div className="voice-settings-observation"><p role="alert">{dictionaryError}</p><button type="button" className="settings-action-button" onClick={() => void saveDictionary(dictionary)}>{tr("重试")}</button></div>}
       {dictionary.map((value, index) => <div className="voice-dictionary-entry" key={index}>
         <input ref={element => { entryRefs.current[index] = element; }} aria-label={tr("词典条目 {v0}", { v0: index + 1 })} value={value} placeholder={dictionaryPlaceholders[index] ?? dictionaryPlaceholders[0]}
           onChange={event => { const entries = [...dictionary]; entries[index] = event.target.value; setDictionaryDraft(entries); }}

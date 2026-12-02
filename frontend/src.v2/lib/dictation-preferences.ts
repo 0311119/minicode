@@ -1,8 +1,19 @@
 import { desktop } from "../desktop/runtime";
 import { dictationHost, dictationSetupRuntime } from "../desktop/dictation-runtime";
+import { translateApp } from "../i18n";
 import { useAppStore } from "../stores";
 import { openSettings } from "./settings-navigation";
 import { dictationPreferencesOf, migrateWorkbenchPreferences, persistedWorkbenchPreferences, useDesktopDictationPreferences, usesDesktopDictationPreferences, type DictationPreferences } from "./workbench-preferences";
+
+export class DictationPreferencesPersistError extends Error {
+  readonly alreadyNotified: boolean;
+
+  constructor(message: string, options: { alreadyNotified?: boolean } = {}) {
+    super(message);
+    this.name = "DictationPreferencesPersistError";
+    this.alreadyNotified = Boolean(options.alreadyNotified);
+  }
+}
 
 let migration: Promise<void> | undefined;
 
@@ -47,7 +58,15 @@ export async function currentDictationPreferences(): Promise<DictationPreference
 
 export async function saveDictationPreferences(patch: Partial<DictationPreferences>): Promise<void> {
   const native = desktop();
-  if (!native?.dictation) { useAppStore.getState().setWorkbenchPreferences(patch); return; }
+  if (!native?.dictation) {
+    if (!useAppStore.getState().setWorkbenchPreferences(patch)) {
+      throw new DictationPreferencesPersistError(
+        translateApp("无法保存编辑器设置，请检查存储空间后重试。"),
+        { alreadyNotified: true },
+      );
+    }
+    return;
+  }
   await ensureDesktopDictationPreferences();
   mirrorDictationPreferences(await native.preferences.set(patch));
 }

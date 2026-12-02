@@ -475,3 +475,87 @@ it("aligns dictionary and capture input surfaces without global 2px glow or mobi
   expect(polishCss).toContain(".voice-dictionary-entry input");
   expect(polishCss).toContain(".voice-shortcut-capture-input");
 });
+
+it("FE-VOICE-DICTIONARY-WEB-SAVE-FAILURE: preserves unsaved edit, add, and delete drafts on browser storage failure and retries cleanly once storage recovers", async () => {
+  localStorage.clear();
+  useAppStore.setState({
+    workbenchPreferences: { ...defaultWorkbenchPreferences, dictationDictionary: ["OrchardTerm"] },
+  });
+  localStorage.setItem("minicode.workbench.preferences", JSON.stringify(useAppStore.getState().workbenchPreferences));
+
+  let failNextPrefWrite = false;
+  const originalSetItem = Storage.prototype.setItem;
+  const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+    if (key === "minicode.workbench.preferences" && failNextPrefWrite) {
+      throw new DOMException("Storage quota exceeded", "QuotaExceededError");
+    }
+    return originalSetItem.call(this, key, value);
+  });
+
+  try {
+    render(<VoiceSettings />);
+
+    // 1. Edit failure preserves unsaved input, keeps store & storage untouched, shows retryable error, and avoids duplicate toast.
+    failNextPrefWrite = true;
+    vi.mocked(pushToast).mockClear();
+    const firstInput = screen.getByRole("textbox", { name: "词典条目 1" }) as HTMLInputElement;
+    fireEvent.change(firstInput, { target: { value: "OWNED_UNSAVED_DICTIONARY" } });
+    fireEvent.blur(firstInput);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("无法保存编辑器设置");
+    expect(firstInput.value).toBe("OWNED_UNSAVED_DICTIONARY");
+    expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual(["OrchardTerm"]);
+    expect(JSON.parse(localStorage.getItem("minicode.workbench.preferences")!).dictationDictionary).toEqual(["OrchardTerm"]);
+    expect(vi.mocked(pushToast)).toHaveBeenCalledTimes(1);
+
+    // Storage recovers: retrying directly persists the preserved draft without re-entering.
+    failNextPrefWrite = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual(["OWNED_UNSAVED_DICTIONARY"]));
+    expect(JSON.parse(localStorage.getItem("minicode.workbench.preferences")!).dictationDictionary).toEqual(["OWNED_UNSAVED_DICTIONARY"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 2. Add entry failure preserves new entry draft and succeeds on direct retry.
+    fireEvent.click(screen.getByRole("button", { name: "添加条目" }));
+    const secondInput = screen.getByRole("textbox", { name: "词典条目 2" }) as HTMLInputElement;
+    failNextPrefWrite = true;
+    fireEvent.change(secondInput, { target: { value: "AddedTerm" } });
+    fireEvent.blur(secondInput);
+    await screen.findByRole("alert");
+    expect(secondInput.value).toBe("AddedTerm");
+    expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual(["OWNED_UNSAVED_DICTIONARY"]);
+
+    failNextPrefWrite = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual(["OWNED_UNSAVED_DICTIONARY", "AddedTerm"]));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 3. Delete entry failure (both partial delete and deleting the last remaining entry) preserves draft and retries cleanly.
+    failNextPrefWrite = true;
+    fireEvent.click(screen.getByRole("button", { name: "移除词典条目 2" }));
+    await screen.findByRole("alert");
+    expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual(["OWNED_UNSAVED_DICTIONARY", "AddedTerm"]);
+    expect(screen.queryByRole("textbox", { name: "词典条目 2" })).toBeNull();
+
+    failNextPrefWrite = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual(["OWNED_UNSAVED_DICTIONARY"]));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Deleting the sole remaining entry on failure keeps one empty input row (never collapses to 0 rows) and persists empty array on retry.
+    failNextPrefWrite = true;
+    fireEvent.click(screen.getByRole("button", { name: "移除词典条目 1" }));
+    await screen.findByRole("alert");
+    expect((screen.getByRole("textbox", { name: "词典条目 1" }) as HTMLInputElement).value).toBe("");
+    expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual(["OWNED_UNSAVED_DICTIONARY"]);
+
+    failNextPrefWrite = false;
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(useAppStore.getState().workbenchPreferences.dictationDictionary).toEqual([]));
+    expect(JSON.parse(localStorage.getItem("minicode.workbench.preferences")!).dictationDictionary).toEqual([]);
+    expect(screen.queryByRole("alert")).toBeNull();
+  } finally {
+    setItemSpy.mockRestore();
+  }
+});

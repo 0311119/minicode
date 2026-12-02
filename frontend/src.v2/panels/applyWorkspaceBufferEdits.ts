@@ -192,14 +192,44 @@ export async function ensureWorkspaceEditModels(monaco: EditModelHost, workspace
 } = {}): Promise<void> {
   if (options.isCurrent?.() === false) return;
   const missing = new Map<string, Monaco.Uri>();
+  const existingModels = new Map<string, { resource: Monaco.Uri; model: Monaco.editor.ITextModel }>();
   for (const resource of resources) {
-    if (resource.scheme !== "file" || monaco.editor.getModel(resource) || !workspacePathWithin(resource.fsPath, workspaceRoot)) continue;
+    if (resource.scheme !== "file" || !workspacePathWithin(resource.fsPath, workspaceRoot)) continue;
+    const existing = monaco.editor.getModel(resource);
+    if (existing) {
+      existingModels.set(resource.toString(), { resource, model: existing });
+      continue;
+    }
     missing.set(resource.toString(), resource);
+  }
+  const trackExisting = (resource: Monaco.Uri, model: Monaco.editor.ITextModel) => {
+    const path = normalizeEditorPath(resource.fsPath, workspaceRoot);
+    const current = useAppStore.getState();
+    const owner = workspaceRootsEqual(current.workingDirectory, workspaceRoot) ? current : editorStateForWorkspace(workspaceRoot);
+    const tab = owner.editorTabs.find((entry) => editorPathsEqual(entry.path, path, workspaceRoot));
+    if (tab?.readOnly) return;
+    const before = model.getValue(undefined, true);
+    trackWorkspaceEditModel(monaco, workspaceRoot, {
+      path,
+      resource,
+      before,
+      original: tab?.original ?? before,
+      contentHash: tab?.contentHash,
+      sizeBytes: tab?.sizeBytes,
+    }, model);
+  };
+  for (const { resource, model } of existingModels.values()) {
+    trackExisting(resource, model);
   }
   await Promise.all([...missing.values()].map(async (resource) => {
     const path = normalizeEditorPath(resource.fsPath, workspaceRoot);
     const file = await readWorkspaceFile(path, workspaceRoot);
-    if (options.isCurrent?.() === false || monaco.editor.getModel(resource)) return;
+    if (options.isCurrent?.() === false) return;
+    const existing = monaco.editor.getModel(resource);
+    if (existing) {
+      trackExisting(resource, existing);
+      return;
+    }
     const model = trackWorkspaceEditModel(monaco, workspaceRoot, { path, resource, before: file.content, contentHash: file.content_hash, sizeBytes: file.size_bytes ?? file.size });
     options.onDidLoadModel?.(model, { uri: resource.toString(), contentHash: file.content_hash, newlyLoaded: true });
   }));
