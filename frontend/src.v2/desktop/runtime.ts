@@ -253,6 +253,9 @@ export type BrowserPageCommand = { id: string; conversationId: string } & (
   | { action: "zoom"; zoomFactor?: number }
   | { action: "print" | "screenshot" | "site-info" }
   | { action: "devtools"; open?: boolean; toggle?: boolean }
+  | { action: "design-inspect"; selector: string }
+  | { action: "design-apply"; selector: string; styles: Record<string, string> }
+  | { action: "design-reset"; selector?: string }
 );
 export type BrowserDataType = "cookies" | "siteData" | "cache" | "downloads" | "history" | "formData" | "siteSettings";
 export type BrowserDataTimeRange = "lastHour" | "lastDay" | "lastWeek" | "lastMonth" | "allTime";
@@ -820,7 +823,14 @@ export interface MiniCodeDesktop {
     removeSiteDevice(request: { id: string }): Promise<BrowserSitePolicy>;
     listSitePermissions(): Promise<BrowserSitePermissions[]>;
     removeSitePermissions(request: { origin: string }): Promise<void>;
-    pageCommand(payload: BrowserPageCommand): Promise<{ requestId?: number; matches?: number; activeMatchOrdinal?: number; zoomFactor?: number; saved?: boolean; success?: boolean; origin?: string; hostname?: string; secure?: boolean; cookieCount?: number; devToolsOpened?: boolean }>;
+    pageCommand(payload: BrowserPageCommand): Promise<{
+      requestId?: number; matches?: number; activeMatchOrdinal?: number; zoomFactor?: number;
+      saved?: boolean; success?: boolean; origin?: string; hostname?: string; secure?: boolean;
+      cookieCount?: number; devToolsOpened?: boolean;
+      found?: boolean; selector?: string; tagName?: string; className?: string;
+      computed?: Record<string, string>; inline?: Record<string, string>;
+      applied?: Record<string, string>; resetCount?: number;
+    }>;
     downloads(): Promise<BrowserDownload[]>;
     downloadAction(payload: { action: "open-folder" | "open" | "reveal" | "remove" | "pause" | "resume" | "cancel"; id?: string }): Promise<string>;
     onDownloadsChanged(callback: (records: BrowserDownload[]) => void): () => void;

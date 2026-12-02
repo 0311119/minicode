@@ -3196,5 +3196,19 @@
   "移除书签 {title}": "Remove bookmark {title}",
   "切换书签栏显示模式": "Toggle bookmarks bar visibility",
   "始终显示": "Always show",
-  "仅新标签页": "New tab only"
+  "仅新标签页": "New tab only",
+  "布局": "Layout",
+  "尺寸与圆角": "Size & Radius",
+  "排版与颜色": "Typography & Color",
+  "样式调优": "Design Mode",
+  "切换页面样式调优": "Toggle page Design Mode",
+  "重新选点": "Pick element",
+  "还原样式": "Reset styles",
+  "附加 CSS 修改到标注": "Attach CSS diff to comment",
+  "关闭样式调优": "Close Design Mode",
+  "输入 CSS 选择器或点击重新选点（例如 .hero-title）": "Enter a CSS selector or click Pick element (e.g. .hero-title)",
+  "目标元素选择器": "Target element selector",
+  "读取样式": "Inspect",
+  "未在页面中找到匹配元素，请重新选点或调整选择器": "No matching element found. Pick an element or adjust the selector.",
+  "请选择页面元素或输入 CSS 选择器以实时调节样式": "Pick a page element or enter a CSS selector to live-edit styles."
 }

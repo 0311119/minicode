@@ -20,6 +20,7 @@ import {
   Scan,
   Search,
   Settings2,
+  SlidersHorizontal,
   Smartphone,
   ShieldCheck,
   Star,
@@ -71,6 +72,7 @@ import {
 import "./BrowserPanel.css";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { BrowserDeviceToolbar, BrowserDeviceResizeHandles, browserDeviceLayout, BrowserFindBar, BrowserPageActions, BrowserSiteInfo, DEFAULT_DEVICE_VIEWPORT, type BrowserDeviceLayout, type BrowserDeviceViewport } from "./BrowserPageActions";
+import { BrowserDesignPanel } from "./BrowserDesignPanel";
 import { PreviewServerManager } from "./PreviewServerManager";
 import { captureBrowserAnnotationAttachments } from "./browser-annotation-capture";
 import { liveConversationWorkbenchState } from "../stores/ui-slice";
@@ -386,6 +388,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const [inspectorLoading, setInspectorLoading] = useState(false);
   const [inspectorError, setInspectorError] = useState("");
   const [settingsPage, setSettingsPage] = useState<string | null>(null);
+  const [designModePage, setDesignModePage] = useState<string | null>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const deviceResizeActive = useRef(false);
   const [deviceDimensionsRevision, setDeviceDimensionsRevision] = useState(0);
@@ -541,6 +544,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   };
   const inspectorOpen = inspectorPage === pageKey;
   const settingsOpen = settingsPage === pageKey;
+  const designModeOpen = designModePage === pageKey;
 
   useLayoutEffect(() => {
     occlusion.current = null;
@@ -550,6 +554,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     setPickerMode(null);
     setMoreMenuPosition(null);
     setInspectorPage(null);
+    setDesignModePage(null);
     setInspectorLoading(false);
     setInspectorError("");
     setDiagnostics([]);
@@ -1526,13 +1531,14 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     setFeedbackStatus((statuses) => ({ ...statuses, [submittedPage]: admissionStatus }));
   };
 
-  const pickPageTarget = async (kind: "element" | "region") => {
+  const pickPageTarget = async (kind: "element" | "region", options?: { openAnnotation?: boolean }) => {
     if (!activeTab?.url || pickerMode) return;
     const owner = ownerRef.current;
     const generation = pageGenerationRef.current;
     const tabId = activeTab.id;
+    const openAnnotation = options?.openAnnotation ?? true;
     setPickerMode(kind);
-    updateAnnotationDraft({ open: true });
+    if (openAnnotation) updateAnnotationDraft({ open: true });
     setInspectorPage(null);
     setSettingsPage(null);
     try {
@@ -1557,9 +1563,11 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     } finally {
       if (pageGenerationRef.current === generation && activeIdRef.current === tabId) {
         setPickerMode(null);
-        requestAnimationFrame(() => {
-          if (pageGenerationRef.current === generation && activeIdRef.current === tabId) annotationNoteRef.current?.focus();
-        });
+        if (openAnnotation) {
+          requestAnimationFrame(() => {
+            if (pageGenerationRef.current === generation && activeIdRef.current === tabId) annotationNoteRef.current?.focus();
+          });
+        }
       }
     }
   };
@@ -1593,6 +1601,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     window.requestAnimationFrame(syncBounds);
     return () => { inspectorRequestRef.current += 1; };
   }, [inspectorOpen, inspectorKind, refreshInspector, syncBounds]);
+
+  useEffect(() => {
+    window.requestAnimationFrame(syncBounds);
+  }, [designModeOpen, syncBounds]);
 
   if (!isDesktop()) {
     return (
@@ -1792,6 +1804,26 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         >
           <MessageSquarePlus size={16} />
         </button>
+        <button
+          type="button"
+          className="mc-browser-design-toggle"
+          aria-label={t("样式调优")}
+          title={t("切换页面样式调优")}
+          aria-pressed={designModeOpen}
+          disabled={!activeTab.url}
+          onClick={() => {
+            if (designModeOpen) {
+              setDesignModePage(null);
+              return;
+            }
+            setDesignModePage(pageKey);
+            if (!pickedElements[0]?.selector && !annotationSelector.trim()) {
+              void pickPageTarget("element", { openAnnotation: false });
+            }
+          }}
+        >
+          <SlidersHorizontal size={16} />
+        </button>
         <PreviewServerManager onOpenChange={() => window.requestAnimationFrame(syncBounds)} />
         <button ref={moreMenuButtonRef} type="button" aria-label={t("更多浏览器操作")} title={t("更多浏览器操作")} aria-haspopup="menu" aria-expanded={moreMenuPosition != null} onClick={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect();
@@ -1965,6 +1997,22 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           </div>
           {feedbackStatus[pageKey] && <div className="mc-browser-feedback-status" role="status">{feedbackStatus[pageKey]}</div>}
         </div>
+      )}
+
+      {designModeOpen && activeTab.url && (
+        <BrowserDesignPanel
+          conversationId={conversationId}
+          tabId={activeTab.id}
+          selector={pickedElements[0]?.selector || annotationSelector}
+          onPickElement={() => void pickPageTarget("element", { openAnnotation: false })}
+          onAttachCssDiff={(snippet) => {
+            updateAnnotationDraft({
+              open: true,
+              note: annotationNote ? `${annotationNote.trimEnd()}\n\n${snippet}` : snippet,
+            });
+          }}
+          onClose={() => setDesignModePage(null)}
+        />
       )}
 
       {activeTab.error && (

@@ -2752,6 +2752,30 @@ function runMenuCommand(window, focusedContents, action) {
   return true;
 }
 
+const DESIGN_CSS_PROPERTIES = new Set([
+  "display",
+  "position",
+  "width",
+  "height",
+  "margin",
+  "padding",
+  "gap",
+  "color",
+  "backgroundColor",
+  "fontSize",
+  "fontWeight",
+  "borderRadius",
+  "opacity",
+]);
+
+function sanitizeDesignCssValue(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (trimmed.length > 256) return null;
+  if (/(?:url\s*\(|expression\s*\(|@import|javascript:|[;{}])/i.test(trimmed)) return null;
+  return trimmed;
+}
+
 async function runPageCommand(payload = {}) {
   const entry = selectEntry(payload.id, conversationIdFrom(payload), payload.window_instance_id);
   const contents = entry.view.webContents;
@@ -2798,6 +2822,81 @@ async function runPageCommand(payload = {}) {
       contents.openDevTools({ mode: "detach" });
     }
     return { devToolsOpened: Boolean(contents.isDevToolsOpened()) };
+  }
+  if (payload.action === "design-inspect") {
+    const selector = typeof payload.selector === "string" ? payload.selector.trim() : "";
+    if (!selector) throw new Error("selector is required");
+    const propsJson = JSON.stringify(Array.from(DESIGN_CSS_PROPERTIES));
+    return evaluateInEntry(entry, `(() => {
+      const el = document.querySelector(${scriptValue(selector)});
+      if (!el) return { found: false, selector: ${scriptValue(selector)} };
+      const props = ${propsJson};
+      const cs = window.getComputedStyle(el);
+      const computed = {};
+      const inline = {};
+      for (const prop of props) {
+        computed[prop] = cs[prop] ?? "";
+        inline[prop] = el.style[prop] ?? "";
+      }
+      return {
+        found: true,
+        selector: ${scriptValue(selector)},
+        tagName: el.tagName ? el.tagName.toLowerCase() : "",
+        className: typeof el.className === "string" ? el.className : "",
+        computed,
+        inline,
+      };
+    })()`);
+  }
+  if (payload.action === "design-apply") {
+    const selector = typeof payload.selector === "string" ? payload.selector.trim() : "";
+    if (!selector) throw new Error("selector is required");
+    if (!payload.styles || typeof payload.styles !== "object" || Array.isArray(payload.styles)) {
+      throw new Error("styles object is required");
+    }
+    const applied = {};
+    for (const [prop, rawVal] of Object.entries(payload.styles)) {
+      if (!DESIGN_CSS_PROPERTIES.has(prop)) continue;
+      const safeVal = sanitizeDesignCssValue(rawVal);
+      if (safeVal === null) continue;
+      applied[prop] = safeVal;
+    }
+    return evaluateInEntry(entry, `(() => {
+      const el = document.querySelector(${scriptValue(selector)});
+      if (!el) return { found: false, selector: ${scriptValue(selector)}, applied: {} };
+      if (el.getAttribute("data-mc-design-orig-style") === null) {
+        el.setAttribute("data-mc-design-orig-style", el.getAttribute("style") ?? "");
+      }
+      const next = ${JSON.stringify(applied)};
+      for (const [prop, val] of Object.entries(next)) {
+        el.style[prop] = val;
+      }
+      return { found: true, selector: ${scriptValue(selector)}, applied: next };
+    })()`);
+  }
+  if (payload.action === "design-reset") {
+    const selector = typeof payload.selector === "string" ? payload.selector.trim() : "";
+    if (selector) {
+      return evaluateInEntry(entry, `(() => {
+        const el = document.querySelector(${scriptValue(selector)});
+        if (!el || el.getAttribute("data-mc-design-orig-style") === null) return { resetCount: 0 };
+        const orig = el.getAttribute("data-mc-design-orig-style") || "";
+        if (orig) el.setAttribute("style", orig);
+        else el.removeAttribute("style");
+        el.removeAttribute("data-mc-design-orig-style");
+        return { resetCount: 1 };
+      })()`);
+    }
+    return evaluateInEntry(entry, `(() => {
+      const nodes = Array.from(document.querySelectorAll("[data-mc-design-orig-style]"));
+      for (const el of nodes) {
+        const orig = el.getAttribute("data-mc-design-orig-style") || "";
+        if (orig) el.setAttribute("style", orig);
+        else el.removeAttribute("style");
+        el.removeAttribute("data-mc-design-orig-style");
+      }
+      return { resetCount: nodes.length };
+    })()`);
   }
   throw new Error(`Unsupported browser page command: ${payload.action}`);
 }
