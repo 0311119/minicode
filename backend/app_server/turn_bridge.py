@@ -899,12 +899,16 @@ async def run_thread_turn(
     artifact_store: ArtifactStore | None = None
     context_builder: Any | None = None
     owned_model_runtime: ModelRuntime | None = None
+    run_context: Any | None = None
     record: Any | None = None
     assistant_msg_id = f"ast_{uuid.uuid4().hex}"
     status = "completed"
+    done_status = ""
+    done_reason = ""
     error_payload: dict[str, Any] | None = None
     recoverable_error_payload: dict[str, Any] | None = None
     completed_emitted = False
+    last_notified_goal_key: tuple[Any, ...] | None = None
 
     started_messages: set[str] = set()
     completed_messages: set[str] = set()
@@ -1304,6 +1308,65 @@ async def run_thread_turn(
         async def _on_steer_consumed(item: TurnInput) -> None:
             await _persist_steered_user(item.content, item.attachments, item.user_message_id)
 
+        thread_runtime = service.thread_runtime(store_id, thread_id)
+        goals_enabled = config.feature_flags.enabled("goals")
+        if not goals_enabled:
+            wall_clock = thread_runtime.goal_wall_clock
+            wall_clock.clear_active(wall_clock.goal_id)
+        if goals_enabled and not is_plan_collaboration_mode:
+            from backend.services.goal_runtime import GoalTurnAccounting
+
+            goal_accounting = await to_thread_cancel_safe(
+                lambda: GoalTurnAccounting(
+                    repo,
+                    thread_id,
+                    wall_clock=thread_runtime.goal_wall_clock,
+                )
+            )
+        else:
+            goal_accounting = None
+
+        def _goal_state_key(serialized_goal: Mapping[str, Any]) -> tuple[Any, ...]:
+            return (
+                serialized_goal.get("threadId"),
+                serialized_goal.get("objective"),
+                serialized_goal.get("status"),
+                serialized_goal.get("tokenBudget"),
+                serialized_goal.get("tokensUsed"),
+                serialized_goal.get("timeUsedSeconds"),
+            )
+
+        initial_serialized_goal = service._serialize_thread_goal(
+            getattr(record, "goal", None),
+            thread_id=thread_id,
+        )
+        if initial_serialized_goal is not None:
+            last_notified_goal_key = _goal_state_key(initial_serialized_goal)
+
+        async def _notify_goal_updated(
+            raw_goal: Mapping[str, Any] | None,
+            *,
+            target_thread_id: str = thread_id,
+            force: bool = False,
+        ) -> None:
+            nonlocal last_notified_goal_key
+            serialized = service._serialize_thread_goal(raw_goal, thread_id=target_thread_id)
+            if serialized is None:
+                return
+            state_key = _goal_state_key(serialized)
+            if not force and target_thread_id == thread_id and state_key == last_notified_goal_key:
+                return
+            if target_thread_id == thread_id:
+                last_notified_goal_key = state_key
+            try:
+                await service._broadcast_notification(
+                    "thread/goal/updated",
+                    {"threadId": target_thread_id, "goal": serialized},
+                    trigger_session=session,
+                )
+            except Exception:
+                pass
+
         run_context = RunContext(
             cancel_event=active_turn.cancel_event,
             agent_runtime=runtime,
@@ -1311,6 +1374,9 @@ async def run_thread_turn(
             turn_input_queue=active_turn.turn_input_queue,
             acknowledge_consumed_turn_input=_on_steer_consumed,
             model_execution=model_execution,
+            conversation_repository=repo,
+            environment_thread_runtime=thread_runtime,
+            goal_accounting=goal_accounting,
         )
 
         async def _persist_compaction_item(cid: str, source_label: str = "automatic") -> None:
@@ -1544,7 +1610,20 @@ async def run_thread_turn(
                 })
 
         async def _on_runtime_emit(event_type: str, event_data: Mapping[str, Any]) -> None:
-            if event_type in {"item.started", "item.completed"} and isinstance(event_data, Mapping):
+            if not isinstance(event_data, Mapping):
+                return
+            if event_type == "goal.updated":
+                raw_goal = event_data.get("goal")
+                if isinstance(raw_goal, Mapping):
+                    target_tid = str(event_data.get("conversation_id") or thread_id).strip() or thread_id
+                    src = str(event_data.get("source") or "").strip()
+                    await _notify_goal_updated(
+                        raw_goal,
+                        target_thread_id=target_tid,
+                        force=(src in {"create_goal", "update_goal"}),
+                    )
+                return
+            if event_type in {"item.started", "item.completed"}:
                 raw_item = event_data.get("item")
                 if isinstance(raw_item, Mapping):
                     rtype = str(raw_item.get("type") or "")
@@ -1736,6 +1815,16 @@ async def run_thread_turn(
                         "turnId": turn_id,
                         **data,
                     })
+                elif etype == "goal.updated":
+                    raw_goal = data.get("goal")
+                    if isinstance(raw_goal, Mapping):
+                        target_tid = str(data.get("conversation_id") or thread_id).strip() or thread_id
+                        src = str(data.get("source") or "").strip()
+                        await _notify_goal_updated(
+                            raw_goal,
+                            target_thread_id=target_tid,
+                            force=(src in {"create_goal", "update_goal"}),
+                        )
                 elif etype == "done":
                     usage = data.get("usage")
                     if isinstance(usage, dict):
@@ -1751,6 +1840,7 @@ async def run_thread_turn(
                             },
                         })
                     done_status = str(data.get("status") or "").strip().lower()
+                    done_reason = str(data.get("reason") or "").strip()
                     if done_status == "cancelled":
                         status = "interrupted"
                         error_payload = None
@@ -1831,6 +1921,12 @@ async def run_thread_turn(
                 await sdk_session.aclose()
             except Exception:
                 pass
+        if (
+            run_context is not None
+            and run_context.environment_thread_runtime is not None
+            and getattr(run_context.environment_thread_runtime.thread_environments, "closed", False)
+        ):
+            run_context.environment_thread_runtime.thread_environments = None
         if artifact_store is not None:
             try:
                 artifact_store.shutdown()
@@ -1841,6 +1937,50 @@ async def run_thread_turn(
                 owned_model_runtime.retire()
             except Exception:
                 pass
+
+        if (
+            run_context is not None
+            and run_context.goal_accounting is not None
+            and not run_context.goal_accounting.finished
+            and active_turn.termination_reason != "deleted"
+        ):
+            finish_status = (
+                "cancelled"
+                if status == "interrupted"
+                else "failed"
+                if status == "failed"
+                else (done_status if done_status in {"completed", "partial"} else "completed")
+            )
+            try:
+                finished_goal = await to_thread_cancel_safe(
+                    lambda: run_context.goal_accounting.finish(
+                        status=finish_status,
+                        reason=done_reason,
+                    )
+                )
+            except Exception:
+                finished_goal = None
+            if isinstance(finished_goal, Mapping):
+                serialized_final = service._serialize_thread_goal(finished_goal, thread_id=thread_id)
+                if serialized_final is not None:
+                    final_key = (
+                        serialized_final.get("threadId"),
+                        serialized_final.get("objective"),
+                        serialized_final.get("status"),
+                        serialized_final.get("tokenBudget"),
+                        serialized_final.get("tokensUsed"),
+                        serialized_final.get("timeUsedSeconds"),
+                    )
+                    if final_key != last_notified_goal_key:
+                        last_notified_goal_key = final_key
+                        try:
+                            await service._broadcast_notification(
+                                "thread/goal/updated",
+                                {"threadId": thread_id, "goal": serialized_final},
+                                trigger_session=session,
+                            )
+                        except Exception:
+                            pass
 
         await _persist_turn_progress(
             status,

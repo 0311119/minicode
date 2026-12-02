@@ -1804,7 +1804,35 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._mcp_event_streams: dict[str, dict[str, Any]] = {}
         self._sample_tasks: dict[str, asyncio.Task[Any]] = {}
         self._skills_list_cache: dict[str, dict[str, Any]] = {}
+        self._thread_runtimes: dict[tuple[str, str], Any] = {}
         self._started_monotonic = time.monotonic()
+
+    def thread_runtime(self, store_id: str, thread_id: str) -> Any:
+        key = (store_id, thread_id)
+        existing = self._thread_runtimes.get(key)
+        if existing is not None:
+            return existing
+        from backend.ws.execution_context import ConversationThreadRuntime
+
+        created = ConversationThreadRuntime(store_identity=store_id, conversation_id=thread_id)
+        self._thread_runtimes[key] = created
+        return created
+
+    def _sync_thread_goal_wall_clock(self, thread_id: str, goal: Mapping[str, Any] | None) -> None:
+        try:
+            store_id = self.repository.store_instance_id()
+        except Exception:
+            return
+        rt = self._thread_runtimes.get((store_id, thread_id))
+        if rt is None:
+            return
+        wall_clock = getattr(rt, "goal_wall_clock", None)
+        if wall_clock is None:
+            return
+        if goal:
+            wall_clock.restore(goal)
+        else:
+            wall_clock.clear_active(wall_clock.goal_id)
 
     def _invalidate_skills_cache(self) -> None:
         self._skills_list_cache.clear()
@@ -3312,6 +3340,25 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 return fallback
         return fallback
 
+    _GOAL_STATUS_WIRE_TO_INTERNAL: dict[str, str] = {
+        "active": "active",
+        "paused": "paused",
+        "blocked": "blocked",
+        "usageLimited": "usage_limited",
+        "budgetLimited": "budget_limited",
+        "usage_limited": "usage_limited",
+        "budget_limited": "budget_limited",
+        "complete": "complete",
+    }
+    _GOAL_STATUS_INTERNAL_TO_WIRE: dict[str, str] = {
+        "active": "active",
+        "paused": "paused",
+        "blocked": "blocked",
+        "usage_limited": "usageLimited",
+        "budget_limited": "budgetLimited",
+        "complete": "complete",
+    }
+
     @classmethod
     def _serialize_thread_goal(cls, goal: Mapping[str, Any] | None, *, thread_id: str) -> dict[str, Any] | None:
         if not goal:
@@ -3321,10 +3368,12 @@ class AppServerService(AppServerExtendedHandlersMixin):
             return None
         now_sec = int(time.time())
         budget = goal.get("token_budget")
+        raw_status = str(goal.get("status") or "active").strip()
+        wire_status = cls._GOAL_STATUS_INTERNAL_TO_WIRE.get(raw_status, raw_status)
         return {
             "threadId": thread_id,
             "objective": objective,
-            "status": str(goal.get("status") or "active"),
+            "status": wire_status,
             "tokenBudget": int(budget) if isinstance(budget, int) and not isinstance(budget, bool) else None,
             "tokensUsed": int(goal.get("tokens_used") or 0),
             "timeUsedSeconds": int(goal.get("time_used_seconds") or 0),
@@ -3360,11 +3409,10 @@ class AppServerService(AppServerExtendedHandlersMixin):
 
         if raw_objective is not None and (not isinstance(raw_objective, str) or not raw_objective.strip()):
             raise JsonRpcError(INVALID_PARAMS, "objective must be a non-empty string")
-        valid_statuses = {"active", "paused", "blocked", "usage_limited", "budget_limited", "complete"}
         if raw_status is not None:
-            if not isinstance(raw_status, str) or raw_status.strip().lower() not in valid_statuses:
+            if not isinstance(raw_status, str) or raw_status.strip() not in self._GOAL_STATUS_WIRE_TO_INTERNAL:
                 raise JsonRpcError(INVALID_PARAMS, f"Invalid goal status: {raw_status}")
-            normalized_status = raw_status.strip().lower()
+            normalized_status = self._GOAL_STATUS_WIRE_TO_INTERNAL[raw_status.strip()]
         else:
             normalized_status = None
         if has_budget and raw_budget is not None and (
@@ -3390,8 +3438,13 @@ class AppServerService(AppServerExtendedHandlersMixin):
             next_goal["updated_at"] = utc_now_iso()
 
         await to_thread_cancel_safe(self.repository.update_goal, tid, next_goal)
+        self._sync_thread_goal_wall_clock(tid, next_goal)
         serialized = self._serialize_thread_goal(next_goal, thread_id=tid)
-        await session.notify("thread/goal/updated", {"threadId": tid, "goal": serialized})
+        await self._broadcast_notification(
+            "thread/goal/updated",
+            {"threadId": tid, "goal": serialized},
+            trigger_session=session,
+        )
         return {"goal": serialized}
 
     async def handle_thread_goal_clear(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
@@ -3405,6 +3458,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         if not had_goal:
             return {"cleared": False}
         await to_thread_cancel_safe(self.repository.update_goal, tid, {})
+        self._sync_thread_goal_wall_clock(tid, None)
         await self._broadcast_notification("thread/goal/cleared", {"threadId": tid}, trigger_session=session)
         return {"cleared": True}
 
