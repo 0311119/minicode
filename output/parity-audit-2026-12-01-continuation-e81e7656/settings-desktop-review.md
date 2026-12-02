@@ -80,3 +80,10 @@ Wave 28 (`067c2348`) 进一步接回此前被隐藏/孤立的设置模块并修�
 - `CodeNavigationTab.tsx` 顶部新增「审查指令」分组（支持在工作区打开 `AGENTS.md` / `SECURITY.md`）；
 - `GeneralTab.tsx` / `settingsSearch.ts` 修复「打开源许可证」→「开源许可证」翻译；
 - `desktop/open-targets.js` 补齐 Linux 平台外部编辑器/文件管理器探测（`linuxTargets`）。`desktop/open-targets.test.js`（17/17）、`tsc`/`build`/`check:ui-debt` 与 7 个 Vitest 套件（208/208 passed）全通过。
+
+Wave 29（`3677f74c` + `7aaff8b0`）补齐桌面交互细节、偏好项与内置浏览器书签链路：
+- `desktop/task-presence.js` 新增 Dock/任务栏未读数字角标同步 `syncBadge()`（`app.setBadgeCount` + `app.dock.setBadge`）与 `updateThreadTitle(remoteHostId, conversationId, title)`；`frontend/index.html` 在 `#root` 内增加随主题切换的轻量启动骨架屏（`node --test desktop/task-presence.test.js` 4/4 passed）；
+- `backend/services/git_settings_service.py`、`git-preferences.ts`、`GitPreferencesSettings.tsx` 新增 `git_based_review`（基于 Git 的审阅）开关（`pytest backend/tests/test_git_settings_chain.py -q` 18 passed）；
+- `NotificationsTab.tsx` 新增 `Notification.permission === "denied"` 权限受限提示横幅；
+- `workbench-preferences.ts`、`ui-polish.css`、`AppearanceTab.tsx` 新增 `fullWidthPages`（全宽页面）与 `smartPunctuation`（智能标点）偏好（4 个 Vitest 套件 142/142 passed）；
+- `BrowserPanel.tsx` / `browserBookmarks.ts` / `desktop/browser-profile-import.js` 新增内置浏览器书签星标、可切换显示模式书签栏、地址栏键盘实时联想与 Chromium `Bookmarks` 读取导出（`node --test desktop/browser-profile-import.test.js` 4/4 passed；`BrowserPanel.test.tsx` + `language.chain.test.tsx` 117/117 passed）。

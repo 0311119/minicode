@@ -231,5 +231,6 @@
 2. 部分参考页面末级chunk不在当前本地包中；缺失素材与第一方云端/账号/设备能力不能靠自创界面或本地替代协议补齐。
 3. [FE-PROCESS-FAILURE-SUMMARY-PARITY] 已修复（`4a97ee91` + `01925335`，复核通过）：`AgentProcessSummary.tsx` 与 `AgentTurn.tsx` 已对齐参考 `worked` / `stopped` 状态映射与耗时单位（失败轮次不再无条件渲染“处理失败”），复跑 `AgentProcessSummary.test.tsx`（14）+ `ChatTurn.test.tsx`（33）合计 **47/47 passed**（真实 Electron 长脚本终态整套验证仍需独立执行；逐页启动检查仅覆盖页面加载与已执行交互，不代表每一控件所有状态的 1:1）。
 4. 仍成立的编辑器/协议功能差距未被本批全部实现。保留逐条证据、实际优先级与范围，不能因测试通过把全清单勾完。
+5. Wave 29（`3677f74c` + `7aaff8b0`，已验证并入）：完成 Batch 88（`desktop/task-presence.js` Dock 未读角标与会话标题同步、`frontend/index.html` 主题启动骨架屏、`git_based_review` 偏好开关、`NotificationsTab` 权限拒绝横幅、`AppearanceTab` 全宽页面与智能标点开关：`task-presence.test.js` 4/4、`test_git_settings_chain.py` 18 passed、4 个 Vitest 套件 142/142 passed）与 Batch 89（内置浏览器书签星标、可切换模式书签栏、地址栏实时补全及 Chromium `Bookmarks` 读取器：`browser-profile-import.test.js` 4/4、`BrowserPanel.test.tsx` + `language.chain.test.tsx` 117/117 passed）。其余未触及缺口（如浏览器 Design Mode CSS 调优浮层、独立拆分窗口/原生文件拖拽、文件与 URL 默认处理注册、独立 Pull Requests 路由、Tectonic 编译及剩余 AppServer WS→RPC 桥接）仍保留待后续推进。
 
 本地输出仅保存本次审计材料；产品文件按职责分配，独立复审见 [integration-review.md](integration-review.md)。不推送、不创建 PR，不修改 README，不触碰原聊天或用户未保存内容。
