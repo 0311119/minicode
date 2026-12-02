@@ -469,14 +469,16 @@ def build_restored_context_builder(
         if role not in {"user", "assistant"}:
             continue
         content = str(msg.get("content") or "")
-        if role == "assistant" and not content.strip():
+        if role == "assistant":
             calls = msg.get("tool_calls") or []
             summaries = [
                 f"{c.get('name', 'tool')}: {c.get('summary') or c.get('output') or ''}"
                 for c in calls
                 if isinstance(c, dict)
             ]
-            content = "\n".join(part for part in summaries if part).strip()
+            summary_block = "\n".join(part for part in summaries if part).strip()
+            if summary_block:
+                content = f"{content}\n{summary_block}".strip() if content.strip() else summary_block
         if not content:
             continue
         synthesized.append({
@@ -612,7 +614,9 @@ async def run_thread_turn(
     active_turn: ActiveTurn,
 ) -> None:
     """Execute one MiniCode SDK turn and emit Codex v2 notifications on `session`."""
+    from backend.agent.execution_journal import execution_journal_owner
     from backend.agent.run_context import RunContext
+    from backend.agent.runtime import default_runtime
     from backend.artifact.store import ArtifactStore
     from backend.config import load_config
     from backend.llm.model_registry import create_session_llm
@@ -625,6 +629,7 @@ async def run_thread_turn(
     artifact_store: ArtifactStore | None = None
     context_builder: Any | None = None
     record: Any | None = None
+    assistant_msg_id = f"ast_{uuid.uuid4().hex}"
     status = "completed"
     error_payload: dict[str, Any] | None = None
     recoverable_error_payload: dict[str, Any] | None = None
@@ -643,6 +648,92 @@ async def run_thread_turn(
             await session.notify(method, payload)
         except Exception:
             pass
+
+    async def _persist_turn_progress(
+        terminal_status: str,
+        error_obj: dict[str, Any] | None = None,
+        *,
+        persist_empty_assistant: bool = False,
+    ) -> None:
+        if record is None or active_turn.termination_reason == "deleted":
+            return
+        try:
+            exists = (await to_thread_cancel_safe(repo.get_conversation_summary, thread_id)) is not None
+        except Exception:
+            exists = False
+        if not exists:
+            return
+
+        assistant_text = "".join(final_chunks)
+        reasoning_text = "".join(reasoning_chunks)
+        if (
+            persist_empty_assistant
+            or assistant_text
+            or turn_tool_calls
+            or reasoning_text
+            or terminal_status != "completed"
+            or bool(error_obj)
+        ):
+            blocks: list[dict[str, Any]] = []
+            if reasoning_text:
+                blocks.append({
+                    "type": "thinking",
+                    "content": reasoning_text,
+                    "source": "summary",
+                    "provider_reasoning_type": "reasoning_summary_text",
+                })
+            for call in turn_tool_calls:
+                blocks.append({"type": "tool_call", "record": call})
+            if assistant_text:
+                blocks.append({
+                    "type": "text",
+                    "content": assistant_text,
+                    "source": "partial" if terminal_status in {"interrupted", "in_progress"} else "model_final",
+                    "status": "partial" if terminal_status in {"interrupted", "in_progress"} else "completed",
+                })
+            assistant_msg: dict[str, Any] = {
+                "id": assistant_msg_id,
+                "role": "assistant",
+                "content": assistant_text,
+                "turn_id": turn_id,
+                "timestamp": int(time.time() * 1000),
+                "terminal_status": terminal_status,
+            }
+            if terminal_status == "failed" and isinstance(error_obj, dict) and error_obj:
+                assistant_msg["turn_error"] = copy.deepcopy(error_obj)
+                err_message = str(error_obj.get("message") or "").strip()
+                if err_message:
+                    assistant_msg["failure_message"] = err_message
+            if reasoning_text:
+                assistant_msg["thinking"] = reasoning_text
+            if turn_tool_calls:
+                assistant_msg["tool_calls"] = copy.deepcopy(turn_tool_calls)
+            if blocks:
+                assistant_msg["blocks"] = blocks
+            try:
+                await to_thread_cancel_safe(
+                    repo.upsert_transcript_message,
+                    thread_id,
+                    assistant_msg,
+                )
+            except Exception:
+                pass
+
+        if sdk_session is not None:
+            live_cb = getattr(sdk_session, "context_builder", None)
+            if live_cb is not None and callable(getattr(live_cb, "export_snapshot", None)):
+                try:
+                    exported = live_cb.export_snapshot()
+                    if isinstance(exported, dict):
+                        latest_rec = await to_thread_cancel_safe(repo.get_conversation, thread_id)
+                        old_snap = getattr(latest_rec, "context_snapshot", None) if latest_rec is not None else getattr(record, "context_snapshot", None)
+                        if isinstance(old_snap, dict):
+                            for snap_key, snap_val in old_snap.items():
+                                if str(snap_key).startswith("app_server_") and snap_key not in exported:
+                                    exported[snap_key] = copy.deepcopy(snap_val)
+                        await to_thread_cancel_safe(repo.save_context_snapshot, thread_id, exported)
+                except Exception:
+                    pass
 
     try:
         record = await to_thread_cancel_safe(repo.get_conversation, thread_id)
@@ -746,6 +837,7 @@ async def run_thread_turn(
             "threadId": thread_id,
             "turn": {"id": turn_id, "status": "inProgress", "items": []},
         })
+        await _persist_turn_progress("in_progress", persist_empty_assistant=True)
 
         pending_approvals: dict[str, asyncio.Future[dict[str, Any]]] = {}
         approval_specs: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -800,6 +892,11 @@ async def run_thread_turn(
                 fut.set_result(decision)
             return decision
 
+        runtime = default_runtime()
+        store_id = await to_thread_cancel_safe(repo.store_instance_id)
+        journal = runtime.execution_journal(
+            execution_journal_owner("conversation", store_id, thread_id)
+        )
         sdk_session = create_session(
             session_id=thread_id,
             llm=llm_adapter,
@@ -811,7 +908,11 @@ async def run_thread_turn(
             context_builder=context_builder,
             workspace_root=cwd,
             config=config,
-            metadata={"conversation_id": thread_id, "run_id": turn_id},
+            metadata={
+                "conversation_id": thread_id,
+                "run_id": turn_id,
+                "assistant_message_id": assistant_msg_id,
+            },
         )
 
         active_turn.turn_input_queue.begin_turn(turn_id)
@@ -836,6 +937,8 @@ async def run_thread_turn(
 
         run_context = RunContext(
             cancel_event=active_turn.cancel_event,
+            agent_runtime=runtime,
+            execution_journal=journal,
             turn_input_queue=active_turn.turn_input_queue,
             acknowledge_consumed_turn_input=_on_steer_consumed,
         )
@@ -932,6 +1035,7 @@ async def run_thread_turn(
                                 "text": final_item_text,
                             },
                         })
+                        await _persist_turn_progress("in_progress")
                     else:
                         await session.notify("item/completed", {
                             "threadId": thread_id,
@@ -1038,6 +1142,7 @@ async def run_thread_turn(
                     if isinstance(exit_code, int):
                         call_record["exitCode"] = exit_code
                     turn_tool_calls.append(call_record)
+                    await _persist_turn_progress("in_progress")
                 elif etype == "turn.diff.updated":
                     await session.notify("turn/diff/updated", {
                         "threadId": thread_id,
@@ -1147,75 +1252,11 @@ async def run_thread_turn(
             except Exception:
                 pass
 
-        assistant_text = "".join(final_chunks)
-        reasoning_text = "".join(reasoning_chunks)
-        can_persist_turn = False
-        if record is not None and active_turn.termination_reason != "deleted":
-            try:
-                can_persist_turn = (
-                    await to_thread_cancel_safe(repo.get_conversation_summary, thread_id)
-                ) is not None
-            except Exception:
-                can_persist_turn = False
-
-        if can_persist_turn and (assistant_text or turn_tool_calls or reasoning_text or status != "completed" or bool(error_payload)):
-            blocks: list[dict[str, Any]] = []
-            if reasoning_text:
-                blocks.append({
-                    "type": "thinking",
-                    "content": reasoning_text,
-                    "source": "summary",
-                    "provider_reasoning_type": "reasoning_summary_text",
-                })
-            for call in turn_tool_calls:
-                blocks.append({"type": "tool_call", "record": call})
-            if assistant_text:
-                blocks.append({
-                    "type": "text",
-                    "content": assistant_text,
-                    "source": "partial" if status == "interrupted" else "model_final",
-                    "status": "partial" if status == "interrupted" else "completed",
-                })
-            assistant_msg: dict[str, Any] = {
-                "id": f"ast_{uuid.uuid4().hex}",
-                "role": "assistant",
-                "content": assistant_text,
-                "turn_id": turn_id,
-                "timestamp": int(time.time() * 1000),
-                "terminal_status": status,
-            }
-            if status == "failed" and isinstance(error_payload, dict) and error_payload:
-                assistant_msg["turn_error"] = copy.deepcopy(error_payload)
-                err_message = str(error_payload.get("message") or "").strip()
-                if err_message:
-                    assistant_msg["failure_message"] = err_message
-            if reasoning_text:
-                assistant_msg["thinking"] = reasoning_text
-            if turn_tool_calls:
-                assistant_msg["tool_calls"] = turn_tool_calls
-            if blocks:
-                assistant_msg["blocks"] = blocks
-            try:
-                await to_thread_cancel_safe(
-                    repo.append_transcript_message,
-                    thread_id,
-                    assistant_msg,
-                )
-            except Exception:
-                pass
-
-        if can_persist_turn and sdk_session is not None:
-            live_cb = getattr(sdk_session, "context_builder", None)
-            if live_cb is not None and callable(getattr(live_cb, "export_snapshot", None)):
-                try:
-                    exported = live_cb.export_snapshot()
-                    if isinstance(exported, dict):
-                        old_snap = getattr(record, "context_snapshot", None)
-                        if isinstance(old_snap, dict) and "app_server_policy" in old_snap:
-                            exported["app_server_policy"] = copy.deepcopy(old_snap["app_server_policy"])
-                        await to_thread_cancel_safe(repo.save_context_snapshot, thread_id, exported)
-                except Exception:
-                    pass
+        await _persist_turn_progress(
+            status,
+            error_payload,
+            persist_empty_assistant=(record is not None),
+        )
 
         if not completed_emitted:
             completed_emitted = True

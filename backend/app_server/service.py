@@ -459,7 +459,7 @@ def _extract_transcript_turns(
         if role == "assistant":
             terminal = str(msg.get("terminal_status") or "").strip().lower()
             if turn["id"] not in active_set:
-                if terminal in {"interrupted", "cancelled"}:
+                if terminal in {"interrupted", "cancelled", "in_progress", "partial", "running"}:
                     turn["status"] = "interrupted"
                     turn["error"] = None
                 elif terminal == "failed":

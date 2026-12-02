@@ -151,6 +151,7 @@ export function MonacoDiffView({
   readOnlyRef.current = readOnly;
   const onChangeModifiedRef = useRef(onChangeModified);
   onChangeModifiedRef.current = onChangeModified;
+  const suppressOnChangeRef = useRef(false);
   const contentListenerRef = useRef<{ dispose: () => void } | null>(null);
   useEffect(() => () => {
     contentListenerRef.current?.dispose();
@@ -204,6 +205,16 @@ export function MonacoDiffView({
   useLayoutEffect(() => {
     if (diffEditorRef.current) applySourceLineNumbers(diffEditorRef.current);
   }, [originalLines, modifiedLines]);
+  useEffect(() => {
+    const model = diffEditorRef.current?.getModifiedEditor()?.getModel();
+    if (!model || model.getValue() === modified) return;
+    suppressOnChangeRef.current = true;
+    try {
+      model.setValue(modified);
+    } finally {
+      suppressOnChangeRef.current = false;
+    }
+  }, [modified]);
   const viewPath = `minicode-diff://preview/${encodeURIComponent(instanceId)}/${encodeURIComponent(filePath || (language === "typescript" ? "preview.ts" : language === "javascript" ? "preview.js" : "preview"))}`;
   const onOwnedMount = useOwnedDiffModelCleanup(viewPath);
   const scriptExtension = /(?:\.d)?\.[cm]?[jt]sx?$/i.exec(filePath)?.[0] ?? (language === "typescript" ? ".ts" : language === "javascript" ? ".js" : "");
@@ -296,7 +307,7 @@ export function MonacoDiffView({
             applySourceLineNumbers(editor);
             contentListenerRef.current?.dispose();
             contentListenerRef.current = editor.getModifiedEditor().onDidChangeModelContent(() => {
-              if (readOnlyRef.current) return;
+              if (readOnlyRef.current || suppressOnChangeRef.current) return;
               onChangeModifiedRef.current?.(editor.getModifiedEditor().getValue());
             });
           }}

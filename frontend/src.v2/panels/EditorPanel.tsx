@@ -1628,17 +1628,26 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         if (saveOwner?.session_id !== currentOwner?.session_id
           || saveOwner?.conversation_id !== currentOwner?.conversation_id
           || saveOwner?.environment_id !== currentOwner?.environment_id) return { path: currentTab.path, status: "ignored" };
+        const pathRenamed = !editorPathsEqual(currentTab.path, savePath, saveWorkspace);
+        const ownerUriMoved = Boolean(
+          saveOwner?.path_uri
+          && currentOwner?.path_uri
+          && saveOwner.path_uri !== currentOwner.path_uri,
+        );
         const currentPath = currentTab.path;
         const saveIsVisible = workspaceRootsEqual(state.workingDirectory, saveWorkspace)
           && editorPathsEqual(state.activeTabPath, currentPath, saveWorkspace);
         if (result.ok) {
+          const nextSavedOwner = (pathRenamed || ownerUriMoved)
+            ? (registeredSettingsEditorOwner(currentPath, saveWorkspace) ?? currentTab.workspaceOwner)
+            : (registeredSettingsEditorOwner(currentPath, saveWorkspace) ?? workspaceFileOwner(result.file));
           markTabSaved(
             currentPath,
             saveContent,
             result.file.content_hash,
             result.file.size_bytes ?? result.file.size,
             saveWorkspace,
-            registeredSettingsEditorOwner(currentPath, saveWorkspace) ?? workspaceFileOwner(result.file),
+            nextSavedOwner,
           );
           if (currentTab.externalChanged && workspaceRootsEqual(state.workingDirectory, saveWorkspace)) {
             void reloadFileFromDisk(currentPath, { silent: true, preserveEdits: true });
@@ -1846,6 +1855,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         return;
       }
       const warning = applyFileSnapshot(path, snapshot);
+      setCompareView((prev) => (prev && editorPathsEqual(prev.path, path, directory) ? { ...prev, modified: snapshot.content } : prev));
       if (!silent) pushToast(warning || tr("已从磁盘重新加载 {v0}。", { v0: basename(path) }), warning ? "warning" : "success", warning ? 3500 : 1800);
     } catch (error) {
       if (!canCommit()) return;
@@ -2805,13 +2815,25 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                 <LazyMonacoDiffView
                   patch=""
                   originalContent={compareView.original}
-                  modifiedContent={compareView.modified}
+                  modifiedContent={compareView.editable ? activeTab.content : compareView.modified}
                   filePath={activeTab.path}
                   language={language}
                   headerLabel={compareView.title}
                   height="100%"
                   readOnly={!compareView.editable}
-                  onChangeModified={compareView.editable ? (nextValue) => updateTabContent(activeTab.path, nextValue) : undefined}
+                  onChangeModified={compareView.editable ? (() => {
+                    const targetTabId = activeTab.id;
+                    const targetPath = activeTab.path;
+                    const targetWorkspace = workingDirectory;
+                    return (nextValue: string) => {
+                      const state = useAppStore.getState();
+                      if (!workspaceRootsEqual(state.workingDirectory, targetWorkspace)) return;
+                      const currentTab = state.editorTabs.find((tab) => tab.id === targetTabId);
+                      if (!currentTab || !editorPathsEqual(currentTab.path, targetPath, targetWorkspace)) return;
+                      if (currentTab.content === nextValue) return;
+                      updateTabContent(currentTab.path, nextValue);
+                    };
+                  })() : undefined}
                 />
               </Suspense>
             </div>

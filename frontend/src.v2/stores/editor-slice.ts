@@ -489,21 +489,30 @@ export const createEditorSlice: StateCreator<AppStore, [], [], EditorSlice> = (s
     },
     markTabSaved: (path, savedContent, contentHash, sizeBytes, workspaceRoot = get().workingDirectory, workspaceOwner) => {
       const normalizedPath = normalizeEditorPath(path, workspaceRoot);
+      const encodedTail = normalizedPath.split("/").map((segment) => encodeURIComponent(segment)).join("/");
       updateWorkspace(workspaceRoot, (s) => ({
-        editorTabs: s.editorTabs.map((tab) =>
-          editorPathsEqual(tab.path, normalizedPath, workspaceRoot)
-            ? {
-                ...tab,
-                original: savedContent,
-                contentHash,
-                sizeBytes,
-                externalChanged: false,
-                error: null,
-                draftRestored: false,
-                ...(workspaceOwner ? { workspaceOwner } : {}),
-              }
-            : tab,
-        ),
+        editorTabs: s.editorTabs.map((tab) => {
+          if (!editorPathsEqual(tab.path, normalizedPath, workspaceRoot)) return tab;
+          const prevOwner = tab.workspaceOwner;
+          const keepPrevOwner = Boolean(
+            workspaceOwner?.path_uri
+            && prevOwner?.path_uri
+            && workspaceOwner.path_uri !== prevOwner.path_uri
+            && prevOwner.path_uri.endsWith(`/${encodedTail}`)
+            && !workspaceOwner.path_uri.endsWith(`/${encodedTail}`),
+          );
+          const nextOwner = keepPrevOwner ? prevOwner : (workspaceOwner ?? prevOwner);
+          return {
+            ...tab,
+            original: savedContent,
+            contentHash,
+            sizeBytes,
+            externalChanged: false,
+            error: null,
+            draftRestored: false,
+            ...(nextOwner ? { workspaceOwner: nextOwner } : {}),
+          };
+        }),
       }));
       notifyTrackedEditModelBaseline({
         workspaceRoot,
