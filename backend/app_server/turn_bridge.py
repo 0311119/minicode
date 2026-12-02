@@ -127,7 +127,13 @@ def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[
     from backend.config_helpers import _normalize_provider
 
     data = params or {}
-    model = str(data.get("model") or "").strip()
+    raw_collab = data.get("collaborationMode")
+    collab_settings = (
+        raw_collab.get("settings")
+        if isinstance(raw_collab, dict) and isinstance(raw_collab.get("settings"), dict)
+        else {}
+    )
+    model = str(data.get("model") or collab_settings.get("model") or "").strip()
     raw_model_provider = str(data.get("modelProvider") or "").strip()
     raw_legacy_provider = str(data.get("provider") or "").strip()
     if raw_model_provider and raw_legacy_provider:
@@ -144,7 +150,14 @@ def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[
                 provider = profile["profile_id"]
             else:
                 raise ValueError(str(exc)) from exc
-    reasoning_effort = str(data.get("reasoningEffort") or "").strip()
+    raw_effort = str(data.get("effort") or "").strip()
+    raw_reasoning_effort = str(data.get("reasoningEffort") or "").strip()
+    if raw_effort and raw_reasoning_effort and raw_effort.lower() != raw_reasoning_effort.lower():
+        raise ValueError("Conflicting effort and reasoningEffort parameters")
+    collab_effort = str(
+        collab_settings.get("reasoning_effort") or collab_settings.get("reasoningEffort") or ""
+    ).strip()
+    reasoning_effort = raw_effort or raw_reasoning_effort or collab_effort
 
     resolved: dict[str, str] = {}
     if model:

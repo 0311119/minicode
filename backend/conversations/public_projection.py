@@ -1283,6 +1283,8 @@ def project_public_conversation(
         ("projectless_output_dir", 4_096),
         ("projectless_browser_root", 4_096),
         ("git_branch", 1_024),
+        ("git_sha", 128),
+        ("git_origin_url", 4_096),
         ("worktree_path", 4_096),
         ("parent_conversation_id", 1_024),
         ("attached_to_thread_id", 1_024),

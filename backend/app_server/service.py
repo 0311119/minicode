@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - Windows fallback
     pty = None  # type: ignore[assignment]
     termios = None  # type: ignore[assignment]
 from typing import Any, Callable
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 import uuid
 
 from backend.agent.conversation_query_guard import conversation_query_guards
@@ -347,6 +347,158 @@ def _load_remote_plugin_auth() -> tuple[str, str | None]:
     raise JsonRpcError(INVALID_REQUEST, "chatgpt authentication required for remote plugin catalog")
 
 
+def _sanitize_git_origin_url(raw: str) -> str:
+    """Strip embedded userinfo credentials from scheme-based Git remote URLs."""
+    text = raw.strip()
+    if "://" not in text:
+        return text
+    parsed = urlsplit(text)
+    if parsed.username is None and parsed.password is None:
+        return text
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _serialize_git_info(summary_or_record: Any) -> dict[str, str | None] | None:
+    branch = str(getattr(summary_or_record, "git_branch", "") or "").strip() or None
+    sha = str(getattr(summary_or_record, "git_sha", "") or "").strip() or None
+    origin_url = str(getattr(summary_or_record, "git_origin_url", "") or "").strip() or None
+    if branch is None and sha is None and origin_url is None:
+        return None
+    return {"sha": sha, "branch": branch, "originUrl": origin_url}
+
+
+def _extract_disabled_plugin_ids(record: Any | None) -> list[str]:
+    if record is None:
+        return []
+    snapshot = getattr(record, "context_snapshot", None)
+    if not isinstance(snapshot, Mapping):
+        return []
+    settings = snapshot.get("app_server_settings")
+    if not isinstance(settings, Mapping):
+        return []
+    raw = settings.get("disabled_plugin_ids")
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if isinstance(item, str)]
+
+
+def _sandbox_mode_to_policy_wire(sandbox_mode: str) -> dict[str, Any]:
+    token = str(sandbox_mode or "").strip().lower().replace("_", "-")
+    if token == "read-only":
+        return {"type": "readOnly"}
+    if token == "danger-full-access":
+        return {"type": "dangerFullAccess"}
+    if token == "external-sandbox":
+        return {"type": "externalSandbox"}
+    return {"type": "workspaceWrite"}
+
+
+def _carry_app_server_snapshot_keys(
+    source_snapshot: Any,
+    target_snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    if isinstance(source_snapshot, Mapping):
+        for key, value in source_snapshot.items():
+            if str(key).startswith("app_server_") and key not in target_snapshot:
+                target_snapshot[key] = copy.deepcopy(value)
+    return target_snapshot
+
+
+def _build_thread_settings_snapshot(
+    record: Any,
+    *,
+    config: Any | None = None,
+    default_workspace: Path | None = None,
+) -> dict[str, Any]:
+    selection = dict(getattr(record, "model_selection", None) or {})
+    snapshot = getattr(record, "context_snapshot", None)
+    policy = snapshot.get("app_server_policy") if isinstance(snapshot, Mapping) else None
+    policy = policy if isinstance(policy, Mapping) else {}
+    stored_settings = snapshot.get("app_server_settings") if isinstance(snapshot, Mapping) else None
+    stored_settings = stored_settings if isinstance(stored_settings, Mapping) else {}
+
+    model = str(selection.get("model") or "").strip()
+    model_provider = str(selection.get("provider") or "").strip()
+    effort = str(selection.get("reasoning_effort") or "").strip()
+    if config is not None and getattr(config, "llm", None) is not None:
+        if not model:
+            model = str(getattr(config.llm, "model", "") or "").strip()
+        if not model_provider:
+            model_provider = str(getattr(config.llm, "provider", "") or "").strip()
+        if not effort:
+            effort = str(getattr(config.llm, "reasoning_effort", "") or "").strip()
+
+    cwd = str(
+        getattr(record, "execution_cwd", "")
+        or getattr(record, "workspace_root", "")
+        or (str(default_workspace) if default_workspace is not None else "")
+    )
+    approval_policy = policy.get("approval_policy")
+    if approval_policy is None or approval_policy == "":
+        perm_mode = str(getattr(record, "permission_mode", "confirm") or "confirm").strip().lower()
+        approval_policy = "never" if perm_mode == "full" else "on-request"
+    sandbox_mode = str(policy.get("sandbox_mode") or "workspace-write").strip() or "workspace-write"
+    stored_sandbox_policy = stored_settings.get("sandbox_policy")
+    sandbox_policy = (
+        copy.deepcopy(dict(stored_sandbox_policy))
+        if isinstance(stored_sandbox_policy, Mapping) and stored_sandbox_policy.get("type")
+        else _sandbox_mode_to_policy_wire(sandbox_mode)
+    )
+    stored_collab = stored_settings.get("collaboration_mode")
+    if isinstance(stored_collab, Mapping):
+        collab_mode_kind = str(stored_collab.get("mode") or "default").strip() or "default"
+        raw_collab_settings = stored_collab.get("settings")
+        collab_settings_map = raw_collab_settings if isinstance(raw_collab_settings, Mapping) else {}
+        collab_model = str(collab_settings_map.get("model") or model or "")
+        collab_effort = (
+            collab_settings_map.get("reasoning_effort")
+            if "reasoning_effort" in collab_settings_map
+            else (effort or None)
+        )
+        collab_dev_inst = (
+            collab_settings_map.get("developer_instructions")
+            if "developer_instructions" in collab_settings_map
+            else None
+        )
+    else:
+        collab_mode_kind = "plan" if str(getattr(record, "agent_mode", "") or "").strip().lower() == "plan" else "default"
+        collab_model = model
+        collab_effort = effort or None
+        collab_dev_inst = None
+
+    personality = policy.get("personality")
+    if personality is None:
+        personality = stored_settings.get("personality")
+
+    return {
+        "disabledPluginIds": _extract_disabled_plugin_ids(record),
+        "cwd": cwd,
+        "approvalPolicy": approval_policy,
+        "approvalsReviewer": str(stored_settings.get("approvals_reviewer") or "user"),
+        "sandboxPolicy": sandbox_policy,
+        "activePermissionProfile": copy.deepcopy(stored_settings.get("active_permission_profile")),
+        "model": model,
+        "modelProvider": model_provider,
+        "serviceTier": stored_settings.get("service_tier"),
+        "effort": effort or None,
+        "summary": stored_settings.get("summary"),
+        "collaborationMode": {
+            "mode": collab_mode_kind,
+            "settings": {
+                "model": collab_model,
+                "reasoning_effort": collab_effort,
+                "developer_instructions": collab_dev_inst,
+            },
+        },
+        "multiAgentMode": "explicitRequestOnly",
+        "personality": personality,
+    }
+
+
 def _serialize_thread(
     summary_or_record: Any,
     *,
@@ -377,9 +529,7 @@ def _serialize_thread(
             payload["approvalPolicy"] = policy["approval_policy"]
         if policy.get("sandbox_mode"):
             payload["sandbox"] = policy["sandbox_mode"]
-    git_branch = str(getattr(summary_or_record, "git_branch", "") or "").strip()
-    if git_branch:
-        payload["gitInfo"] = {"branch": git_branch, "sha": None, "originUrl": None}
+    payload["gitInfo"] = _serialize_git_info(summary_or_record)
     if isinstance(snapshot, dict) and "daybreak_enabled" in snapshot:
         payload["daybreakEnabled"] = snapshot["daybreak_enabled"]
     if include_turns and hasattr(summary_or_record, "transcript"):
@@ -391,16 +541,28 @@ def _serialize_thread(
     return payload
 
 
-def _build_thread_lifecycle_response(thread: dict[str, Any], *, config: Any | None = None) -> dict[str, Any]:
+def _build_thread_lifecycle_response(
+    thread: dict[str, Any],
+    *,
+    config: Any | None = None,
+    record: Any | None = None,
+) -> dict[str, Any]:
     selection = dict(thread.get("modelSelection") or {})
     model = str(thread.get("model") or selection.get("model") or "").strip()
     model_provider = str(thread.get("modelProvider") or selection.get("provider") or "").strip()
+    effort = str(selection.get("reasoning_effort") or "").strip()
     if config is not None and getattr(config, "llm", None) is not None:
         if not model:
             model = str(getattr(config.llm, "model", "") or "").strip()
         if not model_provider:
             model_provider = str(getattr(config.llm, "provider", "") or "").strip()
-    resp: dict[str, Any] = {"thread": thread}
+        if not effort:
+            effort = str(getattr(config.llm, "reasoning_effort", "") or "").strip()
+    resp: dict[str, Any] = {
+        "thread": thread,
+        "disabledPluginIds": _extract_disabled_plugin_ids(record),
+        "reasoningEffort": effort or None,
+    }
     if model:
         resp["model"] = model
     if model_provider:
@@ -808,14 +970,20 @@ def _truncate_context_snapshot_for_fork(
         native_compaction_windows,
     )
 
-    if not kept_transcript:
-        return {}, True
-
     raw_snapshot = getattr(source_record, "context_snapshot", None)
+    if not kept_transcript:
+        return _carry_app_server_snapshot_keys(raw_snapshot, {}), True
+
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
     existing_history = snapshot.get("history")
     if not isinstance(existing_history, list) or not existing_history:
-        return _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd), False
+        return (
+            _carry_app_server_snapshot_keys(
+                raw_snapshot,
+                _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd),
+            ),
+            False,
+        )
 
     dropped_has_compaction = any(_is_compaction_transcript_message(msg) for msg in dropped_transcript)
     last_kept_compact_idx = -1
@@ -838,7 +1006,13 @@ def _truncate_context_snapshot_for_fork(
     # that is not scoped strictly before the kept tail), fall back to rebuilding
     # purely from kept_transcript so no post-cutoff summary or turns leak.
     if dropped_has_compaction or (compacted_flag and last_kept_compact_idx < 0):
-        return _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd), True
+        return (
+            _carry_app_server_snapshot_keys(
+                raw_snapshot,
+                _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd),
+            ),
+            True,
+        )
 
     kept_turn_ids = {str(t.get("id") or "") for t in kept_turns if t.get("id")}
     dropped_turn_ids = {
@@ -890,10 +1064,16 @@ def _truncate_context_snapshot_for_fork(
             cut_end = user_indices[len(user_indices) - dropped_user_count]
 
     if cut_end is None or cut_end <= 0:
-        return _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd), True
+        return (
+            _carry_app_server_snapshot_keys(
+                raw_snapshot,
+                _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd),
+            ),
+            True,
+        )
 
     forked_builder = builder.fork_from(cut_end - 1)
-    return forked_builder.export_snapshot(), False
+    return _carry_app_server_snapshot_keys(raw_snapshot, forked_builder.export_snapshot()), False
 
 
 def _resolve_fs_path(raw: Any, default_root: Path) -> Path:
@@ -2080,6 +2260,22 @@ class AppServerService(AppServerExtendedHandlersMixin):
             instruction_overrides = resolve_thread_instruction_overrides(params)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        initial_snapshot: dict[str, Any] = {
+            "app_server_policy": {
+                "approval_policy": approval_policy,
+                "sandbox_mode": sandbox_mode,
+                **instruction_overrides,
+            }
+        }
+        raw_disabled_plugins = params.get("disabledPluginIds")
+        if raw_disabled_plugins is not None:
+            if not isinstance(raw_disabled_plugins, list) or not all(
+                isinstance(item, str) for item in raw_disabled_plugins
+            ):
+                raise JsonRpcError(INVALID_PARAMS, "disabledPluginIds must be an array of strings")
+            initial_snapshot["app_server_settings"] = {
+                "disabled_plugin_ids": [str(item) for item in raw_disabled_plugins],
+            }
         record = await to_thread_cancel_safe(
             self.repository.create_conversation,
             title=str(params.get("title") or "New thread"),
@@ -2087,19 +2283,13 @@ class AppServerService(AppServerExtendedHandlersMixin):
             execution_cwd=cwd,
             permission_mode=mode,
             model_selection=model_selection or None,
-            context_snapshot={
-                "app_server_policy": {
-                    "approval_policy": approval_policy,
-                    "sandbox_mode": sandbox_mode,
-                    **instruction_overrides,
-                }
-            },
+            context_snapshot=initial_snapshot,
         )
         self._loaded_threads.add(record.id)
         self._subscribe_thread(record.id, session)
         cfg = await to_thread_cancel_safe(load_config, cwd=Path(cwd))
         thread = _serialize_thread(record, include_turns=True)
-        response = _build_thread_lifecycle_response(thread, config=cfg)
+        response = _build_thread_lifecycle_response(thread, config=cfg, record=record)
         await session.notify("thread/started", {"thread": thread})
         return response
 
@@ -2160,7 +2350,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             include_turns=True,
             active_turn_ids=self._active_turn_ids_for(record.id),
         )
-        return _build_thread_lifecycle_response(thread, config=cfg)
+        return _build_thread_lifecycle_response(thread, config=cfg, record=record)
 
     async def handle_thread_fork(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -2251,7 +2441,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._subscribe_thread(cloned.id, session)
         cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
         thread = _serialize_thread(cloned, include_turns=True)
-        response = _build_thread_lifecycle_response(thread, config=cfg)
+        response = _build_thread_lifecycle_response(thread, config=cfg, record=cloned)
         await session.notify("thread/started", {"thread": thread})
         return response
 
@@ -2826,9 +3016,12 @@ class AppServerService(AppServerExtendedHandlersMixin):
         record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
         if record is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        had_goal = self._serialize_thread_goal(getattr(record, "goal", None), thread_id=tid) is not None
+        if not had_goal:
+            return {"cleared": False}
         await to_thread_cancel_safe(self.repository.update_goal, tid, {})
-        await session.notify("thread/goal/cleared", {"threadId": tid})
-        return {}
+        await self._broadcast_notification("thread/goal/cleared", {"threadId": tid}, trigger_session=session)
+        return {"cleared": True}
 
     async def handle_thread_memory_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -3433,9 +3626,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 raise JsonRpcError(INTERNAL_ERROR, f"Context compaction failed: {exc}") from exc
 
             saved_snapshot = context_builder.export_snapshot()
-            old_snap = getattr(record, "context_snapshot", None)
-            if isinstance(old_snap, dict) and "app_server_policy" in old_snap:
-                saved_snapshot["app_server_policy"] = copy.deepcopy(old_snap["app_server_policy"])
+            _carry_app_server_snapshot_keys(getattr(record, "context_snapshot", None), saved_snapshot)
             summary_text = str(summary or "").strip()
             compact_turn_id = f"compact_{uuid.uuid4().hex[:8]}"
             now_ms = int(time.time() * 1000)
@@ -4316,11 +4507,28 @@ class AppServerService(AppServerExtendedHandlersMixin):
         if git_info is not None:
             if not isinstance(git_info, Mapping):
                 raise JsonRpcError(INVALID_PARAMS, "gitInfo must be an object")
-            if "branch" in git_info:
-                branch = git_info.get("branch")
-                if branch is not None and not isinstance(branch, str):
-                    raise JsonRpcError(INVALID_PARAMS, "gitInfo.branch must be a string")
-                updated.git_branch = branch.strip() if isinstance(branch, str) else ""
+            git_field_map = (
+                ("branch", "git_branch", False),
+                ("sha", "git_sha", False),
+                ("originUrl", "git_origin_url", True),
+            )
+            if not any(wire_key in git_info for wire_key, _, _ in git_field_map):
+                raise JsonRpcError(INVALID_PARAMS, "gitInfo must include at least one field")
+            for wire_key, attr_name, sanitize_url in git_field_map:
+                if wire_key not in git_info:
+                    continue
+                raw_val = git_info.get(wire_key)
+                if raw_val is None:
+                    setattr(updated, attr_name, "")
+                    continue
+                if not isinstance(raw_val, str):
+                    raise JsonRpcError(INVALID_PARAMS, f"gitInfo.{wire_key} must be a string or null")
+                cleaned = raw_val.strip()
+                if not cleaned:
+                    raise JsonRpcError(INVALID_PARAMS, f"gitInfo.{wire_key} must be non-empty when provided")
+                if sanitize_url:
+                    cleaned = _sanitize_git_origin_url(cleaned)
+                setattr(updated, attr_name, cleaned)
 
         if "daybreakEnabled" in params:
             daybreak = params.get("daybreakEnabled")
@@ -4357,6 +4565,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         try:
             model_updates = resolve_model_override_params(params)
             mode, approval_policy, sandbox_mode = resolve_thread_policy(params, existing_record=record)
+            instruction_overrides = resolve_thread_instruction_overrides(params, existing_record=record)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
 
@@ -4367,10 +4576,106 @@ class AppServerService(AppServerExtendedHandlersMixin):
             updated.permission_mode = str(mode).strip()
         if not isinstance(updated.context_snapshot, dict):
             updated.context_snapshot = {}
+
+        existing_policy = (
+            dict(updated.context_snapshot.get("app_server_policy") or {})
+            if isinstance(updated.context_snapshot.get("app_server_policy"), Mapping)
+            else {}
+        )
         updated.context_snapshot["app_server_policy"] = {
+            **existing_policy,
             "approval_policy": approval_policy,
             "sandbox_mode": sandbox_mode,
+            **instruction_overrides,
         }
+
+        existing_settings = (
+            copy.deepcopy(dict(updated.context_snapshot.get("app_server_settings") or {}))
+            if isinstance(updated.context_snapshot.get("app_server_settings"), Mapping)
+            else {}
+        )
+        if "disabledPluginIds" in params and params["disabledPluginIds"] is not None:
+            raw_disabled = params["disabledPluginIds"]
+            if not isinstance(raw_disabled, list) or not all(
+                isinstance(item, str) for item in raw_disabled
+            ):
+                raise JsonRpcError(INVALID_PARAMS, "disabledPluginIds must be an array of strings")
+            existing_settings["disabled_plugin_ids"] = [str(item) for item in raw_disabled]
+
+        if "approvalsReviewer" in params and params["approvalsReviewer"] is not None:
+            if not isinstance(params["approvalsReviewer"], str) or not params["approvalsReviewer"].strip():
+                raise JsonRpcError(INVALID_PARAMS, "approvalsReviewer must be a non-empty string")
+            existing_settings["approvals_reviewer"] = params["approvalsReviewer"].strip()
+
+        if "sandboxPolicy" in params and params["sandboxPolicy"] is not None:
+            if not isinstance(params["sandboxPolicy"], Mapping) or not params["sandboxPolicy"].get("type"):
+                raise JsonRpcError(INVALID_PARAMS, "sandboxPolicy must be an object with 'type'")
+            existing_settings["sandbox_policy"] = copy.deepcopy(dict(params["sandboxPolicy"]))
+        elif "sandbox" in params and params["sandbox"] is not None and params["sandbox"] != "":
+            existing_settings["sandbox_policy"] = _sandbox_mode_to_policy_wire(sandbox_mode)
+
+        if "serviceTier" in params:
+            raw_tier = params["serviceTier"]
+            if raw_tier is not None and not isinstance(raw_tier, str):
+                raise JsonRpcError(INVALID_PARAMS, "serviceTier must be a string or null")
+            existing_settings["service_tier"] = raw_tier.strip() if isinstance(raw_tier, str) and raw_tier.strip() else None
+
+        if "summary" in params and params["summary"] is not None:
+            if not isinstance(params["summary"], str):
+                raise JsonRpcError(INVALID_PARAMS, "summary must be a string")
+            existing_settings["summary"] = params["summary"].strip() or None
+
+        if "personality" in params and params["personality"] is not None:
+            if not isinstance(params["personality"], str):
+                raise JsonRpcError(INVALID_PARAMS, "personality must be a string")
+            existing_settings["personality"] = params["personality"].strip() or None
+
+        if "collaborationMode" in params and params["collaborationMode"] is not None:
+            raw_collab = params["collaborationMode"]
+            if not isinstance(raw_collab, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "collaborationMode must be an object")
+            raw_mode = str(raw_collab.get("mode") or "default").strip() or "default"
+            raw_collab_settings = raw_collab.get("settings")
+            if raw_collab_settings is not None and not isinstance(raw_collab_settings, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "collaborationMode.settings must be an object")
+            collab_settings_map = dict(raw_collab_settings or {})
+            existing_settings["collaboration_mode"] = {
+                "mode": raw_mode,
+                "settings": {
+                    "model": str(
+                        collab_settings_map.get("model")
+                        or (updated.model_selection or {}).get("model")
+                        or ""
+                    ),
+                    "reasoning_effort": (
+                        collab_settings_map.get("reasoning_effort")
+                        if "reasoning_effort" in collab_settings_map
+                        else (
+                            collab_settings_map.get("reasoningEffort")
+                            if "reasoningEffort" in collab_settings_map
+                            else (updated.model_selection or {}).get("reasoning_effort")
+                        )
+                    ),
+                    "developer_instructions": collab_settings_map.get("developer_instructions"),
+                },
+            }
+            if raw_mode.lower() == "plan":
+                updated.agent_mode = "plan"
+            elif raw_mode.lower() == "default":
+                updated.agent_mode = "build"
+        elif "collaboration_mode" in existing_settings and isinstance(existing_settings["collaboration_mode"], Mapping):
+            # Keep stored collaborationMode.settings aligned with updated model/effort.
+            stored_collab = copy.deepcopy(dict(existing_settings["collaboration_mode"]))
+            stored_cs = dict(stored_collab.get("settings") or {})
+            if "model" in model_updates:
+                stored_cs["model"] = model_updates["model"]
+            if "reasoning_effort" in model_updates:
+                stored_cs["reasoning_effort"] = model_updates["reasoning_effort"]
+            stored_collab["settings"] = stored_cs
+            existing_settings["collaboration_mode"] = stored_collab
+
+        updated.context_snapshot["app_server_settings"] = existing_settings
+
         raw_cwd = params.get("cwd")
         if raw_cwd is not None:
             if not isinstance(raw_cwd, str) or not raw_cwd.strip():
@@ -4381,13 +4686,19 @@ class AppServerService(AppServerExtendedHandlersMixin):
             updated.execution_cwd = str(candidate_cwd)
 
         saved = await to_thread_cancel_safe(self.repository.save_conversation, updated)
-        thread_payload = _serialize_thread(
+        effective_cwd = Path(saved.execution_cwd or saved.workspace_root or self.default_workspace)
+        cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd, resolve_credentials=False)
+        thread_settings = _build_thread_settings_snapshot(
             saved,
-            include_turns=False,
-            active_turn_ids=self._active_turn_ids_for(tid),
+            config=cfg,
+            default_workspace=self.default_workspace,
         )
-        await session.notify("thread/settings/updated", {"threadId": tid, "thread": thread_payload})
-        return {"thread": thread_payload}
+        await self._broadcast_notification(
+            "thread/settings/updated",
+            {"threadId": tid, "threadSettings": thread_settings},
+            trigger_session=session,
+        )
+        return {}
 
     async def _resolve_marketplace_scope(
         self,

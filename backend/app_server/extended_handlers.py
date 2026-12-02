@@ -131,8 +131,9 @@ class AppServerExtendedHandlersMixin:
             settings = cfg.config_layer_stack.effective_config()
             provider = get_active_provider_id(settings) or str(getattr(cfg.llm, "provider", "") or "openai")
 
+        from backend.app_server import service as _svc
+
         cwd = str(getattr(summary, "execution_cwd", "") or getattr(summary, "workspace_root", "") or self.default_workspace)
-        branch = str(getattr(summary, "git_branch", "") or "").strip()
         transcript_path = str(self.repository.transcript_path(tid))
         return {
             "summary": {
@@ -145,7 +146,7 @@ class AppServerExtendedHandlersMixin:
                 "cwd": cwd,
                 "cliVersion": "0.1.0",
                 "source": str(getattr(summary, "thread_source", "user") or "user"),
-                "gitInfo": {"branch": branch, "sha": None, "originUrl": None} if branch else None,
+                "gitInfo": _svc._serialize_git_info(summary),
             }
         }
 
