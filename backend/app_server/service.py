@@ -22,6 +22,7 @@ import shlex
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -1330,6 +1331,8 @@ class AppServerService:
         self._exec_processes: dict[str, dict[str, Any]] = {}
         self._spawned_processes: dict[str, dict[str, Any]] = {}
         self._spawned_tasks: set[asyncio.Task[Any]] = set()
+        self._queued_messages: dict[str, list[dict[str, Any]]] = {}
+        self._elicitation_counts: dict[str, int] = {}
         self._started_monotonic = time.monotonic()
 
     def bind(self, session: JsonRpcSession) -> None:
@@ -1397,6 +1400,17 @@ class AppServerService:
             "config/mcpServer/reload": self.handle_mcp_reload,
             "mcpServer/resource/read": self.handle_mcp_resource_read,
             "mcpServer/tool/call": self.handle_mcp_tool_call,
+            "mcpServer/oauth/login": self.handle_mcp_oauth_login,
+            "mcpServer/oauth/logout": self.handle_mcp_oauth_logout,
+            "review/options": self.handle_review_options,
+            "review/start": self.handle_review_start,
+            "thread/queue/list": self.handle_thread_queue_list,
+            "thread/queue/enqueue": self.handle_thread_queue_enqueue,
+            "thread/queue/cancel": self.handle_thread_queue_cancel,
+            "thread/queue/clear": self.handle_thread_queue_clear,
+            "thread/elicitation/increment": self.handle_thread_elicitation_increment,
+            "thread/elicitation/decrement": self.handle_thread_elicitation_decrement,
+            "thread/elicitation/status": self.handle_thread_elicitation_status,
             "fs/readFile": self.handle_fs_read_file,
             "fs/writeFile": self.handle_fs_write_file,
             "fs/copy": self.handle_fs_copy,
@@ -1456,6 +1470,8 @@ class AppServerService:
             await asyncio.gather(*spawned_tasks, return_exceptions=True)
         self._spawned_tasks.clear()
         self._spawned_processes.clear()
+        self._queued_messages.clear()
+        self._elicitation_counts.clear()
 
     async def handle_initialize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         del params
@@ -2910,6 +2926,8 @@ class AppServerService:
                 if not deleted:
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
                 self._loaded_threads.discard(tid)
+                self._queued_messages.pop(tid, None)
+                self._elicitation_counts.pop(tid, None)
                 if ws_manager is not None:
                     ctx = ws_manager.execution_contexts.context_for(tid)
                     if ctx is not None and ctx.thread_runtime.store_identity == store_id:
@@ -5023,3 +5041,167 @@ class AppServerService:
             raise JsonRpcError(INVALID_PARAMS, f"Active process not found: {handle}")
         self._terminate_exec_entry(entry)
         return {}
+
+    async def _require_existing_thread(self, params: Mapping[str, Any]) -> str:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        return tid
+
+    async def handle_mcp_oauth_login(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.mcp_service import MCPServiceError, login_mcp_server
+
+        if self.mcp_manager is None:
+            raise JsonRpcError(METHOD_NOT_FOUND, "MCP manager is not configured")
+        server = str(params.get("server") or params.get("name") or "").strip()
+        if not server:
+            raise JsonRpcError(INVALID_PARAMS, "server is required")
+        try:
+            login = await login_mcp_server(self.mcp_manager, server)
+        except (MCPServiceError, KeyError, ValueError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {
+            "server": server,
+            "authorizationUrl": str(getattr(login, "authorization_url", "") or ""),
+            "loginId": str(getattr(login, "login_id", "") or ""),
+        }
+
+    async def handle_mcp_oauth_logout(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.mcp_service import MCPServiceError, logout_mcp_server
+
+        if self.mcp_manager is None:
+            raise JsonRpcError(METHOD_NOT_FOUND, "MCP manager is not configured")
+        server = str(params.get("server") or params.get("name") or "").strip()
+        if not server:
+            raise JsonRpcError(INVALID_PARAMS, "server is required")
+        try:
+            servers = await logout_mcp_server(self.mcp_manager, server)
+        except (MCPServiceError, KeyError, ValueError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        if self._on_mcp_reload is not None:
+            await _maybe_await(self._on_mcp_reload())
+        return {
+            "server": server,
+            "loggedOut": True,
+            "servers": copy.deepcopy(servers),
+        }
+
+    async def handle_review_options(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.code_review_service import code_review_options_on_executor
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        try:
+            return await code_review_options_on_executor(str(cwd), None)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+    async def handle_review_start(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.code_review_service import prepare_code_review_on_executor
+
+        raw_mode = str(params.get("mode") or "").strip()
+        mode = "base-branch" if raw_mode == "base_branch" else raw_mode
+        if not mode:
+            raise JsonRpcError(INVALID_PARAMS, "mode is required")
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        base_branch = str(params.get("baseBranch") or params.get("base_branch") or "")
+        merge_base_sha = str(params.get("mergeBaseSha") or params.get("merge_base_sha") or "")
+        request_message = str(params.get("requestMessage") or params.get("request_message") or "")
+        try:
+            return await prepare_code_review_on_executor(
+                str(cwd),
+                None,
+                mode,
+                base_branch=base_branch,
+                merge_base_sha=merge_base_sha,
+                request_message=request_message,
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+    async def handle_thread_queue_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        return {
+            "threadId": tid,
+            "items": copy.deepcopy(self._queued_messages.get(tid, [])),
+        }
+
+    async def handle_thread_queue_enqueue(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        raw_text = params.get("text")
+        raw_input = params.get("input")
+        if isinstance(raw_input, list) and len(raw_input) > 0:
+            content_parts = copy.deepcopy(raw_input)
+            text_value = raw_text.strip() if isinstance(raw_text, str) else ""
+        elif isinstance(raw_text, str) and raw_text.strip():
+            text_value = raw_text.strip()
+            content_parts = [{"type": "text", "text": text_value}]
+        else:
+            raise JsonRpcError(INVALID_PARAMS, "text or non-empty input is required")
+
+        delivery_mode = str(params.get("deliveryMode") or "triggerTurn").strip()
+        if delivery_mode not in {"triggerTurn", "queueOnly"}:
+            raise JsonRpcError(INVALID_PARAMS, "deliveryMode must be triggerTurn or queueOnly")
+
+        entry = {
+            "id": f"q_{uuid.uuid4().hex[:12]}",
+            "threadId": tid,
+            "text": text_value,
+            "input": content_parts,
+            "deliveryMode": delivery_mode,
+            "createdAtMs": int(time.time() * 1000),
+        }
+        queue = self._queued_messages.setdefault(tid, [])
+        queue.append(entry)
+        snapshot = copy.deepcopy(queue)
+        await session.notify("thread/queue/updated", {"threadId": tid, "items": snapshot})
+        return {"threadId": tid, "item": copy.deepcopy(entry), "items": snapshot}
+
+    async def handle_thread_queue_cancel(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        item_id = str(params.get("itemId") or params.get("messageId") or "").strip()
+        if not item_id:
+            raise JsonRpcError(INVALID_PARAMS, "itemId is required")
+        queue = self._queued_messages.get(tid, [])
+        kept = [item for item in queue if item.get("id") != item_id]
+        cancelled = len(kept) != len(queue)
+        if cancelled:
+            if kept:
+                self._queued_messages[tid] = kept
+            else:
+                self._queued_messages.pop(tid, None)
+        snapshot = copy.deepcopy(self._queued_messages.get(tid, []))
+        if cancelled:
+            await session.notify("thread/queue/updated", {"threadId": tid, "items": snapshot})
+        return {"threadId": tid, "cancelled": cancelled, "items": snapshot}
+
+    async def handle_thread_queue_clear(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        cleared = len(self._queued_messages.pop(tid, []))
+        await session.notify("thread/queue/updated", {"threadId": tid, "items": []})
+        return {"threadId": tid, "cleared": cleared}
+
+    async def handle_thread_elicitation_increment(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        count = self._elicitation_counts.get(tid, 0) + 1
+        self._elicitation_counts[tid] = count
+        return {"threadId": tid, "count": count, "paused": count > 0}
+
+    async def handle_thread_elicitation_decrement(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        current = self._elicitation_counts.get(tid, 0)
+        if current <= 0:
+            raise JsonRpcError(INVALID_PARAMS, "Elicitation count cannot be negative")
+        count = current - 1
+        if count == 0:
+            self._elicitation_counts.pop(tid, None)
+        else:
+            self._elicitation_counts[tid] = count
+        return {"threadId": tid, "count": count, "paused": count > 0}
+
+    async def handle_thread_elicitation_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        count = self._elicitation_counts.get(tid, 0)
+        return {"threadId": tid, "count": count, "paused": count > 0}
