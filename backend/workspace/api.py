@@ -100,6 +100,10 @@ class WorkspaceDebugEvaluateRequest(BaseModel):
     frame_id: int | None = None
 
 
+class WorkspaceLatexCompileRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+
+
 def create_workspace_router() -> APIRouter:
     remote_ripgrep = RemoteRipgrep()
     @asynccontextmanager
@@ -808,9 +812,6 @@ def create_workspace_router() -> APIRouter:
         except GitHubCommandError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    class WorkspaceLatexCompileRequest(BaseModel):
-        path: str = Field(..., min_length=1)
-
     @router.post("/latex/compile")
     async def workspace_latex_compile_api(
         request: WorkspaceLatexCompileRequest,
@@ -1092,7 +1093,7 @@ def create_workspace_router() -> APIRouter:
     @router.get("/git/file")
     async def git_file_api(
         file: str = Query(..., min_length=1),
-        source: Literal["uncommitted", "unstaged", "staged", "branch", "commit"] = Query(...),
+        source: Literal["uncommitted", "unstaged", "staged", "branch", "commit", "head"] = Query(...),
         side: Literal["old", "new"] = Query("new"),
         format: Literal["preview", "raw"] = Query("preview"),
         path: str = Query(""),

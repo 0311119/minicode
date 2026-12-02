@@ -214,9 +214,14 @@ export const fromLspRange = (range: Range): Monaco.IRange => ({
   endLineNumber: range.end.line + 1, endColumn: range.end.character + 1,
 });
 
+function isWorkspaceLanguageModel(model: Monaco.editor.ITextModel, root: string): boolean {
+  return model.uri.scheme === "file" && Boolean(root) && workspacePathWithin(model.uri.fsPath, root);
+}
+
 export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Monaco.editor.ITextModel, method: string, position?: Monaco.IPosition, extra = {}, signal?: AbortSignal, reportDisabled = true): Promise<T> {
-  const owner = languageOwner(monaco);
   const root = useAppStore.getState().workingDirectory;
+  if (!isWorkspaceLanguageModel(model, root)) return null as T;
+  const owner = languageOwner(monaco);
   const requestOwner = workspaceRequestOwner();
   const documents = [model, ...monaco.editor.getModels().filter((candidate) => candidate !== model && (candidate.getLanguageId() === model.getLanguageId()
     || (isCpp(model.getLanguageId()) && isCpp(candidate.getLanguageId())))
@@ -330,6 +335,8 @@ export async function requestWorkspaceSymbols(
   token: Monaco.CancellationToken,
 ): Promise<WorkspaceSymbolMatch[]> {
   if (token.isCancellationRequested) throw new CancellationError();
+  const root = useAppStore.getState().workingDirectory;
+  if (!isWorkspaceLanguageModel(model, root)) return [];
   const controller = new AbortController();
   const subscription = token.onCancellationRequested(() => controller.abort(new CancellationError()));
   try {
@@ -829,8 +836,8 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         const current = controller = new AbortController();
         const version = model.getVersionId();
         try {
-          const diagnostics = await requestEditorLanguage<Diagnostic[]>(monaco, model, "diagnostics", undefined, {}, current.signal);
-          if (!model.isDisposed() && version === model.getVersionId() && !current.signal.aborted) monaco.editor.setModelMarkers(model, "minicode-language", diagnostics.map((item) => ({
+          const diagnostics = await requestEditorLanguage<Diagnostic[] | null>(monaco, model, "diagnostics", undefined, {}, current.signal);
+          if (!model.isDisposed() && version === model.getVersionId() && !current.signal.aborted) monaco.editor.setModelMarkers(model, "minicode-language", (diagnostics ?? []).map((item) => ({
             ...fromLspRange(item.range), message: item.message, code: item.code?.toString(), source: item.source ?? model.getLanguageId(),
             severity: [monaco.MarkerSeverity.Error, monaco.MarkerSeverity.Warning, monaco.MarkerSeverity.Info, monaco.MarkerSeverity.Hint][(item.severity ?? 1) - 1],
           })));

@@ -357,7 +357,7 @@ export async function fetchWorkspaceGitHeadFile(
   if (typeof fetch !== "function") return null;
   const url = new URL("/api/workspace/git/file", apiBase());
   url.searchParams.set("file", relativePath);
-  url.searchParams.set("source", "uncommitted");
+  url.searchParams.set("source", "head");
   url.searchParams.set("side", "old");
   url.searchParams.set("format", "raw");
   url.searchParams.set("workspace_root", workingDirectory);

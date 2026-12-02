@@ -1,9 +1,11 @@
 """Read-only Files comparisons on the workspace request's captured owner."""
 from __future__ import annotations
 
+from pathlib import PurePosixPath
+
 from backend.diff.comparison import ComparisonUnavailable, branch_comparison, commit_comparison, review_options
 from backend.diff.git_integration import (
-    StructuredDiff, get_comparison_diff, get_staged_diff, get_uncommitted_diff,
+    StructuredDiff, _read_git, get_comparison_diff, get_staged_diff, get_uncommitted_diff,
     get_untracked_file_diffs, get_untracked_files, get_working_tree_diff, is_git_worktree,
     merge_untracked_renames,
 )
@@ -52,7 +54,55 @@ async def file_review_diff(root, service=None, *, source, base_branch=None, comm
         "files": [diff_file_payload(file) for file in result.files], "diff": "".join(file.patch for file in result.files)}
 
 
+async def file_head_contents(root, service=None, *, file):
+    raw = str(file or "").strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or ".." in PurePosixPath(raw).parts:
+        raise HTTPException(400, f"Invalid workspace file path: {file}")
+    normalized = PurePosixPath(raw).as_posix()
+    if normalized in {"", "."}:
+        raise HTTPException(400, f"Invalid workspace file path: {file}")
+    if not await is_git_worktree(str(root), service=service):
+        raise HTTPException(404, f"Not a Git repository: {file}")
+    if service is not None and not service.scope.resolve_access(service.cwd.joinpath(normalized).uri).can_read:
+        raise HTTPException(403, f"Permission denied: {file}")
+    head = (await _read_git(str(root), "rev-parse", "--verify", "--quiet", "HEAD^{commit}",
+        service=service, allowed_exit_codes=(0, 1))).strip()
+    if not head:
+        raise HTTPException(404, f"Git HEAD is unavailable: {file}")
+    prefix = (await _read_git(str(root), "rev-parse", "--show-prefix",
+        service=service, allowed_exit_codes=(0, 1))).strip().strip("/")
+    repo_rel = f"{prefix}/{normalized}" if prefix else normalized
+    tree_out = await _read_git(str(root), "ls-tree", "-z", "--full-tree", "HEAD", "--", repo_rel,
+        service=service, allowed_exit_codes=(0, 128))
+    oid = None
+    for entry in tree_out.split("\0"):
+        if not entry or "\t" not in entry:
+            continue
+        meta, entry_path = entry.split("\t", 1)
+        if entry_path != repo_rel:
+            continue
+        parts = meta.split()
+        if len(parts) >= 3 and parts[1] == "blob":
+            oid = parts[2]
+        break
+    if not oid:
+        raise HTTPException(404, f"File is not tracked in Git HEAD: {file}")
+    try:
+        contents = await _object_bytes(root, oid, service, MAX_CONTENT_BYTES)
+    except ContentTooLarge as error:
+        raise HTTPException(413, str(error)) from error
+    except PermissionError as error:
+        raise HTTPException(403, f"Permission denied: {file}") from error
+    except (FileNotFoundError, IsADirectoryError) as error:
+        raise HTTPException(404, f"Selected Git content is unavailable: {file}") from error
+    if contents is None:
+        raise HTTPException(404, f"Selected Git content is unavailable: {file}")
+    return normalized, contents
+
+
 async def file_review_contents(root, service=None, *, file, source, side, base_branch=None, commit_sha=None):
+    if source == "head":
+        return await file_head_contents(root, service, file=file)
     comparison = await file_review_diff(root, service, source=source, base_branch=base_branch, commit_sha=commit_sha)
     if comparison["status"] != "success":
         raise HTTPException(409, comparison["reason"])

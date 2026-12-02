@@ -1,7 +1,7 @@
 /* @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Monaco from "monaco-editor/editor/editor.api.js";
-import { registerEditorLanguageServices, requestEditorLanguage, releaseEditorLanguageClient } from "./editorLanguageClient";
+import { registerEditorLanguageServices, requestEditorLanguage, requestWorkspaceSymbols, releaseEditorLanguageClient } from "./editorLanguageClient";
 import { stopCodeNavigationServer, updateCodeNavigationSettings } from "../protocol/code-navigation-settings";
 import { useAppStore } from "../stores";
 import { editorModelUri } from "./monacoLanguageServices";
@@ -549,6 +549,78 @@ describe("native C/C++ Monaco provider bridge", () => {
       window.removeEventListener("code-navigation:status-refresh", onStatusRefresh);
       vi.useRealTimers();
     }
+  });
+
+  it("FE-EDITOR-DIFF-VIRTUAL-MODEL-LSP: skips /api/workspace/language and lifecycle calls for minicode-diff:// and outside-workspace models while keeping real workspace models working", async () => {
+    useAppStore.setState({ outputLogs: [] });
+    const diffOriginal = Monaco.editor.createModel(
+      "int main() { return 0; }\n",
+      "cpp",
+      Monaco.Uri.parse("minicode-diff://preview/1/src/main.cpp/original"),
+    );
+    const diffModified = Monaco.editor.createModel(
+      "int main() { return 1; }\n",
+      "cpp",
+      Monaco.Uri.parse("minicode-diff://preview/1/src/main.cpp/modified"),
+    );
+    const outsideModel = Monaco.editor.createModel(
+      "int external() { return 2; }\n",
+      "cpp",
+      Monaco.Uri.parse("file:///outside-workspace/other.cpp"),
+    );
+
+    const fetched: Array<{ pathname: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const pathname = new URL(String(input), "http://localhost").pathname;
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      fetched.push({ pathname, body });
+      return new Response(JSON.stringify({ result: [{ label: "main", kind: 3 }] }), { status: 200 });
+    }));
+
+    const token = new Monaco.CancellationTokenSource();
+    const pos = { lineNumber: 1, column: 5 };
+    const range = new Monaco.Range(1, 1, 1, 10);
+
+    for (const virtualModel of [diffOriginal, diffModified, outsideModel]) {
+      expect(await requestEditorLanguage(Monaco, virtualModel, "hover", pos)).toBeNull();
+      expect(await requestWorkspaceSymbols(Monaco, virtualModel, "main", token.token)).toEqual([]);
+      expect(await symbols.get("cpp")!.provideDocumentSymbols(virtualModel, token.token)).toEqual([]);
+      expect(await captured.get("cpp")!.provideCompletionItems(virtualModel, pos, { triggerKind: 0 }, token.token))
+        .toMatchObject({ suggestions: [] });
+      expect(await codeActions.get("cpp")!.provideCodeActions(virtualModel, range, { markers: [], trigger: 1 }, token.token))
+        .toMatchObject({ actions: [] });
+      expect(await renames.get("cpp")!.provideRenameEdits(virtualModel, pos, "renamed", token.token))
+        .toEqual({ edits: [] });
+    }
+
+    // Disposing virtual models must NOT enqueue /api/workspace/language/lifecycle close calls.
+    diffOriginal.dispose();
+    diffModified.dispose();
+    outsideModel.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(fetched).toHaveLength(0);
+    expect(useAppStore.getState().outputLogs.filter((entry) => entry.channel === "LSP" && entry.level === "error")).toHaveLength(0);
+
+    // Real workspace C++ file model still talks to /api/workspace/language and excludes virtual sibling models.
+    const liveDiff = Monaco.editor.createModel(
+      "int diffOnly() { return 0; }\n",
+      "cpp",
+      Monaco.Uri.parse("minicode-diff://preview/2/src/main.cpp/modified"),
+    );
+    const realCpp = Monaco.editor.createModel(
+      "int main() { return 0; }\n",
+      "cpp",
+      Monaco.Uri.parse(editorModelUri("src/main.cpp", "/cpp-editor-test")),
+    );
+    const completions = await captured.get("cpp")!.provideCompletionItems(realCpp, pos, { triggerKind: 0 }, token.token);
+    expect(completions?.suggestions.map((s) => s.label)).toEqual(["main"]);
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0].pathname).toBe("/api/workspace/language");
+    const sentPaths = (fetched[0].body.documents as Array<{ path: string }>).map((doc) => doc.path);
+    expect(sentPaths).toEqual(["src/main.cpp"]);
+    liveDiff.dispose();
+    realCpp.dispose();
   });
 });
 

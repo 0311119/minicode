@@ -68,7 +68,8 @@ export const FileContextMenu = ({
     return false;
   };
   const copyPath = () => {
-    void copyText(menu.path, tr("路径"), tr("已复制路径"));
+    const resolved = normalizeWorkspacePath(joinWorkspacePath(workingDirectory, menu.path));
+    void copyText(resolved, tr("路径"), tr("已复制路径"));
   };
 
   const copyRelativePath = () => {

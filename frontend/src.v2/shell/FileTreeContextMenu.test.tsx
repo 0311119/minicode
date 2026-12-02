@@ -377,4 +377,84 @@ describe("FileContextMenu desktop deletion", () => {
     expect(useAppStore.getState().editorTabs[0].workspaceOwner?.path_uri).toBe("file:///C:/repo/lib/sub/child.ts");
     expect(useAppStore.getState().editorTabs[1].workspaceOwner?.path_uri).toBe("file:///C:/repo/src-other/keep.ts");
   });
+
+  it.each([
+    {
+      label: "browser POSIX relative path",
+      desktopMode: false,
+      workingDirectory: "/tmp/minicode-ws",
+      menuPath: "source/moved.txt",
+      expectedAbsolute: "/tmp/minicode-ws/source/moved.txt",
+      expectedRelative: "source/moved.txt",
+    },
+    {
+      label: "browser POSIX workspace root '.'",
+      desktopMode: false,
+      workingDirectory: "/tmp/minicode-ws/",
+      menuPath: ".",
+      expectedAbsolute: "/tmp/minicode-ws",
+      expectedRelative: ".",
+    },
+    {
+      label: "desktop absolute POSIX path",
+      desktopMode: true,
+      workingDirectory: "/tmp/minicode-ws",
+      menuPath: "/tmp/minicode-ws/source/moved.txt",
+      expectedAbsolute: "/tmp/minicode-ws/source/moved.txt",
+      expectedRelative: "source/moved.txt",
+    },
+    {
+      label: "Windows relative path with backslash root",
+      desktopMode: false,
+      workingDirectory: "C:\\repo",
+      menuPath: "src/main.ts",
+      expectedAbsolute: "C:/repo/src/main.ts",
+      expectedRelative: "src/main.ts",
+    },
+    {
+      label: "desktop absolute Windows path",
+      desktopMode: true,
+      workingDirectory: "C:/repo",
+      menuPath: "C:/repo/src/main.ts",
+      expectedAbsolute: "C:/repo/src/main.ts",
+      expectedRelative: "src/main.ts",
+    },
+  ])("FE-EDITOR-TREE-COPY-ABSOLUTE-PATH: copies distinct absolute vs relative paths ($label)", async ({
+    desktopMode,
+    workingDirectory,
+    menuPath,
+    expectedAbsolute,
+    expectedRelative,
+  }) => {
+    mocks.isDesktop.mockReturnValue(desktopMode);
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const { unmount } = render(
+      <FileContextMenu
+        menu={{ path: menuPath, isDir: false, x: 0, y: 0 }}
+        workingDirectory={workingDirectory}
+        onRefresh={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制路径" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedAbsolute));
+    unmount();
+
+    writeText.mockClear();
+    render(
+      <FileContextMenu
+        menu={{ path: menuPath, isDir: false, x: 0, y: 0 }}
+        workingDirectory={workingDirectory}
+        onRefresh={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制相对路径" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(expectedRelative));
+  });
 });
