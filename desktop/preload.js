@@ -232,6 +232,9 @@ const runtimeConfig = {
     },
     notify: (payload) => ipcRenderer.invoke("minicode:notify", payload),
     hideNotifications: (selector) => ipcRenderer.invoke("minicode:notifications:hide", selector),
+    getNotificationPermissionStatus: () => ipcRenderer.invoke("minicode:notifications:getPermissionStatus"),
+    openNotificationSettings: () => ipcRenderer.invoke("minicode:notifications:openSettings"),
+    notificationPermissionsSupported: process.platform === "darwin" || process.platform === "win32",
     onDeepLink: (callback) => {
       let subscribed = true;
       const deliver = (payload) => {

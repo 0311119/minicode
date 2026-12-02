@@ -53,6 +53,7 @@ export function SkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = f
     return () => controller.abort();
   }, [skill.path, workspaceRoot, publicPreview?.name, t, reload]);
   const name = skill.display_name || skill.name;
+  const strippedContent = detail ? detail.content.replace(/^# [^\r\n]*(?:\r?\n|$)/, "") : "";
   return createPortal(<div className="skill-details-backdrop" onClick={onClose}>
     <div ref={dialog} role="dialog" aria-modal="true" aria-labelledby={titleId} tabIndex={-1} className="skill-details-dialog" data-presentation={presentation}
       onClick={event => event.stopPropagation()} onKeyDown={event => {
@@ -71,7 +72,9 @@ export function SkillDetailsDialog({ skill, workspaceRoot, pending, readOnly = f
           : <p className="skill-details-description">{skill.description}</p>}
         {loading && <p className="skill-details-loading" aria-live="polite">{t("正在读取技能…")}</p>}
         {error && <div role="alert"><p>{error}</p><button type="button" className="settings-action-button" onClick={() => setReload(value => value + 1)}>{t("重试")}</button></div>}
-        {detail && <div className="md-prose skill-details-body"><MarkdownRenderer content={detail.content.replace(/^# [^\r\n]*(?:\r?\n|$)/, "")} workspaceRoot={skill.path.replace(/[/\\][^/\\]+$/, "")} /></div>}
+        {detail && (strippedContent.trim()
+          ? <div className="md-prose skill-details-body"><MarkdownRenderer content={strippedContent} workspaceRoot={skill.path.replace(/[/\\][^/\\]+$/, "")} /></div>
+          : <p className="skill-details-empty">{t("暂无可用指令")}</p>)}
       </div>
       <footer>{!readOnly && onUninstall && <button type="button" className="skill-details-uninstall settings-action-button" disabled={pending} onClick={onUninstall}>{t("卸载")}</button>}
         {publicPreview ? <button type="button" className="plugin-primary-button" disabled={pending || publicPreview.installed} onClick={publicPreview.onInstall}>{publicPreview.installed ? t("已安装") : t("安装")}</button>

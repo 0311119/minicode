@@ -737,6 +737,9 @@ export interface MiniCodeDesktop {
     taskId?: string;
   }): Promise<void>;
   hideNotifications(selector: { conversationId: string; requestId?: string; onlyIfFocused?: boolean; turnId?: string; messageId?: string; taskId?: string }): Promise<number>;
+  getNotificationPermissionStatus?: () => Promise<"enabled" | "disabled" | "not-determined" | null>;
+  openNotificationSettings?: () => Promise<boolean>;
+  notificationPermissionsSupported?: boolean;
   onDeepLink(callback: (payload: {
     id: string;
     target: { kind: "conversation"; conversationId: string } | { kind: "url"; url: string } | { kind: "file"; path: string } | { kind: "browser"; url: string };

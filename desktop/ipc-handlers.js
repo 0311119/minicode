@@ -678,6 +678,17 @@ function registerIpcHandlers() {
   ipcMain.handle("minicode:notifications:hide", withMainSender("minicode:notifications:hide", (_event, selector) => {
     return hideDesktopNotifications(selector, getWin(_event));
   }));
+  ipcMain.handle("minicode:notifications:getPermissionStatus", withMainSender("minicode:notifications:getPermissionStatus", () => {
+    return typeof ctx.getNotificationPermissionStatus === "function"
+      ? ctx.getNotificationPermissionStatus()
+      : null;
+  }));
+  ipcMain.handle("minicode:notifications:openSettings", withMainSender("minicode:notifications:openSettings", () => {
+    if (typeof ctx.openNotificationSettings !== "function") {
+      throw new Error("Notification settings action unavailable");
+    }
+    return ctx.openNotificationSettings();
+  }));
   const preferencesSnapshot = () => ({ ...ctx.desktopPreferences.getPreferences(), systemLocale: app.getLocale() });
   let discoveringPreferenceTargets;
   const preferenceTargets = () => {

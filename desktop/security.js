@@ -349,6 +349,7 @@ const IPC_CAPABILITIES = new Set([
   "minicode:fs:listTree", "minicode:fs:readFile",
   "minicode:fs:deletePath",
   "minicode:fs:searchFiles", "minicode:fs:startDrag", "minicode:notify", "minicode:notifications:hide",
+  "minicode:notifications:getPermissionStatus", "minicode:notifications:openSettings",
   "minicode:openExternal", "minicode:openPath", "minicode:pickDirectory",
   "minicode:pty:ackExit", "minicode:pty:clear", "minicode:pty:kill", "minicode:pty:killConversation", "minicode:pty:list", "minicode:pty:restart",
   "minicode:pty:resize", "minicode:pty:snapshot", "minicode:pty:spawn",

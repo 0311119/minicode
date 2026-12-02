@@ -462,66 +462,104 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
             : [{ range: model.getFullModelRange(), text: result.text }];
         },
       }),
-      monaco.languages.registerCodeActionProvider(language, {
-        async provideCodeActions(model, range, context, token) {
-          const workspace = captureWorkspaceEditContext(model, token);
-          const diagnostics = context.markers.map((marker) => ({
-            range: toLspRange(marker),
-            message: marker.message,
-            severity: toLspSeverity(marker.severity),
-            ...(marker.source ? { source: marker.source } : {}),
-            ...(marker.code !== undefined
-              ? { code: typeof marker.code === "object" ? marker.code.value : marker.code }
-              : {}),
-          }));
-          const result = await request<LspCodeAction[] | null>(
-            model,
-            "codeAction",
-            token,
-            { lineNumber: range.startLineNumber, column: range.startColumn },
-            {
-              end_line: range.endLineNumber - 1,
-              end_character: range.endColumn - 1,
-              diagnostics,
-              ...(context.only ? { only: [context.only] } : {}),
-              trigger_kind: context.trigger,
-            },
-          );
-          if (!workspace.isCurrent() || !Array.isArray(result) || result.length === 0) {
-            return { actions: [], dispose() {} };
-          }
-          const versions = workspaceEditDocumentVersions.get(result);
-          const plans = result.flatMap(item => {
-            if (!item || typeof item.title !== "string" || !item.title || !item.edit || item.command != null) return [];
-            const entries = extractWorkspaceEditPlan(item.edit);
-            if (!entries?.length) return [];
-            const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots, versions);
-            return uris ? [{ item, entries, uris }] : [];
-          });
-          if (!plans.length) return { actions: [], dispose() {} };
-          const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-          if (!workspace.isCurrent()) return { actions: [], dispose() {} };
-          await ensureWorkspaceEditModels(monaco, workspace.root, plans.flatMap(plan => plan.uris), workspace);
-          if (!workspace.isCurrent()) return { actions: [], dispose() {} };
-          const actions: Monaco.languages.CodeAction[] = [];
-          for (const { item, entries } of plans) {
-            const edits = materializeWorkspaceTextEdits(entries, workspace.snapshots);
-            if (!edits) continue;
-            actions.push({
-              title: item.title!,
-              kind: item.kind,
-              isPreferred: item.isPreferred,
-              disabled: typeof item.disabled === "string" ? item.disabled : item.disabled?.reason,
-              diagnostics: item.diagnostics?.map((diag) => ({
-                ...fromLspRange(diag.range), message: diag.message, severity: fromLspSeverity(diag.severity),
-                source: diag.source, code: diag.code?.toString(),
-              })),
-              edit: { edits },
+      monaco.languages.registerCodeActionProvider(language, (() => {
+        type DeferredCodeActionPlan = {
+          entries: WorkspaceEditPlanEntry[];
+          uris: Monaco.Uri[];
+          workspace: ReturnType<typeof captureWorkspaceEditContext>;
+        };
+        const deferredPlans = new WeakMap<Monaco.languages.CodeAction, DeferredCodeActionPlan>();
+        return {
+          async provideCodeActions(model, range, context, token) {
+            const workspace = captureWorkspaceEditContext(model, token);
+            const diagnostics = context.markers.map((marker) => ({
+              range: toLspRange(marker),
+              message: marker.message,
+              severity: toLspSeverity(marker.severity),
+              ...(marker.source ? { source: marker.source } : {}),
+              ...(marker.code !== undefined
+                ? { code: typeof marker.code === "object" ? marker.code.value : marker.code }
+                : {}),
+            }));
+            const result = await request<LspCodeAction[] | null>(
+              model,
+              "codeAction",
+              token,
+              { lineNumber: range.startLineNumber, column: range.startColumn },
+              {
+                end_line: range.endLineNumber - 1,
+                end_character: range.endColumn - 1,
+                diagnostics,
+                ...(context.only ? { only: [context.only] } : {}),
+                trigger_kind: context.trigger,
+              },
+            );
+            if (!workspace.isCurrent() || !Array.isArray(result) || result.length === 0) {
+              return { actions: [], dispose() {} };
+            }
+            const versions = workspaceEditDocumentVersions.get(result);
+            const plans = result.flatMap(item => {
+              if (!item || typeof item.title !== "string" || !item.title || !item.edit || item.command != null) return [];
+              const entries = extractWorkspaceEditPlan(item.edit);
+              if (!entries?.length) return [];
+              const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots, versions);
+              return uris ? [{ item, entries, uris }] : [];
             });
-          }
-          return { actions, dispose() {} };
-        },
-      }),
+            if (!plans.length || !workspace.isCurrent()) return { actions: [], dispose() {} };
+            const actions: Monaco.languages.CodeAction[] = [];
+            for (const { item, entries, uris } of plans) {
+              const hasUnloadedTargets = uris.some(
+                (uri) => uri.scheme === "file" && !monaco.editor.getModel(uri),
+              );
+              const baseAction: Monaco.languages.CodeAction = {
+                title: item.title!,
+                kind: item.kind,
+                isPreferred: item.isPreferred,
+                disabled: typeof item.disabled === "string" ? item.disabled : item.disabled?.reason,
+                diagnostics: item.diagnostics?.map((diag) => ({
+                  ...fromLspRange(diag.range), message: diag.message, severity: fromLspSeverity(diag.severity),
+                  source: diag.source, code: diag.code?.toString(),
+                })),
+              };
+              if (!hasUnloadedTargets) {
+                const edits = materializeWorkspaceTextEdits(entries, workspace.snapshots);
+                if (!edits) continue;
+                actions.push({ ...baseAction, edit: { edits } });
+              } else {
+                deferredPlans.set(baseAction, { entries, uris, workspace });
+                actions.push(baseAction);
+              }
+            }
+            return { actions, dispose() {} };
+          },
+          async resolveCodeAction(codeAction, token) {
+            const deferred = deferredPlans.get(codeAction);
+            if (!deferred) return codeAction;
+            if (token.isCancellationRequested || !deferred.workspace.isCurrent()) {
+              return codeAction;
+            }
+            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
+            if (token.isCancellationRequested || !deferred.workspace.isCurrent()) {
+              return codeAction;
+            }
+            await ensureWorkspaceEditModels(
+              monaco,
+              deferred.workspace.root,
+              deferred.uris,
+              deferred.workspace,
+            );
+            if (token.isCancellationRequested || !deferred.workspace.isCurrent()) {
+              return codeAction;
+            }
+            const edits = materializeWorkspaceTextEdits(
+              deferred.entries,
+              deferred.workspace.snapshots,
+            );
+            if (!edits) return codeAction;
+            return { ...codeAction, edit: { edits } };
+          },
+        };
+      })()),
       monaco.languages.registerDocumentHighlightProvider(language, {
         async provideDocumentHighlights(model, position, token) {
           const result = await request<LspDocumentHighlight[] | null>(model, "documentHighlight", token, position);

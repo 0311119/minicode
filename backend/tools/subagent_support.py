@@ -545,8 +545,8 @@ async def _resolve_subagent_llm(
                 build_adapter=False, multi_agent_version=spawn_version, _apply_source_role=False)
             if prepared.effort_explicit or (prepared.effort and prepared.effort != "off"):
                 requested_effort = prepared.effort
-        requested_model = source_overrides.get("model", requested_model)
-        requested_effort = source_overrides.get("model_reasoning_effort", requested_effort)
+        requested_model = source_overrides.get("model", requested_model) if (not resume_source_role or not str(model_override or "").strip() or str(model_override or "").strip().lower() == "inherit") else requested_model
+        requested_effort = source_overrides.get("model_reasoning_effort", requested_effort) if (not resume_source_role or not str(effort_override or "").strip() or str(effort_override or "").strip().lower() == "inherit") else requested_effort
     if spawn_version == "v2":
         child_instructions = source_agent_options(parent_config, version=spawn_version)["subagent_developer_instructions"]
         if child_instructions is not None:

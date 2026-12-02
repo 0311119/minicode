@@ -811,6 +811,28 @@ function showDesktopNotification(payload, owner) {
   return true;
 }
 
+async function getNotificationPermissionStatus() {
+  if (process.platform !== "darwin" && process.platform !== "win32") return null;
+  if (typeof Notification?.getPermissionStatus !== "function") return null;
+  const status = await Notification.getPermissionStatus();
+  if (status === "granted") return "enabled";
+  if (status === "denied") return "disabled";
+  if (status === "not-determined") return "not-determined";
+  return null;
+}
+
+async function openNotificationSettings() {
+  if (process.platform === "win32") {
+    await shell.openExternal("ms-settings:notifications");
+    return true;
+  }
+  if (process.platform === "darwin") {
+    await shell.openExternal("x-apple.systempreferences:com.apple.Notifications-Settings.extension");
+    return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Application menu
 // ---------------------------------------------------------------------------
@@ -1461,6 +1483,8 @@ ipcHandlers.init({
   getStartupFailureWindow: () => startupFailureWindow,
   showDesktopNotification,
   hideDesktopNotifications,
+  getNotificationPermissionStatus,
+  openNotificationSettings,
   dispatchDeepLink,
   acknowledgeDeepLink,
   getPendingDeepLink,

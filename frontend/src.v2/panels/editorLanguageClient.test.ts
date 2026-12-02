@@ -773,7 +773,7 @@ describe("native Code Action workspace edits", () => {
       }));
       const pending = method === "rename"
         ? renames.get("python")!.provideRenameEdits(primary, new Monaco.Position(1, 1), "fixed", token)
-        : provide(primary);
+        : provide(primary).then((listed) => codeActions.get("python")!.resolveCodeAction!(listed!.actions[0], token));
       await vi.waitFor(() => expect(release).toBeDefined());
       if (change === "workspace") useAppStore.setState({ workingDirectory: "/other-workspace" });
       if (change === "conversation") conversation = "new-owner";
@@ -786,7 +786,8 @@ describe("native Code Action workspace edits", () => {
       if (change === "closed-opened") Monaco.editor.createModel("new user buffer", "plaintext", closed);
       release(new Response(JSON.stringify({ content: "value = 3" }), { status: 200 }));
       const result = await pending;
-      expect(method === "rename" ? (result as Monaco.languages.WorkspaceEdit).edits : (result as Monaco.languages.CodeActionList).actions).toEqual([]);
+      if (method === "rename") expect((result as Monaco.languages.WorkspaceEdit).edits).toEqual([]);
+      else expect((result as Monaco.languages.CodeAction).edit).toBeUndefined();
       expect(primary.getValue()).toBe("value = 1");
       expect(Monaco.editor.getModel(other.uri)!.getValue()).toBe(change === "target-replaced" ? "other user content" : change === "target-content" ? "user_value = 2" : "value = 2");
       if (change === "workspace" || change === "conversation") expect(Monaco.editor.getModel(closed)).toBeNull();
@@ -810,12 +811,14 @@ describe("native Code Action workspace edits", () => {
       const body = JSON.parse(String(init?.body ?? "{}"));
       return new Response(JSON.stringify({ result: body.method === "codeAction" ? [{ title: "Fix all", edit }] : [] }), { status: 200 });
     }));
-    const pending = provide(primary);
+    const listed = await provide(primary);
+    expect(listed!.actions).toHaveLength(1);
+    const pending = codeActions.get("python")!.resolveCodeAction!(listed!.actions[0], token);
     await vi.waitFor(() => expect(Monaco.editor.getModel(first)).not.toBeNull());
     const loaded = Monaco.editor.getModel(first)!;
     loaded.applyEdits([{ range: new Monaco.Range(1, 1, 1, 1), text: "user_" }]);
     releaseLast(new Response(JSON.stringify({ content: "value = 4" }), { status: 200 }));
-    expect((await pending)!.actions).toEqual([]);
+    expect((await pending).edit).toBeUndefined();
     expect(loaded.getValue()).toBe("user_value = 3");
     expect(primary.getValue()).toBe("value = 1");
   });
