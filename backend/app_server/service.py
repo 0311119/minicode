@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import re
 try:
     import resource
 except ImportError:  # pragma: no cover - Windows fallback
@@ -36,7 +37,7 @@ except ImportError:  # pragma: no cover - Windows fallback
     pty = None  # type: ignore[assignment]
     termios = None  # type: ignore[assignment]
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 import uuid
 
 from backend.agent.conversation_query_guard import conversation_query_guards
@@ -53,8 +54,9 @@ from backend.config import (
     load_config,
     load_config_layer_stack,
 )
+from backend.conversations.read_state import initial_read_state
 from backend.conversations.repository import ConversationRepository
-from backend.feature_flags import feature_flags_payload
+from backend.feature_flags import feature_flags_payload, load_feature_flags
 from backend.hooks.discovery import discover_hook_snapshot
 from backend.llm.model_registry import create_session_llm
 from backend.llm.model_runtime import ModelRuntime
@@ -258,6 +260,93 @@ def _project_turn_items_view(items: list[dict[str, Any]], items_view: str) -> li
     return projected
 
 
+def _to_unix_sec(value: Any) -> int:
+    ms = _normalize_timestamp_ms(value)
+    return int(ms // 1000) if ms is not None else 0
+
+
+def _is_thread_read_state_eligible(summary_or_record: Any) -> bool:
+    if bool(getattr(summary_or_record, "ephemeral", False)):
+        return False
+    conv_type = str(getattr(summary_or_record, "conversation_type", "main") or "main").strip().lower()
+    if conv_type == "side_chat":
+        return False
+    if str(getattr(summary_or_record, "parent_conversation_id", "") or "").strip():
+        return False
+    thread_source = getattr(summary_or_record, "thread_source", "user")
+    if thread_source is None:
+        return True
+    src = str(thread_source).strip().lower()
+    return src in {"", "user"}
+
+
+def _thread_read_state_snapshot(summary_or_record: Any) -> dict[str, Any] | None:
+    if not _is_thread_read_state_eligible(summary_or_record):
+        return None
+    raw_state = getattr(summary_or_record, "read_state", None)
+    if not isinstance(raw_state, Mapping):
+        raw_state = initial_read_state(
+            str(summary_or_record.id),
+            bool(getattr(summary_or_record, "has_unread_turn", False)),
+        )
+    return {
+        "firstUnread": copy.deepcopy(raw_state.get("firstUnread")),
+        "revision": str(raw_state.get("revision") or f"initial:{summary_or_record.id}"),
+    }
+
+
+_REMOTE_PLUGIN_MARKETPLACES = frozenset({
+    "openai-curated-remote",
+    "created-by-me-remote",
+    "workspace-directory",
+    "workspace-shared-with-me",
+    "workspace-shared-with-me-private",
+    "workspace-shared-with-me-unlisted",
+})
+_REMOTE_PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9_~-]+$")
+
+
+def _load_remote_plugin_auth() -> tuple[str, str | None]:
+    """Load ChatGPT bearer token + optional account_id from CODEX_HOME/auth.json or MINICODE config."""
+    candidates: list[Path] = []
+    for env_key in ("CODEX_HOME", "MINICODE_CONFIG_DIR", "MINICODE_STATE_ROOT"):
+        raw_dir = str(os.environ.get(env_key) or "").strip()
+        if raw_dir:
+            candidates.append(Path(raw_dir).expanduser() / "auth.json")
+    candidates.append(Path.home() / ".codex" / "auth.json")
+
+    saw_api_key_only = False
+    for auth_path in candidates:
+        if not auth_path.is_file():
+            continue
+        try:
+            payload = json.loads(auth_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise JsonRpcError(INTERNAL_ERROR, f"failed to read auth token for remote plugin catalog: {exc}") from exc
+        if not isinstance(payload, Mapping):
+            continue
+        tokens = payload.get("tokens")
+        if isinstance(tokens, Mapping):
+            access_token = str(tokens.get("access_token") or "").strip()
+            if access_token:
+                account_id = str(tokens.get("account_id") or "").strip() or None
+                return access_token, account_id
+        if str(payload.get("OPENAI_API_KEY") or "").strip():
+            saw_api_key_only = True
+
+    env_token = str(os.environ.get("CODEX_CONNECTORS_TOKEN") or os.environ.get("CHATGPT_ACCESS_TOKEN") or "").strip()
+    if env_token:
+        account_id = str(os.environ.get("CHATGPT_ACCOUNT_ID") or "").strip() or None
+        return env_token, account_id
+
+    if saw_api_key_only:
+        raise JsonRpcError(
+            INVALID_REQUEST,
+            "chatgpt authentication required for remote plugin catalog; api key auth is not supported",
+        )
+    raise JsonRpcError(INVALID_REQUEST, "chatgpt authentication required for remote plugin catalog")
+
+
 def _serialize_thread(
     summary_or_record: Any,
     *,
@@ -271,8 +360,8 @@ def _serialize_thread(
         "id": str(summary_or_record.id),
         "title": str(getattr(summary_or_record, "title", "") or ""),
         "cwd": str(getattr(summary_or_record, "execution_cwd", "") or getattr(summary_or_record, "workspace_root", "") or ""),
-        "createdAt": str(getattr(summary_or_record, "created_at", "") or ""),
-        "updatedAt": str(getattr(summary_or_record, "updated_at", "") or ""),
+        "createdAt": _to_unix_sec(getattr(summary_or_record, "created_at", None)),
+        "updatedAt": _to_unix_sec(getattr(summary_or_record, "updated_at", None)),
         "archived": bool(getattr(summary_or_record, "archived", False)),
         "permissionMode": str(getattr(summary_or_record, "permission_mode", "confirm") or "confirm"),
         "modelSelection": selection,
@@ -1334,6 +1423,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._spawned_processes: dict[str, dict[str, Any]] = {}
         self._spawned_tasks: set[asyncio.Task[Any]] = set()
         self._sessions: set[JsonRpcSession] = set()
+        self._thread_subscribers: dict[str, set[JsonRpcSession]] = {}
         self._queued_messages: dict[str, list[dict[str, Any]]] = self._load_persisted_queues()
         self._elicitation_counts: dict[str, int] = {}
         self._realtime_sessions: dict[str, dict[str, Any]] = {}
@@ -1516,6 +1606,58 @@ class AppServerService(AppServerExtendedHandlersMixin):
     def unbind(self, session: JsonRpcSession) -> None:
         """Detach a disconnected client session without closing shared server state."""
         self._sessions.discard(session)
+        for tid in list(self._thread_subscribers):
+            subscribers = self._thread_subscribers.get(tid)
+            if subscribers is not None:
+                subscribers.discard(session)
+                if not subscribers:
+                    self._thread_subscribers.pop(tid, None)
+
+    def _subscribe_thread(self, tid: str, session: JsonRpcSession | None) -> None:
+        if session is not None and tid:
+            self._thread_subscribers.setdefault(tid, set()).add(session)
+
+    def _unsubscribe_thread(self, tid: str, session: JsonRpcSession | None = None) -> None:
+        if not tid:
+            return
+        if session is None:
+            self._thread_subscribers.pop(tid, None)
+            return
+        subscribers = self._thread_subscribers.get(tid)
+        if subscribers is not None:
+            subscribers.discard(session)
+            if not subscribers:
+                self._thread_subscribers.pop(tid, None)
+
+    async def _notify_thread_subscribers(
+        self,
+        tid: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        """Deliver a thread-scoped notification to sessions subscribed to that thread."""
+        subscribers = list(self._thread_subscribers.get(tid, ()))
+        if not subscribers and trigger_session is not None and hasattr(trigger_session, "notify"):
+            subscribers = [trigger_session]
+        seen: set[int] = set()
+        targets: list[Any] = []
+        for sess in subscribers:
+            sid = id(sess)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            targets.append(sess)
+
+        async def _send_one(sess: Any) -> None:
+            try:
+                await sess.notify(method, copy.deepcopy(params))
+            except Exception:
+                self._unsubscribe_thread(tid, sess)
+
+        if targets:
+            await asyncio.gather(*(_send_one(sess) for sess in targets), return_exceptions=True)
 
     async def _broadcast_notification(
         self,
@@ -1918,13 +2060,14 @@ class AppServerService(AppServerExtendedHandlersMixin):
             },
         )
         self._loaded_threads.add(record.id)
+        self._subscribe_thread(record.id, session)
         cfg = await to_thread_cancel_safe(load_config, cwd=Path(cwd))
         thread = _serialize_thread(record, include_turns=True)
         response = _build_thread_lifecycle_response(thread, config=cfg)
         await session.notify("thread/started", {"thread": thread})
         return response
 
-    async def handle_thread_resume(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+    async def handle_thread_resume(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
         if not tid:
             raise JsonRpcError(INVALID_PARAMS, "threadId is required")
@@ -1971,6 +2114,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             if updated is not None:
                 record = updated
         self._loaded_threads.add(record.id)
+        self._subscribe_thread(record.id, session)
         effective_cwd = Path(
             raw_cwd or record.execution_cwd or record.workspace_root or self.default_workspace
         )
@@ -2068,6 +2212,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         if cloned is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
         self._loaded_threads.add(cloned.id)
+        self._subscribe_thread(cloned.id, session)
         cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
         thread = _serialize_thread(cloned, include_turns=True)
         response = _build_thread_lifecycle_response(thread, config=cfg)
@@ -2244,6 +2389,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
                         section_member_ids = keys
 
             result: list[dict[str, Any]] = []
+            read_states: dict[str, dict[str, Any]] = {}
             for row in rows:
                 if archived_filter is not None and bool(row.archived) is not bool(archived_filter):
                     continue
@@ -2259,23 +2405,31 @@ class AppServerService(AppServerExtendedHandlersMixin):
                         if is_pinned or section_member_ids is None or row.id not in section_member_ids:
                             continue
                 result.append(_serialize_thread(row))
-            return result
+                if not bool(getattr(row, "archived", False)):
+                    snap = _thread_read_state_snapshot(row)
+                    if snap is not None:
+                        read_states[str(row.id)] = snap
+            return result, read_states
 
-        data = await to_thread_cancel_safe(_list_filtered)
-        return {"data": data, "nextCursor": None}
+        data, read_states = await to_thread_cancel_safe(_list_filtered)
+        return {"data": data, "readStates": read_states, "nextCursor": None}
 
     async def handle_thread_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
         record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
         if record is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
-        return {
+        response: dict[str, Any] = {
             "thread": _serialize_thread(
                 record,
                 include_turns=bool(params.get("includeTurns", False)),
                 active_turn_ids=self._active_turn_ids_for(record.id),
             )
         }
+        snap = _thread_read_state_snapshot(record)
+        if snap is not None:
+            response["readState"] = snap
+        return response
 
     async def handle_thread_turns_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -3100,6 +3254,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 if not deleted:
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
                 self._loaded_threads.discard(tid)
+                self._unsubscribe_thread(tid)
                 if self._queued_messages.pop(tid, None) is not None:
                     self._save_persisted_queues()
                 self._elicitation_counts.pop(tid, None)
@@ -3135,8 +3290,9 @@ class AppServerService(AppServerExtendedHandlersMixin):
         tid = str(params.get("threadId") or "").strip()
         return await self._fence_and_drain_for_lifecycle(tid, operation="delete", session=session)
 
-    async def handle_thread_unsubscribe(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+    async def handle_thread_unsubscribe(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
+        self._unsubscribe_thread(tid, session)
         self._loaded_threads.discard(tid)
         return {"status": "unsubscribed"}
 
@@ -3470,11 +3626,107 @@ class AppServerService(AppServerExtendedHandlersMixin):
         return result
 
     async def handle_plugin_skill_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        has_remote_keys = any(
+            key in params and params.get(key) is not None
+            for key in ("remoteMarketplaceName", "remotePluginId", "skillName")
+        )
+        if has_remote_keys:
+            marketplace = str(params.get("remoteMarketplaceName") or "").strip()
+            plugin_id = str(params.get("remotePluginId") or "").strip()
+            skill_name = str(params.get("skillName") or "").strip()
+
+            stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=self.default_workspace)
+            effective = stack.effective_config()
+            reqs = getattr(getattr(stack, "requirements", None), "feature_requirements", None)
+            flags = load_feature_flags(effective, managed_requirements=reqs or {})
+            if not flags.enabled("plugins"):
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    f"remote plugin skill read is not enabled for marketplace {marketplace}",
+                )
+
+            if not _REMOTE_PLUGIN_ID_RE.match(plugin_id):
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    "invalid remote plugin id: only ASCII letters, digits, `_`, `-`, and `~` are allowed",
+                )
+            if not skill_name or "/" in skill_name or "\\" in skill_name or skill_name in {".", ".."}:
+                raise JsonRpcError(INVALID_REQUEST, "invalid remote plugin skill name")
+            if marketplace not in _REMOTE_PLUGIN_MARKETPLACES:
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    f"read remote plugin skill details: unknown remote marketplace {marketplace}",
+                )
+
+            access_token, account_id = _load_remote_plugin_auth()
+            base_url = str(
+                effective.get("chatgpt_base_url")
+                or os.environ.get("CODEX_CHATGPT_BASE_URL")
+                or os.environ.get("MINICODE_CHATGPT_BASE_URL")
+                or ""
+            ).strip().rstrip("/")
+            if not base_url:
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    "read remote plugin skill details: chatgpt_base_url is not configured",
+                )
+
+            url = f"{base_url}/ps/plugins/{quote(plugin_id, safe='~_-')}/skills/{quote(skill_name, safe='~_-')}"
+            headers = {
+                "Authorization": f"Bearer {access_token}",
+                "OAI-Product-Sku": "codex",
+            }
+            if account_id:
+                headers["chatgpt-account-id"] = account_id
+
+            import httpx
+
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.get(url, headers=headers)
+            except httpx.HTTPError as exc:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: request failed: {exc}",
+                ) from exc
+
+            if resp.status_code == 404:
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    f"read remote plugin skill details: unexpected status 404 for {plugin_id}/{skill_name}",
+                )
+            if resp.status_code >= 400:
+                code = INVALID_REQUEST if resp.status_code in {401, 403} else INTERNAL_ERROR
+                raise JsonRpcError(
+                    code,
+                    f"read remote plugin skill details: unexpected status {resp.status_code}",
+                )
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: decode error: {exc}",
+                ) from exc
+            if not isinstance(data, Mapping):
+                raise JsonRpcError(INTERNAL_ERROR, "read remote plugin skill details: invalid payload")
+            if str(data.get("plugin_id") or "") != plugin_id:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: unexpected plugin id {data.get('plugin_id')!r}",
+                )
+            if str(data.get("name") or "") != skill_name:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: unexpected skill name {data.get('name')!r}",
+                )
+            return {"contents": data.get("skill_md_contents")}
+
         skill_path = _resolve_fs_path(params.get("path"), self.default_workspace)
         if not skill_path.is_file():
             raise JsonRpcError(INVALID_PARAMS, f"Skill file not found: {skill_path}")
         content = await to_thread_cancel_safe(skill_path.read_text, encoding="utf-8")
-        return {"path": str(skill_path), "content": content}
+        return {"path": str(skill_path), "content": content, "contents": content}
 
     async def handle_app_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         cwd = Path(params.get("cwd") or self.default_workspace)

@@ -9,7 +9,7 @@ import subprocess
 from typing import Any
 import uuid
 
-from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError, JsonRpcSession
+from backend.app_server.protocol import INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcSession
 from backend.async_cleanup import to_thread_cancel_safe
 from backend.config import get_active_provider_id, load_config
 from backend.conversations.read_state import ReadStateConflict, initial_read_state
@@ -285,8 +285,16 @@ class AppServerExtendedHandlersMixin:
         tid = _non_empty_str(params.get("threadId"), "threadId")
         turn_id = _non_empty_str(params.get("turnId"), "turnId")
         raw_ids = params.get("itemIds")
-        if not isinstance(raw_ids, list) or not all(isinstance(x, str) and x.strip() for x in raw_ids):
-            raise JsonRpcError(INVALID_PARAMS, "itemIds must be an array of non-empty strings")
+        if (
+            not isinstance(raw_ids, list)
+            or len(raw_ids) < 1
+            or len(raw_ids) > 100
+            or not all(isinstance(x, str) and x.strip() for x in raw_ids)
+        ):
+            raise JsonRpcError(
+                INVALID_PARAMS,
+                "itemIds must contain between 1 and 100 non-empty strings",
+            )
         requested_ids = {item.strip() for item in raw_ids}
 
         record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
@@ -345,7 +353,14 @@ class AppServerExtendedHandlersMixin:
 
     async def handle_thread_read_state_update(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         """Update durable read/unread state for a thread using ConversationRepository."""
+        from backend.app_server import service as _svc
+
         tid = _non_empty_str(params.get("threadId"), "threadId")
+        raw_expected = params.get("expectedRevision")
+        if not isinstance(raw_expected, str) or not raw_expected.strip():
+            raise JsonRpcError(INVALID_PARAMS, "expectedRevision must be a non-empty string")
+        expected_revision = raw_expected.strip()
+
         raw_op = params.get("operation")
         if isinstance(raw_op, Mapping):
             op_type = str(raw_op.get("type") or "").strip()
@@ -363,25 +378,40 @@ class AppServerExtendedHandlersMixin:
         summary = await to_thread_cancel_safe(self.repository.get_conversation_summary, tid)
         if summary is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
-        raw_expected = params.get("expectedRevision")
-        if isinstance(raw_expected, str) and raw_expected.strip():
-            expected_revision = raw_expected.strip()
-        else:
-            current_state = getattr(summary, "read_state", None) or initial_read_state(tid, summary.has_unread_turn)
-            expected_revision = str(current_state.get("revision") or f"initial:{tid}")
+        if not _svc._is_thread_read_state_eligible(summary):
+            raise JsonRpcError(INVALID_REQUEST, "thread read state unavailable")
 
         try:
             updated = await to_thread_cancel_safe(
                 lambda: self.repository.set_conversation_read_state(tid, has_unread, expected_revision=expected_revision)
             )
         except ReadStateConflict as exc:
-            raise JsonRpcError(INVALID_PARAMS, str(exc), data={"readState": exc.read_state}) from exc
+            raise JsonRpcError(
+                INVALID_REQUEST,
+                "read state changed",
+                data={
+                    "reason": "readStateConflict",
+                    "readState": {
+                        "firstUnread": exc.read_state.get("firstUnread"),
+                        "revision": exc.read_state.get("revision"),
+                    },
+                },
+            ) from exc
         if updated is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
 
-        rs = dict(updated.read_state or initial_read_state(tid, updated.has_unread_turn))
-        rs["hasUnreadTurn"] = bool(updated.has_unread_turn)
-        return {"readState": rs}
+        raw_rs = updated.read_state or initial_read_state(tid, updated.has_unread_turn)
+        api_rs = {
+            "firstUnread": raw_rs.get("firstUnread"),
+            "revision": raw_rs.get("revision"),
+        }
+        await self._notify_thread_subscribers(
+            tid,
+            "thread/readState/changed",
+            {"threadId": tid, "readState": api_rs},
+            trigger_session=_session,
+        )
+        return {"readState": api_rs}
 
     @staticmethod
     def _normalize_queue_input(params: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str]:
