@@ -515,3 +515,447 @@ class AppServerExtendedHandlersMixin:
 
         await to_thread_cancel_safe(_apply)
         return {"status": "applied"}
+
+    def _external_import_histories_path(self) -> Path:
+        return self._app_server_state_dir() / "external_import_histories.json"
+
+    def _read_external_import_histories(self) -> list[dict[str, Any]]:
+        import json
+
+        path = self._external_import_histories_path()
+        if not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return [dict(item) for item in raw if isinstance(item, Mapping)] if isinstance(raw, list) else []
+
+    def _append_external_import_history(self, entry: Mapping[str, Any]) -> None:
+        import json
+
+        path = self._external_import_histories_path()
+        histories = self._read_external_import_histories()
+        histories.append(dict(entry))
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(histories, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    async def handle_model_provider_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """List configured model providers and active default provider."""
+        from backend.llm.model_runtime import ModelRuntime
+
+        raw_cwd = params.get("cwd")
+        cwd = Path(raw_cwd.strip()).expanduser() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        cfg = await to_thread_cancel_safe(load_config, cwd=cwd, resolve_credentials=False)
+        settings = cfg.config_layer_stack.effective_config()
+        runtime = await to_thread_cancel_safe(lambda: ModelRuntime(settings_snapshot=settings, cwd=cwd))
+        active_provider = get_active_provider_id(settings) or str(getattr(cfg.llm, "provider", "") or "openai")
+
+        providers_out: list[dict[str, Any]] = []
+        for prov in runtime.get_providers():
+            models = list(getattr(prov, "models", ()) or ())
+            providers_out.append(
+                {
+                    "id": prov.id,
+                    "name": str(getattr(prov, "name", "") or prov.id),
+                    "modelsCount": len(models),
+                    "defaultModel": models[0].id if models else None,
+                    "configured": bool(runtime.has_configured_auth(prov.id) or getattr(prov, "base_url", "")),
+                    "baseUrl": getattr(prov, "base_url", None) or None,
+                }
+            )
+        return {"data": providers_out, "defaultProviderId": active_provider, "canChangeDefault": True}
+
+    async def handle_model_provider_capabilities_read(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Read provider capabilities (webSearch / imageGeneration) from ModelRuntime."""
+        from backend.llm.model_runtime import ModelRuntime
+
+        raw_cwd = params.get("cwd")
+        cwd = Path(raw_cwd.strip()).expanduser() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        cfg = await to_thread_cancel_safe(load_config, cwd=cwd, resolve_credentials=False)
+        settings = cfg.config_layer_stack.effective_config()
+        runtime = await to_thread_cancel_safe(lambda: ModelRuntime(settings_snapshot=settings, cwd=cwd))
+        pid = str(params.get("providerId") or params.get("modelProvider") or "").strip() or (
+            get_active_provider_id(settings) or str(getattr(cfg.llm, "provider", "") or "openai")
+        )
+        if runtime.get_provider(pid) is None and pid not in {"openai", "anthropic", "custom", "gcp"}:
+            raise JsonRpcError(INVALID_PARAMS, f"Unknown model provider: {pid}")
+        payload = runtime.provider_payload(pid) if runtime.get_provider(pid) is not None else {}
+        modalities = payload.get("input_modalities") or []
+        return {
+            "providerId": pid,
+            "imageGeneration": any("image" in str(m).lower() for m in modalities),
+            "webSearch": bool(payload.get("supports_hosted_web_search") or payload.get("supports_search_tool")),
+        }
+
+    async def handle_model_provider_config_write(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Persist whitelisted model provider settings via _apply_config_writes safety checks."""
+        from backend.llm.model_runtime import ModelRuntime
+
+        raw_cwd = params.get("cwd")
+        cwd = Path(raw_cwd.strip()).expanduser().resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        raw_settings = params.get("settings")
+        if not isinstance(raw_settings, Mapping) or not raw_settings:
+            raise JsonRpcError(INVALID_PARAMS, "settings must be a non-empty object")
+
+        cfg = await to_thread_cancel_safe(load_config, cwd=cwd, resolve_credentials=False)
+        settings_map = cfg.config_layer_stack.effective_config()
+        runtime = await to_thread_cancel_safe(lambda: ModelRuntime(settings_snapshot=settings_map, cwd=cwd))
+        pid = str(params.get("providerId") or raw_settings.get("providerId") or "").strip() or (
+            get_active_provider_id(settings_map) or str(getattr(cfg.llm, "provider", "") or "openai")
+        )
+        if runtime.get_provider(pid) is None and pid not in {"openai", "anthropic", "custom", "gcp"}:
+            raise JsonRpcError(INVALID_PARAMS, f"Unknown model provider: {pid}")
+
+        allowed_fields = {
+            "model": "model",
+            "baseUrl": "base_url",
+            "base_url": "base_url",
+            "reasoningEffort": "reasoning_effort",
+            "reasoning_effort": "reasoning_effort",
+        }
+        edits: list[dict[str, Any]] = []
+        prefix = f"llm.{pid}" if pid in {"openai", "anthropic", "custom", "gcp"} else f"llm.providers.{pid}"
+        for key, target_key in allowed_fields.items():
+            if key in raw_settings and raw_settings[key] is not None:
+                val = raw_settings[key]
+                if not isinstance(val, str):
+                    raise JsonRpcError(INVALID_PARAMS, f"settings.{key} must be a string")
+                edits.append({"keyPath": f"{prefix}.{target_key}", "value": val.strip(), "mergeStrategy": "upsert"})
+        if raw_settings.get("setDefault") is True:
+            edits.append({"keyPath": "llm.provider", "value": pid, "mergeStrategy": "upsert"})
+        if not edits:
+            raise JsonRpcError(INVALID_PARAMS, "No supported provider settings fields provided")
+
+        write_res = await self._apply_config_writes(
+            edits,
+            file_path=params.get("filePath"),
+            expected_version=params.get("expectedVersion"),
+            reload_user_config=bool(params.get("reloadUserConfig", True)),
+            cwd=cwd,
+        )
+        refreshed = await to_thread_cancel_safe(load_config, cwd=cwd, resolve_credentials=False)
+        refreshed_rt = await to_thread_cancel_safe(
+            lambda: ModelRuntime(settings_snapshot=refreshed.config_layer_stack.effective_config(), cwd=cwd)
+        )
+        prov = refreshed_rt.get_provider(pid)
+        models = list(getattr(prov, "models", ()) or ()) if prov is not None else []
+        return {
+            "provider": {
+                "id": pid,
+                "name": str(getattr(prov, "name", "") or pid) if prov is not None else pid,
+                "modelsCount": len(models),
+                "defaultModel": models[0].id if models else None,
+                "configured": bool(
+                    (prov is not None and (refreshed_rt.has_configured_auth(pid) or getattr(prov, "base_url", "")))
+                ),
+                "baseUrl": getattr(prov, "base_url", None) if prov is not None else None,
+            },
+            "filePath": write_res["filePath"],
+            "version": write_res["version"],
+        }
+
+    def _external_import_service(self) -> Any:
+        from backend.services.external_agent_import import ExternalAgentImportService
+
+        return ExternalAgentImportService(
+            repository=self.repository,
+            state_dir=self._app_server_state_dir() / "external_agent_import",
+        )
+
+    async def handle_external_agent_config_detect(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Detect external agent configs (Claude/Cursor/Codex) using ExternalAgentImportService."""
+        include_home = params.get("includeHome", True)
+        if not isinstance(include_home, bool):
+            raise JsonRpcError(INVALID_PARAMS, "includeHome must be a boolean")
+        raw_cwds = params.get("cwds")
+        workspace_roots: list[str] | None = None
+        if raw_cwds is not None:
+            if not isinstance(raw_cwds, list) or not all(isinstance(x, str) and x.strip() for x in raw_cwds):
+                raise JsonRpcError(INVALID_PARAMS, "cwds must be an array of paths")
+            workspace_roots = [str(Path(x.strip()).expanduser().resolve()) for x in raw_cwds]
+        max_age = params.get("maxSessionAgeDays", 30)
+        max_sessions = params.get("maxSessions", 50)
+        if isinstance(max_age, bool) or not isinstance(max_age, int) or max_age < 1:
+            raise JsonRpcError(INVALID_PARAMS, "maxSessionAgeDays must be a positive integer")
+        if isinstance(max_sessions, bool) or not isinstance(max_sessions, int) or max_sessions < 1:
+            raise JsonRpcError(INVALID_PARAMS, "maxSessions must be a positive integer")
+        source = params.get("source")
+        provider_ids = [source.strip()] if isinstance(source, str) and source.strip() else None
+
+        svc = self._external_import_service()
+        detected = await to_thread_cancel_safe(
+            lambda: svc.detect(
+                workspace_roots=workspace_roots,
+                provider_ids=provider_ids,
+                include_home=include_home,
+                max_session_age_days=max_age,
+                max_sessions=max_sessions,
+            )
+        )
+        return {
+            "detectionId": detected.get("detectionId") or detected.get("detection_id"),
+            "items": list(detected.get("items") or []),
+            "connectors": list(detected.get("connectors") or []),
+        }
+
+    async def handle_external_agent_config_import(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Import detected external agent migration items or record structured migration batch."""
+        import time
+
+        detection_id = str(params.get("detectionId") or "").strip()
+        raw_item_ids = params.get("itemIds")
+        migration_items = params.get("migrationItems")
+
+        if detection_id and isinstance(raw_item_ids, list) and raw_item_ids:
+            svc = self._external_import_service()
+            res = await to_thread_cancel_safe(
+                lambda: svc.import_items(
+                    detection_id,
+                    [str(x) for x in raw_item_ids],
+                    workspace_root=str(self.default_workspace),
+                )
+            )
+            import_id = str(res.get("importId") or res.get("import_id") or f"imp_{uuid.uuid4().hex[:12]}")
+            self._append_external_import_history(
+                {
+                    "importId": import_id,
+                    "providerId": str(params.get("providerId") or params.get("source") or "external"),
+                    "itemTypeResults": list(res.get("results") or []),
+                    "recordedAtMs": int(time.time() * 1000),
+                }
+            )
+            return {"importId": import_id}
+
+        if not isinstance(migration_items, list) or not migration_items:
+            raise JsonRpcError(INVALID_PARAMS, "migrationItems or (detectionId + itemIds) is required")
+        import_id = f"imp_{uuid.uuid4().hex[:12]}"
+        provider_id = str(params.get("providerId") or params.get("source") or "external").strip() or "external"
+        await to_thread_cancel_safe(
+            self._append_external_import_history,
+            {
+                "importId": import_id,
+                "providerId": provider_id,
+                "itemTypeResults": [
+                    {
+                        "itemType": str(item.get("itemType") or "config") if isinstance(item, Mapping) else "config",
+                        "importedCount": 1,
+                    }
+                    for item in migration_items
+                ],
+                "recordedAtMs": int(time.time() * 1000),
+            },
+        )
+        return {"importId": import_id}
+
+    async def handle_external_agent_config_import_read_histories(
+        self, _params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Read external agent import histories and connector state."""
+        svc = self._external_import_service()
+        state = await to_thread_cancel_safe(svc.state)
+        histories = await to_thread_cancel_safe(self._read_external_import_histories)
+        return {
+            "data": histories,
+            "connectors": list(state.get("connectors") or []) if isinstance(state, Mapping) else [],
+        }
+
+    async def handle_external_agent_config_import_record_history(
+        self, params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Persist a completed external agent import history record."""
+        import time
+
+        provider_id = _non_empty_str(params.get("providerId"), "providerId")
+        raw_results = params.get("itemTypeResults")
+        if not isinstance(raw_results, list):
+            raise JsonRpcError(INVALID_PARAMS, "itemTypeResults must be an array")
+        import_id = f"imp_{uuid.uuid4().hex[:12]}"
+        entry = {
+            "importId": import_id,
+            "providerId": provider_id,
+            "itemTypeResults": copy.deepcopy(raw_results),
+            "recordedAtMs": int(time.time() * 1000),
+        }
+        await to_thread_cancel_safe(self._append_external_import_history, entry)
+        return {"importId": import_id}
+
+    async def handle_plugin_search(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Search installed plugins and marketplace catalogs with cursor/limit pagination."""
+        from backend.config import load_config_layer_stack
+        from backend.plugins.manager import MarketplaceRegistry, PluginManager
+
+        search_term = str(params.get("searchTerm") or "").strip().lower()
+        scope = str(params.get("scope") or "all").strip().lower()
+        if scope not in {"all", "installed", "marketplace"}:
+            raise JsonRpcError(INVALID_PARAMS, f"Unsupported plugin search scope: {scope}")
+        start = _parse_offset_cursor(params.get("cursor"))
+        limit = _parse_page_limit(params.get("limit"), default=25, maximum=100)
+
+        def _collect() -> list[dict[str, Any]]:
+            results: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            if scope in {"all", "installed"}:
+                snap = PluginManager(workspace_root=self.default_workspace).snapshot(force_refresh=False)
+                enabled_set = set(snap.enabled_plugins)
+                for p in snap.plugins:
+                    pid = str(p.get("id") or p.get("name") or "")
+                    hay = f"{pid} {p.get('name', '')} {p.get('description', '')}".lower()
+                    if search_term and search_term not in hay:
+                        continue
+                    if pid and pid not in seen:
+                        seen.add(pid)
+                        results.append(
+                            {
+                                "id": pid,
+                                "name": str(p.get("name") or pid),
+                                "description": str(p.get("description") or ""),
+                                "installed": True,
+                                "enabled": pid in enabled_set,
+                                "source": str(p.get("source") or "local"),
+                            }
+                        )
+            if scope in {"all", "marketplace"}:
+                stack = load_config_layer_stack(cwd=self.default_workspace)
+                markets = MarketplaceRegistry(
+                    config_stack=stack,
+                    workspace_root=self.default_workspace,
+                    include_bundled=True,
+                ).list()
+                for m in markets:
+                    mname = str(m.get("name") or m.get("id") or "")
+                    for p in m.get("plugins") or []:
+                        if not isinstance(p, Mapping):
+                            continue
+                        pid = str(p.get("id") or f"{p.get('name', '')}@{mname}")
+                        hay = f"{pid} {p.get('name', '')} {p.get('description', '')} {mname}".lower()
+                        if search_term and search_term not in hay:
+                            continue
+                        if pid and pid not in seen:
+                            seen.add(pid)
+                            results.append(
+                                {
+                                    "id": pid,
+                                    "name": str(p.get("name") or pid),
+                                    "description": str(p.get("description") or ""),
+                                    "installed": bool(p.get("installed", False)),
+                                    "marketplace": mname,
+                                }
+                            )
+            return results
+
+        all_items = await to_thread_cancel_safe(_collect)
+        page, next_cursor = _paginate_slice(all_items, start=start, limit=limit)
+        return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_plugin_reconcile(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Reconcile materialized local plugins and marketplace descriptors safely."""
+        from backend.config import load_config_layer_stack
+        from backend.plugins.manager import MarketplaceRegistry, PluginManager
+
+        def _reconcile() -> tuple[dict[str, Any], dict[str, Any]]:
+            pm = PluginManager(workspace_root=self.default_workspace).reconcile()
+            stack = load_config_layer_stack(cwd=self.default_workspace)
+            mk = MarketplaceRegistry(
+                config_stack=stack,
+                workspace_root=self.default_workspace,
+                include_bundled=True,
+            ).reconcile()
+            return pm, mk
+
+        pm_res, mk_res = await to_thread_cancel_safe(_reconcile)
+        if callable(self._on_plugin_changed):
+            try:
+                maybe_coro = self._on_plugin_changed()
+                if __import__("inspect").isawaitable(maybe_coro):
+                    await maybe_coro
+            except Exception:
+                pass
+        failed_ids = [str(err.get("id") or "") for err in (pm_res.get("errors") or []) if isinstance(err, Mapping)]
+        if isinstance(mk_res, Mapping) and isinstance(mk_res.get("failed"), list):
+            failed_ids.extend(str(x) for x in mk_res["failed"])
+        return {
+            "changedPlugins": list(mk_res.get("changed", [])) if isinstance(mk_res, Mapping) else [],
+            "failedRemotePluginIds": failed_ids,
+            "failedMaterializationRemotePluginIds": [],
+        }
+
+    async def handle_environment_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Return readiness status for 'local' or registered execution environments."""
+        eid = _non_empty_str(params.get("environmentId"), "environmentId")
+        if eid == "local":
+            return {"status": "ready", "error": None}
+        entry = self._environments.get(eid)
+        if entry is None:
+            return {"status": "notFound", "error": f"Environment not found: {eid}"}
+        return {"status": str(entry.get("status") or "configured"), "error": entry.get("error")}
+
+    async def handle_environment_info(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Return shell and cwd info for 'local' or a registered execution environment."""
+        import os
+
+        eid = _non_empty_str(params.get("environmentId"), "environmentId")
+        if eid == "local":
+            shell_path = os.environ.get("SHELL") or os.environ.get("COMSPEC") or "/bin/sh"
+            return {
+                "shell": {"path": shell_path, "name": Path(shell_path).name},
+                "cwd": str(self.default_workspace),
+            }
+        entry = self._environments.get(eid)
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Environment not found: {eid}")
+        return {
+            "shell": {"path": "/bin/sh", "name": "sh"},
+            "cwd": entry.get("execServerUrl"),
+        }
+
+    async def handle_environment_add(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        """Validate and register an execution environment descriptor without exposing auth secrets."""
+        from urllib.parse import urlsplit
+
+        eid = _non_empty_str(params.get("environmentId"), "environmentId")
+        if eid == "local":
+            raise JsonRpcError(INVALID_PARAMS, "Cannot overwrite built-in local environment")
+        raw_url = _non_empty_str(params.get("execServerUrl"), "execServerUrl")
+        if any(ord(ch) < 32 or ch.isspace() for ch in raw_url):
+            raise JsonRpcError(INVALID_PARAMS, "execServerUrl contains invalid control or whitespace characters")
+        parsed = urlsplit(raw_url)
+        if parsed.scheme.lower() not in {"http", "https", "ws", "wss"} or not parsed.netloc:
+            raise JsonRpcError(INVALID_PARAMS, "execServerUrl must be a valid http(s) or ws(s) URL")
+
+        connect_timeout_ms = params.get("connectTimeoutMs")
+        if connect_timeout_ms is not None and (
+            isinstance(connect_timeout_ms, bool) or not isinstance(connect_timeout_ms, int) or connect_timeout_ms < 1
+        ):
+            raise JsonRpcError(INVALID_PARAMS, "connectTimeoutMs must be a positive integer")
+
+        self._environments[eid] = {
+            "environmentId": eid,
+            "execServerUrl": raw_url,
+            "connectTimeoutMs": connect_timeout_ms,
+            "hasAuth": bool(params.get("authBearerToken")),
+            "status": "configured",
+            "error": None,
+        }
+        return {"environmentId": eid, "required": None}
+
+    async def handle_windows_sandbox_readiness(
+        self, _params: dict[str, Any], _session: JsonRpcSession
+    ) -> dict[str, Any]:
+        """Report Windows sandbox readiness status across platforms."""
+        import os
+        import sys
+
+        if sys.platform != "win32":
+            return {"status": "unsupported"}
+        writable = os.access(self.default_workspace, os.W_OK)
+        return {"status": "ready" if writable else "setupRequired"}

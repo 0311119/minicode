@@ -1466,6 +1466,19 @@ class AppServerService(AppServerExtendedHandlersMixin):
             "thread/queue/reorder": self.handle_thread_queue_reorder,
             "thread/queue/start": self.handle_thread_queue_start,
             "turn/settings/update": self.handle_turn_settings_update,
+            "modelProvider/list": self.handle_model_provider_list,
+            "modelProvider/capabilities/read": self.handle_model_provider_capabilities_read,
+            "modelProvider/config/write": self.handle_model_provider_config_write,
+            "externalAgentConfig/detect": self.handle_external_agent_config_detect,
+            "externalAgentConfig/import": self.handle_external_agent_config_import,
+            "externalAgentConfig/import/readHistories": self.handle_external_agent_config_import_read_histories,
+            "externalAgentConfig/import/recordHistory": self.handle_external_agent_config_import_record_history,
+            "plugin/search": self.handle_plugin_search,
+            "plugin/reconcile": self.handle_plugin_reconcile,
+            "environment/status": self.handle_environment_status,
+            "environment/info": self.handle_environment_info,
+            "environment/add": self.handle_environment_add,
+            "windowsSandbox/readiness": self.handle_windows_sandbox_readiness,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
