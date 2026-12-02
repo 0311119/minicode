@@ -1333,6 +1333,7 @@ class AppServerService:
         self._spawned_tasks: set[asyncio.Task[Any]] = set()
         self._queued_messages: dict[str, list[dict[str, Any]]] = {}
         self._elicitation_counts: dict[str, int] = {}
+        self._realtime_sessions: dict[str, dict[str, Any]] = {}
         self._started_monotonic = time.monotonic()
 
     def bind(self, session: JsonRpcSession) -> None:
@@ -1411,6 +1412,15 @@ class AppServerService:
             "thread/elicitation/increment": self.handle_thread_elicitation_increment,
             "thread/elicitation/decrement": self.handle_thread_elicitation_decrement,
             "thread/elicitation/status": self.handle_thread_elicitation_status,
+            "skills/config/write": self.handle_skills_config_write,
+            "git/status": self.handle_git_status,
+            "git/branches": self.handle_git_branches,
+            "git/diff": self.handle_git_diff,
+            "thread/realtime/listVoices": self.handle_thread_realtime_list_voices,
+            "thread/realtime/start": self.handle_thread_realtime_start,
+            "thread/realtime/appendText": self.handle_thread_realtime_append_text,
+            "thread/realtime/stop": self.handle_thread_realtime_stop,
+            "thread/realtime/status": self.handle_thread_realtime_status,
             "fs/readFile": self.handle_fs_read_file,
             "fs/writeFile": self.handle_fs_write_file,
             "fs/copy": self.handle_fs_copy,
@@ -1472,6 +1482,7 @@ class AppServerService:
         self._spawned_processes.clear()
         self._queued_messages.clear()
         self._elicitation_counts.clear()
+        self._realtime_sessions.clear()
 
     async def handle_initialize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         del params
@@ -2928,6 +2939,7 @@ class AppServerService:
                 self._loaded_threads.discard(tid)
                 self._queued_messages.pop(tid, None)
                 self._elicitation_counts.pop(tid, None)
+                self._realtime_sessions.pop(tid, None)
                 if ws_manager is not None:
                     ctx = ws_manager.execution_contexts.context_for(tid)
                     if ctx is not None and ctx.thread_runtime.store_identity == store_id:
@@ -5205,3 +5217,181 @@ class AppServerService:
         tid = await self._require_existing_thread(params)
         count = self._elicitation_counts.get(tid, 0)
         return {"threadId": tid, "count": count, "paused": count > 0}
+
+    async def handle_skills_config_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services import skills_api_service
+
+        raw_path = params.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise JsonRpcError(INVALID_PARAMS, "path must be a non-empty string")
+        enabled = params.get("enabled")
+        if not isinstance(enabled, bool):
+            raise JsonRpcError(INVALID_PARAMS, "enabled must be a boolean")
+
+        requested = Path(raw_path).expanduser().resolve()
+        settings_file = skills_api_service.SETTINGS_FILE
+        settings_root = settings_file.parent
+
+        def apply(settings: dict[str, Any]) -> None:
+            skills_cfg = settings.setdefault("skills", {})
+            rules = []
+            for entry in skills_cfg.get("config", []):
+                entry_path = entry.get("path") if isinstance(entry, dict) else None
+                if entry_path is None:
+                    rules.append(entry)
+                    continue
+                if (settings_root / Path(str(entry_path)).expanduser()).resolve() != requested:
+                    rules.append(entry)
+            rules.append({"path": str(requested), "enabled": enabled})
+            skills_cfg["config"] = rules
+
+        await to_thread_cancel_safe(lambda: skills_api_service._update_settings_json(apply, settings_file=settings_file))
+        return {"path": str(requested), "enabled": enabled}
+
+    async def _is_git_repo(self, cwd: Path) -> bool:
+        from backend.diff.git_integration import is_not_git_repository
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "rev-parse", "--is-inside-work-tree")
+        if res.returncode == 0 and res.stdout.strip() == "true":
+            return True
+        if is_not_git_repository(res.returncode, res.stderr):
+            return False
+        raise JsonRpcError(INVALID_PARAMS, res.stderr.strip() or "Unable to inspect Git repository")
+
+    async def handle_git_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        if not await self._is_git_repo(cwd):
+            return {"cwd": str(cwd), "isGitRepo": False, "branch": "", "clean": True, "files": []}
+
+        branch_res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
+        branch = branch_res.stdout.strip() if branch_res.returncode == 0 else "HEAD"
+        status_res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "status", "--porcelain=v1", "-z")
+        if status_res.returncode != 0:
+            raise JsonRpcError(INVALID_PARAMS, status_res.stderr.strip() or "git status failed")
+
+        files: list[dict[str, str]] = []
+        tokens = status_res.stdout.split("\0")
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            idx += 1
+            if not token or len(token) < 4:
+                continue
+            code = token[:2]
+            rel_path = token[3:]
+            files.append({"status": code, "path": rel_path})
+            if code[0] in {"R", "C"} and idx < len(tokens):
+                idx += 1
+
+        return {"cwd": str(cwd), "isGitRepo": True, "branch": branch, "clean": len(files) == 0, "files": files}
+
+    async def handle_git_branches(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        if not await self._is_git_repo(cwd):
+            return {"cwd": str(cwd), "isGitRepo": False, "current": "", "branches": []}
+
+        res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "branch", "--format=%(refname:short)|%(HEAD)")
+        if res.returncode != 0:
+            raise JsonRpcError(INVALID_PARAMS, res.stderr.strip() or "git branch failed")
+
+        current = ""
+        branches: list[str] = []
+        for line in res.stdout.splitlines():
+            if not line.strip():
+                continue
+            name, _, marker = line.partition("|")
+            branches.append(name)
+            if marker.strip() == "*":
+                current = name
+        return {"cwd": str(cwd), "isGitRepo": True, "current": current, "branches": branches}
+
+    async def handle_git_diff(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        staged = params.get("staged", False)
+        if not isinstance(staged, bool):
+            raise JsonRpcError(INVALID_PARAMS, "staged must be a boolean")
+        raw_path = params.get("path")
+        filter_path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else ""
+        if not await self._is_git_repo(cwd):
+            return {"cwd": str(cwd), "isGitRepo": False, "staged": staged, "diff": ""}
+
+        args = ["diff", "--no-color"]
+        if staged:
+            args.append("--cached")
+        if filter_path:
+            args.extend(["--", filter_path])
+        res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, *args)
+        if res.returncode != 0:
+            raise JsonRpcError(INVALID_PARAMS, res.stderr.strip() or "git diff failed")
+        return {"cwd": str(cwd), "isGitRepo": True, "staged": staged, "diff": res.stdout}
+
+    async def handle_thread_realtime_list_voices(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.realtime.protocol import voices
+
+        return voices()
+
+    async def handle_thread_realtime_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        voice = str(params.get("voice") or "alloy").strip()
+        if not voice:
+            raise JsonRpcError(INVALID_PARAMS, "voice must be a non-empty string")
+        version = str(params.get("version") or "v2").strip()
+        if version not in {"v1", "v2", "v3"}:
+            raise JsonRpcError(INVALID_PARAMS, "version must be v1, v2, or v3")
+        raw_instructions = params.get("instructions")
+        instructions = raw_instructions.strip() if isinstance(raw_instructions, str) else ""
+        entry = {
+            "sessionId": f"rt_{uuid.uuid4().hex[:12]}",
+            "threadId": tid,
+            "voice": voice,
+            "version": version,
+            "instructions": instructions,
+            "active": True,
+            "startedAtMs": int(time.time() * 1000),
+            "items": [],
+        }
+        self._realtime_sessions[tid] = entry
+        snapshot = copy.deepcopy(entry)
+        await session.notify("thread/realtime/started", {"threadId": tid, "session": snapshot})
+        return {"threadId": tid, "session": copy.deepcopy(snapshot)}
+
+    async def handle_thread_realtime_append_text(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        entry = self._realtime_sessions.get(tid)
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, f"No active realtime session for thread: {tid}")
+        text = params.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise JsonRpcError(INVALID_PARAMS, "text must be a non-empty string")
+        role = str(params.get("role") or "user").strip()
+        if role not in {"user", "assistant", "developer"}:
+            raise JsonRpcError(INVALID_PARAMS, "role must be user, assistant, or developer")
+        item = {
+            "id": f"rti_{uuid.uuid4().hex[:12]}",
+            "role": role,
+            "text": text,
+            "createdAtMs": int(time.time() * 1000),
+        }
+        entry["items"].append(item)
+        item_copy = copy.deepcopy(item)
+        await session.notify("thread/realtime/itemAdded", {"threadId": tid, "item": item_copy})
+        return {"threadId": tid, "item": copy.deepcopy(item_copy)}
+
+    async def handle_thread_realtime_stop(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        entry = self._realtime_sessions.pop(tid, None)
+        if entry is not None:
+            await session.notify("thread/realtime/stopped", {"threadId": tid, "sessionId": entry["sessionId"]})
+        return {"threadId": tid, "stopped": entry is not None}
+
+    async def handle_thread_realtime_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        entry = self._realtime_sessions.get(tid)
+        return {"threadId": tid, "active": entry is not None, "session": copy.deepcopy(entry)}
