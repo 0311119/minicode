@@ -50,6 +50,24 @@ def validate_git_tag_name(name: str) -> str:
     return candidate
 
 
+def validate_git_rebase_target(ref: str) -> str:
+    """Validate a target branch/commit ref for non-interactive `git rebase`."""
+    candidate = ref.strip()
+    if (
+        not candidate
+        or candidate.startswith("-")
+        or candidate.startswith("/")
+        or candidate.endswith("/")
+        or candidate.endswith(".lock")
+        or ".." in candidate
+        or "//" in candidate
+        or "@{" in candidate
+        or _TAG_DISALLOWED_CHARS.search(candidate)
+    ):
+        raise HTTPException(status_code=422, detail="无效的变基目标分支或提交引用。")
+    return candidate
+
+
 def parse_git_log_graph_output(output: str) -> list[dict[str, Any]]:
     """Parse `--format=%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%D%x1f#end#%x1e` output."""
     if not output:
@@ -217,6 +235,10 @@ class GitDeliveryRequest(BaseModel):
         "tag_create",
         "cherry_pick",
         "reset",
+        "rebase_start",
+        "rebase_continue",
+        "rebase_abort",
+        "rebase_skip",
     ]
     message: str = Field(default="", max_length=20000)
     remote: str = ""
@@ -233,6 +255,7 @@ class GitDeliveryRequest(BaseModel):
     tag_name: str = ""
     commit_hash: str = ""
     reset_mode: Literal["soft", "mixed"] = "soft"
+    rebase_onto: str = ""
 
 
 async def run_delivery_command(
@@ -249,6 +272,7 @@ async def run_delivery_command(
             env={
                 **sanitized_git_env(root),
                 "GIT_TERMINAL_PROMPT": "0",
+                "GIT_EDITOR": "true",
                 "GH_PROMPT_DISABLED": "1",
             },
             stdin=asyncio.subprocess.PIPE if input_data is not None else asyncio.subprocess.DEVNULL,
@@ -265,13 +289,28 @@ async def run_delivery_command(
     return output, process.returncode, error
 
 
+async def _is_rebase_in_progress(root: Path) -> bool:
+    merge_path, apply_path = await asyncio.gather(
+        run_delivery_command(root, ["git", "rev-parse", "--git-path", "rebase-merge"], allow_failure=True),
+        run_delivery_command(root, ["git", "rev-parse", "--git-path", "rebase-apply"], allow_failure=True),
+    )
+    for raw_path, code, _ in (merge_path, apply_path):
+        if code != 0 or not raw_path.strip():
+            continue
+        candidate = Path(raw_path.strip())
+        resolved = candidate if candidate.is_absolute() else (root / candidate)
+        if resolved.exists():
+            return True
+    return False
+
+
 async def git_delivery_status(root: Path, *, include_github: bool = True):
     repo, status, error = await run_delivery_command(
         root, ["git", "rev-parse", "--show-toplevel"], allow_failure=True
     )
     if status:
         return {"is_git_repo": False, "error": error, "preferences": get_git_preferences().model_dump()}
-    branch, remotes, upstream, log, stashes = await asyncio.gather(
+    branch, remotes, upstream, log, stashes, rebase_in_progress = await asyncio.gather(
         run_delivery_command(root, ["git", "branch", "--show-current"]),
         run_delivery_command(root, ["git", "remote"]),
         run_delivery_command(
@@ -285,6 +324,7 @@ async def git_delivery_status(root: Path, *, include_github: bool = True):
         run_delivery_command(
             root, ["git", "stash", "list", "--format=%gd%x09%gs"], allow_failure=True
         ),
+        _is_rebase_in_progress(root),
     )
     result = {
         "is_git_repo": True,
@@ -298,6 +338,7 @@ async def git_delivery_status(root: Path, *, include_github: bool = True):
         ],
         "stashes": parse_stash_list_output(stashes[0]) if stashes[1] == 0 else [],
         "detached": not branch[0],
+        "rebase_in_progress": rebase_in_progress,
         "preferences": get_git_preferences().model_dump(),
     }
     if include_github:
@@ -390,6 +431,24 @@ async def git_delivery_action(root: Path, request: GitDeliveryRequest):
         commit_hash = validate_git_commit_ref(request.commit_hash)
         mode = "mixed" if request.reset_mode == "mixed" else "soft"
         output, _, _ = await run_delivery_command(root, ["git", "reset", f"--{mode}", commit_hash])
+    elif request.action == "rebase_start":
+        if status.get("rebase_in_progress"):
+            raise HTTPException(status_code=409, detail="当前已有正在进行的变基操作。")
+        target = validate_git_rebase_target(request.rebase_onto or request.base)
+        output, _, _ = await run_delivery_command(
+            root, ["git", "-c", "core.editor=true", "rebase", "--", target]
+        )
+    elif request.action in {"rebase_continue", "rebase_abort", "rebase_skip"}:
+        if not status.get("rebase_in_progress"):
+            raise HTTPException(status_code=409, detail="当前没有正在进行的变基操作。")
+        flag = {
+            "rebase_continue": "--continue",
+            "rebase_abort": "--abort",
+            "rebase_skip": "--skip",
+        }[request.action]
+        output, _, _ = await run_delivery_command(
+            root, ["git", "-c", "core.editor=true", "rebase", flag]
+        )
     elif request.action == "push":
         if not status["branch"] or request.remote not in status["remotes"]:
             raise HTTPException(

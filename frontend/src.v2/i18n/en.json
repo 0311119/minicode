@@ -3238,5 +3238,17 @@
   "正在编译 LaTeX...": "Compiling LaTeX...",
   "LaTeX 编译成功（{v0}）": "LaTeX compiled to PDF ({v0})",
   "LaTeX 编译失败": "LaTeX compilation failed",
-  "在新窗口中打开": "Open in new window"
+  "在新窗口中打开": "Open in new window",
+  "确认开始变基": "Confirm rebase",
+  "将当前分支变基到 {target}（非交互模式）。": "Rebase current branch onto {target} (non-interactive).",
+  "开始变基": "Start rebase",
+  "确认中止变基": "Abort rebase",
+  "确认中止当前变基并恢复到变基前的分支状态？": "Abort the current rebase and restore the previous branch state?",
+  "中止变基": "Abort rebase",
+  "变基（进行中）": "Rebase (in progress)",
+  "变基（Rebase）": "Rebase",
+  "继续变基": "Continue rebase",
+  "跳过当前提交": "Skip commit",
+  "变基目标分支或提交": "Rebase target branch or commit",
+  "目标分支（例如 origin/main）": "Target branch (e.g. origin/main)"
 }

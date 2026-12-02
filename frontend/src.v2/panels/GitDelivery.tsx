@@ -20,6 +20,7 @@ interface DeliveryStatus extends Partial<WorkspaceRequestOwner> {
   commits: Array<{ hash: string; subject: string }>;
   stashes?: Array<{ ref: string; summary: string }>;
   detached: boolean; error?: string;
+  rebase_in_progress?: boolean;
   github?: { eligible: boolean; host: string; available: boolean; authenticated: boolean | null; message: string; remote?: boolean };
   preferences: GitPreferences;
 }
@@ -47,6 +48,7 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
   const [stashMessage, setStashMessage] = useState("");
   const [stashIncludeUntracked, setStashIncludeUntracked] = useState(false);
   const [tagName, setTagName] = useState("");
+  const [rebaseTarget, setRebaseTarget] = useState("");
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyCommits, setHistoryCommits] = useState<GitHistoryCommit[]>([]);
@@ -204,6 +206,21 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         confirmLabel: tr("软重置到此提交 (Reset --soft)"),
       });
       if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "rebase_start") {
+      const targetRef = rebaseTarget.trim();
+      const confirmed = await showConfirm({
+        title: tr("确认开始变基"),
+        message: tr("将当前分支变基到 {target}（非交互模式）。", { target: targetRef }),
+        confirmLabel: tr("开始变基"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "rebase_abort") {
+      const confirmed = await showConfirm({
+        title: tr("确认中止变基"),
+        message: tr("确认中止当前变基并恢复到变基前的分支状态？"),
+        confirmLabel: tr("中止变基"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
     }
     if (!owns(snapshot)) return;
     const controller = operation.current = new AbortController();
@@ -228,6 +245,7 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
           tag_name: action === "tag_create" ? tagName.trim() : "",
           commit_hash: commitHash,
           reset_mode: resetMode,
+          rebase_onto: action === "rebase_start" ? rebaseTarget.trim() : "",
         }) }, { timeoutMs: 130000 });
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       const result = await response.json() as { message: string; url?: string };
@@ -241,8 +259,10 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         setStashMessage("");
       } else if (action === "tag_create") {
         setTagName("");
+      } else if (action === "rebase_start" || action === "rebase_abort") {
+        setRebaseTarget("");
       }
-      if (historyOpen && (action === "commit" || action === "tag_create" || action === "cherry_pick" || action === "reset")) {
+      if (historyOpen && (action === "commit" || action === "tag_create" || action === "cherry_pick" || action === "reset" || action.startsWith("rebase_"))) {
         void loadHistory(0, false);
       }
       setRevision((value) => value + 1); onChanged();
@@ -251,6 +271,10 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         const msg = reason instanceof Error ? reason.message : String(reason);
         appendOutputLog("Git", "error", `${action}: ${msg}`);
         setError(msg);
+        if (action.startsWith("rebase_")) {
+          setRevision((value) => value + 1);
+          onChanged();
+        }
       }
     }
     finally {
@@ -333,6 +357,27 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         <div className="mc-git-delivery-row"><input aria-label={tr("新分支名称")} placeholder={tr("新分支名称")} value={branch} onChange={(event) => setBranch(event.target.value)} /><button type="button" disabled={!status || !branch.trim() || Boolean(busy)} onClick={() => void run("branch")}>{tr("创建")}</button></div>
         <div className="mc-git-delivery-row"><SelectMenu ariaLabel={tr("推送远端")} value={remote} onValueChange={setRemote} disabled={Boolean(busy) || !status?.remotes?.length} style={{ flex: 1, minWidth: 0 }}>{!status?.remotes?.length && <option value="">{tr("没有远端")}</option>}{status?.remotes?.map((item) => <option key={item} value={item}>{item}</option>)}</SelectMenu>
           <button type="button" disabled={!remote || Boolean(busy) || status?.detached} onClick={() => void run("push")}><Upload size={13} />{tr("推送")}</button></div>
+      </details>
+      <details open={Boolean(status?.rebase_in_progress)}>
+        <summary>{status?.rebase_in_progress ? tr("变基（进行中）") : tr("变基（Rebase）")}</summary>
+        {status?.rebase_in_progress ? (
+          <div className="mc-git-delivery-row">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("rebase_continue")}>{tr("继续变基")}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("rebase_skip")}>{tr("跳过当前提交")}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("rebase_abort")}>{tr("中止变基")}</button>
+          </div>
+        ) : (
+          <div className="mc-git-delivery-row">
+            <input
+              aria-label={tr("变基目标分支或提交")}
+              placeholder={tr("目标分支（例如 origin/main）")}
+              value={rebaseTarget}
+              disabled={!status || Boolean(busy)}
+              onChange={(event) => setRebaseTarget(event.target.value)}
+            />
+            <button type="button" disabled={!status || !rebaseTarget.trim() || Boolean(busy)} onClick={() => void run("rebase_start")}>{tr("开始变基")}</button>
+          </div>
+        )}
       </details>
       <details>
         <summary>{status?.stashes?.length ? tr("贮藏（{count}）", { count: status.stashes.length }) : tr("贮藏")}</summary>
