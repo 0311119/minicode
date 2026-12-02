@@ -125,3 +125,9 @@ Wave 36（`78071c46` + `5edaea65` + `abf94a9c` + `2e98d826`）集中收口 20 �
 - `5edaea65`（Batch 118）修复 `H-APPSERVER-CRASH-HISTORY-01`（`ExecutionJournal` 与工具边界实时落盘及非终结轮次判 `interrupted`）、`E14`（延迟保存不覆写重命名后的 `workspaceOwner.path_uri`）与 `E13`（可编辑对比视图随重载实时同步不回写旧文本）；
 - `abf94a9c`（Batch 119）修复 `thread/timeline/list` item 封装与 `position`、`thread/attachment/add` 幂等、多 WebSocket 客户端共享 `AppServerService` 广播、自定义分组追加顺序与缺失 `sectionId` 校验、内建 `Pinned` UUID 列表/移动、`thread/list` 三态 `sectionId` 过滤及 `thread/search` 默认 `archived=False` 与 `{thread, snippet}` 投影；
 - `2e98d826`（Batch 120）补齐桌面系统通知权限查询与「打开系统设置」门控、`subagent_support.py` 恢复时阻止 `role.toml` 模型漂移、`editorLanguageClient.ts` `resolveCodeAction` 按需加载防止兄弟 404 屏蔽本地 Quick Fix，及 `SkillDetailsDialog.tsx` 无指令空态提示。
+
+Wave 37（`parity-audit-2026-12-02-9d3329a1` 20 项问题）：
+- `6d27ff16`（Batch 122）补齐线程已读状态校验与变更通知、`thread/items/read` 数量限制与远程托管 `plugin/skill/read`。
+- `a3058741`（Batch 123）补齐 `emit_event` 异步提问投影、`fileChange` patch diff、自动压缩 `context_compaction` 生命周期、自定义压缩提示词与 `compaction_v2` 重试预算。
+- `658b7525`（Batch 124）补齐模型目录上下文工具覆盖、`hatch-pet` 原生透明通道提取（兼容旧夹具）、F2 跨文件重命名闭文件哈希校验重算，以及 `PluginsTab`/`SkillDetailsDialog` 未安装插件技能预览与 `included_files` 列表。
+- `f3bb369d`（Batch 125）补齐活动侧栏置顶优先互斥/全量优先归档/优先已读范围、`DiffPanel` `git_based_review=false` 禁用与回退、`GitPreferencesSettings` 已选分段按钮去重及 `NotificationsTab` 保存失败中止试听预览。
