@@ -6,6 +6,7 @@ export interface GitPreferences {
   commit_instructions: string;
   pull_request_instructions: string;
   review_delivery: "inline" | "detached";
+  git_based_review?: boolean;
 }
 
 const SAMPLE_BRANCH_SUFFIX = "thread";

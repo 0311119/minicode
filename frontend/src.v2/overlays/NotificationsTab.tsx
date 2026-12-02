@@ -101,8 +101,24 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
   </div>;
   if (!preferences) return <p className="settings-page-note" role="status">{t("正在读取桌面设置…")}</p>;
 
+  const notificationsDenied = typeof Notification !== "undefined" && Notification.permission === "denied";
+
   return (
     <div className="settings-general-groups">
+      {notificationsDenied && (
+        <section className="settings-group" role="status">
+          <div className="settings-card">
+            <div className="settings-row settings-row-compact">
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{t("系统通知权限未开启")}</div>
+                <div className="settings-row-description">
+                  {t("当前系统或应用上下文未授予通知权限，请在系统设置中开启通知以接收完成和审批提醒。")}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
       <section className="settings-group">
         <div className="settings-card">
           <div className="settings-row settings-row-compact">
