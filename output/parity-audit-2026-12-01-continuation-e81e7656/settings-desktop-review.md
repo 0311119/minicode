@@ -107,3 +107,8 @@ Wave 33（`93027f48` + `0b224d92` + `ba8c0ea3`）新增 `backend/app_server/exte
 - `93027f48`（Batch 103）补齐 15 个线程/队列/检索/`gitDiffToRemote`/`collaborationMode/list` RPC（`BATCH103_THREAD_QUEUE_RPCS_PASSED`）；
 - `0b224d92`（Batch 104）补齐 13 个 `modelProvider/*`、`externalAgentConfig/*`、`plugin/{search,reconcile}`、`environment/*` 与 `windowsSandbox/readiness` RPC（`BATCH104_PROVIDER_IMPORT_PLUGIN_ENV_PASSED`）；
 - `ba8c0ea3`（Batch 105）补齐 16 个 `project/*`、`threadSection/*`/`thread/section/move` 与 `thread/attachment*` RPC（`BATCH105_PROJECT_SECTION_ATTACHMENT_PASSED`，`check-protocol-sync.py`、`check-agent-kernel-boundaries.py` 与 3 个 AppServer pytest 40 passed 全通过；剩余 52 项均为第一方 OAI 云端/账号/远程控制/实验与 Windows UAC 提权边界）。
+
+Wave 34（`2705b18a` + `60f79c13` + `efad2fba`）收口 AppServer 剩余全部本地 `common.rs` 方法、编辑器 Git 装订线 Hunk 交互预览/跳转/单块还原及 macOS 桌面测试符号链接路径一致性：
+- `2705b18a`（Batch 107）在 `extended_handlers.py` 与 `service.py` 补齐最后 9 个本地 `common.rs` 方法（`rollout/compress`、`thread/inject_items`、`thread/guardianReview`、`thread/approveGuardianDeniedAction`、`mcpServer/event/stream/{start,stop}`、`thread/prediction/request`、`thread/sample`、`thread/sample/cancel`），将精确对齐提升至 `143/186`（共 161 handler；`BATCH107_FINAL_LOCAL_RPCS_PASSED` 与 3 个 AppServer pytest 40 passed；剩余 43 项全部为纯 OAI 云端/账号/远程/语音/UAC/`mock` 边界）；
+- `60f79c13`（Batch 108）在 `useGitGutterDecorations.ts`、`EditorActions.tsx`、`EditorPanel.tsx` 与 `i18n/{zh-CN,en}.json` 补齐 Git 装订线 Hunk 点击预览、上下跳转与单块安全还原（优先 `executeEdits` 保留 Undo/Redo；`BATCH108_GIT_GUTTER_HUNK_PASSED`、`tsc`、`vite build`、`check:ui-debt` 与 3 个 Vitest 套件 218/218 passed）；
+- `efad2fba`（Batch 109）修复 `desktop/file-surface-audit.test.js` 在 macOS 下 `os.tmpdir()` 规范路径差异，8 个桌面单元测试 72 passed / 0 failed / 3 Windows junction skipped。
