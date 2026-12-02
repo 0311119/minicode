@@ -808,6 +808,24 @@ def create_workspace_router() -> APIRouter:
         except GitHubCommandError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    class WorkspaceLatexCompileRequest(BaseModel):
+        path: str = Field(..., min_length=1)
+
+    @router.post("/latex/compile")
+    async def workspace_latex_compile_api(
+        request: WorkspaceLatexCompileRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote LaTeX compilation is unavailable.")
+        from .latex_compiler import compile_latex_file
+
+        try:
+            return await compile_latex_file(_local_service(service).workspace_root_path(), request.path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @router.get("/project-index", response_model=WorkspaceProjectIndexResponse)
     async def workspace_project_index_api(
         request: Request,

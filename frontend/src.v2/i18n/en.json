@@ -3233,5 +3233,9 @@
   "无描述内容": "No description provided.",
   "状态检查": "Checks",
   "检查项": "Check",
-  "变更文件": "Changed files"
+  "变更文件": "Changed files",
+  "编译 LaTeX (PDF)": "Compile LaTeX (PDF)",
+  "正在编译 LaTeX...": "Compiling LaTeX...",
+  "LaTeX 编译成功（{v0}）": "LaTeX compiled to PDF ({v0})",
+  "LaTeX 编译失败": "LaTeX compilation failed"
 }

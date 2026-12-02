@@ -84,6 +84,7 @@ import { codeFontFamily, THEME_FONTS_READY } from "../lib/theme-fonts";
 import "./EditorChrome.css";
 import { EditorNavigation, editorHistoryShortcuts } from "./editorNavigation";
 import { formatEditorModel } from "./editorNativeServices";
+import { compileWorkspaceLatex } from "../protocol/workspace-latex";
 import { cancelInlinePrediction, hasNonEmptyEditorSelection, hasPendingInlinePrediction, registerInlinePredictionTabAcceptance, triggerInlinePrediction } from "./editorInlineCompletion";
 import { editorLanguages, guessEditorLanguage as guessLanguage, loadEditorLanguages } from "./editorLanguages";
 import {
@@ -648,6 +649,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   const [symbolInitialQuery, setSymbolInitialQuery] = useState("");
   const [documentSymbolsState, setDocumentSymbolsState] = useState<import("monaco-editor").languages.DocumentSymbol[]>([]);
   const [compareView, setCompareView] = useState<{ path: string; title: string; original: string; modified: string; editable?: boolean } | null>(null);
+  const [compilingLatex, setCompilingLatex] = useState(false);
   const [inlineEditSession, setInlineEditSession] = useState<{
     path: string;
     lineLabel: string;
@@ -2257,6 +2259,35 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       onToggleColumnSelection={() => useAppStore.getState().setWorkbenchPreferences({ columnSelection: !preferences.columnSelection })}
       gitBlameInline={preferences.gitBlameInline}
       onToggleGitBlame={() => useAppStore.getState().setWorkbenchPreferences({ gitBlameInline: !preferences.gitBlameInline })}
+      compilingLatex={compilingLatex}
+      onCompileLatex={activeTab && /\.tex$/i.test(activeTab.path) ? () => {
+        if (!activeTab || !workingDirectory || compilingLatex) return;
+        const relativePath = toWorkspaceRelativePath(activeTab.path, workingDirectory);
+        if (!relativePath) return;
+        setCompilingLatex(true);
+        const targetTab = activeTab;
+        const targetRoot = workingDirectory;
+        void (async () => {
+          try {
+            if (!targetTab.readOnly && targetTab.content !== targetTab.original) {
+              await saveTab(targetTab, targetRoot);
+            }
+            const res = await compileWorkspaceLatex(relativePath, targetRoot);
+            if (!res.ok) {
+              pushToast(res.error || tr("LaTeX 编译失败"), "error", 4500);
+              return;
+            }
+            pushToast(tr("LaTeX 编译成功（{v0}）", { v0: res.compiler || "tex" }), "success");
+            if (res.relative_pdf_path) {
+              useAppStore.getState().openEditorFile(res.relative_pdf_path, undefined, { exact: true, preview: false });
+            }
+          } catch (error) {
+            pushToast(error instanceof Error ? error.message : String(error), "error", 4500);
+          } finally {
+            setCompilingLatex(false);
+          }
+        })();
+      } : undefined}
       showMarkdownSplit={canRenderMarkdown}
       markdownSplit={markdownSplitPreview}
       onToggleMarkdownSplit={() => setMarkdownSplitPreview((v) => !v)}
