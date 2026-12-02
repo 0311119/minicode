@@ -265,6 +265,137 @@ def _to_unix_sec(value: Any) -> int:
     return int(ms // 1000) if ms is not None else 0
 
 
+def _timestamp_to_us(value: Any) -> int:
+    """Convert ISO-8601 timestamp or epoch number to integer microseconds for lossless sorting."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return 0
+        if value < 1_000_000_000_000:
+            return int(round(value * 1_000_000))
+        if value < 1_000_000_000_000_000:
+            return int(round(value * 1_000))
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            numeric = float(text)
+            if numeric > 0:
+                if numeric < 1_000_000_000_000:
+                    return int(round(numeric * 1_000_000))
+                if numeric < 1_000_000_000_000_000:
+                    return int(round(numeric * 1_000))
+                return int(numeric)
+        except ValueError:
+            pass
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return int(parsed.timestamp() * 1_000_000)
+        except ValueError:
+            return 0
+    return 0
+
+
+_DEFAULT_UNTITLED_THREAD_TITLES = frozenset({"", "New thread", "New chat"})
+_THREAD_LIST_DEFAULT_LIMIT = 25
+_THREAD_LIST_MAX_LIMIT = 100
+_THREAD_LIST_MAX_EXCLUDED_IDS = 100
+_THREAD_LIST_SORT_KEYS = {
+    "created_at": "created_at",
+    "createdat": "created_at",
+    "updated_at": "updated_at",
+    "updatedat": "updated_at",
+    "recency_at": "recency_at",
+    "recencyat": "recency_at",
+    "section_position": "section_position",
+    "sectionposition": "section_position",
+}
+
+
+def _extract_thread_name(summary_or_record: Any) -> str | None:
+    title = str(getattr(summary_or_record, "title", "") or "").strip()
+    if title not in _DEFAULT_UNTITLED_THREAD_TITLES:
+        return title
+    snapshot = getattr(summary_or_record, "context_snapshot", None)
+    meta = snapshot.get("app_server_meta") if isinstance(snapshot, dict) else None
+    if isinstance(meta, dict) and bool(meta.get("explicit_name")) and title:
+        return title
+    return None
+
+
+def _extract_message_text_for_preview(row: Mapping[str, Any]) -> str:
+    content = row.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, Mapping):
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+        return " ".join(parts).strip()
+    return ""
+
+
+def _extract_thread_preview(summary_or_record: Any, *, fallback_record: Any | None = None) -> str:
+    summary = str(getattr(summary_or_record, "summary", "") or "").strip()
+    if summary:
+        return summary
+    source = fallback_record if fallback_record is not None else summary_or_record
+    transcript = getattr(source, "transcript", None)
+    if isinstance(transcript, list):
+        for row in transcript:
+            if isinstance(row, Mapping) and str(row.get("role") or "").strip().lower() == "user":
+                text = _extract_message_text_for_preview(row)
+                if text:
+                    return text
+    return ""
+
+
+def _normalize_cwd_for_filter(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    return os.path.normpath(os.path.realpath(text))
+
+
+def _decode_thread_list_cursor(token: Any, *, expected_sort_key: str) -> tuple[int, str, bool]:
+    if not isinstance(token, str) or not token.strip():
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}")
+    cleaned = token.strip()
+    padded = cleaned + ("=" * ((4 - len(cleaned) % 4) % 4))
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        payload = json.loads(decoded.decode("utf-8"))
+    except Exception as exc:
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}") from exc
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != 1
+        or payload.get("kind") != "thread_list"
+        or payload.get("sortKey") != expected_sort_key
+    ):
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}")
+    anchor_key = payload.get("anchorKey")
+    anchor_id = payload.get("anchorId")
+    inclusive = payload.get("inclusive")
+    if (
+        isinstance(anchor_key, bool)
+        or not isinstance(anchor_key, int)
+        or not isinstance(anchor_id, str)
+        or not anchor_id.strip()
+        or not isinstance(inclusive, bool)
+    ):
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}")
+    return anchor_key, anchor_id, inclusive
+
+
 def _is_thread_read_state_eligible(summary_or_record: Any) -> bool:
     if bool(getattr(summary_or_record, "ephemeral", False)):
         return False
@@ -504,16 +635,25 @@ def _serialize_thread(
     *,
     include_turns: bool = False,
     active_turn_ids: tuple[str, ...] | set[str] = (),
+    preview_override: str | None = None,
 ) -> dict[str, Any]:
     selection = dict(getattr(summary_or_record, "model_selection", {}) or {})
     provider = str(selection.get("provider") or "").strip()
     model = str(selection.get("model") or "").strip()
+    title = str(getattr(summary_or_record, "title", "") or "")
+    name = _extract_thread_name(summary_or_record)
+    preview = preview_override if preview_override is not None else _extract_thread_preview(summary_or_record)
+    updated_sec = _to_unix_sec(getattr(summary_or_record, "updated_at", None))
+    recency_raw = getattr(summary_or_record, "content_updated_at", None) or getattr(summary_or_record, "updated_at", None)
     payload: dict[str, Any] = {
         "id": str(summary_or_record.id),
-        "title": str(getattr(summary_or_record, "title", "") or ""),
+        "title": title,
+        "name": name,
+        "preview": preview,
         "cwd": str(getattr(summary_or_record, "execution_cwd", "") or getattr(summary_or_record, "workspace_root", "") or ""),
         "createdAt": _to_unix_sec(getattr(summary_or_record, "created_at", None)),
-        "updatedAt": _to_unix_sec(getattr(summary_or_record, "updated_at", None)),
+        "updatedAt": updated_sec,
+        "recencyAt": _to_unix_sec(recency_raw) or updated_sec,
         "archived": bool(getattr(summary_or_record, "archived", False)),
         "permissionMode": str(getattr(summary_or_record, "permission_mode", "confirm") or "confirm"),
         "modelSelection": selection,
@@ -2320,9 +2460,12 @@ class AppServerService(AppServerExtendedHandlersMixin):
             initial_snapshot["app_server_settings"] = {
                 "disabled_plugin_ids": [str(item) for item in raw_disabled_plugins],
             }
+        explicit_title = str(params.get("name") or params.get("title") or "").strip()
+        if explicit_title and explicit_title in _DEFAULT_UNTITLED_THREAD_TITLES:
+            initial_snapshot["app_server_meta"] = {"explicit_name": True}
         record = await to_thread_cancel_safe(
             self.repository.create_conversation,
-            title=str(params.get("title") or "New thread"),
+            title=explicit_title or "New thread",
             workspace_root=cwd,
             execution_cwd=cwd,
             permission_mode=mode,
@@ -2632,7 +2775,11 @@ class AppServerService(AppServerExtendedHandlersMixin):
     async def handle_thread_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         from backend.conversations.thread_sections import is_builtin_pinned_section_id
 
-        archived_filter = params.get("archived")
+        raw_archived = params.get("archived")
+        if raw_archived is not None and not isinstance(raw_archived, bool):
+            raise JsonRpcError(INVALID_PARAMS, "archived must be a boolean")
+        archived_filter = False if raw_archived is None else raw_archived
+
         has_section_filter = "sectionId" in params
         raw_section_id = params.get("sectionId")
         if has_section_filter and raw_section_id is not None:
@@ -2642,47 +2789,241 @@ class AppServerService(AppServerExtendedHandlersMixin):
         else:
             section_filter = None
 
-        def _list_filtered() -> list[dict[str, Any]]:
+        has_project_filter = "projectId" in params
+        raw_project_id = params.get("projectId")
+        if has_project_filter and raw_project_id is not None:
+            if not isinstance(raw_project_id, str) or not raw_project_id.strip():
+                raise JsonRpcError(INVALID_PARAMS, "projectId must be a non-empty string or null")
+            project_filter = raw_project_id.strip()
+        else:
+            project_filter = None
+
+        raw_excluded = params.get("excludedThreadIds")
+        excluded_ids: set[str] = set()
+        if raw_excluded is not None:
+            if not isinstance(raw_excluded, list):
+                raise JsonRpcError(INVALID_PARAMS, "excludedThreadIds must be an array of strings")
+            if len(raw_excluded) > _THREAD_LIST_MAX_EXCLUDED_IDS:
+                raise JsonRpcError(
+                    INVALID_PARAMS,
+                    f"excludedThreadIds accepts at most {_THREAD_LIST_MAX_EXCLUDED_IDS} entries",
+                )
+            for item in raw_excluded:
+                if not isinstance(item, str) or not item.strip():
+                    raise JsonRpcError(INVALID_PARAMS, "invalid excluded thread id")
+                excluded_ids.add(item.strip())
+
+        raw_providers = params.get("modelProviders")
+        provider_filter: set[str] | None = None
+        if raw_providers is not None:
+            if not isinstance(raw_providers, list) or not all(isinstance(p, str) for p in raw_providers):
+                raise JsonRpcError(INVALID_PARAMS, "modelProviders must be an array of strings")
+            cleaned_providers = {p.strip().lower() for p in raw_providers if p.strip()}
+            if cleaned_providers:
+                provider_filter = cleaned_providers
+
+        raw_cwd = params.get("cwd")
+        cwd_filter: set[str] | None = None
+        if raw_cwd is not None:
+            if isinstance(raw_cwd, str):
+                if not raw_cwd.strip():
+                    raise JsonRpcError(INVALID_PARAMS, "cwd filter must not be empty")
+                cwd_filter = {_normalize_cwd_for_filter(raw_cwd)}
+            elif isinstance(raw_cwd, list):
+                normalized_cwds: set[str] = set()
+                for entry in raw_cwd:
+                    if not isinstance(entry, str) or not entry.strip():
+                        raise JsonRpcError(INVALID_PARAMS, "cwd filter entries must be non-empty strings")
+                    normalized_cwds.add(_normalize_cwd_for_filter(entry))
+                cwd_filter = normalized_cwds
+            else:
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a string or an array of strings")
+
+        raw_search_term = params.get("searchTerm")
+        search_needle = ""
+        if raw_search_term is not None:
+            if not isinstance(raw_search_term, str):
+                raise JsonRpcError(INVALID_PARAMS, "searchTerm must be a string")
+            search_needle = raw_search_term.strip().lower()
+
+        raw_sort_key = params.get("sortKey")
+        if raw_sort_key is None:
+            sort_key = "created_at"
+        elif isinstance(raw_sort_key, str) and raw_sort_key.strip().lower() in _THREAD_LIST_SORT_KEYS:
+            sort_key = _THREAD_LIST_SORT_KEYS[raw_sort_key.strip().lower()]
+        else:
+            raise JsonRpcError(INVALID_PARAMS, f"invalid sortKey: {raw_sort_key!r}")
+
+        default_direction = "asc" if sort_key == "section_position" else "desc"
+        sort_direction = _parse_sort_direction(params, default=default_direction)
+
+        raw_limit = params.get("limit")
+        if raw_limit is None:
+            page_limit = _THREAD_LIST_DEFAULT_LIMIT
+        elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 0:
+            raise JsonRpcError(INVALID_PARAMS, "limit must be a non-negative integer")
+        else:
+            page_limit = max(1, min(raw_limit, _THREAD_LIST_MAX_LIMIT))
+
+        raw_cursor = params.get("cursor")
+        decoded_cursor = (
+            _decode_thread_list_cursor(raw_cursor, expected_sort_key=sort_key)
+            if raw_cursor is not None
+            else None
+        )
+
+        def _list_filtered() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str | None, str | None]:
             rows = list(self.repository.list_conversations())
             section_member_ids: set[str] | None = None
             assigned_ids: set[str] = set()
-            if has_section_filter:
+            section_rank_by_id: dict[str, int] = {}
+            if has_section_filter or sort_key == "section_position":
                 sections = self.repository.thread_sections.list()
                 for section in sections:
-                    keys = {
+                    item_keys = [
                         str(k).removeprefix("thread:")
                         for k in (section.get("item_keys") or [])
                         if isinstance(k, str) and k.startswith("thread:")
-                    }
-                    assigned_ids.update(keys)
+                    ]
+                    assigned_ids.update(item_keys)
+                    for idx, tid in enumerate(item_keys):
+                        section_rank_by_id.setdefault(tid, idx)
                     if section_filter is not None and section.get("id") == section_filter:
-                        section_member_ids = keys
+                        section_member_ids = set(item_keys)
+                        section_rank_by_id = {tid: idx for idx, tid in enumerate(item_keys)}
 
-            result: list[dict[str, Any]] = []
-            read_states: dict[str, dict[str, Any]] = {}
+            preview_cache: dict[str, str] = {}
+
+            def _preview_for_row(row: Any) -> str:
+                rid = str(row.id)
+                if rid in preview_cache:
+                    return preview_cache[rid]
+                direct = _extract_thread_preview(row)
+                if direct:
+                    preview_cache[rid] = direct
+                    return direct
+                if int(getattr(row, "message_count", 0) or 0) > 0:
+                    full_record = self.repository.get_conversation(rid)
+                    direct = _extract_thread_preview(row, fallback_record=full_record)
+                preview_cache[rid] = direct
+                return direct
+
+            matched_rows: list[Any] = []
             for row in rows:
-                if archived_filter is not None and bool(row.archived) is not bool(archived_filter):
+                rid = str(row.id)
+                if rid in excluded_ids:
+                    continue
+                if bool(getattr(row, "archived", False)) is not archived_filter:
                     continue
                 is_pinned = bool(getattr(row, "pinned", False))
                 if has_section_filter:
                     if section_filter is None:
-                        if is_pinned or row.id in assigned_ids:
+                        if is_pinned or rid in assigned_ids:
                             continue
                     elif is_builtin_pinned_section_id(section_filter):
                         if not is_pinned:
                             continue
                     else:
-                        if is_pinned or section_member_ids is None or row.id not in section_member_ids:
+                        if is_pinned or section_member_ids is None or rid not in section_member_ids:
                             continue
-                result.append(_serialize_thread(row))
+                if has_project_filter:
+                    row_project = str(getattr(row, "project_id", "") or "").strip() or None
+                    if project_filter is None:
+                        if row_project is not None:
+                            continue
+                    elif row_project != project_filter:
+                        continue
+                if cwd_filter is not None:
+                    row_cwd = str(getattr(row, "execution_cwd", "") or getattr(row, "workspace_root", "") or "")
+                    if not row_cwd or _normalize_cwd_for_filter(row_cwd) not in cwd_filter:
+                        continue
+                if provider_filter is not None:
+                    selection = getattr(row, "model_selection", None) or {}
+                    row_provider = str(selection.get("provider") or "").strip().lower()
+                    if row_provider not in provider_filter:
+                        continue
+                if search_needle:
+                    row_name = _extract_thread_name(row)
+                    haystack = row_name if row_name is not None else _preview_for_row(row)
+                    if search_needle not in haystack.lower():
+                        continue
+                matched_rows.append(row)
+
+            def _row_sort_value(row: Any) -> int:
+                if sort_key == "created_at":
+                    return _timestamp_to_us(getattr(row, "created_at", None))
+                if sort_key == "updated_at":
+                    return _timestamp_to_us(getattr(row, "updated_at", None))
+                if sort_key == "recency_at":
+                    raw = getattr(row, "content_updated_at", None) or getattr(row, "updated_at", None)
+                    return _timestamp_to_us(raw)
+                return section_rank_by_id.get(str(row.id), 1_000_000_000)
+
+            keyed_rows = [(_row_sort_value(row), str(row.id), row) for row in matched_rows]
+            keyed_rows.sort(key=lambda entry: (entry[0], entry[1]), reverse=(sort_direction == "desc"))
+
+            if decoded_cursor is not None:
+                anchor_key, anchor_id, inclusive = decoded_cursor
+                anchor = (anchor_key, anchor_id)
+                if sort_direction == "desc":
+                    keyed_rows = [
+                        entry for entry in keyed_rows
+                        if ((entry[0], entry[1]) <= anchor if inclusive else (entry[0], entry[1]) < anchor)
+                    ]
+                else:
+                    keyed_rows = [
+                        entry for entry in keyed_rows
+                        if ((entry[0], entry[1]) >= anchor if inclusive else (entry[0], entry[1]) > anchor)
+                    ]
+
+            has_more = len(keyed_rows) > page_limit
+            page_entries = keyed_rows[:page_limit]
+
+            next_cursor: str | None = None
+            if has_more and page_entries:
+                last_val, last_id, _ = page_entries[-1]
+                next_cursor = _encode_pagination_cursor(
+                    {
+                        "v": 1,
+                        "kind": "thread_list",
+                        "sortKey": sort_key,
+                        "anchorKey": last_val,
+                        "anchorId": last_id,
+                        "inclusive": False,
+                    }
+                )
+
+            backwards_cursor: str | None = None
+            if page_entries:
+                first_val, first_id, _ = page_entries[0]
+                backwards_cursor = _encode_pagination_cursor(
+                    {
+                        "v": 1,
+                        "kind": "thread_list",
+                        "sortKey": sort_key,
+                        "anchorKey": first_val,
+                        "anchorId": first_id,
+                        "inclusive": True,
+                    }
+                )
+
+            result: list[dict[str, Any]] = []
+            read_states: dict[str, dict[str, Any]] = {}
+            for _val, rid, row in page_entries:
+                result.append(_serialize_thread(row, preview_override=_preview_for_row(row)))
                 if not bool(getattr(row, "archived", False)):
                     snap = _thread_read_state_snapshot(row)
                     if snap is not None:
-                        read_states[str(row.id)] = snap
-            return result, read_states
+                        read_states[rid] = snap
+            return result, read_states, next_cursor, backwards_cursor
 
-        data, read_states = await to_thread_cancel_safe(_list_filtered)
-        return {"data": data, "readStates": read_states, "nextCursor": None}
+        data, read_states, next_cursor, backwards_cursor = await to_thread_cancel_safe(_list_filtered)
+        return {
+            "data": data,
+            "readStates": read_states,
+            "nextCursor": next_cursor,
+            "backwardsCursor": backwards_cursor,
+        }
 
     async def handle_thread_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
