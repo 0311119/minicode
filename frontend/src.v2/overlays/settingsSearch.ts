@@ -36,7 +36,7 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
     ["自动归档不活跃的聊天", "将一段时间未活动的本地聊天归档", "auto archive inactive chats days 自动 归档 聊天 不活跃"],
     ["压缩本地保存的聊天历史记录", "压缩较早的本地聊天历史以节省磁盘空间。重启 MiniCode 后生效。", "compress local history storage 压缩 历史 记录"],
     ["可用推理强度", "选择在模型控件中显示哪些推理强度级别。可用性因模型而异。", "reasoning effort levels low medium high xhigh 推理 强度"],
-    ["打开源许可证", "已打包依赖的第三方声明。", "open source licenses third party notices 开源 许可证 声明"],
+    ["开源许可证", "已打包依赖的第三方声明。", "open source licenses third party notices 开源 许可证 声明"],
     ["插件", "允许 MiniCode 使用已安装的插件。", "plugins enable feature 启用 插件"],
     ["显示上下文窗口使用情况", "在输入框上方或底部显示当前上下文用量。", "context window usage composer token 上下文 窗口 使用情况"],
     ["纯文本编辑器", "编写消息时，将代码、Markdown 和链接保留为纯文本", "plain text rich composer 纯文本输入 富文本 输入 代码 列表 链接"],

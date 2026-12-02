@@ -3169,5 +3169,13 @@
   "变量与求值": "Variables & Evaluate",
   "表达式求值...": "Evaluate expression...",
   "设置条件": "Set condition",
-  "条件表达式（如 i == 3）": "Condition expression (e.g. i == 3)"
+  "条件表达式（如 i == 3）": "Condition expression (e.g. i == 3)",
+  "管理实验功能": "Manage experimental features",
+  "高级环境与诊断工具": "Advanced environment & diagnostics",
+  "环境变量、诊断包、沙箱与连接工具": "Environment variables, diagnostics bundle, sandbox and connections",
+  "审查指令": "Review instructions",
+  "项目审查指引": "Project review guidelines",
+  "通过工作区根目录下的 AGENTS.md 与 SECURITY.md 自定义代码审查规则与安全准则。": "Customize code review and security guidance via AGENTS.md and SECURITY.md in the workspace root.",
+  "打开 AGENTS.md": "Open AGENTS.md",
+  "打开 SECURITY.md": "Open SECURITY.md"
 }

@@ -351,7 +351,7 @@ const DesktopGeneralPreferences = ({ active, onOpenLicenses }: { active: boolean
           onClick={() => void update({ localHistoryCompression: !preferences.localHistoryCompression })}><span /></button>
       </SettingsRow>
       <ReasoningEffortVisibility active={active} />
-      <SettingsRow title={t("打开源许可证")} description={t("已打包依赖的第三方声明。") }>
+      <SettingsRow title={t("开源许可证")} description={t("已打包依赖的第三方声明。") }>
         <button type="button" className="settings-action-button" onClick={onOpenLicenses}>{t("查看")}</button>
       </SettingsRow>
       <PluginsFeaturePreference active={active} />

@@ -246,6 +246,27 @@ export function ConfigTab({ active, children }: { active: boolean; children?: Re
         </div>
       </section>
     )}
+    <section className="settings-group">
+      <h3 className="settings-group-title">{t("实验功能")}</h3>
+      <div className="settings-card">
+        <div className="settings-row">
+          <div className="settings-row-copy">
+            <div className="settings-row-title">{t("实验功能")}</div>
+            <div className="settings-row-description">{t("启用或停用当前运行时支持的实验能力。")}</div>
+          </div>
+          <div className="settings-row-control">
+            <button
+              type="button"
+              className="settings-action-button"
+              aria-label={t("管理实验功能")}
+              onClick={() => useAppStore.getState().setSettingsTab("features")}
+            >
+              {t("管理")}
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
     {children}
   </>;
 }
