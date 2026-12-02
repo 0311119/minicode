@@ -756,6 +756,58 @@ def create_workspace_router() -> APIRouter:
         from .executor_commands import workbench_http_request
         return await workbench_http_request(http_request, generate_git_message(service, request))
 
+    @router.get("/github/prs")
+    async def workspace_github_prs_api(
+        workspace_root: str = Query(..., min_length=1),
+        state: str = Query(default="open"),
+        limit: int = Query(default=30, ge=1, le=100),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote Pull Requests lookup is unavailable.")
+        from backend.services.github_service import GitHubCommandError, list_pull_requests
+
+        try:
+            return await list_pull_requests(_local_service(service).workspace_root_path(), state=state, limit=limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubCommandError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/github/prs/{number}")
+    async def workspace_github_pr_detail_api(
+        number: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote Pull Requests lookup is unavailable.")
+        from backend.services.github_service import GitHubCommandError, get_pull_request_detail
+
+        try:
+            return await get_pull_request_detail(_local_service(service).workspace_root_path(), number)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubCommandError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/github/prs/{number}/checkout")
+    async def workspace_github_pr_checkout_api(
+        number: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote Pull Requests checkout is unavailable.")
+        from backend.services.github_service import GitHubCommandError, checkout_pull_request
+
+        try:
+            return await checkout_pull_request(_local_service(service).workspace_root_path(), number)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubCommandError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @router.get("/project-index", response_model=WorkspaceProjectIndexResponse)
     async def workspace_project_index_api(
         request: Request,

@@ -504,6 +504,7 @@ export interface UISlice {
   commandPaletteOpen: boolean;
   taskRunnerOpen: boolean;
   testExplorerOpen: boolean;
+  pullRequestsOpen: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   modelsOpen: boolean;
@@ -643,6 +644,7 @@ export interface UISlice {
   setQuickOpenLoading: (loading: boolean) => void;
   setTaskRunnerOpen: (open: boolean) => void;
   setTestExplorerOpen: (open: boolean) => void;
+  setPullRequestsOpen: (open: boolean) => void;
   addFileChange: (change: { path: string; event: string; timestamp: number }) => void;
   bumpFileTreeVersion: () => void;
   requestFileTreeReveal: (path: string, kind?: FileTreeRevealRequest["kind"]) => void;

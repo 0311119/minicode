@@ -17,6 +17,7 @@ import { AppshotsBridge } from "./desktop/AppshotsBridge";
 const CommandPalette = lazy(() => import("./overlays/CommandPalette").then((m) => ({ default: m.CommandPalette })));
 const TaskRunnerModal = lazy(() => import("./overlays/TaskRunnerModal").then((m) => ({ default: m.TaskRunnerModal })));
 const TestExplorerModal = lazy(() => import("./overlays/TestExplorerModal").then((m) => ({ default: m.TestExplorerModal })));
+const PullRequestsModal = lazy(() => import("./overlays/PullRequestsModal").then((m) => ({ default: m.PullRequestsModal })));
 const QuickOpen = lazy(() => import("./overlays/QuickOpen").then((m) => ({ default: m.QuickOpen })));
 const SettingsCenter = lazy(() => import("./overlays/SettingsCenter").then((m) => ({ default: m.SettingsCenter })));
 const ModelsAccountsPage = lazy(() => import("./overlays/ModelsAccountsPage").then((m) => ({ default: m.ModelsAccountsPage })));
@@ -63,8 +64,10 @@ const AppContent = () => {
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const taskRunnerOpen = useAppStore((s) => s.taskRunnerOpen);
   const testExplorerOpen = useAppStore((s) => s.testExplorerOpen);
+  const pullRequestsOpen = useAppStore((s) => s.pullRequestsOpen);
   const setTaskRunnerOpen = useAppStore((s) => s.setTaskRunnerOpen);
   const setTestExplorerOpen = useAppStore((s) => s.setTestExplorerOpen);
+  const setPullRequestsOpen = useAppStore((s) => s.setPullRequestsOpen);
   const quickOpenVisible = useAppStore((s) => s.quickOpenVisible);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const modelsOpen = useAppStore((s) => s.modelsOpen);
@@ -120,10 +123,11 @@ const AppContent = () => {
           {projectEditTarget && <ProjectDialogHost />}
         </Suspense>
       </ChunkErrorBoundary>
-      <ChunkErrorBoundary resetKey={`${taskRunnerOpen}:${testExplorerOpen}`}>
+      <ChunkErrorBoundary resetKey={`${taskRunnerOpen}:${testExplorerOpen}:${pullRequestsOpen}`}>
         <Suspense fallback={null}>
           {taskRunnerOpen && <TaskRunnerModal open={taskRunnerOpen} onClose={() => setTaskRunnerOpen(false)} />}
           {testExplorerOpen && <TestExplorerModal open={testExplorerOpen} onClose={() => setTestExplorerOpen(false)} />}
+          {pullRequestsOpen && <PullRequestsModal open={pullRequestsOpen} onClose={() => setPullRequestsOpen(false)} />}
         </Suspense>
       </ChunkErrorBoundary>
       <div ref={settingsStageRef} hidden={!pageOpen} style={{ display: pageOpen ? "contents" : "none" }}>

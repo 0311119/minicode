@@ -139,3 +139,143 @@ async def github_login_events(command: str):
         if process.returncode is None:
             with anyio.CancelScope(shield=True):
                 await terminate_process_tree(process)
+
+
+async def list_pull_requests(root: Path, *, state: str = "open", limit: int = 30) -> dict:
+    """List GitHub pull requests for a local repository via the configured `gh` CLI."""
+    normalized_state = str(state or "open").strip().lower()
+    if normalized_state not in {"open", "closed", "merged", "all"}:
+        raise ValueError("Pull request state must be one of: open, closed, merged, all")
+    bounded_limit = max(1, min(100, int(limit)))
+
+    command = github_cli_command()
+    if command is None:
+        return {
+            "available": False,
+            "eligible": False,
+            "authenticated": False,
+            "items": [],
+            "message": "GitHub CLI (gh) 尚未安装或未配置。",
+        }
+
+    ctx = await github_repository_context(root)
+    if not ctx.get("is_git_repo") or not ctx.get("eligible"):
+        return {
+            "available": True,
+            "eligible": False,
+            "authenticated": False,
+            "items": [],
+            "message": "当前工作区未关联 GitHub 远程仓库。",
+        }
+
+    fields = (
+        "number,title,state,isDraft,url,headRefName,baseRefName,"
+        "author,updatedAt,additions,deletions,changedFiles,reviewDecision,mergeable"
+    )
+    process = await spawn_exec(
+        command,
+        "pr",
+        "list",
+        "--state",
+        normalized_state,
+        "--limit",
+        str(bounded_limit),
+        "--json",
+        fields,
+        cwd=str(root),
+        env=github_command_env(),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    output, error = await communicate(process, timeout=20)
+    if process.returncode:
+        detail = error.decode("utf-8", errors="replace").strip() or "读取 Pull Request 列表失败。"
+        lowered = detail.lower()
+        authenticated = not any(tok in lowered for tok in ("auth", "login", "token", "not logged"))
+        return {
+            "available": True,
+            "eligible": True,
+            "authenticated": authenticated,
+            "items": [],
+            "message": detail,
+        }
+    try:
+        items = json.loads(output or b"[]")
+    except json.JSONDecodeError as exc:
+        raise GitHubCommandError("GitHub returned unreadable pull request list") from exc
+    if not isinstance(items, list):
+        raise GitHubCommandError("GitHub returned an invalid pull request list")
+    return {
+        "available": True,
+        "eligible": True,
+        "authenticated": True,
+        "items": items,
+        "message": "",
+    }
+
+
+async def get_pull_request_detail(root: Path, number: int) -> dict:
+    """Fetch full Pull Request details including body, changed files, and check rollup."""
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise ValueError("Pull request number must be a positive integer")
+    command = github_cli_command()
+    if command is None:
+        raise GitHubCommandError("GitHub CLI (gh) 尚未安装或未配置。")
+
+    fields = (
+        "number,title,body,state,isDraft,url,headRefName,baseRefName,"
+        "author,createdAt,updatedAt,additions,deletions,changedFiles,"
+        "reviewDecision,mergeable,statusCheckRollup,files"
+    )
+    process = await spawn_exec(
+        command,
+        "pr",
+        "view",
+        str(number),
+        "--json",
+        fields,
+        cwd=str(root),
+        env=github_command_env(),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    output, error = await communicate(process, timeout=20)
+    if process.returncode:
+        detail = error.decode("utf-8", errors="replace").strip() or f"读取 PR #{number} 详情失败。"
+        raise GitHubCommandError(detail)
+    try:
+        payload = json.loads(output or b"{}")
+    except json.JSONDecodeError as exc:
+        raise GitHubCommandError("GitHub returned unreadable pull request detail") from exc
+    if not isinstance(payload, dict):
+        raise GitHubCommandError("GitHub returned an invalid pull request detail")
+    return payload
+
+
+async def checkout_pull_request(root: Path, number: int) -> dict:
+    """Check out a GitHub pull request locally via `gh pr checkout`."""
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise ValueError("Pull request number must be a positive integer")
+    command = github_cli_command()
+    if command is None:
+        raise GitHubCommandError("GitHub CLI (gh) 尚未安装或未配置。")
+
+    process = await spawn_exec(
+        command,
+        "pr",
+        "checkout",
+        str(number),
+        cwd=str(root),
+        env=github_command_env(),
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    output, error = await communicate(process, timeout=30)
+    out_text = output.decode("utf-8", errors="replace").strip()
+    err_text = error.decode("utf-8", errors="replace").strip()
+    if process.returncode:
+        raise GitHubCommandError(err_text or out_text or f"检出 PR #{number} 失败。")
+    return {"ok": True, "number": number, "output": out_text or err_text}

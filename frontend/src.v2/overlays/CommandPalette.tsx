@@ -120,6 +120,7 @@ export const CommandPalette = () => {
     <CommandPaletteActions
       onOpenTaskRunner={() => queueMicrotask(() => useAppStore.getState().setTaskRunnerOpen(true))}
       onOpenTestExplorer={() => queueMicrotask(() => useAppStore.getState().setTestExplorerOpen(true))}
+      onOpenPullRequests={() => queueMicrotask(() => useAppStore.getState().setPullRequestsOpen(true))}
     />
   );
 };
@@ -127,9 +128,11 @@ export const CommandPalette = () => {
 const CommandPaletteActions = ({
   onOpenTaskRunner,
   onOpenTestExplorer,
+  onOpenPullRequests,
 }: {
   onOpenTaskRunner?: () => void;
   onOpenTestExplorer?: () => void;
+  onOpenPullRequests?: () => void;
 }) => {
   const { t: tr } = useI18n();
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
@@ -531,6 +534,14 @@ const CommandPaletteActions = ({
       hint: "pytest / vitest",
       group: "工作区",
       run: () => onOpenTestExplorer?.(),
+    },
+    {
+      id: "workspace.pull-requests",
+      codeOnly: true,
+      label: tr("Pull Requests"),
+      hint: "gh pr / github",
+      group: "工作区",
+      run: () => onOpenPullRequests?.(),
     },
     {
       id: "workspace.dap-debugger",
