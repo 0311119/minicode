@@ -731,7 +731,7 @@ export interface MiniCodeDesktop {
   hideNotifications(selector: { conversationId: string; requestId?: string; onlyIfFocused?: boolean; turnId?: string; messageId?: string; taskId?: string }): Promise<number>;
   onDeepLink(callback: (payload: {
     id: string;
-    target: { kind: "conversation"; conversationId: string } | { kind: "url"; url: string };
+    target: { kind: "conversation"; conversationId: string } | { kind: "url"; url: string } | { kind: "file"; path: string };
   }) => void): (() => void) | void;
   ackDeepLink(id: string): Promise<boolean>;
   updates: {
@@ -772,6 +772,7 @@ export interface MiniCodeDesktop {
     searchFilesByKind?(rootPath: string, query: string, limit?: number, kind?: "file" | "folder" | "all"): Promise<FsSearchResult[]>;
     readFile(path: string): Promise<FsFileResponse>;
     deletePath(path: string, recursive?: boolean, confirm?: boolean): Promise<FsDeletePathResult>;
+    startDrag?(filePath: string): void;
   };
   pty: {
     spawn(cwd: string | undefined, conversationId?: string): Promise<{ sessionId?: string; session_id?: string; conversationId?: string; conversation_id?: string; pid?: number; shell?: string; cwd?: string }>;
@@ -1080,6 +1081,8 @@ const normalizeFsSearchResult = (payload: unknown): FsSearchResult[] => {
   if (typeof payloadObj?.empty_reason === "string") setWorkspaceSearchEmptyReason(normalized, payloadObj.empty_reason);
   return normalized;
 };
+
+export const fsStartDrag = (filePath: string) => desktop()?.fs?.startDrag?.(filePath);
 
 // --- PTY ---
 

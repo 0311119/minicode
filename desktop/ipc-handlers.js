@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
-const { ipcMain, dialog, shell, app, Menu } = require("electron");
+const { ipcMain, dialog, shell, app, Menu, nativeImage } = require("electron");
 const { NATIVE_MENU_KEYS, popupImageContextMenu } = require("./menu-popup");
 const { openInTarget } = require("./open-targets");
 const windowAppearance = require("./window-appearance");
@@ -1239,6 +1239,20 @@ function registerIpcHandlers() {
 
   ipcMain.handle("minicode:fs:searchFiles", withMainSender("minicode:fs:searchFiles", async (_event, rootPath, query, limit, kind) => {
     return searchWorkspaceFiles(rootPath, query, limit, kind);
+  }));
+
+  const DRAG_ICON_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  ipcMain.on("minicode:fs:startDrag", withMainSender("minicode:fs:startDrag", (event, payload) => {
+    try {
+      const rawPath = typeof payload?.path === "string" ? payload.path.trim() : "";
+      if (!rawPath || !path.isAbsolute(rawPath)) return;
+      const resolvedPath = path.resolve(rawPath);
+      if (!fs.existsSync(resolvedPath) || fs.statSync(resolvedPath).isDirectory()) return;
+      const icon = nativeImage.createFromDataURL(DRAG_ICON_DATA_URL);
+      event.sender.startDrag({ file: resolvedPath, icon });
+    } catch (error) {
+      ctx.appendDesktopLog?.(`[desktop] fs:startDrag failed: ${error?.message || error}`);
+    }
   }));
 
   ipcMain.handle("minicode:fs:readFile", withMainSender("minicode:fs:readFile", async (_event, targetPath) => {

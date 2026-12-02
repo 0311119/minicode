@@ -363,6 +363,8 @@ export const useDesktopEvents = () => {
       if (!payload?.id || !payload.target) return;
       if (payload.target.kind === "conversation" && payload.target.conversationId) {
         await useAppStore.getState().requestConversationSwitch(payload.target.conversationId);
+      } else if (payload.target.kind === "file" && payload.target.path) {
+        await useAppStore.getState().openEditorFile(payload.target.path, undefined, { exact: true, preview: false });
       } else if (payload.target.kind === "url" && /^https?:\/\//i.test(payload.target.url)) {
         await desktopRuntime.openExternal(payload.target.url);
       }

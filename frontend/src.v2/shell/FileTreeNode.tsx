@@ -4,7 +4,8 @@ import { ChevronRight, LoaderCircle } from "../lib/icons";
 import type { WorkspaceTreeNode } from "../protocol/workspace";
 import { useAppStore } from "../stores";
 import { pushToast } from "../overlays/ToastContainer";
-import { workspaceFilePathComparisonKey, workspaceRootsEqual } from "../lib/workspace-path";
+import { desktop } from "../desktop/runtime";
+import { normalizeWorkspacePath, workspaceFilePathComparisonKey, workspaceRootsEqual } from "../lib/workspace-path";
 import {
   clearActiveTreeDrag,
   FILE_TREE_DRAG_MIME,
@@ -226,6 +227,20 @@ export const TreeNode = memo(({
         onContextMenu={handleContextMenu}
         onDragStart={(e) => {
           if (!draggable) return;
+          if (e.altKey && !targetNode.is_dir && desktop()?.fs?.startDrag) {
+            const rawPath = targetNode.path;
+            const isAbs = rawPath.startsWith("/") || /^[A-Za-z]:[\\/]/.test(rawPath);
+            const normalizedRoot = normalizeWorkspacePath(workingDirectory);
+            const absolutePath = isAbs
+              ? rawPath
+              : normalizedRoot
+                ? `${normalizedRoot.replace(/\/+$/, "")}/${rawPath.replace(/^[./\\]+/, "")}`
+                : rawPath;
+            e.preventDefault();
+            clearActiveTreeDrag();
+            desktop()?.fs?.startDrag?.(absolutePath);
+            return;
+          }
           const payload: FileTreeDragPayload = {
             path: targetNode.path,
             isDir: targetNode.is_dir,
