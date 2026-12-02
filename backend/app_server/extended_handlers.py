@@ -370,6 +370,47 @@ class AppServerExtendedHandlersMixin:
             return [{"type": "text", "text": text_val}], text_val
         raise JsonRpcError(INVALID_PARAMS, "input must be a non-empty array")
 
+    def _queue_state_path(self) -> Path:
+        return self._app_server_state_dir() / "thread_queues.json"
+
+    def _load_persisted_queues(self) -> dict[str, list[dict[str, Any]]]:
+        import json
+
+        path = self._queue_state_path()
+        if not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, Mapping):
+            return {}
+        loaded: dict[str, list[dict[str, Any]]] = {}
+        for tid, items in raw.items():
+            if isinstance(tid, str) and tid.strip() and isinstance(items, list):
+                cleaned = [copy.deepcopy(dict(item)) for item in items if isinstance(item, Mapping)]
+                if cleaned:
+                    loaded[tid] = cleaned
+        return loaded
+
+    def _save_persisted_queues(self) -> None:
+        import json
+
+        path = self._queue_state_path()
+        payload = {
+            tid: copy.deepcopy(items)
+            for tid, items in self._queued_messages.items()
+            if isinstance(tid, str) and tid.strip() and items
+        }
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    async def _notify_queue_changed(self, session: JsonRpcSession, tid: str) -> None:
+        snapshot = copy.deepcopy(self._queued_messages.get(tid, []))
+        await session.notify("thread/queue/changed", {"threadId": tid})
+        await session.notify("thread/queue/updated", {"threadId": tid, "items": snapshot})
+
     async def handle_thread_queue_add(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         """Add a queued follow-up submission matching common.rs thread/queue/add."""
         tid = await self._require_existing_thread(params)
@@ -379,24 +420,29 @@ class AppServerExtendedHandlersMixin:
         if metadata is not None and not isinstance(metadata, Mapping):
             raise JsonRpcError(INVALID_PARAMS, "responsesapiClientMetadata must be an object")
 
+        non_empty_meta = (
+            {str(k): str(v) for k, v in metadata.items()}
+            if isinstance(metadata, Mapping) and len(metadata) > 0
+            else None
+        )
         entry = {
             "id": f"q_{uuid.uuid4().hex[:12]}",
             "threadId": tid,
             "clientUserMessageId": client_msg_id,
             "text": text_val,
             "input": parts,
-            "responsesapiClientMetadata": copy.deepcopy(dict(metadata)) if isinstance(metadata, Mapping) else None,
+            "responsesapiClientMetadata": non_empty_meta,
             "deliveryMode": "queueOnly",
             "createdAtMs": int(__import__("time").time() * 1000),
         }
         queue = self._queued_messages.setdefault(tid, [])
         queue.append(entry)
-        snapshot = copy.deepcopy(queue)
-        await session.notify("thread/queue/updated", {"threadId": tid, "items": snapshot})
+        self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
         return {"queuedSubmission": copy.deepcopy(entry)}
 
     async def handle_thread_queue_update(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
-        """Update an existing queued submission in place."""
+        """Update an existing queued submission in place, preserving metadata when omitted or empty."""
         tid = await self._require_existing_thread(params)
         qid = _non_empty_str(params.get("queuedSubmissionId"), "queuedSubmissionId")
         parts, text_val = self._normalize_queue_input(params)
@@ -410,12 +456,10 @@ class AppServerExtendedHandlersMixin:
             raise JsonRpcError(INVALID_PARAMS, f"Queued submission not found: {qid}")
         target["input"] = parts
         target["text"] = text_val
-        if "responsesapiClientMetadata" in params:
-            target["responsesapiClientMetadata"] = (
-                copy.deepcopy(dict(metadata)) if isinstance(metadata, Mapping) else None
-            )
-        snapshot = copy.deepcopy(queue)
-        await session.notify("thread/queue/updated", {"threadId": tid, "items": snapshot})
+        if isinstance(metadata, Mapping) and len(metadata) > 0:
+            target["responsesapiClientMetadata"] = {str(k): str(v) for k, v in metadata.items()}
+        self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
         return {"queuedSubmission": copy.deepcopy(target)}
 
     async def handle_thread_queue_delete(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
@@ -430,7 +474,8 @@ class AppServerExtendedHandlersMixin:
                 self._queued_messages[tid] = kept
             else:
                 self._queued_messages.pop(tid, None)
-            await session.notify("thread/queue/updated", {"threadId": tid, "items": copy.deepcopy(kept)})
+            self._save_persisted_queues()
+            await self._notify_queue_changed(session, tid)
         return {"deleted": deleted}
 
     async def handle_thread_queue_reorder(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
@@ -446,7 +491,8 @@ class AppServerExtendedHandlersMixin:
             raise JsonRpcError(INVALID_PARAMS, "queuedSubmissionIds must be an exact permutation of queued IDs")
         reordered = [by_id[qid] for qid in requested_ids]
         self._queued_messages[tid] = reordered
-        await session.notify("thread/queue/updated", {"threadId": tid, "items": copy.deepcopy(reordered)})
+        self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
         return {"threadId": tid, "queuedSubmissionId": reordered[0]["id"] if reordered else None}
 
     async def handle_thread_queue_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
@@ -475,7 +521,8 @@ class AppServerExtendedHandlersMixin:
             restored = self._queued_messages.setdefault(tid, [])
             restored.insert(min(idx, len(restored)), removed)
             raise
-        await session.notify("thread/queue/updated", {"threadId": tid, "items": copy.deepcopy(self._queued_messages.get(tid, []))})
+        self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
         return {"turn": turn_result.get("turn", turn_result)}
 
     async def handle_turn_settings_update(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:

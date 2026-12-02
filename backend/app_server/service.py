@@ -1332,7 +1332,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._exec_processes: dict[str, dict[str, Any]] = {}
         self._spawned_processes: dict[str, dict[str, Any]] = {}
         self._spawned_tasks: set[asyncio.Task[Any]] = set()
-        self._queued_messages: dict[str, list[dict[str, Any]]] = {}
+        self._queued_messages: dict[str, list[dict[str, Any]]] = self._load_persisted_queues()
         self._elicitation_counts: dict[str, int] = {}
         self._realtime_sessions: dict[str, dict[str, Any]] = {}
         self._environments: dict[str, dict[str, Any]] = {}
@@ -1544,6 +1544,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
             await asyncio.gather(*spawned_tasks, return_exceptions=True)
         self._spawned_tasks.clear()
         self._spawned_processes.clear()
+        self._save_persisted_queues()
         self._queued_messages.clear()
         self._elicitation_counts.clear()
         self._realtime_sessions.clear()
@@ -3011,7 +3012,8 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 if not deleted:
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
                 self._loaded_threads.discard(tid)
-                self._queued_messages.pop(tid, None)
+                if self._queued_messages.pop(tid, None) is not None:
+                    self._save_persisted_queues()
                 self._elicitation_counts.pop(tid, None)
                 self._realtime_sessions.pop(tid, None)
                 for sid in [k for k, v in self._mcp_event_streams.items() if v.get("threadId") == tid]:
@@ -5210,10 +5212,18 @@ class AppServerService(AppServerExtendedHandlersMixin):
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
 
     async def handle_thread_queue_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from .extended_handlers import _paginate_slice, _parse_offset_cursor, _parse_page_limit as _parse_ext_limit
+
         tid = await self._require_existing_thread(params)
+        start = _parse_offset_cursor(params.get("cursor"))
+        limit = _parse_ext_limit(params.get("limit"), default=50, maximum=200)
+        all_items = copy.deepcopy(self._queued_messages.get(tid, []))
+        page, next_cursor = _paginate_slice(all_items, start=start, limit=limit)
         return {
             "threadId": tid,
-            "items": copy.deepcopy(self._queued_messages.get(tid, [])),
+            "data": page,
+            "nextCursor": next_cursor,
+            "items": copy.deepcopy(page),
         }
 
     async def handle_thread_queue_enqueue(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
@@ -5233,19 +5243,30 @@ class AppServerService(AppServerExtendedHandlersMixin):
         if delivery_mode not in {"triggerTurn", "queueOnly"}:
             raise JsonRpcError(INVALID_PARAMS, "deliveryMode must be triggerTurn or queueOnly")
 
+        client_msg_id = str(params.get("clientUserMessageId") or "").strip() or f"msg_{uuid.uuid4().hex[:12]}"
+        metadata = params.get("responsesapiClientMetadata")
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "responsesapiClientMetadata must be an object")
+        non_empty_meta = (
+            {str(k): str(v) for k, v in metadata.items()}
+            if isinstance(metadata, Mapping) and len(metadata) > 0
+            else None
+        )
         entry = {
             "id": f"q_{uuid.uuid4().hex[:12]}",
             "threadId": tid,
+            "clientUserMessageId": client_msg_id,
             "text": text_value,
             "input": content_parts,
+            "responsesapiClientMetadata": non_empty_meta,
             "deliveryMode": delivery_mode,
             "createdAtMs": int(time.time() * 1000),
         }
         queue = self._queued_messages.setdefault(tid, [])
         queue.append(entry)
-        snapshot = copy.deepcopy(queue)
-        await session.notify("thread/queue/updated", {"threadId": tid, "items": snapshot})
-        return {"threadId": tid, "item": copy.deepcopy(entry), "items": snapshot}
+        self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
+        return {"threadId": tid, "item": copy.deepcopy(entry), "items": copy.deepcopy(queue)}
 
     async def handle_thread_queue_cancel(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = await self._require_existing_thread(params)
@@ -5260,15 +5281,16 @@ class AppServerService(AppServerExtendedHandlersMixin):
                 self._queued_messages[tid] = kept
             else:
                 self._queued_messages.pop(tid, None)
-        snapshot = copy.deepcopy(self._queued_messages.get(tid, []))
-        if cancelled:
-            await session.notify("thread/queue/updated", {"threadId": tid, "items": snapshot})
-        return {"threadId": tid, "cancelled": cancelled, "items": snapshot}
+            self._save_persisted_queues()
+            await self._notify_queue_changed(session, tid)
+        return {"threadId": tid, "cancelled": cancelled, "items": copy.deepcopy(self._queued_messages.get(tid, []))}
 
     async def handle_thread_queue_clear(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = await self._require_existing_thread(params)
         cleared = len(self._queued_messages.pop(tid, []))
-        await session.notify("thread/queue/updated", {"threadId": tid, "items": []})
+        if cleared:
+            self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
         return {"threadId": tid, "cleared": cleared}
 
     async def handle_thread_elicitation_increment(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
