@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import asyncio
 import copy
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ from backend.app_server.protocol import INVALID_PARAMS, JsonRpcError, JsonRpcSes
 from backend.async_cleanup import to_thread_cancel_safe
 from backend.config import get_active_provider_id, load_config
 from backend.conversations.read_state import ReadStateConflict, initial_read_state
+from backend.ids import new_uuid7
 
 
 def _non_empty_str(value: Any, field: str) -> str:
@@ -188,13 +190,16 @@ class AppServerExtendedHandlersMixin:
 
     async def handle_thread_search(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         """Search conversation titles, summaries, and transcripts across stored threads."""
+        from backend.app_server import service as _svc
+
         search_term = str(params.get("searchTerm") or "").strip()
         if not search_term:
             raise JsonRpcError(INVALID_PARAMS, "searchTerm must be a non-empty string")
         needle = search_term.lower()
-        archived_filter = params.get("archived")
-        if archived_filter is not None and not isinstance(archived_filter, bool):
+        raw_archived = params.get("archived")
+        if raw_archived is not None and not isinstance(raw_archived, bool):
             raise JsonRpcError(INVALID_PARAMS, "archived must be a boolean")
+        archived_filter = False if raw_archived is None else raw_archived
         sort_dir = str(params.get("sortDirection") or "desc").strip().lower()
         if sort_dir not in {"asc", "desc"}:
             raise JsonRpcError(INVALID_PARAMS, "sortDirection must be asc or desc")
@@ -202,46 +207,70 @@ class AppServerExtendedHandlersMixin:
         start = _parse_offset_cursor(params.get("cursor"))
         limit = _parse_page_limit(params.get("limit"), default=20, maximum=100)
 
+        def _to_unix_sec(raw_ts: Any) -> int:
+            ms = _svc._normalize_timestamp_ms(raw_ts)
+            return int(ms // 1000) if ms is not None else 0
+
         def _scan() -> list[dict[str, Any]]:
             matches: list[dict[str, Any]] = []
             summaries = list(self.repository.list_conversations())
             for summary in summaries:
-                if archived_filter is not None and bool(getattr(summary, "archived", False)) is not archived_filter:
+                if bool(getattr(summary, "archived", False)) is not archived_filter:
                     continue
                 title = str(getattr(summary, "title", "") or "")
                 preview = str(getattr(summary, "summary", "") or "")
                 snippet = ""
                 matched = needle in title.lower() or needle in preview.lower()
-                if not matched:
+                record = None
+                if not matched or not preview:
                     record = self.repository.get_conversation(summary.id)
-                    if record is not None:
-                        for row in getattr(record, "transcript", []):
-                            if isinstance(row, Mapping):
-                                txt = _message_searchable_text(row)
-                                pos = txt.lower().find(needle)
-                                if pos >= 0:
-                                    matched = True
-                                    lo = max(0, pos - 40)
-                                    hi = min(len(txt), pos + len(search_term) + 80)
-                                    snippet = txt[lo:hi].replace("\n", " ").strip()
-                                    break
+                if not preview and record is not None:
+                    for row in getattr(record, "transcript", []):
+                        if isinstance(row, Mapping) and str(row.get("role") or "").strip().lower() == "user":
+                            first_text = _message_searchable_text(row)
+                            if first_text:
+                                preview = first_text
+                                break
+                if not matched and record is not None:
+                    for row in getattr(record, "transcript", []):
+                        if isinstance(row, Mapping):
+                            txt = _message_searchable_text(row)
+                            pos = txt.lower().find(needle)
+                            if pos >= 0:
+                                matched = True
+                                lo = max(0, pos - 40)
+                                hi = min(len(txt), pos + len(search_term) + 80)
+                                snippet = txt[lo:hi].replace("\n", " ").strip()
+                                break
                 if matched:
+                    selection = dict(getattr(summary, "model_selection", {}) or {})
+                    provider = str(selection.get("provider") or "").strip() or "openai"
+                    cwd_val = str(
+                        getattr(summary, "execution_cwd", "") or getattr(summary, "workspace_root", "") or ""
+                    )
+                    created_sec = _to_unix_sec(getattr(summary, "created_at", None))
+                    updated_sec = _to_unix_sec(getattr(summary, "updated_at", None))
                     matches.append(
                         {
-                            "id": str(summary.id),
-                            "title": title,
-                            "preview": snippet or preview or title,
-                            "archived": bool(getattr(summary, "archived", False)),
-                            "createdAt": str(getattr(summary, "created_at", "") or ""),
-                            "updatedAt": str(getattr(summary, "updated_at", "") or ""),
-                            "cwd": str(
-                                getattr(summary, "execution_cwd", "") or getattr(summary, "workspace_root", "") or ""
-                            ),
+                            "thread": {
+                                "id": str(summary.id),
+                                "name": title or None,
+                                "preview": preview or title,
+                                "archived": bool(getattr(summary, "archived", False)),
+                                "createdAt": created_sec,
+                                "updatedAt": updated_sec,
+                                "cwd": cwd_val,
+                                "modelProvider": provider,
+                            },
+                            "snippet": snippet or preview or title,
                         }
                     )
             reverse = sort_dir == "desc"
             key_attr = "createdAt" if sort_key in {"createdAt", "created_at"} else "updatedAt"
-            matches.sort(key=lambda item: item.get(key_attr) or "", reverse=reverse)
+            matches.sort(
+                key=lambda item: (item["thread"].get(key_attr, 0), item["thread"].get("id", "")),
+                reverse=reverse,
+            )
             return matches
 
         all_matches = await to_thread_cancel_safe(_scan)
@@ -300,10 +329,11 @@ class AppServerExtendedHandlersMixin:
             {
                 "id": str(entry["item"].get("id") or ""),
                 "turnId": entry["turnId"],
-                "type": entry["item"].get("type", "item"),
+                "type": "item",
+                "position": idx,
                 "item": entry["item"],
             }
-            for entry in entries
+            for idx, entry in enumerate(entries)
         ]
         page, next_cursor = _paginate_slice(timeline, start=start, limit=limit)
         rt = self._realtime_sessions.get(tid)
@@ -1539,11 +1569,32 @@ class AppServerExtendedHandlersMixin:
         return {"projectId": pid}
 
     async def handle_thread_section_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        """List persisted sidebar thread sections."""
+        """List persisted sidebar thread sections including built-in Pinned section."""
+        from backend.conversations.thread_sections import (
+            BUILTIN_PINNED_SECTION_ID,
+            BUILTIN_PINNED_SECTION_NAME,
+        )
+
         start = _parse_offset_cursor(params.get("cursor"))
         limit = _parse_page_limit(params.get("limit"), default=50, maximum=200)
-        sections = await to_thread_cancel_safe(self.repository.thread_sections.list)
-        page, next_cursor = _paginate_slice(list(sections), start=start, limit=limit)
+
+        def _load() -> list[dict[str, Any]]:
+            custom = list(self.repository.thread_sections.list())
+            pinned_ids = list(
+                self.repository.get_pinned_order(self.repository.list_conversations()).get(
+                    "pinned_conversation_ids", []
+                )
+            )
+            builtin_pinned = {
+                "id": BUILTIN_PINNED_SECTION_ID,
+                "name": BUILTIN_PINNED_SECTION_NAME,
+                "appearance": None,
+                "item_keys": [f"thread:{tid}" for tid in pinned_ids],
+            }
+            return [builtin_pinned, *custom]
+
+        sections = await to_thread_cancel_safe(_load)
+        page, next_cursor = _paginate_slice(sections, start=start, limit=limit)
         return {"data": page, "nextCursor": next_cursor}
 
     async def handle_thread_section_create(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -1590,21 +1641,39 @@ class AppServerExtendedHandlersMixin:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         return {"deleted": True}
 
-    async def handle_thread_section_move(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+    async def handle_thread_section_move(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         """Move a thread into/between thread sections via ThreadSectionStore."""
         tid = await self._require_existing_thread(params)
-        raw_sid = params.get("sectionId")
-        section_id = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+        if "sectionId" not in params:
+            raise JsonRpcError(INVALID_PARAMS, "sectionId is required")
+        raw_sid = params["sectionId"]
+        if raw_sid is None:
+            section_id = None
+        elif isinstance(raw_sid, str) and raw_sid.strip():
+            section_id = raw_sid.strip()
+        else:
+            raise JsonRpcError(INVALID_PARAMS, "sectionId must be a non-empty string or null")
         raw_before = params.get("beforeThreadId")
-        before_key = (
-            f"thread:{raw_before.strip()}" if isinstance(raw_before, str) and raw_before.strip() else None
-        )
+        if raw_before is not None and (not isinstance(raw_before, str) or not raw_before.strip()):
+            raise JsonRpcError(INVALID_PARAMS, "beforeThreadId must be a non-empty string")
+        before_key = f"thread:{raw_before.strip()}" if isinstance(raw_before, str) and raw_before.strip() else None
         try:
             await to_thread_cancel_safe(
-                lambda: self.repository.thread_sections.move_thread(tid, section_id, before_item_key=before_key)
+                lambda: self.repository.thread_sections.move_thread(
+                    tid,
+                    section_id,
+                    before_item_key=before_key,
+                    append=True,
+                )
             )
         except (ValueError, KeyError) as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        if hasattr(self, "_broadcast_notification"):
+            await self._broadcast_notification(
+                "thread/section/changed",
+                {"threadId": tid, "sectionId": section_id},
+                trigger_session=session,
+            )
         return {"threadId": tid, "sectionId": section_id}
 
     async def handle_thread_attachment_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -1619,8 +1688,8 @@ class AppServerExtendedHandlersMixin:
         page, next_cursor = _paginate_slice(items, start=start, limit=limit)
         return {"data": page, "nextCursor": next_cursor}
 
-    async def handle_thread_attachment_add(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        """Upsert a typed keyed attachment onto a thread."""
+    async def handle_thread_attachment_add(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        """Idempotently attach a typed keyed item onto a thread without overwriting existing records."""
         import time
 
         tid = await self._require_existing_thread(params)
@@ -1630,61 +1699,94 @@ class AppServerExtendedHandlersMixin:
             raise JsonRpcError(INVALID_PARAMS, "payload is required")
         payload = copy.deepcopy(params.get("payload"))
 
-        def _upsert() -> tuple[str, dict[str, Any]]:
+        def _insert_if_absent() -> tuple[str, dict[str, Any]]:
             rec = self.repository.get_conversation(tid)
             snap = getattr(rec, "context_snapshot", None) if rec is not None else None
             existing = list(snap.get("app_server_attachments") or []) if isinstance(snap, Mapping) else []
-            now_ms = int(time.time() * 1000)
-            entry = {
-                "threadId": tid,
-                "attachmentType": attachment_type,
-                "identityKey": identity_key,
-                "payload": payload,
-                "updatedAtMs": now_ms,
-            }
-            replaced = False
-            next_items: list[dict[str, Any]] = []
             for item in existing:
                 if (
                     isinstance(item, Mapping)
                     and item.get("attachmentType") == attachment_type
                     and item.get("identityKey") == identity_key
                 ):
-                    next_items.append(entry)
-                    replaced = True
-                else:
-                    next_items.append(dict(item))
-            if not replaced:
-                next_items.append(entry)
-            self.repository.patch_context_snapshot(tid, {"app_server_attachments": next_items})
-            return ("updated" if replaced else "created"), entry
+                    preserved = copy.deepcopy(dict(item))
+                    if not preserved.get("id"):
+                        preserved["id"] = new_uuid7()
+                    if "createdAt" not in preserved:
+                        ms = preserved.get("updatedAtMs")
+                        preserved["createdAt"] = int(ms // 1000) if isinstance(ms, (int, float)) else int(time.time())
+                    return "existing", preserved
 
-        outcome, attachment = await to_thread_cancel_safe(_upsert)
+            now_s = int(time.time())
+            now_ms = int(now_s * 1000)
+            entry = {
+                "id": new_uuid7(),
+                "threadId": tid,
+                "attachmentType": attachment_type,
+                "identityKey": identity_key,
+                "payload": payload,
+                "createdAt": now_s,
+                "updatedAtMs": now_ms,
+            }
+            next_items = [dict(item) for item in existing if isinstance(item, Mapping)]
+            next_items.append(entry)
+            self.repository.patch_context_snapshot(tid, {"app_server_attachments": next_items})
+            return "created", entry
+
+        outcome, attachment = await to_thread_cancel_safe(_insert_if_absent)
+        if outcome == "created" and hasattr(self, "_broadcast_notification"):
+            await self._broadcast_notification(
+                "thread/attachment/updated",
+                {
+                    "threadId": tid,
+                    "attachmentType": attachment_type,
+                    "identityKey": identity_key,
+                    "attachmentId": str(attachment["id"]),
+                    "operation": "created",
+                },
+                trigger_session=session,
+            )
         return {"outcome": outcome, "attachment": attachment}
 
-    async def handle_thread_attachment_remove(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        """Remove a typed keyed attachment from a thread."""
+    async def handle_thread_attachment_remove(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        """Remove a typed keyed attachment from a thread and notify connected sessions on change."""
         tid = await self._require_existing_thread(params)
         attachment_type = _non_empty_str(params.get("attachmentType"), "attachmentType")
         identity_key = _non_empty_str(params.get("identityKey"), "identityKey")
 
-        def _remove() -> None:
+        def _remove() -> dict[str, Any] | None:
             rec = self.repository.get_conversation(tid)
             snap = getattr(rec, "context_snapshot", None) if rec is not None else None
             existing = list(snap.get("app_server_attachments") or []) if isinstance(snap, Mapping) else []
-            kept = [
-                dict(item)
-                for item in existing
-                if not (
+            removed: dict[str, Any] | None = None
+            kept: list[dict[str, Any]] = []
+            for item in existing:
+                if (
                     isinstance(item, Mapping)
                     and item.get("attachmentType") == attachment_type
                     and item.get("identityKey") == identity_key
-                )
-            ]
-            if len(kept) != len(existing):
+                ):
+                    if removed is None:
+                        removed = dict(item)
+                else:
+                    kept.append(dict(item))
+            if removed is not None:
                 self.repository.patch_context_snapshot(tid, {"app_server_attachments": kept})
+            return removed
 
-        await to_thread_cancel_safe(_remove)
+        removed = await to_thread_cancel_safe(_remove)
+        if removed is not None and hasattr(self, "_broadcast_notification"):
+            await self._broadcast_notification(
+                "thread/attachment/updated",
+                {
+                    "threadId": tid,
+                    "attachmentType": attachment_type,
+                    "identityKey": identity_key,
+                    "attachmentId": str(removed.get("id") or ""),
+                    "operation": "deleted",
+                },
+                trigger_session=session,
+            )
         return {}
 
     async def handle_thread_attachment_owner_list(

@@ -1333,6 +1333,7 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._exec_processes: dict[str, dict[str, Any]] = {}
         self._spawned_processes: dict[str, dict[str, Any]] = {}
         self._spawned_tasks: set[asyncio.Task[Any]] = set()
+        self._sessions: set[JsonRpcSession] = set()
         self._queued_messages: dict[str, list[dict[str, Any]]] = self._load_persisted_queues()
         self._elicitation_counts: dict[str, int] = {}
         self._realtime_sessions: dict[str, dict[str, Any]] = {}
@@ -1510,6 +1511,38 @@ class AppServerService(AppServerExtendedHandlersMixin):
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
+        self._sessions.add(session)
+
+    def unbind(self, session: JsonRpcSession) -> None:
+        """Detach a disconnected client session without closing shared server state."""
+        self._sessions.discard(session)
+
+    async def _broadcast_notification(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        """Broadcast a server notification to all active client sessions (and direct unit-test RPCs)."""
+        targets: list[Any] = []
+        seen: set[int] = set()
+        for sess in list(self._sessions):
+            sid = id(sess)
+            if sid not in seen:
+                seen.add(sid)
+                targets.append(sess)
+        if trigger_session is not None and id(trigger_session) not in seen and hasattr(trigger_session, "notify"):
+            targets.append(trigger_session)
+
+        async def _send_one(sess: Any) -> None:
+            try:
+                await sess.notify(method, copy.deepcopy(params))
+            except Exception:
+                self._sessions.discard(sess)
+
+        if targets:
+            await asyncio.gather(*(_send_one(sess) for sess in targets), return_exceptions=True)
 
     async def shutdown(self) -> None:
         """Cancel any active turn tasks owned by this service session."""
@@ -2182,13 +2215,53 @@ class AppServerService(AppServerExtendedHandlersMixin):
         }
 
     async def handle_thread_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.conversations.thread_sections import is_builtin_pinned_section_id
+
         archived_filter = params.get("archived")
-        rows = await to_thread_cancel_safe(self.repository.list_conversations)
-        data = [
-            _serialize_thread(row)
-            for row in rows
-            if archived_filter is None or bool(row.archived) is bool(archived_filter)
-        ]
+        has_section_filter = "sectionId" in params
+        raw_section_id = params.get("sectionId")
+        if has_section_filter and raw_section_id is not None:
+            if not isinstance(raw_section_id, str) or not raw_section_id.strip():
+                raise JsonRpcError(INVALID_PARAMS, "sectionId must be a non-empty string or null")
+            section_filter = raw_section_id.strip()
+        else:
+            section_filter = None
+
+        def _list_filtered() -> list[dict[str, Any]]:
+            rows = list(self.repository.list_conversations())
+            section_member_ids: set[str] | None = None
+            assigned_ids: set[str] = set()
+            if has_section_filter:
+                sections = self.repository.thread_sections.list()
+                for section in sections:
+                    keys = {
+                        str(k).removeprefix("thread:")
+                        for k in (section.get("item_keys") or [])
+                        if isinstance(k, str) and k.startswith("thread:")
+                    }
+                    assigned_ids.update(keys)
+                    if section_filter is not None and section.get("id") == section_filter:
+                        section_member_ids = keys
+
+            result: list[dict[str, Any]] = []
+            for row in rows:
+                if archived_filter is not None and bool(row.archived) is not bool(archived_filter):
+                    continue
+                is_pinned = bool(getattr(row, "pinned", False))
+                if has_section_filter:
+                    if section_filter is None:
+                        if is_pinned or row.id in assigned_ids:
+                            continue
+                    elif is_builtin_pinned_section_id(section_filter):
+                        if not is_pinned:
+                            continue
+                    else:
+                        if is_pinned or section_member_ids is None or row.id not in section_member_ids:
+                            continue
+                result.append(_serialize_thread(row))
+            return result
+
+        data = await to_thread_cancel_safe(_list_filtered)
         return {"data": data, "nextCursor": None}
 
     async def handle_thread_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
