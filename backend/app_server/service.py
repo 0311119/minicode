@@ -71,6 +71,7 @@ from backend.skills.loader import SkillDiscoveryCache, SkillLoader
 from backend.skills.manager import SkillManager
 from backend.skills.runtime_roots import RuntimeSkillRoots
 from backend.workspace.executor_fs_native import remove_file
+from .extended_handlers import AppServerExtendedHandlersMixin
 from .protocol import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcSession, METHOD_NOT_FOUND
 from .turn_bridge import (
     ActiveTurn,
@@ -1295,7 +1296,7 @@ def _parse_extra_skill_roots_params(params: Any) -> list[str]:
     return _validate_list(params.get(field_name), field_name)
 
 
-class AppServerService:
+class AppServerService(AppServerExtendedHandlersMixin):
     """Implements Codex app-server v2 JSON-RPC methods over MiniCode's native backend."""
 
     def __init__(
@@ -1334,6 +1335,9 @@ class AppServerService:
         self._queued_messages: dict[str, list[dict[str, Any]]] = {}
         self._elicitation_counts: dict[str, int] = {}
         self._realtime_sessions: dict[str, dict[str, Any]] = {}
+        self._environments: dict[str, dict[str, Any]] = {}
+        self._import_histories: list[dict[str, Any]] = []
+        self._project_store_cache: Any | None = None
         self._started_monotonic = time.monotonic()
 
     def bind(self, session: JsonRpcSession) -> None:
@@ -1447,6 +1451,21 @@ class AppServerService:
             "interactive/liveSessions/write": self.handle_interactive_live_sessions_write,
             "interactive/liveSessions/resize": self.handle_interactive_live_sessions_resize,
             "interactive/liveSessions/terminate": self.handle_interactive_live_sessions_terminate,
+            "collaborationMode/list": self.handle_collaboration_mode_list,
+            "getConversationSummary": self.handle_get_conversation_summary,
+            "gitDiffToRemote": self.handle_git_diff_to_remote,
+            "thread/search": self.handle_thread_search,
+            "thread/items/read": self.handle_thread_items_read,
+            "thread/timeline/list": self.handle_thread_timeline_list,
+            "thread/readState/update": self.handle_thread_read_state_update,
+            "thread/increment_elicitation": self.handle_thread_elicitation_increment,
+            "thread/decrement_elicitation": self.handle_thread_elicitation_decrement,
+            "thread/queue/add": self.handle_thread_queue_add,
+            "thread/queue/update": self.handle_thread_queue_update,
+            "thread/queue/delete": self.handle_thread_queue_delete,
+            "thread/queue/reorder": self.handle_thread_queue_reorder,
+            "thread/queue/start": self.handle_thread_queue_start,
+            "turn/settings/update": self.handle_turn_settings_update,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
@@ -1488,6 +1507,8 @@ class AppServerService:
         self._queued_messages.clear()
         self._elicitation_counts.clear()
         self._realtime_sessions.clear()
+        self._environments.clear()
+        self._import_histories.clear()
 
     async def handle_initialize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         del params
