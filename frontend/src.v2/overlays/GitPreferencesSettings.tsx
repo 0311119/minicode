@@ -79,7 +79,7 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
         <div className="settings-row-control"><div role="group" aria-label={t("Pull Request 合并方式")} className="settings-git-segments">
           {([['merge', t("合并")], ['squash', t("压缩合并")]] as const).map(([method, label]) => <button type="button" key={method}
             aria-pressed={preferences?.pull_request_merge_method === method} disabled={!preferences || saving.has("pull_request_merge_method")}
-            onClick={() => void save({ pull_request_merge_method: method })}>{label}</button>)}
+            onClick={() => { if (preferences?.pull_request_merge_method !== method) void save({ pull_request_merge_method: method }); }}>{label}</button>)}
         </div></div></div>
       <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("始终强制推送")}</div>
         <div className="settings-row-description">{t("从 MiniCode 推送时使用 --force-with-lease")}</div></div>
@@ -94,7 +94,7 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
         <div className="settings-row-control"><div role="group" aria-label={t("审查结果呈现方式")} className="settings-git-segments">
           {([['inline', t("内联")], ['detached', t("单独")]] as const).map(([delivery, label]) => <button type="button" key={delivery}
             aria-pressed={preferences?.review_delivery === delivery} disabled={!preferences || saving.has("review_delivery")}
-            onClick={() => void save({ review_delivery: delivery })}>{label}</button>)}
+            onClick={() => { if (preferences?.review_delivery !== delivery) void save({ review_delivery: delivery }); }}>{label}</button>)}
         </div></div></div>
       <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("基于 Git 的变更审查")}</div>
         <div className="settings-row-description">{t("关闭后不在变更列表后台轮询 Git，仅展示当前或最近一轮修改")}</div></div>

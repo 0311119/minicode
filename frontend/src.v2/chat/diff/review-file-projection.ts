@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { apiBase, authHeaders, fetchWithTimeout } from "../../protocol/api";
 import { useAppStore } from "../../stores";
 import type { DiffReviewState, GitComparisonState, GitReviewRequest, GitReviewSelection, WorkspaceFileOwner } from "../../stores/types";
 import { buildReviewHistory, createReviewTranscriptSelector, type HistoryDiffTurn } from "../../lib/review-history";
@@ -32,8 +33,56 @@ export function reviewFileProjection(scope: ReviewScope, review: DiffReviewState
   return { files, searchFiles: files };
 }
 
+let gitBasedReviewEnabledState = true;
+let gitBasedReviewInflight: Promise<void> | null = null;
+const gitBasedReviewListeners = new Set<() => void>();
+let gitBasedReviewListenerBound = false;
+
+const notifyGitBasedReview = () => {
+  gitBasedReviewListeners.forEach((listener) => listener());
+};
+
+const refreshGitBasedReviewEnabled = () => {
+  if (typeof window === "undefined") return;
+  if (gitBasedReviewInflight) return;
+  gitBasedReviewInflight = fetchWithTimeout(new URL("/api/settings/git", apiBase()), { headers: authHeaders() })
+    .then(async (response) => {
+      if (!response?.ok) return;
+      const payload = await response.json() as { git_based_review?: unknown };
+      if (typeof payload?.git_based_review === "boolean" && payload.git_based_review !== gitBasedReviewEnabledState) {
+        gitBasedReviewEnabledState = payload.git_based_review;
+        notifyGitBasedReview();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      gitBasedReviewInflight = null;
+    });
+};
+
+export function useGitBasedReviewEnabled(): boolean {
+  useEffect(() => {
+    if (!gitBasedReviewListenerBound && typeof window !== "undefined") {
+      gitBasedReviewListenerBound = true;
+      window.addEventListener("minicode-git-preferences-changed", () => {
+        refreshGitBasedReviewEnabled();
+      });
+    }
+    refreshGitBasedReviewEnabled();
+  }, []);
+  return useSyncExternalStore(
+    (listener) => {
+      gitBasedReviewListeners.add(listener);
+      return () => { gitBasedReviewListeners.delete(listener); };
+    },
+    () => gitBasedReviewEnabledState,
+    () => true,
+  );
+}
+
 /** The review surface and file search consume one selection and one file projection. */
 export function useConversationReviewProjection() {
+  const gitBasedReviewEnabled = useGitBasedReviewEnabled();
   const transcriptSelector = useMemo(() => createReviewTranscriptSelector(), []);
   const { historyMessages, commentMessages, latestReviewInput } = useAppStore(state => transcriptSelector(state.messages));
   const diffReview = useAppStore(state => state.diffReview);
@@ -45,12 +94,16 @@ export function useConversationReviewProjection() {
   const [reviewSelection, setReviewSelection] = useGitReviewSelection(conversationId ?? "", workspaceRoot);
   const selection: GitReviewSelection = { ...reviewSelection, source: reviewSelection.source === "last-turn" ? "branch" : reviewSelection.source };
   const [savedScope, setActiveScope] = useGitReviewScope(conversationId ?? "", workspaceRoot,
-    diffReview ? "review" : reviewSelection.source === "last-turn" ? "history" : "git");
+    diffReview ? "review" : (!gitBasedReviewEnabled || reviewSelection.source === "last-turn") ? "history" : "git");
   useEffect(() => {
     if (diffReview) setActiveScope("review");
-    else setActiveScope(scope => scope === "review" ? "git" : scope);
-  }, [diffReview?.requestId]);
-  const activeScope = savedScope === "review" && !diffReview ? "git" : savedScope;
+    else setActiveScope(scope => scope === "review" ? (gitBasedReviewEnabled ? "git" : "history") : scope);
+  }, [diffReview?.requestId, gitBasedReviewEnabled]);
+  const activeScope = savedScope === "review" && !diffReview
+    ? (gitBasedReviewEnabled ? "git" : "history")
+    : !gitBasedReviewEnabled && savedScope !== "review"
+      ? "history"
+      : savedScope;
   const visibleScope = activeScope;
   const comments = useMemo(() => codeReviewComments(commentMessages, diffReview?.workspaceRoot ?? ""), [commentMessages, diffReview?.workspaceRoot]);
   const displayedReview = useMemo(() => diffReview?.codeReview ? { ...diffReview, modelComments: comments } : diffReview, [diffReview, comments]);
@@ -70,7 +123,7 @@ export function useConversationReviewProjection() {
       ? diffReview.workspaceRoot : currentSnapshot?.cwdUri ?? owner.executionCwd }),
     [owner, currentSnapshot?.environmentId, currentSnapshot?.cwdUri, visibleScope, diffReview?.workspaceRoot]);
   return { latestReviewInput, diffReview, displayedReview, historySources, historyTurn, comparison, files, searchFiles,
-    reviewSelection, setReviewSelection, selection, activeScope, setActiveScope, visibleScope,
+    reviewSelection, setReviewSelection, selection, activeScope, setActiveScope, visibleScope, gitBasedReviewEnabled,
     conversationId, workspaceRoot, ownerKey: JSON.stringify([conversationId, workspaceRoot]), owner: projectionOwner };
 }
 

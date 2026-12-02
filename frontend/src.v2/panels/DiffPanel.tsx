@@ -168,7 +168,7 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
   const { preferences } = useDesktopPreferences();
   const { targets } = useDesktopPreferenceTargets();
   const { latestReviewInput, diffReview, displayedReview, historySources, historyTurn, comparison, files,
-    reviewSelection, setReviewSelection, selection, activeScope, setActiveScope, visibleScope,
+    reviewSelection, setReviewSelection, selection, activeScope, setActiveScope, visibleScope, gitBasedReviewEnabled,
     conversationId, workspaceRoot, ownerKey } = useConversationReviewProjection();
   const gitChanges = useAppStore(s => s.gitChanges);
   const pendingSwitch = useAppStore(s => s.pendingConversationSwitchId);
@@ -203,17 +203,17 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
   const options = optionsState?.key === optionsKey ? optionsState.data : undefined;
   const branchOptions = optionsState?.owner === ownerKey ? optionsState.data : undefined;
   useEffect(() => {
-    if (activeScope !== "git" && !scopeMenuOpen || !conversationId || !workspaceRoot || pendingSwitch || pendingCreate) return;
+    if (!gitBasedReviewEnabled || (activeScope !== "git" && !scopeMenuOpen) || !conversationId || !workspaceRoot || pendingSwitch || pendingCreate) return;
     let current = true;
     readGitReviewOptions(conversationId, workspaceRoot, selection.baseBranch).then(data => {
       if (current) setOptionsState({ key: optionsKey, owner: ownerKey, data });
     }, error => { if (current) setOptionsState({ key: optionsKey, owner: ownerKey, error: error.message }); });
     return () => { current = false; };
-  }, [optionsKey, activeScope, scopeMenuOpen, pendingSwitch, pendingCreate]);
+  }, [optionsKey, gitBasedReviewEnabled, activeScope, scopeMenuOpen, pendingSwitch, pendingCreate]);
   useEffect(() => {
-    if (activeScope !== "git" || pendingSwitch || pendingCreate || selection.source === "commit" && !selection.commitSha) return;
+    if (!gitBasedReviewEnabled || activeScope !== "git" || pendingSwitch || pendingCreate || selection.source === "commit" && !selection.commitSha) return;
     requestGitComparison(selection);
-  }, [activeScope, selection.source, selection.baseBranch, selection.commitSha, conversationId, workspaceRoot, pendingSwitch, pendingCreate, hideWhitespace]);
+  }, [gitBasedReviewEnabled, activeScope, selection.source, selection.baseBranch, selection.commitSha, conversationId, workspaceRoot, pendingSwitch, pendingCreate, hideWhitespace]);
   useEffect(() => {
     if (reviewSelection.source === "commit" && (!reviewSelection.commitSha
       || options && !options.commits.some(commit => commit.sha === reviewSelection.commitSha))) {
@@ -293,14 +293,21 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
   }, [diffReview?.selectedPath, diffReview?.requestId, visibleScope]);
   useEffect(() => {
     if (!gitReviewRequest || !workspaceRootsEqual(gitReviewRequest.workspaceRoot, workspaceRoot) || gitReviewRequest.conversationId !== conversationId) return;
-    setSelection({ source: gitReviewRequest.source ?? (gitReviewRequest.section === "staged" ? "staged" : "unstaged"), baseBranch: gitReviewRequest.baseBranch });
-    setActiveScope("git");
+    if (gitBasedReviewEnabled) {
+      setSelection({ source: gitReviewRequest.source ?? (gitReviewRequest.section === "staged" ? "staged" : "unstaged"), baseBranch: gitReviewRequest.baseBranch });
+      setActiveScope("git");
+    }
     if (gitReviewRequest.path) {
       expansion.focusFile(gitReviewRequest.path);
       setJump(value => ({ path: gitReviewRequest.path, nonce: (value?.nonce ?? 0) + 1 }));
     }
-  }, [gitReviewRequest, conversationId, workspaceRoot]);
+  }, [gitReviewRequest, conversationId, workspaceRoot, gitBasedReviewEnabled]);
   const chooseSource = (source: GitDiffSource | "last-turn", commitSha?: string) => {
+    if (!gitBasedReviewEnabled && source !== "last-turn") {
+      setActiveScope("history");
+      setReviewSelection(current => ({ ...current, source: "last-turn" }), true);
+      return;
+    }
     setActiveScope(source === "last-turn" ? "history" : "git");
     setReviewSelection(current => ({ source, baseBranch: current.baseBranch, commitSha: source === "commit" ? commitSha : current.commitSha }), true);
   };
@@ -332,15 +339,20 @@ const ConversationDiffPanel = ({ readerOwnerId }: { readerOwnerId?: string } = {
               ...diffReview ? [{ label: tr(diffReview.mode === "view" ? "当前修改" : "待审阅"), checked: visibleScope === "review", checkType: "radio" as const, onClick: () => setActiveScope("review") }] : [],
               { label: tr("上一轮"), checked: visibleScope === "history", checkType: "radio", onClick: () => chooseSource("last-turn") },
               ...(["uncommitted", "unstaged", "staged"] as const).map(source => ({ label: tr(sourceLabels[source]),
+                disabled: !gitBasedReviewEnabled,
+                tooltip: !gitBasedReviewEnabled ? tr("基于 Git 的差异已禁用。") : undefined,
                 checked: visibleScope === "git" && selection.source === source, checkType: "radio" as const, onClick: () => chooseSource(source) })),
-              { label: locale === "zh-CN" ? "已提交" : "Commits", submenuMaxHeight: 320, submenu: options?.commits.length ? options.commits.map(commit => ({
-                label: commit.subject, rightIcon: <span className="mc-diff-commit-age">{compactCommitTime(commit.committedAt, menuNow, locale)}<span>{locale === "zh-CN" ? "前" : "ago"}</span></span>, tooltip: commit.message,
-                checked: visibleScope === "git" && selection.source === "commit" && selection.commitSha === commit.sha,
-                checkType: "radio" as const, onClick: () => chooseSource("commit", commit.sha),
-              })) : optionsState?.key === optionsKey && optionsState.error ? [
-                { label: tr("无法加载提交"), disabled: true }, { label: tr("重试"), onClick: () => setRefresh(value => value + 1) },
-              ] : [{ label: options ? tr("分支上没有提交") : tr("正在加载提交…"), disabled: true }] },
-              { label: tr(sourceLabels.branch), checked: visibleScope === "git" && selection.source === "branch", checkType: "radio", onClick: () => chooseSource("branch") },
+              !gitBasedReviewEnabled
+                ? { label: locale === "zh-CN" ? "已提交" : "Commits", disabled: true, tooltip: tr("基于 Git 的差异已禁用。") }
+                : { label: locale === "zh-CN" ? "已提交" : "Commits", submenuMaxHeight: 320, submenu: options?.commits.length ? options.commits.map(commit => ({
+                  label: commit.subject, rightIcon: <span className="mc-diff-commit-age">{compactCommitTime(commit.committedAt, menuNow, locale)}<span>{locale === "zh-CN" ? "前" : "ago"}</span></span>, tooltip: commit.message,
+                  checked: visibleScope === "git" && selection.source === "commit" && selection.commitSha === commit.sha,
+                  checkType: "radio" as const, onClick: () => chooseSource("commit", commit.sha),
+                })) : optionsState?.key === optionsKey && optionsState.error ? [
+                  { label: tr("无法加载提交"), disabled: true }, { label: tr("重试"), onClick: () => setRefresh(value => value + 1) },
+                ] : [{ label: options ? tr("分支上没有提交") : tr("正在加载提交…"), disabled: true }] },
+              { label: tr(sourceLabels.branch), disabled: !gitBasedReviewEnabled, tooltip: !gitBasedReviewEnabled ? tr("基于 Git 的差异已禁用。") : undefined,
+                checked: visibleScope === "git" && selection.source === "branch", checkType: "radio", onClick: () => chooseSource("branch") },
             ]} />}
           <span className="mc-diff-total-counts"><span>+{totals.plus}</span><span>-{totals.minus}</span></span>
           {reviewViewed.viewedCount > 0 && (

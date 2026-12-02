@@ -149,7 +149,10 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
       } else {
         sound = value === "custom" ? sound : value as "default" | "classic" | "none";
         startSoundPreview(sound, controller);
-        await update({ notificationSound: sound });
+        const saved = await update({ notificationSound: sound });
+        if ((saved as unknown) === false) {
+          controller.abort();
+        }
       }
     } catch (reason) {
       controller.abort();
