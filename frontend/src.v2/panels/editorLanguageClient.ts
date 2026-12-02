@@ -20,6 +20,7 @@ type TextEdit = { range: Range; newText: string };
 type Location = { uri: string; range: Range } | { targetUri: string; targetSelectionRange: Range };
 type DocumentSymbol = { name: string; detail?: string; kind: number; range: Range; selectionRange: Range; children?: DocumentSymbol[] };
 type SymbolInformation = { name: string; kind: number; containerName?: string; location: { uri: string; range: Range } };
+type WorkspaceSymbolItem = { name: string; kind?: number; containerName?: string; location?: { uri?: string; range?: Range } };
 type CompletionItem = { label: string; kind?: number; detail?: string; documentation?: string | { value: string }; insertText?: string; insertTextFormat?: number; textEdit?: TextEdit; additionalTextEdits?: TextEdit[]; filterText?: string; sortText?: string };
 type Diagnostic = { range: Range; message: string; severity?: number; code?: string | number; source?: string };
 type LspTextDocumentEdit = { textDocument?: { uri?: string; version?: number | null }; edits?: TextEdit[] };
@@ -281,7 +282,7 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
         workspaceEditTargetHashes.set(payload.result, targetHashes);
       }
     }
-    if (payload.disabled === true && ["documentSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
+    if (payload.disabled === true && ["documentSymbol", "workspaceSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
       appendOutputLog("LSP", "info", `${primaryLanguage} ${method}: ${payload.disabled_reason ?? "language_disabled"}`);
       const error = new EditorLanguageDisabledError(payload.disabled_reason ?? "language_disabled", primaryLanguage, root);
       if (reportDisabled) throw error;
@@ -301,6 +302,66 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
   } finally {
     owner.pending.delete(pending);
     signal?.removeEventListener("abort", abort);
+  }
+}
+
+export function isEditorLanguageServerSupported(monaco: typeof Monaco, language: string): boolean {
+  const registered = registeredLanguagesByMonaco.get(monaco);
+  return Boolean(registered?.has(language.trim().toLowerCase()));
+}
+
+export function editorLanguageServerFamily(language: string): string {
+  const normalized = language.trim().toLowerCase();
+  return isCpp(normalized) ? "clangd" : normalized;
+}
+
+export interface WorkspaceSymbolMatch {
+  name: string;
+  detail: string;
+  path: string;
+  line: number;
+  column: number;
+}
+
+export async function requestWorkspaceSymbols(
+  monaco: typeof Monaco,
+  model: Monaco.editor.ITextModel,
+  query: string,
+  token: Monaco.CancellationToken,
+): Promise<WorkspaceSymbolMatch[]> {
+  if (token.isCancellationRequested) throw new CancellationError();
+  const controller = new AbortController();
+  const subscription = token.onCancellationRequested(() => controller.abort(new CancellationError()));
+  try {
+    const result = await requestEditorLanguage<Array<SymbolInformation | WorkspaceSymbolItem> | null>(
+      monaco,
+      model,
+      "workspaceSymbol",
+      undefined,
+      { query },
+      controller.signal,
+      false,
+    );
+    const disabled = getEditorLanguageDisabled(result);
+    if (disabled) throw disabled;
+    const rows: WorkspaceSymbolMatch[] = [];
+    for (const item of result ?? []) {
+      const rawUri = item?.location?.uri;
+      if (typeof rawUri !== "string" || !rawUri || typeof item.name !== "string" || !item.name) continue;
+      const uri = monaco.Uri.parse(rawUri);
+      if (uri.scheme !== "file") continue;
+      const range = item.location?.range ? fromLspRange(item.location.range) : null;
+      rows.push({
+        name: item.name,
+        detail: typeof item.containerName === "string" ? item.containerName : "",
+        path: uri.fsPath,
+        line: range?.startLineNumber ?? 1,
+        column: range?.startColumn ?? 1,
+      });
+    }
+    return rows;
+  } finally {
+    subscription.dispose();
   }
 }
 

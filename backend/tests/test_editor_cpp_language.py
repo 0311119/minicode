@@ -72,3 +72,53 @@ async def test_explicit_cpp_mode_and_c_mode_use_real_compiler_completions(tmp_pa
         assert (tmp_path / path).read_text(encoding="utf-8") == "// unchanged\n"
     finally:
         await editor_language_servers.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_native_clangd_workspace_symbol_finds_unopened_cpp_file(tmp_path):
+    import asyncio
+    import json
+
+    main_cpp = tmp_path / "main.cpp"
+    cold_cpp = tmp_path / "cold.cpp"
+    main_content = "int main() { return 0; }\n"
+    cold_content = "int audit_project_only() { return 11; }\n"
+    main_cpp.write_text(main_content, encoding="utf-8")
+    cold_cpp.write_text(cold_content, encoding="utf-8")
+    compile_commands = [
+        {"directory": str(tmp_path), "file": str(main_cpp), "arguments": ["clang++", "-std=c++17", "-c", str(main_cpp)]},
+        {"directory": str(tmp_path), "file": str(cold_cpp), "arguments": ["clang++", "-std=c++17", "-c", str(cold_cpp)]},
+    ]
+    (tmp_path / "compile_commands.json").write_text(json.dumps(compile_commands), encoding="utf-8")
+    service = WorkspaceService(get_workspace_root=lambda: tmp_path)
+    try:
+        matches: list[dict] = []
+        for revision in range(1, 25):
+            payload = await editor_language_request(
+                service,
+                EditorLanguageRequest(
+                    window_owner_id="primary",
+                    window_instance_id="cpp-ws-sym-instance",
+                    client_id="cpp-ws-sym-renderer",
+                    snapshot_revision=revision,
+                    method="workspaceSymbol",
+                    query="audit_project_only",
+                    documents=[EditorDocument(document_id="main-model", model_version=1, path="main.cpp", content=main_content)],
+                ),
+                binding_token="cpp-ws-sym-proof",
+            )
+            matches = [
+                item
+                for item in (payload.get("result") or [])
+                if isinstance(item, dict) and item.get("name") == "audit_project_only"
+            ]
+            if matches:
+                break
+            await asyncio.sleep(0.25)
+        assert matches, "clangd workspace/symbol did not return audit_project_only from unopened cold.cpp"
+        location = matches[0]["location"]
+        assert location["uri"].endswith("cold.cpp")
+        assert location["range"]["start"] == {"line": 0, "character": 4}
+    finally:
+        await editor_language_servers.shutdown()
+

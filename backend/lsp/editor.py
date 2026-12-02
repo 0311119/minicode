@@ -651,6 +651,16 @@ class EditorLanguageServers:
                 result = []
             elif method == "inlayHint" and not client.capabilities.get("inlayHintProvider"):
                 result = []
+            elif method == "workspaceSymbol":
+                if not client.capabilities.get("workspaceSymbolProvider"):
+                    result = []
+                else:
+                    result = await self._await_document_operation(
+                        key,
+                        documents,
+                        snapshot_revision,
+                        lambda: client._send_request("workspace/symbol", params),
+                    )
             elif method == "semanticTokens":
                 provider = client.capabilities.get("semanticTokensProvider")
                 supports_full = isinstance(provider, dict) and bool(provider.get("full"))

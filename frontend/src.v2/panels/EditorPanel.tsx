@@ -756,6 +756,14 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     tabSize: preferences.tabSize,
     eol: "LF",
   });
+  const manualIndentOverridesRef = useRef(new Map<string, { insertSpaces: boolean; tabSize: number }>());
+  useEffect(() => {
+    if (manualIndentOverridesRef.current.size === 0) return;
+    const openIds = new Set(tabs.map((tab) => tab.id));
+    for (const id of manualIndentOverridesRef.current.keys()) {
+      if (!openIds.has(id)) manualIndentOverridesRef.current.delete(id);
+    }
+  }, [tabs]);
   useEffect(() => {
     const monaco = monacoRef.current;
     const compute = () => {
@@ -1070,7 +1078,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
   }, [workingDirectory, fileTreeVersion]);
 
   useEffect(() => {
-    const model = editorRef.current?.getModel?.() as { updateOptions?: (opts: { insertSpaces?: boolean; tabSize?: number }) => void; isDisposed?: () => boolean } | null | undefined;
+    const model = editorRef.current?.getModel?.() as { updateOptions?: (opts: { insertSpaces?: boolean; tabSize?: number; indentSize?: number }) => void; isDisposed?: () => boolean } | null | undefined;
     if (
       !activeTab
       || activeTab.readOnly
@@ -1081,24 +1089,29 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       || !model
       || model.isDisposed?.()
       || typeof model.updateOptions !== "function"
+      || manualIndentOverridesRef.current.has(activeTab.id)
     ) {
       return;
     }
     let cancelled = false;
+    const targetTabId = activeTab.id;
     const targetPath = activeTab.path;
     const targetRoot = workingDirectory;
     void resolveEditorConfigForFile(targetRoot, targetPath).then((resolved) => {
-      if (cancelled || model.isDisposed?.()) return;
-      const updates: { insertSpaces?: boolean; tabSize?: number } = {};
+      if (cancelled || model.isDisposed?.() || manualIndentOverridesRef.current.has(targetTabId)) return;
+      const updates: { insertSpaces?: boolean; tabSize?: number; indentSize?: number } = {};
       if (resolved.indentStyle !== undefined) updates.insertSpaces = resolved.indentStyle === "space";
       const tabSize = resolved.indentSize ?? resolved.tabWidth;
-      if (tabSize !== undefined) updates.tabSize = tabSize;
+      if (tabSize !== undefined) {
+        updates.tabSize = tabSize;
+        updates.indentSize = tabSize;
+      }
       if (updates.insertSpaces !== undefined || updates.tabSize !== undefined) {
         model.updateOptions?.(updates);
       }
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [activeTab?.path, activeTab?.readOnly, activeTab?.loading, activeTab?.error, activeTab?.largeFile, workingDirectory, editorEpoch, fileTreeVersion]);
+  }, [activeTab?.id, activeTab?.path, activeTab?.readOnly, activeTab?.loading, activeTab?.error, activeTab?.largeFile, workingDirectory, editorEpoch, fileTreeVersion]);
 
   const gitGutter = useGitGutterDecorations({
     editorRef,
@@ -1796,6 +1809,22 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     const rawModel = (editorRef.current?.getModel?.() as import("monaco-editor").editor.ITextModel | null | undefined)
       ?? (monaco?.editor?.getModel && activeMonacoUri ? monaco.editor.getModel(monaco.Uri.parse(activeMonacoUri)) : null);
     const model = rawModel && !(rawModel as { isDisposed?: () => boolean }).isDisposed?.() ? rawModel : null;
+    const manualOverride = manualIndentOverridesRef.current.get(activeTab.id);
+    if (model && manualOverride && typeof model.updateOptions === "function") {
+      const currentOpts = typeof model.getOptions === "function" ? model.getOptions() : undefined;
+      if (
+        !currentOpts
+        || currentOpts.insertSpaces !== manualOverride.insertSpaces
+        || currentOpts.tabSize !== manualOverride.tabSize
+        || currentOpts.indentSize !== manualOverride.tabSize
+      ) {
+        model.updateOptions({
+          insertSpaces: manualOverride.insertSpaces,
+          tabSize: manualOverride.tabSize,
+          indentSize: manualOverride.tabSize,
+        });
+      }
+    }
     const sync = () => {
       const fallbackEol: "LF" | "CRLF" = (activeTab.content ?? "").includes("\r\n") ? "CRLF" : "LF";
       if (!model || typeof model.getOptions !== "function") {
@@ -3218,13 +3247,13 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                     const [mode, rawSize] = value.split(":");
                     const insertSpaces = mode !== "tabs";
                     const tabSize = Number(rawSize) || 4;
+                    manualIndentOverridesRef.current.set(activeTab.id, { insertSpaces, tabSize });
                     const monaco = monacoRef.current;
                     const model = (editorRef.current?.getModel?.() as import("monaco-editor").editor.ITextModel | null | undefined)
                       ?? (monaco?.editor?.getModel && activeMonacoUri ? monaco.editor.getModel(monaco.Uri.parse(activeMonacoUri)) : null);
                     if (model && typeof model.updateOptions === "function" && !(model as { isDisposed?: () => boolean }).isDisposed?.()) {
-                      model.updateOptions({ insertSpaces, tabSize });
+                      model.updateOptions({ insertSpaces, tabSize, indentSize: tabSize });
                     }
-                    useAppStore.getState().setWorkbenchPreferences({ insertSpaces, tabSize });
                     setBufferFormat((prev) => ({ ...prev, insertSpaces, tabSize }));
                   }}
                 >
@@ -3406,18 +3435,25 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
         </div>
       </div>
 
-      {ctxMenu && workspaceRootsEqual(ctxMenu.workspaceRoot, workingDirectory) && (
+      {ctxMenu && workspaceRootsEqual(ctxMenu.workspaceRoot, workingDirectory) && (() => {
+        const ctxIndex = tabs.findIndex((tab) => editorPathsEqual(tab.path, ctxMenu.path, workingDirectory));
+        const ctxTab = ctxIndex >= 0 ? tabs[ctxIndex] : undefined;
+        const canKeepTab = Boolean(ctxTab?.preview);
+        const canCloseOtherTabs = tabs.some((tab) => !tab.pinned && !editorPathsEqual(tab.path, ctxMenu.path, workingDirectory));
+        const canCloseTabsToRight = ctxIndex >= 0 && tabs.slice(ctxIndex + 1).some((tab) => !tab.pinned);
+        return (
         <ContextMenu
           position={{ x: ctxMenu.x, y: ctxMenu.y }}
           onClose={() => setCtxMenu(null)}
           items={[
-            { label: tabs.find((tab) => tab.path === ctxMenu.path)?.pinned ? tr("取消固定标签") : tr("固定标签"),
-              onClick: () => useAppStore.getState().pinEditorTab(ctxMenu.path, !tabs.find((tab) => tab.path === ctxMenu.path)?.pinned) },
-            { label: tr("保留标签"), onClick: () => useAppStore.getState().keepEditorTab(ctxMenu.path) },
+            { label: ctxTab?.pinned ? tr("取消固定标签") : tr("固定标签"),
+              onClick: () => useAppStore.getState().pinEditorTab(ctxMenu.path, !ctxTab?.pinned) },
+            { label: tr("保留标签"), disabled: !canKeepTab, onClick: () => useAppStore.getState().keepEditorTab(ctxMenu.path) },
             { label: tr("在右侧拆分打开"), onClick: () => setSplitState((prev) => openInSecondaryGroup(prev, ctxMenu.path, workingDirectory)) },
             { label: tr("关闭标签页"), onClick: () => handleCloseTab(ctxMenu.path, { allowPinned: true }) },
             {
               label: tr("关闭其他标签页"),
+              disabled: !canCloseOtherTabs,
               onClick: () => {
                 const state = useAppStore.getState();
                 state.keepEditorTab(ctxMenu.path);
@@ -3429,6 +3465,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             { label: tr("关闭已保存标签"), onClick: () => { void handleCloseTabs(useAppStore.getState().editorTabs.filter((tab) => !tab.pinned && tab.content === tab.original)); } },
             {
               label: tr("关闭右侧标签页"),
+              disabled: !canCloseTabsToRight,
               onClick: () => {
                 const state = useAppStore.getState();
                 if (state.activeTabPath) state.keepEditorTab(state.activeTabPath);
@@ -3465,7 +3502,8 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
             }] : []),
           ]}
         />
-      )}
+        );
+      })()}
     </div>
   );
 };

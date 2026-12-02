@@ -207,8 +207,7 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     applyShortcutUpdate(action, { type: "reset" });
   };
 
-  const reset = async () => {
-    if (!await showConfirm({ title: tr("重置所有键盘快捷键？"), message: tr("这将丢弃所有自定义快捷键并恢复默认设置。"), confirmLabel: tr("重置全部"), danger: true })) return;
+  const performReset = async (): Promise<string | null> => {
     setSavingPreferences(true); cancelCapture();
     setResetError(null); setRowError(null);
     let resetNumber = false;
@@ -220,9 +219,8 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
         } catch (error) {
           console.error("Failed to reset primary number shortcut target:", error);
           const message = tr("未能重置数字快捷键偏好，所有快捷键未变更。请重试。");
-          setResetError(message);
           pushToast(message, "error");
-          return;
+          return message;
         }
       }
       const bindingResult = resetShortcutBindings();
@@ -231,9 +229,8 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
         const message = resetNumber
           ? tr("部分快捷键设置未能恢复（自定义快捷键未能写入存储），请释放存储空间后重试。")
           : persistFailedMessage;
-        setResetError(message);
         pushToast(message, "error");
-        return;
+        return message;
       }
       if (isDesktop() && preferences) {
         try {
@@ -241,11 +238,23 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
         } catch (error) {
           console.error("Failed to reset external browser link shortcut:", error);
           const message = tr("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。");
-          setResetError(message);
           pushToast(message, "error");
+          return message;
         }
       }
+      return null;
     } finally { setSavingPreferences(false); }
+  };
+
+  const reset = async () => {
+    setResetError(null);
+    await showConfirm({
+      title: tr("重置所有键盘快捷键？"),
+      message: tr("这将丢弃所有自定义快捷键并恢复默认设置。"),
+      confirmLabel: tr("重置全部"),
+      danger: true,
+      onConfirm: performReset,
+    });
   };
   const resetAction = <button type="button" className="settings-action-button settings-shortcut-reset" disabled={!active || savingPreferences}
     onClick={() => void reset()}>{tr("全部恢复默认")}</button>;

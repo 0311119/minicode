@@ -1,0 +1,281 @@
+/* @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAppStore } from "../stores";
+import { clearEditorWorkspaceBufferCacheForTests } from "../stores/shared-helpers";
+import { defaultWorkbenchPreferences } from "../lib/workbench-preferences";
+import { EditorPanel } from "./EditorPanel";
+
+const fixture = vi.hoisted(() => ({
+  read: vi.fn(),
+  list: vi.fn(),
+  lastModel: null as import("monaco-editor/editor/editor.api.js").editor.ITextModel | null,
+}));
+
+vi.hoisted(() => {
+  document.queryCommandSupported = () => false;
+  Object.defineProperty(globalThis, "CSS", {
+    configurable: true,
+    value: { escape: (value: string) => value.replace(/[^\w-]/g, (ch) => `\\${ch}`) },
+  });
+  const rect = new DOMRect(0, 0, 900, 24);
+  Range.prototype.getBoundingClientRect = () => rect;
+  Range.prototype.getClientRects = () => ({ 0: rect, length: 1, item: () => rect, [Symbol.iterator]: function* () { yield rect; } }) as DOMRectList;
+  HTMLElement.prototype.scrollIntoView = () => {};
+  Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get: () => 900 });
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    disconnect() {}
+    unobserve() {}
+  });
+});
+
+vi.mock("./monacoTheme", () => ({ defineMiniCodeMonacoTheme() {}, miniCodeMonacoThemeName: () => "vs" }));
+vi.mock("../protocol/workspace", async (load) => ({
+  ...await load<typeof import("../protocol/workspace")>(),
+  readWorkspaceFile: fixture.read,
+  listWorkspaceTree: fixture.list,
+}));
+vi.mock("../desktop/runtime", async (load) => ({
+  ...await load<typeof import("../desktop/runtime")>(),
+  desktop: () => null,
+  isDesktop: () => false,
+}));
+
+// Mirror Monaco's real ModelService._setModelOptionsForModel behavior:
+// when options.tabSize / options.insertSpaces / options.detectIndentation change
+// while detectIndentation is true, Monaco re-runs model.detectIndentation(...)!
+vi.mock("@monaco-editor/react", async () => {
+  const React = await import("react");
+  const monaco = await import("monaco-editor/editor/editor.api.js");
+  return {
+    loader: { config() {} },
+    default: function MonacoIndentSurface({ value, path, options, beforeMount, onMount }: {
+      value: string;
+      path: string;
+      options?: { tabSize?: number; insertSpaces?: boolean; detectIndentation?: boolean };
+      beforeMount?: (api: typeof monaco) => void;
+      onMount: (editor: unknown) => void;
+    }) {
+      const element = React.useRef<HTMLDivElement>(null);
+      const model = React.useMemo(() => {
+        const created = monaco.editor.getModel(monaco.Uri.parse(path))
+          ?? monaco.editor.createModel(value, "cpp", monaco.Uri.parse(path));
+        if (options?.detectIndentation) {
+          created.detectIndentation(options.insertSpaces ?? true, options.tabSize ?? 4);
+        } else {
+          created.updateOptions({ insertSpaces: options?.insertSpaces ?? true, tabSize: options?.tabSize ?? 4 });
+        }
+        return created;
+      }, [path]);
+      fixture.lastModel = model;
+      const prevIndentOpts = React.useRef({
+        tabSize: options?.tabSize,
+        insertSpaces: options?.insertSpaces,
+        detectIndentation: options?.detectIndentation,
+      });
+      React.useEffect(() => {
+        const prev = prevIndentOpts.current;
+        if (
+          prev.tabSize !== options?.tabSize
+          || prev.insertSpaces !== options?.insertSpaces
+          || prev.detectIndentation !== options?.detectIndentation
+        ) {
+          prevIndentOpts.current = {
+            tabSize: options?.tabSize,
+            insertSpaces: options?.insertSpaces,
+            detectIndentation: options?.detectIndentation,
+          };
+          if (options?.detectIndentation) {
+            model.detectIndentation(options.insertSpaces ?? true, options.tabSize ?? 4);
+          } else {
+            model.updateOptions({
+              tabSize: options?.tabSize ?? 4,
+              indentSize: options?.tabSize ?? 4,
+              insertSpaces: options?.insertSpaces ?? true,
+            });
+          }
+        }
+      }, [model, options?.tabSize, options?.insertSpaces, options?.detectIndentation]);
+
+      const current = React.useRef(model);
+      current.current = model;
+      React.useEffect(() => {
+        beforeMount?.(monaco);
+        const disposals: Array<() => void> = [];
+        const surface = new Proxy({
+          getModel: () => current.current,
+          focus: () => element.current?.focus(),
+          hasTextFocus: () => document.activeElement === element.current,
+          getDomNode: () => element.current,
+          getPosition: () => ({ lineNumber: 1, column: 1 }),
+          setPosition: () => {},
+          getSelection: () => new monaco.Selection(1, 1, 1, 1),
+          getSelections: () => [new monaco.Selection(1, 1, 1, 1)],
+          saveViewState: () => null,
+          getAction: () => null,
+          addAction: () => ({ dispose() {} }),
+          createDecorationsCollection: () => ({ clear() {}, set() {}, dispose() {} }),
+          onDidDispose: (listener: () => void) => { disposals.push(listener); },
+        }, {
+          get(target, key) {
+            if (key in target) return target[key as keyof typeof target];
+            if (String(key).startsWith("onDid") || key === "onKeyDown") return () => ({ dispose() {} });
+            return () => undefined;
+          },
+        });
+        onMount(surface);
+        return () => { disposals.forEach((dispose) => dispose()); };
+      }, []);
+      React.useEffect(() => () => model.dispose(), [model]);
+      return <div ref={element} tabIndex={0} role="textbox" aria-label="Monaco surface">{value}</div>;
+    },
+  };
+});
+
+const workspaceRoot = "/tmp/editor-batch129";
+const fourSpaceCpp = "int calc(int x) {\n    if (x > 0) {\n        int a = 1;\n        int b = 2;\n        return a + b + x;\n    }\n    return 0;\n}\n";
+
+beforeEach(() => {
+  fixture.lastModel = null;
+  fixture.list.mockResolvedValue({ entries: [] });
+  fixture.read.mockImplementation(async (path: string) => ({
+    path,
+    content: fourSpaceCpp,
+    size: fourSpaceCpp.length,
+    is_binary: false,
+  }));
+  clearEditorWorkspaceBufferCacheForTests();
+  useAppStore.setState({
+    workingDirectory: workspaceRoot,
+    workbenchPreferences: { ...defaultWorkbenchPreferences, detectIndentation: true, insertSpaces: true, tabSize: 2 },
+    editorTabs: [],
+    activeTabPath: null,
+    activeEditorPath: null,
+    editorOpenRequests: [],
+    activeEditorOpenRequestId: null,
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  clearEditorWorkspaceBufferCacheForTests();
+  vi.restoreAllMocks();
+});
+
+describe("EditorPanel indentation override and tab context menu enablement", () => {
+  it("applies explicit Tabs: 2 selection to the active Monaco model even while detectIndentation is enabled", async () => {
+    act(() => {
+      useAppStore.setState({
+        editorTabs: [{
+          id: "indent-tab",
+          path: "indent.cpp",
+          label: "indent.cpp",
+          content: fourSpaceCpp,
+          original: fourSpaceCpp,
+          loading: false,
+          error: null,
+          readOnly: false,
+          preview: false,
+          pinned: false,
+        }],
+        activeTabPath: "indent.cpp",
+        activeEditorPath: "indent.cpp",
+      });
+    });
+
+    render(<EditorPanel />);
+
+    const indentTrigger = await screen.findByRole("button", { name: /缩进模式与宽度/ });
+    await waitFor(() => expect(indentTrigger.textContent).toContain("Spaces: 4"));
+    expect(fixture.lastModel?.getOptions()).toMatchObject({ insertSpaces: true, tabSize: 4, indentSize: 4 });
+
+    fireEvent.click(indentTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Tabs: 2" }));
+
+    await waitFor(() => expect(indentTrigger.textContent).toContain("Tabs: 2"));
+    expect(fixture.lastModel?.getOptions()).toMatchObject({ insertSpaces: false, tabSize: 2, indentSize: 2 });
+    // Existing 4-space lines are not rewritten
+    expect(fixture.lastModel?.getValue()).toBe(fourSpaceCpp);
+    // Global indentation preferences are preserved (per-buffer override like VS Code)
+    expect(useAppStore.getState().workbenchPreferences).toMatchObject({ detectIndentation: true, insertSpaces: true, tabSize: 2 });
+  });
+
+  it("disables Keep, Close Others, and Close to the Right when inapplicable and enables them when targets exist", async () => {
+    act(() => {
+      useAppStore.setState({
+        editorTabs: [{
+          id: "single-kept",
+          path: "only.cpp",
+          label: "only.cpp",
+          content: fourSpaceCpp,
+          original: fourSpaceCpp,
+          loading: false,
+          error: null,
+          readOnly: false,
+          preview: false,
+          pinned: false,
+        }],
+        activeTabPath: "only.cpp",
+        activeEditorPath: "only.cpp",
+      });
+    });
+
+    render(<EditorPanel />);
+
+    const onlyTab = await screen.findByRole("tab", { name: /only\.cpp/ });
+    fireEvent.contextMenu(onlyTab);
+
+    const keepItem = await screen.findByRole("menuitem", { name: "保留标签" });
+    const closeOthersItem = screen.getByRole("menuitem", { name: "关闭其他标签页" });
+    const closeRightItem = screen.getByRole("menuitem", { name: "关闭右侧标签页" });
+
+    expect(keepItem).toHaveProperty("disabled", true);
+    expect(keepItem.getAttribute("aria-disabled")).toBe("true");
+    expect(closeOthersItem).toHaveProperty("disabled", true);
+    expect(closeOthersItem.getAttribute("aria-disabled")).toBe("true");
+    expect(closeRightItem).toHaveProperty("disabled", true);
+    expect(closeRightItem.getAttribute("aria-disabled")).toBe("true");
+
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+    // With a preview tab and another tab to the right, all three become enabled
+    act(() => {
+      useAppStore.setState({
+        editorTabs: [
+          {
+            id: "preview-left",
+            path: "left.cpp",
+            label: "left.cpp",
+            content: fourSpaceCpp,
+            original: fourSpaceCpp,
+            loading: false,
+            error: null,
+            readOnly: false,
+            preview: true,
+            pinned: false,
+          },
+          {
+            id: "kept-right",
+            path: "right.cpp",
+            label: "right.cpp",
+            content: fourSpaceCpp,
+            original: fourSpaceCpp,
+            loading: false,
+            error: null,
+            readOnly: false,
+            preview: false,
+            pinned: false,
+          },
+        ],
+        activeTabPath: "left.cpp",
+        activeEditorPath: "left.cpp",
+      });
+    });
+
+    fireEvent.contextMenu(await screen.findByRole("tab", { name: /left\.cpp/ }));
+    expect(await screen.findByRole("menuitem", { name: "保留标签" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("menuitem", { name: "关闭其他标签页" })).toHaveProperty("disabled", false);
+    expect(screen.getByRole("menuitem", { name: "关闭右侧标签页" })).toHaveProperty("disabled", false);
+  });
+});

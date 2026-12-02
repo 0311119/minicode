@@ -36,6 +36,7 @@ class EditorLanguageRequest(BaseModel):
         "rename",
         "signatureHelp",
         "documentSymbol",
+        "workspaceSymbol",
         "formatting",
         "diagnostics",
         "codeAction",
@@ -51,6 +52,7 @@ class EditorLanguageRequest(BaseModel):
     only: list[str] | None = None
     trigger_kind: int | None = None
     new_name: str = ""
+    query: str = ""
     tab_size: int = Field(default=4, ge=1, le=8)
     insert_spaces: bool = True
 
@@ -127,6 +129,7 @@ def _empty_language_result(method: str):
         "typeDefinition",
         "implementation",
         "documentSymbol",
+        "workspaceSymbol",
         "formatting",
         "codeAction",
         "inlayHint",
@@ -216,6 +219,8 @@ async def editor_language_request(
         }
     elif request.method == "semanticTokens":
         params = {"textDocument": {"uri": path.uri if executor else path.as_uri()}}
+    elif request.method == "workspaceSymbol":
+        params = {"query": request.query}
     elif request.method == "inlayHint":
         end_line = request.line if request.end_line is None else request.end_line
         end_character = request.character if request.end_character is None else request.end_character
