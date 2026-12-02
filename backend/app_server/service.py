@@ -1442,6 +1442,11 @@ class AppServerService:
             "process/writeStdin": self.handle_process_write_stdin,
             "process/resizePty": self.handle_process_resize_pty,
             "process/kill": self.handle_process_kill,
+            "interactive/liveSessions/list": self.handle_interactive_live_sessions_list,
+            "interactive/liveSessions/create": self.handle_interactive_live_sessions_create,
+            "interactive/liveSessions/write": self.handle_interactive_live_sessions_write,
+            "interactive/liveSessions/resize": self.handle_interactive_live_sessions_resize,
+            "interactive/liveSessions/terminate": self.handle_interactive_live_sessions_terminate,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
@@ -5395,3 +5400,121 @@ class AppServerService:
         tid = await self._require_existing_thread(params)
         entry = self._realtime_sessions.get(tid)
         return {"threadId": tid, "active": entry is not None, "session": copy.deepcopy(entry)}
+
+    def _find_live_session_entry(self, params: Mapping[str, Any]) -> tuple[str, dict[str, Any], str]:
+        sid = str(params.get("sessionId") or "").strip()
+        if not sid:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        entry = self._spawned_processes.get(sid)
+        if entry is not None:
+            return sid, entry, "spawned"
+        entry = self._exec_processes.get(sid)
+        if entry is not None:
+            return sid, entry, "exec"
+        raise JsonRpcError(INVALID_PARAMS, f"Active live session not found: {sid}")
+
+    @staticmethod
+    def _serialize_live_session(sid: str, entry: Mapping[str, Any], kind: str) -> dict[str, Any]:
+        proc = entry.get("process")
+        pid = getattr(proc, "pid", None) if proc is not None else None
+        running = bool(proc is not None and getattr(proc, "returncode", None) is None and not entry.get("terminated"))
+        return {
+            "sessionId": sid,
+            "kind": kind,
+            "pid": pid,
+            "cwd": str(entry.get("cwd") or ""),
+            "running": running,
+            "tty": bool(entry.get("tty")),
+            "startedAtMs": entry.get("startedAtMs"),
+        }
+
+    async def handle_interactive_live_sessions_list(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sessions: list[dict[str, Any]] = []
+        for sid, entry in self._spawned_processes.items():
+            sessions.append(self._serialize_live_session(sid, entry, "spawned"))
+        for sid, entry in self._exec_processes.items():
+            sessions.append(self._serialize_live_session(sid, entry, "exec"))
+        return {"sessions": sessions}
+
+    async def handle_interactive_live_sessions_create(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        sid = str(params.get("sessionId") or "").strip() or f"live_{uuid.uuid4().hex[:12]}"
+        raw_command = params.get("command")
+        if isinstance(raw_command, str):
+            command: Any = shlex.split(raw_command)
+        else:
+            command = raw_command
+
+        raw_cwd = params.get("cwd")
+        cwd_str = str(raw_cwd).strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else str(self.default_workspace)
+        tty = params.get("tty", True)
+        if not isinstance(tty, bool):
+            raise JsonRpcError(INVALID_PARAMS, "tty must be a boolean")
+
+        spawn_params: dict[str, Any] = {
+            "processHandle": sid,
+            "command": command,
+            "cwd": cwd_str,
+            "tty": tty,
+            "streamStdin": bool(params.get("streamStdin", True)),
+            "streamStdoutStderr": bool(params.get("streamStdoutStderr", True)),
+        }
+        if "size" in params and params["size"] is not None:
+            spawn_params["size"] = params["size"]
+        if "env" in params and params["env"] is not None:
+            spawn_params["env"] = params["env"]
+        if "timeoutMs" in params:
+            spawn_params["timeoutMs"] = params["timeoutMs"]
+        if "outputBytesCap" in params:
+            spawn_params["outputBytesCap"] = params["outputBytesCap"]
+
+        await self.handle_process_spawn(spawn_params, session)
+        entry = self._spawned_processes.get(sid)
+        started_at_ms = int(time.time() * 1000)
+        if entry is not None:
+            entry["cwd"] = str(Path(cwd_str).expanduser().resolve())
+            entry["startedAtMs"] = started_at_ms
+        proc = entry.get("process") if entry is not None else None
+        return {
+            "sessionId": sid,
+            "pid": getattr(proc, "pid", None) if proc is not None else None,
+            "running": True,
+        }
+
+    async def handle_interactive_live_sessions_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sid, entry, _ = self._find_live_session_entry(params)
+        delta_b64 = params.get("deltaBase64")
+        if delta_b64 is None and params.get("dataBase64") is not None:
+            delta_b64 = params.get("dataBase64")
+        if delta_b64 is None and "text" in params:
+            raw_text = params.get("text")
+            if not isinstance(raw_text, str):
+                raise JsonRpcError(INVALID_PARAMS, "text must be a string")
+            delta_b64 = base64.b64encode(raw_text.encode("utf-8")).decode("ascii")
+        forwarded = {
+            "deltaBase64": delta_b64,
+            "closeStdin": bool(params.get("closeStdin", False)),
+        }
+        return await self._write_process_stdin_entry(
+            entry,
+            missing_msg=f"Active live session not found: {sid}",
+            params=forwarded,
+        )
+
+    async def handle_interactive_live_sessions_resize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sid, entry, _ = self._find_live_session_entry(params)
+        return self._resize_process_pty_entry(
+            entry,
+            missing_msg=f"Active live session not found: {sid}",
+            raw_size=params.get("size"),
+        )
+
+    async def handle_interactive_live_sessions_terminate(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sid, entry, kind = self._find_live_session_entry(params)
+        self._terminate_exec_entry(entry)
+        if kind == "spawned":
+            if self._spawned_processes.get(sid) is entry:
+                self._spawned_processes.pop(sid, None)
+        else:
+            if self._exec_processes.get(sid) is entry:
+                self._exec_processes.pop(sid, None)
+        return {"sessionId": sid, "terminated": True}
