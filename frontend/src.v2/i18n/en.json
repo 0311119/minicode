@@ -3250,5 +3250,11 @@
   "继续变基": "Continue rebase",
   "跳过当前提交": "Skip commit",
   "变基目标分支或提交": "Rebase target branch or commit",
-  "目标分支（例如 origin/main）": "Target branch (e.g. origin/main)"
+  "目标分支（例如 origin/main）": "Target branch (e.g. origin/main)",
+  "上一处 Git 变更": "Previous Git change",
+  "下一处 Git 变更": "Next Git change",
+  "新增行": "Added lines",
+  "修改行": "Modified lines",
+  "已删除行": "Deleted lines",
+  "还原此更改": "Revert change"
 }

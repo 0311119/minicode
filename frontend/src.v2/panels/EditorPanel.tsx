@@ -1085,7 +1085,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
     return () => { cancelled = true; };
   }, [activeTab?.path, activeTab?.readOnly, activeTab?.loading, activeTab?.error, activeTab?.largeFile, workingDirectory, editorEpoch, fileTreeVersion]);
 
-  useGitGutterDecorations({
+  const gitGutter = useGitGutterDecorations({
     editorRef,
     path: activeTab?.path,
     content: activeTab?.content,
@@ -1102,6 +1102,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
       && !activeTab.error
       && !activeTab.largeFile,
     ),
+    onApplyContent: activeTab ? (nextText) => updateTabContent(activeTab.path, nextText) : undefined,
   });
 
   useGitBlameDecoration({
@@ -2362,6 +2363,9 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
           });
       }}
       readOnly={Boolean(activeTab?.readOnly)}
+      gitChangeCount={gitGutter.hunks.length}
+      onPrevGitChange={() => { gitGutter.navigateHunk("prev"); }}
+      onNextGitChange={() => { gitGutter.navigateHunk("next"); }}
       onInlineAiEdit={!canRenderMarkdown && activeTab && !activeTab.readOnly && isEditablePath(activeTab.path) ? openInlineAiEdit : undefined}
       onNextEditPrediction={!canRenderMarkdown && activeTab && !activeTab.readOnly && isEditablePath(activeTab.path) ? () => { void nextEdit.trigger(); } : undefined}
       onOpenTimeline={activeTab && !activeTab.loading && !activeTab.error && !activeTab.largeFile && isEditablePath(activeTab.path) ? () => setTimelineOpen(true) : undefined}
@@ -3043,6 +3047,50 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                   ))}
                   {nextEdit.prediction.replacement !== "" && nextEdit.prediction.replacement.split(/\r?\n/).map((ln, idx) => (
                     <div key={`add-${idx}`} className="mc-next-edit-diff-add">+ {ln}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {!activeTab.loading && !nextEdit.prediction && gitGutter.activeHunk && (
+              <div className="mc-next-edit-banner" role="region" aria-label={tr("与 Git HEAD 对比")}>
+                <div className="mc-next-edit-header">
+                  <span className="mc-next-edit-badge">
+                    L{gitGutter.activeHunk.startLine}–L{gitGutter.activeHunk.endLine}
+                  </span>
+                  <span className="mc-next-edit-reason">
+                    {gitGutter.activeHunk.kind === "add"
+                      ? tr("新增行")
+                      : gitGutter.activeHunk.kind === "delete"
+                        ? tr("已删除行")
+                        : tr("修改行")}
+                  </span>
+                  <div className="mc-next-edit-actions">
+                    {gitGutter.hunks.length > 1 && (
+                      <>
+                        <button type="button" className="mc-next-edit-btn-dismiss" onClick={() => { gitGutter.navigateHunk("prev"); }}>
+                          {tr("上一处")}
+                        </button>
+                        <button type="button" className="mc-next-edit-btn-dismiss" onClick={() => { gitGutter.navigateHunk("next"); }}>
+                          {tr("下一处")}
+                        </button>
+                      </>
+                    )}
+                    {!activeTab.readOnly && (
+                      <button type="button" className="mc-next-edit-btn-accept" onClick={() => { gitGutter.revertHunk(); }}>
+                        {tr("还原此更改")}
+                      </button>
+                    )}
+                    <button type="button" className="mc-next-edit-btn-dismiss" onClick={gitGutter.closeHunk}>
+                      {tr("关闭")}
+                    </button>
+                  </div>
+                </div>
+                <div className="mc-next-edit-diff">
+                  {gitGutter.activeHunk.originalLines.map((ln, idx) => (
+                    <div key={`git-del-${idx}`} className="mc-next-edit-diff-del">- {ln}</div>
+                  ))}
+                  {gitGutter.activeHunk.modifiedLines.map((ln, idx) => (
+                    <div key={`git-add-${idx}`} className="mc-next-edit-diff-add">+ {ln}</div>
                   ))}
                 </div>
               </div>

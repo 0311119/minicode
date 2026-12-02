@@ -5,7 +5,7 @@
  * margin bars (add/modify/delete) without touching glyphMarginClassName so
  * agent-edit review glyphs coexist cleanly.
  */
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { apiBase, authHeaders, fetchWithTimeout } from "../protocol/api";
 import { appendWorkspaceOwner, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import { normalizeWorkspacePath, workspacePathWithin } from "../lib/workspace-path";
@@ -17,6 +17,12 @@ export interface GitGutterLineChange {
   startLine: number;
   endLine: number;
   kind: GitGutterChangeKind;
+  originalLines: string[];
+  modifiedLines: string[];
+  originalStartLine: number;
+  originalEndLine: number;
+  /** Number of unchanged lines preceding a delete anchor (0 when deleted at top of file). */
+  insertAfterLine?: number;
 }
 
 const MAX_LINES_FOR_GUTTER_DIFF = 4000;
@@ -36,21 +42,22 @@ export function toWorkspaceRelativePath(path: string, workingDirectory: string):
 
 function pushOrMergeChange(
   out: GitGutterLineChange[],
-  startLine: number,
-  endLine: number,
-  kind: GitGutterChangeKind,
+  next: GitGutterLineChange,
 ): void {
   const prev = out[out.length - 1];
-  if (prev && prev.kind === kind && startLine <= prev.endLine + 1) {
-    prev.endLine = Math.max(prev.endLine, endLine);
+  if (prev && prev.kind === next.kind && next.kind !== "delete" && next.startLine <= prev.endLine + 1) {
+    prev.endLine = Math.max(prev.endLine, next.endLine);
+    prev.originalEndLine = Math.max(prev.originalEndLine, next.originalEndLine);
+    prev.originalLines.push(...next.originalLines);
+    prev.modifiedLines.push(...next.modifiedLines);
     return;
   }
-  out.push({ startLine, endLine, kind });
+  out.push(next);
 }
 
 /**
  * Compute line-level changes comparing Git HEAD baseline text against the
- * live editor buffer. Returns 1-based line ranges in currentText.
+ * live editor buffer. Returns 1-based line ranges in currentText with original/modified slices.
  */
 export function computeGitLineChanges(baseText: string, currentText: string): GitGutterLineChange[] {
   const normalizedBase = baseText.replace(/\r\n/g, "\n");
@@ -79,14 +86,39 @@ export function computeGitLineChanges(baseText: string, currentText: string): Gi
   if (aMid.length === 0 && bMid.length === 0) return [];
 
   if (aMid.length === 0) {
-    return [{ startLine: prefix + 1, endLine: prefix + bMid.length, kind: "add" }];
+    return [{
+      startLine: prefix + 1,
+      endLine: prefix + bMid.length,
+      kind: "add",
+      originalLines: [],
+      modifiedLines: [...bMid],
+      originalStartLine: prefix + 1,
+      originalEndLine: prefix,
+    }];
   }
   if (bMid.length === 0) {
     const anchor = Math.max(1, Math.min(prefix, Math.max(1, b.length)));
-    return [{ startLine: anchor, endLine: anchor, kind: "delete" }];
+    return [{
+      startLine: anchor,
+      endLine: anchor,
+      kind: "delete",
+      originalLines: [...aMid],
+      modifiedLines: [],
+      originalStartLine: prefix + 1,
+      originalEndLine: prefix + aMid.length,
+      insertAfterLine: prefix,
+    }];
   }
   if (aMid.length * bMid.length > MAX_LCS_CELLS) {
-    return [{ startLine: prefix + 1, endLine: prefix + bMid.length, kind: "modify" }];
+    return [{
+      startLine: prefix + 1,
+      endLine: prefix + bMid.length,
+      kind: "modify",
+      originalLines: [...aMid],
+      modifiedLines: [...bMid],
+      originalStartLine: prefix + 1,
+      originalEndLine: prefix + aMid.length,
+    }];
   }
 
   const m = aMid.length;
@@ -124,16 +156,82 @@ export function computeGitLineChanges(baseText: string, currentText: string): Gi
     }
     const deleted = i - delStart;
     const added = j - addStart;
+    const originalLines = aMid.slice(delStart, i);
+    const modifiedLines = bMid.slice(addStart, j);
+    const originalStartLine = prefix + delStart + 1;
+    const originalEndLine = prefix + i;
     if (deleted > 0 && added > 0) {
-      pushOrMergeChange(raw, prefix + addStart + 1, prefix + j, "modify");
+      pushOrMergeChange(raw, {
+        startLine: prefix + addStart + 1,
+        endLine: prefix + j,
+        kind: "modify",
+        originalLines,
+        modifiedLines,
+        originalStartLine,
+        originalEndLine,
+      });
     } else if (added > 0) {
-      pushOrMergeChange(raw, prefix + addStart + 1, prefix + j, "add");
+      pushOrMergeChange(raw, {
+        startLine: prefix + addStart + 1,
+        endLine: prefix + j,
+        kind: "add",
+        originalLines: [],
+        modifiedLines,
+        originalStartLine,
+        originalEndLine: originalStartLine - 1,
+      });
     } else if (deleted > 0) {
-      const anchor = Math.max(1, Math.min(prefix + addStart, Math.max(1, b.length)));
-      pushOrMergeChange(raw, anchor, anchor, "delete");
+      const insertAfterLine = prefix + addStart;
+      const anchor = Math.max(1, Math.min(insertAfterLine, Math.max(1, b.length)));
+      pushOrMergeChange(raw, {
+        startLine: anchor,
+        endLine: anchor,
+        kind: "delete",
+        originalLines,
+        modifiedLines: [],
+        originalStartLine,
+        originalEndLine,
+        insertAfterLine,
+      });
     }
   }
   return raw;
+}
+
+/**
+ * Revert a single Git hunk back to its HEAD baseline lines while preserving line ending style.
+ */
+export function revertGitGutterHunk(currentText: string, hunk: GitGutterLineChange): string {
+  const eol = currentText.includes("\r\n") ? "\r\n" : "\n";
+  const normalized = currentText.replace(/\r\n/g, "\n");
+  const lines = normalized === "" ? [] : normalized.split("\n");
+  if (hunk.kind === "delete") {
+    const pos = Math.max(0, Math.min(lines.length, hunk.insertAfterLine ?? hunk.startLine));
+    lines.splice(pos, 0, ...hunk.originalLines);
+    return lines.join(eol);
+  }
+  const startIdx = Math.max(0, hunk.startLine - 1);
+  const removeCount = Math.max(0, hunk.endLine - hunk.startLine + 1);
+  lines.splice(startIdx, removeCount, ...(hunk.kind === "modify" ? hunk.originalLines : []));
+  return lines.join(eol);
+}
+
+/**
+ * Find the next or previous Git hunk relative to currentLine, wrapping around the file.
+ */
+export function findNextGitGutterHunk(
+  hunks: readonly GitGutterLineChange[],
+  currentLine: number,
+  direction: "next" | "prev",
+): GitGutterLineChange | null {
+  if (hunks.length === 0) return null;
+  if (direction === "next") {
+    return hunks.find((item) => item.startLine > currentLine) ?? hunks[0];
+  }
+  for (let idx = hunks.length - 1; idx >= 0; idx--) {
+    if (hunks[idx].startLine < currentLine) return hunks[idx];
+  }
+  return hunks[hunks.length - 1];
 }
 
 const GUTTER_CLASS: Record<GitGutterChangeKind, string> = {
@@ -146,6 +244,17 @@ interface UseGitGutterDecorationsArgs {
   editorRef: {
     current: {
       createDecorationsCollection?: (decorations: unknown[]) => { set: (d: unknown[]) => void; clear: () => void };
+      onMouseDown?: (listener: (event: { target?: { type?: number; position?: { lineNumber?: number } | null } }) => void) => { dispose: () => void } | void;
+      getPosition?: () => { lineNumber: number; column: number } | null;
+      revealLineInCenter?: (lineNumber: number) => void;
+      setPosition?: (position: { lineNumber: number; column: number }) => void;
+      getModel?: () => {
+        getLineCount?: () => number;
+        getLineMaxColumn?: (lineNumber: number) => number;
+        getFullModelRange?: () => unknown;
+      } | null;
+      executeEdits?: (source: string, edits: Array<{ range: unknown; text: string }>) => boolean | void;
+      focus?: () => void;
     } | null;
   };
   path: string | undefined;
@@ -155,6 +264,7 @@ interface UseGitGutterDecorationsArgs {
   owner?: WorkspaceRequestOwner;
   editorEpoch: number;
   enabled: boolean;
+  onApplyContent?: (nextText: string) => void;
 }
 
 export async function fetchWorkspaceGitHeadFile(
@@ -190,15 +300,20 @@ export function useGitGutterDecorations({
   owner,
   editorEpoch,
   enabled,
+  onApplyContent,
 }: UseGitGutterDecorationsArgs) {
   const [headBaseline, setHeadBaseline] = useState<{ path: string; root: string; text: string } | null>(null);
+  const [hunks, setHunks] = useState<GitGutterLineChange[]>([]);
+  const [activeHunk, setActiveHunk] = useState<GitGutterLineChange | null>(null);
   const relativePath = path ? toWorkspaceRelativePath(path, workingDirectory) : null;
   const ownerKey = `${owner?.session_id ?? ""}\0${owner?.conversation_id ?? ""}\0${owner?.environment_id ?? ""}`;
 
   useEffect(() => {
+    setActiveHunk(null);
     const editor = editorRef.current;
     if (!enabled || readOnly || !path || !relativePath || !workingDirectory || typeof fetch !== "function" || !editor?.createDecorationsCollection) {
       setHeadBaseline(null);
+      setHunks([]);
       return;
     }
     const controller = new AbortController();
@@ -227,11 +342,20 @@ export function useGitGutterDecorations({
       || headBaseline.path !== path
       || headBaseline.root !== workingDirectory
     ) {
+      setHunks([]);
+      setActiveHunk(null);
       return;
     }
     let collection: { clear: () => void } | null = null;
+    let latestHunks: GitGutterLineChange[] = [];
     const timer = window.setTimeout(() => {
       const changes = computeGitLineChanges(headBaseline.text, content);
+      latestHunks = changes;
+      setHunks(changes);
+      setActiveHunk((current) => {
+        if (!current) return null;
+        return changes.find((item) => item.startLine === current.startLine && item.kind === current.kind) ?? null;
+      });
       if (changes.length === 0) return;
       const decorations = changes.map((item) => ({
         range: {
@@ -248,9 +372,82 @@ export function useGitGutterDecorations({
       }));
       collection = create(decorations);
     }, 250);
+
+    // Monaco MouseTargetType.GUTTER_LINE_DECORATIONS === 4
+    const mouseDisposable = editor.onMouseDown?.((event) => {
+      if (event.target?.type !== 4) return;
+      const lineNumber = event.target.position?.lineNumber;
+      if (!lineNumber) return;
+      const matched = latestHunks.find((item) => lineNumber >= item.startLine && lineNumber <= item.endLine);
+      if (!matched) return;
+      setActiveHunk(matched);
+    });
+
     return () => {
       window.clearTimeout(timer);
       collection?.clear();
+      if (mouseDisposable && typeof mouseDisposable.dispose === "function") {
+        mouseDisposable.dispose();
+      }
     };
   }, [editorRef, enabled, readOnly, path, content, workingDirectory, headBaseline, editorEpoch]);
+
+  const openHunkAtLine = useCallback((lineNumber: number) => {
+    const matched = hunks.find((item) => lineNumber >= item.startLine && lineNumber <= item.endLine) ?? null;
+    setActiveHunk(matched);
+    return matched;
+  }, [hunks]);
+
+  const navigateHunk = useCallback((direction: "next" | "prev") => {
+    const editor = editorRef.current;
+    const currentLine = activeHunk?.startLine ?? editor?.getPosition?.()?.lineNumber ?? 1;
+    const target = findNextGitGutterHunk(hunks, currentLine, direction);
+    if (!target) return null;
+    setActiveHunk(target);
+    editor?.revealLineInCenter?.(target.startLine);
+    editor?.setPosition?.({ lineNumber: target.startLine, column: 1 });
+    return target;
+  }, [activeHunk, editorRef, hunks]);
+
+  const closeHunk = useCallback(() => {
+    setActiveHunk(null);
+  }, []);
+
+  const revertHunk = useCallback((hunk: GitGutterLineChange | null = activeHunk) => {
+    if (!hunk || content === undefined) return false;
+    const nextText = revertGitGutterHunk(content, hunk);
+    const editor = editorRef.current;
+    const model = editor?.getModel?.();
+    const lineCount = model?.getLineCount?.() ?? 0;
+    const fullRange = model?.getFullModelRange?.() ?? (
+      lineCount > 0 && model?.getLineMaxColumn
+        ? {
+            startLineNumber: 1,
+            startColumn: 1,
+            endLineNumber: lineCount,
+            endColumn: model.getLineMaxColumn(lineCount),
+          }
+        : null
+    );
+    let appliedViaEditor = false;
+    if (fullRange && editor?.executeEdits) {
+      const outcome = editor.executeEdits("git-gutter-revert", [{ range: fullRange, text: nextText }]);
+      appliedViaEditor = outcome !== false;
+      if (appliedViaEditor) editor.focus?.();
+    }
+    if (!appliedViaEditor) {
+      onApplyContent?.(nextText);
+    }
+    setActiveHunk(null);
+    return true;
+  }, [activeHunk, content, editorRef, onApplyContent]);
+
+  return {
+    hunks,
+    activeHunk,
+    openHunkAtLine,
+    navigateHunk,
+    closeHunk,
+    revertHunk,
+  };
 }
