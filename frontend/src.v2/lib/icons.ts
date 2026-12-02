@@ -44,6 +44,7 @@ export {
   Scale,
   Settings2,
   Sprout,
+  Star,
   Stethoscope,
   Weight,
   Archive,

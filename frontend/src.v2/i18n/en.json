@@ -3185,5 +3185,16 @@
   "全宽页面": "Full width pages",
   "扩展聊天与内容区域宽度以铺满可用窗口": "Expand chat and content columns to fill the available window width",
   "智能标点": "Smart punctuation",
-  "在长文本阅读与写作时启用智能标点排版": "Use typographic quotes and punctuation while reading and writing"
+  "在长文本阅读与写作时启用智能标点排版": "Use typographic quotes and punctuation while reading and writing",
+  "添加书签": "Add bookmark",
+  "取消收藏": "Remove bookmark",
+  "地址建议": "Address suggestions",
+  "书签": "Bookmark",
+  "标签页": "Tab",
+  "历史": "History",
+  "书签栏": "Bookmarks bar",
+  "移除书签 {title}": "Remove bookmark {title}",
+  "切换书签栏显示模式": "Toggle bookmarks bar visibility",
+  "始终显示": "Always show",
+  "仅新标签页": "New tab only"
 }

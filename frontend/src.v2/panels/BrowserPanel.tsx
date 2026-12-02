@@ -22,6 +22,7 @@ import {
   Settings2,
   Smartphone,
   ShieldCheck,
+  Star,
   Trash2,
   TerminalSquare,
   X,
@@ -75,6 +76,19 @@ import { captureBrowserAnnotationAttachments } from "./browser-annotation-captur
 import { liveConversationWorkbenchState } from "../stores/ui-slice";
 import { formatShortcut, matchesShortcut } from "../lib/keyboard-shortcuts";
 import { browserOwnerId, browserWorkbenchLayout, currentBrowserOwnerId, readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
+import {
+  computeBrowserAutocompleteSuggestions,
+  isUrlBookmarked,
+  loadBookmarksBarMode,
+  loadBrowserBookmarks,
+  removeBrowserBookmark,
+  saveBookmarksBarMode,
+  saveBrowserBookmarks,
+  toggleBrowserBookmark,
+  type BookmarksBarMode,
+  type BrowserAutocompleteItem,
+  type BrowserBookmark,
+} from "./browserBookmarks";
 
 
 interface BrowserTab {
@@ -316,6 +330,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const { t, locale } = useI18n();
   const { preferences } = useDesktopPreferences();
   const [addressFocused, setAddressFocused] = useState(false);
+  const [addressEdited, setAddressEdited] = useState(false);
+  const [autocompleteIdx, setAutocompleteIdx] = useState(-1);
+  const [bookmarks, setBookmarks] = useState<BrowserBookmark[]>(() => loadBrowserBookmarks());
+  const [bookmarksBarMode, setBookmarksBarMode] = useState<BookmarksBarMode>(() => loadBookmarksBarMode());
   const serverConversationId = useAppStore((state) => state.conversationId) || "";
   const hasChangesContext = useAppStore((state) => Boolean(state.conversationId || state.workingDirectory));
   const conversationId = useAppStore(browserOwnerId);
@@ -439,6 +457,56 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     () => summarizeSuggestedSites(historyVisits, dismissedSites),
     [historyVisits, dismissedSites],
   );
+  const activeBookmarked = useMemo(
+    () => isUrlBookmarked(bookmarks, activeTab.url),
+    [bookmarks, activeTab.url],
+  );
+  const autocompleteItems = useMemo(
+    () => (addressFocused && addressEdited
+      ? computeBrowserAutocompleteSuggestions(activeTab.draftUrl, {
+          bookmarks,
+          historyVisits,
+          openTabs: tabs,
+          activeTabId: activeTab.id,
+        })
+      : []),
+    [addressFocused, addressEdited, activeTab.draftUrl, activeTab.id, bookmarks, historyVisits, tabs],
+  );
+  const selectAutocompleteItem = (item: BrowserAutocompleteItem) => {
+    setAddressFocused(false);
+    setAddressEdited(false);
+    setAutocompleteIdx(-1);
+    if (document.activeElement === addressRef.current) addressRef.current?.blur();
+    if (item.tabId) {
+      activeIdRef.current = item.tabId;
+      setActiveId(item.tabId);
+      return;
+    }
+    void navigate(activeTab.id, item.url);
+  };
+  const handleToggleBookmark = () => {
+    if (!activeTab.url) return;
+    setBookmarks((current) => {
+      const next = toggleBrowserBookmark(current, { url: activeTab.url, title: activeTab.title });
+      saveBrowserBookmarks(next);
+      return next;
+    });
+  };
+  const handleRemoveBookmark = (id: string) => {
+    setBookmarks((current) => {
+      const next = removeBrowserBookmark(current, id);
+      saveBrowserBookmarks(next);
+      return next;
+    });
+  };
+  const cycleBookmarksBarMode = () => {
+    setBookmarksBarMode((current) => {
+      const next: BookmarksBarMode = current === "always" ? "newtab" : current === "newtab" ? "hide" : "always";
+      saveBookmarksBarMode(next);
+      return next;
+    });
+  };
+  const showBookmarksBar = bookmarks.length > 0 && (bookmarksBarMode === "always" || (bookmarksBarMode === "newtab" && !activeTab.url));
   useEffect(() => {
     if (!isDesktop() || !browserVisible || activeTab?.url) return;
     if (typeof desktop()?.browser?.history !== "function") return;
@@ -1622,7 +1690,13 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           className="mc-browser-address"
           onSubmit={(event) => {
             event.preventDefault();
+            if (autocompleteIdx >= 0 && autocompleteItems[autocompleteIdx]) {
+              selectAutocompleteItem(autocompleteItems[autocompleteIdx]);
+              return;
+            }
             setAddressFocused(false);
+            setAddressEdited(false);
+            setAutocompleteIdx(-1);
             if (document.activeElement === addressRef.current) addressRef.current?.blur();
             void navigate(activeTab.id, activeTab.draftUrl);
           }}
@@ -1635,10 +1709,12 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
             value={!addressFocused && preferences && !preferences.showFullUrl && activeTab.url && activeTab.draftUrl === activeTab.url ? formatUnfocusedBrowserAddress(activeTab.url) : activeTab.draftUrl}
             onChange={(event) => {
               const value = event.target.value;
+              setAddressEdited(true);
+              setAutocompleteIdx(-1);
               setTabs((current) => current.map((tab) => tab.id === activeTab.id ? { ...tab, draftUrl: value, pendingNavigationUrl: undefined } : tab));
             }}
-            onFocus={(event) => { setAddressFocused(true); event.currentTarget.value = activeTab.draftUrl; event.currentTarget.select(); }}
-            onBlur={() => setAddressFocused(false)}
+            onFocus={(event) => { setAddressFocused(true); setAddressEdited(false); setAutocompleteIdx(-1); event.currentTarget.value = activeTab.draftUrl; event.currentTarget.select(); }}
+            onBlur={() => { setAddressFocused(false); setAddressEdited(false); setAutocompleteIdx(-1); }}
             placeholder={t("搜索或输入网址")}
             aria-label={t("搜索或输入网址")}
             onKeyDown={(event) => {
@@ -1648,15 +1724,62 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
                 else if (event.key === "Escape") event.stopPropagation();
                 return;
               }
+              if (event.key === "ArrowDown" && autocompleteItems.length > 0) {
+                event.preventDefault();
+                setAutocompleteIdx((idx) => (idx + 1) % autocompleteItems.length);
+                return;
+              }
+              if (event.key === "ArrowUp" && autocompleteItems.length > 0) {
+                event.preventDefault();
+                setAutocompleteIdx((idx) => (idx <= 0 ? autocompleteItems.length - 1 : idx - 1));
+                return;
+              }
               if (event.key === "Escape") {
                 event.preventDefault();
                 event.stopPropagation();
+                setAddressEdited(false);
+                setAutocompleteIdx(-1);
                 cancelAddressEditing(activeTab.id);
               }
             }}
             spellCheck={false}
           />
+          {activeTab.url && (
+            <button
+              type="button"
+              className="mc-browser-bookmark-toggle"
+              aria-label={activeBookmarked ? t("取消收藏") : t("添加书签")}
+              title={activeBookmarked ? t("取消收藏") : t("添加书签")}
+              aria-pressed={activeBookmarked}
+              onClick={handleToggleBookmark}
+            >
+              <Star size={15} />
+            </button>
+          )}
           {activeTab.url && <button type="button" aria-label={t("在外部浏览器中打开")} onClick={() => void openExternal(activeTab.url)}><ExternalLink size={15} /></button>}
+          {autocompleteItems.length > 0 && (
+            <div className="mc-browser-autocomplete" role="listbox" aria-label={t("地址建议")}>
+              {autocompleteItems.map((item, idx) => (
+                <button
+                  key={`${item.kind}:${item.url}:${item.tabId ?? ""}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === autocompleteIdx}
+                  className="mc-browser-autocomplete-item"
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    selectAutocompleteItem(item);
+                  }}
+                >
+                  <span className="mc-browser-autocomplete-kind">
+                    {item.kind === "bookmark" ? t("书签") : item.kind === "tab" ? t("标签页") : t("历史")}
+                  </span>
+                  <span className="mc-browser-autocomplete-title">{item.title}</span>
+                  <span className="mc-browser-autocomplete-url">{item.url}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </form>
         <button
           type="button"
@@ -1675,6 +1798,43 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           setMoreMenuPosition(moreMenuPosition ? null : { x: bounds.right - 190, y: bounds.bottom + 4 });
         }}><MoreHorizontal size={16} /></button>
       </div>
+
+      {showBookmarksBar && (
+        <div className="mc-browser-bookmarks-bar" role="toolbar" aria-label={t("书签栏")}>
+          <div className="mc-browser-bookmarks-list">
+            {bookmarks.map((bm) => (
+              <div key={bm.id} className="mc-browser-bookmark-chip">
+                <button
+                  type="button"
+                  className="mc-browser-bookmark-link"
+                  title={bm.url}
+                  onClick={() => void navigate(activeTab.id, bm.url)}
+                >
+                  <Star size={12} aria-hidden="true" />
+                  <span>{bm.title}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mc-browser-bookmark-remove"
+                  aria-label={t("移除书签 {title}", { title: bm.title })}
+                  onClick={() => handleRemoveBookmark(bm.id)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="mc-browser-bookmarks-mode"
+            title={t("切换书签栏显示模式")}
+            aria-label={t("切换书签栏显示模式")}
+            onClick={cycleBookmarksBarMode}
+          >
+            {bookmarksBarMode === "always" ? t("始终显示") : t("仅新标签页")}
+          </button>
+        </div>
+      )}
 
       {moreMenuPosition && <BrowserPageActions position={moreMenuPosition} anchor={moreMenuButtonRef.current ?? undefined} onClose={() => setMoreMenuPosition(null)} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url}
         viewportEnabled={Boolean(viewport)} onViewportChange={enabled => setViewport(enabled ? { ...DEFAULT_DEVICE_VIEWPORT } : null)} />}

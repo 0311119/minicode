@@ -163,6 +163,7 @@
 }
 
 .mc-browser-address {
+  position: relative;
   display: flex;
   min-width: 0;
   height: 32px;
@@ -175,6 +176,155 @@
   background: var(--surface-panel);
   color: var(--text-muted);
   transition: background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.mc-browser-bookmark-toggle[aria-pressed="true"] {
+  color: var(--accent-primary);
+}
+
+.mc-browser-autocomplete {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--surface-base);
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.14));
+}
+
+.mc-browser-autocomplete-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-xs);
+  text-align: left;
+  cursor: pointer;
+}
+
+.mc-browser-autocomplete-item:hover,
+.mc-browser-autocomplete-item[aria-selected="true"] {
+  background: var(--surface-hover);
+}
+
+.mc-browser-autocomplete-kind {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  font-size: var(--text-2xs, 11px);
+}
+
+.mc-browser-autocomplete-title {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: var(--fw-medium);
+}
+
+.mc-browser-autocomplete-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+
+.mc-browser-bookmarks-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--workbench-tool);
+  font-size: var(--text-xs);
+}
+
+.mc-browser-bookmarks-list {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.mc-browser-bookmarks-list::-webkit-scrollbar {
+  display: none;
+}
+
+.mc-browser-bookmark-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 170px;
+  border-radius: 6px;
+  background: var(--surface-soft);
+}
+
+.mc-browser-bookmark-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 3px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.mc-browser-bookmark-link span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mc-browser-bookmark-remove,
+.mc-browser-bookmarks-mode {
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: var(--text-xs);
+  cursor: pointer;
+}
+
+.mc-browser-bookmark-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 4px 3px 0;
+}
+
+.mc-browser-bookmarks-mode {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+}
+
+.mc-browser-bookmark-link:hover,
+.mc-browser-bookmark-remove:hover,
+.mc-browser-bookmarks-mode:hover {
+  color: var(--text-primary);
+  background: var(--surface-hover);
 }
 
 .mc-browser-address:focus-within {
