@@ -7,17 +7,22 @@ import binascii
 from collections.abc import Mapping
 import copy
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 import errno
 import hashlib
 import inspect
 import json
 import os
 from pathlib import Path
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows fallback
+    resource = None  # type: ignore[assignment]
 import shlex
 import shutil
 import stat
 import struct
+import sys
 import threading
 import time
 
@@ -1325,13 +1330,16 @@ class AppServerService:
         self._exec_processes: dict[str, dict[str, Any]] = {}
         self._spawned_processes: dict[str, dict[str, Any]] = {}
         self._spawned_tasks: set[asyncio.Task[Any]] = set()
+        self._started_monotonic = time.monotonic()
 
     def bind(self, session: JsonRpcSession) -> None:
         """Register all JSON-RPC 2.0 request and notification handlers onto a session."""
         handlers = {
             "initialize": self.handle_initialize,
+            "server/diagnostics": self.handle_server_diagnostics,
             "model/list": self.handle_model_list,
             "experimentalFeature/list": self.handle_experimental_feature_list,
+            "experimentalFeature/enablement/set": self.handle_experimental_feature_enablement_set,
             "permissionProfile/list": self.handle_permission_profile_list,
             "hooks/list": self.handle_hooks_list,
             "config/read": self.handle_config_read,
@@ -1342,12 +1350,22 @@ class AppServerService:
             "thread/resume": self.handle_thread_resume,
             "thread/fork": self.handle_thread_fork,
             "thread/rollback": self.handle_thread_rollback,
+            "thread/revert": self.handle_thread_revert,
             "thread/list": self.handle_thread_list,
             "thread/read": self.handle_thread_read,
             "thread/turns/list": self.handle_thread_turns_list,
             "thread/items/list": self.handle_thread_items_list,
             "thread/searchOccurrences": self.handle_thread_search_occurrences,
             "thread/backgroundTerminals/clean": self.handle_thread_background_terminals_clean,
+            "thread/backgroundTerminals/list": self.handle_thread_background_terminals_list,
+            "thread/backgroundTerminals/terminate": self.handle_thread_background_terminals_terminate,
+            "thread/goal/get": self.handle_thread_goal_get,
+            "thread/goal/set": self.handle_thread_goal_set,
+            "thread/goal/clear": self.handle_thread_goal_clear,
+            "thread/memory/read": self.handle_thread_memory_read,
+            "thread/memoryMode/set": self.handle_thread_memory_mode_set,
+            "memory/status": self.handle_memory_status,
+            "memory/reset": self.handle_memory_reset,
             "thread/name/set": self.handle_thread_name_set,
             "thread/metadata/update": self.handle_thread_metadata_update,
             "thread/settings/update": self.handle_thread_settings_update,
@@ -1520,6 +1538,49 @@ class AppServerService:
             for name, feature in sorted(payload.items())
         ]
         return {"data": features, "nextCursor": None}
+
+    async def handle_experimental_feature_enablement_set(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        raw_enablement = params.get("enablement")
+        if not isinstance(raw_enablement, dict):
+            raise JsonRpcError(INVALID_PARAMS, "enablement must be an object mapping feature names to booleans")
+        if not raw_enablement:
+            return {"enablement": {}}
+        updates: dict[str, bool] = {}
+        for key, value in raw_enablement.items():
+            if not isinstance(key, str) or not key.strip():
+                raise JsonRpcError(INVALID_PARAMS, "Feature names must be non-empty strings")
+            if not isinstance(value, bool):
+                raise JsonRpcError(INVALID_PARAMS, f"Feature enablement for '{key}' must be a boolean")
+            updates[key.strip()] = value
+
+        from backend import config as backend_config
+        from backend.feature_flags import normalize_feature_name
+        from backend.hooks.runtime import run_config_change_hook
+        from backend.services.feature_flag_settings_service import (
+            FeatureFlagSettingsError,
+            update_feature_flag_settings,
+        )
+
+        try:
+            result = await update_feature_flag_settings(
+                updates,
+                settings_file=backend_config.SETTINGS_FILE,
+                config_change_hook=run_config_change_hook,
+            )
+        except FeatureFlagSettingsError as exc:
+            code = INVALID_PARAMS if exc.status_code == 400 else INVALID_REQUEST
+            raise JsonRpcError(code, str(exc), data={"statusCode": exc.status_code}) from exc
+
+        effective = result.get("effective", {})
+        applied = {
+            name: bool(effective.get(normalize_feature_name(name), {}).get("enabled", value))
+            for name, value in updates.items()
+        }
+        return {"enablement": applied}
 
     async def handle_permission_profile_list(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         profiles = [
@@ -1863,6 +1924,41 @@ class AppServerService:
         await session.notify("thread/started", {"thread": thread})
         return response
 
+    async def _truncate_thread_at_cut(
+        self,
+        tid: str,
+        *,
+        record: Any,
+        slices: list[dict[str, Any]],
+        slice_messages: list[list[Any]],
+        cut_idx: int,
+    ) -> Any:
+        kept_transcript = [msg for group in slice_messages[:cut_idx] for msg in group]
+        dropped_transcript = [msg for group in slice_messages[cut_idx:] for msg in group]
+        effective_cwd = Path(record.execution_cwd or record.workspace_root or self.default_workspace)
+        snapshot_override, clear_compaction = await to_thread_cancel_safe(
+            _truncate_context_snapshot_for_fork,
+            record,
+            kept_transcript=kept_transcript,
+            dropped_transcript=dropped_transcript,
+            kept_turns=slices[:cut_idx],
+            cwd=effective_cwd,
+        )
+
+        updated = copy.deepcopy(record)
+        updated.transcript = kept_transcript
+        if snapshot_override is not None:
+            updated.context_snapshot = snapshot_override
+        updated.last_published_turn = str(slices[cut_idx - 1].get("id") or "") if cut_idx > 0 else ""
+        if clear_compaction:
+            updated.compaction_state = "clean"
+            updated.compaction_summary = ""
+            if isinstance(updated.context_snapshot, dict):
+                updated.context_snapshot.pop("compaction_summary", None)
+                updated.context_snapshot.pop("compaction_state", None)
+
+        return await to_thread_cancel_safe(self.repository.save_conversation, updated)
+
     async def handle_thread_rollback(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
         if not tid:
@@ -1891,38 +1987,81 @@ class AppServerService:
         if any(turn.get("status") == "inProgress" for turn in slices[len(slices) - raw_num :]):
             raise JsonRpcError(INVALID_REQUEST, "Cannot rollback an in-progress turn")
 
-        cut_idx = len(slices) - raw_num
-        kept_transcript = [msg for group in slice_messages[:cut_idx] for msg in group]
-        dropped_transcript = [msg for group in slice_messages[cut_idx:] for msg in group]
-        effective_cwd = Path(record.execution_cwd or record.workspace_root or self.default_workspace)
-        snapshot_override, clear_compaction = await to_thread_cancel_safe(
-            _truncate_context_snapshot_for_fork,
-            record,
-            kept_transcript=kept_transcript,
-            dropped_transcript=dropped_transcript,
-            kept_turns=slices[:cut_idx],
-            cwd=effective_cwd,
+        saved = await self._truncate_thread_at_cut(
+            tid,
+            record=record,
+            slices=slices,
+            slice_messages=slice_messages,
+            cut_idx=len(slices) - raw_num,
         )
-
-        updated = copy.deepcopy(record)
-        updated.transcript = kept_transcript
-        if snapshot_override is not None:
-            updated.context_snapshot = snapshot_override
-        updated.last_published_turn = str(slices[cut_idx - 1].get("id") or "") if cut_idx > 0 else ""
-        if clear_compaction:
-            updated.compaction_state = "clean"
-            updated.compaction_summary = ""
-            if isinstance(updated.context_snapshot, dict):
-                updated.context_snapshot.pop("compaction_summary", None)
-                updated.context_snapshot.pop("compaction_state", None)
-
-        saved = await to_thread_cancel_safe(self.repository.save_conversation, updated)
         return {
             "thread": _serialize_thread(
                 saved,
                 include_turns=True,
                 active_turn_ids=(),
             )
+        }
+
+    async def handle_thread_revert(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        before_turn_id = str(params.get("beforeTurnId") or "").strip()
+        if not before_turn_id:
+            raise JsonRpcError(INVALID_PARAMS, "beforeTurnId is required")
+
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        if self._active_turn_ids_for(tid):
+            raise JsonRpcError(INVALID_REQUEST, f"Cannot revert thread while a turn is active: {tid}")
+
+        slices, slice_messages = _build_turn_slices(record.transcript, active_turn_ids=())
+        cut_idx = next((i for i, turn in enumerate(slices) if turn.get("id") == before_turn_id), None)
+        if cut_idx is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Turn not found in thread: {before_turn_id}")
+        if any(turn.get("status") == "inProgress" for turn in slices[cut_idx:]):
+            raise JsonRpcError(INVALID_REQUEST, "Cannot revert an in-progress turn")
+
+        saved = await self._truncate_thread_at_cut(
+            tid,
+            record=record,
+            slices=slices,
+            slice_messages=slice_messages,
+            cut_idx=cut_idx,
+        )
+        turns, entries = _transcript_to_turns_with_entries(saved.transcript, active_turn_ids=())
+        turns_backwards_cursor = (
+            _encode_pagination_cursor({
+                "v": 1,
+                "kind": "turns",
+                "threadId": tid,
+                "turnId": turns[-1]["id"],
+                "includeAnchor": True,
+            })
+            if turns
+            else None
+        )
+        items_backwards_cursor = (
+            _encode_pagination_cursor({
+                "v": 1,
+                "kind": "items",
+                "threadId": tid,
+                "turnIdFilter": None,
+                "turnId": entries[-1]["turnId"],
+                "itemId": entries[-1]["item"]["id"],
+                "includeAnchor": True,
+            })
+            if entries
+            else None
+        )
+        await session.notify("thread/reverted", {"threadId": tid})
+        thread_payload = _serialize_thread(saved, include_turns=False, active_turn_ids=())
+        thread_payload["turns"] = []
+        return {
+            "thread": thread_payload,
+            "turnsBackwardsCursor": turns_backwards_cursor,
+            "itemsBackwardsCursor": items_backwards_cursor,
         }
 
     async def handle_thread_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -2135,6 +2274,290 @@ class AppServerService:
             "threadId": tid,
             "cleanedCount": len(cleaned),
             "cleanedCommandIds": cleaned,
+        }
+
+    async def handle_thread_background_terminals_list(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        raw_limit = params.get("limit")
+        if raw_limit is None:
+            limit = 50
+        elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise JsonRpcError(INVALID_PARAMS, "limit must be a positive integer")
+        else:
+            limit = min(raw_limit, 200)
+
+        raw_cursor = params.get("cursor")
+        offset = 0
+        if raw_cursor is not None:
+            if not isinstance(raw_cursor, str) or not raw_cursor.strip().isdigit():
+                raise JsonRpcError(INVALID_PARAMS, "cursor must be a non-negative integer string")
+            offset = int(raw_cursor.strip())
+
+        running = (
+            self._background_manager.list_commands(include_completed=False, conversation_id=tid)
+            if self._background_manager is not None
+            else []
+        )
+        entries = [
+            {
+                "itemId": str(item.get("item_id") or item.get("command_id") or ""),
+                "processId": str(item.get("command_id") or ""),
+                "command": str(item.get("command") or ""),
+                "cwd": str(item.get("cwd") or record.workspace_root or self.default_workspace),
+                "osPid": item.get("pid") if isinstance(item.get("pid"), int) else None,
+                "cpuPercent": None,
+                "rssKb": None,
+            }
+            for item in running
+            if str(item.get("command_id") or "").strip()
+        ]
+        if offset > len(entries):
+            raise JsonRpcError(INVALID_PARAMS, f"cursor {offset} exceeds background terminal count {len(entries)}")
+        page = entries[offset : offset + limit]
+        next_cursor = str(offset + limit) if offset + limit < len(entries) else None
+        return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_thread_background_terminals_terminate(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        process_id = str(params.get("processId") or "").strip()
+        if not tid or not process_id:
+            raise JsonRpcError(INVALID_PARAMS, "threadId and processId are required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        if self._background_manager is not None:
+            await self._background_manager.cancel(process_id, conversation_id=tid)
+        return {}
+
+    @staticmethod
+    def _goal_epoch_seconds(value: Any, *, fallback: int) -> int:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        if isinstance(value, str) and value.strip():
+            try:
+                parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return int(parsed.timestamp())
+            except ValueError:
+                return fallback
+        return fallback
+
+    @classmethod
+    def _serialize_thread_goal(cls, goal: Mapping[str, Any] | None, *, thread_id: str) -> dict[str, Any] | None:
+        if not goal:
+            return None
+        objective = str(goal.get("text") or goal.get("objective") or "").strip()
+        if not objective and not goal.get("id"):
+            return None
+        now_sec = int(time.time())
+        budget = goal.get("token_budget")
+        return {
+            "threadId": thread_id,
+            "objective": objective,
+            "status": str(goal.get("status") or "active"),
+            "tokenBudget": int(budget) if isinstance(budget, int) and not isinstance(budget, bool) else None,
+            "tokensUsed": int(goal.get("tokens_used") or 0),
+            "timeUsedSeconds": int(goal.get("time_used_seconds") or 0),
+            "createdAt": cls._goal_epoch_seconds(goal.get("created_at"), fallback=now_sec),
+            "updatedAt": cls._goal_epoch_seconds(goal.get("updated_at"), fallback=now_sec),
+        }
+
+    async def handle_thread_goal_get(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        return {"goal": self._serialize_thread_goal(getattr(record, "goal", None), thread_id=tid)}
+
+    async def handle_thread_goal_set(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        from backend.conversations.models import utc_now_iso
+        from backend.services.goal_runtime import new_goal
+
+        current = dict(getattr(record, "goal", None) or {})
+        raw_objective = params.get("objective")
+        raw_status = params.get("status")
+        has_budget = "tokenBudget" in params
+        raw_budget = params.get("tokenBudget")
+
+        if raw_objective is not None and (not isinstance(raw_objective, str) or not raw_objective.strip()):
+            raise JsonRpcError(INVALID_PARAMS, "objective must be a non-empty string")
+        valid_statuses = {"active", "paused", "blocked", "usage_limited", "budget_limited", "complete"}
+        if raw_status is not None:
+            if not isinstance(raw_status, str) or raw_status.strip().lower() not in valid_statuses:
+                raise JsonRpcError(INVALID_PARAMS, f"Invalid goal status: {raw_status}")
+            normalized_status = raw_status.strip().lower()
+        else:
+            normalized_status = None
+        if has_budget and raw_budget is not None and (
+            isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or raw_budget <= 0
+        ):
+            raise JsonRpcError(INVALID_PARAMS, "tokenBudget must be a positive integer or null")
+
+        if not current:
+            objective = raw_objective.strip() if isinstance(raw_objective, str) else ""
+            if not objective:
+                raise JsonRpcError(INVALID_PARAMS, "objective is required when setting a new goal")
+            next_goal = new_goal(objective, token_budget=raw_budget if has_budget else None, source="app_server")
+            if normalized_status is not None:
+                next_goal["status"] = normalized_status
+        else:
+            next_goal = dict(current)
+            if isinstance(raw_objective, str):
+                next_goal["text"] = raw_objective.strip()
+            if normalized_status is not None:
+                next_goal["status"] = normalized_status
+            if has_budget:
+                next_goal["token_budget"] = raw_budget
+            next_goal["updated_at"] = utc_now_iso()
+
+        await to_thread_cancel_safe(self.repository.update_goal, tid, next_goal)
+        serialized = self._serialize_thread_goal(next_goal, thread_id=tid)
+        await session.notify("thread/goal/updated", {"threadId": tid, "goal": serialized})
+        return {"goal": serialized}
+
+    async def handle_thread_goal_clear(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        await to_thread_cancel_safe(self.repository.update_goal, tid, {})
+        await session.notify("thread/goal/cleared", {"threadId": tid})
+        return {}
+
+    async def handle_thread_memory_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        from backend.memory.file_memory import FileMemory
+
+        workspace = Path(record.workspace_root or self.default_workspace)
+        cfg = await to_thread_cancel_safe(load_config, cwd=workspace, resolve_credentials=False)
+        if not cfg.feature_flags.enabled("memories") or not cfg.memories.use_memories:
+            return {"summary": None}
+        if str(getattr(record, "memory_mode", "enabled")).strip().lower() == "disabled":
+            return {"summary": None}
+
+        summary = await to_thread_cancel_safe(
+            lambda: FileMemory.for_workspace(workspace, version=cfg.memories.version, initialize=False).read_summary()
+        )
+        return {"summary": summary if summary and summary.strip() else None}
+
+    async def handle_thread_memory_mode_set(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        raw_mode = params.get("mode")
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in {"enabled", "disabled"}:
+            raise JsonRpcError(INVALID_PARAMS, "mode must be 'enabled' or 'disabled'")
+        updated = await to_thread_cancel_safe(self.repository.update_memory_mode, tid, raw_mode.strip().lower())
+        if updated is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        return {}
+
+    async def handle_memory_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        minimum = params.get("minConsolidatedThreads", 20)
+        if minimum is None:
+            minimum = 20
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or not 1 <= minimum <= 4096:
+            raise JsonRpcError(INVALID_PARAMS, "minConsolidatedThreads must be between 1 and 4096")
+
+        from backend.memory.file_memory import FileMemory
+        from backend.memory.job_store import MEMORY_DB_NAME, MemoryJobStore
+        from backend.memory.prompts import valid_v2_summary
+        from backend.memory.settings import MemoryVersion
+
+        def _read_status() -> dict[str, Any]:
+            memory = FileMemory.for_workspace(self.default_workspace, version=MemoryVersion.V2, initialize=False)
+            count = MemoryJobStore(
+                memory.memory_dir / MEMORY_DB_NAME,
+                reset_lock=memory.reset_lock,
+                version=MemoryVersion.V2,
+            ).max_consolidated_thread_count()
+            summary = memory.read_summary()
+            has_v1 = FileMemory.workspace_memory_dir(self.default_workspace).exists()
+            return {
+                "v2ConsolidatedThreads": count,
+                "v2Ready": not has_v1 or (count >= minimum and summary is not None and valid_v2_summary(summary)),
+            }
+
+        return await to_thread_cancel_safe(_read_status)
+
+    async def handle_memory_reset(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        if self._active_turns:
+            raise JsonRpcError(INVALID_REQUEST, "Cannot reset memory while turns are active")
+
+        from backend.memory.file_memory import FileMemory
+        from backend.memory.generation import begin_memory_reset, end_memory_reset
+        from backend.memory.manager import MemoryManager
+        from backend.memory.settings import MemoryVersion
+
+        pending = await begin_memory_reset(timeout=5.0)
+        if pending is None:
+            raise JsonRpcError(INVALID_REQUEST, "Memory maintenance is already stopping or resetting")
+        if pending:
+            raise JsonRpcError(INVALID_REQUEST, "Memory maintenance did not stop within the safety window")
+        try:
+            def _do_reset() -> None:
+                manager = MemoryManager(
+                    FileMemory.for_workspace(self.default_workspace, version=MemoryVersion.V2, initialize=False)
+                )
+                manager.reset()
+                self.repository.reset_memory_state()
+
+            await to_thread_cancel_safe(_do_reset)
+        finally:
+            end_memory_reset()
+        return {}
+
+    async def handle_server_diagnostics(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        resident_bytes: int | None = None
+        if resource is not None:
+            rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            resident_bytes = rss * 1024 if sys.platform.startswith("linux") else rss
+        return {
+            "process": {
+                "id": os.getpid(),
+                "residentMemoryBytes": resident_bytes,
+                "physicalFootprintBytes": resident_bytes,
+            },
+            "gauges": [
+                {"name": "active_turns", "value": len(self._active_turns)},
+                {"name": "loaded_threads", "value": len(self._loaded_threads)},
+                {"name": "fs_watches", "value": len(self._fs_watches)},
+                {"name": "fuzzy_sessions", "value": len(self._fuzzy_sessions)},
+                {"name": "exec_processes", "value": len(self._exec_processes)},
+                {"name": "spawned_processes", "value": len(self._spawned_processes)},
+            ],
         }
 
     async def handle_thread_items_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
