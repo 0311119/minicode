@@ -3075,7 +3075,7 @@ export const EditorPanel = ({ chrome = "full" }: { chrome?: "full" | "minimal" }
                         </button>
                       </>
                     )}
-                    {!activeTab.readOnly && (
+                    {!activeTab.readOnly && gitGutter.activeHunk.revertable !== false && (
                       <button type="button" className="mc-next-edit-btn-accept" onClick={() => { gitGutter.revertHunk(); }}>
                         {tr("还原此更改")}
                       </button>

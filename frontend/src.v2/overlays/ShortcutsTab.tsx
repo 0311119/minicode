@@ -52,10 +52,24 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     unassigned: copy.unassigned, primary: mac ? "⌘+Click" : "Ctrl+Click", alt: mac ? "⌥+Click" : "Alt+Click",
     primaryShift: mac ? "⇧⌘+Click" : "Ctrl+Shift+Click",
   };
-  const savePreference = async (patch: { primaryNumberShortcutTarget?: PrimaryNumberShortcutTarget; externalBrowserLinkShortcut?: ExternalBrowserLinkShortcut }) => {
+  const savePreference = async (
+    kind: "number" | "external",
+    patch: { primaryNumberShortcutTarget?: PrimaryNumberShortcutTarget; externalBrowserLinkShortcut?: ExternalBrowserLinkShortcut },
+  ) => {
+    if (kind === "number") setNumberPrefError(null);
+    else setExternalPrefError(null);
     setSavingPreferences(true);
-    try { await update(patch); }
-    finally { setSavingPreferences(false); }
+    try {
+      await update(patch, { silent: false, rethrow: true });
+    } catch (error) {
+      const message = error instanceof Error && error.message.trim()
+        ? error.message.trim()
+        : tr("保存快捷键设置失败，请重试。");
+      if (kind === "number") setNumberPrefError(message);
+      else setExternalPrefError(message);
+    } finally {
+      setSavingPreferences(false);
+    }
   };
   const [query, setQuery] = useState("");
   const [byKeystrokes, setByKeystrokes] = useState(false);
@@ -63,6 +77,8 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   const [captureConflict, setCaptureConflict] = useState<string | null>(null);
   const [rowError, setRowError] = useState<{ action: ShortcutActionId; message: string } | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
+  const [numberPrefError, setNumberPrefError] = useState<string | null>(null);
+  const [externalPrefError, setExternalPrefError] = useState<string | null>(null);
   const [pendingLabel, setPendingLabel] = useState("");
   const pendingChord = useRef<string | null>(null);
   const captureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -86,7 +102,13 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   };
   useEffect(() => { if (searchTarget) { setQuery(searchTarget); setByKeystrokes(false); } }, [searchTarget]);
   useEffect(() => {
-    if (!active) { cancelCapture(); setRowError(null); setResetError(null); }
+    if (!active) {
+      cancelCapture();
+      setRowError(null);
+      setResetError(null);
+      setNumberPrefError(null);
+      setExternalPrefError(null);
+    }
   }, [active]);
   useEffect(() => () => {
     if (captureTimer.current !== null) clearTimeout(captureTimer.current);
@@ -228,10 +250,11 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   const resetAction = <button type="button" className="settings-action-button settings-shortcut-reset" disabled={!active || savingPreferences}
     onClick={() => void reset()}>{tr("全部恢复默认")}</button>;
   const externalPreference = showExternalPreference && <div className="settings-shortcut-row settings-shortcut-external-row">
-    <span className="settings-shortcut-copy"><span className="settings-shortcut-action">{copy.external}</span><span className="settings-shortcut-description">{copy.externalDescription}</span></span>
+    <span className="settings-shortcut-copy"><span className="settings-shortcut-action">{copy.external}</span><span className="settings-shortcut-description">{copy.externalDescription}</span>
+      {externalPrefError && <span className="settings-shortcut-row-error" role="alert">{externalPrefError}</span>}</span>
     <div className="settings-shortcut-bindings settings-shortcut-external-control"><SelectMenu ariaLabel={copy.external} className="settings-select settings-select-regular settings-shortcut-external-select" align="end" menuWidth={240}
       disabled={!active || !preferences || savingPreferences} value={preferences?.externalBrowserLinkShortcut ?? "primary"}
-      onValueChange={value => void savePreference({ externalBrowserLinkShortcut: value as ExternalBrowserLinkShortcut })}>
+      onValueChange={value => void savePreference("external", { externalBrowserLinkShortcut: value as ExternalBrowserLinkShortcut })}>
       {(["unassigned", "primary", "alt", "primaryShift"] as const).map(value => <option key={value} value={value}>{externalLabels[value]}</option>)}
     </SelectMenu></div>
   </div>;
@@ -271,9 +294,10 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
       {resetError && <div className="settings-shortcut-row-error" role="alert" style={{ marginBottom: 12 }}>{resetError}</div>}
       {showNumberPreference && <div className="settings-card settings-shortcut-preference"><div className="settings-row">
         <div className="settings-row-copy"><div className="settings-row-title">{copy.number}</div><div className="settings-row-description">{copy.numberDescription}</div>
-          {hasNumberShortcutConflicts(bindings, preferences!.primaryNumberShortcutTarget, appMode === "code", customized) && <div className="settings-row-description">{copy.conflicts}</div>}</div>
+          {hasNumberShortcutConflicts(bindings, preferences!.primaryNumberShortcutTarget, appMode === "code", customized) && <div className="settings-row-description">{copy.conflicts}</div>}
+          {numberPrefError && <div className="settings-shortcut-row-error" role="alert">{numberPrefError}</div>}</div>
         <SelectMenu ariaLabel={copy.number} className="settings-select settings-select-regular" align="end" menuWidth={240} disabled={!active || !preferences || savingPreferences}
-          value={preferences!.primaryNumberShortcutTarget} onValueChange={value => void savePreference({ primaryNumberShortcutTarget: value as PrimaryNumberShortcutTarget })}>
+          value={preferences!.primaryNumberShortcutTarget} onValueChange={value => void savePreference("number", { primaryNumberShortcutTarget: value as PrimaryNumberShortcutTarget })}>
           <option value="tabs">{copy.tabs}</option><option value="sidebar">{copy.chats}</option>
         </SelectMenu>
       </div></div>}

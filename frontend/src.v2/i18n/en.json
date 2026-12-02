@@ -3256,5 +3256,6 @@
   "新增行": "Added lines",
   "修改行": "Modified lines",
   "已删除行": "Deleted lines",
-  "还原此更改": "Revert change"
+  "还原此更改": "Revert change",
+  "保存快捷键设置失败，请重试。": "Failed to save shortcut preference. Please try again."
 }

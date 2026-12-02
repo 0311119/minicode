@@ -23,10 +23,103 @@ export interface GitGutterLineChange {
   originalEndLine: number;
   /** Number of unchanged lines preceding a delete anchor (0 when deleted at top of file). */
   insertAfterLine?: number;
+  /** False when diff complexity exceeded Myers cap and fell back to a coarse range. */
+  revertable?: boolean;
 }
 
 const MAX_LINES_FOR_GUTTER_DIFF = 4000;
-const MAX_LCS_CELLS = 250_000;
+const MAX_MYERS_D = 1500;
+
+interface MyersEditOp {
+  kind: "equal" | "delete" | "insert";
+  count: number;
+}
+
+function computeMyersEditOps(a: string[], b: string[]): MyersEditOp[] | null {
+  const m = a.length;
+  const n = b.length;
+  const maxD = Math.min(m + n, MAX_MYERS_D);
+  const vSize = 2 * maxD + 1;
+  const offset = maxD;
+  const v = new Int32Array(vSize).fill(-1);
+  v[offset + 1] = 0;
+  const trace: Array<{ startK: number; values: Int32Array }> = [];
+
+  let foundD = -1;
+  for (let d = 0; d <= maxD; d++) {
+    trace.push({
+      startK: -d,
+      values: v.slice(offset - d, offset + d + 1),
+    });
+    for (let k = -d; k <= d; k += 2) {
+      let x: number;
+      if (k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1])) {
+        x = v[offset + k + 1];
+      } else {
+        x = v[offset + k - 1] + 1;
+      }
+      let y = x - k;
+      while (x < m && y < n && a[x] === b[y]) {
+        x++;
+        y++;
+      }
+      v[offset + k] = x;
+      if (x >= m && y >= n) {
+        foundD = d;
+        break;
+      }
+    }
+    if (foundD >= 0) break;
+  }
+
+  if (foundD < 0) return null;
+
+  const steps: Array<"equal" | "delete" | "insert"> = [];
+  let x = m;
+  let y = n;
+  for (let d = foundD; d > 0; d--) {
+    const prev = trace[d];
+    const getV = (k: number): number => prev.values[k - prev.startK] ?? -1;
+    const k = x - y;
+    let prevK: number;
+    if (k === -d || (k !== d && getV(k - 1) < getV(k + 1))) {
+      prevK = k + 1;
+    } else {
+      prevK = k - 1;
+    }
+    const prevX = getV(prevK);
+    const prevY = prevX - prevK;
+    while (x > prevX && y > prevY) {
+      steps.push("equal");
+      x--;
+      y--;
+    }
+    if (x === prevX) {
+      steps.push("insert");
+      y--;
+    } else {
+      steps.push("delete");
+      x--;
+    }
+  }
+  while (x > 0 && y > 0) {
+    steps.push("equal");
+    x--;
+    y--;
+  }
+
+  const ops: MyersEditOp[] = [];
+  for (let idx = steps.length - 1; idx >= 0; idx--) {
+    const kind = steps[idx];
+    const last = ops[ops.length - 1];
+    if (last && last.kind === kind) {
+      last.count++;
+    } else {
+      ops.push({ kind, count: 1 });
+    }
+  }
+  return ops;
+}
 
 export function toWorkspaceRelativePath(path: string, workingDirectory: string): string | null {
   if (!path || !workingDirectory || registeredSettingsEditorOwner(path, workingDirectory)) return null;
@@ -109,7 +202,8 @@ export function computeGitLineChanges(baseText: string, currentText: string): Gi
       insertAfterLine: prefix,
     }];
   }
-  if (aMid.length * bMid.length > MAX_LCS_CELLS) {
+  const ops = computeMyersEditOps(aMid, bMid);
+  if (ops === null) {
     return [{
       startLine: prefix + 1,
       endLine: prefix + bMid.length,
@@ -118,41 +212,28 @@ export function computeGitLineChanges(baseText: string, currentText: string): Gi
       modifiedLines: [...bMid],
       originalStartLine: prefix + 1,
       originalEndLine: prefix + aMid.length,
+      revertable: false,
     }];
-  }
-
-  const m = aMid.length;
-  const n = bMid.length;
-  const dp = new Int32Array((m + 1) * (n + 1));
-  const stride = n + 1;
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      if (aMid[i] === bMid[j]) {
-        dp[i * stride + j] = dp[(i + 1) * stride + (j + 1)] + 1;
-      } else {
-        const down = dp[(i + 1) * stride + j];
-        const right = dp[i * stride + (j + 1)];
-        dp[i * stride + j] = down >= right ? down : right;
-      }
-    }
   }
 
   const raw: GitGutterLineChange[] = [];
   let i = 0;
   let j = 0;
-  while (i < m || j < n) {
-    if (i < m && j < n && aMid[i] === bMid[j]) {
-      i++;
-      j++;
+  let opIdx = 0;
+  while (opIdx < ops.length) {
+    const op = ops[opIdx];
+    if (op.kind === "equal") {
+      i += op.count;
+      j += op.count;
+      opIdx++;
       continue;
     }
     const delStart = i;
     const addStart = j;
-    while (i < m || j < n) {
-      if (i < m && j < n && aMid[i] === bMid[j]) break;
-      const takeDelete = j >= n || (i < m && dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]);
-      if (takeDelete) i++;
-      else j++;
+    while (opIdx < ops.length && ops[opIdx].kind !== "equal") {
+      if (ops[opIdx].kind === "delete") i += ops[opIdx].count;
+      else j += ops[opIdx].count;
+      opIdx++;
     }
     const deleted = i - delStart;
     const added = j - addStart;
@@ -414,7 +495,7 @@ export function useGitGutterDecorations({
   }, []);
 
   const revertHunk = useCallback((hunk: GitGutterLineChange | null = activeHunk) => {
-    if (!hunk || content === undefined) return false;
+    if (!hunk || hunk.revertable === false || content === undefined) return false;
     const nextText = revertGitGutterHunk(content, hunk);
     const editor = editorRef.current;
     const model = editor?.getModel?.();
