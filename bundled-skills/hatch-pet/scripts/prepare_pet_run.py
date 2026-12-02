@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import re
 import shutil
 from datetime import datetime, timezone
@@ -80,7 +79,7 @@ STATE_REQUIREMENTS = {
     "jumping": [
         "Show the jump through pose and vertical body position only: anticipation, lift, airborne peak, descent, settle.",
         "Do not draw ground shadows, contact shadows, drop shadows, oval shadows, landing marks, dust, smears, bounce pads, or motion marks under the pet.",
-        "Keep the background outside the pet perfectly flat chroma key with no darker key-colored patches.",
+        "Keep the background outside the pet fully transparent, with alpha 0 and no opaque patches.",
     ],
     "failed": [
         "Show failure through slumped pose, drooping ears/limbs, closed or sad eyes, and lower body position.",
@@ -125,7 +124,7 @@ NON_DERIVABLE_STATES = {
 PET_SAFE_STYLE = (
     "Pet-safe sprite: compact full-body mascot, readable in a 192x208 cell, "
     "clear silhouette, simple face, stable palette/materials, and crisp edges "
-    "for chroma-key extraction."
+    "for alpha-preserving sprite extraction."
 )
 
 STYLE_PRESETS = {
@@ -168,14 +167,11 @@ STYLE_PRESETS = {
     ),
 }
 
-CHROMA_KEY_CANDIDATES = [
-    ("magenta", "#FF00FF"),
-    ("cyan", "#00FFFF"),
-    ("yellow", "#FFFF00"),
-    ("blue", "#0000FF"),
-    ("orange", "#FF7F00"),
-    ("green", "#00FF00"),
-]
+NATIVE_ALPHA_BACKGROUND = "a transparent background with real alpha transparency"
+NATIVE_ALPHA_BOUNDARY = (
+    "Keep every pixel outside the pet at alpha 0; preserve all foreground colors "
+    "and genuine translucent sprite edges without a painted backdrop. "
+)
 
 DEFAULT_PET_NAME = "Sprout"
 CANONICAL_BASE_PATH = "references/canonical-base.png"
@@ -397,76 +393,6 @@ def create_layout_guides(run_dir: Path) -> list[dict[str, object]]:
     return [*standard_guides, *look_guides, cardinal_guide]
 
 
-def parse_hex_color(value: str) -> tuple[int, int, int]:
-    if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
-        raise SystemExit(f"invalid chroma key color: {value}; expected #RRGGBB")
-    return tuple(int(value[index : index + 2], 16) for index in (1, 3, 5))
-
-
-def rgb_to_hex(rgb: tuple[int, int, int]) -> str:
-    return f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
-
-
-def color_distance(left: tuple[int, int, int], right: tuple[int, int, int]) -> float:
-    return math.sqrt(sum((left[index] - right[index]) ** 2 for index in range(3)))
-
-
-def sampled_reference_pixels(paths: list[Path]) -> list[tuple[int, int, int]]:
-    pixels: list[tuple[int, int, int]] = []
-    for path in paths:
-        with Image.open(path) as opened:
-            image = opened.convert("RGBA")
-            image.thumbnail((128, 128), Image.Resampling.LANCZOS)
-            data = image.tobytes()
-            for index in range(0, len(data), 4):
-                red, green, blue, alpha = data[index : index + 4]
-                if alpha <= 16:
-                    continue
-                pixels.append((red, green, blue))
-
-    non_background = [
-        pixel for pixel in pixels if not (pixel[0] > 244 and pixel[1] > 244 and pixel[2] > 244)
-    ]
-    return non_background or pixels
-
-
-def choose_chroma_key(reference_paths: list[Path], requested: str) -> dict[str, object]:
-    if requested.lower() != "auto":
-        rgb = parse_hex_color(requested)
-        return {
-            "hex": rgb_to_hex(rgb),
-            "rgb": list(rgb),
-            "name": "user-selected",
-            "selection": "manual",
-        }
-
-    pixels = sampled_reference_pixels(reference_paths)
-    if not pixels:
-        rgb = parse_hex_color("#FF00FF")
-        return {
-            "hex": "#FF00FF",
-            "rgb": list(rgb),
-            "name": "magenta",
-            "selection": "fallback",
-        }
-
-    scored: list[tuple[float, int, str, tuple[int, int, int]]] = []
-    for preference_index, (name, hex_color) in enumerate(CHROMA_KEY_CANDIDATES):
-        rgb = parse_hex_color(hex_color)
-        distances = sorted(color_distance(rgb, pixel) for pixel in pixels)
-        percentile_index = max(0, min(len(distances) - 1, int(len(distances) * 0.01)))
-        scored.append((distances[percentile_index], -preference_index, name, rgb))
-
-    score, _preference, name, rgb = max(scored)
-    return {
-        "hex": rgb_to_hex(rgb),
-        "rgb": list(rgb),
-        "name": name,
-        "selection": "auto",
-        "score": round(score, 2),
-    }
-
-
 def write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text.rstrip() + "\n", encoding="utf-8")
@@ -514,28 +440,24 @@ def base_pet_prompt(args: argparse.Namespace) -> str:
     style_contract = resolved_style_contract(args.style_preset, args.style_notes)
     brand_line = brand_inspiration_line(args)
     brand_block = f"\nBrand inspiration: {brand_line}\n" if brand_line else "\n"
-    chroma_key = args.chroma_key["hex"]
-    chroma_name = args.chroma_key["name"]
     return f"""Create one clean full-body reference sprite for Codex pet {args.display_name}.
 
 Pet identity: {pet_notes}.
 Style: {style_contract}
 {brand_block}
-Place a single centered pose on a perfectly flat pure {chroma_name} {chroma_key} chroma-key background. Keep the full pet visible, compact, readable at 192x208, and easy to animate. Preserve approved reference identity cues. No scenery, text, borders, checkerboard transparency, shadows, glows, detached effects, or extra props. Keep {chroma_key} and close colors out of the pet, props, highlights, and effects."""
+Place a single centered pose on {NATIVE_ALPHA_BACKGROUND}. Keep the full pet visible, compact, readable at 192x208, and easy to animate. Preserve approved reference identity cues. No scenery, text, borders, checkerboard transparency, shadows, glows, detached effects, or extra props. {NATIVE_ALPHA_BOUNDARY}"""
 
 
 def row_prompt(args: argparse.Namespace, state: str, row: int, frames: int, purpose: str) -> str:
     pet_notes = args.pet_notes or "the same pet from the approved base reference"
     style_contract = resolved_style_contract(args.style_preset, args.style_notes)
-    chroma_key = args.chroma_key["hex"]
-    chroma_name = args.chroma_key["name"]
     state_prompt = STATE_PROMPTS[state]
     state_requirements = "\n".join(f"- {line}" for line in STATE_REQUIREMENTS[state])
     return f"""Create one horizontal animation strip for Codex pet `{args.pet_id}`, state `{state}`.
 
 Use the attached canonical base for identity. Use the attached layout guide only for slot count, spacing, centering, and padding; do not draw the guide.
 
-Output exactly {frames} full-body frames in one left-to-right row on flat pure {chroma_name} {chroma_key}. Treat the row as {frames} invisible equal-width slots: one centered complete pose per slot, evenly spaced, with no overlap, clipping, empty slots, labels, or borders.
+Output exactly {frames} full-body frames in one left-to-right row on {NATIVE_ALPHA_BACKGROUND}. Treat the row as {frames} invisible equal-width slots: one centered complete pose per slot, evenly spaced, with no overlap, clipping, empty slots, labels, or borders.
 
 Identity: same pet in every frame: {pet_notes}. Preserve silhouette, face, proportions, markings, palette, material, style, and props.
 Style: {style_contract}
@@ -546,18 +468,16 @@ State action: {state_prompt}
 State requirements:
 {state_requirements}
 
-Clean extraction: crisp opaque edges, safe padding, no scenery, text, guide marks, checkerboard, shadows, glows, motion blur, speed lines, dust, detached effects, stray pixels, or chroma-key colors inside the pet."""
+Clean extraction: clean alpha-preserving edges, safe padding, no scenery, text, guide marks, checkerboard, shadows, glows, motion blur, speed lines, dust, detached effects, stray pixels, or painted background pixels. {NATIVE_ALPHA_BOUNDARY}"""
 
 
 def retry_row_prompt(
     args: argparse.Namespace, state: str, row: int, frames: int, purpose: str
 ) -> str:
     pet_notes = args.pet_notes or "the canonical base pet"
-    chroma_key = args.chroma_key["hex"]
-    chroma_name = args.chroma_key["name"]
     state_prompt = STATE_PROMPTS[state]
     state_requirements = "\n".join(f"- {line}" for line in STATE_REQUIREMENTS[state])
-    return f"""Create Codex pet row `{state}` for `{args.pet_id}`: exactly {frames} full-body frames in one horizontal strip on flat pure {chroma_name} {chroma_key}.
+    return f"""Create Codex pet row `{state}` for `{args.pet_id}`: exactly {frames} full-body frames in one horizontal strip on {NATIVE_ALPHA_BACKGROUND}.
 
 Use the attached canonical base for identity and the layout guide only for spacing. Same pet in every frame: {pet_notes}. Preserve silhouette, face, palette, material, proportions, markings, and props.
 
@@ -568,7 +488,7 @@ Action: {state_prompt}
 State requirements:
 {state_requirements}
 
-One centered complete pose per invisible slot. No text, boxes, guide marks, scenery, shadows, glows, motion blur, speed lines, dust, detached effects, stray pixels, or {chroma_key} colors in the pet."""
+One centered complete pose per invisible slot. No text, boxes, guide marks, scenery, shadows, glows, motion blur, speed lines, dust, detached effects, stray pixels, or painted background pixels. {NATIVE_ALPHA_BOUNDARY}"""
 
 
 def look_row_boundary_contract(row: int) -> str:
@@ -589,7 +509,7 @@ def look_row_boundary_contract(row: int) -> str:
 
 
 def look_row_layout_contract() -> str:
-    return """HARD LAYOUT AND CONTINUITY CONTRACT — DETERMINISTIC REGISTRATION: draw exactly eight separated pose groups in left-to-right direction order. Keep enough chroma-only space between neighboring poses that each complete pose can be detected without cutting through foreground. Approximate the guide's equal spacing, but do not distort a pose merely to hit an exact source-canvas coordinate; deterministic assembly will crop the eight ordered groups, then apply one shared scale and baseline.
+    return """HARD LAYOUT AND CONTINUITY CONTRACT — DETERMINISTIC REGISTRATION: draw exactly eight separated pose groups in left-to-right direction order. Keep enough fully transparent space between neighboring poses that each complete pose can be detected without cutting through foreground. Approximate the guide's equal spacing, but do not distort a pose merely to hit an exact source-canvas coordinate; deterministic assembly will crop the eight ordered groups, then apply one shared scale and baseline.
 
 Use the same body height, head size, baseline, and planted-body position across the generated family. Never overlap neighboring poses, merge two poses into one connected group, crop foreground at the outer canvas edge, or resize one pose independently.
 
@@ -659,8 +579,6 @@ def look_row_prompt(
     directions: list[str],
 ) -> str:
     direction_list = ", ".join(directions)
-    chroma_key = args.chroma_key["hex"]
-    chroma_name = args.chroma_key["name"]
     reference_instruction = (
         "The approved cardinal strip is authoritative for the up, screen-right, down, "
         "and screen-left pose families. Interpolate the intermediate directions as "
@@ -684,13 +602,13 @@ Output exactly 8 complete full-body frames in this exact left-to-right order: {d
 
 {look_row_layout_contract()}
 
-Place one centered pose in each invisible equal-width slot on flat pure {chroma_name} {chroma_key}. Change only the natural parts needed to express gaze: eyes, eyelids, head, face, neck, upper body, appendages, and constrained prop follow-through. Keep identity, silhouette, materials, palette, markings, and props consistent.
+Place one centered pose in each invisible equal-width slot on {NATIVE_ALPHA_BACKGROUND}. Change only the natural parts needed to express gaze: eyes, eyelids, head, face, neck, upper body, appendages, and constrained prop follow-through. Keep identity, silhouette, materials, palette, markings, and props consistent.
 
 {look_row_boundary_contract(row)}
 
 {look_row_pre_return_check(row)}
 
-Do not rotate, skew, or tilt the whole sprite to fake gaze. Do not add replacement/googly eyes, labels, degree text, arrows, clocks, grids, shadows, glows, scenery, detached effects, or chroma-key colors inside the pet."""
+Do not rotate, skew, or tilt the whole sprite to fake gaze. Do not add replacement/googly eyes, labels, degree text, arrows, clocks, grids, shadows, glows, scenery, detached effects, or painted background pixels. {NATIVE_ALPHA_BOUNDARY}"""
 
 
 def retry_look_row_prompt(
@@ -699,8 +617,6 @@ def retry_look_row_prompt(
     directions: list[str],
 ) -> str:
     direction_list = ", ".join(directions)
-    chroma_key = args.chroma_key["hex"]
-    chroma_name = args.chroma_key["name"]
     return f"""Create Codex v2 pet look row {row} for `{args.pet_id}` as exactly 8 full-body frames in this order: {direction_list}.
 
 Use the canonical base, standard contact sheet, layout guide, approved four-cardinal strip, and `qa/look-mechanics.md`. Draw the complete eight-pose row as one coherent animation family, interpolating even 22.5-degree steps between the cardinal pose families. Keep the same pet identity, face construction, materials, palette, markings, and props. Each direction must read correctly at pet size and join continuously at the 000 and 180 boundaries.
@@ -713,12 +629,10 @@ Use the canonical base, standard contact sheet, layout guide, approved four-card
 
 {look_row_pre_return_check(row)}
 
-Use a flat pure {chroma_name} {chroma_key} background. One complete unclipped pose per invisible slot. No whole-sprite rotation, replacement eyes, labels, guide marks, shadows, glows, scenery, detached effects, or {chroma_key} colors in the pet."""
+Use {NATIVE_ALPHA_BACKGROUND}. One complete unclipped pose per invisible slot. No whole-sprite rotation, replacement eyes, labels, guide marks, shadows, glows, scenery, detached effects, or painted background pixels. {NATIVE_ALPHA_BOUNDARY}"""
 
 
 def look_cardinal_prompt(args: argparse.Namespace) -> str:
-    chroma_key = args.chroma_key["hex"]
-    chroma_name = args.chroma_key["name"]
     return f"""Create one horizontal four-cardinal anchor strip for Codex pet `{args.pet_id}`.
 
 Use the attached canonical base, completed standard contact sheet, and layout guide for exact identity, style, scale, baseline, face construction, materials, palette, markings, props, and spacing. Read `qa/look-mechanics.md` and use the pet's natural gaze mechanism.
@@ -727,9 +641,9 @@ Output exactly four centered complete full-body poses in this exact left-to-righ
 
 For `000`, keep the face broadly frontal and point the eyes and natural head mechanism toward the TOP edge. For `090`, put the nose tip, pupils, face surface, or natural aiming feature on the screen-right side of the head center. For `180`, keep the face broadly frontal and point toward the BOTTOM edge. For `270`, apply the inverse screen-left landmark rule. Every cardinal must be unmistakable without labels.
 
-Place one pose in each invisible equal-width slot on a flat pure {chroma_name} {chroma_key} background with generous padding. Keep scale, feet/base, lower body, and registration consistent across all four slots.
+Place one pose in each invisible equal-width slot on {NATIVE_ALPHA_BACKGROUND} with generous padding. Keep scale, feet/base, lower body, and registration consistent across all four slots.
 
-Do not rotate, skew, or tilt the whole sprite to fake gaze. Do not add replacement eyes, labels, degree text, arrows, boxes, guide marks, shadows, scenery, detached effects, or chroma-key colors inside the pet."""
+Do not rotate, skew, or tilt the whole sprite to fake gaze. Do not add replacement eyes, labels, degree text, arrows, boxes, guide marks, shadows, scenery, detached effects, or painted background pixels. {NATIVE_ALPHA_BOUNDARY}"""
 
 
 def look_cardinal_repair_prompt(
@@ -737,8 +651,6 @@ def look_cardinal_repair_prompt(
     label: str,
     expected_direction: str,
 ) -> str:
-    chroma_key = args.chroma_key["hex"]
-    chroma_name = args.chroma_key["name"]
     screen_rule = {
         "000": "Keep the face broadly frontal and point the eyes and natural head mechanism toward the TOP edge.",
         "090": "Put the nose tip, pupils, face surface, or natural aiming feature on the screen-right side of the head center.",
@@ -749,9 +661,9 @@ def look_cardinal_repair_prompt(
 
 Use the canonical base, completed standard contact sheet, approved cardinal-strip cells, and `qa/look-mechanics.md` for identity, scale, registration, and pet-specific gaze mechanics. {screen_rule} Screen coordinates are viewer-relative.
 
-Output one centered complete full-body pose on a flat pure {chroma_name} {chroma_key} background with generous padding. Keep the feet/base and lower body registered to the approved anchors. The requested cardinal must be unmistakable at final 192x208 display size.
+Output one centered complete full-body pose on {NATIVE_ALPHA_BACKGROUND} with generous padding. Keep the feet/base and lower body registered to the approved anchors. The requested cardinal must be unmistakable at final 192x208 display size.
 
-Do not rotate, skew, or tilt the whole sprite to fake gaze. Do not add replacement eyes, labels, arrows, guide marks, shadows, scenery, detached effects, or chroma-key colors inside the pet."""
+Do not rotate, skew, or tilt the whole sprite to fake gaze. Do not add replacement eyes, labels, arrows, guide marks, shadows, scenery, detached effects, or painted background pixels. {NATIVE_ALPHA_BOUNDARY}"""
 
 
 def make_jobs(
@@ -773,6 +685,7 @@ def make_jobs(
             "output_path": "decoded/base.png",
             "depends_on": [],
             "generation_skill": "generate_image",
+            "tool_args": {"transparent_background": True},
             "requires_grounded_generation": bool(reference_inputs),
             "allow_prompt_only_generation": not reference_inputs,
         }
@@ -823,6 +736,7 @@ def make_jobs(
                 "output_path": f"decoded/{state}.png",
                 "depends_on": depends_on,
                 "generation_skill": "generate_image",
+                "tool_args": {"transparent_background": True},
                 "requires_grounded_generation": True,
                 "allow_prompt_only_generation": False,
                 "identity_reference_paths": identity_reference_paths,
@@ -838,6 +752,7 @@ def make_jobs(
             "kind": "look-cardinal-strip",
             "status": "pending",
             "prompt_file": "prompts/look-cardinals.md",
+            "repair_tool_args": {"transparent_background": True},
             "repair_prompt_files": {
                 label: f"prompts/look-anchor-repairs/{label}.md"
                 for label, _direction in LOOK_CARDINALS
@@ -864,6 +779,7 @@ def make_jobs(
             "approved_strip_path": "decoded/look-anchors-approved.png",
             "depends_on": standard_job_ids,
             "generation_skill": "generate_image",
+            "tool_args": {"transparent_background": True},
             "requires_grounded_generation": True,
             "allow_prompt_only_generation": False,
             "identity_reference_paths": identity_reference_paths,
@@ -919,6 +835,7 @@ def make_jobs(
                 "output_path": f"decoded/{state}.png",
                 "depends_on": depends_on,
                 "generation_skill": "generate_image",
+                "tool_args": {"transparent_background": True},
                 "requires_grounded_generation": True,
                 "allow_prompt_only_generation": False,
                 "identity_reference_paths": identity_reference_paths,
@@ -986,11 +903,6 @@ def main() -> None:
         help="Pet-safe style preset to use across the base and all animation rows.",
     )
     parser.add_argument("--style-notes", default="")
-    parser.add_argument(
-        "--chroma-key",
-        default="auto",
-        help="Chroma key as #RRGGBB, or auto to choose a safe key from reference colors.",
-    )
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
 
@@ -1019,6 +931,25 @@ def main() -> None:
         if args.output_dir
         else default_output_dir(args.pet_id).resolve()
     )
+    existing_request_path = run_dir / "pet_request.json"
+    try:
+        existing_request = (
+            json.loads(existing_request_path.read_text(encoding="utf-8"))
+            if existing_request_path.is_file()
+            else None
+        )
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"cannot read saved pet request: {error}") from error
+    if existing_request is not None and not isinstance(existing_request, dict):
+        raise SystemExit("saved pet request must be a JSON object")
+    if existing_request is not None and (
+        existing_request.get("chroma_key") is not None
+        or existing_request.get("background_mode") not in {None, "native_alpha"}
+    ):
+        raise SystemExit(
+            f"{run_dir} contains a legacy keyed pet run; create a fresh run "
+            "instead of reusing its generated images"
+        )
     if run_dir.exists() and any(run_dir.iterdir()) and not args.force:
         raise SystemExit(f"{run_dir} already exists and is not empty; pass --force to reuse it")
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1040,7 +971,6 @@ def main() -> None:
         directory.mkdir(parents=True, exist_ok=True)
 
     copied_refs: list[dict[str, object]] = []
-    copied_ref_paths: list[Path] = []
     for index, source in enumerate(raw_reference_paths, start=1):
         if not source.is_file():
             raise SystemExit(f"reference not found: {source}")
@@ -1051,7 +981,6 @@ def main() -> None:
         meta["source_path"] = str(source)
         meta["copied_path"] = str(copied)
         copied_refs.append(meta)
-        copied_ref_paths.append(copied)
 
     brand_discovery_path = ""
     if raw_brand_discovery_path is not None:
@@ -1061,7 +990,6 @@ def main() -> None:
         shutil.copy2(raw_brand_discovery_path, copied_discovery)
         brand_discovery_path = rel(copied_discovery, run_dir)
 
-    args.chroma_key = choose_chroma_key(copied_ref_paths, args.chroma_key)
     layout_guides = create_layout_guides(run_dir)
 
     request = {
@@ -1089,7 +1017,7 @@ def main() -> None:
             {**guide, "path": rel(Path(str(guide["path"])), run_dir)} for guide in layout_guides
         ],
         "references": copied_refs,
-        "chroma_key": args.chroma_key,
+        "background_mode": "native_alpha",
         "pet_notes": args.pet_notes,
         "style_preset": args.style_preset,
         "style_notes": args.style_notes,
@@ -1136,6 +1064,7 @@ def main() -> None:
         "created_at": datetime.now(timezone.utc).isoformat(),
         "run_dir": str(run_dir),
         "primary_generation_skill": "generate_image",
+        "background_mode": "native_alpha",
         "jobs": make_jobs(run_dir, copied_refs),
     }
     (run_dir / "imagegen-jobs.json").write_text(json.dumps(jobs, indent=2) + "\n", encoding="utf-8")

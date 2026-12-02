@@ -7,6 +7,7 @@ language servers keep their separate permission-bound manager.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import os
@@ -19,7 +20,7 @@ from typing import Any, Callable, Coroutine
 
 from backend.config import PROJECT_ROOT
 from backend.runtime_env import sanitized_subprocess_env
-from backend.lsp.client import LSPClient, LSPTransportClosed
+from backend.lsp.client import LSPClient, LSPTransportClosed, _uri_to_path
 from backend.subprocesses import communicate, spawn_exec, terminate_process_tree
 
 
@@ -676,7 +677,60 @@ class EditorLanguageServers:
                      "lsp_version": client._opened_files[document["path"]][0], "model_version": document["model_version"]}
                     for document in documents if document["path"] in client._opened_files
                 ]
+            if method == "rename" and executor is None:
+                target_file_hashes = self._closed_target_file_hashes(
+                    client, root, documents, result
+                )
+                if target_file_hashes:
+                    response["target_file_hashes"] = target_file_hashes
             return response
+
+    def _closed_target_file_hashes(
+        self,
+        client: Any,
+        root: Path,
+        documents: list[dict[str, Any]],
+        result: Any,
+    ) -> dict[str, str]:
+        if not isinstance(result, dict):
+            return {}
+        uris: list[str] = []
+        document_changes = result.get("documentChanges")
+        if isinstance(document_changes, list):
+            for entry in document_changes:
+                if isinstance(entry, dict):
+                    uri = (entry.get("textDocument") or {}).get("uri")
+                    if isinstance(uri, str) and uri:
+                        uris.append(uri)
+        else:
+            changes = result.get("changes")
+            if isinstance(changes, dict):
+                uris.extend(uri for uri in changes if isinstance(uri, str) and uri)
+        if not uris:
+            return {}
+
+        opened_keys = {self._path_key(document["path"]) for document in documents}
+        opened_keys.update(self._path_key(path) for path in getattr(client, "_opened_files", {}))
+        resolved_root = root.resolve()
+        hashes: dict[str, str] = {}
+        runner = getattr(client, "_sandbox_runner", None)
+        for uri in dict.fromkeys(uris):
+            try:
+                raw_path = _uri_to_path(uri)
+                if runner is not None and hasattr(runner, "unmap_path_from_sandbox"):
+                    raw_path = runner.unmap_path_from_sandbox(raw_path)
+                target = Path(raw_path).resolve()
+                target.relative_to(resolved_root)
+            except (OSError, ValueError):
+                continue
+            if self._path_key(str(target)) in opened_keys or not target.is_file():
+                continue
+            try:
+                content = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            hashes[uri] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        return hashes
 
     async def _stop_context(self, key):
         client = self.clients.get(key)

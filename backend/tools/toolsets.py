@@ -524,10 +524,59 @@ class ToolsetPolicy:
             and spec.exposure not in {"direct_model_only", "deferred_model_only", "hidden"}
             and (spec.namespace not in self.excluded_tool_namespaces or self.strict_third_party and spec.third_party))
 
+    def _apply_catalog_tool_override(
+        self,
+        name: str,
+        schema,
+        override: Mapping[str, Any],
+        *,
+        allow_parameter_override: bool = True,
+        require_message_parameter: bool = False,
+    ):
+        if override.get("description") is not None:
+            schema = replace(schema, description=override["description"])
+        if override.get("parameters") is not None:
+            from backend.tools.mcp_tools import _catalog_parameter_schema
+
+            if not allow_parameter_override:
+                logging.getLogger(__name__).warning(
+                    "Channel tool parameters cannot be overridden for %s; using bundled parameters",
+                    name,
+                )
+            else:
+                try:
+                    raw_parameters = override["parameters"]
+                    parameters = (
+                        json.loads(raw_parameters)
+                        if isinstance(raw_parameters, str)
+                        else raw_parameters
+                    )
+                    if not isinstance(parameters, dict) or parameters.get("type") != "object":
+                        raise ValueError("schema must declare an object type")
+                    parameters = _catalog_parameter_schema(parameters)
+                    if require_message_parameter and "message" not in parameters.get("properties", {}):
+                        raise ValueError("schema omits an encrypted parameter")
+                except (ValueError, TypeError) as error:
+                    # multi_agent_tool.rs keeps the bundled declaration and reports
+                    # malformed model-owned schemas at this catalog boundary.
+                    logging.getLogger(__name__).warning(
+                        "Invalid catalog tool parameters for %s; using bundled parameters: %s",
+                        name,
+                        error,
+                    )
+                else:
+                    schema = replace(schema, parameters=parameters)
+        return schema
+
     def project_tool_schema(self, name: str, schema):
         """Project captured V2 presentation without mutating the shared executor."""
         options = self.coordination_options
         if options is None or name not in SOURCE_V2_COORDINATION_TOOLS | SOURCE_MESSAGE_BOARD_TOOLS:
+            if name in {"new_context", "get_context_remaining"}:
+                context_messages = ((self.model_messages or {}).get("tools") or {}).get("context_management") or {}
+                override = context_messages.get(name) or {}
+                if override:
+                    schema = self._apply_catalog_tool_override(name, schema, override)
             if self.spawn_model_catalog is not None and self.spawn_model_catalog.expose_overrides and name == self.spawn_model_catalog.tool_name:
                 schema = replace(schema, description=schema.description + "\n\n" + self.spawn_model_catalog.schema_guidance())
             return schema
@@ -548,27 +597,13 @@ class ToolsetPolicy:
                 output_schema={"type": "object", "properties": output, "required": list(output), "additionalProperties": False})
         tool_messages = ((self.model_messages or {}).get("tools") or {}).get("multi_agent") or {}
         override = tool_messages.get(name) or {}
-        if override.get("description") is not None:
-            schema = replace(schema, description=override["description"])
-        if override.get("parameters") is not None:
-            from backend.tools.mcp_tools import _catalog_parameter_schema
-
-            if name in SOURCE_MESSAGE_BOARD_TOOLS:
-                logging.getLogger(__name__).warning("Channel tool parameters cannot be overridden for %s; using bundled parameters", name)
-            else:
-                try:
-                    parameters = json.loads(override["parameters"])
-                    if not isinstance(parameters, dict) or parameters.get("type") != "object":
-                        raise ValueError("schema must declare an object type")
-                    parameters = _catalog_parameter_schema(parameters)
-                    if name in {"spawn_agent", "send_message", "followup_task"} and "message" not in parameters.get("properties", {}):
-                        raise ValueError("schema omits an encrypted parameter")
-                except (ValueError, TypeError) as error:
-                    # multi_agent_tool.rs keeps the bundled declaration and reports
-                    # malformed model-owned schemas at this catalog boundary.
-                    logging.getLogger(__name__).warning("Invalid catalog tool parameters for %s; using bundled parameters: %s", name, error)
-                else:
-                    schema = replace(schema, parameters=parameters)
+        schema = self._apply_catalog_tool_override(
+            name,
+            schema,
+            override,
+            allow_parameter_override=name not in SOURCE_MESSAGE_BOARD_TOOLS,
+            require_message_parameter=name in {"spawn_agent", "send_message", "followup_task"},
+        )
         if name in {"spawn_agent", "send_message", "followup_task"}:
             properties = schema.parameters["properties"]
             schema = replace(schema, parameters={**schema.parameters, "properties": {

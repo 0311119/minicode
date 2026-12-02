@@ -3262,5 +3262,7 @@
   "修改行": "Modified lines",
   "已删除行": "Deleted lines",
   "还原此更改": "Revert change",
+  "包含的文件": "Included files",
+  "基于 Git 的差异已禁用。": "Git-based diffs are disabled.",
   "保存快捷键设置失败，请重试。": "Failed to save shortcut preference. Please try again."
 }

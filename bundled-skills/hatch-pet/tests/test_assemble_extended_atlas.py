@@ -29,20 +29,22 @@ class AssembleExtendedAtlasTest(unittest.TestCase):
             registration_path = root / "row-9-registration.json"
             output_path = root / "extended.png"
 
-            Image.new("RGBA", (1536, 1872), (0, 0, 0, 0)).save(atlas_path)
+            base = Image.new("RGBA", (1536, 1872), (0, 0, 0, 0))
+            ImageDraw.Draw(base).rectangle((40, 18, 151, 197), fill="white")
+            base.save(atlas_path)
             neutral = Image.new("RGBA", (192, 208), (0, 0, 0, 0))
             ImageDraw.Draw(neutral).rectangle((40, 18, 151, 197), fill="white")
             neutral.save(neutral_path)
 
             for path, height in ((row_9_path, 500), (row_10_path, 520)):
-                strip = Image.new("RGB", (2176, 724), "#FF00FF")
+                strip = Image.new("RGBA", (2176, 724), (0, 0, 0, 0))
                 draw = ImageDraw.Draw(strip)
                 slot_width = strip.width // 8
                 for index in range(8):
                     left = index * slot_width + 64
                     draw.rectangle(
                         (left, 650 - height, left + 140, 649),
-                        fill=(20 + index, 40, 80),
+                        fill=(20 + index, 40, 80, 255),
                     )
                 strip.save(path)
 
@@ -56,8 +58,6 @@ class AssembleExtendedAtlasTest(unittest.TestCase):
                     str(row_9_path),
                     "--neutral-cell",
                     str(neutral_path),
-                    "--chroma-key",
-                    "#FF00FF",
                     "--registered-row-output",
                     str(registered_path),
                     "--registration-manifest-output",
@@ -81,8 +81,6 @@ class AssembleExtendedAtlasTest(unittest.TestCase):
                     str(row_10_path),
                     "--neutral-cell",
                     str(neutral_path),
-                    "--chroma-key",
-                    "#FF00FF",
                     "--output",
                     str(output_path),
                 ],
@@ -107,7 +105,7 @@ class AssembleExtendedAtlasTest(unittest.TestCase):
     def test_look_rows_register_poses_before_one_shared_resize(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             strip_path = Path(temporary_directory) / "look-row-9.png"
-            strip = Image.new("RGB", (2176, 724), "#FF00FF")
+            strip = Image.new("RGBA", (2176, 724), (0, 0, 0, 0))
             draw = ImageDraw.Draw(strip)
             source_heights = []
             source_lefts = [220, 410, 650, 890, 1130, 1370, 1610, 1850]
@@ -118,7 +116,7 @@ class AssembleExtendedAtlasTest(unittest.TestCase):
                 top = strip.height - height - 42
                 draw.rectangle(
                     (left, top, left + 163, top + height - 1),
-                    fill=(20 + index, 40, 80),
+                    fill=(20 + index, 40, 80, 255),
                 )
                 for y in range(top + 4, top + height - 4, 4):
                     draw.line((left + 4, y, left + 159, y), fill=(240, 240, 240))
@@ -127,11 +125,7 @@ class AssembleExtendedAtlasTest(unittest.TestCase):
             neutral = Image.new("RGBA", (192, 208), (0, 0, 0, 0))
             ImageDraw.Draw(neutral).rectangle((40, 18, 151, 197), fill="white")
 
-            cells = ASSEMBLER.extract_row_strip_cells(
-                strip_path,
-                (255, 0, 255),
-                16,
-            )
+            cells = ASSEMBLER.extract_row_strip_cells(strip_path)
             self.assertEqual(len(cells), 8)
             normalized = ASSEMBLER.normalize_cells_to_reference(cells, neutral)
 
@@ -150,6 +144,22 @@ class AssembleExtendedAtlasTest(unittest.TestCase):
                     source_height / source_heights[0],
                     delta=0.01,
                 )
+
+    def test_look_row_rejects_opaque_background_instead_of_removing_its_color(self) -> None:
+        """Opaque look strips are rejected before assembly. Background removal must not erase
+        foreground colors to manufacture transparency.
+        """
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            strip_path = Path(temporary_directory) / "look-row-9.png"
+            strip = Image.new("RGB", (768, 96), (255, 0, 255))
+            draw = ImageDraw.Draw(strip)
+            for index in range(8):
+                left = index * 96 + 30
+                draw.rectangle((left, 20, left + 35, 70), fill=(20 + index, 40, 80))
+            strip.save(strip_path)
+
+            with self.assertRaisesRegex(SystemExit, "no encoded alpha channel"):
+                ASSEMBLER.extract_row_strip_cells(strip_path)
 
     def test_post_registration_edge_failure_requires_resynthesis(self) -> None:
         cell = Image.new("RGBA", (192, 208), (0, 0, 0, 0))

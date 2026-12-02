@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import os
 from typing import Any, Awaitable, Callable
 from pathlib import Path
 
@@ -146,3 +147,227 @@ def refresh_skill_list(skill_manager: Any | None) -> list[dict[str, Any]]:
         return []
     skill_manager.discover()
     return skill_manager.list_all()
+
+
+def _normalize_included_files(raw_files: Any) -> list[dict[str, str]]:
+    if not isinstance(raw_files, list):
+        return []
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in raw_files:
+        rel_path = ""
+        if isinstance(entry, str):
+            rel_path = entry.strip()
+        elif isinstance(entry, dict):
+            rel_path = str(entry.get("relative_path") or entry.get("relativePath") or entry.get("path") or "").strip()
+        if not rel_path or rel_path in seen:
+            continue
+        seen.add(rel_path)
+        items.append({"relative_path": rel_path})
+    return items
+
+
+def _read_materialized_plugin_skill(plugin: dict[str, Any], skill_name: str) -> dict[str, Any] | None:
+    from backend.plugins.manifest import plugin_skill_sources
+    from backend.skills.loader import SkillLoader
+
+    resolved = str(plugin.get("resolved_path") or plugin.get("path") or "").strip()
+    if not resolved:
+        return None
+    plugin_root = Path(resolved)
+    if not plugin_root.is_dir():
+        return None
+    skill_roots, direct_children = plugin_skill_sources(plugin_root)
+    if not skill_roots and (plugin_root / "skills").is_dir():
+        skill_roots = [plugin_root / "skills"]
+    loader = SkillLoader()
+    plugin_prefix = f"{plugin.get('name') or ''}:"
+    candidates: list[Path] = []
+    for skill_root in skill_roots:
+        if skill_root.is_dir():
+            candidates.extend(loader.skill_files_for_root(skill_root, direct_children=direct_children))
+    matched_path: Path | None = None
+    matched_skill = None
+    for candidate in candidates:
+        parsed = loader._parse_frontmatter(candidate, "plugin")
+        if parsed is None:
+            continue
+        parsed_short = parsed.name.removeprefix(plugin_prefix)
+        if parsed.name == skill_name or parsed_short == skill_name or candidate.parent.name == skill_name:
+            matched_path = candidate
+            matched_skill = parsed
+            break
+    if matched_path is None or matched_skill is None:
+        return None
+    raw_content = matched_path.read_text(encoding="utf-8-sig")
+    skill_dir = matched_path.parent.resolve()
+    included_files: list[dict[str, str]] = []
+    for item in sorted(skill_dir.rglob("*"), key=lambda path: path.as_posix()):
+        if item.is_symlink() or not item.is_file():
+            continue
+        try:
+            resolved_item = item.resolve()
+            rel = resolved_item.relative_to(skill_dir)
+        except (OSError, ValueError):
+            continue
+        if rel.as_posix() == matched_path.name:
+            continue
+        included_files.append({"relative_path": rel.as_posix()})
+    return {
+        "name": skill_name,
+        "display_name": matched_skill.display_name or skill_name,
+        "description": matched_skill.short_description or matched_skill.description or "",
+        "content": SkillLoader._extract_body(raw_content),
+        "raw_content": raw_content,
+        "included_files": included_files,
+    }
+
+
+def _github_raw_skill_url(source: dict[str, Any], plugin_name: str, skill_name: str) -> str | None:
+    url = str(source.get("url") or "").strip().removesuffix(".git").rstrip("/")
+    sha = str(source.get("sha") or source.get("ref") or "main").strip()
+    subpath = str(source.get("path") or f"plugins/{plugin_name}").strip().strip("/")
+    prefix = "https://github.com/"
+    if not url.startswith(prefix) or not sha or not subpath:
+        return None
+    repo_slug = url.removeprefix(prefix).strip("/")
+    if repo_slug.count("/") != 1:
+        return None
+    from urllib.parse import quote
+
+    return f"https://raw.githubusercontent.com/{repo_slug}/{quote(sha, safe='')}/{subpath}/skills/{quote(skill_name, safe='')}/SKILL.md"
+
+
+async def catalog_plugin_skill_detail_payload(
+    *,
+    marketplace: str,
+    plugin_name: str,
+    skill_name: str,
+    config_stack: Any,
+    workspace_root: Path | None,
+) -> dict[str, Any]:
+    from urllib.parse import quote
+    import httpx
+    from fastapi import HTTPException
+    from backend.app_server.protocol import JsonRpcError
+    from backend.app_server.service import _REMOTE_PLUGIN_ID_RE, _load_remote_plugin_auth
+    from backend.plugins.manager import MarketplaceRegistry, _current_product
+    from backend.plugins.materializer import MaterializationError
+    from backend.plugins.policy import _plugin_policy_from_stack
+    from backend.skills.loader import SkillLoader
+
+    clean_skill = str(skill_name or "").strip()
+    if not clean_skill or "/" in clean_skill or "\\" in clean_skill or clean_skill in {".", ".."}:
+        raise HTTPException(status_code=400, detail="Invalid skill name.")
+
+    policy = _plugin_policy_from_stack(config_stack)
+    registry = MarketplaceRegistry(config_stack=config_stack, workspace_root=workspace_root, include_bundled=True)
+    plugin = await to_thread_cancel_safe(registry.resolve_plugin, marketplace, plugin_name, policy=policy)
+    if plugin is None:
+        raise HTTPException(status_code=404, detail="Plugin not found in marketplace catalog.")
+
+    installation = plugin.get("installation") if isinstance(plugin.get("installation"), dict) else {}
+    plugin_policy = plugin.get("policy") if isinstance(plugin.get("policy"), dict) else {}
+    if installation.get("available") is False or plugin_policy.get("installation") == "NOT_AVAILABLE":
+        reason = str(installation.get("reason") or "Plugin is unavailable under current policy.")
+        raise HTTPException(status_code=403, detail=reason)
+
+    summaries = plugin.get("skill_summaries") if isinstance(plugin.get("skill_summaries"), list) else []
+    summary = next((item for item in summaries if isinstance(item, dict) and item.get("name") == clean_skill), None)
+    fallback_display = str((summary or {}).get("displayName") or clean_skill)
+    fallback_desc = str((summary or {}).get("description") or plugin.get("description") or "")
+
+    local_detail = await to_thread_cancel_safe(_read_materialized_plugin_skill, plugin, clean_skill)
+    if local_detail is not None:
+        return {
+            **local_detail,
+            "display_name": local_detail.get("display_name") or fallback_display,
+            "description": local_detail.get("description") or fallback_desc,
+        }
+
+    source = plugin.get("source") if isinstance(plugin.get("source"), dict) else {}
+    source_kind = str(source.get("source") or source.get("type") or "").strip().casefold()
+    remote_plugin_id = str(
+        plugin.get("remote_plugin_id")
+        or plugin.get("remotePluginId")
+        or source.get("plugin_id")
+        or source.get("remote_plugin_id")
+        or ""
+    ).strip()
+    if source_kind == "remote" and not remote_plugin_id:
+        candidate_id = str(plugin.get("id") or "").split("@", 1)[0].strip()
+        if _REMOTE_PLUGIN_ID_RE.match(candidate_id):
+            remote_plugin_id = candidate_id
+
+    effective = config_stack.effective_config() if config_stack is not None else {}
+    base_url = str(
+        effective.get("chatgpt_base_url")
+        or os.environ.get("CODEX_CHATGPT_BASE_URL")
+        or os.environ.get("MINICODE_CHATGPT_BASE_URL")
+        or ""
+    ).strip().rstrip("/")
+
+    if source_kind == "remote" or (remote_plugin_id and base_url):
+        if not remote_plugin_id or not _REMOTE_PLUGIN_ID_RE.match(remote_plugin_id):
+            raise HTTPException(status_code=400, detail="Invalid remote plugin id.")
+        if not base_url:
+            raise HTTPException(status_code=503, detail="Hosted plugin service base URL is not configured.")
+        try:
+            access_token, account_id = _load_remote_plugin_auth()
+        except JsonRpcError as exc:
+            raise HTTPException(status_code=401, detail=exc.message) from exc
+        url = f"{base_url}/ps/plugins/{quote(remote_plugin_id, safe='~_-')}/skills/{quote(clean_skill, safe='~_-')}"
+        headers = {"Authorization": f"Bearer {access_token}", "OAI-Product-Sku": _current_product() or "codex"}
+        if account_id:
+            headers["chatgpt-account-id"] = account_id
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(url, params={"includeDownloadUrls": "false"}, headers=headers)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Hosted skill preview request failed: {exc}") from exc
+        if resp.status_code in {401, 403, 404}:
+            raise HTTPException(status_code=resp.status_code, detail=f"Hosted skill preview failed ({resp.status_code}).")
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=502, detail=f"Hosted skill preview returned HTTP {resp.status_code}.")
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=f"Hosted skill preview returned invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise HTTPException(status_code=502, detail="Hosted skill preview returned invalid payload.")
+        raw_content = str(
+            data.get("skill_md_contents")
+            if data.get("skill_md_contents") is not None
+            else data.get("contents") or data.get("markdown") or ""
+        )
+        return {
+            "name": clean_skill,
+            "display_name": fallback_display,
+            "description": fallback_desc,
+            "content": SkillLoader._extract_body(raw_content),
+            "raw_content": raw_content,
+            "included_files": _normalize_included_files(data.get("included_files")),
+        }
+
+    raw_url = _github_raw_skill_url(source, plugin_name, clean_skill) if source_kind == "git" else None
+    if raw_url:
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.get(raw_url)
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Catalog skill preview request failed: {exc}") from exc
+        if resp.status_code == 404:
+            raise HTTPException(status_code=404, detail="Skill preview not found.")
+        if resp.status_code >= 400:
+            raise HTTPException(status_code=502, detail=f"Catalog skill preview returned HTTP {resp.status_code}.")
+        raw_content = resp.text
+        return {
+            "name": clean_skill,
+            "display_name": fallback_display,
+            "description": fallback_desc,
+            "content": SkillLoader._extract_body(raw_content),
+            "raw_content": raw_content,
+            "included_files": [],
+        }
+
+    raise HTTPException(status_code=404, detail="Skill preview is unavailable for this catalog plugin.")

@@ -29,6 +29,7 @@ type WorkspaceEditPlanEntry = { uri: string; edits: TextEdit[]; lspVersion?: num
 type LspCodeAction = { title?: string; kind?: string; diagnostics?: Diagnostic[]; isPreferred?: boolean; disabled?: { reason?: string } | string; edit?: LspWorkspaceEdit; command?: unknown };
 type LanguageDocumentVersion = { uri: string; document_id: string; lsp_version: number; model_version: number };
 const workspaceEditDocumentVersions = new WeakMap<object, Map<string, LanguageDocumentVersion>>();
+const workspaceEditTargetHashes = new WeakMap<object, Map<string, string>>();
 type TargetModelSnapshot = { model: Monaco.editor.ITextModel; version: number };
 type LspDocumentHighlight = { range: Range; kind?: number };
 type LspInlayHintLabelPart = { value: string; tooltip?: string | { value: string } };
@@ -250,7 +251,13 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
       if (response.status === 409 && JSON.parse(body).detail?.code === "editor.document_stale") throw new CancellationError();
       throw new Error(errorMessageFromResponseText(body, response.statusText));
     }
-    const payload = (await response.json()) as { result: T; disabled?: boolean; disabled_reason?: string; document_versions?: LanguageDocumentVersion[] };
+    const payload = (await response.json()) as {
+      result: T;
+      disabled?: boolean;
+      disabled_reason?: string;
+      document_versions?: LanguageDocumentVersion[];
+      target_file_hashes?: Record<string, string>;
+    };
     if (controller.signal.aborted || owner.released || !workspacePathsEqual(root, useAppStore.getState().workingDirectory)
       || requestOwner?.session_id !== workspaceRequestOwner()?.session_id || requestOwner?.conversation_id !== workspaceRequestOwner()?.conversation_id
       || records.some((record, index) => record.closed || record.model.getVersionId() !== snapshot[index].model_version)) throw new CancellationError();
@@ -264,6 +271,15 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
         }
       }
       workspaceEditDocumentVersions.set(payload.result, versions);
+      const targetHashes = new Map<string, string>();
+      for (const [rawUri, hash] of Object.entries(payload.target_file_hashes ?? {})) {
+        if (typeof hash === "string" && hash) {
+          targetHashes.set(monaco.Uri.parse(rawUri).toString(), hash);
+        }
+      }
+      if (targetHashes.size > 0) {
+        workspaceEditTargetHashes.set(payload.result, targetHashes);
+      }
     }
     if (payload.disabled === true && ["documentSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
       appendOutputLog("LSP", "info", `${primaryLanguage} ${method}: ${payload.disabled_reason ?? "language_disabled"}`);
@@ -363,13 +379,22 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       && workspacePathsEqual(root, useAppStore.getState().workingDirectory)
       && owner?.session_id === workspaceRequestOwner()?.session_id
       && owner?.conversation_id === workspaceRequestOwner()?.conversation_id;
-    const onDidLoadModel = (target: Monaco.editor.ITextModel) => {
+    const loadedHashes = new Map<string, string | undefined>();
+    const newlyLoaded = new Map<string, TargetModelSnapshot>();
+    const onDidLoadModel = (target: Monaco.editor.ITextModel, info?: { uri: string; contentHash?: string; newlyLoaded: boolean }) => {
       const key = target.uri.toString();
       // Only the loader may establish a snapshot for a previously closed
       // document. A model concurrently opened by the user is not our target.
-      if (!snapshots.has(key)) snapshots.set(key, { model: target, version: target.getVersionId() });
+      if (!snapshots.has(key)) {
+        const snapshot = { model: target, version: target.getVersionId() };
+        snapshots.set(key, snapshot);
+        if (info?.newlyLoaded !== false) {
+          newlyLoaded.set(key, snapshot);
+          loadedHashes.set(key, info?.contentHash);
+        }
+      }
     };
-    return { root, snapshots, isCurrent, onDidLoadModel };
+    return { root, snapshots, isCurrent, onDidLoadModel, loadedHashes, newlyLoaded };
   };
   const workspaceEditTargets = (
     entries: readonly WorkspaceEditPlanEntry[], root: string,
@@ -629,20 +654,70 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       monaco.languages.registerReferenceProvider(language, { async provideReferences(model, position, _context, token) { return asLocations(await request<Location[] | null>(model, "references", token, position)); } }),
       monaco.languages.registerRenameProvider(language, {
         async provideRenameEdits(model, position, newName, token) {
-          const workspace = captureWorkspaceEditContext(model, token);
-          const result = await request<LspWorkspaceEdit | null>(model, "rename", token, position, { new_name: newName });
-          const entries = extractWorkspaceEditPlan(result ?? undefined);
-          if (!workspace.isCurrent() || !entries?.length) return { edits: [] };
-          const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots,
-            result ? workspaceEditDocumentVersions.get(result) : undefined);
-          if (!uris) return { edits: [] };
-          // Closed documents become tracked buffers; open dirty documents keep
-          // their captured model identity and version throughout this await.
-          const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-          if (!workspace.isCurrent()) return { edits: [] };
-          await ensureWorkspaceEditModels(monaco, workspace.root, uris, workspace);
-          if (!workspace.isCurrent()) return { edits: [] };
-          return { edits: materializeWorkspaceTextEdits(entries, workspace.snapshots) ?? [] };
+          const sessionLoaded = new Map<string, TargetModelSnapshot>();
+          const disposeSessionLoaded = (keepKeys?: ReadonlySet<string>) => {
+            for (const [key, snapshot] of sessionLoaded.entries()) {
+              if (keepKeys?.has(key)) continue;
+              if (!snapshot.model.isDisposed() && snapshot.model.getVersionId() === snapshot.version) {
+                snapshot.model.dispose();
+              }
+            }
+          };
+          const attemptRename = async (allowRetry: boolean): Promise<Monaco.languages.WorkspaceEdit> => {
+            const workspace = captureWorkspaceEditContext(model, token);
+            const result = await request<LspWorkspaceEdit | null>(model, "rename", token, position, { new_name: newName });
+            const entries = extractWorkspaceEditPlan(result ?? undefined);
+            if (!workspace.isCurrent() || !entries?.length) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots,
+              result ? workspaceEditDocumentVersions.get(result) : undefined);
+            if (!uris) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            const targetHashes = result ? workspaceEditTargetHashes.get(result) : undefined;
+            // Closed documents become tracked buffers; open dirty documents keep
+            // their captured model identity and version throughout this await.
+            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
+            if (!workspace.isCurrent()) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            await ensureWorkspaceEditModels(monaco, workspace.root, uris, workspace);
+            for (const [key, snapshot] of workspace.newlyLoaded.entries()) {
+              sessionLoaded.set(key, snapshot);
+            }
+            if (!workspace.isCurrent()) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            const staleClosedTarget = [...workspace.newlyLoaded.keys()].some((key) => {
+              const expectedHash = targetHashes?.get(key);
+              if (!expectedHash) return false;
+              const actualHash = workspace.loadedHashes.get(key);
+              return !actualHash || actualHash !== expectedHash;
+            });
+            if (staleClosedTarget) {
+              if (allowRetry) {
+                // Retain the freshly read up-to-date models so the retried rename
+                // request synchronizes them to the LSP server and recomputes coordinates.
+                return attemptRename(false);
+              }
+              disposeSessionLoaded();
+              pushToast("Target files changed on disk during rename; please retry.", "info");
+              return { edits: [] };
+            }
+            const edits = materializeWorkspaceTextEdits(entries, workspace.snapshots);
+            if (!edits) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            disposeSessionLoaded(new Set(edits.map((edit) => edit.resource.toString())));
+            return { edits };
+          };
+          return attemptRename(true);
         },
       }),
       monaco.languages.registerSignatureHelpProvider(language, {
