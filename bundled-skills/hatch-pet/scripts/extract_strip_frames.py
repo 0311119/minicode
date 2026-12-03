@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
-import re
 from pathlib import Path
 
 from PIL import Image
@@ -36,45 +34,38 @@ def parse_states(raw: str) -> list[str]:
     return states
 
 
-def parse_hex_color(value: str) -> tuple[int, int, int]:
-    if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
-        raise SystemExit(f"invalid chroma key color: {value}; expected #RRGGBB")
-    return tuple(int(value[index : index + 2], 16) for index in (1, 3, 5))
+def load_native_alpha_image(image: Image.Image, source: Path) -> Image.Image:
+    """Accept encoded transparent artwork without changing its colors or alpha.
 
-
-def load_chroma_key(decoded_dir: Path, override: str | None) -> tuple[int, int, int]:
-    if override:
-        return parse_hex_color(override)
-    request_path = decoded_dir.parent / "pet_request.json"
-    if request_path.is_file():
-        request = json.loads(request_path.read_text(encoding="utf-8"))
-        chroma_key = request.get("chroma_key")
-        if isinstance(chroma_key, dict) and isinstance(chroma_key.get("hex"), str):
-            return parse_hex_color(chroma_key["hex"])
-    return parse_hex_color("#00FF00")
-
-
-def color_distance(
-    red: int,
-    green: int,
-    blue: int,
-    key: tuple[int, int, int],
-) -> float:
-    return math.sqrt((red - key[0]) ** 2 + (green - key[1]) ** 2 + (blue - key[2]) ** 2)
-
-
-def remove_chroma_background(
-    image: Image.Image,
-    chroma_key: tuple[int, int, int],
-    threshold: float,
-) -> Image.Image:
+    Preserve opaque originals for inspection and an approved replacement instead
+    of extracting background pixels as part of the pet.
+    """
+    if "A" not in image.getbands() and "transparency" not in image.info:
+        raise SystemExit(
+            f"{source} has no encoded alpha channel; preserve the original and request "
+            "approval for a replacement with transparent_background: true"
+        )
     rgba = image.convert("RGBA")
-    pixels = rgba.load()
-    for y in range(rgba.height):
-        for x in range(rgba.width):
-            red, green, blue, alpha = pixels[x, y]
-            if color_distance(red, green, blue, chroma_key) <= threshold:
-                pixels[x, y] = (0, 0, 0, 0)
+    alpha = rgba.getchannel("A")
+    minimum, maximum = alpha.getextrema()
+    if minimum != 0:
+        raise SystemExit(
+            f"{source} has no fully transparent background pixels; preserve the original and "
+            "request approval for a replacement with transparent_background: true"
+        )
+    if maximum == 0:
+        raise SystemExit(f"{source} is fully transparent; a sprite requires visible pixels")
+    corners = (
+        (0, 0),
+        (rgba.width - 1, 0),
+        (0, rgba.height - 1),
+        (rgba.width - 1, rgba.height - 1),
+    )
+    if any(alpha.crop((x, y, x + 1, y + 1)).tobytes()[0] > 16 for x, y in corners):
+        raise SystemExit(
+            f"{source} has an opaque exterior; the background must be transparent at all "
+            "four corners"
+        )
     return rgba
 
 
@@ -313,13 +304,11 @@ def extract_state(
     strip_path: Path,
     state: str,
     output_root: Path,
-    chroma_key: tuple[int, int, int],
-    threshold: float,
     method: str,
 ) -> dict[str, object]:
     frame_count = ROW_FRAME_COUNTS[state]
     with Image.open(strip_path) as opened:
-        strip = remove_chroma_background(opened, chroma_key, threshold)
+        strip = load_native_alpha_image(opened, strip_path)
 
     state_dir = output_root / state
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -354,8 +343,6 @@ def main() -> None:
     parser.add_argument("--decoded-dir", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--states", default="all")
-    parser.add_argument("--chroma-key", help="Override chroma key as #RRGGBB.")
-    parser.add_argument("--key-threshold", type=float, default=96.0)
     parser.add_argument(
         "--method",
         choices=("auto", "components", "slots", "stable-slots"),
@@ -366,7 +353,14 @@ def main() -> None:
 
     decoded_dir = Path(args.decoded_dir).expanduser().resolve()
     output_dir = Path(args.output_dir).expanduser().resolve()
-    chroma_key = load_chroma_key(decoded_dir, args.chroma_key)
+    request_path = decoded_dir.parent / "pet_request.json"
+    if request_path.is_file():
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        if request.get("chroma_key") is not None or request.get("background_mode") == "chroma_key":
+            raise SystemExit(
+                f"{request_path} belongs to a legacy chroma-key run; create a fresh run "
+                "with genuinely transparent generated images"
+            )
     states = parse_states(args.states)
     manifest = []
     for state in states:
@@ -378,26 +372,13 @@ def main() -> None:
                 strip_path,
                 state,
                 output_dir,
-                chroma_key,
-                args.key_threshold,
                 args.method,
             )
         )
 
+    frame_manifest: dict[str, object] = {"ok": True, "rows": manifest}
     (output_dir / "frames-manifest.json").write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "chroma_key": {
-                    "hex": f"#{chroma_key[0]:02X}{chroma_key[1]:02X}{chroma_key[2]:02X}",
-                    "rgb": list(chroma_key),
-                    "threshold": args.key_threshold,
-                },
-                "rows": manifest,
-            },
-            indent=2,
-        )
-        + "\n",
+        json.dumps(frame_manifest, indent=2) + "\n",
         encoding="utf-8",
     )
     print(json.dumps({"ok": True, "frames_root": str(output_dir), "states": states}, indent=2))

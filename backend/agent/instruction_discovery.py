@@ -110,6 +110,11 @@ def guideline_change_metadata(path: str | Path) -> dict[str, str] | None:
     except OSError:
         resolved = Path(path).expanduser().absolute()
     normalized_parts = {os.path.normcase(part) for part in resolved.parts}
+    norm_parts_seq = [os.path.normcase(part) for part in resolved.parts]
+    in_cursor_rules = any(
+        norm_parts_seq[i] == ".cursor" and norm_parts_seq[i + 1] == "rules"
+        for i in range(len(norm_parts_seq) - 1)
+    )
     direct = (
         os.path.normcase(resolved.name)
         in {os.path.normcase(name) for name in (
@@ -117,8 +122,10 @@ def guideline_change_metadata(path: str | Path) -> dict[str, str] | None:
             PROJECT_INSTRUCTIONS_LOCAL_FILENAME.name,
             SHARED_INSTRUCTIONS_FILENAME,
             SHARED_INSTRUCTIONS_OVERRIDE_FILENAME,
+            ".cursorrules",
         )}
         or (os.path.normcase(resolved.suffix) == ".md" and ".minicode" in normalized_parts)
+        or (os.path.normcase(resolved.suffix) == ".mdc" and in_cursor_rules)
     )
     with _GUIDELINE_CACHE_LOCK:
         parent = _INCLUDE_PARENT_PATHS.get(os.path.normcase(str(resolved)), "")
@@ -190,8 +197,19 @@ _FRONTMATTER_RE = re.compile(
 )
 
 
+def _parse_rule_path_list(raw_value: object, field_name: str) -> list[str]:
+    """Normalize a string or string-list frontmatter path field."""
+    if raw_value is None:
+        return []
+    if isinstance(raw_value, str):
+        return [part.strip() for part in raw_value.split(",") if part.strip()]
+    if isinstance(raw_value, list) and all(isinstance(part, str) for part in raw_value):
+        return [part.strip() for part in raw_value if part.strip()]
+    raise ValueError(f"rule {field_name} must be a string or a list of strings")
+
+
 def _parse_rule_content(raw_content: str) -> tuple[str, tuple[str, ...]]:
-    """Return the Markdown body and CC-compatible ``paths`` frontmatter."""
+    """Return the Markdown body and CC/Cursor-compatible conditional path patterns."""
     match = _FRONTMATTER_RE.match(raw_content)
     if match is None:
         if re.match(r"\A---[ \t]*(?:\r?\n|\Z)", raw_content):
@@ -205,18 +223,17 @@ def _parse_rule_content(raw_content: str) -> tuple[str, tuple[str, ...]]:
         payload = {}
     if not isinstance(payload, dict):
         raise ValueError("rule frontmatter must be an object")
-    raw_paths = payload.get("paths")
-    if raw_paths is None:
-        paths = []
-    elif isinstance(raw_paths, str):
-        paths = [part.strip() for part in raw_paths.split(",")]
-    elif isinstance(raw_paths, list) and all(isinstance(part, str) for part in raw_paths):
-        paths = [part.strip() for part in raw_paths]
-    else:
-        raise ValueError("rule paths must be a string or a list of strings")
-    normalized = tuple(path for path in paths if path)
-    if normalized == ("**",):
+    paths = _parse_rule_path_list(payload.get("paths"), "paths")
+    globs = _parse_rule_path_list(payload.get("globs"), "globs")
+    always_apply = payload.get("alwaysApply")
+    if always_apply is not None and not isinstance(always_apply, bool):
+        raise ValueError("rule alwaysApply must be a boolean")
+    merged = tuple(dict.fromkeys([*paths, *globs]))
+    normalized = () if merged == ("**",) else merged
+    if always_apply is True:
         normalized = ()
+    elif always_apply is False and not merged:
+        return "", ()
     return raw_content[match.end() :].strip(), normalized
 
 
@@ -317,13 +334,13 @@ def _instruction_scope_chain(
     return chain
 
 
-def _rule_files(rules_dir: Path) -> list[Path]:
-    """Return recursive Markdown rules in stable path order."""
+def _rule_files(rules_dir: Path, *, pattern: str = "*.md") -> list[Path]:
+    """Return recursive rule files matching pattern in stable path order."""
     if not rules_dir.exists() or not rules_dir.is_dir():
         return []
     try:
         return sorted(
-            (path for path in rules_dir.rglob("*.md") if path.is_file()),
+            (path for path in rules_dir.rglob(pattern) if path.is_file()),
             key=lambda path: str(path).casefold(),
         )
     except OSError:
@@ -444,6 +461,21 @@ def _iter_guideline_specs(
             for rule_file in _rule_files(rules_dir):
                 add_candidate(
                     rule_file, "project_rule", "Project Rule", base_priority + 2,
+                    str(directory),
+                )
+            cursor_rules_dir = directory / ".cursor" / "rules"
+            for rule_file in _rule_files(cursor_rules_dir, pattern="*.mdc"):
+                add_candidate(
+                    rule_file, "project_rule", "Cursor Rule", base_priority + 4,
+                    str(directory),
+                )
+            cursorrules_file = directory / ".cursorrules"
+            if cursorrules_file.is_file():
+                add_candidate(
+                    cursorrules_file,
+                    "project_rule",
+                    "Cursor Rules",
+                    base_priority + 6,
                     str(directory),
                 )
 

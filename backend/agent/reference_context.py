@@ -46,7 +46,11 @@ def _capture_initial_turn_context(context, state) -> dict[str, Any]:
         "model": execution.model,
         "collaboration_mode": {
             "mode": "plan" if state.prompt_context.get("collaboration_mode") == "plan" else "default",
-            "settings": {"model": execution.model, "reasoning_effort": effort, "developer_instructions": None},
+            "settings": {
+                "model": execution.model,
+                "reasoning_effort": effort,
+                "developer_instructions": state.prompt_context.get("collaboration_mode_developer_instructions"),
+            },
         },
         "summary": "none",
     }

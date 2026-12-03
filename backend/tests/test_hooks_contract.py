@@ -562,3 +562,64 @@ async def test_sync_hook_failures_surface_structured_feedback_without_leaking_mo
     assert len(stop_hook_items) == 1
     assert stop_hook_items[0].data["status"] == "failed"
     assert "linter binary missing on PATH" in stop_hook_items[0].data["content"]
+
+
+def test_hook_settings_attributes_warnings_and_errors_per_source_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """FE-HOOK-SOURCE-DIAGNOSTICS-FLAT: hook_settings returns structured per-source entries with warnings & errors without double-counting."""
+    from backend.services.hook_settings_service import hook_settings
+
+    workspace = tmp_path / "repo"
+    (workspace / ".minicode").mkdir(parents=True)
+    bad_project_hooks = workspace / ".minicode" / "hooks.json"
+    bad_project_hooks.write_text("{ invalid json", encoding="utf-8")
+
+    user_dir = tmp_path / "user-config"
+    user_dir.mkdir(parents=True)
+    user_hooks = user_dir / "hooks.json"
+    user_hooks.write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {"type": "command", "command": "echo ok"},
+                                {"type": "unknown_handler", "command": "echo bad"},
+                            ],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from backend.config_layers import ConfigLayer, ConfigLayerSource, ConfigLayerStack
+
+    stack = ConfigLayerStack(
+        (
+            ConfigLayer(ConfigLayerSource("user", file=str(user_dir / "config.toml")), {}),
+            ConfigLayer(ConfigLayerSource("project", file=str(workspace / ".minicode" / "config.toml")), {}),
+        )
+    )
+    monkeypatch.setattr("backend.config.load_config_layer_stack", lambda **_kwargs: stack)
+    monkeypatch.setattr("backend.hooks.manager.is_workspace_trusted_for_hooks", lambda *_args, **_kwargs: True)
+
+    payload = hook_settings(workspace_root=str(workspace))
+    assert "entries" in payload
+    assert "errors" in payload
+    entries = payload["entries"]
+
+    user_entry = next(entry for entry in entries if entry["source"] == "user")
+    assert len(user_entry["hooks"]) == 1
+    assert any("unsupported 'unknown_handler' hook" in msg for msg in user_entry["warnings"])
+    assert user_entry["errors"] == []
+
+    project_entry = next(entry for entry in entries if entry["source"] == "project")
+    assert project_entry["hooks"] == []
+    assert project_entry["warnings"] == []
+    assert len(project_entry["errors"]) == 1
+    assert project_entry["errors"][0]["path"] == str(bad_project_hooks)
+    assert "Failed to parse hook settings" in project_entry["errors"][0]["message"]
+

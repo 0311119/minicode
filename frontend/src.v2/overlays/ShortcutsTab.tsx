@@ -42,20 +42,34 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     numberDescription: `Use ${primary}1–9 to switch ${preferences?.primaryNumberShortcutTarget === "sidebar" ? "chats" : "tabs"} and ${secondary}1–9 to switch ${preferences?.primaryNumberShortcutTarget === "sidebar" ? "tabs" : "chats"}`,
     external: "Open web link in default browser", externalDescription: "Hold the assigned keys while clicking a web link to open it in your default system browser",
     unassigned: "Unassigned", conflicts: "Some number shortcuts are already assigned to other actions",
+    saveError: "Could not save shortcut preference",
   } : {
     number: "数字快捷键", tabs: `${primary}1–9 切换标签页`, chats: `${primary}1–9 选择聊天`,
     numberDescription: `使用 ${primary}1–9 切换${preferences?.primaryNumberShortcutTarget === "sidebar" ? "聊天" : "标签页"}，使用 ${secondary}1–9 切换${preferences?.primaryNumberShortcutTarget === "sidebar" ? "标签页" : "聊天"}`,
     external: "在默认浏览器中打开网页链接", externalDescription: "按住指定按键并点击网页链接，即可在系统默认浏览器中打开。",
     unassigned: "未分配", conflicts: "部分数字快捷键已分配给其他操作",
+    saveError: "保存快捷键设置失败，请重试。",
   };
   const externalLabels: Record<ExternalBrowserLinkShortcut, string> = {
     unassigned: copy.unassigned, primary: mac ? "⌘+Click" : "Ctrl+Click", alt: mac ? "⌥+Click" : "Alt+Click",
     primaryShift: mac ? "⇧⌘+Click" : "Ctrl+Shift+Click",
   };
-  const savePreference = async (patch: { primaryNumberShortcutTarget?: PrimaryNumberShortcutTarget; externalBrowserLinkShortcut?: ExternalBrowserLinkShortcut }) => {
+  const savePreference = async (
+    kind: "number" | "external",
+    patch: { primaryNumberShortcutTarget?: PrimaryNumberShortcutTarget; externalBrowserLinkShortcut?: ExternalBrowserLinkShortcut },
+  ) => {
+    if (kind === "number") setNumberPrefError(null);
+    else setExternalPrefError(null);
     setSavingPreferences(true);
-    try { await update(patch); }
-    finally { setSavingPreferences(false); }
+    try {
+      await update(patch, { silent: false, rethrow: true });
+    } catch {
+      const message = copy.saveError;
+      if (kind === "number") setNumberPrefError(message);
+      else setExternalPrefError(message);
+    } finally {
+      setSavingPreferences(false);
+    }
   };
   const [query, setQuery] = useState("");
   const [byKeystrokes, setByKeystrokes] = useState(false);
@@ -63,6 +77,8 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   const [captureConflict, setCaptureConflict] = useState<string | null>(null);
   const [rowError, setRowError] = useState<{ action: ShortcutActionId; message: string } | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
+  const [numberPrefError, setNumberPrefError] = useState<string | null>(null);
+  const [externalPrefError, setExternalPrefError] = useState<string | null>(null);
   const [pendingLabel, setPendingLabel] = useState("");
   const pendingChord = useRef<string | null>(null);
   const captureTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -86,7 +102,13 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
   };
   useEffect(() => { if (searchTarget) { setQuery(searchTarget); setByKeystrokes(false); } }, [searchTarget]);
   useEffect(() => {
-    if (!active) { cancelCapture(); setRowError(null); setResetError(null); }
+    if (!active) {
+      cancelCapture();
+      setRowError(null);
+      setResetError(null);
+      setNumberPrefError(null);
+      setExternalPrefError(null);
+    }
   }, [active]);
   useEffect(() => () => {
     if (captureTimer.current !== null) clearTimeout(captureTimer.current);
@@ -185,8 +207,7 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
     applyShortcutUpdate(action, { type: "reset" });
   };
 
-  const reset = async () => {
-    if (!await showConfirm({ title: tr("重置所有键盘快捷键？"), message: tr("这将丢弃所有自定义快捷键并恢复默认设置。"), confirmLabel: tr("重置全部"), danger: true })) return;
+  const performReset = async (): Promise<string | null> => {
     setSavingPreferences(true); cancelCapture();
     setResetError(null); setRowError(null);
     let resetNumber = false;
@@ -198,9 +219,8 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
         } catch (error) {
           console.error("Failed to reset primary number shortcut target:", error);
           const message = tr("未能重置数字快捷键偏好，所有快捷键未变更。请重试。");
-          setResetError(message);
           pushToast(message, "error");
-          return;
+          return message;
         }
       }
       const bindingResult = resetShortcutBindings();
@@ -209,9 +229,8 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
         const message = resetNumber
           ? tr("部分快捷键设置未能恢复（自定义快捷键未能写入存储），请释放存储空间后重试。")
           : persistFailedMessage;
-        setResetError(message);
         pushToast(message, "error");
-        return;
+        return message;
       }
       if (isDesktop() && preferences) {
         try {
@@ -219,19 +238,32 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
         } catch (error) {
           console.error("Failed to reset external browser link shortcut:", error);
           const message = tr("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。");
-          setResetError(message);
           pushToast(message, "error");
+          return message;
         }
       }
+      return null;
     } finally { setSavingPreferences(false); }
+  };
+
+  const reset = async () => {
+    setResetError(null);
+    await showConfirm({
+      title: tr("重置所有键盘快捷键？"),
+      message: tr("这将丢弃所有自定义快捷键并恢复默认设置。"),
+      confirmLabel: tr("重置全部"),
+      danger: true,
+      onConfirm: performReset,
+    });
   };
   const resetAction = <button type="button" className="settings-action-button settings-shortcut-reset" disabled={!active || savingPreferences}
     onClick={() => void reset()}>{tr("全部恢复默认")}</button>;
   const externalPreference = showExternalPreference && <div className="settings-shortcut-row settings-shortcut-external-row">
-    <span className="settings-shortcut-copy"><span className="settings-shortcut-action">{copy.external}</span><span className="settings-shortcut-description">{copy.externalDescription}</span></span>
+    <span className="settings-shortcut-copy"><span className="settings-shortcut-action">{copy.external}</span><span className="settings-shortcut-description">{copy.externalDescription}</span>
+      {externalPrefError && <span className="settings-shortcut-row-error" role="alert">{externalPrefError}</span>}</span>
     <div className="settings-shortcut-bindings settings-shortcut-external-control"><SelectMenu ariaLabel={copy.external} className="settings-select settings-select-regular settings-shortcut-external-select" align="end" menuWidth={240}
       disabled={!active || !preferences || savingPreferences} value={preferences?.externalBrowserLinkShortcut ?? "primary"}
-      onValueChange={value => void savePreference({ externalBrowserLinkShortcut: value as ExternalBrowserLinkShortcut })}>
+      onValueChange={value => void savePreference("external", { externalBrowserLinkShortcut: value as ExternalBrowserLinkShortcut })}>
       {(["unassigned", "primary", "alt", "primaryShift"] as const).map(value => <option key={value} value={value}>{externalLabels[value]}</option>)}
     </SelectMenu></div>
   </div>;
@@ -271,9 +303,10 @@ export const ShortcutsTab = ({ searchTarget, active = true, toolbarHost }: { sea
       {resetError && <div className="settings-shortcut-row-error" role="alert" style={{ marginBottom: 12 }}>{resetError}</div>}
       {showNumberPreference && <div className="settings-card settings-shortcut-preference"><div className="settings-row">
         <div className="settings-row-copy"><div className="settings-row-title">{copy.number}</div><div className="settings-row-description">{copy.numberDescription}</div>
-          {hasNumberShortcutConflicts(bindings, preferences!.primaryNumberShortcutTarget, appMode === "code", customized) && <div className="settings-row-description">{copy.conflicts}</div>}</div>
+          {hasNumberShortcutConflicts(bindings, preferences!.primaryNumberShortcutTarget, appMode === "code", customized) && <div className="settings-row-description">{copy.conflicts}</div>}
+          {numberPrefError && <div className="settings-shortcut-row-error" role="alert">{numberPrefError}</div>}</div>
         <SelectMenu ariaLabel={copy.number} className="settings-select settings-select-regular" align="end" menuWidth={240} disabled={!active || !preferences || savingPreferences}
-          value={preferences!.primaryNumberShortcutTarget} onValueChange={value => void savePreference({ primaryNumberShortcutTarget: value as PrimaryNumberShortcutTarget })}>
+          value={preferences!.primaryNumberShortcutTarget} onValueChange={value => void savePreference("number", { primaryNumberShortcutTarget: value as PrimaryNumberShortcutTarget })}>
           <option value="tabs">{copy.tabs}</option><option value="sidebar">{copy.chats}</option>
         </SelectMenu>
       </div></div>}

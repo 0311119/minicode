@@ -256,6 +256,96 @@ class MCPAppRuntime:
                 logger.debug("Failed to persist MCP App invocation %s: %s", invocation_id, exc)
         return receipt
 
+    def capture_viewer_invocation(
+        self,
+        *,
+        conversation_id: str,
+        manager: Any,
+        server_name: str,
+        tool_def: Any,
+        declaration: MCPAppDeclaration,
+        client: Any,
+        arguments: dict[str, Any],
+        result: Any,
+        workspace_root: str = "",
+    ) -> MCPAppReceipt:
+        """Capture a direct plugin file/URL viewer invocation into the app runtime."""
+        repo = None
+        if self._repository_resolver is not None:
+            try:
+                repo = self._repository_resolver(conversation_id)
+            except Exception:
+                repo = None
+        store_fn = getattr(repo, "store_instance_id", None) if repo is not None else None
+        store_id = store_fn() if callable(store_fn) else "viewer"
+        scope = (store_id, conversation_id)
+        if self._scope_is_closing(scope):
+            raise MCPAppError("MCP App conversation is closing", code="source_unavailable", status=410)
+        env_runtime = getattr(manager, "environment_runtime", None)
+        connection_lease = client.acquire_app_lease()
+        environment_lease = env_runtime.acquire_app_lease() if env_runtime is not None else None
+        catalog = tuple(deepcopy((manager.get_all_tools() or {}).get(server_name, ())))
+        invocation_id = uuid4().hex
+        receipt = MCPAppReceipt(
+            invocation_id,
+            server_name,
+            tool_def.name,
+            declaration,
+            getattr(tool_def, "title", None) or tool_def.name,
+            False,
+        )
+        origin = json.dumps([scope, None, server_name, declaration.resource_uri], sort_keys=True)
+        origin_key = hashlib.sha256(origin.encode()).hexdigest()[:48]
+        wire = getattr(result, "wire_result", None)
+        raw = deepcopy(wire) if wire is not None else {
+            "content": deepcopy(getattr(result, "content", [])),
+            "isError": bool(getattr(result, "is_error", False)),
+            **(
+                {"structuredContent": deepcopy(result.structured_content)}
+                if getattr(result, "structured_content", None) is not None
+                else {}
+            ),
+            "_meta": deepcopy(getattr(result, "meta", {}) or {}),
+        }
+        tool_input = deepcopy(arguments)
+        tool_definition = {
+            "name": tool_def.name,
+            "description": getattr(tool_def, "description", "") or "",
+            "inputSchema": deepcopy(getattr(tool_def, "input_schema", {}) or {}),
+            "_meta": deepcopy(getattr(tool_def, "meta", {}) or {}),
+        }
+        session_id = ""
+        if self._session_resolver is not None:
+            try:
+                session_id = str(self._session_resolver(conversation_id) or "")
+            except Exception:
+                session_id = ""
+        self.invocations[invocation_id] = _Invocation(
+            receipt,
+            scope,
+            f"viewer-{invocation_id}",
+            manager,
+            client,
+            connection_lease,
+            environment_lease,
+            catalog,
+            {
+                "conversation_id": conversation_id,
+                "session_id": session_id,
+                "mcp_manager": manager,
+                "mcp_app_invocation_id": invocation_id,
+                "conversation_store_id": store_id,
+                "cancel_event": None,
+                "deadline_monotonic": None,
+            },
+            tool_input,
+            raw,
+            tool_definition,
+            origin_key,
+            repository=repo if (repo is not None and getattr(repo, "storage_root", None) is not None and callable(getattr(repo, "_safe_id", None))) else None,
+        )
+        return receipt
+
     def invocation(self, invocation_id: str, conversation_id: str) -> _Invocation:
         invocation = self.invocations.get(invocation_id)
         if (

@@ -637,6 +637,23 @@ function normalizeDeepLinkTarget(target) {
     return conversationId ? { kind: "conversation", conversationId } : null;
   }
 
+  if (typeof target === "object" && target.kind === "file") {
+    const rawPath = typeof target.path === "string" ? target.path.trim() : "";
+    return rawPath && path.isAbsolute(rawPath) ? { kind: "file", path: path.resolve(rawPath) } : null;
+  }
+
+  if (typeof target === "object" && target.kind === "browser") {
+    const rawUrl = typeof target.url === "string" ? target.url.trim() : "";
+    if (!rawUrl) return null;
+    try {
+      const parsed = new URL(rawUrl);
+      const protocol = parsed.protocol.toLowerCase();
+      return protocol === "http:" || protocol === "https:" ? { kind: "browser", url: parsed.href } : null;
+    } catch {
+      return null;
+    }
+  }
+
   const urlStr = String(target);
   const configuredDeepLinkHosts = new Set(
     String(process.env.MINICODE_DEEP_LINK_ALLOWED_HOSTS || "")
@@ -663,6 +680,10 @@ function normalizeDeepLinkTarget(target) {
 
   const parsed = new URL(urlStr);
   if (parsed.protocol.toLowerCase() === "minicode:") {
+    if (parsed.hostname.toLowerCase() === "file") {
+      const filePath = String(parsed.searchParams.get("path") || "").trim();
+      return filePath && path.isAbsolute(filePath) ? { kind: "file", path: path.resolve(filePath) } : null;
+    }
     const route = [parsed.hostname, ...parsed.pathname.split("/").filter(Boolean)];
     const conversationIndex = route.findIndex((part) => part === "conversation" || part === "task");
     const conversationId = parsed.searchParams.get("conversation_id") || parsed.searchParams.get("task_id") ||
@@ -670,6 +691,29 @@ function normalizeDeepLinkTarget(target) {
     if (conversationId) return { kind: "conversation", conversationId };
   }
   return { kind: "url", url: urlStr };
+}
+
+function extractLaunchFileTarget(argv = []) {
+  if (!Array.isArray(argv)) return null;
+  const startIndex = process.defaultApp ? 2 : 1;
+  for (let i = startIndex; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (typeof arg !== "string") continue;
+    const trimmed = arg.trim();
+    if (!trimmed || trimmed.startsWith("-") || trimmed.startsWith("minicode://")) continue;
+    if (i === 1 && /\.c?js$/i.test(trimmed)) continue;
+    if (!path.isAbsolute(trimmed)) continue;
+    const resolved = path.resolve(trimmed);
+    if (resolved === path.resolve(process.execPath)) continue;
+    try {
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        return { kind: "file", path: resolved };
+      }
+    } catch {
+      // Ignore unreadable launch file candidate
+    }
+  }
+  return null;
 }
 
 function dispatchDeepLink(target, win = windowManager.getFocusedMainWindow()) {
@@ -765,6 +809,28 @@ function showDesktopNotification(payload, owner) {
     taskId: payload.taskId,
   });
   return true;
+}
+
+async function getNotificationPermissionStatus() {
+  if (process.platform !== "darwin" && process.platform !== "win32") return null;
+  if (typeof Notification?.getPermissionStatus !== "function") return null;
+  const status = await Notification.getPermissionStatus();
+  if (status === "granted") return "enabled";
+  if (status === "denied") return "disabled";
+  if (status === "not-determined") return "not-determined";
+  return null;
+}
+
+async function openNotificationSettings() {
+  if (process.platform === "win32") {
+    await shell.openExternal("ms-settings:notifications");
+    return true;
+  }
+  if (process.platform === "darwin") {
+    await shell.openExternal("x-apple.systempreferences:com.apple.Notifications-Settings.extension");
+    return true;
+  }
+  return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1417,6 +1483,8 @@ ipcHandlers.init({
   getStartupFailureWindow: () => startupFailureWindow,
   showDesktopNotification,
   hideDesktopNotifications,
+  getNotificationPermissionStatus,
+  openNotificationSettings,
   dispatchDeepLink,
   acknowledgeDeepLink,
   getPendingDeepLink,
@@ -1545,6 +1613,9 @@ app.on("second-instance", (_event, argv) => {
   );
   if (deepLink) {
     dispatchDeepLink(deepLink);
+  } else {
+    const launchFile = extractLaunchFileTarget(argv);
+    if (launchFile) dispatchDeepLink(launchFile);
   }
   windowManager.focusMainWindow(windowManager.getFocusedMainWindow());
 });
@@ -1552,6 +1623,11 @@ app.on("second-instance", (_event, argv) => {
 app.on("open-url", (event, url) => {
   event.preventDefault();
   dispatchDeepLink(url);
+});
+
+app.on("open-file", (event, filePath) => {
+  event.preventDefault();
+  if (filePath) dispatchDeepLink({ kind: "file", path: filePath });
 });
 
 let quitCleanupComplete = false;
@@ -1680,7 +1756,12 @@ app.whenReady().then(async () => {
   const initialDeepLink = process.argv.find(
     (arg) => typeof arg === "string" && arg.startsWith("minicode://"),
   );
-  if (initialDeepLink) dispatchDeepLink(initialDeepLink);
+  if (initialDeepLink) {
+    dispatchDeepLink(initialDeepLink);
+  } else {
+    const launchFile = extractLaunchFileTarget(process.argv);
+    if (launchFile) dispatchDeepLink(launchFile);
+  }
   let rollbackLaunched;
   try {
     rollbackLaunched = await updater.init({

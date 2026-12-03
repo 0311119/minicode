@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowDown, AtSign, BookOpen, Bot, Braces, ChevronDown, FolderClosed, Info, Layers, LoaderCircle, MessageCircle, Settings, Terminal, Workflow, X } from "../lib/icons";
 import { useI18n } from "../i18n";
@@ -17,6 +17,10 @@ import { openSettings } from "../lib/settings-navigation";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import { ImportProviderIcon } from "./ImportProviderIcon";
 import { captureExtensionSettingsOwner, extensionSettingsOwnerMatches, publishExtensionSettingsChange } from "../lib/extension-settings-events";
+
+const LazyMigrationSettings = lazy(() =>
+  import("./MigrationSettings").then((m) => ({ default: m.MigrationSettings })),
+);
 
 type ItemType = "sessions" | "projects" | "instructions" | "settings" | "skills" | "plugins" | "mcp" | "agents" | "hooks" | "commands" | "memory";
 type Item = { id: string; provider_id: string; item_type: ItemType; title: string; source_path: string; target_path: string; workspace_root: string; supported: boolean; reason: string };
@@ -38,7 +42,7 @@ const EN = {
   syncTitle: "Automatic sync", sync: "Keep imports in sync", syncDetail: "Automatically sync new and updated content from connected sources", paused: "Sync paused. Your content selections are saved", content: "Content to sync", customize: "Customize", afterImport: "Available after your first import", save: "Save",
   syncDescription: "Applies to all connected sources and projects", syncFutureHint: "Changes apply to future syncs. Content already imported stays in MiniCode", syncSaveError: "Couldn’t save sync preferences. Try again", syncShowAll: "Show all categories", syncShowAllDetail: "Choose what to sync when new categories become available", syncAllCategories: "Sync all categories", syncAllCategoriesDetail: "Include categories detected now and in the future", syncEmptyHint: "Select at least one category. To stop syncing, turn off “Keep imports in sync”.", syncCommandHint: "Imported as skills",
   issuesSummary: "{count} items couldn't be imported", issuesExpand: "View details",
-  history: "Import history", automatic: "Automatic sync", viewMore: "View more", noneSelected: "No content selected", categories: { sessions: "Chat sessions", projects: "Projects", instructions: "Instructions", settings: "Settings", skills: "Skills", plugins: "Plugins", mcp: "MCP servers", agents: "Agents", hooks: "Hooks", commands: "Commands", memory: "Memory" },
+  history: "Import history", automatic: "Automatic sync", viewMore: "View more", noneSelected: "No content selected", backupSectionTitle: "MiniCode preferences & chat backup", backupSectionHint: "Export or restore settings JSON and chat archives", categories: { sessions: "Chat sessions", projects: "Projects", instructions: "Instructions", settings: "Settings", skills: "Skills", plugins: "Plugins", mcp: "MCP servers", agents: "Agents", hooks: "Hooks", commands: "Commands", memory: "Memory" },
   openChat: "Open chat", openNamedChat: "Open {title}", openUntitledChat: "Open untitled chat", openItem: "Open {item}", openInSkills: "Open in Skills", openMcpSettings: "Open MCP settings", openPlugin: "Open plugin", openFile: "Open file", reviewHooks: "Manage imported hooks", openHooksSettings: "Open hooks settings",
   status: { success: "Imported", skipped: "Skipped", unsupported: "Unsupported", error: "Failed" },
 };
@@ -52,7 +56,7 @@ const ZH: typeof EN = {
   syncTitle: "自动同步", sync: "保持导入同步", syncDetail: "自动同步已连接来源中新增和更新的内容", paused: "同步已暂停。你选择的内容已保存", content: "要同步的内容", customize: "自定义", afterImport: "首次导入后可用", save: "保存",
   syncDescription: "应用于所有已连接的来源和项目", syncFutureHint: "更改适用于之后的同步。已导入的内容会保留在 MiniCode 中", syncSaveError: "无法保存同步偏好设置，请重试", syncShowAll: "显示全部类别", syncShowAllDetail: "选择新增类别可用时要同步的内容", syncAllCategories: "同步全部类别", syncAllCategoriesDetail: "包含当前与未来检测到的全部类别", syncEmptyHint: "请至少选择一个类别。如需停止同步，请关闭“保持导入同步”。", syncCommandHint: "将作为技能导入",
   issuesSummary: "检测到 {count} 项无法导入的内容", issuesExpand: "查看详情",
-  history: "导入历史", automatic: "自动同步", viewMore: "查看更多", noneSelected: "未选择内容", categories: { sessions: "聊天会话", projects: "项目", instructions: "指令", settings: "设置", skills: "技能", plugins: "插件", mcp: "MCP 服务", agents: "Agent", hooks: "Hook", commands: "命令", memory: "记忆" },
+  history: "导入历史", automatic: "自动同步", viewMore: "查看更多", noneSelected: "未选择内容", backupSectionTitle: "MiniCode 偏好与会话备份", backupSectionHint: "导出或导入设置 JSON 与会话归档", categories: { sessions: "聊天会话", projects: "项目", instructions: "指令", settings: "设置", skills: "技能", plugins: "插件", mcp: "MCP 服务", agents: "Agent", hooks: "Hook", commands: "命令", memory: "记忆" },
   openChat: "打开聊天", openNamedChat: "打开 {title}", openUntitledChat: "打开未命名聊天", openItem: "打开 {item}", openInSkills: "在技能中打开", openMcpSettings: "打开 MCP 设置", openPlugin: "打开插件", openFile: "打开文件", reviewHooks: "管理已导入的 Hook", openHooksSettings: "打开 Hook 设置",
   status: { success: "已导入", skipped: "已跳过", unsupported: "不支持", error: "导入失败" },
 };
@@ -140,6 +144,7 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
   const [syncError, setSyncError] = useState("");
   const [customize, setCustomize] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
+  const [backupExpanded, setBackupExpanded] = useState(false);
   const [historyOpenError, setHistoryOpenError] = useState("");
   const sequence = useRef(0);
   const progressRef = useRef(progress);
@@ -418,6 +423,26 @@ export function ImportSettingsTab({ active = true, variant = "page" }: {
     {active && selection && selectionDialog}
     {resultDialog}
     {active && customize && syncState && <SyncSelectionDialog text={text} itemTypes={Array.isArray(state?.item_types) ? state.item_types : []} selected={syncItemTypes} initialAllCategories={syncState.sync_all_categories ?? false} busy={syncSaving} error={syncError} onChange={() => setSyncError("")} onClose={() => setCustomize(false)} onSave={(types, all) => void saveSync(syncState.enabled, types, all)} />}
+    <section className="settings-group">
+      <div className="settings-card">
+        <details
+          className="settings-import-history"
+          onToggle={(event) => {
+            if ((event.currentTarget as HTMLDetailsElement).open) setBackupExpanded(true);
+          }}
+        >
+          <summary>
+            <span>{text.backupSectionTitle}</span>
+            <span>{text.backupSectionHint}</span>
+          </summary>
+          {backupExpanded && (
+            <Suspense fallback={null}>
+              <LazyMigrationSettings />
+            </Suspense>
+          )}
+        </details>
+      </div>
+    </section>
   </div>;
 }
 

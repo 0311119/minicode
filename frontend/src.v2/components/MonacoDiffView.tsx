@@ -121,6 +121,16 @@ interface MonacoDiffViewProps {
   filePath?: string;
   /** Editor height. */
   height?: string | number;
+  /** Direct full original text (bypasses unified patch parsing when paired with modifiedContent). */
+  originalContent?: string;
+  /** Direct full modified text. */
+  modifiedContent?: string;
+  /** Optional label overriding the default header status text. */
+  headerLabel?: string;
+  /** Whether the modified pane is read-only (defaults to true). */
+  readOnly?: boolean;
+  /** Called whenever the modified pane content changes while editable. */
+  onChangeModified?: (value: string) => void;
 }
 
 export function MonacoDiffView({
@@ -128,10 +138,28 @@ export function MonacoDiffView({
   language = "plaintext",
   filePath: filePathProp,
   height = 400,
+  originalContent,
+  modifiedContent,
+  headerLabel,
+  readOnly = true,
+  onChangeModified,
 }: MonacoDiffViewProps) {
   const { t: tr } = useI18n();
   const monacoRef = useRef<typeof Monaco | null>(null);
   const diffEditorRef = useRef<Monaco.editor.IStandaloneDiffEditor | null>(null);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const onChangeModifiedRef = useRef(onChangeModified);
+  onChangeModifiedRef.current = onChangeModified;
+  const suppressOnChangeRef = useRef(false);
+  const contentListenerRef = useRef<{ dispose: () => void } | null>(null);
+  useEffect(() => () => {
+    contentListenerRef.current?.dispose();
+    contentListenerRef.current = null;
+  }, []);
+  useLayoutEffect(() => {
+    diffEditorRef.current?.updateOptions({ readOnly });
+  }, [readOnly]);
   const instanceId = useId();
   const theme = useAppStore((state) => state.resolvedTheme);
   const appearanceColors = useAppStore((state) => state.appearanceColors);
@@ -154,16 +182,39 @@ export function MonacoDiffView({
   }, []);
 
   const { original, modified, filePath, originalLines, modifiedLines } = useMemo(() => {
+    if (originalContent !== undefined && modifiedContent !== undefined) {
+      return {
+        original: originalContent,
+        modified: modifiedContent,
+        filePath: filePathProp ?? "",
+        originalLines: null as (number | null)[] | null,
+        modifiedLines: null as (number | null)[] | null,
+      };
+    }
     const parsed = parseUnifiedDiffExcerpt(patch);
     return { ...parsed, filePath: filePathProp ?? parsed.filePath };
-  }, [patch, filePathProp]);
+  }, [patch, filePathProp, originalContent, modifiedContent]);
   const applySourceLineNumbers = (editor: Monaco.editor.IStandaloneDiffEditor) => {
-    editor.getOriginalEditor().updateOptions({ lineNumbers: (line) => originalLines[line - 1]?.toString() ?? "⋯" });
-    editor.getModifiedEditor().updateOptions({ lineNumbers: (line) => modifiedLines[line - 1]?.toString() ?? "⋯" });
+    editor.getOriginalEditor().updateOptions({
+      lineNumbers: originalLines ? (line) => originalLines[line - 1]?.toString() ?? "⋯" : "on",
+    });
+    editor.getModifiedEditor().updateOptions({
+      lineNumbers: modifiedLines ? (line) => modifiedLines[line - 1]?.toString() ?? "⋯" : "on",
+    });
   };
   useLayoutEffect(() => {
     if (diffEditorRef.current) applySourceLineNumbers(diffEditorRef.current);
   }, [originalLines, modifiedLines]);
+  useEffect(() => {
+    const model = diffEditorRef.current?.getModifiedEditor()?.getModel();
+    if (!model || model.getValue() === modified) return;
+    suppressOnChangeRef.current = true;
+    try {
+      model.setValue(modified);
+    } finally {
+      suppressOnChangeRef.current = false;
+    }
+  }, [modified]);
   const viewPath = `minicode-diff://preview/${encodeURIComponent(instanceId)}/${encodeURIComponent(filePath || (language === "typescript" ? "preview.ts" : language === "javascript" ? "preview.js" : "preview"))}`;
   const onOwnedMount = useOwnedDiffModelCleanup(viewPath);
   const scriptExtension = /(?:\.d)?\.[cm]?[jt]sx?$/i.exec(filePath)?.[0] ?? (language === "typescript" ? ".ts" : language === "javascript" ? ".js" : "");
@@ -183,7 +234,7 @@ export function MonacoDiffView({
       }}
     >
       {/* Header */}
-      {(filePath || patch || onlyEolChanged) && (
+      {(filePath || patch || onlyEolChanged || headerLabel) && (
         <div
           style={{
             display: "flex",
@@ -204,7 +255,7 @@ export function MonacoDiffView({
           >
             {filePath}
           </span>
-          <span style={{ fontSize: "var(--text-xxs)", color: "var(--text-muted)" }}>{onlyEolChanged ? tr("换行符从 {v0} 改为 {v1}", { v0: original.includes("\r\n") ? "CRLF" : "LF", v1: modified.includes("\r\n") ? "CRLF" : "LF" }) : patch ? tr("仅显示差异片段") : ""}</span>
+          <span style={{ fontSize: "var(--text-xxs)", color: "var(--text-muted)" }}>{headerLabel ?? (onlyEolChanged ? tr("换行符从 {v0} 改为 {v1}", { v0: original.includes("\r\n") ? "CRLF" : "LF", v1: modified.includes("\r\n") ? "CRLF" : "LF" }) : patch ? tr("仅显示差异片段") : "")}</span>
         </div>
       )}
       {/* Editor */}
@@ -232,7 +283,7 @@ export function MonacoDiffView({
           modifiedModelPath={`${viewPath}/modified${scriptExtension}`}
           theme={miniCodeMonacoThemeName(theme)}
           options={{
-            readOnly: true,
+            readOnly,
             renderSideBySide: true,
             minimap: { enabled: false },
             scrollBeyondLastLine: false,
@@ -250,7 +301,16 @@ export function MonacoDiffView({
             monacoRef.current = monaco;
             defineMiniCodeMonacoTheme(monaco, useAppStore.getState().resolvedTheme);
           }}
-          onMount={(editor: Monaco.editor.IStandaloneDiffEditor) => { onOwnedMount(editor); diffEditorRef.current = editor; applySourceLineNumbers(editor); }}
+          onMount={(editor: Monaco.editor.IStandaloneDiffEditor) => {
+            onOwnedMount(editor);
+            diffEditorRef.current = editor;
+            applySourceLineNumbers(editor);
+            contentListenerRef.current?.dispose();
+            contentListenerRef.current = editor.getModifiedEditor().onDidChangeModelContent(() => {
+              if (readOnlyRef.current || suppressOnChangeRef.current) return;
+              onChangeModifiedRef.current?.(editor.getModifiedEditor().getValue());
+            });
+          }}
         />
       </Suspense></div>
     </div>

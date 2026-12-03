@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import re
 import sys
 from pathlib import Path
@@ -13,7 +12,11 @@ from pathlib import Path
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from extract_strip_frames import component_frame_groups, component_group_image
+from extract_strip_frames import (
+    component_frame_groups,
+    component_group_image,
+    load_native_alpha_image,
+)
 
 COLUMNS = 8
 STANDARD_ROWS = 9
@@ -66,36 +69,6 @@ def edge_alpha_count(image: Image.Image, margin: int) -> int:
     ):
         total += sum(alpha.crop(box).histogram()[1:])
     return total
-
-
-def parse_hex_color(value: str) -> tuple[int, int, int]:
-    if not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
-        raise SystemExit(f"invalid chroma key color: {value}; expected #RRGGBB")
-    return tuple(int(value[index : index + 2], 16) for index in (1, 3, 5))
-
-
-def color_distance(
-    red: int,
-    green: int,
-    blue: int,
-    key: tuple[int, int, int],
-) -> float:
-    return math.sqrt((red - key[0]) ** 2 + (green - key[1]) ** 2 + (blue - key[2]) ** 2)
-
-
-def remove_chroma_background(
-    image: Image.Image,
-    chroma_key: tuple[int, int, int],
-    threshold: float,
-) -> Image.Image:
-    rgba = image.convert("RGBA")
-    pixels = rgba.load()
-    for y in range(rgba.height):
-        for x in range(rgba.width):
-            red, green, blue, alpha = pixels[x, y]
-            if color_distance(red, green, blue, chroma_key) <= threshold:
-                pixels[x, y] = (0, 0, 0, 0)
-    return rgba
 
 
 def fit_to_cell(image: Image.Image) -> Image.Image:
@@ -285,7 +258,7 @@ def clear_transparent_rgb(image: Image.Image) -> Image.Image:
 
 def load_base_rows(base_atlas_path: Path) -> Image.Image:
     with Image.open(base_atlas_path) as opened:
-        base = opened.convert("RGBA")
+        base = load_native_alpha_image(opened, base_atlas_path)
     if base.width != ATLAS_WIDTH or base.height not in {
         STANDARD_ATLAS_HEIGHT,
         EXTENDED_ATLAS_HEIGHT,
@@ -300,13 +273,13 @@ def load_base_rows(base_atlas_path: Path) -> Image.Image:
     return extended
 
 
-def extract_row_strip_cells(
-    row_strip_path: Path,
-    chroma_key: tuple[int, int, int],
-    threshold: float,
-) -> list[Image.Image]:
-    with Image.open(row_strip_path) as opened:
-        strip = remove_chroma_background(opened, chroma_key, threshold)
+def load_source_image(path: Path) -> Image.Image:
+    with Image.open(path) as opened:
+        return load_native_alpha_image(opened, path)
+
+
+def extract_row_strip_cells(row_strip_path: Path) -> list[Image.Image]:
+    strip = load_source_image(row_strip_path)
 
     groups = component_frame_groups(strip, COLUMNS)
     if groups is None:
@@ -358,11 +331,7 @@ def image_files(path: Path) -> list[Path]:
     return sorted(p for p in path.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES)
 
 
-def load_look_cells_from_dir(
-    cells_dir: Path,
-    chroma_key: tuple[int, int, int],
-    threshold: float,
-) -> list[Image.Image]:
+def load_look_cells_from_dir(cells_dir: Path) -> list[Image.Image]:
     files = image_files(cells_dir)
     cells_by_label: dict[str, Path] = {}
     for path in files:
@@ -380,45 +349,28 @@ def load_look_cells_from_dir(
 
     cells: list[Image.Image] = []
     for path in ordered_files:
-        with Image.open(path) as opened:
-            cell = remove_chroma_background(opened, chroma_key, threshold)
-        cells.append(cell)
+        cells.append(load_source_image(path))
     return cells
 
 
-def load_look_cells(
-    args: argparse.Namespace,
-    chroma_key: tuple[int, int, int],
-) -> list[Image.Image]:
+def load_look_cells(args: argparse.Namespace) -> list[Image.Image]:
     if args.look_cells_dir:
-        return load_look_cells_from_dir(
-            Path(args.look_cells_dir).expanduser().resolve(),
-            chroma_key,
-            args.chroma_threshold,
-        )
+        return load_look_cells_from_dir(Path(args.look_cells_dir).expanduser().resolve())
 
     if not args.look_row_9:
         raise SystemExit("provide either --look-cells-dir or --look-row-9")
 
-    row_9_cells = extract_row_strip_cells(
-        Path(args.look_row_9).expanduser().resolve(),
-        chroma_key,
-        args.chroma_threshold,
-    )
+    row_9_cells = extract_row_strip_cells(Path(args.look_row_9).expanduser().resolve())
     if not args.look_row_10:
         return row_9_cells
 
-    row_10_cells = extract_row_strip_cells(
-        Path(args.look_row_10).expanduser().resolve(),
-        chroma_key,
-        args.chroma_threshold,
-    )
+    row_10_cells = extract_row_strip_cells(Path(args.look_row_10).expanduser().resolve())
     return [*row_9_cells, *row_10_cells]
 
 
 def load_registered_row(path: Path) -> list[Image.Image]:
     with Image.open(path) as opened:
-        row = opened.convert("RGBA")
+        row = load_native_alpha_image(opened, path)
     if row.size != (ATLAS_WIDTH, CELL_HEIGHT):
         raise SystemExit(
             f"registered row must be {ATLAS_WIDTH}x{CELL_HEIGHT}; got {row.width}x{row.height}"
@@ -447,14 +399,11 @@ def load_registration_scale(path: Path) -> float:
 def load_neutral_cell(
     neutral_cell_path: Path | None,
     atlas: Image.Image,
-    chroma_key: tuple[int, int, int],
-    threshold: float,
 ) -> Image.Image:
     if neutral_cell_path is None:
         return base_neutral_cell(atlas)
 
-    with Image.open(neutral_cell_path) as opened:
-        return fit_to_cell(remove_chroma_background(opened, chroma_key, threshold))
+    return fit_to_cell(load_source_image(neutral_cell_path))
 
 
 def atlas_cell(atlas: Image.Image, row: int, column: int) -> Image.Image:
@@ -490,7 +439,8 @@ def paste_neutral_cell(
     atlas: Image.Image,
     neutral: Image.Image,
 ) -> None:
-    atlas.alpha_composite(neutral, (6 * CELL_WIDTH, 0))
+    # Reassembly replaces the cell without accumulating alpha or retaining old pixels.
+    atlas.paste(neutral, (6 * CELL_WIDTH, 0))
 
 
 def write_manifest(path: Path, atlas_path: Path) -> None:
@@ -556,8 +506,6 @@ def main() -> None:
     parser.add_argument("--registration-manifest-output")
     parser.add_argument("--webp-output")
     parser.add_argument("--manifest-output")
-    parser.add_argument("--chroma-key", default="#00FF00")
-    parser.add_argument("--chroma-threshold", type=float, default=96.0)
     parser.add_argument("--edge-margin", type=int, default=DEFAULT_EDGE_MARGIN)
     parser.add_argument(
         "--edge-pixel-threshold",
@@ -566,23 +514,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    chroma_key = parse_hex_color(args.chroma_key)
     atlas = load_base_rows(Path(args.base_atlas).expanduser().resolve())
     neutral = load_neutral_cell(
         Path(args.neutral_cell).expanduser().resolve() if args.neutral_cell else None,
         atlas,
-        chroma_key,
-        args.chroma_threshold,
     )
     if args.registered_row_9:
         if not args.look_row_10 or not args.row_9_registration:
             raise SystemExit("--registered-row-9 requires --look-row-10 and --row-9-registration")
         row_9_cells = load_registered_row(Path(args.registered_row_9).expanduser().resolve())
-        row_10_cells = extract_row_strip_cells(
-            Path(args.look_row_10).expanduser().resolve(),
-            chroma_key,
-            args.chroma_threshold,
-        )
+        row_10_cells = extract_row_strip_cells(Path(args.look_row_10).expanduser().resolve())
         row_10_cells = normalize_cells_to_reference(
             row_10_cells,
             neutral,
@@ -596,7 +537,7 @@ def main() -> None:
         )
         cells = [*row_9_cells, *row_10_cells]
     else:
-        cells = load_look_cells(args, chroma_key)
+        cells = load_look_cells(args)
         target = cell_geometry(neutral)
         if target is None:
             raise SystemExit("neutral reference cell must contain visible pixels")

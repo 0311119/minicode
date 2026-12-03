@@ -2482,7 +2482,7 @@ def store_result(
         result_event.data["streaming_announcement"] = False
         if command_execution_started_at is not None:
             result_event.data["execution_started_at"] = command_execution_started_at
-    for key in ("stdout_preview", "stderr_preview", "exit_code"):
+    for key in ("stdout_preview", "stderr_preview", "exit_code", "command_id", "process_status"):
         if truncated.runtime_metadata.get(key) is not None:
             result_event.data[key] = truncated.runtime_metadata[key]
     if committed_record.recipient_id is not None:

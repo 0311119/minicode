@@ -306,13 +306,39 @@ class ExecutorSkillCatalog:
                     for entry in self.entries):
                     raise RequiredSkillUnavailableError(f"Required skill {json.dumps(name, ensure_ascii=False)} from environment {json.dumps(requirement.environment_id, ensure_ascii=False)} is unavailable")
 
+    def _resolve_entry(self, package: str, *, unavailable_message: str) -> tuple[ExecutorSkillEntry, str]:
+        raw_package = str(package or "")
+        resolved_package = raw_package
+        alias, separator, rest = raw_package.partition("/")
+        expanded_alias = bool(separator and alias in self.aliases)
+        if expanded_alias:
+            resolved_package = self.aliases[alias].rstrip("/") + "/" + rest
+        entry = next((entry for entry in self.entries if entry.enabled and entry.package == resolved_package), None)
+        if entry is not None:
+            return entry, resolved_package
+        if raw_package.startswith("skill://") or expanded_alias:
+            raise ValueError(unavailable_message)
+        matches = [
+            item for item in self.entries
+            if item.enabled
+            and item.allow_implicit_invocation
+            and all(_bounded_handle(value) for value in (item.authority_id, item.package, item.main_resource))
+            and (item.name == raw_package or _utf8_prefix(item.name, 256) == raw_package)
+        ]
+        if len(matches) == 1:
+            return matches[0], matches[0].package
+        if len(matches) > 1:
+            raise ValueError(
+                f"Skill name {json.dumps(raw_package, ensure_ascii=False)} is ambiguous across multiple packages; "
+                "call skills.list and pass an explicit package handle"
+            )
+        raise ValueError(unavailable_message)
+
     async def read(self, package: str, resource: str | None = None) -> tuple[ExecutorSkillEntry, str, str]:
-        alias, separator, rest = package.partition("/")
-        if separator and alias in self.aliases:
-            package = self.aliases[alias].rstrip("/") + "/" + rest
-        entry = next((entry for entry in self.entries if entry.enabled and entry.package == package), None)
-        if entry is None:
-            raise ValueError("Skill package is unavailable from the current executor catalog")
+        entry, package = self._resolve_entry(
+            package,
+            unavailable_message="Skill package is unavailable from the current executor catalog",
+        )
         requested = resource or entry.main_resource
         prefix = package.rstrip("/") + "/"
         relative = requested.removeprefix(prefix)
@@ -399,12 +425,10 @@ class ExecutorSkillCatalog:
 
     async def read_page(self, package: str, resource: str | None = None, *, cursor: str | None = None,
         response_byte_budget: int = MAX_RESPONSE_BYTES) -> dict:
-        alias, separator, rest = package.partition("/")
-        if separator and alias in self.aliases:
-            package = self.aliases[alias].rstrip("/") + "/" + rest
-        entry = next((entry for entry in self.entries if entry.enabled and entry.package == package), None)
-        if entry is None:
-            raise ValueError("skill package is not available")
+        entry, package = self._resolve_entry(
+            package,
+            unavailable_message="skill package is not available",
+        )
         cache_key = package, resource or entry.main_resource
         if cursor is not None and self.read_snapshot is not None and self.read_snapshot[0] == cache_key:
             _, entry, requested, contents = self.read_snapshot

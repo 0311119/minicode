@@ -162,9 +162,37 @@ class HookDefinition:
 
 
 @dataclass(frozen=True)
+class HookLoadError:
+    path: str
+    message: str
+    source: HookSource = HookSource.UNKNOWN
+    is_managed: bool = False
+    plugin_id: str = ""
+    cwd: str = ""
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "message": self.message,
+        }
+
+
+@dataclass(frozen=True)
+class HookLoadWarning:
+    message: str
+    source: HookSource = HookSource.UNKNOWN
+    source_path: str = ""
+    is_managed: bool = False
+    plugin_id: str = ""
+    cwd: str = ""
+
+
+@dataclass(frozen=True)
 class HookSnapshot:
     entries: tuple[HookDefinition, ...] = ()
     warnings: tuple[str, ...] = ()
+    errors: tuple[HookLoadError, ...] = ()
+    warning_records: tuple[HookLoadWarning, ...] = ()
     config_fingerprint: str = ""
     workspace_trusted: bool = True
     disabled_reason: str = ""
@@ -212,6 +240,7 @@ class HookSnapshot:
             "workspace_trusted": self.workspace_trusted,
             "disabled_reason": self.disabled_reason or None,
             "warnings": list(self.warnings),
+            "errors": [error.to_payload() for error in self.errors],
             "hooks": [entry.to_payload() for entry in self.entries],
         }
 

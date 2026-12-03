@@ -1514,3 +1514,7 @@ kbd {
 .mc-menu-item[aria-expanded="true"]:not(:disabled) {
   background: var(--surface-hover) !important;
 }
+
+html[data-full-width-pages="true"] {
+  --mc-chat-width: 100%;
+}

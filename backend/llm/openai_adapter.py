@@ -664,6 +664,23 @@ def _responses_sse_headers(headers: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _is_codex_backend_url(url: str) -> bool:
+    parsed = urlsplit(str(url or ""))
+    host = (parsed.hostname or "").strip().lower()
+    if host not in {"chatgpt.com", "chat.openai.com"}:
+        return False
+    return "/backend-api/codex" in (parsed.path or "")
+
+
+def _encode_zstd_json_payload(payload: dict[str, Any]) -> bytes | None:
+    try:
+        import zstandard
+    except ImportError:
+        return None
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return zstandard.ZstdCompressor(level=3).compress(raw)
+
+
 @asynccontextmanager
 async def _openai_http_stream(
     client: Any,
@@ -672,6 +689,7 @@ async def _openai_http_stream(
     *,
     headers: dict[str, Any],
     json_payload: dict[str, Any],
+    compress_zstd: bool = False,
 ) -> AsyncIterator[Any]:
     """Open a raw stream with an explicit response close boundary.
 
@@ -683,15 +701,27 @@ async def _openai_http_stream(
     lightweight test doubles retain the older context-manager contract.
     """
 
+    compressed_body = _encode_zstd_json_payload(json_payload) if compress_zstd else None
+    request_headers = (
+        {**headers, "Content-Encoding": "zstd", "Content-Type": "application/json"}
+        if compressed_body is not None
+        else headers
+    )
+    request_kwargs = (
+        {"content": compressed_body}
+        if compressed_body is not None
+        else {"json": json_payload}
+    )
+
     build_request = getattr(client, "build_request", None)
     send = getattr(client, "send", None)
     if callable(build_request) and callable(send):
         request = build_request(
             method,
             url,
-            headers=headers,
-            json=json_payload,
+            headers=request_headers,
             timeout=None,
+            **request_kwargs,
         )
         response = await send(request, stream=True)
         try:
@@ -705,9 +735,9 @@ async def _openai_http_stream(
     async with client.stream(
         method,
         url,
-        headers=headers,
-        json=json_payload,
+        headers=request_headers,
         timeout=None,
+        **request_kwargs,
     ) as response:
         yield response
 
@@ -2426,6 +2456,8 @@ class OpenAIAdapter(LLMAdapter):
         self._responses_turn_states: dict[tuple[str, ...], str] = {}
         self._remote_compaction_support: str | None = None
         self._compaction_image_budget = True
+        self._compaction_stream_max_retries: int | None = None
+        self._retain_client_developer_messages = False
         self._session_warmups: dict[tuple[str, ...], tuple[asyncio.Task, float, str]] = {}
         self._session_warmup_tasks: dict[asyncio.Task, tuple[str, ...]] = {}
         self._http_client: httpx.AsyncClient | None = http_client
@@ -2673,13 +2705,24 @@ class OpenAIAdapter(LLMAdapter):
     def native_context_origin(self) -> str:
         return responses_context_origin(_normalized_openai_base_url(self._settings.base_url)) if self._settings.wire_api == "responses" else ""
 
-    def configure_remote_compaction(self, support: str, *, charge_images: bool = True) -> None:
+    def configure_remote_compaction(
+        self,
+        support: str,
+        *,
+        charge_images: bool = True,
+        retain_client_developer_messages: bool | None = None,
+        stream_max_retries: int | None = None,
+    ) -> None:
         if support not in {"unsupported", "v2"}:
             raise ValueError("Provider capabilities.remote_compaction must be unsupported or v2")
         if support == "v2" and self._settings.wire_api != "responses":
             raise ValueError("Remote compaction V2 requires the Responses API")
         self._remote_compaction_support = support
         self._compaction_image_budget = charge_images
+        if retain_client_developer_messages is not None:
+            self._retain_client_developer_messages = bool(retain_client_developer_messages)
+        if stream_max_retries is not None and not isinstance(stream_max_retries, bool):
+            self._compaction_stream_max_retries = max(0, int(stream_max_retries))
 
     @property
     def remote_compaction_v2(self) -> bool:
@@ -3335,6 +3378,15 @@ class OpenAIAdapter(LLMAdapter):
             data = response.json()
         return _json_to_namespace(data)
 
+    def _should_compress_request(self, request_url: str) -> bool:
+        if not bool(getattr(self._settings, "enable_request_compression", False)):
+            return False
+        if str(getattr(self._settings, "provider", "") or "").strip().lower() != "openai":
+            return False
+        if getattr(self._settings, "aws", None) is not None:
+            return False
+        return _is_codex_backend_url(request_url)
+
     async def _emit_responses_http_stream_events(
         self,
         payload: dict[str, Any],
@@ -3356,12 +3408,14 @@ class OpenAIAdapter(LLMAdapter):
         if wire_payload_sink is not None:
             wire_payload_sink.clear()
             wire_payload_sink.update(sent_payload)
+        target_url = request_url if request_url is not None else self._responses_url()
         async with _openai_http_stream(
             self._http_client,
             "POST",
-            request_url if request_url is not None else self._responses_url(),
+            target_url,
             headers=_responses_sse_headers(headers),
             json_payload=sent_payload,
+            compress_zstd=self._should_compress_request(target_url),
         ) as response:
             if update_turn_state:
                 self._remember_responses_turn_state(metadata, getattr(response, "headers", None))

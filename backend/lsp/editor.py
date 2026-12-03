@@ -7,6 +7,7 @@ language servers keep their separate permission-bound manager.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import os
@@ -19,11 +20,97 @@ from typing import Any, Callable, Coroutine
 
 from backend.config import PROJECT_ROOT
 from backend.runtime_env import sanitized_subprocess_env
-from backend.lsp.client import LSPClient, LSPTransportClosed
+from backend.lsp.client import LSPClient, LSPTransportClosed, _uri_to_path
 from backend.subprocesses import communicate, spawn_exec, terminate_process_tree
 
 
 _CLANGD_DIR_VERSION_RE = re.compile(r"clangd[_-]([0-9]+(?:\.[0-9]+)*)")
+CUSTOM_LSP_LANGUAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._+-]{0,31}$")
+_BUILTIN_SYSTEM_LSP_SERVERS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "go": ("gopls", "gopls", ()),
+    "rust": ("rust-analyzer", "rust-analyzer", ()),
+}
+
+_SEMANTIC_TOKEN_TYPES = (
+    "namespace", "type", "class", "enum", "interface", "struct",
+    "typeParameter", "parameter", "variable", "property", "enumMember",
+    "event", "function", "method", "macro", "keyword", "modifier",
+    "comment", "string", "number", "regexp", "operator", "decorator",
+)
+_SEMANTIC_TOKEN_TYPE_INDEX = {name: idx for idx, name in enumerate(_SEMANTIC_TOKEN_TYPES)}
+
+_SEMANTIC_TOKEN_MODIFIERS = (
+    "declaration", "definition", "readonly", "static", "deprecated",
+    "abstract", "async", "modification", "documentation", "defaultLibrary",
+)
+_SEMANTIC_TOKEN_MODIFIER_INDEX = {name: idx for idx, name in enumerate(_SEMANTIC_TOKEN_MODIFIERS)}
+
+
+def _remap_semantic_tokens(raw_result: Any, server_legend: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_result, dict):
+        return None
+    raw_data = raw_result.get("data")
+    if not isinstance(raw_data, list):
+        return None
+
+    legend = server_legend if isinstance(server_legend, dict) else {}
+    server_types = legend.get("tokenTypes") if isinstance(legend.get("tokenTypes"), list) else None
+    server_mods = legend.get("tokenModifiers") if isinstance(legend.get("tokenModifiers"), list) else None
+
+    type_map: list[int | None] | None = None
+    if server_types is not None:
+        type_map = [_SEMANTIC_TOKEN_TYPE_INDEX.get(str(name)) for name in server_types]
+
+    mod_masks: list[int] | None = None
+    if server_mods is not None:
+        mod_masks = [
+            (1 << _SEMANTIC_TOKEN_MODIFIER_INDEX[str(name)])
+            if str(name) in _SEMANTIC_TOKEN_MODIFIER_INDEX
+            else 0
+            for name in server_mods
+        ]
+
+    remapped: list[int] = []
+    carry_line = 0
+    carry_start = 0
+    limit = len(raw_data) - (len(raw_data) % 5)
+    for idx in range(0, limit, 5):
+        dl, ds, length, token_type, token_mods = (
+            int(raw_data[idx]),
+            int(raw_data[idx + 1]),
+            int(raw_data[idx + 2]),
+            int(raw_data[idx + 3]),
+            int(raw_data[idx + 4]),
+        )
+        eff_line = carry_line + dl
+        eff_start = (carry_start + ds) if dl == 0 else ds
+
+        if type_map is not None:
+            mapped_type = type_map[token_type] if 0 <= token_type < len(type_map) else None
+        else:
+            mapped_type = token_type if 0 <= token_type < len(_SEMANTIC_TOKEN_TYPES) else None
+
+        if mapped_type is None or length <= 0:
+            carry_line = eff_line
+            carry_start = eff_start
+            continue
+
+        if mod_masks is not None:
+            mapped_mods = 0
+            for bit_idx, mask in enumerate(mod_masks):
+                if mask and (token_mods & (1 << bit_idx)):
+                    mapped_mods |= mask
+        else:
+            mapped_mods = token_mods & ((1 << len(_SEMANTIC_TOKEN_MODIFIERS)) - 1)
+
+        remapped.extend((eff_line, eff_start, length, mapped_type, mapped_mods))
+        carry_line = 0
+        carry_start = 0
+
+    payload: dict[str, Any] = {"data": remapped}
+    if isinstance(raw_result.get("resultId"), str) and raw_result["resultId"]:
+        payload["resultId"] = raw_result["resultId"]
+    return payload
 
 
 def _language_services_directory() -> Path:
@@ -37,14 +124,66 @@ def _language_services_directory() -> Path:
     )
 
 
-def _server_id_for_language(language: str) -> str:
+def _server_id_for_language(language: str, *, custom_spec: dict[str, Any] | None = None) -> str:
+    if custom_spec is not None and custom_spec.get("server_id"):
+        return str(custom_spec["server_id"])
     if language == "python":
         return "pyright"
     if language == "yaml":
         return "yaml-language-server"
     if language in {"c", "cpp"}:
         return "clangd"
+    if language in _BUILTIN_SYSTEM_LSP_SERVERS:
+        return _BUILTIN_SYSTEM_LSP_SERVERS[language][0]
     return language
+
+
+def load_custom_editor_lsp_servers(workspace_root: str | Path | None = None) -> dict[str, dict[str, Any]]:
+    """Read custom `lsp.servers` entries from effective config layers."""
+    try:
+        from backend.config import load_config_layer_stack
+
+        cwd = Path(workspace_root) if workspace_root and "://" not in str(workspace_root) else None
+        effective = load_config_layer_stack(cwd=cwd).effective_config()
+    except Exception:
+        return {}
+
+    lsp_section = effective.get("lsp")
+    if not isinstance(lsp_section, dict):
+        return {}
+    raw_servers = lsp_section.get("servers")
+    if not isinstance(raw_servers, dict):
+        return {}
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for raw_lang, raw_spec in raw_servers.items():
+        lang = str(raw_lang or "").strip().lower()
+        if not CUSTOM_LSP_LANGUAGE_RE.match(lang) or not isinstance(raw_spec, dict):
+            continue
+        command = str(raw_spec.get("command") or "").strip()
+        if not command:
+            continue
+        raw_args = raw_spec.get("args", [])
+        if not isinstance(raw_args, list) or not all(isinstance(arg, str) for arg in raw_args):
+            continue
+        init_opts = raw_spec.get("initializationOptions")
+        if init_opts is None:
+            init_opts = raw_spec.get("initialization_options")
+        if init_opts is not None and not isinstance(init_opts, dict):
+            init_opts = None
+        settings = raw_spec.get("settings")
+        if settings is not None and not isinstance(settings, dict):
+            settings = None
+        server_id = str(raw_spec.get("serverId") or raw_spec.get("server_id") or "").strip() or Path(command).stem or lang
+        parsed[lang] = {
+            "language": lang,
+            "server_id": server_id,
+            "command": command,
+            "args": list(raw_args),
+            "initialization_options": dict(init_opts) if init_opts is not None else None,
+            "settings": dict(settings) if settings is not None else {},
+        }
+    return parsed
 
 
 def _read_npm_package_version(package_json: Path) -> str:
@@ -63,11 +202,59 @@ def _parse_clangd_version(path: str | Path | None) -> str:
     return match.group(1) if match else ""
 
 
-def resolve_editor_language_server_binary(language: str) -> dict[str, Any]:
+def _resolve_command_executable(raw_command: str) -> str | None:
+    candidate = str(raw_command or "").strip()
+    if not candidate:
+        return None
+    expanded = Path(candidate).expanduser()
+    if os.path.isabs(candidate) or "/" in candidate or "\\" in candidate:
+        return str(expanded) if expanded.is_file() else None
+    return shutil.which(candidate)
+
+
+def resolve_editor_language_server_binary(
+    language: str,
+    *,
+    workspace_root: str | Path | None = None,
+) -> dict[str, Any]:
     """Resolve binary metadata and installation status for a supported editor LSP language."""
+    normalized = str(language or "").strip().lower()
+    custom_spec = load_custom_editor_lsp_servers(workspace_root).get(normalized)
+    if custom_spec is not None:
+        command = _resolve_command_executable(custom_spec["command"])
+        return {
+            "server_id": custom_spec["server_id"],
+            "installed": bool(command),
+            "command": command,
+            "entry_path": command,
+            "args": list(custom_spec["args"]),
+            "initialization_options": custom_spec["initialization_options"],
+            "settings": dict(custom_spec["settings"]),
+            "version": "",
+            "managed": False,
+            "can_remove": False,
+            "custom": True,
+        }
+    if normalized in _BUILTIN_SYSTEM_LSP_SERVERS:
+        server_id, binary_name, default_args = _BUILTIN_SYSTEM_LSP_SERVERS[normalized]
+        command = shutil.which(binary_name)
+        return {
+            "server_id": server_id,
+            "installed": bool(command),
+            "command": command,
+            "entry_path": command,
+            "args": list(default_args),
+            "initialization_options": None,
+            "settings": {},
+            "version": "",
+            "managed": False,
+            "can_remove": False,
+            "custom": False,
+        }
+
     directory = _language_services_directory()
-    server_id = _server_id_for_language(language)
-    if language in {"c", "cpp"}:
+    server_id = _server_id_for_language(normalized)
+    if normalized in {"c", "cpp"}:
         bundled = directory / "clangd/clangd_23.1.0/bin/clangd.exe"
         which_clangd = shutil.which("clangd")
         command = str(bundled) if bundled.is_file() else which_clangd
@@ -83,7 +270,7 @@ def resolve_editor_language_server_binary(language: str) -> dict[str, Any]:
     node_command = os.environ.get("MINICODE_EDITOR_NODE") or shutil.which("node")
     relative_entry = (
         "pyright/langserver.index.js"
-        if language == "python"
+        if normalized == "python"
         else "yaml-language-server/bin/yaml-language-server"
     )
     entry = directory / "node_modules" / relative_entry
@@ -298,8 +485,16 @@ class EditorLanguageServers:
                     await client.stop()
                 self._check_snapshot(key, documents, snapshot_revision)
                 if executor is None:
-                    resolved = resolve_editor_language_server_binary(language)
-                    if language in {"c", "cpp"}:
+                    resolved = resolve_editor_language_server_binary(language, workspace_root=root)
+                    if resolved.get("custom") or language in _BUILTIN_SYSTEM_LSP_SERVERS:
+                        command = resolved["command"]
+                        if not command:
+                            label = resolved.get("server_id") or language
+                            raise RuntimeError(f"语言服务 {label}（{language}）不可用或未在 PATH 中安装。")
+                        args = list(resolved.get("args") or ())
+                        initialization_options = resolved.get("initialization_options")
+                        configured_settings = dict(resolved.get("settings") or {})
+                    elif language in {"c", "cpp"}:
                         command = resolved["command"]
                         if not command:
                             raise RuntimeError("C/C++ 语言服务尚未准备，请运行 desktop 的 npm run clangd:prepare。")
@@ -309,6 +504,7 @@ class EditorLanguageServers:
                         # otherwise a new include can return an empty symbol list.
                         args = ["--sync", "--use-dirty-headers", "--background-index", "--clang-tidy", "--completion-parse=always", "--completion-style=detailed", "--header-insertion=never", *driver_args]
                         initialization_options = {"fallbackFlags": flags}
+                        configured_settings = {}
                     else:
                         command = resolved["command"]
                         entry_path = resolved["entry_path"]
@@ -318,6 +514,7 @@ class EditorLanguageServers:
                             )
                         args = [str(entry_path), "--stdio"]
                         initialization_options = None
+                        configured_settings = None
                     self._check_snapshot(key, documents, snapshot_revision)
                     client = LSPClient(
                         command,
@@ -327,7 +524,9 @@ class EditorLanguageServers:
                         initialization_options=initialization_options,
                     )
                     settings = (
-                        {
+                        configured_settings
+                        if configured_settings is not None
+                        else {
                             "python": {
                                 "analysis": {
                                     "diagnosticMode": "openFilesOnly",
@@ -444,10 +643,104 @@ class EditorLanguageServers:
                 result = await self._await_document_operation(key, documents, snapshot_revision, format_python)
             elif method == "codeAction" and not client.capabilities.get("codeActionProvider"):
                 result = []
+            elif method == "documentHighlight" and not client.capabilities.get("documentHighlightProvider"):
+                result = []
+            elif method == "typeDefinition" and not client.capabilities.get("typeDefinitionProvider"):
+                result = []
+            elif method == "implementation" and not client.capabilities.get("implementationProvider"):
+                result = []
+            elif method == "inlayHint" and not client.capabilities.get("inlayHintProvider"):
+                result = []
+            elif method == "workspaceSymbol":
+                if not client.capabilities.get("workspaceSymbolProvider"):
+                    result = []
+                else:
+                    result = await self._await_document_operation(
+                        key,
+                        documents,
+                        snapshot_revision,
+                        lambda: client._send_request("workspace/symbol", params),
+                    )
+            elif method == "semanticTokens":
+                provider = client.capabilities.get("semanticTokensProvider")
+                supports_full = isinstance(provider, dict) and bool(provider.get("full"))
+                if not supports_full:
+                    result = None
+                else:
+                    raw = await self._await_document_operation(
+                        key,
+                        documents,
+                        snapshot_revision,
+                        lambda: client._send_request("textDocument/semanticTokens/full", params),
+                    )
+                    result = _remap_semantic_tokens(raw, provider.get("legend"))
             else:
                 result = await self._await_document_operation(key, documents, snapshot_revision, lambda: client._send_request(f"textDocument/{method}", params))
             self._check_snapshot(key, documents, snapshot_revision)
-            return {"result": result, "capabilities": client.capabilities, "snapshot_revision": snapshot_revision}
+            response = {"result": result, "capabilities": client.capabilities, "snapshot_revision": snapshot_revision}
+            if method in {"codeAction", "rename"}:
+                # didChange/refresh versions belong to the LSP connection, not
+                # Monaco. Keep the exact current mapping while this request's
+                # snapshot is still protected by the language-client lock.
+                response["document_versions"] = [
+                    {"uri": client._path_to_uri(document["path"]), "document_id": document["document_id"],
+                     "lsp_version": client._opened_files[document["path"]][0], "model_version": document["model_version"]}
+                    for document in documents if document["path"] in client._opened_files
+                ]
+            if method == "rename" and executor is None:
+                target_file_hashes = self._closed_target_file_hashes(
+                    client, root, documents, result
+                )
+                if target_file_hashes:
+                    response["target_file_hashes"] = target_file_hashes
+            return response
+
+    def _closed_target_file_hashes(
+        self,
+        client: Any,
+        root: Path,
+        documents: list[dict[str, Any]],
+        result: Any,
+    ) -> dict[str, str]:
+        if not isinstance(result, dict):
+            return {}
+        uris: list[str] = []
+        document_changes = result.get("documentChanges")
+        if isinstance(document_changes, list):
+            for entry in document_changes:
+                if isinstance(entry, dict):
+                    uri = (entry.get("textDocument") or {}).get("uri")
+                    if isinstance(uri, str) and uri:
+                        uris.append(uri)
+        else:
+            changes = result.get("changes")
+            if isinstance(changes, dict):
+                uris.extend(uri for uri in changes if isinstance(uri, str) and uri)
+        if not uris:
+            return {}
+
+        opened_keys = {self._path_key(document["path"]) for document in documents}
+        opened_keys.update(self._path_key(path) for path in getattr(client, "_opened_files", {}))
+        resolved_root = root.resolve()
+        hashes: dict[str, str] = {}
+        runner = getattr(client, "_sandbox_runner", None)
+        for uri in dict.fromkeys(uris):
+            try:
+                raw_path = _uri_to_path(uri)
+                if runner is not None and hasattr(runner, "unmap_path_from_sandbox"):
+                    raw_path = runner.unmap_path_from_sandbox(raw_path)
+                target = Path(raw_path).resolve()
+                target.relative_to(resolved_root)
+            except (OSError, ValueError):
+                continue
+            if self._path_key(str(target)) in opened_keys or not target.is_file():
+                continue
+            try:
+                content = target.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            hashes[uri] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        return hashes
 
     async def _stop_context(self, key):
         client = self.clients.get(key)

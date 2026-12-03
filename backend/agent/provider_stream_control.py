@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
-from contextlib import suppress
+from collections.abc import AsyncIterator, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import Context
 from dataclasses import dataclass
 from typing import Any
@@ -114,6 +114,104 @@ async def apply_provider_chunk_steer(
     )
     stream_text.reset_for_retry()
     yield ProviderSteerResult(True)
+
+
+@contextmanager
+def steer_wait_context(
+    turn_kernel: Any,
+    stream_state: Any,
+    pending_tool_calls: Any,
+    awaiting_trailing_tool_done: bool,
+) -> Iterator[asyncio.Event | None]:
+    """Attach the turn kernel's steer wake event only when pre-tool steer is allowed."""
+    with ExitStack() as wait_stack:
+        if (
+            not stream_state.committed_tool_ids
+            and not pending_tool_calls
+            and not awaiting_trailing_tool_done
+            and callable(getattr(turn_kernel, "steer_wake_event", None))
+        ):
+            yield wait_stack.enter_context(turn_kernel.steer_wake_event())
+        else:
+            yield None
+
+
+async def handle_provider_wait_steer(
+    *,
+    turn_kernel: Any,
+    context_builder: Any,
+    stream_text: Any,
+    stream_state: Any,
+    visible_text_sanitizer: Any,
+    live_text_streaming: bool,
+    state: Any,
+    tool_tracker: Any,
+    stream_iter: Any,
+    provider_attempt: Any,
+    close_stream: Any,
+    model_hooks: Any,
+    usage: Any,
+) -> AsyncIterator[AgentEvent | ProviderSteerResult]:
+    """Apply a queued steer on provider wait wake and settle hooks if steered."""
+    steer_result = None
+    async for steer_update in apply_provider_chunk_steer(
+        steer_eligible=True,
+        turn_kernel=turn_kernel,
+        context_builder=context_builder,
+        stream_text=stream_text,
+        stream_state=stream_state,
+        visible_text_sanitizer=visible_text_sanitizer,
+        live_text_streaming=live_text_streaming,
+        state=state,
+        tool_tracker=tool_tracker,
+        stream_iter=stream_iter,
+        provider_attempt=provider_attempt,
+        close_stream=close_stream,
+    ):
+        if isinstance(steer_update, ProviderSteerResult):
+            steer_result = steer_update
+        else:
+            yield steer_update
+    if steer_result is not None and steer_result.steered:
+        for hook_event in await model_hooks.settle(
+            "cancelled", usage=usage, reported=provider_attempt.usage_reported
+        ):
+            yield hook_event
+        yield ProviderSteerResult(True)
+    else:
+        yield ProviderSteerResult(False)
+
+
+async def handle_provider_wait_finish(
+    *,
+    model_hooks: Any,
+    usage: Any,
+    provider_attempt: Any,
+    tool_stream: Any,
+    stream_state: Any,
+    stream_text: Any,
+    visible_text_sanitizer: Any,
+    live_text_streaming: bool,
+    awaiting_trailing_tool_done: bool,
+) -> AsyncIterator[AgentEvent]:
+    """Settle model hooks and flush pending text when provider wait ends abruptly."""
+    for hook_event in await model_hooks.settle(
+        "failed",
+        error="Provider stream ended before its terminal event",
+        usage=usage,
+        reported=provider_attempt.usage_reported,
+        tool_stream=tool_stream,
+    ):
+        yield hook_event
+    async for projected in finish_provider_text_item(
+        stream_state=stream_state,
+        stream_text=stream_text,
+        visible_text_sanitizer=visible_text_sanitizer,
+        live_text_streaming=live_text_streaming,
+        awaiting_trailing_done=awaiting_trailing_tool_done,
+        process_event_factory=model_process_text_event,
+    ):
+        yield projected
 
 
 async def reset_for_provider_retry(

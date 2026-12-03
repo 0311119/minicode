@@ -2,9 +2,10 @@ import type * as Monaco from "monaco-editor/editor/editor.api.js";
 import type { EditorTab } from "../stores/types";
 import type { WorkspaceProjectIndex, WorkspaceProjectIndexFile } from "../protocol/workspace";
 import { useAppStore } from "../stores";
-import { editorPathsEqual } from "../stores/shared-helpers";
+import { editorPathsEqual, normalizeEditorPath } from "../stores/shared-helpers";
 import { isWindowsLikeWorkspacePath, workspacePathWithin, workspaceRootsEqual } from "../lib/workspace-path";
 import { editorModelUri, setWorkspaceTypeScriptFiles } from "./monacoLanguageServices";
+import { retainsWorkspaceBufferEditModel } from "./applyWorkspaceBufferEdits";
 import { installWorkspaceBulkEditUndo } from "./workspaceBulkEditUndo";
 import { editorFileLimitReason } from "../lib/editor-file-policy";
 
@@ -42,7 +43,13 @@ export class WorkspaceModelIndex {
     });
     this.bulkUndo = installWorkspaceBulkEditUndo(monaco, (uri) => {
       const file = this.files.get(this.key(uri));
-      return Boolean(file && isIndexedSource(file));
+      if (file && isIndexedSource(file)) return true;
+      if (uri.scheme !== "file" || !workspacePathWithin(uri.fsPath, this.workspaceRoot)) return false;
+      const path = normalizeEditorPath(uri.fsPath, this.workspaceRoot);
+      if (isDependencyIndexPath(path)) return false;
+      const tab = this.tabFor(path);
+      if (tab?.readOnly) return false;
+      return Boolean(tab || retainsWorkspaceBufferEditModel(this.workspaceRoot, path));
     });
   }
 

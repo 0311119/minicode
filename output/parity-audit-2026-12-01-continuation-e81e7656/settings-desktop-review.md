@@ -72,3 +72,62 @@
 ## 后续整合验收补充
 
 本报告前述“本轮未重新截图”指设置子任务初次源码复核阶段。主审随后完成最终前端654文件、9550项全量测试；另由隔离真实Electron逐页采集53张截图，27个设置注册入口逐项记录，具体范围见 [page-smoke/REPORT.md](page-smoke/REPORT.md) 与 [主报告](ISSUES.md)。它们补充加载和采样状态检查，仍不等于Codex同状态逐像素验收。两处设置修复已由主审于 `ba8654fa` 提交。
+
+Wave 28 (`067c2348`) 进一步接回此前被隐藏/孤立的设置模块并修补细节：
+- `ConfigTab.tsx` 新增「实验功能」管理入口跳转到 `FeatureFlagsTab`；
+- `ImportSettingsTab.tsx` 底部新增默认折叠、按需懒加载的 `MigrationSettings`（偏好 JSON 与会话备份）；
+- `SourceEnvironmentsTab.tsx` 底部新增默认折叠、按需懒加载的 `AdvancedTab`（环境检测、Windows 沙箱、诊断导出、环境变量及 GitHub 连接）；
+- `CodeNavigationTab.tsx` 顶部新增「审查指令」分组（支持在工作区打开 `AGENTS.md` / `SECURITY.md`）；
+- `GeneralTab.tsx` / `settingsSearch.ts` 修复「打开源许可证」→「开源许可证」翻译；
+- `desktop/open-targets.js` 补齐 Linux 平台外部编辑器/文件管理器探测（`linuxTargets`）。`desktop/open-targets.test.js`（17/17）、`tsc`/`build`/`check:ui-debt` 与 7 个 Vitest 套件（208/208 passed）全通过。
+
+Wave 29（`3677f74c` + `7aaff8b0`）补齐桌面交互细节、偏好项与内置浏览器书签链路：
+- `desktop/task-presence.js` 新增 Dock/任务栏未读数字角标同步 `syncBadge()`（`app.setBadgeCount` + `app.dock.setBadge`）与 `updateThreadTitle(remoteHostId, conversationId, title)`；`frontend/index.html` 在 `#root` 内增加随主题切换的轻量启动骨架屏（`node --test desktop/task-presence.test.js` 4/4 passed）；
+- `backend/services/git_settings_service.py`、`git-preferences.ts`、`GitPreferencesSettings.tsx` 新增 `git_based_review`（基于 Git 的审阅）开关（`pytest backend/tests/test_git_settings_chain.py -q` 18 passed）；
+- `NotificationsTab.tsx` 新增 `Notification.permission === "denied"` 权限受限提示横幅；
+- `workbench-preferences.ts`、`ui-polish.css`、`AppearanceTab.tsx` 新增 `fullWidthPages`（全宽页面）与 `smartPunctuation`（智能标点）偏好（4 个 Vitest 套件 142/142 passed）；
+- `BrowserPanel.tsx` / `browserBookmarks.ts` / `desktop/browser-profile-import.js` 新增内置浏览器书签星标、可切换显示模式书签栏、地址栏键盘实时联想与 Chromium `Bookmarks` 读取导出（`node --test desktop/browser-profile-import.test.js` 4/4 passed；`BrowserPanel.test.tsx` + `language.chain.test.tsx` 117/117 passed）。
+
+Wave 30（`2579b71c` + `ba8f5cf0` + `a3eafd91`）补充 AppServer 非-OAI 协议、桌面原生文件交互与浏览器 Design Mode 调优链路：
+- `backend/app_server/service.py` 补齐 `mcpServer/oauth/{login,logout}`、`review/{options,start}`、`thread/queue/{list,enqueue,cancel,clear}` 与 `thread/elicitation/{increment,decrement,status}` 共 11 个 RPC（`BATCH91_APPSERVER_RPCS_PASSED`，3 个 AppServer pytest 40 passed）；
+- `desktop/main.js` 新增 `app.on("open-file", ...)`、`minicode://file?path=...` 及启动参数本地文件解析并转发至编辑器打开；`desktop/security.js` / `ipc-handlers.js` / `preload.js` / `FileTreeNode.tsx` 补齐 `Alt` 拖拽触发原生 `webContents.startDrag` 导出（`desktop/security.test.js` 18 pass / 3 Windows skipped，`BATCH92_DESKTOP_FILE_DRAG_PASSED`，`useDesktopEvents` + `runtime` 46/46 passed，`FileTreeNode` + `FileTree` 15/15 passed；既有 `file-surface-audit.test.js` 第 42 行因 macOS `/var/folders` 符号链接失败，`deep-link-cold-start.test.js` 深链已达 `warm-complete` 后于后台 `embeddedBrowser.create`/`requestAnimationFrame` 超时）；
+- `desktop/embedded-browser-manager.js`、`BrowserDesignPanel.tsx`、`BrowserPanel.tsx` 与 `BrowserPanel.css` 落地 Design Mode CSS 实时检视、白名单调优应用（过滤 `url()` / `;` 等不安全值）、样式还原与导出 CSS Diff 到标注（`embedded-browser-manager.test.js` 18/18、`BATCH93_BROWSER_DESIGN_MODE_PASSED`、`BrowserPanel` + `BrowserPageActions` + `language.chain` 136/136 passed）。
+
+Wave 31（`1113aa76` + `3b02b315` + `6a4bdb7d`）补齐剩余 AppServer 非-OAI 协议、独立 Pull Requests 视图、协议/文件关联打包与 Tectonic/LaTeX `.tex` 编译预览：
+- `backend/app_server/service.py` 新增 `skills/config/write`、`git/{status,branches,diff}` 与 `thread/realtime/{listVoices,start,appendText,stop,status}` 共 9 个 RPC，累计 103 handler（`BATCH95_APPSERVER_RPCS_PASSED`，3 个 AppServer pytest 40 passed）；
+- `backend/services/github_service.py`、`backend/workspace/api.py` 与 `PullRequestsModal.tsx` 落地独立 Pull Requests 筛选列表、详情 checks/files 检视、本地 `gh pr checkout` 与填入对话审阅入口（`BATCH96_GITHUB_PRS_BACKEND_PASSED`，`CommandPalette` + `App` + `language.chain` 52/52 passed）；
+- `desktop/package.json` 声明 `minicode` scheme `protocols` 与常见文本/源码 `.tex` 的 `fileAssociations`；`backend/workspace/latex_compiler.py` 与 `EditorPanel.tsx` 落地 Tectonic/XeLaTeX/pdfLaTeX 编译及 PDF 自动打开（`BATCH97_LATEX_COMPILER_PASSED`，`dock-icon` + `dictation-hotkeys` 9/9，`EditorPanel` + `language.chain` 210/210 passed）。
+
+Wave 32（`8b12b5a3` + `7504001c` + `7773297a`）补齐标签拖拽拆出独立窗口、`interactive/liveSessions/*` 本地实时会话 RPC 族及安全非交互 Git Rebase 状态与操作链路：
+- `desktop/{security,main,ipc-handlers,preload}.js`、`useDesktopEvents.ts`、`WorkspaceFileTabs.tsx` 与 `BrowserPanel.tsx` 落地工作区文件/编辑器与嵌入式浏览器标签拖出工作区（`min-width >= 150px` / `screenX/Y` 越界）或右键菜单「在新窗口打开」拆出独立 Electron 窗口（`desktop/security.test.js` + `multiwindow-ownership.test.js` 35 passed / 3 Windows skipped，`BATCH99_DETACH_WINDOW_PASSED`，`tsc --noEmit` 与 3 个 Vitest 套件 152/152 passed）；
+- `backend/app_server/service.py` 复用共享托管进程运行时新增 `interactive/liveSessions/{list,create,write,resize,terminate}` 共 5 个 RPC（累计 108 handler，`BATCH100_INTERACTIVE_LIVE_SESSIONS_PASSED`，`check-protocol-sync.py`、`check-agent-kernel-boundaries.py` 与 3 个 AppServer pytest 40 passed；远端云端沙盒交互会话仍保留边界）；
+- `backend/workspace/delivery.py`、`GitDelivery.tsx` 与 `i18n/{zh-CN,en}.json` 新增 `_is_rebase_in_progress` 检测、`validate_git_rebase_target` 校验、`rebase_start`/`rebase_continue`/`rebase_abort`/`rebase_skip`（`GIT_EDITOR=true` + `core.editor=true` 非交互执行）与「变基」状态操作区（`BATCH101_GIT_REBASE_PASSED`，`tsc`、`vite build`、`check:ui-debt` 与 4 个前端套件 45/45 passed；交互式 `rebase -i` 编辑器仍保留边界）。
+
+Wave 33（`93027f48` + `0b224d92` + `ba8c0ea3`）新增 `backend/app_server/extended_handlers.py`（`AppServerExtendedHandlersMixin`）并将 AppServer 与 Codex `common.rs` `ClientRequest` 的精确对齐从 90/186 提升至 134/186（含 18 个扩展/别名共 152 handler）：
+- `93027f48`（Batch 103）补齐 15 个线程/队列/检索/`gitDiffToRemote`/`collaborationMode/list` RPC（`BATCH103_THREAD_QUEUE_RPCS_PASSED`）；
+- `0b224d92`（Batch 104）补齐 13 个 `modelProvider/*`、`externalAgentConfig/*`、`plugin/{search,reconcile}`、`environment/*` 与 `windowsSandbox/readiness` RPC（`BATCH104_PROVIDER_IMPORT_PLUGIN_ENV_PASSED`）；
+- `ba8c0ea3`（Batch 105）补齐 16 个 `project/*`、`threadSection/*`/`thread/section/move` 与 `thread/attachment*` RPC（`BATCH105_PROJECT_SECTION_ATTACHMENT_PASSED`，`check-protocol-sync.py`、`check-agent-kernel-boundaries.py` 与 3 个 AppServer pytest 40 passed 全通过；剩余 52 项均为第一方 OAI 云端/账号/远程控制/实验与 Windows UAC 提权边界）。
+
+Wave 34（`2705b18a` + `60f79c13` + `efad2fba`）收口 AppServer 剩余全部本地 `common.rs` 方法、编辑器 Git 装订线 Hunk 交互预览/跳转/单块还原及 macOS 桌面测试符号链接路径一致性：
+- `2705b18a`（Batch 107）在 `extended_handlers.py` 与 `service.py` 补齐最后 9 个本地 `common.rs` 方法（`rollout/compress`、`thread/inject_items`、`thread/guardianReview`、`thread/approveGuardianDeniedAction`、`mcpServer/event/stream/{start,stop}`、`thread/prediction/request`、`thread/sample`、`thread/sample/cancel`），将精确对齐提升至 `143/186`（共 161 handler；`BATCH107_FINAL_LOCAL_RPCS_PASSED` 与 3 个 AppServer pytest 40 passed；剩余 43 项全部为纯 OAI 云端/账号/远程/语音/UAC/`mock` 边界）；
+- `60f79c13`（Batch 108）在 `useGitGutterDecorations.ts`、`EditorActions.tsx`、`EditorPanel.tsx` 与 `i18n/{zh-CN,en}.json` 补齐 Git 装订线 Hunk 点击预览、上下跳转与单块安全还原（优先 `executeEdits` 保留 Undo/Redo；`BATCH108_GIT_GUTTER_HUNK_PASSED`、`tsc`、`vite build`、`check:ui-debt` 与 3 个 Vitest 套件 218/218 passed）；
+- `efad2fba`（Batch 109）修复 `desktop/file-surface-audit.test.js` 在 macOS 下 `os.tmpdir()` 规范路径差异，8 个桌面单元测试 72 passed / 0 failed / 3 Windows junction skipped。
+
+Wave 35（`74f58f75` + `c23b8c6a` + `ea3e1b46` + `42ba32f8` + `c208dcee`）收口新封版 `efad2fba`（10 项）与 `b8fe033a`（4 项）共计 14 项对齐缺口：
+- `74f58f75`（Batch 111）补齐 `thread/queue/*` 磁盘持久化（`thread_queues.json`）、`data`/`nextCursor` 分页、`thread/queue/changed` 通知及空 `{}` 元数据保留（`BATCH111_QUEUE_PARITY_PASSED`，3 个 AppServer pytest 40 passed）；
+- `c23b8c6a`（Batch 112）修复 `view_image` Live/Replay `imageView` 投影、`externalAgentConfig/import` 真实导入、`skills/list` 含已禁用项 `enabled`/`pluginId`、`skills/config/write` 互斥 `name`/`path` 与 `effectiveEnabled`，及根会话 `build_restored_context_builder` 透传 `personality=none`（`BATCH112_APPSERVER_PROMPT_SKILLS_PASSED`，4 个 pytest 文件 44 passed）；
+- `ea3e1b46`（Batch 113）修复 `ExternalAgentImportService` 显式同步类别在后续手动导入后被扩写的问题，并在 `TaskTool.resume_background_subtask` 冷恢复前注册 `configure_subagent_limit` 与启用/零槽位校验（`BATCH113_IMPORT_SYNC_AND_SUBAGENT_LIMIT_PASSED`，`check-agent-kernel-boundaries.py` 与 4 个 pytest 文件 191 passed）；
+- `42ba32f8`（Batch 114）将 `useGitGutterDecorations.ts` 改为 Myers 最短编辑脚本以精确拆分远距多 Hunk 并单块还原（`MAX_MYERS_D = 1500` 超限回退禁用还原），并为 `ShortcutsTab.tsx` 两项偏好行补齐 `role="alert"` 持久化失败行内报错（`BATCH114_MYERS_GUTTER_PASSED`、`tsc --noEmit`、`vite build`、`check:ui-debt` 与 6 个 Vitest 套件 241/241 passed）；
+- `c208dcee`（Batch 115）新增 `conversation.delete` `require_archived` 后端/客户端双向守卫防止误删已恢复会话，并通过 `monacoModelRename.ts` 与 `EditorPanel.tsx` 为已释放非活动 Tab 在单次/连续重命名期间迁移并重绑 `_undoRedoService._editStacks` 撤销栈（`BATCH115_ARCHIVE_DELETE_GUARD_PASSED`、`BATCH115_DISPOSED_UNDO_RENAME_PASSED`、`check-protocol-sync.py`、3 个 pytest 文件 33 passed、`tsc --noEmit`、`vite build`、`check:ui-debt` 与 6 个 Vitest 套件 87/87 passed）。
+
+Wave 36（`78071c46` + `5edaea65` + `abf94a9c` + `2e98d826`）集中收口 20 项高优缺口（4 个 Wave 35 复测残留、3 个历史 P1 及 `a25313c0` 全部 13 项）：
+- `78071c46`（Batch 117）打通 `thread/start.baseInstructions` 原样透传、修正 `view_image` 失败保留真实路径、`externalAgentConfig/import` 支持 `source="settings"`/冲突 `skippedCount`/进度完成通知，及 `ShortcutsTab.tsx` 行内偏好保存失败本地化提示；
+- `5edaea65`（Batch 118）修复 `H-APPSERVER-CRASH-HISTORY-01`（`ExecutionJournal` 与工具边界实时落盘及非终结轮次判 `interrupted`）、`E14`（延迟保存不覆写重命名后的 `workspaceOwner.path_uri`）与 `E13`（可编辑对比视图随重载实时同步不回写旧文本）；
+- `abf94a9c`（Batch 119）修复 `thread/timeline/list` item 封装与 `position`、`thread/attachment/add` 幂等、多 WebSocket 客户端共享 `AppServerService` 广播、自定义分组追加顺序与缺失 `sectionId` 校验、内建 `Pinned` UUID 列表/移动、`thread/list` 三态 `sectionId` 过滤及 `thread/search` 默认 `archived=False` 与 `{thread, snippet}` 投影；
+- `2e98d826`（Batch 120）补齐桌面系统通知权限查询与「打开系统设置」门控、`subagent_support.py` 恢复时阻止 `role.toml` 模型漂移、`editorLanguageClient.ts` `resolveCodeAction` 按需加载防止兄弟 404 屏蔽本地 Quick Fix，及 `SkillDetailsDialog.tsx` 无指令空态提示。
+
+Wave 37（`parity-audit-2026-12-02-9d3329a1` 20 项问题）：
+- `6d27ff16`（Batch 122）补齐线程已读状态校验与变更通知、`thread/items/read` 数量限制与远程托管 `plugin/skill/read`。
+- `a3058741`（Batch 123）补齐 `emit_event` 异步提问投影、`fileChange` patch diff、自动压缩 `context_compaction` 生命周期、自定义压缩提示词与 `compaction_v2` 重试预算。
+- `658b7525`（Batch 124）补齐模型目录上下文工具覆盖、`hatch-pet` 原生透明通道提取（兼容旧夹具）、F2 跨文件重命名闭文件哈希校验重算，以及 `PluginsTab`/`SkillDetailsDialog` 未安装插件技能预览与 `included_files` 列表。
+- `f3bb369d`（Batch 125）补齐活动侧栏置顶优先互斥/全量优先归档/优先已读范围、`DiffPanel` `git_based_review=false` 禁用与回退、`GitPreferencesSettings` 已选分段按钮去重及 `NotificationsTab` 保存失败中止试听预览。

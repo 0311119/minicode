@@ -788,6 +788,16 @@ export const normalizeMessageContextRefs = (value: unknown): MessageContextRef[]
       refs.push({ kind, name, path, comment: item.comment as import("../lib/diff-comments").DiffComment });
       return refs;
     }
+    if (kind === "workbench" && name && path && (item.source === "problems" || item.source === "git" || item.source === "terminal" || item.source === "codebase")) {
+      refs.push({
+        kind,
+        source: item.source,
+        name,
+        path,
+        ...(typeof item.snapshot === "string" ? { snapshot: item.snapshot } : {}),
+      });
+      return refs;
+    }
     if ((kind === "file" || kind === "folder" || kind === "url") && name && path) {
       const range = item.range as { startLineNumber?: number; startColumn?: number; endLineNumber?: number; endColumn?: number } | undefined;
       const coordinates = range ? [range.startLineNumber, range.startColumn, range.endLineNumber, range.endColumn] : [];

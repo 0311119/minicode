@@ -23,11 +23,21 @@ def codex_side_chat_instructions() -> str:
     return _SIDE_CHAT_BOUNDARY
 
 
-def codex_collaboration_mode(mode: str, model_messages=None) -> str:
+def codex_collaboration_mode(
+    mode: str,
+    model_messages=None,
+    *,
+    developer_instructions: str | None = None,
+) -> str:
     """Render the verbatim Codex collaboration-mode instructions."""
     modes = (model_messages or {}).get("collaboration_modes") or {}
     supplied = modes.get(mode)
-    text = supplied if supplied is not None else _COLLABORATION_MODES[mode]
+    if supplied is not None:
+        text = supplied
+    elif isinstance(developer_instructions, str) and developer_instructions:
+        text = developer_instructions
+    else:
+        text = _COLLABORATION_MODES[mode]
     return f"<collaboration_mode>\n{text}\n</collaboration_mode>"
 
 

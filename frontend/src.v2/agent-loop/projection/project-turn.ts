@@ -57,8 +57,11 @@ export function projectChatTurnToAgentLoop(
   const durationMs = turnDurationMs(turn);
   const proposedPlan = turn.finalAnswerCell ? proposedPlanParts(turn.finalAnswerCell.markdownSource) : null;
   const imageWorkSettled = (turn.finalAnswerCell?.imageProgress ?? []).every((progress) => progress.status === "completed");
+  // Source C4Sc projects both completed and failed turns as complete. MJjm
+  // qualifies the actual final item independently of the terminal error.
+  const statusCanFold = turn.status === "completed" || turn.status === "streaming" || turn.status === "failed";
   const hasCompleteFinalAnswer = Boolean(
-    (turn.status === "completed" || turn.status === "streaming")
+    statusCanFold
     && finalAnswerHasContent
     && turn.finalAnswerCell
     && !turn.finalAnswerCell.isStreaming
@@ -87,7 +90,6 @@ export function projectChatTurnToAgentLoop(
     && (committedFinalReady || activeFinalTailReady || Boolean(turn.finalAnswerCell))
     && hasRunningSyntheticProcess(turn, committedCells)
   );
-  const statusCanFold = turn.status === "completed" || turn.status === "streaming";
   const hasFinalAnswerStarted = Boolean(
     !hasPostFinalActivity
     && statusCanFold

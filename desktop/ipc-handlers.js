@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
-const { ipcMain, dialog, shell, app, Menu } = require("electron");
+const { ipcMain, dialog, shell, app, Menu, nativeImage } = require("electron");
 const { NATIVE_MENU_KEYS, popupImageContextMenu } = require("./menu-popup");
 const { openInTarget } = require("./open-targets");
 const windowAppearance = require("./window-appearance");
@@ -548,6 +548,56 @@ function registerIpcHandlers() {
     return { windowOwnerId: record.windowOwnerId, windowInstanceId: record.windowInstanceId };
   }));
 
+  ipcMain.handle("minicode:window:detachTarget", withMainSender("minicode:window:detachTarget", async (_event, payload) => {
+    if (!payload || typeof payload !== "object") {
+      throw new Error("Detach target payload is required.");
+    }
+    const kind = payload.kind;
+    const workspaceRoot = typeof payload.workspaceRoot === "string" ? payload.workspaceRoot.trim() : "";
+    let deepLinkTarget = null;
+    let conversationId = null;
+
+    if (kind === "file") {
+      const rawPath = typeof payload.path === "string" ? payload.path.trim() : "";
+      if (!rawPath || !path.isAbsolute(rawPath)) {
+        throw new Error("Detach file target requires an absolute path.");
+      }
+      deepLinkTarget = { kind: "file", path: path.resolve(rawPath) };
+    } else if (kind === "browser") {
+      const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
+      let parsed;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        throw new Error("Detach browser target requires a valid HTTP(S) URL.");
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("Detach browser target only supports HTTP(S) URLs.");
+      }
+      deepLinkTarget = { kind: "browser", url: parsed.href };
+    } else if (kind === "conversation") {
+      conversationId = String(payload.conversationId || "").trim();
+      if (!conversationId) {
+        throw new Error("Detach conversation target requires conversationId.");
+      }
+    } else {
+      throw new Error(`Unsupported detach target kind: ${String(kind || "")}`);
+    }
+
+    const source = getWindowRecord(getWin(_event));
+    const win = await ctx.createNewWindow({
+      ...(conversationId ? { conversationId } : {}),
+      ...(workspaceRoot ? { initialWorkspaceRoot: workspaceRoot } : {}),
+      ...(source.remoteHostId ? { remoteHostId: source.remoteHostId, runtime: source.runtime } : {}),
+    });
+    ctx.focusMainWindow(win);
+    if (deepLinkTarget && typeof ctx.dispatchDeepLink === "function") {
+      ctx.dispatchDeepLink(deepLinkTarget, win);
+    }
+    const record = getWindowRecord(win);
+    return { windowOwnerId: record.windowOwnerId, windowInstanceId: record.windowInstanceId };
+  }));
+
   for (const action of ["list", "discover", "save", "saveMany", "connect", "disconnect", "remove", "open"]) {
     const channel = `minicode:connections:${action}`;
     ipcMain.handle(channel, withMainSender(channel, async (_event, ...args) => {
@@ -627,6 +677,17 @@ function registerIpcHandlers() {
   }));
   ipcMain.handle("minicode:notifications:hide", withMainSender("minicode:notifications:hide", (_event, selector) => {
     return hideDesktopNotifications(selector, getWin(_event));
+  }));
+  ipcMain.handle("minicode:notifications:getPermissionStatus", withMainSender("minicode:notifications:getPermissionStatus", () => {
+    return typeof ctx.getNotificationPermissionStatus === "function"
+      ? ctx.getNotificationPermissionStatus()
+      : null;
+  }));
+  ipcMain.handle("minicode:notifications:openSettings", withMainSender("minicode:notifications:openSettings", () => {
+    if (typeof ctx.openNotificationSettings !== "function") {
+      throw new Error("Notification settings action unavailable");
+    }
+    return ctx.openNotificationSettings();
   }));
   const preferencesSnapshot = () => ({ ...ctx.desktopPreferences.getPreferences(), systemLocale: app.getLocale() });
   let discoveringPreferenceTargets;
@@ -1239,6 +1300,20 @@ function registerIpcHandlers() {
 
   ipcMain.handle("minicode:fs:searchFiles", withMainSender("minicode:fs:searchFiles", async (_event, rootPath, query, limit, kind) => {
     return searchWorkspaceFiles(rootPath, query, limit, kind);
+  }));
+
+  const DRAG_ICON_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+  ipcMain.on("minicode:fs:startDrag", withMainSender("minicode:fs:startDrag", (event, payload) => {
+    try {
+      const rawPath = typeof payload?.path === "string" ? payload.path.trim() : "";
+      if (!rawPath || !path.isAbsolute(rawPath)) return;
+      const resolvedPath = path.resolve(rawPath);
+      if (!fs.existsSync(resolvedPath) || fs.statSync(resolvedPath).isDirectory()) return;
+      const icon = nativeImage.createFromDataURL(DRAG_ICON_DATA_URL);
+      event.sender.startDrag({ file: resolvedPath, icon });
+    } catch (error) {
+      ctx.appendDesktopLog?.(`[desktop] fs:startDrag failed: ${error?.message || error}`);
+    }
   }));
 
   ipcMain.handle("minicode:fs:readFile", withMainSender("minicode:fs:readFile", async (_event, targetPath) => {

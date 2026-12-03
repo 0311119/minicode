@@ -209,6 +209,7 @@ const runtimeConfig = {
       listFonts: () => ipcRenderer.invoke("minicode:window:fonts"),
       consumeInitialNavigation: () => ipcRenderer.sendSync("minicode:window:initialNavigation:consume"),
       openConversation: (conversationId) => ipcRenderer.invoke("minicode:window:openConversation", conversationId),
+      detachTarget: (payload) => ipcRenderer.invoke("minicode:window:detachTarget", payload),
       getState: () => ipcRenderer.invoke("minicode:window:state"),
       getAppearance: () => ipcRenderer.invoke("minicode:window:appearance:get"),
       setAppearance: (options) => ipcRenderer.invoke("minicode:window:appearance:set", options),
@@ -231,6 +232,9 @@ const runtimeConfig = {
     },
     notify: (payload) => ipcRenderer.invoke("minicode:notify", payload),
     hideNotifications: (selector) => ipcRenderer.invoke("minicode:notifications:hide", selector),
+    getNotificationPermissionStatus: () => ipcRenderer.invoke("minicode:notifications:getPermissionStatus"),
+    openNotificationSettings: () => ipcRenderer.invoke("minicode:notifications:openSettings"),
+    notificationPermissionsSupported: process.platform === "darwin" || process.platform === "win32",
     onDeepLink: (callback) => {
       let subscribed = true;
       const deliver = (payload) => {
@@ -305,6 +309,7 @@ const runtimeConfig = {
       searchFilesByKind: (rootPath, query, limit, kind) => ipcRenderer.invoke("minicode:fs:searchFiles", rootPath, query, limit, kind),
       readFile: (path) => ipcRenderer.invoke("minicode:fs:readFile", path),
       deletePath: (path, recursive, confirm) => ipcRenderer.invoke("minicode:fs:deletePath", path, recursive, confirm),
+      startDrag: (filePath) => ipcRenderer.send("minicode:fs:startDrag", { path: filePath }),
     },
     pty: {
       spawn: (cwd, conversationId) => ipcRenderer.invoke("minicode:pty:spawn", cwd, conversationId),

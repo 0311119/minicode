@@ -108,7 +108,7 @@ Any style is acceptable when it remains pet-safe:
 
 - compact whole-body silhouette readable inside a `192x208` cell
 - consistent face, proportions, material, palette, and props across all rows
-- clean removable chroma-key background
+- native transparent background with clean encoded alpha
 - details large enough to read at pet size
 - no text, labels, UI, or readable logos unless the user explicitly provides approved reference art and asks for them
 
@@ -116,9 +116,9 @@ Non-pixel styles are first-class. Plush, clay, sticker, vector, 3D toy, painterl
 
 ## Transparency And Effects
 
-Pet rows are processed into transparent `192x208` cells, so every generated pixel must either belong to the pet sprite or be cleanly removable chroma-key background. Prefer pose, expression, and silhouette changes over decorative effects.
+Every visual generation request via `generate_image` must pass `transparent_background: true`. Pet rows are processed directly from native encoded alpha into transparent `192x208` cells without color-key erasing or background pixel extraction. Preserve each original returned image; if an image lacks an encoded alpha channel or transparent four-corner exterior, stop and ask the user for approval before regenerating with `transparent_background: true`. Prefer pose, expression, and silhouette changes over decorative effects.
 
-The deterministic raster pipeline owns the transparency and chroma-cleanup invariants. Its final edge-local spill-suppression step selects every translucent silhouette-boundary pixel plus opaque boundary pixels whose chroma points toward the known key, then extends clean interior RGB outward through that band in linear light. It preserves alpha exactly, clears hidden RGB under fully transparent pixels, and reports the algorithm and parameters used. The cleanup report plus atlas validator are authoritative for chroma contamination. Once the final report has `ok: true` and atlas validation passes, do not regenerate imagery or add another chroma-cleanup pass.
+The deterministic raster pipeline preserves encoded sprite colors and alpha exactly and clears hidden RGB under fully transparent pixels in assembled atlases. Atlas validation verifies the encoded alpha channel, transparent exterior corners, and zero transparent-RGB residue.
 
 Fully transparent pixels are allowed outside the sprite silhouette, in unused cells, and in intentional negative-space openings that are part of the pet's design, such as loops or holes in a ribbon body. Reject any generated or repaired cell with accidental 100%-transparent holes inside a filled body, including horizontal bands, seam rows, scanline-like gaps, sliced-tile boundaries, or "see-through" interior stripes. Inspect suspect cells on a high-contrast background or alpha mask before accepting them; ordinary atlas validation is not enough when the hole is inside the silhouette.
 
@@ -127,16 +127,15 @@ Allowed effects must satisfy all of these conditions:
 - The effect is state-relevant and helps explain the animation.
 - The effect is physically attached to, touching, or overlapping the pet silhouette, not floating nearby.
 - The effect is inside the same frame slot as the pet and does not create a separate sprite component.
-- The effect is opaque, hard-edged enough for clean extraction, and uses non-chroma-key colors.
+- The effect is opaque, hard-edged enough for clean extraction.
 - The effect is small enough to remain readable at `192x208` without clutter.
 
-Avoid these by default because they usually break transparent-background cleanup or component extraction:
+Avoid these by default because they usually break transparent extraction or component extraction:
 
 - wave marks, motion arcs, speed lines, action streaks, afterimages, blur, or smears
 - detached stars, loose sparkles, floating punctuation, floating icons, falling tear drops, separated smoke clouds, or loose dust
 - cast shadows, contact shadows, drop shadows, oval floor shadows, floor patches, landing marks, impact bursts, glow, halo, aura, or soft transparent effects
 - text, labels, frame numbers, visible grids, guide marks, speech bubbles, thought bubbles, UI panels, code snippets, checkerboard transparency, white backgrounds, black backgrounds, or scenery
-- chroma-key-adjacent colors in the pet, prop, effects, highlights, or shadows
 - stray pixels, disconnected outline bits, speckle/noise, cropped body parts, overlapping poses, or any pose that crosses into a neighboring frame slot
 
 State-specific guidance:
@@ -225,7 +224,7 @@ SKILL_DIR="${MINICODE_CONFIG_DIR:-$HOME/.minicode}/skills/.bundled/hatch-pet"
   --force
 ```
 
-All arguments above are optional except any flags needed to express user constraints. For text-only requests, pass the concept through `--pet-notes` and omit `--reference`; `prepare_pet_run.py` will infer a name, description, chroma key, and output directory as needed.
+All arguments above are optional except any flags needed to express user constraints. For text-only requests, pass the concept through `--pet-notes` and omit `--reference`; `prepare_pet_run.py` will infer a name, description, and output directory as needed.
 For brand-only requests, run the discovery worker first, save the markdown brief, then pass the brief path through `--brand-discovery-file`, `avatar_seed` through `--pet-notes`, `brand_name` through `--brand-name`, `brand_brief` through `--brand-brief`, and each source URL through repeated `--brand-source`.
 
 2. Inspect `imagegen-jobs.json` for the next ready `generate_image` jobs. A job is ready when its `status` is not `complete` and every id in `depends_on` is already complete. Prefer reading the manifest directly with `jq` or the editor instead of adding helper scripts for status display:
@@ -247,13 +246,13 @@ jq '.jobs[] | {id, kind, status, depends_on, prompt_file, retry_prompt_file, inp
 
 Keep up to three generation workers active whenever three independent jobs are ready and worker capacity permits. Backfill an available slot immediately instead of waiting for a fixed wave to finish. Use two or one worker when the dependency graph exposes fewer ready jobs. Do not exceed three generation workers without explicit user direction.
 
-For each ready visual job, invoke `generate_image` with the prompt file listed in `imagegen-jobs.json`, every listed input image with its role label, and the default built-in `image_gen` path unless `generate_image` itself routes otherwise. The parent agent must keep its own image handling minimal: do not open every generated base or row in the parent rollout. Workers return only the selected source path and a one-sentence QA note; the parent records the selected source path in the manifest.
+For every ready visual job, invoke `generate_image` with `transparent_background: true`, the prompt file listed in `imagegen-jobs.json`, every listed input image with its role label, and the default built-in `image_gen` path unless `generate_image` itself routes otherwise. The parent agent must keep its own image handling minimal: do not open every generated base or row in the parent rollout. Workers return only the selected source path and a one-sentence QA note; the parent records the selected source path in the manifest.
 
 `prepare_pet_run.py` creates matching layout guides under `references/layout-guides/` for the nine standard rows, two look rows, and four-cardinal strip, and both look rows. Visual jobs attach the matching guide as a layout-only input so the model can follow the correct frame count, spacing, centering, and safe padding. Treat these guides as invisible construction references: generated strips must not include visible boxes, borders, center marks, labels, guide colors, or the guide background.
 
 When generating row strips, keep the identity lock in the row prompt authoritative. Preserve the same style, face, markings, palette, materials, prop design, body proportions, and silhouette from the canonical base. Row jobs attach the layout guide and canonical base by default; the decoded base is kept in the run folder for deterministic processing rather than sent as a redundant generation input.
 
-If `generate_image` returns a transport-level `Bad Request` for a row, retry that same row once with its generated `retry_prompt_file`. The retry prompt preserves the row id, frame count, chroma key, canonical-base identity, and state action. Keep the canonical base attached. If the retry still fails, stop and report the failing row and prompt paths instead of switching to any other generation path.
+If `generate_image` returns a transport-level `Bad Request` for a row, retry that same row once with its generated `retry_prompt_file`. The retry prompt preserves the row id, frame count, transparent-background requirements, canonical-base identity, and state action. Keep the canonical base attached. If the retry still fails, stop and report the failing row and prompt paths instead of switching to any other generation path.
 
 4. After selecting a generated output for a job, copy it into the decoded output path. For `base`, also create the canonical identity reference:
 
@@ -286,16 +285,14 @@ ROW_QA_DIR="$RUN_DIR/qa/rows/$JOB_ID"
   --require-components
 ```
 
-Treat errors as an immediate repair request. Inspect warnings before accepting the row; do not defer a known clipping, component, or extraction problem to final atlas QA. Chroma cleanup belongs to the deterministic post-assembly despill pass and must not trigger row regeneration. If the only failure is component extraction and the source strip itself has stable scale and placement, use the existing `stable-slots` correction with `--allow-stable-slots` instead of regenerating imagery.
+Treat errors as an immediate repair request. Inspect warnings before accepting the row; do not defer a known clipping, component, or extraction problem to final atlas QA. If a generated strip lacks encoded alpha or transparent exterior corners, preserve it and ask the user for approval before requesting a replacement with `transparent_background: true`. If the only failure is component extraction and the source strip itself has stable scale and placement, use the existing `stable-slots` correction with `--allow-stable-slots` instead of regenerating imagery.
 
 For `look-cardinals`, extract and validate all four anchors before marking the job complete:
 
 ```bash
-CHROMA_KEY=$(jq -r '.chroma_key.hex' "$RUN_DIR/pet_request.json")
 "$PYTHON" "$SKILL_DIR/scripts/extract_cardinal_anchors.py" \
   --strip "$RUN_DIR/decoded/look-cardinals.png" \
   --output-dir "$RUN_DIR/decoded/look-anchors" \
-  --chroma-key "$CHROMA_KEY" \
   --json-out "$RUN_DIR/qa/cardinal-anchors.json"
 "$PYTHON" "$SKILL_DIR/scripts/compose_cardinal_anchor_strip.py" \
   --anchors-dir "$RUN_DIR/decoded/look-anchors" \
@@ -412,7 +409,7 @@ run/
   qa/review.json
 ```
 
-Inspect `qa/contact-sheet.png` and `qa/previews/*.gif` before generating look rows. `qa/review.json` plus visual motion review are the intermediate gates. The standard contact sheet intentionally predates chroma cleanup, so visible key-color fringe there is not a failure; judge chroma only on the cleaned final v2 atlas. Block progress if any standard row changes identity, style, prop handedness, or silhouette, or if playback pops, reverses cadence, faces the wrong direction, or is visually inert. Do not package or clean up yet.
+Inspect `qa/contact-sheet.png` and `qa/previews/*.gif` before generating look rows. `qa/review.json` plus visual motion review are the intermediate gates. Block progress if any standard row changes identity, style, prop handedness, or silhouette, or if playback pops, reverses cadence, faces the wrong direction, or is visually inert. Do not package yet.
 
 ## Required V2 Look-Direction Stage
 
@@ -427,8 +424,6 @@ After copying row 9 into `decoded/look-row-9.png`, register and edge-check it wi
   --base-atlas "$RUN_DIR/final/spritesheet.webp" \
   --look-row-9 "$RUN_DIR/decoded/look-row-9.png" \
   --neutral-cell "$RUN_DIR/frames/idle/00.png" \
-  --chroma-key "$CHROMA_KEY" \
-  --chroma-threshold 96 \
   --registered-row-output "$RUN_DIR/qa/look-row-9-registered.png" \
   --registration-manifest-output "$RUN_DIR/qa/look-row-9-registration.json"
 ```
@@ -490,19 +485,13 @@ Before accepting the v2 atlas, create a focused direction QA sheet showing the n
 
 Perform an explicit semantic review for every direction and record `pass`, `warning`, or `fail`, plus separate visible evidence for its horizontal and vertical axes. A warning may accept blind-review uncertainty for an intermediate pose when labeled normal-size review confirms the intended axes and the ordered loop remains coherent. It may not waive a wrong or ambiguous cardinal, a labeled wrong-quadrant pose, or a visible reversal. If a direction receives `fail`, strengthen the containing row's instructions and resynthesize that complete coherent row. Never replace the final normalized cell directly.
 
-Look rows must have transparent backgrounds after assembly. Do not accept or install the pet if `qa/look-directions.png` or `qa/contact-sheet-extended.png` shows chroma-key panels behind any look cell. If generated look rows contain slight chroma-key lighting variation, rerun assembly with a wider `--chroma-threshold` instead of packaging the opaque key color. Validation must pass without opaque chroma-key-pixel errors.
+Look rows must have transparent backgrounds after assembly. Do not accept or install the pet if `qa/look-directions.png` or `qa/contact-sheet-extended.png` shows opaque or painted panels behind any look cell.
 
 Extended look cells must also keep the same practical scale and body registration as the neutral/default pet. Do not accept a direction set where neutral/default is noticeably larger than the look cells, where the look cells appear to float above the baseline, or where the pet slides left/right within its 192x208 cell while only changing gaze. Extended assembly recovers each pose group from the complete original-resolution row and computes one shared scale from height plus every pose's left and right extents around the shared lower-body anchor, so asymmetric poses remain inside the final cell after alignment. It resizes each original crop exactly once and never enlarges an already-resampled cell. The neutral frame supplies the target body height, lower-body anchor, and baseline. Pass `--neutral-cell` when an external neutral frame is available; otherwise the assembler falls back to the populated neutral/default slot or first visible idle frame in the base atlas. If the focused QA sheet still shows scale or placement drift, repair before packaging.
 
 Assemble the extended atlas from two generated row strips:
 
-Use the run's selected chroma key for every assembly path; omitting it falls back to green and can misclassify a magenta background as clipped sprite pixels.
-
-```bash
-CHROMA_KEY=$(jq -r '.chroma_key.hex' "$RUN_DIR/pet_request.json")
-```
-
-Extended assembly reuses the approved registered row-9 cells and persisted scale exactly. It removes the chroma background from row 10, detects its eight separated pose groups, preserves their left-to-right order, crops each complete pose without fixed-slot slicing, and fits them against the same neutral-frame scale, lower-body anchor, and baseline. Only then does it apply the near-edge clipping check to row 10's normalized `192x208` cells. If pose-group recovery is ambiguous, or if row 10 cannot fit the approved row-9 transform without failing the post-registration edge check, resynthesize row 10; do not rescale row 9, patch an individual final cell, or relax the threshold for acceptance.
+Extended assembly reuses the approved registered row-9 cells and persisted scale exactly. It verifies native encoded alpha on row 10, detects its eight separated pose groups, preserves their left-to-right order, crops each complete pose without fixed-slot slicing, and fits them against the same neutral-frame scale, lower-body anchor, and baseline. Only then does it apply the near-edge clipping check to row 10's normalized `192x208` cells. If pose-group recovery is ambiguous, or if row 10 cannot fit the approved row-9 transform without failing the post-registration edge check, resynthesize row 10; do not rescale row 9, patch an individual final cell, or relax the threshold for acceptance.
 
 ```bash
 "$PYTHON" "$SKILL_DIR/scripts/assemble_extended_atlas.py" \
@@ -511,8 +500,6 @@ Extended assembly reuses the approved registered row-9 cells and persisted scale
   --row-9-registration "$RUN_DIR/qa/look-row-9-registration.json" \
   --look-row-10 "$RUN_DIR/decoded/look-row-10.png" \
   --neutral-cell "$RUN_DIR/frames/idle/00.png" \
-  --chroma-key "$CHROMA_KEY" \
-  --chroma-threshold 96 \
   --output "$RUN_DIR/final/spritesheet-extended.png" \
   --webp-output "$RUN_DIR/final/spritesheet-extended.webp" \
   --manifest-output "$RUN_DIR/final/spritesheet-extended.json"
@@ -525,33 +512,17 @@ For repair or upgrade of a user-provided 16-cell source that was already approve
   --base-atlas "$RUN_DIR/final/spritesheet.webp" \
   --look-cells-dir /absolute/path/to/look-cells \
   --neutral-cell "$RUN_DIR/frames/idle/00.png" \
-  --chroma-key "$CHROMA_KEY" \
-  --chroma-threshold 96 \
   --output "$RUN_DIR/final/spritesheet-extended.png" \
   --webp-output "$RUN_DIR/final/spritesheet-extended.webp" \
   --manifest-output "$RUN_DIR/final/spritesheet-extended.json"
 ```
 
-Run the single deterministic edge-local spill-suppression pass on the assembled v2 atlas, then validate and make a contact sheet:
-
-```bash
-"$PYTHON" "$SKILL_DIR/scripts/despill_chroma_edges.py" \
-  "$RUN_DIR/final/spritesheet-extended.png" \
-  --output "$RUN_DIR/final/spritesheet-extended.png" \
-  --webp-output "$RUN_DIR/final/spritesheet-extended.webp" \
-  --chroma-key "$CHROMA_KEY" \
-  --json-out "$RUN_DIR/qa/chroma-despill-extended.json"
-```
-
-Treat `qa/chroma-despill-extended.json` as the authoritative chroma result. When it has `ok: true` and `validate_atlas.py --require-v2` passes, do not fail visual QA for perceived magenta fringe, regenerate any row, rerun despill, tune thresholds, or create an additional chroma-repair script. If either deterministic check fails, stop with a pipeline failure instead of retrying image generation.
-
-This is the only chroma-cleanup invocation in the workflow. The intermediate 8×9 atlas is never despilled; rows `0-8` and the newly assembled look rows `9-10` are cleaned together exactly once in the completed 8×11 atlas.
+Validate the assembled v2 atlas and make a contact sheet:
 
 ```bash
 "$PYTHON" "$SKILL_DIR/scripts/validate_atlas.py" \
   "$RUN_DIR/final/spritesheet-extended.webp" \
   --json-out "$RUN_DIR/final/validation-extended.json" \
-  --chroma-key "$CHROMA_KEY" \
   --require-v2
 ```
 
@@ -842,7 +813,7 @@ If frame inspection or final visual QA fails, read `qa/review.json`, regenerate 
 - Only mark a visual job complete after its selected output has been copied into the decoded output path.
 - Never mark a failed coherent row, diagnostic iteration, or one-off repair cell as packaging eligible.
 - Do not rely on generated images for exact atlas geometry; use this skill's deterministic image scripts.
-- Use the chroma key stored in `pet_request.json`; do not force a fixed green screen.
+- Use the native `transparent_background: true` generation mode stored in `pet_request.json`; do not invent a chroma key or recolor foreground pixels.
 - Keep the pet's silhouette, face, materials, palette, style, and props consistent across all rows.
 - Treat visual identity or style drift as a blocker even when deterministic validation has no errors.
 - Treat a contact sheet that shows cropped references, repeated tiles, white cell backgrounds, or non-sprite fragments as failed.
@@ -864,7 +835,7 @@ If frame inspection or final visual QA fails, read `qa/review.json`, regenerate 
 ## Acceptance Criteria
 
 - Final atlas is PNG or WebP, exactly `1536x2288`, and based on `192x208` cells. The `1536x1872` standard atlas is intermediate-only.
-- `pet.json` contains `spriteVersionNumber: 2`, the extended despill report has `ok: true`, and the packaged spritesheet passes `validate_atlas.py --require-v2` with the run's chroma key. These deterministic results close chroma QA; no separate visual chroma-fringe gate or image retry is allowed.
+- `pet.json` contains `spriteVersionNumber: 2`, and the packaged spritesheet passes `validate_atlas.py --require-v2` with native encoded alpha and transparent corners.
 - Used cells are non-empty and unused cells are fully transparent.
 - Atlas follows the row/frame counts in `references/animation-rows.md`.
 - The four-cardinal strip has been deterministically extracted, its clipping report passes, and all four anchors are semantically approved before look-row generation.

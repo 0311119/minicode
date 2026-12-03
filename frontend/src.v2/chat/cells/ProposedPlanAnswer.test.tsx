@@ -1,30 +1,172 @@
 /* @vitest-environment jsdom */
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProposedPlanAnswer } from "./ProposedPlanAnswer";
 import { proposedPlanParts } from "../../lib/proposed-plan";
+import { getPlanSidePanelEntry, resetPlanSidePanels } from "../../lib/plan-side-panel";
+import { useAppStore } from "../../stores";
+import { ProposedPlanSidePanel } from "../../panels/ProposedPlanSidePanel";
 
-vi.mock("../messages/MarkdownRenderer", () => ({ MarkdownRenderer: ({ content }: { content: string }) => <div>{content}</div> }));
-const content = "先核对目标。\n<proposed_plan>\n## 修改计划\n\n1. 修正调用链。\n2. 验证真实任务。\n</proposed_plan>\n确认后可以实施。";
-afterEach(cleanup);
+const copyTextMock = vi.fn<() => Promise<boolean>>(() => Promise.resolve(true));
+vi.mock("../../lib/clipboard", () => ({
+  copyText: (...args: unknown[]) => copyTextMock(...(args as [])),
+}));
+vi.mock("../messages/MarkdownRenderer", () => ({
+  MarkdownRenderer: ({ content }: { content: string }) => <div>{content}</div>,
+}));
+
+const planBody = "## 修改计划\n\n1. 修正调用链。\n2. 验证真实任务。";
+const content = `先核对目标。\n<proposed_plan>\n${planBody}\n</proposed_plan>\n确认后可以实施。`;
+
+beforeEach(() => {
+  copyTextMock.mockClear();
+  resetPlanSidePanels();
+  useAppStore.setState({
+    rightPanelOpen: false,
+    rightStackTab: "tasks",
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  resetPlanSidePanels();
+  vi.restoreAllMocks();
+});
 
 describe("source proposed-plan answer projection", () => {
-  it("renders the complete plan and surrounding text, with implementation owned by the bottom request surface", () => {
-    render(<ProposedPlanAnswer content={content} conversationId="plan-owner" workspaceRoot="C:/project" />);
+  it("renders the complete plan, surrounding text, and the 3 completed plan actions", () => {
+    render(
+      <ProposedPlanAnswer
+        content={content}
+        conversationId="plan-owner"
+        turnId="turn-1"
+        workspaceRoot="C:/project"
+      />,
+    );
     expect(screen.queryByText(/<proposed_plan>/)).toBeNull();
     expect(screen.getByText("先核对目标。")).toBeTruthy();
     expect(screen.getByText("确认后可以实施。")).toBeTruthy();
     expect(screen.getByText(/修正调用链/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "执行计划" })).toBeNull();
+
+    const buttons = screen.getAllByRole("button");
+    expect(buttons.map((btn) => btn.getAttribute("aria-label"))).toEqual([
+      "下载方案",
+      "复制方案",
+      "在侧栏中打开方案",
+    ]);
   });
 
-  it("retains the actual original output for streaming or interrupted plans", () => {
+  it("downloads PLAN.md and copies only the plan markdown between tags", async () => {
+    let capturedBlob: Blob | null = null;
+    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockImplementation((blob) => {
+      capturedBlob = blob as Blob;
+      return "blob:plan-download";
+    });
+    const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const originalCreateElement = document.createElement.bind(document);
+    let createdAnchor: HTMLAnchorElement | null = null;
+    vi.spyOn(document, "createElement").mockImplementation(((tagName: string, options?: ElementCreationOptions) => {
+      const el = originalCreateElement(tagName, options);
+      if (tagName.toLowerCase() === "a") createdAnchor = el as HTMLAnchorElement;
+      return el;
+    }) as typeof document.createElement);
+
+    render(
+      <ProposedPlanAnswer
+        content={content}
+        conversationId="plan-owner"
+        turnId="turn-download"
+        workspaceRoot="C:/project"
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "下载方案" }));
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalledTimes(1);
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:plan-download");
+    expect(createdAnchor?.download).toBe("PLAN.md");
+    expect(capturedBlob).not.toBeNull();
+    expect(capturedBlob!.type).toContain("text/markdown");
+    expect(await capturedBlob!.text()).toBe(planBody);
+
+    fireEvent.click(screen.getByRole("button", { name: "复制方案" }));
+    await waitFor(() => {
+      expect(copyTextMock).toHaveBeenCalledWith(planBody, "方案");
+    });
+  });
+
+  it("opens and closes the plan in the right side panel via button, title click, and reopened card", () => {
+    const view = render(
+      <>
+        <ProposedPlanAnswer
+          content={content}
+          conversationId="conv_3bd3a88050d1"
+          turnId="turn_7c1e8f8dd8d7"
+          workspaceRoot="/tmp/orchard"
+        />
+        <ProposedPlanSidePanel
+          planKey="turn_7c1e8f8dd8d7"
+          onClose={() => {
+            useAppStore.setState({ rightPanelOpen: false, rightStackTab: "tasks" });
+          }}
+        />
+      </>,
+    );
+
+    // Open via action button
+    fireEvent.click(screen.getByRole("button", { name: "在侧栏中打开方案" }));
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
+    expect(useAppStore.getState().rightStackTab).toBe("plan:turn_7c1e8f8dd8d7");
+
+    const entry = getPlanSidePanelEntry("turn_7c1e8f8dd8d7");
+    expect(entry).toMatchObject({
+      key: "turn_7c1e8f8dd8d7",
+      tabId: "plan:turn_7c1e8f8dd8d7",
+      conversationId: "conv_3bd3a88050d1",
+      planKey: "turn_7c1e8f8dd8d7",
+      cwd: "/tmp/orchard",
+      content: planBody,
+      open: true,
+    });
+
+    const card = view.container.querySelector(".assistant-proposed-plan");
+    expect(card?.getAttribute("data-side-panel-open")).toBe("true");
+    // Card now exposes close-side-panel action and hides the 3 open-state buttons inside the card
+    const cardCloseBtn = card?.querySelector('button[aria-label="关闭方案侧栏"]') as HTMLButtonElement | null;
+    expect(cardCloseBtn).not.toBeNull();
+    expect(card?.querySelector('button[aria-label="在侧栏中打开方案"]')).toBeNull();
+
+    // Clicking the opened preview closes the side panel tab
+    fireEvent.click(cardCloseBtn!);
+    expect(useAppStore.getState().rightPanelOpen).toBe(false);
+    expect(useAppStore.getState().rightStackTab).toBe("tasks");
+    expect(card?.getAttribute("data-side-panel-open")).toBe("false");
+
+    // Reopening from persisted thread and clicking the plan title also opens the side panel
+    view.unmount();
+    const reopened = render(
+      <ProposedPlanAnswer
+        content={content}
+        conversationId="conv_3bd3a88050d1"
+        turnId="turn_7c1e8f8dd8d7"
+        workspaceRoot="/tmp/orchard"
+      />,
+    );
+    fireEvent.click(reopened.getByText("方案"));
+    expect(useAppStore.getState().rightPanelOpen).toBe(true);
+    expect(useAppStore.getState().rightStackTab).toBe("plan:turn_7c1e8f8dd8d7");
+  });
+
+  it("hides completed actions and retains original output for streaming or interrupted plans", () => {
     const partial = "<proposed_plan>\n1. 未完成步骤";
-    const view = render(<ProposedPlanAnswer content={partial} isStreaming conversationId="plan-owner" />);
+    const view = render(<ProposedPlanAnswer content={partial} isStreaming conversationId="plan-owner" turnId="turn-2" />);
     expect(screen.getByText("正在制定方案")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "执行计划" })).toBeNull();
-    view.rerender(<ProposedPlanAnswer content={partial} failed conversationId="plan-owner" />);
+    expect(screen.queryAllByRole("button")).toEqual([]);
+    view.rerender(<ProposedPlanAnswer content={partial} failed conversationId="plan-owner" turnId="turn-2" />);
     expect(screen.getByText("方案未完整生成")).toBeTruthy();
+    expect(screen.queryAllByRole("button")).toEqual([]);
     expect(view.container.querySelector("pre")?.textContent).toBe(partial);
   });
 

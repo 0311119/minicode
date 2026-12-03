@@ -165,7 +165,7 @@ export const beginQueuedMessageEdit = async (ownerId: string, message: ChatMessa
     writeOwnerDraft(ownerId, { ...emptyComposerDraft(), agentMode: backup.agentMode, queuedEdit: edit,
       draft: richDraft.markdown, richDraft, attachments: restoredAttachments(message, ownerId, edit.workspaceRoot),
       quotedMessage: message.quotedMessage ?? null,
-      selectedMentions: refs.filter(ref => ["file", "folder", "url", "plugin", "browser_annotation"].includes(ref.kind)) as ComposerDraft["selectedMentions"],
+      selectedMentions: refs.filter(ref => ["file", "folder", "url", "plugin", "browser_annotation", "workbench"].includes(ref.kind)) as ComposerDraft["selectedMentions"],
       selectedSkills: refs.filter((ref): ref is ComposerDraft["selectedSkills"][number] => ref.kind === "skill"),
       allowedRemoteImageDomains: backup.allowedRemoteImageDomains });
     let editedDraft = ownerDraft(ownerId);

@@ -7,18 +7,37 @@ import binascii
 from collections.abc import Mapping
 import copy
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timezone
 import errno
+import hashlib
 import inspect
 import json
 import os
 from pathlib import Path
+import re
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows fallback
+    resource = None  # type: ignore[assignment]
+import shlex
 import shutil
 import stat
+import struct
+import subprocess
+import sys
 import threading
 import time
+
+try:
+    import fcntl
+    import pty
+    import termios
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+    pty = None  # type: ignore[assignment]
+    termios = None  # type: ignore[assignment]
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 import uuid
 
 from backend.agent.conversation_query_guard import conversation_query_guards
@@ -30,18 +49,23 @@ from backend.async_cleanup import (
     to_thread_cancel_safe,
 )
 from backend.config import (
+    SettingsError,
     get_active_provider_id,
     get_provider_profile_settings,
     load_config,
     load_config_layer_stack,
 )
+from backend.terminal.manager import BackgroundCommandManager
+from backend.conversations.read_state import initial_read_state
 from backend.conversations.repository import ConversationRepository
-from backend.feature_flags import feature_flags_payload
+from backend.feature_flags import feature_flags_payload, load_feature_flags
 from backend.hooks.discovery import discover_hook_snapshot
 from backend.llm.model_registry import create_session_llm
 from backend.llm.model_runtime import ModelRuntime
 from backend.llm.model_selection import default_model_thinking_level, model_thinking_levels
 from backend.plugins.manager import MarketplaceRegistry, PluginManager
+from backend.plugins.materializer import MaterializationError
+from backend.plugins.policy import PluginSettingsError, _plugin_policy_from_stack
 from backend.services.plugin_settings_service import (
     get_plugin_settings,
     list_apps_runtime_snapshot,
@@ -51,13 +75,17 @@ from backend.skills.loader import SkillDiscoveryCache, SkillLoader
 from backend.skills.manager import SkillManager
 from backend.skills.runtime_roots import RuntimeSkillRoots
 from backend.workspace.executor_fs_native import remove_file
+from .extended_handlers import AppServerExtendedHandlersMixin
 from .protocol import INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JsonRpcError, JsonRpcSession, METHOD_NOT_FOUND
 from .turn_bridge import (
     ActiveTurn,
     _format_turn_input,
+    _is_hidden_visibility,
+    _parse_turn_input,
     build_restored_context_builder,
     build_v2_tool_item,
     resolve_model_override_params,
+    resolve_thread_instruction_overrides,
     resolve_thread_policy,
     run_thread_turn,
 )
@@ -66,8 +94,45 @@ _THREAD_TURNS_DEFAULT_LIMIT = 25
 _THREAD_TURNS_MAX_LIMIT = 100
 _THREAD_ITEMS_DEFAULT_LIMIT = 50
 _THREAD_ITEMS_MAX_LIMIT = 200
+_THREAD_OCCURRENCES_DEFAULT_LIMIT = 50
+_THREAD_OCCURRENCES_MAX_LIMIT = 200
 _TURN_ITEMS_VIEWS = frozenset({"summary", "full", "notLoaded"})
 _TURN_SUMMARY_TEXT_LIMIT = 512
+_FORBIDDEN_CONFIG_KEY_SEGMENTS = frozenset({"__proto__", "prototype", "constructor"})
+
+
+def _file_sha256(path: Path) -> str:
+    try:
+        raw = path.read_bytes() if path.is_file() else b""
+    except OSError:
+        raw = b""
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _extract_item_search_text(item: dict[str, Any]) -> str:
+    item_type = str(item.get("type") or "")
+    parts: list[str] = []
+    if item_type == "userMessage":
+        for block in item.get("content") or []:
+            if isinstance(block, dict) and isinstance(block.get("text"), str) and block["text"]:
+                parts.append(block["text"])
+        return "\n".join(parts)
+    if item_type in {"agentMessage", "plan"}:
+        return str(item.get("text") or "")
+    if item_type == "reasoning":
+        for key in ("summary", "content"):
+            for entry in item.get(key) or []:
+                if isinstance(entry, str) and entry:
+                    parts.append(entry)
+        return "\n".join(parts)
+    for key in ("command", "query", "text", "aggregatedOutput", "output"):
+        value = item.get(key)
+        if isinstance(value, str) and value:
+            parts.append(value)
+    error = item.get("error")
+    if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"]:
+        parts.append(error["message"])
+    return "\n".join(parts)
 
 
 def _truncate_summary_text(value: Any, *, limit: int = _TURN_SUMMARY_TEXT_LIMIT) -> Any:
@@ -171,7 +236,7 @@ def _project_turn_items_view(items: list[dict[str, Any]], items_view: str) -> li
     for raw_item in items:
         item = copy.deepcopy(raw_item)
         itype = item.get("type")
-        if itype == "agentMessage" and "text" in item:
+        if itype in {"agentMessage", "plan"} and "text" in item:
             item["text"] = _truncate_summary_text(item["text"])
         elif itype == "userMessage" and isinstance(item.get("content"), list):
             for part in item["content"]:
@@ -199,21 +264,400 @@ def _project_turn_items_view(items: list[dict[str, Any]], items_view: str) -> li
     return projected
 
 
+def _to_unix_sec(value: Any) -> int:
+    ms = _normalize_timestamp_ms(value)
+    return int(ms // 1000) if ms is not None else 0
+
+
+def _timestamp_to_us(value: Any) -> int:
+    """Convert ISO-8601 timestamp or epoch number to integer microseconds for lossless sorting."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        if value <= 0:
+            return 0
+        if value < 1_000_000_000_000:
+            return int(round(value * 1_000_000))
+        if value < 1_000_000_000_000_000:
+            return int(round(value * 1_000))
+        return int(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            numeric = float(text)
+            if numeric > 0:
+                if numeric < 1_000_000_000_000:
+                    return int(round(numeric * 1_000_000))
+                if numeric < 1_000_000_000_000_000:
+                    return int(round(numeric * 1_000))
+                return int(numeric)
+        except ValueError:
+            pass
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return int(parsed.timestamp() * 1_000_000)
+        except ValueError:
+            return 0
+    return 0
+
+
+_DEFAULT_UNTITLED_THREAD_TITLES = frozenset({"", "New thread", "New chat"})
+_THREAD_LIST_DEFAULT_LIMIT = 25
+_THREAD_LIST_MAX_LIMIT = 100
+_THREAD_LIST_MAX_EXCLUDED_IDS = 100
+_THREAD_LIST_SORT_KEYS = {
+    "created_at": "created_at",
+    "createdat": "created_at",
+    "updated_at": "updated_at",
+    "updatedat": "updated_at",
+    "recency_at": "recency_at",
+    "recencyat": "recency_at",
+    "section_position": "section_position",
+    "sectionposition": "section_position",
+}
+
+
+def _extract_thread_name(summary_or_record: Any) -> str | None:
+    title = str(getattr(summary_or_record, "title", "") or "").strip()
+    if title not in _DEFAULT_UNTITLED_THREAD_TITLES:
+        return title
+    snapshot = getattr(summary_or_record, "context_snapshot", None)
+    meta = snapshot.get("app_server_meta") if isinstance(snapshot, dict) else None
+    if isinstance(meta, dict) and bool(meta.get("explicit_name")) and title:
+        return title
+    return None
+
+
+def _extract_message_text_for_preview(row: Mapping[str, Any]) -> str:
+    content = row.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+            elif isinstance(item, Mapping):
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+        return " ".join(parts).strip()
+    return ""
+
+
+def _extract_thread_preview(summary_or_record: Any, *, fallback_record: Any | None = None) -> str:
+    summary = str(getattr(summary_or_record, "summary", "") or "").strip()
+    if summary:
+        return summary
+    source = fallback_record if fallback_record is not None else summary_or_record
+    transcript = getattr(source, "transcript", None)
+    if isinstance(transcript, list):
+        for row in transcript:
+            if isinstance(row, Mapping) and str(row.get("role") or "").strip().lower() == "user":
+                text = _extract_message_text_for_preview(row)
+                if text:
+                    return text
+    return ""
+
+
+def _normalize_cwd_for_filter(raw: str) -> str:
+    text = raw.strip()
+    if not text:
+        return ""
+    return os.path.normpath(os.path.realpath(text))
+
+
+def _decode_thread_list_cursor(token: Any, *, expected_sort_key: str) -> tuple[int, str, bool]:
+    if not isinstance(token, str) or not token.strip():
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}")
+    cleaned = token.strip()
+    padded = cleaned + ("=" * ((4 - len(cleaned) % 4) % 4))
+    try:
+        decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+        payload = json.loads(decoded.decode("utf-8"))
+    except Exception as exc:
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}") from exc
+    if (
+        not isinstance(payload, dict)
+        or payload.get("v") != 1
+        or payload.get("kind") != "thread_list"
+        or payload.get("sortKey") != expected_sort_key
+    ):
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}")
+    anchor_key = payload.get("anchorKey")
+    anchor_id = payload.get("anchorId")
+    inclusive = payload.get("inclusive")
+    if (
+        isinstance(anchor_key, bool)
+        or not isinstance(anchor_key, int)
+        or not isinstance(anchor_id, str)
+        or not anchor_id.strip()
+        or not isinstance(inclusive, bool)
+    ):
+        raise JsonRpcError(INVALID_PARAMS, f"invalid cursor: {token}")
+    return anchor_key, anchor_id, inclusive
+
+
+def _is_thread_read_state_eligible(summary_or_record: Any) -> bool:
+    if bool(getattr(summary_or_record, "ephemeral", False)):
+        return False
+    conv_type = str(getattr(summary_or_record, "conversation_type", "main") or "main").strip().lower()
+    if conv_type == "side_chat":
+        return False
+    if str(getattr(summary_or_record, "parent_conversation_id", "") or "").strip():
+        return False
+    thread_source = getattr(summary_or_record, "thread_source", "user")
+    if thread_source is None:
+        return True
+    src = str(thread_source).strip().lower()
+    return src in {"", "user"}
+
+
+def _thread_read_state_snapshot(summary_or_record: Any) -> dict[str, Any] | None:
+    if not _is_thread_read_state_eligible(summary_or_record):
+        return None
+    raw_state = getattr(summary_or_record, "read_state", None)
+    if not isinstance(raw_state, Mapping):
+        raw_state = initial_read_state(
+            str(summary_or_record.id),
+            bool(getattr(summary_or_record, "has_unread_turn", False)),
+        )
+    return {
+        "firstUnread": copy.deepcopy(raw_state.get("firstUnread")),
+        "revision": str(raw_state.get("revision") or f"initial:{summary_or_record.id}"),
+    }
+
+
+_REMOTE_PLUGIN_MARKETPLACES = frozenset({
+    "openai-curated-remote",
+    "created-by-me-remote",
+    "workspace-directory",
+    "workspace-shared-with-me",
+    "workspace-shared-with-me-private",
+    "workspace-shared-with-me-unlisted",
+})
+_REMOTE_PLUGIN_ID_RE = re.compile(r"^[A-Za-z0-9_~-]+$")
+
+
+def _load_remote_plugin_auth() -> tuple[str, str | None]:
+    """Load ChatGPT bearer token + optional account_id from CODEX_HOME/auth.json or MINICODE config."""
+    candidates: list[Path] = []
+    for env_key in ("CODEX_HOME", "MINICODE_CONFIG_DIR", "MINICODE_STATE_ROOT"):
+        raw_dir = str(os.environ.get(env_key) or "").strip()
+        if raw_dir:
+            candidates.append(Path(raw_dir).expanduser() / "auth.json")
+    candidates.append(Path.home() / ".codex" / "auth.json")
+
+    saw_api_key_only = False
+    for auth_path in candidates:
+        if not auth_path.is_file():
+            continue
+        try:
+            payload = json.loads(auth_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise JsonRpcError(INTERNAL_ERROR, f"failed to read auth token for remote plugin catalog: {exc}") from exc
+        if not isinstance(payload, Mapping):
+            continue
+        tokens = payload.get("tokens")
+        if isinstance(tokens, Mapping):
+            access_token = str(tokens.get("access_token") or "").strip()
+            if access_token:
+                account_id = str(tokens.get("account_id") or "").strip() or None
+                return access_token, account_id
+        if str(payload.get("OPENAI_API_KEY") or "").strip():
+            saw_api_key_only = True
+
+    env_token = str(os.environ.get("CODEX_CONNECTORS_TOKEN") or os.environ.get("CHATGPT_ACCESS_TOKEN") or "").strip()
+    if env_token:
+        account_id = str(os.environ.get("CHATGPT_ACCOUNT_ID") or "").strip() or None
+        return env_token, account_id
+
+    if saw_api_key_only:
+        raise JsonRpcError(
+            INVALID_REQUEST,
+            "chatgpt authentication required for remote plugin catalog; api key auth is not supported",
+        )
+    raise JsonRpcError(INVALID_REQUEST, "chatgpt authentication required for remote plugin catalog")
+
+
+def _sanitize_git_origin_url(raw: str) -> str:
+    """Strip embedded userinfo credentials from scheme-based Git remote URLs."""
+    text = raw.strip()
+    if "://" not in text:
+        return text
+    parsed = urlsplit(text)
+    if parsed.username is None and parsed.password is None:
+        return text
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _serialize_git_info(summary_or_record: Any) -> dict[str, str | None] | None:
+    branch = str(getattr(summary_or_record, "git_branch", "") or "").strip() or None
+    sha = str(getattr(summary_or_record, "git_sha", "") or "").strip() or None
+    origin_url = str(getattr(summary_or_record, "git_origin_url", "") or "").strip() or None
+    if branch is None and sha is None and origin_url is None:
+        return None
+    return {"sha": sha, "branch": branch, "originUrl": origin_url}
+
+
+def _extract_disabled_plugin_ids(record: Any | None) -> list[str]:
+    if record is None:
+        return []
+    snapshot = getattr(record, "context_snapshot", None)
+    if not isinstance(snapshot, Mapping):
+        return []
+    settings = snapshot.get("app_server_settings")
+    if not isinstance(settings, Mapping):
+        return []
+    raw = settings.get("disabled_plugin_ids")
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if isinstance(item, str)]
+
+
+def _sandbox_mode_to_policy_wire(sandbox_mode: str) -> dict[str, Any]:
+    token = str(sandbox_mode or "").strip().lower().replace("_", "-")
+    if token == "read-only":
+        return {"type": "readOnly"}
+    if token == "danger-full-access":
+        return {"type": "dangerFullAccess"}
+    if token == "external-sandbox":
+        return {"type": "externalSandbox"}
+    return {"type": "workspaceWrite"}
+
+
+def _carry_app_server_snapshot_keys(
+    source_snapshot: Any,
+    target_snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    if isinstance(source_snapshot, Mapping):
+        for key, value in source_snapshot.items():
+            if str(key).startswith("app_server_") and key not in target_snapshot:
+                target_snapshot[key] = copy.deepcopy(value)
+    return target_snapshot
+
+
+def _build_thread_settings_snapshot(
+    record: Any,
+    *,
+    config: Any | None = None,
+    default_workspace: Path | None = None,
+) -> dict[str, Any]:
+    selection = dict(getattr(record, "model_selection", None) or {})
+    snapshot = getattr(record, "context_snapshot", None)
+    policy = snapshot.get("app_server_policy") if isinstance(snapshot, Mapping) else None
+    policy = policy if isinstance(policy, Mapping) else {}
+    stored_settings = snapshot.get("app_server_settings") if isinstance(snapshot, Mapping) else None
+    stored_settings = stored_settings if isinstance(stored_settings, Mapping) else {}
+
+    model = str(selection.get("model") or "").strip()
+    model_provider = str(selection.get("provider") or "").strip()
+    effort = str(selection.get("reasoning_effort") or "").strip()
+    if config is not None and getattr(config, "llm", None) is not None:
+        if not model:
+            model = str(getattr(config.llm, "model", "") or "").strip()
+        if not model_provider:
+            model_provider = str(getattr(config.llm, "provider", "") or "").strip()
+        if not effort:
+            effort = str(getattr(config.llm, "reasoning_effort", "") or "").strip()
+
+    cwd = str(
+        getattr(record, "execution_cwd", "")
+        or getattr(record, "workspace_root", "")
+        or (str(default_workspace) if default_workspace is not None else "")
+    )
+    approval_policy = policy.get("approval_policy")
+    if approval_policy is None or approval_policy == "":
+        perm_mode = str(getattr(record, "permission_mode", "confirm") or "confirm").strip().lower()
+        approval_policy = "never" if perm_mode == "full" else "on-request"
+    sandbox_mode = str(policy.get("sandbox_mode") or "workspace-write").strip() or "workspace-write"
+    stored_sandbox_policy = stored_settings.get("sandbox_policy")
+    sandbox_policy = (
+        copy.deepcopy(dict(stored_sandbox_policy))
+        if isinstance(stored_sandbox_policy, Mapping) and stored_sandbox_policy.get("type")
+        else _sandbox_mode_to_policy_wire(sandbox_mode)
+    )
+    stored_collab = stored_settings.get("collaboration_mode")
+    if isinstance(stored_collab, Mapping):
+        collab_mode_kind = str(stored_collab.get("mode") or "default").strip() or "default"
+        raw_collab_settings = stored_collab.get("settings")
+        collab_settings_map = raw_collab_settings if isinstance(raw_collab_settings, Mapping) else {}
+        collab_model = str(collab_settings_map.get("model") or model or "")
+        collab_effort = (
+            collab_settings_map.get("reasoning_effort")
+            if "reasoning_effort" in collab_settings_map
+            else (effort or None)
+        )
+        collab_dev_inst = (
+            collab_settings_map.get("developer_instructions")
+            if "developer_instructions" in collab_settings_map
+            else None
+        )
+    else:
+        collab_mode_kind = "plan" if str(getattr(record, "agent_mode", "") or "").strip().lower() == "plan" else "default"
+        collab_model = model
+        collab_effort = effort or None
+        collab_dev_inst = None
+
+    personality = policy.get("personality")
+    if personality is None:
+        personality = stored_settings.get("personality")
+
+    return {
+        "disabledPluginIds": _extract_disabled_plugin_ids(record),
+        "cwd": cwd,
+        "approvalPolicy": approval_policy,
+        "approvalsReviewer": str(stored_settings.get("approvals_reviewer") or "user"),
+        "sandboxPolicy": sandbox_policy,
+        "activePermissionProfile": copy.deepcopy(stored_settings.get("active_permission_profile")),
+        "model": model,
+        "modelProvider": model_provider,
+        "serviceTier": stored_settings.get("service_tier"),
+        "effort": effort or None,
+        "summary": stored_settings.get("summary"),
+        "collaborationMode": {
+            "mode": collab_mode_kind,
+            "settings": {
+                "model": collab_model,
+                "reasoning_effort": collab_effort,
+                "developer_instructions": collab_dev_inst,
+            },
+        },
+        "multiAgentMode": "explicitRequestOnly",
+        "personality": personality,
+    }
+
+
 def _serialize_thread(
     summary_or_record: Any,
     *,
     include_turns: bool = False,
     active_turn_ids: tuple[str, ...] | set[str] = (),
+    preview_override: str | None = None,
 ) -> dict[str, Any]:
     selection = dict(getattr(summary_or_record, "model_selection", {}) or {})
     provider = str(selection.get("provider") or "").strip()
     model = str(selection.get("model") or "").strip()
+    title = str(getattr(summary_or_record, "title", "") or "")
+    name = _extract_thread_name(summary_or_record)
+    preview = preview_override if preview_override is not None else _extract_thread_preview(summary_or_record)
+    updated_sec = _to_unix_sec(getattr(summary_or_record, "updated_at", None))
+    recency_raw = getattr(summary_or_record, "content_updated_at", None) or getattr(summary_or_record, "updated_at", None)
     payload: dict[str, Any] = {
         "id": str(summary_or_record.id),
-        "title": str(getattr(summary_or_record, "title", "") or ""),
+        "title": title,
+        "name": name,
+        "preview": preview,
         "cwd": str(getattr(summary_or_record, "execution_cwd", "") or getattr(summary_or_record, "workspace_root", "") or ""),
-        "createdAt": str(getattr(summary_or_record, "created_at", "") or ""),
-        "updatedAt": str(getattr(summary_or_record, "updated_at", "") or ""),
+        "createdAt": _to_unix_sec(getattr(summary_or_record, "created_at", None)),
+        "updatedAt": updated_sec,
+        "recencyAt": _to_unix_sec(recency_raw) or updated_sec,
         "archived": bool(getattr(summary_or_record, "archived", False)),
         "permissionMode": str(getattr(summary_or_record, "permission_mode", "confirm") or "confirm"),
         "modelSelection": selection,
@@ -229,6 +673,9 @@ def _serialize_thread(
             payload["approvalPolicy"] = policy["approval_policy"]
         if policy.get("sandbox_mode"):
             payload["sandbox"] = policy["sandbox_mode"]
+    payload["gitInfo"] = _serialize_git_info(summary_or_record)
+    if isinstance(snapshot, dict) and "daybreak_enabled" in snapshot:
+        payload["daybreakEnabled"] = snapshot["daybreak_enabled"]
     if include_turns and hasattr(summary_or_record, "transcript"):
         turns, _ = _transcript_to_turns_with_entries(
             getattr(summary_or_record, "transcript", []),
@@ -238,16 +685,28 @@ def _serialize_thread(
     return payload
 
 
-def _build_thread_lifecycle_response(thread: dict[str, Any], *, config: Any | None = None) -> dict[str, Any]:
+def _build_thread_lifecycle_response(
+    thread: dict[str, Any],
+    *,
+    config: Any | None = None,
+    record: Any | None = None,
+) -> dict[str, Any]:
     selection = dict(thread.get("modelSelection") or {})
     model = str(thread.get("model") or selection.get("model") or "").strip()
     model_provider = str(thread.get("modelProvider") or selection.get("provider") or "").strip()
+    effort = str(selection.get("reasoning_effort") or "").strip()
     if config is not None and getattr(config, "llm", None) is not None:
         if not model:
             model = str(getattr(config.llm, "model", "") or "").strip()
         if not model_provider:
             model_provider = str(getattr(config.llm, "provider", "") or "").strip()
-    resp: dict[str, Any] = {"thread": thread}
+        if not effort:
+            effort = str(getattr(config.llm, "reasoning_effort", "") or "").strip()
+    resp: dict[str, Any] = {
+        "thread": thread,
+        "disabledPluginIds": _extract_disabled_plugin_ids(record),
+        "reasoningEffort": effort or None,
+    }
     if model:
         resp["model"] = model
     if model_provider:
@@ -378,6 +837,12 @@ def _extract_transcript_turns(
                     kind = str(attachment.get("type") or "")
                     if kind in {"image", "localImage"}:
                         content_parts.append(dict(attachment))
+            for skill in msg.get("skills") or ():
+                if isinstance(skill, dict):
+                    spath = str(skill.get("path") or "").strip()
+                    sname = str(skill.get("name") or "").strip()
+                    if spath:
+                        content_parts.append({"type": "skill", "name": sname, "path": spath})
             if not content_parts:
                 content_parts.append({"type": "text", "text": ""})
             _append_item(
@@ -395,7 +860,7 @@ def _extract_transcript_turns(
         if role == "assistant":
             terminal = str(msg.get("terminal_status") or "").strip().lower()
             if turn["id"] not in active_set:
-                if terminal in {"interrupted", "cancelled"}:
+                if terminal in {"interrupted", "cancelled", "in_progress", "partial", "running"}:
                     turn["status"] = "interrupted"
                     turn["error"] = None
                 elif terminal == "failed":
@@ -443,6 +908,8 @@ def _extract_transcript_turns(
                 )
 
             for t_idx, call in enumerate(_transcript_tool_calls(msg)):
+                if _is_hidden_visibility(call):
+                    continue
                 call_id = str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or f"{msg_id}_tool_{t_idx}")
                 tool_name = str(call.get("name") or call.get("tool_name") or call.get("toolName") or "run_command")
                 args = call.get("args") if isinstance(call.get("args"), dict) else (
@@ -450,7 +917,11 @@ def _extract_transcript_turns(
                 )
                 raw_status = str(call.get("status") or "").strip().lower()
                 is_error = bool(call.get("isError") or call.get("is_error")) or raw_status in {"failed", "error"}
-                v2_status = "failed" if is_error else ("inProgress" if raw_status in {"pending", "running", "in_progress"} else "completed")
+                v2_status = (
+                    "failed"
+                    if is_error
+                    else ("inProgress" if raw_status in {"pending", "running", "in_progress", "inprogress"} else "completed")
+                )
                 output = str(
                     call.get("summary")
                     or call.get("output")
@@ -460,6 +931,13 @@ def _extract_transcript_turns(
                     or ""
                 )
                 exit_code = call.get("exitCode", call.get("exit_code"))
+                process_id = str(
+                    call.get("processId")
+                    or call.get("process_id")
+                    or call.get("commandId")
+                    or call.get("command_id")
+                    or ""
+                ).strip() or None
                 tool_started_ms = _normalize_timestamp_ms(
                     call.get("startedAtMs") or call.get("startedAt") or call.get("started_at")
                 ) or msg_started_ms
@@ -488,10 +966,58 @@ def _extract_transcript_turns(
                         output=output,
                         is_error=is_error,
                         exit_code=exit_code if isinstance(exit_code, int) else None,
+                        process_id=process_id,
                     ),
                     started_at_ms=tool_started_ms,
                     completed_at_ms=tool_completed_ms,
                 )
+
+            for b_idx, block in enumerate(blocks if isinstance(blocks, list) else ()):
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text" and block.get("delivery") == "async":
+                    aid = str(block.get("itemId") or block.get("item_id") or block.get("id") or f"{msg_id}_async_{b_idx}")
+                    if aid not in {str(existing.get("id") or "") for existing in turn["items"]}:
+                        async_item: dict[str, Any] = {
+                            "id": aid,
+                            "type": "agentMessage",
+                            "text": str(block.get("content") or ""),
+                            "phase": str(block.get("phase") or "final_answer"),
+                            "delivery": "async",
+                        }
+                        if isinstance(block.get("questions"), list):
+                            async_item["questions"] = copy.deepcopy(block["questions"])
+                        _append_item(
+                            turn,
+                            async_item,
+                            started_at_ms=msg_started_ms,
+                            completed_at_ms=msg_completed_ms,
+                        )
+                elif block.get("type") == "async_agent_message" and isinstance(block.get("item"), dict):
+                    async_item = copy.deepcopy(block["item"])
+                    aid = str(async_item.get("id") or f"{msg_id}_async_{b_idx}")
+                    if aid not in {str(existing.get("id") or "") for existing in turn["items"]}:
+                        async_item["id"] = aid
+                        async_item.setdefault("type", "agentMessage")
+                        _append_item(
+                            turn,
+                            async_item,
+                            started_at_ms=msg_started_ms,
+                            completed_at_ms=msg_completed_ms,
+                        )
+                elif block.get("type") == "plan":
+                    pid = str(block.get("itemId") or block.get("item_id") or block.get("id") or f"{turn['id']}-plan")
+                    if pid not in {str(existing.get("id") or "") for existing in turn["items"]}:
+                        _append_item(
+                            turn,
+                            {
+                                "id": pid,
+                                "type": "plan",
+                                "text": str(block.get("content") or block.get("text") or ""),
+                            },
+                            started_at_ms=msg_started_ms,
+                            completed_at_ms=msg_completed_ms,
+                        )
 
             text = str(msg.get("content") or "")
             if text:
@@ -509,14 +1035,16 @@ def _extract_transcript_turns(
 
         if role == "system":
             blocks = msg.get("blocks")
-            if isinstance(blocks, list) and any(
-                isinstance(b, dict) and b.get("itemKind") == "context_compaction"
-                for b in blocks
-            ):
+            compaction_block = next(
+                (b for b in (blocks if isinstance(blocks, list) else ()) if isinstance(b, dict) and b.get("itemKind") == "context_compaction"),
+                None,
+            )
+            if compaction_block is not None:
+                cid = str(compaction_block.get("id") or msg_id)
                 _append_item(
                     turn,
                     {
-                        "id": msg_id,
+                        "id": cid,
                         "type": "contextCompaction",
                     },
                     started_at_ms=msg_started_ms,
@@ -619,14 +1147,20 @@ def _truncate_context_snapshot_for_fork(
         native_compaction_windows,
     )
 
-    if not kept_transcript:
-        return {}, True
-
     raw_snapshot = getattr(source_record, "context_snapshot", None)
+    if not kept_transcript:
+        return _carry_app_server_snapshot_keys(raw_snapshot, {}), True
+
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
     existing_history = snapshot.get("history")
     if not isinstance(existing_history, list) or not existing_history:
-        return _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd), False
+        return (
+            _carry_app_server_snapshot_keys(
+                raw_snapshot,
+                _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd),
+            ),
+            False,
+        )
 
     dropped_has_compaction = any(_is_compaction_transcript_message(msg) for msg in dropped_transcript)
     last_kept_compact_idx = -1
@@ -649,7 +1183,13 @@ def _truncate_context_snapshot_for_fork(
     # that is not scoped strictly before the kept tail), fall back to rebuilding
     # purely from kept_transcript so no post-cutoff summary or turns leak.
     if dropped_has_compaction or (compacted_flag and last_kept_compact_idx < 0):
-        return _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd), True
+        return (
+            _carry_app_server_snapshot_keys(
+                raw_snapshot,
+                _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd),
+            ),
+            True,
+        )
 
     kept_turn_ids = {str(t.get("id") or "") for t in kept_turns if t.get("id")}
     dropped_turn_ids = {
@@ -701,10 +1241,16 @@ def _truncate_context_snapshot_for_fork(
             cut_end = user_indices[len(user_indices) - dropped_user_count]
 
     if cut_end is None or cut_end <= 0:
-        return _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd), True
+        return (
+            _carry_app_server_snapshot_keys(
+                raw_snapshot,
+                _synthesize_clean_snapshot_from_transcript(kept_transcript, cwd=cwd),
+            ),
+            True,
+        )
 
     forked_builder = builder.fork_from(cut_end - 1)
-    return forked_builder.export_snapshot(), False
+    return _carry_app_server_snapshot_keys(raw_snapshot, forked_builder.export_snapshot()), False
 
 
 def _resolve_fs_path(raw: Any, default_root: Path) -> Path:
@@ -1233,7 +1779,7 @@ def _parse_extra_skill_roots_params(params: Any) -> list[str]:
     return _validate_list(params.get(field_name), field_name)
 
 
-class AppServerService:
+class AppServerService(AppServerExtendedHandlersMixin):
     """Implements Codex app-server v2 JSON-RPC methods over MiniCode's native backend."""
 
     def __init__(
@@ -1244,42 +1790,517 @@ class AppServerService:
         runtime_skill_roots: RuntimeSkillRoots | None = None,
         default_workspace: Path | None = None,
         llm_factory: Callable[[Any], Any] | None = None,
+        model_runtime: Any | None = None,
         drain_timeout: float = CANCELLATION_DRAIN_TIMEOUT_SECONDS,
         mcp_apps: Any | None = None,
         on_plugin_changed: Callable[[], Any] | None = None,
         on_mcp_reload: Callable[[], Any] | None = None,
+        background_manager: Any | None = None,
     ) -> None:
         self.repository = repository or ConversationRepository()
         self.mcp_manager = mcp_manager
         self.runtime_skill_roots = runtime_skill_roots
         self.default_workspace = (default_workspace or Path.cwd()).resolve()
         self.llm_factory = llm_factory
+        self.model_runtime = model_runtime
         self._drain_timeout = max(0.05, float(drain_timeout))
         self._mcp_apps = mcp_apps
         self._on_plugin_changed = on_plugin_changed
         self._on_mcp_reload = on_mcp_reload
+        if background_manager is None:
+            self._background_manager = BackgroundCommandManager(
+                session_id=f"app-server-{uuid.uuid4().hex[:8]}",
+            )
+            self._owns_background_manager = True
+        else:
+            self._background_manager = background_manager
+            self._owns_background_manager = False
+        add_listener = getattr(self._background_manager, "add_completion_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_background_command_completed)
+        self._command_executions: dict[str, dict[str, Any]] = {}
+        self._command_finalize_locks: dict[str, asyncio.Lock] = {}
         self._active_turns: dict[tuple[str, str], ActiveTurn] = {}
         self._loaded_threads: set[str] = set()
         self._extra_skill_roots: list[str] = []
         self._owns_skill_roots = False
+        self._fs_watches: dict[str, tuple[Any, Path, Path | None]] = {}
+        self._fuzzy_sessions: dict[str, list[Path]] = {}
+        self._exec_processes: dict[str, dict[str, Any]] = {}
+        self._spawned_processes: dict[str, dict[str, Any]] = {}
+        self._spawned_tasks: set[asyncio.Task[Any]] = set()
+        self._sessions: set[JsonRpcSession] = set()
+        self._thread_subscribers: dict[str, set[JsonRpcSession]] = {}
+        self._queued_messages: dict[str, list[dict[str, Any]]] = self._load_persisted_queues()
+        self._elicitation_counts: dict[str, int] = {}
+        self._realtime_sessions: dict[str, dict[str, Any]] = {}
+        self._environments: dict[str, dict[str, Any]] = {}
+        self._import_histories: list[dict[str, Any]] = []
+        self._project_store_cache: Any | None = None
+        self._mcp_event_streams: dict[str, dict[str, Any]] = {}
+        self._sample_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._skills_list_cache: dict[str, dict[str, Any]] = {}
+        self._thread_runtimes: dict[tuple[str, str], Any] = {}
+        self._environment_manager: Any | None = None
+        self._environment_manager_lease: Any | None = None
+        self._started_monotonic = time.monotonic()
+
+    def environment_manager(self) -> Any:
+        if self._environment_manager is None:
+            from backend.agent.environment_selection import EnvironmentManagerLease
+            from backend.config import STATE_ROOT
+            from backend.environments.manager import EnvironmentManager
+            from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+
+            manager = EnvironmentManager(STATE_ROOT, local_backend=LocalExecutionEnvironmentBackend())
+            self._environment_manager = manager
+            self._environment_manager_lease = EnvironmentManagerLease.own(manager)
+        return self._environment_manager
+
+    def thread_runtime(self, store_id: str, thread_id: str) -> Any:
+        key = (store_id, thread_id)
+        existing = self._thread_runtimes.get(key)
+        if existing is not None:
+            return existing
+        from backend.ws.execution_context import ConversationThreadRuntime
+
+        created = ConversationThreadRuntime(store_identity=store_id, conversation_id=thread_id)
+        self._thread_runtimes[key] = created
+        return created
+
+    def _sync_thread_goal_wall_clock(self, thread_id: str, goal: Mapping[str, Any] | None) -> None:
+        try:
+            store_id = self.repository.store_instance_id()
+        except Exception:
+            return
+        rt = self._thread_runtimes.get((store_id, thread_id))
+        if rt is None:
+            return
+        wall_clock = getattr(rt, "goal_wall_clock", None)
+        if wall_clock is None:
+            return
+        if goal:
+            wall_clock.restore(goal)
+        else:
+            wall_clock.clear_active(wall_clock.goal_id)
+
+    def _invalidate_skills_cache(self) -> None:
+        self._skills_list_cache.clear()
+
+    def register_command_execution(
+        self,
+        *,
+        command_id: str,
+        thread_id: str,
+        turn_id: str,
+        assistant_msg_id: str,
+        item_id: str,
+        tool_name: str,
+        args: Mapping[str, Any],
+        call_record: dict[str, Any],
+        last_output: str = "",
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        cid = str(command_id or "").strip()
+        if not cid:
+            return
+        self._command_executions[cid] = {
+            "command_id": cid,
+            "thread_id": str(thread_id or "").strip(),
+            "turn_id": str(turn_id or "").strip(),
+            "assistant_msg_id": str(assistant_msg_id or "").strip(),
+            "item_id": str(item_id or "").strip(),
+            "tool_name": str(tool_name or "run_command").strip() or "run_command",
+            "args": copy.deepcopy(dict(args)) if isinstance(args, Mapping) else {},
+            "call_record": call_record,
+            "last_output": str(last_output or ""),
+            "trigger_session": trigger_session,
+            "finalized": False,
+        }
+
+    def get_tracked_command_execution(self, thread_id: str, command_id: str) -> dict[str, Any] | None:
+        cid = str(command_id or "").strip()
+        tid = str(thread_id or "").strip()
+        if not cid or not tid:
+            return None
+        tracked = self._command_executions.get(cid)
+        if tracked is None or tracked.get("thread_id") != tid:
+            return None
+        return tracked
+
+    def _read_background_command_output(
+        self,
+        command_id: str,
+        *,
+        thread_id: str,
+        bg_cmd: Any | None = None,
+        fallback: str = "",
+    ) -> str:
+        mgr = self._background_manager
+        if mgr is not None and callable(getattr(mgr, "get_output_snapshot", None)):
+            try:
+                snap = mgr.get_output_snapshot(command_id, conversation_id=thread_id)
+                if snap is not None and isinstance(snap[0], str):
+                    return snap[0]
+            except Exception:
+                pass
+        if bg_cmd is not None and isinstance(getattr(bg_cmd, "output", None), str):
+            return str(bg_cmd.output)
+        return str(fallback or "")
+
+    async def sync_tracked_command_execution(
+        self,
+        command_id: str,
+        *,
+        thread_id: str,
+        tool_result_data: Mapping[str, Any] | None = None,
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        tracked = self.get_tracked_command_execution(thread_id, command_id)
+        if tracked is None:
+            return
+        if trigger_session is not None:
+            tracked["trigger_session"] = trigger_session
+        mgr = self._background_manager
+        live_cmd = (
+            mgr.get_status(command_id, conversation_id=thread_id)
+            if mgr is not None and callable(getattr(mgr, "get_status", None))
+            else None
+        )
+        data = tool_result_data if isinstance(tool_result_data, Mapping) else {}
+        latest_output = self._read_background_command_output(
+            command_id,
+            thread_id=thread_id,
+            bg_cmd=live_cmd,
+            fallback=str(
+                data.get("stdout_preview")
+                if data.get("stdout_preview") is not None
+                else tracked.get("last_output", "")
+            ),
+        )
+        prev_output = str(tracked.get("last_output") or "")
+        if latest_output and latest_output != prev_output:
+            delta = (
+                latest_output[len(prev_output):]
+                if latest_output.startswith(prev_output)
+                else latest_output
+            )
+            tracked["last_output"] = latest_output
+            if delta:
+                await self._notify_thread_subscribers(
+                    thread_id,
+                    "item/commandExecution/outputDelta",
+                    {
+                        "threadId": thread_id,
+                        "turnId": tracked["turn_id"],
+                        "itemId": tracked["item_id"],
+                        "delta": delta,
+                    },
+                    trigger_session=trigger_session or tracked.get("trigger_session"),
+                )
+        process_status = str(
+            getattr(live_cmd, "status", None)
+            or data.get("process_status")
+            or ""
+        ).strip().lower()
+        if process_status and process_status != "running":
+            await self.finalize_command_execution(
+                command_id,
+                live_cmd,
+                fallback_status=process_status,
+                fallback_exit_code=data.get("exit_code", data.get("exitCode")),
+                fallback_output=latest_output,
+                trigger_session=trigger_session,
+            )
+            return
+        call_record = tracked.get("call_record")
+        if isinstance(call_record, dict):
+            call_record["summary"] = latest_output
+            call_record["status"] = "inProgress"
+            call_record["processId"] = command_id
+        try:
+            await to_thread_cancel_safe(
+                self.repository.update_transcript_tool_call,
+                thread_id,
+                message_id=tracked["assistant_msg_id"],
+                tool_call_id=tracked["item_id"],
+                process_id=command_id,
+                updates={
+                    "status": "inProgress",
+                    "processId": command_id,
+                    "summary": latest_output,
+                    "isError": False,
+                },
+            )
+        except Exception:
+            logger.debug("Failed to persist running command output update for %s", command_id, exc_info=True)
+
+    async def finalize_command_execution(
+        self,
+        command_id: str,
+        bg_cmd: Any | None = None,
+        *,
+        fallback_status: str = "",
+        fallback_exit_code: Any = None,
+        fallback_output: str = "",
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        cid = str(command_id or "").strip()
+        if not cid:
+            return
+        lock = self._command_finalize_locks.setdefault(cid, asyncio.Lock())
+        async with lock:
+            tracked = self._command_executions.get(cid)
+            if tracked is None or tracked.get("finalized"):
+                return
+            tracked["finalized"] = True
+            thread_id = tracked["thread_id"]
+            turn_id = tracked["turn_id"]
+            item_id = tracked["item_id"]
+            assistant_msg_id = tracked["assistant_msg_id"]
+            sess = trigger_session or tracked.get("trigger_session")
+
+            raw_status = str(
+                getattr(bg_cmd, "status", None) or fallback_status or "failed"
+            ).strip().lower()
+            raw_exit = getattr(bg_cmd, "exit_code", None) if bg_cmd is not None else fallback_exit_code
+            exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+            is_failed = (
+                raw_status in {"failed", "cancelled", "error", "timeout"}
+                or (exit_code is not None and exit_code != 0)
+            )
+            v2_status = "failed" if is_failed else "completed"
+
+            final_output = self._read_background_command_output(
+                cid,
+                thread_id=thread_id,
+                bg_cmd=bg_cmd,
+                fallback=fallback_output or str(tracked.get("last_output") or ""),
+            )
+            prev_output = str(tracked.get("last_output") or "")
+            if final_output and final_output != prev_output:
+                delta = (
+                    final_output[len(prev_output):]
+                    if final_output.startswith(prev_output)
+                    else final_output
+                )
+                tracked["last_output"] = final_output
+                if delta:
+                    await self._notify_thread_subscribers(
+                        thread_id,
+                        "item/commandExecution/outputDelta",
+                        {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "delta": delta,
+                        },
+                        trigger_session=sess,
+                    )
+
+            completed_at_s = getattr(bg_cmd, "completed_at", None) if bg_cmd is not None else None
+            completed_at_ms = int((completed_at_s or time.time()) * 1000)
+
+            call_record = tracked.get("call_record")
+            if isinstance(call_record, dict):
+                call_record["status"] = v2_status
+                call_record["processId"] = cid
+                call_record["summary"] = final_output
+                call_record["isError"] = is_failed
+                call_record["completedAtMs"] = completed_at_ms
+                if exit_code is not None:
+                    call_record["exitCode"] = exit_code
+
+            updates: dict[str, Any] = {
+                "status": v2_status,
+                "processId": cid,
+                "summary": final_output,
+                "isError": is_failed,
+                "completedAtMs": completed_at_ms,
+            }
+            if exit_code is not None:
+                updates["exitCode"] = exit_code
+            try:
+                await to_thread_cancel_safe(
+                    self.repository.update_transcript_tool_call,
+                    thread_id,
+                    message_id=assistant_msg_id,
+                    tool_call_id=item_id,
+                    process_id=cid,
+                    updates=updates,
+                )
+            except Exception:
+                logger.debug("Failed to persist terminal commandExecution for %s", cid, exc_info=True)
+
+            completed_item = build_v2_tool_item(
+                item_id,
+                tracked["tool_name"],
+                tracked["args"],
+                status=v2_status,
+                output=final_output,
+                is_error=is_failed,
+                exit_code=exit_code,
+                process_id=cid,
+            )
+            await self._notify_thread_subscribers(
+                thread_id,
+                "item/completed",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": completed_item,
+                },
+                trigger_session=sess,
+            )
+
+    async def _on_background_command_completed(self, bg_cmd: Any) -> None:
+        command_id = str(getattr(bg_cmd, "command_id", "") or "").strip()
+        if not command_id:
+            return
+        await self.finalize_command_execution(command_id, bg_cmd)
+
+    async def _reconcile_thread_command_executions(self, record: Any) -> Any:
+        """Ensure persisted inProgress background commands match live/orphan process truth."""
+        if record is None:
+            return None
+        tid = str(getattr(record, "id", "") or "").strip()
+        transcript = getattr(record, "transcript", None)
+        if not tid or not isinstance(transcript, list):
+            return record
+        active_turn_ids = set(self._active_turn_ids_for(tid))
+        mgr = self._background_manager
+        orphans_checked = False
+        reconciled_any = False
+
+        for msg in transcript:
+            if not isinstance(msg, dict) or str(msg.get("role") or "").strip().lower() != "assistant":
+                continue
+            msg_id = str(msg.get("id") or "").strip()
+            msg_turn_id = str(msg.get("turn_id") or "").strip()
+            calls = msg.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                raw_status = str(call.get("status") or "").strip().lower()
+                if raw_status not in {"pending", "running", "in_progress", "inprogress"}:
+                    continue
+                process_id = str(
+                    call.get("processId")
+                    or call.get("process_id")
+                    or call.get("commandId")
+                    or call.get("command_id")
+                    or ""
+                ).strip()
+                if not process_id:
+                    continue
+                call_id = str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or "").strip()
+                live_cmd = (
+                    mgr.get_status(process_id, conversation_id=tid)
+                    if mgr is not None and callable(getattr(mgr, "get_status", None))
+                    else None
+                )
+                if live_cmd is not None:
+                    live_status = str(getattr(live_cmd, "status", "") or "").strip().lower()
+                    if live_status == "running":
+                        continue
+                    if process_id in self._command_executions and not self._command_executions[process_id].get("finalized"):
+                        await self.finalize_command_execution(process_id, live_cmd)
+                        reconciled_any = True
+                        continue
+                    raw_exit = getattr(live_cmd, "exit_code", None)
+                    exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+                    is_failed = live_status in {"failed", "cancelled", "error", "timeout"} or (exit_code is not None and exit_code != 0)
+                    updates: dict[str, Any] = {
+                        "status": "failed" if is_failed else "completed",
+                        "processId": process_id,
+                        "summary": self._read_background_command_output(process_id, thread_id=tid, bg_cmd=live_cmd, fallback=str(call.get("summary") or "")),
+                        "isError": is_failed,
+                        "completedAtMs": int((getattr(live_cmd, "completed_at", None) or time.time()) * 1000),
+                    }
+                    if exit_code is not None:
+                        updates["exitCode"] = exit_code
+                    await to_thread_cancel_safe(
+                        self.repository.update_transcript_tool_call,
+                        tid,
+                        message_id=msg_id,
+                        tool_call_id=call_id,
+                        process_id=process_id,
+                        updates=updates,
+                    )
+                    reconciled_any = True
+                    continue
+
+                if msg_turn_id and msg_turn_id in active_turn_ids:
+                    continue
+                if not orphans_checked and mgr is not None and callable(getattr(mgr, "cleanup_orphaned_tasks_for_conversation", None)):
+                    orphans_checked = True
+                    try:
+                        await to_thread_cancel_safe(mgr.cleanup_orphaned_tasks_for_conversation, tid)
+                    except Exception:
+                        logger.debug("Orphan cleanup check failed for thread %s", tid, exc_info=True)
+                # Not owned by this service's live manager and not part of an active turn:
+                # reconcile stale inProgress process record to terminal failed so cold reads
+                # never display an unreachable dead background command as still running.
+                await to_thread_cancel_safe(
+                    self.repository.update_transcript_tool_call,
+                    tid,
+                    message_id=msg_id,
+                    tool_call_id=call_id,
+                    process_id=process_id,
+                    updates={
+                        "status": "failed",
+                        "processId": process_id,
+                        "isError": True,
+                        "completedAtMs": int(time.time() * 1000),
+                    },
+                )
+                reconciled_any = True
+
+        if reconciled_any:
+            refreshed = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+            if refreshed is not None:
+                return refreshed
+        return record
 
     def bind(self, session: JsonRpcSession) -> None:
         """Register all JSON-RPC 2.0 request and notification handlers onto a session."""
         handlers = {
             "initialize": self.handle_initialize,
+            "server/diagnostics": self.handle_server_diagnostics,
             "model/list": self.handle_model_list,
             "experimentalFeature/list": self.handle_experimental_feature_list,
+            "experimentalFeature/enablement/set": self.handle_experimental_feature_enablement_set,
             "permissionProfile/list": self.handle_permission_profile_list,
             "hooks/list": self.handle_hooks_list,
             "config/read": self.handle_config_read,
+            "config/value/write": self.handle_config_value_write,
+            "config/batchWrite": self.handle_config_batch_write,
+            "configRequirements/read": self.handle_config_requirements_read,
             "thread/start": self.handle_thread_start,
             "thread/resume": self.handle_thread_resume,
             "thread/fork": self.handle_thread_fork,
+            "thread/rollback": self.handle_thread_rollback,
+            "thread/revert": self.handle_thread_revert,
             "thread/list": self.handle_thread_list,
             "thread/read": self.handle_thread_read,
             "thread/turns/list": self.handle_thread_turns_list,
             "thread/items/list": self.handle_thread_items_list,
+            "thread/searchOccurrences": self.handle_thread_search_occurrences,
+            "thread/backgroundTerminals/clean": self.handle_thread_background_terminals_clean,
+            "thread/backgroundTerminals/list": self.handle_thread_background_terminals_list,
+            "thread/backgroundTerminals/terminate": self.handle_thread_background_terminals_terminate,
+            "thread/goal/get": self.handle_thread_goal_get,
+            "thread/goal/set": self.handle_thread_goal_set,
+            "thread/goal/clear": self.handle_thread_goal_clear,
+            "thread/memory/read": self.handle_thread_memory_read,
+            "thread/memoryMode/set": self.handle_thread_memory_mode_set,
+            "memory/status": self.handle_memory_status,
+            "memory/reset": self.handle_memory_reset,
             "thread/name/set": self.handle_thread_name_set,
+            "thread/metadata/update": self.handle_thread_metadata_update,
+            "thread/settings/update": self.handle_thread_settings_update,
             "thread/archive": self.handle_thread_archive,
             "thread/unarchive": self.handle_thread_unarchive,
             "thread/delete": self.handle_thread_delete,
@@ -1295,6 +2316,10 @@ class AppServerService:
             "plugin/install": self.handle_plugin_install,
             "plugin/uninstall": self.handle_plugin_uninstall,
             "plugin/skill/read": self.handle_plugin_skill_read,
+            "marketplace/add": self.handle_marketplace_add,
+            "marketplace/remove": self.handle_marketplace_remove,
+            "marketplace/upgrade": self.handle_marketplace_upgrade,
+            "thread/shellCommand": self.handle_thread_shell_command,
             "app/list": self.handle_app_list,
             "app/installed": self.handle_app_installed,
             "app/read": self.handle_app_read,
@@ -1304,15 +2329,192 @@ class AppServerService:
             "config/mcpServer/reload": self.handle_mcp_reload,
             "mcpServer/resource/read": self.handle_mcp_resource_read,
             "mcpServer/tool/call": self.handle_mcp_tool_call,
+            "mcpServer/oauth/login": self.handle_mcp_oauth_login,
+            "mcpServer/oauth/logout": self.handle_mcp_oauth_logout,
+            "review/options": self.handle_review_options,
+            "review/start": self.handle_review_start,
+            "thread/queue/list": self.handle_thread_queue_list,
+            "thread/queue/enqueue": self.handle_thread_queue_enqueue,
+            "thread/queue/cancel": self.handle_thread_queue_cancel,
+            "thread/queue/clear": self.handle_thread_queue_clear,
+            "thread/elicitation/increment": self.handle_thread_elicitation_increment,
+            "thread/elicitation/decrement": self.handle_thread_elicitation_decrement,
+            "thread/elicitation/status": self.handle_thread_elicitation_status,
+            "skills/config/write": self.handle_skills_config_write,
+            "git/status": self.handle_git_status,
+            "git/branches": self.handle_git_branches,
+            "git/diff": self.handle_git_diff,
+            "thread/realtime/listVoices": self.handle_thread_realtime_list_voices,
+            "thread/realtime/start": self.handle_thread_realtime_start,
+            "thread/realtime/appendText": self.handle_thread_realtime_append_text,
+            "thread/realtime/stop": self.handle_thread_realtime_stop,
+            "thread/realtime/status": self.handle_thread_realtime_status,
             "fs/readFile": self.handle_fs_read_file,
             "fs/writeFile": self.handle_fs_write_file,
+            "fs/copy": self.handle_fs_copy,
             "fs/getMetadata": self.handle_fs_get_metadata,
             "fs/readDirectory": self.handle_fs_read_directory,
             "fs/createDirectory": self.handle_fs_create_directory,
             "fs/remove": self.handle_fs_remove,
+            "fs/watch": self.handle_fs_watch,
+            "fs/unwatch": self.handle_fs_unwatch,
+            "fuzzyFileSearch": self.handle_fuzzy_file_search,
+            "fuzzyFileSearch/sessionStart": self.handle_fuzzy_file_search_session_start,
+            "fuzzyFileSearch/sessionUpdate": self.handle_fuzzy_file_search_session_update,
+            "fuzzyFileSearch/sessionStop": self.handle_fuzzy_file_search_session_stop,
+            "command/exec": self.handle_command_exec,
+            "command/exec/write": self.handle_command_exec_write,
+            "command/exec/resize": self.handle_command_exec_resize,
+            "command/exec/terminate": self.handle_command_exec_terminate,
+            "process/spawn": self.handle_process_spawn,
+            "process/writeStdin": self.handle_process_write_stdin,
+            "process/resizePty": self.handle_process_resize_pty,
+            "process/kill": self.handle_process_kill,
+            "interactive/liveSessions/list": self.handle_interactive_live_sessions_list,
+            "interactive/liveSessions/create": self.handle_interactive_live_sessions_create,
+            "interactive/liveSessions/write": self.handle_interactive_live_sessions_write,
+            "interactive/liveSessions/resize": self.handle_interactive_live_sessions_resize,
+            "interactive/liveSessions/terminate": self.handle_interactive_live_sessions_terminate,
+            "collaborationMode/list": self.handle_collaboration_mode_list,
+            "getConversationSummary": self.handle_get_conversation_summary,
+            "gitDiffToRemote": self.handle_git_diff_to_remote,
+            "thread/search": self.handle_thread_search,
+            "thread/items/read": self.handle_thread_items_read,
+            "thread/timeline/list": self.handle_thread_timeline_list,
+            "thread/readState/update": self.handle_thread_read_state_update,
+            "thread/increment_elicitation": self.handle_thread_elicitation_increment,
+            "thread/decrement_elicitation": self.handle_thread_elicitation_decrement,
+            "thread/queue/add": self.handle_thread_queue_add,
+            "thread/queue/update": self.handle_thread_queue_update,
+            "thread/queue/delete": self.handle_thread_queue_delete,
+            "thread/queue/reorder": self.handle_thread_queue_reorder,
+            "thread/queue/start": self.handle_thread_queue_start,
+            "turn/settings/update": self.handle_turn_settings_update,
+            "modelProvider/list": self.handle_model_provider_list,
+            "modelProvider/capabilities/read": self.handle_model_provider_capabilities_read,
+            "modelProvider/config/write": self.handle_model_provider_config_write,
+            "externalAgentConfig/detect": self.handle_external_agent_config_detect,
+            "externalAgentConfig/import": self.handle_external_agent_config_import,
+            "externalAgentConfig/import/readHistories": self.handle_external_agent_config_import_read_histories,
+            "externalAgentConfig/import/recordHistory": self.handle_external_agent_config_import_record_history,
+            "plugin/search": self.handle_plugin_search,
+            "plugin/reconcile": self.handle_plugin_reconcile,
+            "environment/status": self.handle_environment_status,
+            "environment/info": self.handle_environment_info,
+            "environment/add": self.handle_environment_add,
+            "windowsSandbox/readiness": self.handle_windows_sandbox_readiness,
+            "project/list": self.handle_project_list,
+            "project/read": self.handle_project_read,
+            "project/create": self.handle_project_create,
+            "project/update": self.handle_project_update,
+            "project/delete": self.handle_project_delete,
+            "project/move": self.handle_project_move,
+            "project/import": self.handle_project_import,
+            "threadSection/list": self.handle_thread_section_list,
+            "threadSection/create": self.handle_thread_section_create,
+            "threadSection/update": self.handle_thread_section_update,
+            "threadSection/delete": self.handle_thread_section_delete,
+            "thread/section/move": self.handle_thread_section_move,
+            "thread/attachment/list": self.handle_thread_attachment_list,
+            "thread/attachment/add": self.handle_thread_attachment_add,
+            "thread/attachment/remove": self.handle_thread_attachment_remove,
+            "thread/attachmentOwner/list": self.handle_thread_attachment_owner_list,
+            "rollout/compress": self.handle_rollout_compress,
+            "thread/inject_items": self.handle_thread_inject_items,
+            "thread/guardianReview": self.handle_thread_guardian_review,
+            "thread/approveGuardianDeniedAction": self.handle_thread_approve_guardian_denied_action,
+            "mcpServer/event/stream/start": self.handle_mcp_server_event_stream_start,
+            "mcpServer/event/stream/stop": self.handle_mcp_server_event_stream_stop,
+            "thread/prediction/request": self.handle_thread_prediction_request,
+            "thread/sample": self.handle_thread_sample,
+            "thread/sample/cancel": self.handle_thread_sample_cancel,
         }
         for method, handler in handlers.items():
             session.register_request(method, handler)
+        self._sessions.add(session)
+
+    def unbind(self, session: JsonRpcSession) -> None:
+        """Detach a disconnected client session without closing shared server state."""
+        self._sessions.discard(session)
+        for tid in list(self._thread_subscribers):
+            subscribers = self._thread_subscribers.get(tid)
+            if subscribers is not None:
+                subscribers.discard(session)
+                if not subscribers:
+                    self._thread_subscribers.pop(tid, None)
+
+    def _subscribe_thread(self, tid: str, session: JsonRpcSession | None) -> None:
+        if session is not None and tid:
+            self._thread_subscribers.setdefault(tid, set()).add(session)
+
+    def _unsubscribe_thread(self, tid: str, session: JsonRpcSession | None = None) -> None:
+        if not tid:
+            return
+        if session is None:
+            self._thread_subscribers.pop(tid, None)
+            return
+        subscribers = self._thread_subscribers.get(tid)
+        if subscribers is not None:
+            subscribers.discard(session)
+            if not subscribers:
+                self._thread_subscribers.pop(tid, None)
+
+    async def _notify_thread_subscribers(
+        self,
+        tid: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        """Deliver a thread-scoped notification to sessions subscribed to that thread."""
+        subscribers = list(self._thread_subscribers.get(tid, ()))
+        if not subscribers and trigger_session is not None and hasattr(trigger_session, "notify"):
+            subscribers = [trigger_session]
+        seen: set[int] = set()
+        targets: list[Any] = []
+        for sess in subscribers:
+            sid = id(sess)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            targets.append(sess)
+
+        async def _send_one(sess: Any) -> None:
+            try:
+                await sess.notify(method, copy.deepcopy(params))
+            except Exception:
+                self._unsubscribe_thread(tid, sess)
+
+        if targets:
+            await asyncio.gather(*(_send_one(sess) for sess in targets), return_exceptions=True)
+
+    async def _broadcast_notification(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        """Broadcast a server notification to all active client sessions (and direct unit-test RPCs)."""
+        targets: list[Any] = []
+        seen: set[int] = set()
+        for sess in list(self._sessions):
+            sid = id(sess)
+            if sid not in seen:
+                seen.add(sid)
+                targets.append(sess)
+        if trigger_session is not None and id(trigger_session) not in seen and hasattr(trigger_session, "notify"):
+            targets.append(trigger_session)
+
+        async def _send_one(sess: Any) -> None:
+            try:
+                await sess.notify(method, copy.deepcopy(params))
+            except Exception:
+                self._sessions.discard(sess)
+
+        if targets:
+            await asyncio.gather(*(_send_one(sess) for sess in targets), return_exceptions=True)
 
     async def shutdown(self) -> None:
         """Cancel any active turn tasks owned by this service session."""
@@ -1324,8 +2526,71 @@ class AppServerService:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._active_turns.clear()
+        if self._background_manager is not None:
+            if self._owns_background_manager and callable(getattr(self._background_manager, "shutdown", None)):
+                try:
+                    await self._background_manager.shutdown()
+                except Exception:
+                    logger.debug("Ignoring error shutting down background manager during shutdown", exc_info=True)
+            remove_listener = getattr(self._background_manager, "remove_completion_listener", None)
+            if callable(remove_listener):
+                remove_listener(self._on_background_command_completed)
+        self._command_executions.clear()
+        self._command_finalize_locks.clear()
+        for rt in list(self._thread_runtimes.values()):
+            thread_envs = getattr(rt, "thread_environments", None)
+            if thread_envs is not None and callable(getattr(thread_envs, "aclose", None)):
+                try:
+                    await thread_envs.aclose()
+                except Exception:
+                    logger.debug("Ignoring error closing thread environments during shutdown", exc_info=True)
+                rt.thread_environments = None
+        self._thread_runtimes.clear()
+        if self._environment_manager_lease is not None:
+            try:
+                await self._environment_manager_lease.aclose()
+            except Exception:
+                logger.debug("Ignoring error closing environment manager during shutdown", exc_info=True)
+            self._environment_manager_lease = None
+            self._environment_manager = None
         if self._owns_skill_roots and self.runtime_skill_roots is not None:
             await self.runtime_skill_roots.aclose()
+        for watcher, _, _ in list(self._fs_watches.values()):
+            try:
+                watcher.stop()
+            except Exception:
+                logger.debug("Ignoring error stopping fs watcher during shutdown", exc_info=True)
+        self._fs_watches.clear()
+        self._fuzzy_sessions.clear()
+        for entry in list(self._exec_processes.values()):
+            self._terminate_exec_entry(entry)
+            self._close_exec_entry_fds(entry)
+        self._exec_processes.clear()
+        for entry in list(self._spawned_processes.values()):
+            self._terminate_exec_entry(entry)
+            self._close_exec_entry_fds(entry)
+        spawned_tasks = list(self._spawned_tasks)
+        for t in spawned_tasks:
+            if not t.done():
+                t.cancel()
+        if spawned_tasks:
+            await asyncio.gather(*spawned_tasks, return_exceptions=True)
+        self._spawned_tasks.clear()
+        self._spawned_processes.clear()
+        self._save_persisted_queues()
+        self._queued_messages.clear()
+        self._elicitation_counts.clear()
+        self._realtime_sessions.clear()
+        self._environments.clear()
+        self._import_histories.clear()
+        self._mcp_event_streams.clear()
+        sample_tasks = list(self._sample_tasks.values())
+        for task in sample_tasks:
+            if not task.done():
+                task.cancel()
+        if sample_tasks:
+            await asyncio.gather(*sample_tasks, return_exceptions=True)
+        self._sample_tasks.clear()
 
     async def handle_initialize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         del params
@@ -1409,6 +2674,49 @@ class AppServerService:
         ]
         return {"data": features, "nextCursor": None}
 
+    async def handle_experimental_feature_enablement_set(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        raw_enablement = params.get("enablement")
+        if not isinstance(raw_enablement, dict):
+            raise JsonRpcError(INVALID_PARAMS, "enablement must be an object mapping feature names to booleans")
+        if not raw_enablement:
+            return {"enablement": {}}
+        updates: dict[str, bool] = {}
+        for key, value in raw_enablement.items():
+            if not isinstance(key, str) or not key.strip():
+                raise JsonRpcError(INVALID_PARAMS, "Feature names must be non-empty strings")
+            if not isinstance(value, bool):
+                raise JsonRpcError(INVALID_PARAMS, f"Feature enablement for '{key}' must be a boolean")
+            updates[key.strip()] = value
+
+        from backend import config as backend_config
+        from backend.feature_flags import normalize_feature_name
+        from backend.hooks.runtime import run_config_change_hook
+        from backend.services.feature_flag_settings_service import (
+            FeatureFlagSettingsError,
+            update_feature_flag_settings,
+        )
+
+        try:
+            result = await update_feature_flag_settings(
+                updates,
+                settings_file=backend_config.SETTINGS_FILE,
+                config_change_hook=run_config_change_hook,
+            )
+        except FeatureFlagSettingsError as exc:
+            code = INVALID_PARAMS if exc.status_code == 400 else INVALID_REQUEST
+            raise JsonRpcError(code, str(exc), data={"statusCode": exc.status_code}) from exc
+
+        effective = result.get("effective", {})
+        applied = {
+            name: bool(effective.get(normalize_feature_name(name), {}).get("enabled", value))
+            for name, value in updates.items()
+        }
+        return {"enablement": applied}
+
     async def handle_permission_profile_list(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         profiles = [
             {"id": "plan", "mode": "plan", "label": "Read-only plan mode"},
@@ -1439,6 +2747,172 @@ class AppServerService:
         stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd)
         return {"config": dict(stack.effective_config())}
 
+    async def _apply_config_writes(
+        self,
+        edits: list[dict[str, Any]],
+        *,
+        file_path: Any = None,
+        expected_version: Any = None,
+        reload_user_config: bool = True,
+        cwd: Path | None = None,
+    ) -> dict[str, Any]:
+        from backend import config as backend_config
+        from backend.application_network import reload_application_config
+        from backend.config_requirements import RequirementViolation
+        from backend.feature_flags import normalize_feature_name
+        from backend.hooks.runtime import ConfigChangeHookBlocked, raise_if_config_change_blocked, run_config_change_hook
+
+        if not isinstance(edits, list) or not edits:
+            raise JsonRpcError(INVALID_PARAMS, "At least one config edit is required")
+
+        effective_cwd = (cwd or self.default_workspace).resolve()
+        user_settings = backend_config.SETTINGS_FILE.resolve()
+        project_settings = (effective_cwd / ".minicode" / "settings.json").resolve()
+        if file_path is None or (isinstance(file_path, str) and not file_path.strip()):
+            target_path = user_settings
+        else:
+            if not isinstance(file_path, str):
+                raise JsonRpcError(INVALID_PARAMS, "filePath must be a string")
+            candidate = Path(file_path.strip()).expanduser().resolve()
+            if candidate not in {user_settings, project_settings}:
+                raise JsonRpcError(INVALID_PARAMS, f"Unsupported config filePath: {file_path}")
+            target_path = candidate
+
+        parsed_edits: list[tuple[list[str], Any, str]] = []
+        requirements = backend_config.get_config_requirements()
+        for raw_edit in edits:
+            if not isinstance(raw_edit, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "Each config edit must be an object")
+            raw_key_path = raw_edit.get("keyPath")
+            if not isinstance(raw_key_path, str) or not raw_key_path.strip():
+                raise JsonRpcError(INVALID_PARAMS, "keyPath must be a non-empty string")
+            segments = raw_key_path.strip().split(".")
+            if any(not seg or seg in _FORBIDDEN_CONFIG_KEY_SEGMENTS for seg in segments):
+                raise JsonRpcError(INVALID_PARAMS, f"Invalid config keyPath: {raw_key_path}")
+            strategy = str(raw_edit.get("mergeStrategy") or "upsert").strip().lower()
+            if strategy not in {"upsert", "replace"}:
+                raise JsonRpcError(INVALID_PARAMS, f"Unsupported mergeStrategy: {strategy}")
+            value = raw_edit.get("value")
+            if segments[0] == "features":
+                try:
+                    if len(segments) == 2 and isinstance(value, bool):
+                        requirements.ensure_feature_value(normalize_feature_name(segments[1]), value)
+                    elif len(segments) == 1 and isinstance(value, Mapping):
+                        for feat_key, feat_val in value.items():
+                            if isinstance(feat_val, bool):
+                                requirements.ensure_feature_value(normalize_feature_name(str(feat_key)), feat_val)
+                except RequirementViolation as exc:
+                    raise JsonRpcError(INVALID_REQUEST, str(exc)) from exc
+            parsed_edits.append((segments, value, strategy))
+
+        current_version = await to_thread_cancel_safe(_file_sha256, target_path)
+        if expected_version is not None:
+            if not isinstance(expected_version, str):
+                raise JsonRpcError(INVALID_PARAMS, "expectedVersion must be a string")
+            if expected_version.strip() and expected_version.strip() != current_version:
+                raise JsonRpcError(
+                    INVALID_PARAMS,
+                    "Config version mismatch",
+                    data={"expectedVersion": expected_version.strip(), "actualVersion": current_version},
+                )
+
+        hook_result = await run_config_change_hook(source="app_server_config", file_path=str(target_path))
+        try:
+            raise_if_config_change_blocked(hook_result, source="app_server_config", file_path=str(target_path))
+        except ConfigChangeHookBlocked as exc:
+            raise JsonRpcError(INVALID_REQUEST, str(exc)) from exc
+
+        def _deep_merge(target: dict[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
+            merged = dict(target)
+            for k, v in patch.items():
+                if isinstance(v, Mapping) and isinstance(merged.get(k), dict):
+                    merged[k] = _deep_merge(merged[k], v)
+                else:
+                    merged[k] = copy.deepcopy(v)
+            return merged
+
+        def _mutate(settings_data: dict[str, Any]) -> None:
+            for segments, value, strategy in parsed_edits:
+                cursor: dict[str, Any] = settings_data
+                for seg in segments[:-1]:
+                    nxt = cursor.get(seg)
+                    if not isinstance(nxt, dict):
+                        nxt = {}
+                        cursor[seg] = nxt
+                    cursor = nxt
+                leaf = segments[-1]
+                if strategy == "replace" and value is None:
+                    cursor.pop(leaf, None)
+                elif strategy == "upsert" and isinstance(value, Mapping) and isinstance(cursor.get(leaf), dict):
+                    cursor[leaf] = _deep_merge(cursor[leaf], value)
+                else:
+                    cursor[leaf] = copy.deepcopy(value)
+
+        await to_thread_cancel_safe(backend_config._update_settings_json, _mutate, settings_file=target_path)
+        if reload_user_config:
+            try:
+                await to_thread_cancel_safe(reload_application_config, lambda: load_config(cwd=effective_cwd))
+            except SettingsError as exc:
+                raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        new_version = await to_thread_cancel_safe(_file_sha256, target_path)
+        return {
+            "version": new_version,
+            "filePath": str(target_path),
+            "overriddenMetadata": None,
+        }
+
+    @staticmethod
+    def _config_edits_affect_skills(edits: list[Any]) -> bool:
+        for edit in edits:
+            if not isinstance(edit, Mapping):
+                continue
+            key_path = str(edit.get("keyPath") or edit.get("key_path") or "").strip().lower()
+            if (
+                key_path == "skills"
+                or key_path.startswith("skills.")
+                or key_path == "plugins"
+                or key_path.startswith("plugins.")
+                or key_path == "features.plugins"
+                or key_path == "customization"
+                or key_path.startswith("customization.")
+            ):
+                return True
+        return False
+
+    async def handle_config_value_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        raw_cwd = params.get("cwd")
+        cwd = Path(raw_cwd.strip()).expanduser().resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        edit = {
+            "keyPath": params.get("keyPath"),
+            "value": params.get("value"),
+            "mergeStrategy": params.get("mergeStrategy") or "upsert",
+        }
+        result = await self._apply_config_writes(
+            [edit],
+            file_path=params.get("filePath"),
+            expected_version=params.get("expectedVersion"),
+            reload_user_config=bool(params.get("reloadUserConfig", True)),
+            cwd=cwd,
+        )
+        if self._config_edits_affect_skills([edit]):
+            self._invalidate_skills_cache()
+        return result
+
+    async def handle_config_batch_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        raw_cwd = params.get("cwd")
+        cwd = Path(raw_cwd.strip()).expanduser().resolve() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        edits = params.get("edits") if isinstance(params.get("edits"), list) else []
+        result = await self._apply_config_writes(
+            edits,
+            file_path=params.get("filePath"),
+            expected_version=params.get("expectedVersion"),
+            reload_user_config=bool(params.get("reloadUserConfig", True)),
+            cwd=cwd,
+        )
+        if self._config_edits_affect_skills(edits):
+            self._invalidate_skills_cache()
+        return result
+
     def _store_id(self) -> str:
         return self.repository.store_instance_id()
 
@@ -1452,30 +2926,49 @@ class AppServerService:
         try:
             mode, approval_policy, sandbox_mode = resolve_thread_policy(params)
             model_selection = resolve_model_override_params(params)
+            instruction_overrides = resolve_thread_instruction_overrides(params)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        try:
+            cfg = await to_thread_cancel_safe(load_config, cwd=Path(cwd))
+        except SettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        initial_snapshot: dict[str, Any] = {
+            "app_server_policy": {
+                "approval_policy": approval_policy,
+                "sandbox_mode": sandbox_mode,
+                **instruction_overrides,
+            }
+        }
+        raw_disabled_plugins = params.get("disabledPluginIds")
+        if raw_disabled_plugins is not None:
+            if not isinstance(raw_disabled_plugins, list) or not all(
+                isinstance(item, str) for item in raw_disabled_plugins
+            ):
+                raise JsonRpcError(INVALID_PARAMS, "disabledPluginIds must be an array of strings")
+            initial_snapshot["app_server_settings"] = {
+                "disabled_plugin_ids": [str(item) for item in raw_disabled_plugins],
+            }
+        explicit_title = str(params.get("name") or params.get("title") or "").strip()
+        if explicit_title and explicit_title in _DEFAULT_UNTITLED_THREAD_TITLES:
+            initial_snapshot["app_server_meta"] = {"explicit_name": True}
         record = await to_thread_cancel_safe(
             self.repository.create_conversation,
-            title=str(params.get("title") or "New thread"),
+            title=explicit_title or "New thread",
             workspace_root=cwd,
             execution_cwd=cwd,
             permission_mode=mode,
             model_selection=model_selection or None,
-            context_snapshot={
-                "app_server_policy": {
-                    "approval_policy": approval_policy,
-                    "sandbox_mode": sandbox_mode,
-                }
-            },
+            context_snapshot=initial_snapshot,
         )
         self._loaded_threads.add(record.id)
-        cfg = await to_thread_cancel_safe(load_config, cwd=Path(cwd))
+        self._subscribe_thread(record.id, session)
         thread = _serialize_thread(record, include_turns=True)
-        response = _build_thread_lifecycle_response(thread, config=cfg)
+        response = _build_thread_lifecycle_response(thread, config=cfg, record=record)
         await session.notify("thread/started", {"thread": thread})
         return response
 
-    async def handle_thread_resume(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+    async def handle_thread_resume(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
         if not tid:
             raise JsonRpcError(INVALID_PARAMS, "threadId is required")
@@ -1485,12 +2978,33 @@ class AppServerService:
         try:
             model_updates = resolve_model_override_params(params)
             mode, approval_policy, sandbox_mode = resolve_thread_policy(params, existing_record=record)
+            instruction_overrides = resolve_thread_instruction_overrides(params, existing_record=record)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         raw_cwd = str(params.get("cwd") or "").strip()
+        effective_cwd = Path(
+            raw_cwd or record.execution_cwd or record.workspace_root or self.default_workspace
+        )
+        try:
+            cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
+        except SettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         has_policy_change = any(
-            key in params and params[key] is not None and params[key] != ""
-            for key in ("approvalPolicy", "sandbox", "sandboxPolicy", "permissionMode")
+            key in params
+            and params[key] is not None
+            and (
+                key in {"baseInstructions", "developerInstructions", "personality"}
+                or params[key] != ""
+            )
+            for key in (
+                "approvalPolicy",
+                "sandbox",
+                "sandboxPolicy",
+                "permissionMode",
+                "baseInstructions",
+                "developerInstructions",
+                "personality",
+            )
         )
         merged_selection = (
             {**(dict(record.model_selection or {})), **model_updates}
@@ -1506,22 +3020,21 @@ class AppServerService:
                 app_server_policy={
                     "approval_policy": approval_policy,
                     "sandbox_mode": sandbox_mode,
+                    **instruction_overrides,
                 },
                 model_selection=merged_selection,
             )
             if updated is not None:
                 record = updated
+        record = await self._reconcile_thread_command_executions(record) or record
         self._loaded_threads.add(record.id)
-        effective_cwd = Path(
-            raw_cwd or record.execution_cwd or record.workspace_root or self.default_workspace
-        )
-        cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
+        self._subscribe_thread(record.id, session)
         thread = _serialize_thread(
             record,
             include_turns=True,
             active_turn_ids=self._active_turn_ids_for(record.id),
         )
-        return _build_thread_lifecycle_response(thread, config=cfg)
+        return _build_thread_lifecycle_response(thread, config=cfg, record=record)
 
     async def handle_thread_fork(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -1534,6 +3047,7 @@ class AppServerService:
         try:
             model_updates = resolve_model_override_params(params)
             mode, approval_policy, sandbox_mode = resolve_thread_policy(params, existing_record=source)
+            instruction_overrides = resolve_thread_instruction_overrides(params, existing_record=source)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
 
@@ -1552,6 +3066,10 @@ class AppServerService:
         effective_cwd = Path(
             raw_cwd or source.execution_cwd or source.workspace_root or self.default_workspace
         )
+        try:
+            cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
+        except SettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
 
         active_turn_ids = self._active_turn_ids_for(tid)
         transcript_override: list[dict[str, Any]] | None = None
@@ -1601,40 +3119,431 @@ class AppServerService:
             app_server_policy_override={
                 "approval_policy": approval_policy,
                 "sandbox_mode": sandbox_mode,
+                **instruction_overrides,
             },
             model_selection_override=merged_selection,
         )
         if cloned is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
         self._loaded_threads.add(cloned.id)
-        cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
+        self._subscribe_thread(cloned.id, session)
         thread = _serialize_thread(cloned, include_turns=True)
-        response = _build_thread_lifecycle_response(thread, config=cfg)
+        response = _build_thread_lifecycle_response(thread, config=cfg, record=cloned)
         await session.notify("thread/started", {"thread": thread})
         return response
 
+    async def _truncate_thread_at_cut(
+        self,
+        tid: str,
+        *,
+        record: Any,
+        slices: list[dict[str, Any]],
+        slice_messages: list[list[Any]],
+        cut_idx: int,
+    ) -> Any:
+        kept_transcript = [msg for group in slice_messages[:cut_idx] for msg in group]
+        dropped_transcript = [msg for group in slice_messages[cut_idx:] for msg in group]
+        effective_cwd = Path(record.execution_cwd or record.workspace_root or self.default_workspace)
+        snapshot_override, clear_compaction = await to_thread_cancel_safe(
+            _truncate_context_snapshot_for_fork,
+            record,
+            kept_transcript=kept_transcript,
+            dropped_transcript=dropped_transcript,
+            kept_turns=slices[:cut_idx],
+            cwd=effective_cwd,
+        )
+
+        updated = copy.deepcopy(record)
+        updated.transcript = kept_transcript
+        if snapshot_override is not None:
+            updated.context_snapshot = snapshot_override
+        updated.last_published_turn = str(slices[cut_idx - 1].get("id") or "") if cut_idx > 0 else ""
+        if clear_compaction:
+            updated.compaction_state = "clean"
+            updated.compaction_summary = ""
+            if isinstance(updated.context_snapshot, dict):
+                updated.context_snapshot.pop("compaction_summary", None)
+                updated.context_snapshot.pop("compaction_state", None)
+
+        return await to_thread_cancel_safe(self.repository.save_conversation, updated)
+
+    async def handle_thread_rollback(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        raw_num = params.get("numTurns")
+        if isinstance(raw_num, bool) or not isinstance(raw_num, int) or raw_num < 1:
+            raise JsonRpcError(INVALID_PARAMS, "numTurns must be a positive integer")
+
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        active_turn_ids = self._active_turn_ids_for(tid)
+        if active_turn_ids:
+            raise JsonRpcError(INVALID_REQUEST, f"Cannot rollback thread while a turn is active: {tid}")
+
+        slices, slice_messages = _build_turn_slices(
+            record.transcript,
+            active_turn_ids=(),
+        )
+        if raw_num > len(slices):
+            raise JsonRpcError(
+                INVALID_PARAMS,
+                f"Cannot rollback {raw_num} turn(s); thread only has {len(slices)} turn(s)",
+            )
+        if any(turn.get("status") == "inProgress" for turn in slices[len(slices) - raw_num :]):
+            raise JsonRpcError(INVALID_REQUEST, "Cannot rollback an in-progress turn")
+
+        saved = await self._truncate_thread_at_cut(
+            tid,
+            record=record,
+            slices=slices,
+            slice_messages=slice_messages,
+            cut_idx=len(slices) - raw_num,
+        )
+        return {
+            "thread": _serialize_thread(
+                saved,
+                include_turns=True,
+                active_turn_ids=(),
+            )
+        }
+
+    async def handle_thread_revert(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        before_turn_id = str(params.get("beforeTurnId") or "").strip()
+        if not before_turn_id:
+            raise JsonRpcError(INVALID_PARAMS, "beforeTurnId is required")
+
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        if self._active_turn_ids_for(tid):
+            raise JsonRpcError(INVALID_REQUEST, f"Cannot revert thread while a turn is active: {tid}")
+
+        slices, slice_messages = _build_turn_slices(record.transcript, active_turn_ids=())
+        cut_idx = next((i for i, turn in enumerate(slices) if turn.get("id") == before_turn_id), None)
+        if cut_idx is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Turn not found in thread: {before_turn_id}")
+        if any(turn.get("status") == "inProgress" for turn in slices[cut_idx:]):
+            raise JsonRpcError(INVALID_REQUEST, "Cannot revert an in-progress turn")
+
+        saved = await self._truncate_thread_at_cut(
+            tid,
+            record=record,
+            slices=slices,
+            slice_messages=slice_messages,
+            cut_idx=cut_idx,
+        )
+        turns, entries = _transcript_to_turns_with_entries(saved.transcript, active_turn_ids=())
+        turns_backwards_cursor = (
+            _encode_pagination_cursor({
+                "v": 1,
+                "kind": "turns",
+                "threadId": tid,
+                "turnId": turns[-1]["id"],
+                "includeAnchor": True,
+            })
+            if turns
+            else None
+        )
+        items_backwards_cursor = (
+            _encode_pagination_cursor({
+                "v": 1,
+                "kind": "items",
+                "threadId": tid,
+                "turnIdFilter": None,
+                "turnId": entries[-1]["turnId"],
+                "itemId": entries[-1]["item"]["id"],
+                "includeAnchor": True,
+            })
+            if entries
+            else None
+        )
+        await session.notify("thread/reverted", {"threadId": tid})
+        thread_payload = _serialize_thread(saved, include_turns=False, active_turn_ids=())
+        thread_payload["turns"] = []
+        return {
+            "thread": thread_payload,
+            "turnsBackwardsCursor": turns_backwards_cursor,
+            "itemsBackwardsCursor": items_backwards_cursor,
+        }
+
     async def handle_thread_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        archived_filter = params.get("archived")
-        rows = await to_thread_cancel_safe(self.repository.list_conversations)
-        data = [
-            _serialize_thread(row)
-            for row in rows
-            if archived_filter is None or bool(row.archived) is bool(archived_filter)
-        ]
-        return {"data": data, "nextCursor": None}
+        from backend.conversations.thread_sections import is_builtin_pinned_section_id
+
+        raw_archived = params.get("archived")
+        if raw_archived is not None and not isinstance(raw_archived, bool):
+            raise JsonRpcError(INVALID_PARAMS, "archived must be a boolean")
+        archived_filter = False if raw_archived is None else raw_archived
+
+        has_section_filter = "sectionId" in params
+        raw_section_id = params.get("sectionId")
+        if has_section_filter and raw_section_id is not None:
+            if not isinstance(raw_section_id, str) or not raw_section_id.strip():
+                raise JsonRpcError(INVALID_PARAMS, "sectionId must be a non-empty string or null")
+            section_filter = raw_section_id.strip()
+        else:
+            section_filter = None
+
+        has_project_filter = "projectId" in params
+        raw_project_id = params.get("projectId")
+        if has_project_filter and raw_project_id is not None:
+            if not isinstance(raw_project_id, str) or not raw_project_id.strip():
+                raise JsonRpcError(INVALID_PARAMS, "projectId must be a non-empty string or null")
+            project_filter = raw_project_id.strip()
+        else:
+            project_filter = None
+
+        raw_excluded = params.get("excludedThreadIds")
+        excluded_ids: set[str] = set()
+        if raw_excluded is not None:
+            if not isinstance(raw_excluded, list):
+                raise JsonRpcError(INVALID_PARAMS, "excludedThreadIds must be an array of strings")
+            if len(raw_excluded) > _THREAD_LIST_MAX_EXCLUDED_IDS:
+                raise JsonRpcError(
+                    INVALID_PARAMS,
+                    f"excludedThreadIds accepts at most {_THREAD_LIST_MAX_EXCLUDED_IDS} entries",
+                )
+            for item in raw_excluded:
+                if not isinstance(item, str) or not item.strip():
+                    raise JsonRpcError(INVALID_PARAMS, "invalid excluded thread id")
+                excluded_ids.add(item.strip())
+
+        raw_providers = params.get("modelProviders")
+        provider_filter: set[str] | None = None
+        if raw_providers is not None:
+            if not isinstance(raw_providers, list) or not all(isinstance(p, str) for p in raw_providers):
+                raise JsonRpcError(INVALID_PARAMS, "modelProviders must be an array of strings")
+            cleaned_providers = {p.strip().lower() for p in raw_providers if p.strip()}
+            if cleaned_providers:
+                provider_filter = cleaned_providers
+
+        raw_cwd = params.get("cwd")
+        cwd_filter: set[str] | None = None
+        if raw_cwd is not None:
+            if isinstance(raw_cwd, str):
+                if not raw_cwd.strip():
+                    raise JsonRpcError(INVALID_PARAMS, "cwd filter must not be empty")
+                cwd_filter = {_normalize_cwd_for_filter(raw_cwd)}
+            elif isinstance(raw_cwd, list):
+                normalized_cwds: set[str] = set()
+                for entry in raw_cwd:
+                    if not isinstance(entry, str) or not entry.strip():
+                        raise JsonRpcError(INVALID_PARAMS, "cwd filter entries must be non-empty strings")
+                    normalized_cwds.add(_normalize_cwd_for_filter(entry))
+                cwd_filter = normalized_cwds
+            else:
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a string or an array of strings")
+
+        raw_search_term = params.get("searchTerm")
+        search_needle = ""
+        if raw_search_term is not None:
+            if not isinstance(raw_search_term, str):
+                raise JsonRpcError(INVALID_PARAMS, "searchTerm must be a string")
+            search_needle = raw_search_term.strip().lower()
+
+        raw_sort_key = params.get("sortKey")
+        if raw_sort_key is None:
+            sort_key = "created_at"
+        elif isinstance(raw_sort_key, str) and raw_sort_key.strip().lower() in _THREAD_LIST_SORT_KEYS:
+            sort_key = _THREAD_LIST_SORT_KEYS[raw_sort_key.strip().lower()]
+        else:
+            raise JsonRpcError(INVALID_PARAMS, f"invalid sortKey: {raw_sort_key!r}")
+
+        default_direction = "asc" if sort_key == "section_position" else "desc"
+        sort_direction = _parse_sort_direction(params, default=default_direction)
+
+        raw_limit = params.get("limit")
+        if raw_limit is None:
+            page_limit = _THREAD_LIST_DEFAULT_LIMIT
+        elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 0:
+            raise JsonRpcError(INVALID_PARAMS, "limit must be a non-negative integer")
+        else:
+            page_limit = max(1, min(raw_limit, _THREAD_LIST_MAX_LIMIT))
+
+        raw_cursor = params.get("cursor")
+        decoded_cursor = (
+            _decode_thread_list_cursor(raw_cursor, expected_sort_key=sort_key)
+            if raw_cursor is not None
+            else None
+        )
+
+        def _list_filtered() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], str | None, str | None]:
+            rows = list(self.repository.list_conversations())
+            section_member_ids: set[str] | None = None
+            assigned_ids: set[str] = set()
+            section_rank_by_id: dict[str, int] = {}
+            if has_section_filter or sort_key == "section_position":
+                sections = self.repository.thread_sections.list()
+                for section in sections:
+                    item_keys = [
+                        str(k).removeprefix("thread:")
+                        for k in (section.get("item_keys") or [])
+                        if isinstance(k, str) and k.startswith("thread:")
+                    ]
+                    assigned_ids.update(item_keys)
+                    for idx, tid in enumerate(item_keys):
+                        section_rank_by_id.setdefault(tid, idx)
+                    if section_filter is not None and section.get("id") == section_filter:
+                        section_member_ids = set(item_keys)
+                        section_rank_by_id = {tid: idx for idx, tid in enumerate(item_keys)}
+
+            preview_cache: dict[str, str] = {}
+
+            def _preview_for_row(row: Any) -> str:
+                rid = str(row.id)
+                if rid in preview_cache:
+                    return preview_cache[rid]
+                direct = _extract_thread_preview(row)
+                if direct:
+                    preview_cache[rid] = direct
+                    return direct
+                if int(getattr(row, "message_count", 0) or 0) > 0:
+                    full_record = self.repository.get_conversation(rid)
+                    direct = _extract_thread_preview(row, fallback_record=full_record)
+                preview_cache[rid] = direct
+                return direct
+
+            matched_rows: list[Any] = []
+            for row in rows:
+                rid = str(row.id)
+                if rid in excluded_ids:
+                    continue
+                if bool(getattr(row, "archived", False)) is not archived_filter:
+                    continue
+                is_pinned = bool(getattr(row, "pinned", False))
+                if has_section_filter:
+                    if section_filter is None:
+                        if is_pinned or rid in assigned_ids:
+                            continue
+                    elif is_builtin_pinned_section_id(section_filter):
+                        if not is_pinned:
+                            continue
+                    else:
+                        if is_pinned or section_member_ids is None or rid not in section_member_ids:
+                            continue
+                if has_project_filter:
+                    row_project = str(getattr(row, "project_id", "") or "").strip() or None
+                    if project_filter is None:
+                        if row_project is not None:
+                            continue
+                    elif row_project != project_filter:
+                        continue
+                if cwd_filter is not None:
+                    row_cwd = str(getattr(row, "execution_cwd", "") or getattr(row, "workspace_root", "") or "")
+                    if not row_cwd or _normalize_cwd_for_filter(row_cwd) not in cwd_filter:
+                        continue
+                if provider_filter is not None:
+                    selection = getattr(row, "model_selection", None) or {}
+                    row_provider = str(selection.get("provider") or "").strip().lower()
+                    if row_provider not in provider_filter:
+                        continue
+                if search_needle:
+                    row_name = _extract_thread_name(row)
+                    haystack = row_name if row_name is not None else _preview_for_row(row)
+                    if search_needle not in haystack.lower():
+                        continue
+                matched_rows.append(row)
+
+            def _row_sort_value(row: Any) -> int:
+                if sort_key == "created_at":
+                    return _timestamp_to_us(getattr(row, "created_at", None))
+                if sort_key == "updated_at":
+                    return _timestamp_to_us(getattr(row, "updated_at", None))
+                if sort_key == "recency_at":
+                    raw = getattr(row, "content_updated_at", None) or getattr(row, "updated_at", None)
+                    return _timestamp_to_us(raw)
+                return section_rank_by_id.get(str(row.id), 1_000_000_000)
+
+            keyed_rows = [(_row_sort_value(row), str(row.id), row) for row in matched_rows]
+            keyed_rows.sort(key=lambda entry: (entry[0], entry[1]), reverse=(sort_direction == "desc"))
+
+            if decoded_cursor is not None:
+                anchor_key, anchor_id, inclusive = decoded_cursor
+                anchor = (anchor_key, anchor_id)
+                if sort_direction == "desc":
+                    keyed_rows = [
+                        entry for entry in keyed_rows
+                        if ((entry[0], entry[1]) <= anchor if inclusive else (entry[0], entry[1]) < anchor)
+                    ]
+                else:
+                    keyed_rows = [
+                        entry for entry in keyed_rows
+                        if ((entry[0], entry[1]) >= anchor if inclusive else (entry[0], entry[1]) > anchor)
+                    ]
+
+            has_more = len(keyed_rows) > page_limit
+            page_entries = keyed_rows[:page_limit]
+
+            next_cursor: str | None = None
+            if has_more and page_entries:
+                last_val, last_id, _ = page_entries[-1]
+                next_cursor = _encode_pagination_cursor(
+                    {
+                        "v": 1,
+                        "kind": "thread_list",
+                        "sortKey": sort_key,
+                        "anchorKey": last_val,
+                        "anchorId": last_id,
+                        "inclusive": False,
+                    }
+                )
+
+            backwards_cursor: str | None = None
+            if page_entries:
+                first_val, first_id, _ = page_entries[0]
+                backwards_cursor = _encode_pagination_cursor(
+                    {
+                        "v": 1,
+                        "kind": "thread_list",
+                        "sortKey": sort_key,
+                        "anchorKey": first_val,
+                        "anchorId": first_id,
+                        "inclusive": True,
+                    }
+                )
+
+            result: list[dict[str, Any]] = []
+            read_states: dict[str, dict[str, Any]] = {}
+            for _val, rid, row in page_entries:
+                result.append(_serialize_thread(row, preview_override=_preview_for_row(row)))
+                if not bool(getattr(row, "archived", False)):
+                    snap = _thread_read_state_snapshot(row)
+                    if snap is not None:
+                        read_states[rid] = snap
+            return result, read_states, next_cursor, backwards_cursor
+
+        data, read_states, next_cursor, backwards_cursor = await to_thread_cancel_safe(_list_filtered)
+        return {
+            "data": data,
+            "readStates": read_states,
+            "nextCursor": next_cursor,
+            "backwardsCursor": backwards_cursor,
+        }
 
     async def handle_thread_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
         record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
         if record is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
-        return {
+        include_turns = bool(params.get("includeTurns", False))
+        if include_turns:
+            record = await self._reconcile_thread_command_executions(record) or record
+        response: dict[str, Any] = {
             "thread": _serialize_thread(
                 record,
-                include_turns=bool(params.get("includeTurns", False)),
+                include_turns=include_turns,
                 active_turn_ids=self._active_turn_ids_for(record.id),
             )
         }
+        snap = _thread_read_state_snapshot(record)
+        if snap is not None:
+            response["readState"] = snap
+        return response
 
     async def handle_thread_turns_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -1717,6 +3626,431 @@ class AppServerService:
             projected["itemsView"] = items_view
             data.append(projected)
         return {"data": data, "nextCursor": next_cursor, "backwardsCursor": backwards_cursor}
+
+    async def handle_thread_search_occurrences(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        raw_term = params.get("searchTerm")
+        if not isinstance(raw_term, str) or not raw_term.strip():
+            raise JsonRpcError(INVALID_PARAMS, "thread/searchOccurrences requires a non-empty searchTerm")
+        search_term = raw_term
+        case_sensitive = bool(params.get("caseSensitive", False))
+        page_size = _parse_page_limit(
+            params.get("limit"),
+            default=_THREAD_OCCURRENCES_DEFAULT_LIMIT,
+            maximum=_THREAD_OCCURRENCES_MAX_LIMIT,
+        )
+        raw_cursor = params.get("cursor")
+        offset = 0
+        if raw_cursor is not None:
+            cursor_payload = _decode_pagination_cursor(raw_cursor, expected_kind="occurrences", thread_id=tid)
+            raw_offset = cursor_payload.get("offset")
+            if isinstance(raw_offset, bool) or not isinstance(raw_offset, int) or raw_offset < 0:
+                raise JsonRpcError(INVALID_PARAMS, "Invalid occurrences cursor offset")
+            offset = raw_offset
+
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        turns, _ = _transcript_to_turns_with_entries(
+            record.transcript,
+            active_turn_ids=self._active_turn_ids_for(tid),
+        )
+        needle = search_term if case_sensitive else search_term.lower()
+        needle_len = len(needle)
+        occurrences: list[dict[str, Any]] = []
+        for turn in turns:
+            turn_id = str(turn.get("id") or "")
+            turn_cursor = _encode_pagination_cursor({
+                "v": 1,
+                "kind": "turns",
+                "threadId": tid,
+                "turnId": turn_id,
+                "includeAnchor": True,
+            })
+            for item in turn.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                item_id = str(item.get("id") or "")
+                text = _extract_item_search_text(item)
+                if not text:
+                    continue
+                haystack = text if case_sensitive else text.lower()
+                start_at = 0
+                while True:
+                    idx = haystack.find(needle, start_at)
+                    if idx < 0:
+                        break
+                    win_start = max(0, idx - 60)
+                    win_end = min(len(text), idx + needle_len + 60)
+                    prefix = "…" if win_start > 0 else ""
+                    suffix = "…" if win_end < len(text) else ""
+                    snippet = f"{prefix}{text[win_start:win_end]}{suffix}"
+                    match_start = len(prefix) + (idx - win_start)
+                    occurrences.append({
+                        "turnId": turn_id,
+                        "itemId": item_id,
+                        "snippet": snippet,
+                        "snippetMatchRange": {"start": match_start, "end": match_start + needle_len},
+                        "turnCursor": turn_cursor,
+                    })
+                    start_at = idx + max(1, needle_len)
+
+        if offset > len(occurrences):
+            raise JsonRpcError(INVALID_PARAMS, "Occurrences cursor exceeds result set")
+        page = occurrences[offset : offset + page_size]
+        next_cursor = (
+            _encode_pagination_cursor({
+                "v": 1,
+                "kind": "occurrences",
+                "threadId": tid,
+                "offset": offset + len(page),
+            })
+            if offset + len(page) < len(occurrences)
+            else None
+        )
+        return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_thread_background_terminals_clean(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        cleaned: list[str] = []
+        if self._background_manager is not None:
+            running = self._background_manager.list_commands(include_completed=False, conversation_id=tid)
+            for item in running:
+                command_id = str(item.get("command_id") or "").strip()
+                if not command_id:
+                    continue
+                if await self._background_manager.cancel(command_id, conversation_id=tid):
+                    cleaned.append(command_id)
+        return {
+            "threadId": tid,
+            "cleanedCount": len(cleaned),
+            "cleanedCommandIds": cleaned,
+        }
+
+    async def handle_thread_background_terminals_list(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        raw_limit = params.get("limit")
+        if raw_limit is None:
+            limit = 50
+        elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            raise JsonRpcError(INVALID_PARAMS, "limit must be a positive integer")
+        else:
+            limit = min(raw_limit, 200)
+
+        raw_cursor = params.get("cursor")
+        offset = 0
+        if raw_cursor is not None:
+            if not isinstance(raw_cursor, str) or not raw_cursor.strip().isdigit():
+                raise JsonRpcError(INVALID_PARAMS, "cursor must be a non-negative integer string")
+            offset = int(raw_cursor.strip())
+
+        running = (
+            self._background_manager.list_commands(include_completed=False, conversation_id=tid)
+            if self._background_manager is not None
+            else []
+        )
+        entries = [
+            {
+                "itemId": str(
+                    (self._command_executions.get(str(item.get("command_id") or "").strip()) or {}).get("item_id")
+                    or item.get("item_id")
+                    or item.get("command_id")
+                    or ""
+                ),
+                "processId": str(item.get("command_id") or ""),
+                "command": str(item.get("command") or ""),
+                "cwd": str(item.get("cwd") or record.workspace_root or self.default_workspace),
+                "osPid": item.get("pid") if isinstance(item.get("pid"), int) else None,
+                "cpuPercent": None,
+                "rssKb": None,
+            }
+            for item in running
+            if str(item.get("command_id") or "").strip()
+        ]
+        if offset > len(entries):
+            raise JsonRpcError(INVALID_PARAMS, f"cursor {offset} exceeds background terminal count {len(entries)}")
+        page = entries[offset : offset + limit]
+        next_cursor = str(offset + limit) if offset + limit < len(entries) else None
+        return {"data": page, "nextCursor": next_cursor}
+
+    async def handle_thread_background_terminals_terminate(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        process_id = str(params.get("processId") or "").strip()
+        if not tid or not process_id:
+            raise JsonRpcError(INVALID_PARAMS, "threadId and processId are required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        if self._background_manager is not None:
+            await self._background_manager.cancel(process_id, conversation_id=tid)
+        return {}
+
+    @staticmethod
+    def _goal_epoch_seconds(value: Any, *, fallback: int) -> int:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return int(value)
+        if isinstance(value, str) and value.strip():
+            try:
+                parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return int(parsed.timestamp())
+            except ValueError:
+                return fallback
+        return fallback
+
+    _GOAL_STATUS_WIRE_TO_INTERNAL: dict[str, str] = {
+        "active": "active",
+        "paused": "paused",
+        "blocked": "blocked",
+        "usageLimited": "usage_limited",
+        "budgetLimited": "budget_limited",
+        "usage_limited": "usage_limited",
+        "budget_limited": "budget_limited",
+        "complete": "complete",
+    }
+    _GOAL_STATUS_INTERNAL_TO_WIRE: dict[str, str] = {
+        "active": "active",
+        "paused": "paused",
+        "blocked": "blocked",
+        "usage_limited": "usageLimited",
+        "budget_limited": "budgetLimited",
+        "complete": "complete",
+    }
+
+    @classmethod
+    def _serialize_thread_goal(cls, goal: Mapping[str, Any] | None, *, thread_id: str) -> dict[str, Any] | None:
+        if not goal:
+            return None
+        objective = str(goal.get("text") or goal.get("objective") or "").strip()
+        if not objective and not goal.get("id"):
+            return None
+        now_sec = int(time.time())
+        budget = goal.get("token_budget")
+        raw_status = str(goal.get("status") or "active").strip()
+        wire_status = cls._GOAL_STATUS_INTERNAL_TO_WIRE.get(raw_status, raw_status)
+        return {
+            "threadId": thread_id,
+            "objective": objective,
+            "status": wire_status,
+            "tokenBudget": int(budget) if isinstance(budget, int) and not isinstance(budget, bool) else None,
+            "tokensUsed": int(goal.get("tokens_used") or 0),
+            "timeUsedSeconds": int(goal.get("time_used_seconds") or 0),
+            "createdAt": cls._goal_epoch_seconds(goal.get("created_at"), fallback=now_sec),
+            "updatedAt": cls._goal_epoch_seconds(goal.get("updated_at"), fallback=now_sec),
+        }
+
+    async def handle_thread_goal_get(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        return {"goal": self._serialize_thread_goal(getattr(record, "goal", None), thread_id=tid)}
+
+    async def handle_thread_goal_set(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        from backend.conversations.models import utc_now_iso
+        from backend.services.goal_runtime import new_goal
+
+        current = dict(getattr(record, "goal", None) or {})
+        raw_objective = params.get("objective")
+        raw_status = params.get("status")
+        has_budget = "tokenBudget" in params
+        raw_budget = params.get("tokenBudget")
+
+        if raw_objective is not None and (not isinstance(raw_objective, str) or not raw_objective.strip()):
+            raise JsonRpcError(INVALID_PARAMS, "objective must be a non-empty string")
+        if raw_status is not None:
+            if not isinstance(raw_status, str) or raw_status.strip() not in self._GOAL_STATUS_WIRE_TO_INTERNAL:
+                raise JsonRpcError(INVALID_PARAMS, f"Invalid goal status: {raw_status}")
+            normalized_status = self._GOAL_STATUS_WIRE_TO_INTERNAL[raw_status.strip()]
+        else:
+            normalized_status = None
+        if has_budget and raw_budget is not None and (
+            isinstance(raw_budget, bool) or not isinstance(raw_budget, int) or raw_budget <= 0
+        ):
+            raise JsonRpcError(INVALID_PARAMS, "tokenBudget must be a positive integer or null")
+
+        if not current:
+            objective = raw_objective.strip() if isinstance(raw_objective, str) else ""
+            if not objective:
+                raise JsonRpcError(INVALID_PARAMS, "objective is required when setting a new goal")
+            next_goal = new_goal(objective, token_budget=raw_budget if has_budget else None, source="app_server")
+            if normalized_status is not None:
+                next_goal["status"] = normalized_status
+        else:
+            next_goal = dict(current)
+            if isinstance(raw_objective, str):
+                next_goal["text"] = raw_objective.strip()
+            if normalized_status is not None:
+                next_goal["status"] = normalized_status
+            if has_budget:
+                next_goal["token_budget"] = raw_budget
+            next_goal["updated_at"] = utc_now_iso()
+
+        await to_thread_cancel_safe(self.repository.update_goal, tid, next_goal)
+        self._sync_thread_goal_wall_clock(tid, next_goal)
+        serialized = self._serialize_thread_goal(next_goal, thread_id=tid)
+        await self._broadcast_notification(
+            "thread/goal/updated",
+            {"threadId": tid, "goal": serialized},
+            trigger_session=session,
+        )
+        return {"goal": serialized}
+
+    async def handle_thread_goal_clear(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        had_goal = self._serialize_thread_goal(getattr(record, "goal", None), thread_id=tid) is not None
+        if not had_goal:
+            return {"cleared": False}
+        await to_thread_cancel_safe(self.repository.update_goal, tid, {})
+        self._sync_thread_goal_wall_clock(tid, None)
+        await self._broadcast_notification("thread/goal/cleared", {"threadId": tid}, trigger_session=session)
+        return {"cleared": True}
+
+    async def handle_thread_memory_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        from backend.memory.file_memory import FileMemory
+
+        workspace = Path(record.workspace_root or self.default_workspace)
+        cfg = await to_thread_cancel_safe(load_config, cwd=workspace, resolve_credentials=False)
+        if not cfg.feature_flags.enabled("memories") or not cfg.memories.use_memories:
+            return {"summary": None}
+        if str(getattr(record, "memory_mode", "enabled")).strip().lower() == "disabled":
+            return {"summary": None}
+
+        summary = await to_thread_cancel_safe(
+            lambda: FileMemory.for_workspace(workspace, version=cfg.memories.version, initialize=False).read_summary()
+        )
+        return {"summary": summary if summary and summary.strip() else None}
+
+    async def handle_thread_memory_mode_set(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        raw_mode = params.get("mode")
+        if not isinstance(raw_mode, str) or raw_mode.strip().lower() not in {"enabled", "disabled"}:
+            raise JsonRpcError(INVALID_PARAMS, "mode must be 'enabled' or 'disabled'")
+        updated = await to_thread_cancel_safe(self.repository.update_memory_mode, tid, raw_mode.strip().lower())
+        if updated is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        return {}
+
+    async def handle_memory_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        minimum = params.get("minConsolidatedThreads", 20)
+        if minimum is None:
+            minimum = 20
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or not 1 <= minimum <= 4096:
+            raise JsonRpcError(INVALID_PARAMS, "minConsolidatedThreads must be between 1 and 4096")
+
+        from backend.memory.file_memory import FileMemory
+        from backend.memory.job_store import MEMORY_DB_NAME, MemoryJobStore
+        from backend.memory.prompts import valid_v2_summary
+        from backend.memory.settings import MemoryVersion
+
+        def _read_status() -> dict[str, Any]:
+            memory = FileMemory.for_workspace(self.default_workspace, version=MemoryVersion.V2, initialize=False)
+            count = MemoryJobStore(
+                memory.memory_dir / MEMORY_DB_NAME,
+                reset_lock=memory.reset_lock,
+                version=MemoryVersion.V2,
+            ).max_consolidated_thread_count()
+            summary = memory.read_summary()
+            has_v1 = FileMemory.workspace_memory_dir(self.default_workspace).exists()
+            return {
+                "v2ConsolidatedThreads": count,
+                "v2Ready": not has_v1 or (count >= minimum and summary is not None and valid_v2_summary(summary)),
+            }
+
+        return await to_thread_cancel_safe(_read_status)
+
+    async def handle_memory_reset(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        if self._active_turns:
+            raise JsonRpcError(INVALID_REQUEST, "Cannot reset memory while turns are active")
+
+        from backend.memory.file_memory import FileMemory
+        from backend.memory.generation import begin_memory_reset, end_memory_reset
+        from backend.memory.manager import MemoryManager
+        from backend.memory.settings import MemoryVersion
+
+        pending = await begin_memory_reset(timeout=5.0)
+        if pending is None:
+            raise JsonRpcError(INVALID_REQUEST, "Memory maintenance is already stopping or resetting")
+        if pending:
+            raise JsonRpcError(INVALID_REQUEST, "Memory maintenance did not stop within the safety window")
+        try:
+            def _do_reset() -> None:
+                manager = MemoryManager(
+                    FileMemory.for_workspace(self.default_workspace, version=MemoryVersion.V2, initialize=False)
+                )
+                manager.reset()
+                self.repository.reset_memory_state()
+
+            await to_thread_cancel_safe(_do_reset)
+        finally:
+            end_memory_reset()
+        return {}
+
+    async def handle_server_diagnostics(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        resident_bytes: int | None = None
+        if resource is not None:
+            rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            resident_bytes = rss * 1024 if sys.platform.startswith("linux") else rss
+        return {
+            "process": {
+                "id": os.getpid(),
+                "residentMemoryBytes": resident_bytes,
+                "physicalFootprintBytes": resident_bytes,
+            },
+            "gauges": [
+                {"name": "active_turns", "value": len(self._active_turns)},
+                {"name": "loaded_threads", "value": len(self._loaded_threads)},
+                {"name": "fs_watches", "value": len(self._fs_watches)},
+                {"name": "fuzzy_sessions", "value": len(self._fuzzy_sessions)},
+                {"name": "exec_processes", "value": len(self._exec_processes)},
+                {"name": "spawned_processes", "value": len(self._spawned_processes)},
+            ],
+        }
 
     async def handle_thread_items_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
@@ -2052,11 +4386,44 @@ class AppServerService:
                         f"MCP App invocations could not close before thread/{operation}: {exc}",
                     ) from exc
 
+            # 5b. Stop and drain any owned background shell commands for this thread.
+            if self._background_manager is not None and callable(
+                getattr(self._background_manager, "destroy_for_conversation", None)
+            ):
+                remaining = max(0.05, deadline - time.monotonic())
+                try:
+                    await await_with_deadline(
+                        self._background_manager.destroy_for_conversation(tid),
+                        timeout=remaining,
+                        label=f"background shell cleanup for thread/{operation} {tid}",
+                    )
+                except Exception as exc:
+                    raise JsonRpcError(
+                        INTERNAL_ERROR,
+                        f"Background commands could not be stopped before thread/{operation}: {exc}",
+                    ) from exc
+                for cid in [
+                    key
+                    for key, entry in list(self._command_executions.items())
+                    if entry.get("thread_id") == tid
+                ]:
+                    self._command_executions.pop(cid, None)
+                    self._command_finalize_locks.pop(cid, None)
+
             # 6. Commit the durable state transition only after all writers drained.
             if operation == "archive":
                 updated = await to_thread_cancel_safe(self.repository.set_archived, tid, True)
                 if updated is None:
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+                popped_rt = self._thread_runtimes.pop((store_id, tid), None)
+                if popped_rt is not None:
+                    thread_envs = getattr(popped_rt, "thread_environments", None)
+                    if thread_envs is not None and callable(getattr(thread_envs, "aclose", None)):
+                        try:
+                            await thread_envs.aclose()
+                        except Exception:
+                            logger.debug("Ignoring error closing thread environments on archive", exc_info=True)
+                        popped_rt.thread_environments = None
                 if ws_manager is not None:
                     ctx = ws_manager.execution_contexts.context_for(tid)
                     if ctx is not None and ctx.thread_runtime.store_identity == store_id:
@@ -2068,6 +4435,22 @@ class AppServerService:
                 if not deleted:
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
                 self._loaded_threads.discard(tid)
+                self._unsubscribe_thread(tid)
+                popped_rt = self._thread_runtimes.pop((store_id, tid), None)
+                if popped_rt is not None:
+                    thread_envs = getattr(popped_rt, "thread_environments", None)
+                    if thread_envs is not None and callable(getattr(thread_envs, "aclose", None)):
+                        try:
+                            await thread_envs.aclose()
+                        except Exception:
+                            logger.debug("Ignoring error closing thread environments on delete", exc_info=True)
+                        popped_rt.thread_environments = None
+                if self._queued_messages.pop(tid, None) is not None:
+                    self._save_persisted_queues()
+                self._elicitation_counts.pop(tid, None)
+                self._realtime_sessions.pop(tid, None)
+                for sid in [k for k, v in self._mcp_event_streams.items() if v.get("threadId") == tid]:
+                    self._mcp_event_streams.pop(sid, None)
                 if ws_manager is not None:
                     ctx = ws_manager.execution_contexts.context_for(tid)
                     if ctx is not None and ctx.thread_runtime.store_identity == store_id:
@@ -2097,8 +4480,9 @@ class AppServerService:
         tid = str(params.get("threadId") or "").strip()
         return await self._fence_and_drain_for_lifecycle(tid, operation="delete", session=session)
 
-    async def handle_thread_unsubscribe(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+    async def handle_thread_unsubscribe(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
         tid = str(params.get("threadId") or "").strip()
+        self._unsubscribe_thread(tid, session)
         self._loaded_threads.discard(tid)
         return {"status": "unsubscribed"}
 
@@ -2203,9 +4587,7 @@ class AppServerService:
                 raise JsonRpcError(INTERNAL_ERROR, f"Context compaction failed: {exc}") from exc
 
             saved_snapshot = context_builder.export_snapshot()
-            old_snap = getattr(record, "context_snapshot", None)
-            if isinstance(old_snap, dict) and "app_server_policy" in old_snap:
-                saved_snapshot["app_server_policy"] = copy.deepcopy(old_snap["app_server_policy"])
+            _carry_app_server_snapshot_keys(getattr(record, "context_snapshot", None), saved_snapshot)
             summary_text = str(summary or "").strip()
             compact_turn_id = f"compact_{uuid.uuid4().hex[:8]}"
             now_ms = int(time.time() * 1000)
@@ -2246,8 +4628,9 @@ class AppServerService:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
         if getattr(record, "archived", False):
             raise JsonRpcError(INVALID_PARAMS, f"Thread is archived: {tid}")
+        turn_cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or self.default_workspace)
         try:
-            _format_turn_input(params.get("input"))
+            _parse_turn_input(params.get("input"), cwd=turn_cwd)
             resolve_thread_policy(params, existing_record=record)
             resolve_model_override_params(params)
         except ValueError as exc:
@@ -2258,7 +4641,7 @@ class AppServerService:
 
         turn_id = f"turn_{uuid.uuid4().hex[:12]}"
         cancel_event = asyncio.Event()
-        active = ActiveTurn(thread_id=tid, turn_id=turn_id, cancel_event=cancel_event)
+        active = ActiveTurn(thread_id=tid, turn_id=turn_id, cancel_event=cancel_event, cwd=turn_cwd)
         active.turn_input_queue.begin_turn(turn_id)
         conflict = _THREAD_COORDINATOR.try_register_turn(store_id, tid, active)
         if conflict is not None:
@@ -2304,18 +4687,24 @@ class AppServerService:
         if not active.accepting_steer or active.cancel_event.is_set() or active.turn_input_queue.sealed:
             raise JsonRpcError(INVALID_PARAMS, f"Turn can no longer accept steer: {tid}/{turn_id}")
         try:
-            steer_text, steer_attachments = _format_turn_input(params.get("input"))
+            steer_text, steer_attachments, steer_skills = _parse_turn_input(
+                params.get("input"),
+                cwd=active.cwd or self.default_workspace,
+            )
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
-        if not steer_text.strip() and not steer_attachments:
+        if not steer_text.strip() and not steer_attachments and not steer_skills:
             raise JsonRpcError(INVALID_PARAMS, "Steer input cannot be empty")
+        cmd_data: dict[str, Any] = {
+            "content": steer_text,
+            "attachments": steer_attachments,
+            "user_message_id": f"usr_{uuid.uuid4().hex}",
+        }
+        if steer_skills:
+            cmd_data["skills"] = steer_skills
         cmd = UserCommand(
             type="user_message",
-            data={
-                "content": steer_text,
-                "attachments": steer_attachments,
-                "user_message_id": f"usr_{uuid.uuid4().hex}",
-            },
+            data=cmd_data,
         )
         enqueued = active.turn_input_queue.enqueue_command(cmd, expected_turn_id=turn_id)
         if enqueued is None:
@@ -2402,6 +4791,7 @@ class AppServerService:
             raise JsonRpcError(INVALID_PARAMS, "pluginName is required")
         manager = PluginManager(workspace_root=self.default_workspace)
         result = await manager.install_marketplace_plugin(marketplace, plugin_name)
+        self._invalidate_skills_cache()
         return {"result": result}
 
     async def handle_plugin_uninstall(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -2429,14 +4819,111 @@ class AppServerService:
             runtime_refresh = await _maybe_await(self._on_plugin_changed())
             if isinstance(result, dict) and isinstance(runtime_refresh, dict):
                 result["runtime_refresh"] = runtime_refresh
+        self._invalidate_skills_cache()
         return result
 
     async def handle_plugin_skill_read(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        has_remote_keys = any(
+            key in params and params.get(key) is not None
+            for key in ("remoteMarketplaceName", "remotePluginId", "skillName")
+        )
+        if has_remote_keys:
+            marketplace = str(params.get("remoteMarketplaceName") or "").strip()
+            plugin_id = str(params.get("remotePluginId") or "").strip()
+            skill_name = str(params.get("skillName") or "").strip()
+
+            stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=self.default_workspace)
+            effective = stack.effective_config()
+            reqs = getattr(getattr(stack, "requirements", None), "feature_requirements", None)
+            flags = load_feature_flags(effective, managed_requirements=reqs or {})
+            if not flags.enabled("plugins"):
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    f"remote plugin skill read is not enabled for marketplace {marketplace}",
+                )
+
+            if not _REMOTE_PLUGIN_ID_RE.match(plugin_id):
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    "invalid remote plugin id: only ASCII letters, digits, `_`, `-`, and `~` are allowed",
+                )
+            if not skill_name or "/" in skill_name or "\\" in skill_name or skill_name in {".", ".."}:
+                raise JsonRpcError(INVALID_REQUEST, "invalid remote plugin skill name")
+            if marketplace not in _REMOTE_PLUGIN_MARKETPLACES:
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    f"read remote plugin skill details: unknown remote marketplace {marketplace}",
+                )
+
+            access_token, account_id = _load_remote_plugin_auth()
+            base_url = str(
+                effective.get("chatgpt_base_url")
+                or os.environ.get("CODEX_CHATGPT_BASE_URL")
+                or os.environ.get("MINICODE_CHATGPT_BASE_URL")
+                or ""
+            ).strip().rstrip("/")
+            if not base_url:
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    "read remote plugin skill details: chatgpt_base_url is not configured",
+                )
+
+            url = f"{base_url}/ps/plugins/{quote(plugin_id, safe='~_-')}/skills/{quote(skill_name, safe='~_-')}"
+            headers = {
+                "Authorization": f"Bearer {access_token}",
+                "OAI-Product-Sku": "codex",
+            }
+            if account_id:
+                headers["chatgpt-account-id"] = account_id
+
+            import httpx
+
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.get(url, headers=headers)
+            except httpx.HTTPError as exc:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: request failed: {exc}",
+                ) from exc
+
+            if resp.status_code == 404:
+                raise JsonRpcError(
+                    INVALID_REQUEST,
+                    f"read remote plugin skill details: unexpected status 404 for {plugin_id}/{skill_name}",
+                )
+            if resp.status_code >= 400:
+                code = INVALID_REQUEST if resp.status_code in {401, 403} else INTERNAL_ERROR
+                raise JsonRpcError(
+                    code,
+                    f"read remote plugin skill details: unexpected status {resp.status_code}",
+                )
+            try:
+                data = resp.json()
+            except ValueError as exc:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: decode error: {exc}",
+                ) from exc
+            if not isinstance(data, Mapping):
+                raise JsonRpcError(INTERNAL_ERROR, "read remote plugin skill details: invalid payload")
+            if str(data.get("plugin_id") or "") != plugin_id:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: unexpected plugin id {data.get('plugin_id')!r}",
+                )
+            if str(data.get("name") or "") != skill_name:
+                raise JsonRpcError(
+                    INTERNAL_ERROR,
+                    f"read remote plugin skill details: unexpected skill name {data.get('name')!r}",
+                )
+            return {"contents": data.get("skill_md_contents")}
+
         skill_path = _resolve_fs_path(params.get("path"), self.default_workspace)
         if not skill_path.is_file():
             raise JsonRpcError(INVALID_PARAMS, f"Skill file not found: {skill_path}")
         content = await to_thread_cancel_safe(skill_path.read_text, encoding="utf-8")
-        return {"path": str(skill_path), "content": content}
+        return {"path": str(skill_path), "content": content, "contents": content}
 
     async def handle_app_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
         cwd = Path(params.get("cwd") or self.default_workspace)
@@ -2461,8 +4948,69 @@ class AppServerService:
             raise JsonRpcError(INVALID_PARAMS, f"App connector not found: {app_id}")
         return {"app": match}
 
+    @staticmethod
+    def _serialize_skill_scope(source_level: str) -> str:
+        level = str(source_level or "").strip().lower()
+        if level in {"workspace", "repo", "project"}:
+            return "repo"
+        if level in {"builtin", "system"}:
+            return "system"
+        if level in {"managed", "admin"}:
+            return "admin"
+        return "user"
+
+    @classmethod
+    def _serialize_skill_metadata(cls, meta: Any, skill_enabled: bool) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "name": meta.name,
+            "description": meta.description,
+            "path": str(meta.source_path),
+            "scope": cls._serialize_skill_scope(getattr(meta, "source_level", "")),
+            "enabled": bool(skill_enabled),
+            "pluginId": getattr(meta, "plugin_id", None) or None,
+        }
+        short_desc = str(getattr(meta, "short_description", "") or "").strip()
+        if short_desc:
+            payload["shortDescription"] = short_desc
+
+        display_name = str(getattr(meta, "display_name", "") or "").strip()
+        icon_small = str(getattr(meta, "icon", "") or "").strip()
+        icon_large = str(getattr(meta, "icon_large", "") or "").strip()
+        brand_color = str(getattr(meta, "brand_color", "") or "").strip()
+        default_prompt = str(getattr(meta, "default_prompt", "") or "").strip()
+        if any((display_name, short_desc, icon_small, icon_large, brand_color, default_prompt)):
+            payload["interface"] = {
+                "displayName": display_name or None,
+                "shortDescription": short_desc or None,
+                "iconSmall": icon_small or None,
+                "iconLarge": icon_large or None,
+                "iconSmallUrl": None,
+                "iconLargeUrl": None,
+                "brandColor": brand_color or None,
+                "defaultPrompt": default_prompt or None,
+            }
+
+        dep_specs = getattr(meta, "mcp_dependency_specs", None)
+        if isinstance(dep_specs, list) and dep_specs:
+            tools = [
+                {
+                    "type": "mcp",
+                    "value": str(spec.get("value") or "").strip(),
+                    "description": spec.get("description") or None,
+                    "transport": spec.get("transport") or None,
+                    "command": spec.get("command") or None,
+                    "url": spec.get("url") or None,
+                }
+                for spec in dep_specs
+                if isinstance(spec, Mapping) and str(spec.get("value") or "").strip()
+            ]
+            if tools:
+                payload["dependencies"] = {"tools": tools}
+
+        return payload
+
     async def handle_skills_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
-        target_cwds, _force_reload = _parse_skills_list_params(params, self.default_workspace)
+        target_cwds, force_reload = _parse_skills_list_params(params, self.default_workspace)
         discovery_cache = SkillDiscoveryCache()
         entries: list[dict[str, Any]] = []
 
@@ -2478,6 +5026,22 @@ class AppServerService:
                 )
                 continue
             try:
+                cache_key = os.path.normcase(str(cwd_path.resolve()))
+            except OSError:
+                cache_key = os.path.normcase(str(cwd_path.absolute()))
+
+            if not force_reload and cache_key in self._skills_list_cache:
+                cached = self._skills_list_cache[cache_key]
+                entries.append(
+                    {
+                        "cwd": cwd_text,
+                        "skills": copy.deepcopy(cached["skills"]),
+                        "errors": copy.deepcopy(cached["errors"]),
+                    }
+                )
+                continue
+
+            try:
                 stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd_path)
                 loader = SkillLoader(cwd_path)
                 loader._config_stack = stack
@@ -2489,15 +5053,15 @@ class AppServerService:
                     mgr = SkillManager(loader)
                 await to_thread_cancel_safe(mgr.discover, discovery_cache=discovery_cache)
                 skills = [
-                    {
-                        "name": meta.name,
-                        "description": meta.short_description or meta.description,
-                        "path": str(meta.source_path),
-                        "scope": meta.source_level,
-                    }
-                    for meta in mgr.list_metas()
+                    self._serialize_skill_metadata(meta, skill_enabled)
+                    for meta, skill_enabled in loader.list_settings_metas()
                 ]
-                entries.append({"cwd": cwd_text, "skills": skills, "errors": []})
+                errors = loader.discovery_errors
+                self._skills_list_cache[cache_key] = {
+                    "skills": copy.deepcopy(skills),
+                    "errors": copy.deepcopy(errors),
+                }
+                entries.append({"cwd": cwd_text, "skills": skills, "errors": errors})
             except Exception as exc:
                 entries.append(
                     {
@@ -2533,6 +5097,7 @@ class AppServerService:
             raise
         if not self._owns_skill_roots:
             await session.notify("skills/changed", {"roots": list(self._extra_skill_roots)})
+        self._invalidate_skills_cache()
         return {}
 
     async def handle_mcp_status_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
@@ -2763,3 +5328,2084 @@ class AppServerService:
         except OSError as exc:
             raise _map_fs_os_error(exc) from exc
         return {}
+
+    async def handle_fs_watch(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        from backend.workspace.file_watcher import WorkspaceFileWatcher
+
+        target = _resolve_fs_path(params.get("path"), self.default_workspace)
+        if not target.exists():
+            raise _map_fs_os_error(FileNotFoundError(errno.ENOENT, "No such file or directory", str(target)))
+
+        raw_watch_id = params.get("watchId")
+        if raw_watch_id is not None and not isinstance(raw_watch_id, str):
+            raise JsonRpcError(INVALID_PARAMS, "watchId must be a string")
+        watch_id = (raw_watch_id or "").strip() or f"watch_{uuid.uuid4().hex[:12]}"
+
+        previous = self._fs_watches.pop(watch_id, None)
+        if previous is not None:
+            try:
+                previous[0].stop()
+            except Exception:
+                logger.debug("Ignoring error stopping replaced fs watcher %s", watch_id, exc_info=True)
+
+        if target.is_dir():
+            watch_root = target.resolve()
+            exact_file: Path | None = None
+        else:
+            watch_root = target.parent.resolve()
+            exact_file = target.resolve()
+
+        async def _on_change(changed_path: Path, _event_type: str) -> None:
+            if watch_id not in self._fs_watches:
+                return
+            if exact_file is not None and changed_path.resolve() != exact_file:
+                return
+            try:
+                await session.notify(
+                    "fs/changed",
+                    {
+                        "watchId": watch_id,
+                        "changedPaths": [str(changed_path)],
+                    },
+                )
+            except Exception:
+                logger.debug("Failed to deliver fs/changed notification for %s", watch_id, exc_info=True)
+
+        watcher = WorkspaceFileWatcher(
+            workspace_root=watch_root,
+            on_change=_on_change,
+            stability_threshold=0.2,
+        )
+        watcher.start()
+        self._fs_watches[watch_id] = (watcher, watch_root, exact_file)
+        return {"watchId": watch_id, "path": str(target)}
+
+    async def handle_fs_unwatch(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        watch_id = str(params.get("watchId") or "").strip()
+        if not watch_id:
+            raise JsonRpcError(INVALID_PARAMS, "watchId is required")
+        entry = self._fs_watches.pop(watch_id, None)
+        if entry is not None:
+            try:
+                entry[0].stop()
+            except Exception:
+                logger.debug("Ignoring error stopping fs watcher %s", watch_id, exc_info=True)
+        return {}
+
+    def _resolve_fuzzy_roots(self, raw_roots: Any) -> list[Path]:
+        if not isinstance(raw_roots, list) or not raw_roots:
+            raise JsonRpcError(INVALID_PARAMS, "roots must be a non-empty list")
+        resolved: list[Path] = []
+        seen: set[Path] = set()
+        for raw_root in raw_roots:
+            if not isinstance(raw_root, str) or not raw_root.strip():
+                raise JsonRpcError(INVALID_PARAMS, "Each root must be a non-empty string")
+            root_path = _resolve_fs_path(raw_root, self.default_workspace).resolve()
+            if not root_path.is_dir():
+                continue
+            if root_path not in seen:
+                seen.add(root_path)
+                resolved.append(root_path)
+        if not resolved:
+            raise JsonRpcError(INVALID_PARAMS, "roots must contain at least one existing directory")
+        return resolved
+
+    @staticmethod
+    def _run_fuzzy_search_across_roots(
+        roots: list[Path],
+        query: str,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        from backend.workspace.fuzzy_search import get_global_fuzzy_search
+
+        stripped = query.strip()
+        if not stripped:
+            return []
+        collected: list[tuple[float, str, str, dict[str, Any]]] = []
+        for root in roots:
+            engine = get_global_fuzzy_search(root)
+            matches = engine.search(stripped, max_results=limit)
+            for match in matches:
+                match_path = Path(match.path)
+                try:
+                    rel_posix = match_path.resolve().relative_to(root).as_posix()
+                except ValueError:
+                    rel_posix = Path(os.path.relpath(match_path, root)).as_posix()
+                collected.append((
+                    -float(match.score),
+                    str(root),
+                    rel_posix,
+                    {
+                        "root": str(root),
+                        "path": rel_posix,
+                        "file_name": match_path.name,
+                        "match_type": "file",
+                        "score": match.score,
+                    },
+                ))
+        collected.sort(key=lambda item: (item[0], item[1], item[2]))
+        return [item[3] for item in collected[:limit]]
+
+    async def handle_fuzzy_file_search(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        query = params.get("query")
+        if not isinstance(query, str):
+            raise JsonRpcError(INVALID_PARAMS, "query must be a string")
+        roots = self._resolve_fuzzy_roots(params.get("roots"))
+        files = await to_thread_cancel_safe(self._run_fuzzy_search_across_roots, roots, query)
+        return {"files": files}
+
+    async def handle_fuzzy_file_search_session_start(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        roots = self._resolve_fuzzy_roots(params.get("roots"))
+        self._fuzzy_sessions[session_id] = roots
+        return {}
+
+    async def handle_fuzzy_file_search_session_update(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        roots = self._fuzzy_sessions.get(session_id)
+        if roots is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Fuzzy file search session not found: {session_id}")
+        query = params.get("query")
+        if not isinstance(query, str):
+            raise JsonRpcError(INVALID_PARAMS, "query must be a string")
+        files = await to_thread_cancel_safe(self._run_fuzzy_search_across_roots, roots, query)
+        await session.notify(
+            "fuzzyFileSearch/sessionUpdated",
+            {"sessionId": session_id, "query": query, "files": files},
+        )
+        await session.notify(
+            "fuzzyFileSearch/sessionCompleted",
+            {"sessionId": session_id},
+        )
+        return {}
+
+    async def handle_fuzzy_file_search_session_stop(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        session_id = str(params.get("sessionId") or "").strip()
+        if not session_id:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        self._fuzzy_sessions.pop(session_id, None)
+        return {}
+
+    async def handle_fs_copy(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        src = _resolve_fs_path(params.get("sourcePath"), self.default_workspace)
+        dst = _resolve_fs_path(params.get("destinationPath"), self.default_workspace)
+        src_resolved = src.resolve()
+        dst_resolved = dst.resolve()
+        if src_resolved == dst_resolved or (src.is_dir() and dst_resolved.is_relative_to(src_resolved)):
+            raise JsonRpcError(INVALID_PARAMS, "Cannot copy a path onto or inside itself")
+        if not src.exists():
+            raise _map_fs_os_error(FileNotFoundError(errno.ENOENT, "No such file or directory", str(src)))
+
+        def _copy() -> None:
+            if src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+
+        try:
+            await to_thread_cancel_safe(_copy)
+        except OSError as exc:
+            raise _map_fs_os_error(exc) from exc
+        return {}
+
+    async def handle_config_requirements_read(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        del params
+        from backend.config import get_config_requirements
+
+        payload = await to_thread_cancel_safe(lambda: get_config_requirements().to_payload())
+        return {"requirements": payload}
+
+    async def handle_thread_metadata_update(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        updated = copy.deepcopy(record)
+        git_info = params.get("gitInfo")
+        if git_info is not None:
+            if not isinstance(git_info, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "gitInfo must be an object")
+            git_field_map = (
+                ("branch", "git_branch", False),
+                ("sha", "git_sha", False),
+                ("originUrl", "git_origin_url", True),
+            )
+            if not any(wire_key in git_info for wire_key, _, _ in git_field_map):
+                raise JsonRpcError(INVALID_PARAMS, "gitInfo must include at least one field")
+            for wire_key, attr_name, sanitize_url in git_field_map:
+                if wire_key not in git_info:
+                    continue
+                raw_val = git_info.get(wire_key)
+                if raw_val is None:
+                    setattr(updated, attr_name, "")
+                    continue
+                if not isinstance(raw_val, str):
+                    raise JsonRpcError(INVALID_PARAMS, f"gitInfo.{wire_key} must be a string or null")
+                cleaned = raw_val.strip()
+                if not cleaned:
+                    raise JsonRpcError(INVALID_PARAMS, f"gitInfo.{wire_key} must be non-empty when provided")
+                if sanitize_url:
+                    cleaned = _sanitize_git_origin_url(cleaned)
+                setattr(updated, attr_name, cleaned)
+
+        if "daybreakEnabled" in params:
+            daybreak = params.get("daybreakEnabled")
+            if daybreak is not None and not isinstance(daybreak, bool):
+                raise JsonRpcError(INVALID_PARAMS, "daybreakEnabled must be a boolean or null")
+            if not isinstance(updated.context_snapshot, dict):
+                updated.context_snapshot = {}
+            if daybreak is None:
+                updated.context_snapshot.pop("daybreak_enabled", None)
+            else:
+                updated.context_snapshot["daybreak_enabled"] = daybreak
+
+        saved = await to_thread_cancel_safe(self.repository.save_conversation, updated)
+        return {
+            "thread": _serialize_thread(
+                saved,
+                include_turns=False,
+                active_turn_ids=self._active_turn_ids_for(tid),
+            )
+        }
+
+    async def handle_thread_settings_update(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+
+        try:
+            model_updates = resolve_model_override_params(params)
+            mode, approval_policy, sandbox_mode = resolve_thread_policy(params, existing_record=record)
+            instruction_overrides = resolve_thread_instruction_overrides(params, existing_record=record)
+        except ValueError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+        updated = copy.deepcopy(record)
+        if model_updates:
+            updated.model_selection = {**dict(updated.model_selection or {}), **model_updates}
+        if mode and str(mode).strip():
+            updated.permission_mode = str(mode).strip()
+        if not isinstance(updated.context_snapshot, dict):
+            updated.context_snapshot = {}
+
+        existing_policy = (
+            dict(updated.context_snapshot.get("app_server_policy") or {})
+            if isinstance(updated.context_snapshot.get("app_server_policy"), Mapping)
+            else {}
+        )
+        updated.context_snapshot["app_server_policy"] = {
+            **existing_policy,
+            "approval_policy": approval_policy,
+            "sandbox_mode": sandbox_mode,
+            **instruction_overrides,
+        }
+
+        existing_settings = (
+            copy.deepcopy(dict(updated.context_snapshot.get("app_server_settings") or {}))
+            if isinstance(updated.context_snapshot.get("app_server_settings"), Mapping)
+            else {}
+        )
+        if "disabledPluginIds" in params and params["disabledPluginIds"] is not None:
+            raw_disabled = params["disabledPluginIds"]
+            if not isinstance(raw_disabled, list) or not all(
+                isinstance(item, str) for item in raw_disabled
+            ):
+                raise JsonRpcError(INVALID_PARAMS, "disabledPluginIds must be an array of strings")
+            existing_settings["disabled_plugin_ids"] = [str(item) for item in raw_disabled]
+
+        if "approvalsReviewer" in params and params["approvalsReviewer"] is not None:
+            if not isinstance(params["approvalsReviewer"], str) or not params["approvalsReviewer"].strip():
+                raise JsonRpcError(INVALID_PARAMS, "approvalsReviewer must be a non-empty string")
+            existing_settings["approvals_reviewer"] = params["approvalsReviewer"].strip()
+
+        if "sandboxPolicy" in params and params["sandboxPolicy"] is not None:
+            if not isinstance(params["sandboxPolicy"], Mapping) or not params["sandboxPolicy"].get("type"):
+                raise JsonRpcError(INVALID_PARAMS, "sandboxPolicy must be an object with 'type'")
+            existing_settings["sandbox_policy"] = copy.deepcopy(dict(params["sandboxPolicy"]))
+        elif "sandbox" in params and params["sandbox"] is not None and params["sandbox"] != "":
+            existing_settings["sandbox_policy"] = _sandbox_mode_to_policy_wire(sandbox_mode)
+
+        if "serviceTier" in params:
+            raw_tier = params["serviceTier"]
+            if raw_tier is not None and not isinstance(raw_tier, str):
+                raise JsonRpcError(INVALID_PARAMS, "serviceTier must be a string or null")
+            existing_settings["service_tier"] = raw_tier.strip() if isinstance(raw_tier, str) and raw_tier.strip() else None
+
+        if "summary" in params and params["summary"] is not None:
+            if not isinstance(params["summary"], str):
+                raise JsonRpcError(INVALID_PARAMS, "summary must be a string")
+            existing_settings["summary"] = params["summary"].strip() or None
+
+        if "personality" in params and params["personality"] is not None:
+            if not isinstance(params["personality"], str):
+                raise JsonRpcError(INVALID_PARAMS, "personality must be a string")
+            existing_settings["personality"] = params["personality"].strip() or None
+
+        if "collaborationMode" in params and params["collaborationMode"] is not None:
+            raw_collab = params["collaborationMode"]
+            if not isinstance(raw_collab, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "collaborationMode must be an object")
+            raw_mode = str(raw_collab.get("mode") or "default").strip() or "default"
+            raw_collab_settings = raw_collab.get("settings")
+            if raw_collab_settings is not None and not isinstance(raw_collab_settings, Mapping):
+                raise JsonRpcError(INVALID_PARAMS, "collaborationMode.settings must be an object")
+            collab_settings_map = dict(raw_collab_settings or {})
+            existing_settings["collaboration_mode"] = {
+                "mode": raw_mode,
+                "settings": {
+                    "model": str(
+                        collab_settings_map.get("model")
+                        or (updated.model_selection or {}).get("model")
+                        or ""
+                    ),
+                    "reasoning_effort": (
+                        collab_settings_map.get("reasoning_effort")
+                        if "reasoning_effort" in collab_settings_map
+                        else (
+                            collab_settings_map.get("reasoningEffort")
+                            if "reasoningEffort" in collab_settings_map
+                            else (updated.model_selection or {}).get("reasoning_effort")
+                        )
+                    ),
+                    "developer_instructions": collab_settings_map.get("developer_instructions"),
+                },
+            }
+            if raw_mode.lower() == "plan":
+                updated.agent_mode = "plan"
+            elif raw_mode.lower() == "default":
+                updated.agent_mode = "build"
+        elif "collaboration_mode" in existing_settings and isinstance(existing_settings["collaboration_mode"], Mapping):
+            # Keep stored collaborationMode.settings aligned with updated model/effort.
+            stored_collab = copy.deepcopy(dict(existing_settings["collaboration_mode"]))
+            stored_cs = dict(stored_collab.get("settings") or {})
+            if "model" in model_updates:
+                stored_cs["model"] = model_updates["model"]
+            if "reasoning_effort" in model_updates:
+                stored_cs["reasoning_effort"] = model_updates["reasoning_effort"]
+            stored_collab["settings"] = stored_cs
+            existing_settings["collaboration_mode"] = stored_collab
+
+        updated.context_snapshot["app_server_settings"] = existing_settings
+
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+            candidate_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+            if not candidate_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+            updated.execution_cwd = str(candidate_cwd)
+
+        saved = await to_thread_cancel_safe(self.repository.save_conversation, updated)
+        effective_cwd = Path(saved.execution_cwd or saved.workspace_root or self.default_workspace)
+        cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd, resolve_credentials=False)
+        thread_settings = _build_thread_settings_snapshot(
+            saved,
+            config=cfg,
+            default_workspace=self.default_workspace,
+        )
+        await self._broadcast_notification(
+            "thread/settings/updated",
+            {"threadId": tid, "threadSettings": thread_settings},
+            trigger_session=session,
+        )
+        return {}
+
+    async def _resolve_marketplace_scope(
+        self,
+        params: Mapping[str, Any],
+    ) -> tuple[Path | None, Any]:
+        raw_cwd = params.get("cwd") if params.get("cwd") is not None else params.get("workspaceRoot")
+        target_cwd: Path | None = None
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+            target_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+            if not target_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
+        try:
+            policy = await to_thread_cancel_safe(_plugin_policy_from_stack, stack)
+        except PluginSettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return target_cwd, policy
+
+    async def handle_marketplace_add(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        _, policy = await self._resolve_marketplace_scope(params)
+        raw_source = params.get("source")
+        registry = MarketplaceRegistry()
+
+        try:
+            if isinstance(raw_source, str):
+                source_str = raw_source.strip()
+                if not source_str:
+                    raise JsonRpcError(INVALID_PARAMS, "source must be a non-empty string or object")
+                ref_raw = params.get("refName") if params.get("refName") is not None else params.get("ref")
+                ref_name = str(ref_raw).strip() if isinstance(ref_raw, str) and ref_raw.strip() else None
+                raw_sparse = params.get("sparsePaths")
+                if raw_sparse is not None and (
+                    not isinstance(raw_sparse, list)
+                    or not all(isinstance(entry, str) and entry.strip() for entry in raw_sparse)
+                ):
+                    raise JsonRpcError(INVALID_PARAMS, "sparsePaths must be an array of non-empty strings")
+                sparse_paths = tuple(entry.strip() for entry in raw_sparse) if raw_sparse else ()
+                record, already_added = await to_thread_cancel_safe(
+                    lambda: registry.add_source(
+                        source_str,
+                        ref_name=ref_name,
+                        sparse_paths=sparse_paths,
+                        policy=policy,
+                    )
+                )
+                return {"marketplace": record, "alreadyAdded": bool(already_added)}
+
+            if isinstance(raw_source, Mapping):
+                name = str(
+                    params.get("name")
+                    or params.get("marketplaceName")
+                    or params.get("marketplace")
+                    or ""
+                ).strip()
+                if not name:
+                    raise JsonRpcError(INVALID_PARAMS, "name is required when source is an object")
+                record = await to_thread_cancel_safe(
+                    lambda: registry.add(name, dict(raw_source), policy=policy)
+                )
+                return {"marketplace": record, "alreadyAdded": False}
+
+            raise JsonRpcError(INVALID_PARAMS, "source is required")
+        except JsonRpcError:
+            raise
+        except (ValueError, MaterializationError, PluginSettingsError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+    async def handle_marketplace_remove(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        target_cwd, policy = await self._resolve_marketplace_scope(params)
+        name = str(
+            params.get("name")
+            or params.get("marketplaceName")
+            or params.get("marketplace")
+            or ""
+        ).strip()
+        if not name:
+            raise JsonRpcError(INVALID_PARAMS, "name is required")
+
+        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
+        registry = MarketplaceRegistry(config_stack=stack, workspace_root=target_cwd, include_bundled=True)
+        try:
+            removed = await to_thread_cancel_safe(lambda: registry.remove(name, policy=policy))
+        except (ValueError, MaterializationError, PluginSettingsError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        if removed is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Marketplace not found: {name}")
+        markets = await to_thread_cancel_safe(lambda: registry.list(policy=policy))
+        return {"removed": removed, "marketplaces": markets}
+
+    async def _upgrade_installed_plugins_for_marketplaces(
+        self,
+        marketplace_names: list[str],
+        *,
+        target_cwd: Path,
+        config_stack: Any,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+        targets = {str(item or "").strip() for item in marketplace_names if str(item or "").strip()}
+        if not targets:
+            return [], []
+        snapshot = await to_thread_cancel_safe(get_plugin_settings)
+        installed = list(snapshot.get("plugins") or [])
+        manager = PluginManager(workspace_root=target_cwd, config_stack=config_stack)
+        upgraded_plugins: list[dict[str, Any]] = []
+        failed_plugins: list[dict[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in installed:
+            if not isinstance(entry, Mapping):
+                continue
+            mkt = str(entry.get("marketplace") or "").strip()
+            plugin_name = str(entry.get("name") or "").strip()
+            plugin_id = str(entry.get("id") or "").strip()
+            if not mkt or mkt not in targets or not plugin_name:
+                continue
+            dedup_key = (mkt, plugin_name)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            try:
+                result = await manager.install_marketplace_plugin(
+                    mkt,
+                    plugin_name,
+                    overwrite=True,
+                    refresh=False,
+                )
+                imported = result.get("imported") if isinstance(result, Mapping) else {}
+                imported_map = imported if isinstance(imported, Mapping) else {}
+                mkt_plugin = imported_map.get("marketplace_plugin") if isinstance(imported_map.get("marketplace_plugin"), Mapping) else {}
+                version = str(
+                    imported_map.get("version")
+                    or imported_map.get("installed_version")
+                    or mkt_plugin.get("version")
+                    or entry.get("version")
+                    or ""
+                )
+                upgraded_plugins.append({
+                    "id": str(imported_map.get("id") or plugin_id),
+                    "name": str(imported_map.get("name") or plugin_name),
+                    "marketplace": mkt,
+                    "version": version,
+                })
+            except (KeyError, ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
+                failed_plugins.append({
+                    "id": plugin_id,
+                    "name": plugin_name,
+                    "marketplace": mkt,
+                    "error": str(exc),
+                })
+        if upgraded_plugins and self._on_plugin_changed is not None:
+            await _maybe_await(self._on_plugin_changed())
+        return upgraded_plugins, failed_plugins
+
+    async def handle_marketplace_upgrade(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        target_cwd, policy = await self._resolve_marketplace_scope(params)
+        name = str(
+            params.get("name")
+            or params.get("marketplaceName")
+            or params.get("marketplace")
+            or ""
+        ).strip()
+        upgrade_installed = bool(
+            params.get("upgradeInstalled")
+            or params.get("upgrade_installed")
+            or params.get("upgradePlugins")
+            or False
+        )
+        stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=target_cwd)
+
+        if name:
+            registry = MarketplaceRegistry(config_stack=stack, workspace_root=target_cwd, include_bundled=True)
+            try:
+                refreshed = await to_thread_cancel_safe(lambda: registry.refresh(name, policy=policy))
+            except KeyError as exc:
+                raise JsonRpcError(INVALID_PARAMS, f"Marketplace not found: {name}") from exc
+            except (ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
+                raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+            response: dict[str, Any] = {"marketplace": refreshed, "upgraded": [refreshed]}
+            if upgrade_installed:
+                upgraded_plugins, failed_plugins = await self._upgrade_installed_plugins_for_marketplaces(
+                    [name],
+                    target_cwd=target_cwd,
+                    config_stack=stack,
+                )
+                response["upgradedPlugins"] = upgraded_plugins
+                response["failedPlugins"] = failed_plugins
+            return response
+
+        user_registry = MarketplaceRegistry(config_stack=stack, workspace_root=target_cwd, include_bundled=False)
+        try:
+            configured = await to_thread_cancel_safe(lambda: user_registry.list(policy=policy))
+        except (ValueError, MaterializationError, PluginSettingsError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+        upgraded: list[dict[str, Any]] = []
+        failed: list[dict[str, str]] = []
+        refreshed_names: list[str] = []
+        for entry in configured:
+            entry_name = str(entry.get("name") or "").strip()
+            if not entry_name:
+                continue
+            try:
+                refreshed = await to_thread_cancel_safe(lambda n=entry_name: user_registry.refresh(n, policy=policy))
+                upgraded.append(refreshed)
+                refreshed_names.append(entry_name)
+            except (KeyError, ValueError, MaterializationError, PluginSettingsError, OSError) as exc:
+                failed.append({"name": entry_name, "error": str(exc)})
+        response = {"upgraded": upgraded, "failed": failed}
+        if upgrade_installed:
+            upgraded_plugins, failed_plugins = await self._upgrade_installed_plugins_for_marketplaces(
+                refreshed_names,
+                target_cwd=target_cwd,
+                config_stack=stack,
+            )
+            response["upgradedPlugins"] = upgraded_plugins
+            response["failedPlugins"] = failed_plugins
+        return response
+
+    async def handle_thread_shell_command(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        if self._active_turn_ids_for(tid):
+            raise JsonRpcError(INVALID_REQUEST, "Cannot run shell command while a turn is active on this thread")
+
+        raw_cmd = params.get("command")
+        if isinstance(raw_cmd, str):
+            command = raw_cmd.strip()
+        elif isinstance(raw_cmd, list) and raw_cmd and all(isinstance(part, str) and part for part in raw_cmd):
+            command = shlex.join(raw_cmd)
+        else:
+            command = ""
+        if not command:
+            raise JsonRpcError(INVALID_PARAMS, "command must be a non-empty string or string array")
+
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+            run_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+            if not run_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+        else:
+            fallback_cwd = str(record.execution_cwd or record.workspace_root or self.default_workspace or Path.cwd())
+            run_cwd = Path(fallback_cwd).expanduser().resolve()
+            if not run_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {fallback_cwd}")
+
+        raw_timeout = params.get("timeoutMs")
+        if raw_timeout is None:
+            timeout_ms = 30_000
+        elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+            raise JsonRpcError(INVALID_PARAMS, "timeoutMs must be a positive integer")
+        else:
+            timeout_ms = max(1_000, min(300_000, raw_timeout))
+
+        turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+        user_item_id = f"user-{uuid.uuid4().hex[:12]}"
+        cmd_item_id = f"cmd-{uuid.uuid4().hex[:12]}"
+        started_ms = int(time.time() * 1000)
+
+        await session.notify("turn/started", {
+            "threadId": tid,
+            "turn": {"id": turn_id, "status": "inProgress", "items": []},
+        })
+        await session.notify("item/started", {
+            "threadId": tid,
+            "turnId": turn_id,
+            "item": build_v2_tool_item(
+                cmd_item_id,
+                "run_command",
+                {"command": command, "cwd": str(run_cwd)},
+                status="inProgress",
+            ),
+        })
+
+        max_output_bytes = 256 * 1024
+        timed_out = False
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(run_cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            raw_stdout, raw_stderr = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=timeout_ms / 1000.0,
+            )
+            exit_code = proc.returncode if proc.returncode is not None else 0
+        except asyncio.TimeoutError:
+            timed_out = True
+            exit_code = 124
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            try:
+                raw_stdout, raw_stderr = await proc.communicate()
+            except Exception:
+                raw_stdout, raw_stderr = b"", b""
+
+        completed_ms = int(time.time() * 1000)
+        duration_ms = max(0, completed_ms - started_ms)
+
+        def _decode_truncated(buf: bytes) -> str:
+            if not buf:
+                return ""
+            if len(buf) > max_output_bytes:
+                return buf[:max_output_bytes].decode("utf-8", errors="replace") + "\n...[output truncated]"
+            return buf.decode("utf-8", errors="replace")
+
+        stdout_text = _decode_truncated(raw_stdout)
+        stderr_text = _decode_truncated(raw_stderr)
+        output_parts = [part for part in (stdout_text, stderr_text) if part]
+        if timed_out:
+            output_parts.append(f"[timed out after {timeout_ms}ms]")
+        aggregated_output = "\n".join(output_parts)
+        if len(aggregated_output.encode("utf-8", errors="replace")) > max_output_bytes:
+            aggregated_output = _decode_truncated(aggregated_output.encode("utf-8", errors="replace"))
+
+        is_error = timed_out or exit_code != 0
+        completed_item = build_v2_tool_item(
+            cmd_item_id,
+            "run_command",
+            {"command": command, "cwd": str(run_cwd)},
+            status="failed" if is_error else "completed",
+            output=aggregated_output,
+            is_error=is_error,
+            exit_code=exit_code,
+        )
+
+        latest = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if latest is not None:
+            updated = copy.deepcopy(latest)
+            transcript = list(getattr(updated, "transcript", None) or [])
+            transcript.append({
+                "id": user_item_id,
+                "role": "user",
+                "content": f"!{command}",
+                "turn_id": turn_id,
+                "timestamp": started_ms,
+                "startedAtMs": started_ms,
+                "completedAtMs": started_ms,
+            })
+            transcript.append({
+                "id": f"msg-{uuid.uuid4().hex[:12]}",
+                "role": "assistant",
+                "content": "",
+                "turn_id": turn_id,
+                "timestamp": completed_ms,
+                "startedAtMs": started_ms,
+                "completedAtMs": completed_ms,
+                "tool_calls": [{
+                    "id": cmd_item_id,
+                    "name": "run_command",
+                    "args": {"command": command, "cwd": str(run_cwd)},
+                    "status": "failed" if is_error else "completed",
+                    "output": aggregated_output,
+                    "isError": is_error,
+                    "exitCode": exit_code,
+                    "startedAtMs": started_ms,
+                    "completedAtMs": completed_ms,
+                }],
+            })
+            updated.transcript = transcript
+            await to_thread_cancel_safe(self.repository.save_conversation, updated)
+
+        await session.notify("item/completed", {
+            "threadId": tid,
+            "turnId": turn_id,
+            "item": completed_item,
+        })
+        await session.notify("turn/completed", {
+            "threadId": tid,
+            "turn": {"id": turn_id, "status": "completed"},
+        })
+
+        return {
+            "threadId": tid,
+            "turnId": turn_id,
+            "itemId": cmd_item_id,
+            "command": command,
+            "cwd": str(run_cwd),
+            "exitCode": exit_code,
+            "timedOut": timed_out,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+            "aggregatedOutput": aggregated_output,
+            "durationMs": duration_ms,
+            "item": completed_item,
+        }
+
+    @staticmethod
+    def _set_pty_winsize(fd: int, rows: int, cols: int) -> None:
+        if fcntl is None or termios is None:
+            return
+        winsize = struct.pack("HHHH", rows, cols, 0, 0)
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
+
+    @staticmethod
+    def _terminate_exec_entry(entry: dict[str, Any]) -> None:
+        entry["terminated"] = True
+        proc = entry.get("process")
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _close_exec_entry_fds(entry: dict[str, Any]) -> None:
+        loop = entry.get("loop")
+        master_fd = entry.get("master_fd")
+        if isinstance(master_fd, int):
+            entry["master_fd"] = None
+            if loop is not None:
+                try:
+                    loop.remove_reader(master_fd)
+                except Exception:
+                    pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+        slave_fd = entry.get("slave_fd")
+        if isinstance(slave_fd, int):
+            entry["slave_fd"] = None
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _parse_tty_size(raw_size: Any) -> tuple[int, int]:
+        if not isinstance(raw_size, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "size must be an object with positive rows and cols")
+        rows = raw_size.get("rows")
+        cols = raw_size.get("cols")
+        if (
+            isinstance(rows, bool) or not isinstance(rows, int) or rows <= 0
+            or isinstance(cols, bool) or not isinstance(cols, int) or cols <= 0
+        ):
+            raise JsonRpcError(INVALID_PARAMS, "size.rows and size.cols must be positive integers")
+        return rows, cols
+
+    @staticmethod
+    def _merge_process_env(raw_env: Any) -> dict[str, str] | None:
+        if raw_env is None:
+            return None
+        if not isinstance(raw_env, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "env must be an object mapping strings to string or null")
+        exec_env = dict(os.environ)
+        for k, v in raw_env.items():
+            if not isinstance(k, str):
+                raise JsonRpcError(INVALID_PARAMS, "env keys must be strings")
+            if v is None:
+                exec_env.pop(k, None)
+            elif isinstance(v, str):
+                exec_env[k] = v
+            else:
+                raise JsonRpcError(INVALID_PARAMS, f"env[{k}] must be a string or null")
+        return exec_env
+
+    @staticmethod
+    def _validate_command_argv(raw_cmd: Any) -> list[str]:
+        if (
+            not isinstance(raw_cmd, list)
+            or not raw_cmd
+            or not all(isinstance(part, str) for part in raw_cmd)
+            or not raw_cmd[0]
+        ):
+            raise JsonRpcError(INVALID_PARAMS, "command must be a non-empty array of strings")
+        return list(raw_cmd)
+
+    async def _start_managed_process(
+        self,
+        entry: dict[str, Any],
+        *,
+        command: list[str],
+        run_cwd: Path,
+        exec_env: dict[str, str] | None,
+        tty: bool,
+        tty_size: tuple[int, int] | None,
+        stream_stdin: bool,
+    ) -> asyncio.Queue[bytes | None] | None:
+        loop = entry["loop"]
+        if tty:
+            assert pty is not None
+            master_fd, slave_fd = pty.openpty()
+            entry["master_fd"] = master_fd
+            entry["slave_fd"] = slave_fd
+            if tty_size is not None:
+                self._set_pty_winsize(master_fd, tty_size[0], tty_size[1])
+            os.set_blocking(master_fd, False)
+
+            pty_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+
+            def _on_pty_readable() -> None:
+                fd_now = entry.get("master_fd")
+                if not isinstance(fd_now, int):
+                    pty_queue.put_nowait(None)
+                    return
+                try:
+                    chunk = os.read(fd_now, 8192)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        return
+                    try:
+                        loop.remove_reader(fd_now)
+                    except Exception:
+                        pass
+                    pty_queue.put_nowait(None)
+                    return
+                if not chunk:
+                    try:
+                        loop.remove_reader(fd_now)
+                    except Exception:
+                        pass
+                    pty_queue.put_nowait(None)
+                    return
+                pty_queue.put_nowait(chunk)
+
+            loop.add_reader(master_fd, _on_pty_readable)
+            proc = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(run_cwd),
+                env=exec_env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                start_new_session=True,
+            )
+            entry["process"] = proc
+            os.close(slave_fd)
+            entry["slave_fd"] = None
+            return pty_queue
+
+        proc = await asyncio.create_subprocess_exec(
+            *command,
+            cwd=str(run_cwd),
+            env=exec_env,
+            stdin=asyncio.subprocess.PIPE if stream_stdin else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        entry["process"] = proc
+        return None
+
+    async def _collect_managed_process_output(
+        self,
+        entry: dict[str, Any],
+        session: JsonRpcSession,
+        *,
+        pty_queue: asyncio.Queue[bytes | None] | None,
+        stream_output: bool,
+        output_cap: int | None,
+        timeout_seconds: float | None,
+        delta_method: str,
+        id_field: str,
+        id_value: str,
+    ) -> dict[str, Any]:
+        proc = entry["process"]
+        assert proc is not None
+
+        if pty_queue is not None:
+            emitted_bytes = 0
+            cap_hit = False
+
+            async def _pump_pty() -> None:
+                nonlocal emitted_bytes, cap_hit
+                while True:
+                    if proc.returncode is not None:
+                        try:
+                            chunk = await asyncio.wait_for(pty_queue.get(), timeout=0.1)
+                        except asyncio.TimeoutError:
+                            break
+                    else:
+                        chunk = await pty_queue.get()
+                    if chunk is None:
+                        break
+                    if cap_hit:
+                        continue
+                    send_chunk = chunk
+                    reached = False
+                    if output_cap is not None and emitted_bytes + len(send_chunk) >= output_cap:
+                        remaining = max(0, output_cap - emitted_bytes)
+                        send_chunk = send_chunk[:remaining]
+                        reached = True
+                        cap_hit = True
+                    if send_chunk or reached:
+                        emitted_bytes += len(send_chunk)
+                        await session.notify(delta_method, {
+                            id_field: id_value,
+                            "stream": "stdout",
+                            "deltaBase64": base64.b64encode(send_chunk).decode("ascii"),
+                            "capReached": reached,
+                        })
+
+            pump_task = asyncio.create_task(_pump_pty())
+            try:
+                if timeout_seconds is not None:
+                    await asyncio.wait_for(proc.wait(), timeout=timeout_seconds)
+                else:
+                    await proc.wait()
+            except asyncio.TimeoutError:
+                self._terminate_exec_entry(entry)
+                await proc.wait()
+                exit_code = 124
+            else:
+                exit_code = proc.returncode if proc.returncode is not None else 0
+            await pump_task
+            return {
+                "exitCode": exit_code,
+                "stdout": "",
+                "stderr": "",
+                "stdoutCapReached": cap_hit,
+                "stderrCapReached": False,
+            }
+
+        buffered_stdout = bytearray()
+        buffered_stderr = bytearray()
+        caps = {"stdout": False, "stderr": False}
+
+        async def _read_pipe(reader: asyncio.StreamReader | None, stream_name: str, buf: bytearray) -> None:
+            if reader is None:
+                return
+            total = 0
+            cap_hit = False
+            while True:
+                chunk = await reader.read(8192)
+                if not chunk:
+                    break
+                if cap_hit:
+                    continue
+                send_chunk = chunk
+                reached = False
+                if output_cap is not None and total + len(send_chunk) >= output_cap:
+                    remaining = max(0, output_cap - total)
+                    send_chunk = send_chunk[:remaining]
+                    reached = True
+                    cap_hit = True
+                    caps[stream_name] = True
+                total += len(send_chunk)
+                if stream_output:
+                    if send_chunk or reached:
+                        await session.notify(delta_method, {
+                            id_field: id_value,
+                            "stream": stream_name,
+                            "deltaBase64": base64.b64encode(send_chunk).decode("ascii"),
+                            "capReached": reached,
+                        })
+                elif send_chunk:
+                    buf.extend(send_chunk)
+
+        readers_task = asyncio.gather(
+            _read_pipe(proc.stdout, "stdout", buffered_stdout),
+            _read_pipe(proc.stderr, "stderr", buffered_stderr),
+        )
+        timed_out = False
+        try:
+            if timeout_seconds is not None:
+                await asyncio.wait_for(asyncio.gather(readers_task, proc.wait()), timeout=timeout_seconds)
+            else:
+                await asyncio.gather(readers_task, proc.wait())
+        except asyncio.TimeoutError:
+            timed_out = True
+            self._terminate_exec_entry(entry)
+            await asyncio.gather(readers_task, proc.wait(), return_exceptions=True)
+
+        exit_code = 124 if timed_out else (proc.returncode if proc.returncode is not None else 0)
+        return {
+            "exitCode": exit_code,
+            "stdout": "" if stream_output else buffered_stdout.decode("utf-8", errors="replace"),
+            "stderr": "" if stream_output else buffered_stderr.decode("utf-8", errors="replace"),
+            "stdoutCapReached": caps["stdout"],
+            "stderrCapReached": caps["stderr"],
+        }
+
+    async def _write_process_stdin_entry(
+        self,
+        entry: dict[str, Any] | None,
+        *,
+        missing_msg: str,
+        params: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, missing_msg)
+        if not entry.get("stream_stdin"):
+            raise JsonRpcError(INVALID_PARAMS, "Stdin streaming is not enabled for this process")
+        if entry.get("stdin_closed"):
+            raise JsonRpcError(INVALID_PARAMS, "Stdin is already closed for this process")
+
+        raw_delta = params.get("deltaBase64")
+        data = b""
+        if raw_delta is not None:
+            if not isinstance(raw_delta, str):
+                raise JsonRpcError(INVALID_PARAMS, "deltaBase64 must be a base64 string")
+            try:
+                data = base64.b64decode(raw_delta, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise JsonRpcError(INVALID_PARAMS, "deltaBase64 is not valid base64") from exc
+
+        close_stdin = bool(params.get("closeStdin", False))
+        if entry.get("tty"):
+            master_fd = entry.get("master_fd")
+            if not isinstance(master_fd, int):
+                raise JsonRpcError(INVALID_PARAMS, "PTY handle unavailable for this process")
+            if data:
+                await to_thread_cancel_safe(os.write, master_fd, data)
+            if close_stdin:
+                entry["stdin_closed"] = True
+                await to_thread_cancel_safe(os.write, master_fd, b"\x04")
+            return {}
+
+        proc = entry.get("process")
+        if proc is None or proc.stdin is None:
+            raise JsonRpcError(INVALID_PARAMS, "Stdin handle unavailable for this process")
+        if data:
+            proc.stdin.write(data)
+            await proc.stdin.drain()
+        if close_stdin:
+            entry["stdin_closed"] = True
+            try:
+                if proc.stdin.can_write_eof():
+                    proc.stdin.write_eof()
+                proc.stdin.close()
+            except Exception:
+                pass
+        return {}
+
+    def _resize_process_pty_entry(
+        self,
+        entry: dict[str, Any] | None,
+        *,
+        missing_msg: str,
+        raw_size: Any,
+    ) -> dict[str, Any]:
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, missing_msg)
+        if not entry.get("tty"):
+            raise JsonRpcError(INVALID_PARAMS, "Process is not running in PTY mode")
+        rows, cols = self._parse_tty_size(raw_size)
+        master_fd = entry.get("master_fd")
+        if not isinstance(master_fd, int):
+            raise JsonRpcError(INVALID_PARAMS, "PTY handle unavailable for this process")
+        try:
+            self._set_pty_winsize(master_fd, rows, cols)
+        except OSError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {}
+
+    async def handle_command_exec(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        command = self._validate_command_argv(params.get("command"))
+
+        tty = params.get("tty", False)
+        if not isinstance(tty, bool):
+            raise JsonRpcError(INVALID_PARAMS, "tty must be a boolean")
+        raw_stream_stdin = params.get("streamStdin", False)
+        raw_stream_out = params.get("streamStdoutStderr", False)
+        if not isinstance(raw_stream_stdin, bool) or not isinstance(raw_stream_out, bool):
+            raise JsonRpcError(INVALID_PARAMS, "streamStdin and streamStdoutStderr must be booleans")
+        stream_stdin = bool(tty or raw_stream_stdin)
+        stream_output = bool(tty or raw_stream_out)
+
+        raw_pid = params.get("processId")
+        if raw_pid is not None:
+            if not isinstance(raw_pid, str) or not raw_pid.strip():
+                raise JsonRpcError(INVALID_PARAMS, "processId must be a non-empty string")
+            process_id = raw_pid.strip()
+        else:
+            if tty or stream_stdin or stream_output:
+                raise JsonRpcError(
+                    INVALID_PARAMS,
+                    "processId is required when tty, streamStdin, or streamStdoutStderr is enabled",
+                )
+            process_id = f"exec-{uuid.uuid4().hex[:12]}"
+
+        if process_id in self._exec_processes:
+            raise JsonRpcError(INVALID_PARAMS, f"processId already active: {process_id}")
+
+        raw_cap = params.get("outputBytesCap")
+        disable_cap = params.get("disableOutputCap", False)
+        if not isinstance(disable_cap, bool):
+            raise JsonRpcError(INVALID_PARAMS, "disableOutputCap must be a boolean")
+        if raw_cap is not None and disable_cap:
+            raise JsonRpcError(INVALID_PARAMS, "outputBytesCap cannot be combined with disableOutputCap")
+        if raw_cap is not None:
+            if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap <= 0:
+                raise JsonRpcError(INVALID_PARAMS, "outputBytesCap must be a positive integer")
+            output_cap: int | None = raw_cap
+        elif disable_cap:
+            output_cap = None
+        else:
+            output_cap = 256 * 1024
+
+        raw_timeout = params.get("timeoutMs")
+        disable_timeout = params.get("disableTimeout", False)
+        if not isinstance(disable_timeout, bool):
+            raise JsonRpcError(INVALID_PARAMS, "disableTimeout must be a boolean")
+        if raw_timeout is not None and disable_timeout:
+            raise JsonRpcError(INVALID_PARAMS, "timeoutMs cannot be combined with disableTimeout")
+        if raw_timeout is not None:
+            if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+                raise JsonRpcError(INVALID_PARAMS, "timeoutMs must be a positive integer")
+            timeout_seconds: float | None = raw_timeout / 1000.0
+        elif disable_timeout:
+            timeout_seconds = None
+        else:
+            timeout_seconds = 60.0
+
+        raw_size = params.get("size")
+        tty_size: tuple[int, int] | None = None
+        if raw_size is not None:
+            if not tty:
+                raise JsonRpcError(INVALID_PARAMS, "size is only valid when tty is true")
+            tty_size = self._parse_tty_size(raw_size)
+
+        if tty and (pty is None or fcntl is None or termios is None or os.name != "posix"):
+            raise JsonRpcError(INVALID_PARAMS, "PTY mode is not supported on this platform")
+
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+                raise JsonRpcError(INVALID_PARAMS, "cwd must be a non-empty string")
+            run_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+            if not run_cwd.is_dir():
+                raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+        else:
+            run_cwd = self.default_workspace
+
+        exec_env = self._merge_process_env(params.get("env"))
+        entry: dict[str, Any] = {
+            "process_id": process_id,
+            "tty": tty,
+            "stream_stdin": stream_stdin,
+            "stream_output": stream_output,
+            "stdin_closed": False,
+            "terminated": False,
+            "process": None,
+            "master_fd": None,
+            "slave_fd": None,
+            "loop": asyncio.get_running_loop(),
+        }
+        self._exec_processes[process_id] = entry
+
+        try:
+            pty_queue = await self._start_managed_process(
+                entry,
+                command=command,
+                run_cwd=run_cwd,
+                exec_env=exec_env,
+                tty=tty,
+                tty_size=tty_size,
+                stream_stdin=stream_stdin,
+            )
+            outcome = await self._collect_managed_process_output(
+                entry,
+                session,
+                pty_queue=pty_queue,
+                stream_output=stream_output,
+                output_cap=output_cap,
+                timeout_seconds=timeout_seconds,
+                delta_method="command/exec/outputDelta",
+                id_field="processId",
+                id_value=process_id,
+            )
+            return {
+                "exitCode": outcome["exitCode"],
+                "stdout": outcome["stdout"],
+                "stderr": outcome["stderr"],
+            }
+        except OSError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        finally:
+            self._close_exec_entry_fds(entry)
+            self._exec_processes.pop(process_id, None)
+
+    async def handle_command_exec_write(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        pid = str(params.get("processId") or "").strip()
+        if not pid:
+            raise JsonRpcError(INVALID_PARAMS, "processId is required")
+        return await self._write_process_stdin_entry(
+            self._exec_processes.get(pid),
+            missing_msg=f"Active command/exec process not found: {pid}",
+            params=params,
+        )
+
+    async def handle_command_exec_resize(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        pid = str(params.get("processId") or "").strip()
+        if not pid:
+            raise JsonRpcError(INVALID_PARAMS, "processId is required")
+        return self._resize_process_pty_entry(
+            self._exec_processes.get(pid),
+            missing_msg=f"Active command/exec process not found: {pid}",
+            raw_size=params.get("size"),
+        )
+
+    async def handle_command_exec_terminate(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        pid = str(params.get("processId") or "").strip()
+        if not pid:
+            raise JsonRpcError(INVALID_PARAMS, "processId is required")
+        entry = self._exec_processes.get(pid)
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Active command/exec process not found: {pid}")
+        self._terminate_exec_entry(entry)
+        return {}
+
+    async def handle_process_spawn(
+        self,
+        params: dict[str, Any],
+        session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        command = self._validate_command_argv(params.get("command"))
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        if handle in self._spawned_processes:
+            raise JsonRpcError(INVALID_PARAMS, f"processHandle already active: {handle}")
+
+        raw_cwd = params.get("cwd")
+        if not isinstance(raw_cwd, str) or not raw_cwd.strip():
+            raise JsonRpcError(INVALID_PARAMS, "cwd is required")
+        run_cwd = Path(raw_cwd.strip()).expanduser().resolve()
+        if not run_cwd.is_dir():
+            raise JsonRpcError(INVALID_PARAMS, f"cwd directory does not exist: {raw_cwd}")
+
+        tty = params.get("tty", False)
+        if not isinstance(tty, bool):
+            raise JsonRpcError(INVALID_PARAMS, "tty must be a boolean")
+        raw_stream_stdin = params.get("streamStdin", False)
+        raw_stream_out = params.get("streamStdoutStderr", False)
+        if not isinstance(raw_stream_stdin, bool) or not isinstance(raw_stream_out, bool):
+            raise JsonRpcError(INVALID_PARAMS, "streamStdin and streamStdoutStderr must be booleans")
+        stream_stdin = bool(tty or raw_stream_stdin)
+        stream_output = bool(tty or raw_stream_out)
+
+        if "outputBytesCap" not in params:
+            output_cap: int | None = 256 * 1024
+        else:
+            raw_cap = params.get("outputBytesCap")
+            if raw_cap is None:
+                output_cap = None
+            elif isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap <= 0:
+                raise JsonRpcError(INVALID_PARAMS, "outputBytesCap must be a positive integer or null")
+            else:
+                output_cap = raw_cap
+
+        if "timeoutMs" not in params:
+            timeout_seconds: float | None = 60.0
+        else:
+            raw_timeout = params.get("timeoutMs")
+            if raw_timeout is None:
+                timeout_seconds = None
+            elif isinstance(raw_timeout, bool) or not isinstance(raw_timeout, int) or raw_timeout <= 0:
+                raise JsonRpcError(INVALID_PARAMS, "timeoutMs must be a positive integer or null")
+            else:
+                timeout_seconds = raw_timeout / 1000.0
+
+        raw_size = params.get("size")
+        tty_size: tuple[int, int] | None = None
+        if raw_size is not None:
+            if not tty:
+                raise JsonRpcError(INVALID_PARAMS, "size is only valid when tty is true")
+            tty_size = self._parse_tty_size(raw_size)
+
+        if tty and (pty is None or fcntl is None or termios is None or os.name != "posix"):
+            raise JsonRpcError(INVALID_PARAMS, "PTY mode is not supported on this platform")
+
+        exec_env = self._merge_process_env(params.get("env"))
+        entry: dict[str, Any] = {
+            "process_handle": handle,
+            "tty": tty,
+            "stream_stdin": stream_stdin,
+            "stream_output": stream_output,
+            "stdin_closed": False,
+            "terminated": False,
+            "process": None,
+            "master_fd": None,
+            "slave_fd": None,
+            "loop": asyncio.get_running_loop(),
+        }
+        self._spawned_processes[handle] = entry
+
+        try:
+            pty_queue = await self._start_managed_process(
+                entry,
+                command=command,
+                run_cwd=run_cwd,
+                exec_env=exec_env,
+                tty=tty,
+                tty_size=tty_size,
+                stream_stdin=stream_stdin,
+            )
+        except OSError as exc:
+            self._close_exec_entry_fds(entry)
+            self._spawned_processes.pop(handle, None)
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+        async def _monitor_spawned() -> None:
+            try:
+                outcome = await self._collect_managed_process_output(
+                    entry,
+                    session,
+                    pty_queue=pty_queue,
+                    stream_output=stream_output,
+                    output_cap=output_cap,
+                    timeout_seconds=timeout_seconds,
+                    delta_method="process/outputDelta",
+                    id_field="processHandle",
+                    id_value=handle,
+                )
+            except asyncio.CancelledError:
+                self._terminate_exec_entry(entry)
+                self._close_exec_entry_fds(entry)
+                if self._spawned_processes.get(handle) is entry:
+                    self._spawned_processes.pop(handle, None)
+                raise
+            finally:
+                self._close_exec_entry_fds(entry)
+                if self._spawned_processes.get(handle) is entry:
+                    self._spawned_processes.pop(handle, None)
+            try:
+                await session.notify("process/exited", {
+                    "processHandle": handle,
+                    "exitCode": outcome["exitCode"],
+                    "outputDrainTimedOut": False,
+                    "stdout": outcome["stdout"],
+                    "stdoutCapReached": outcome["stdoutCapReached"],
+                    "stderr": outcome["stderr"],
+                    "stderrCapReached": outcome["stderrCapReached"],
+                })
+            except Exception:
+                logger.debug("Ignoring error notifying process/exited for %s", handle, exc_info=True)
+
+        task = asyncio.create_task(_monitor_spawned())
+        self._spawned_tasks.add(task)
+        task.add_done_callback(self._spawned_tasks.discard)
+        return {}
+
+    async def handle_process_write_stdin(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        return await self._write_process_stdin_entry(
+            self._spawned_processes.get(handle),
+            missing_msg=f"Active process not found: {handle}",
+            params=params,
+        )
+
+    async def handle_process_resize_pty(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        return self._resize_process_pty_entry(
+            self._spawned_processes.get(handle),
+            missing_msg=f"Active process not found: {handle}",
+            raw_size=params.get("size"),
+        )
+
+    async def handle_process_kill(
+        self,
+        params: dict[str, Any],
+        _session: JsonRpcSession,
+    ) -> dict[str, Any]:
+        handle = str(params.get("processHandle") or "").strip()
+        if not handle:
+            raise JsonRpcError(INVALID_PARAMS, "processHandle is required")
+        entry = self._spawned_processes.get(handle)
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Active process not found: {handle}")
+        self._terminate_exec_entry(entry)
+        return {}
+
+    async def _require_existing_thread(self, params: Mapping[str, Any]) -> str:
+        tid = str(params.get("threadId") or "").strip()
+        if not tid:
+            raise JsonRpcError(INVALID_PARAMS, "threadId is required")
+        record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+        if record is None:
+            raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        return tid
+
+    async def handle_mcp_oauth_login(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.mcp_service import MCPServiceError, login_mcp_server
+
+        if self.mcp_manager is None:
+            raise JsonRpcError(METHOD_NOT_FOUND, "MCP manager is not configured")
+        server = str(params.get("server") or params.get("name") or "").strip()
+        if not server:
+            raise JsonRpcError(INVALID_PARAMS, "server is required")
+        try:
+            login = await login_mcp_server(self.mcp_manager, server)
+        except (MCPServiceError, KeyError, ValueError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        return {
+            "server": server,
+            "authorizationUrl": str(getattr(login, "authorization_url", "") or ""),
+            "loginId": str(getattr(login, "login_id", "") or ""),
+        }
+
+    async def handle_mcp_oauth_logout(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.mcp_service import MCPServiceError, logout_mcp_server
+
+        if self.mcp_manager is None:
+            raise JsonRpcError(METHOD_NOT_FOUND, "MCP manager is not configured")
+        server = str(params.get("server") or params.get("name") or "").strip()
+        if not server:
+            raise JsonRpcError(INVALID_PARAMS, "server is required")
+        try:
+            servers = await logout_mcp_server(self.mcp_manager, server)
+        except (MCPServiceError, KeyError, ValueError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        if self._on_mcp_reload is not None:
+            await _maybe_await(self._on_mcp_reload())
+        return {
+            "server": server,
+            "loggedOut": True,
+            "servers": copy.deepcopy(servers),
+        }
+
+    async def handle_review_options(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.code_review_service import code_review_options_on_executor
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        try:
+            return await code_review_options_on_executor(str(cwd), None)
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+    async def handle_review_start(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.code_review_service import prepare_code_review_on_executor
+
+        raw_mode = str(params.get("mode") or "").strip()
+        mode = "base-branch" if raw_mode == "base_branch" else raw_mode
+        if not mode:
+            raise JsonRpcError(INVALID_PARAMS, "mode is required")
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        base_branch = str(params.get("baseBranch") or params.get("base_branch") or "")
+        merge_base_sha = str(params.get("mergeBaseSha") or params.get("merge_base_sha") or "")
+        request_message = str(params.get("requestMessage") or params.get("request_message") or "")
+        try:
+            return await prepare_code_review_on_executor(
+                str(cwd),
+                None,
+                mode,
+                base_branch=base_branch,
+                merge_base_sha=merge_base_sha,
+                request_message=request_message,
+            )
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+
+    async def handle_thread_queue_list(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from .extended_handlers import _paginate_slice, _parse_offset_cursor, _parse_page_limit as _parse_ext_limit
+
+        tid = await self._require_existing_thread(params)
+        start = _parse_offset_cursor(params.get("cursor"))
+        limit = _parse_ext_limit(params.get("limit"), default=50, maximum=200)
+        all_items = copy.deepcopy(self._queued_messages.get(tid, []))
+        page, next_cursor = _paginate_slice(all_items, start=start, limit=limit)
+        return {
+            "threadId": tid,
+            "data": page,
+            "nextCursor": next_cursor,
+            "items": copy.deepcopy(page),
+        }
+
+    async def handle_thread_queue_enqueue(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        raw_text = params.get("text")
+        raw_input = params.get("input")
+        if isinstance(raw_input, list) and len(raw_input) > 0:
+            content_parts = copy.deepcopy(raw_input)
+            text_value = raw_text.strip() if isinstance(raw_text, str) else ""
+        elif isinstance(raw_text, str) and raw_text.strip():
+            text_value = raw_text.strip()
+            content_parts = [{"type": "text", "text": text_value}]
+        else:
+            raise JsonRpcError(INVALID_PARAMS, "text or non-empty input is required")
+
+        delivery_mode = str(params.get("deliveryMode") or "triggerTurn").strip()
+        if delivery_mode not in {"triggerTurn", "queueOnly"}:
+            raise JsonRpcError(INVALID_PARAMS, "deliveryMode must be triggerTurn or queueOnly")
+
+        client_msg_id = str(params.get("clientUserMessageId") or "").strip() or f"msg_{uuid.uuid4().hex[:12]}"
+        metadata = params.get("responsesapiClientMetadata")
+        if metadata is not None and not isinstance(metadata, Mapping):
+            raise JsonRpcError(INVALID_PARAMS, "responsesapiClientMetadata must be an object")
+        non_empty_meta = (
+            {str(k): str(v) for k, v in metadata.items()}
+            if isinstance(metadata, Mapping) and len(metadata) > 0
+            else None
+        )
+        entry = {
+            "id": f"q_{uuid.uuid4().hex[:12]}",
+            "threadId": tid,
+            "clientUserMessageId": client_msg_id,
+            "text": text_value,
+            "input": content_parts,
+            "responsesapiClientMetadata": non_empty_meta,
+            "deliveryMode": delivery_mode,
+            "createdAtMs": int(time.time() * 1000),
+        }
+        queue = self._queued_messages.setdefault(tid, [])
+        queue.append(entry)
+        self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
+        return {"threadId": tid, "item": copy.deepcopy(entry), "items": copy.deepcopy(queue)}
+
+    async def handle_thread_queue_cancel(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        item_id = str(params.get("itemId") or params.get("messageId") or "").strip()
+        if not item_id:
+            raise JsonRpcError(INVALID_PARAMS, "itemId is required")
+        queue = self._queued_messages.get(tid, [])
+        kept = [item for item in queue if item.get("id") != item_id]
+        cancelled = len(kept) != len(queue)
+        if cancelled:
+            if kept:
+                self._queued_messages[tid] = kept
+            else:
+                self._queued_messages.pop(tid, None)
+            self._save_persisted_queues()
+            await self._notify_queue_changed(session, tid)
+        return {"threadId": tid, "cancelled": cancelled, "items": copy.deepcopy(self._queued_messages.get(tid, []))}
+
+    async def handle_thread_queue_clear(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        cleared = len(self._queued_messages.pop(tid, []))
+        if cleared:
+            self._save_persisted_queues()
+        await self._notify_queue_changed(session, tid)
+        return {"threadId": tid, "cleared": cleared}
+
+    async def handle_thread_elicitation_increment(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        count = self._elicitation_counts.get(tid, 0) + 1
+        self._elicitation_counts[tid] = count
+        return {"threadId": tid, "count": count, "paused": count > 0}
+
+    async def handle_thread_elicitation_decrement(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        current = self._elicitation_counts.get(tid, 0)
+        if current <= 0:
+            raise JsonRpcError(INVALID_PARAMS, "Elicitation count cannot be negative")
+        count = current - 1
+        if count == 0:
+            self._elicitation_counts.pop(tid, None)
+        else:
+            self._elicitation_counts[tid] = count
+        return {"threadId": tid, "count": count, "paused": count > 0}
+
+    async def handle_thread_elicitation_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        count = self._elicitation_counts.get(tid, 0)
+        return {"threadId": tid, "count": count, "paused": count > 0}
+
+    async def handle_skills_config_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services import skills_api_service
+        from backend.skills.manager import SkillManager
+
+        raw_path = params.get("path")
+        raw_name = params.get("name")
+        has_path = "path" in params and raw_path is not None
+        has_name = "name" in params and raw_name is not None
+        if has_path == has_name:
+            raise JsonRpcError(INVALID_PARAMS, "Specify exactly one of path or name")
+
+        enabled = params.get("enabled")
+        if not isinstance(enabled, bool):
+            raise JsonRpcError(INVALID_PARAMS, "enabled must be a boolean")
+
+        settings_file = skills_api_service.SETTINGS_FILE
+        settings_root = settings_file.parent
+
+        if has_path:
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                raise JsonRpcError(INVALID_PARAMS, "path must be a non-empty string")
+            requested = Path(raw_path).expanduser().resolve()
+
+            def apply_path(settings: dict[str, Any]) -> None:
+                skills_cfg = settings.setdefault("skills", {})
+                rules = []
+                for entry in skills_cfg.get("config", []):
+                    entry_path = entry.get("path") if isinstance(entry, dict) else None
+                    if entry_path is None:
+                        rules.append(entry)
+                        continue
+                    if (settings_root / Path(str(entry_path)).expanduser()).resolve() != requested:
+                        rules.append(entry)
+                rules.append({"path": str(requested), "enabled": enabled})
+                skills_cfg["config"] = rules
+
+            await to_thread_cancel_safe(
+                lambda: skills_api_service._update_settings_json(apply_path, settings_file=settings_file)
+            )
+            selector_key, selector_value = "path", str(requested)
+        else:
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise JsonRpcError(INVALID_PARAMS, "name must be a non-empty string")
+            skill_name = raw_name.strip()
+
+            def apply_name(settings: dict[str, Any]) -> None:
+                skills_cfg = settings.setdefault("skills", {})
+                rules = []
+                for entry in skills_cfg.get("config", []):
+                    entry_name = entry.get("name") if isinstance(entry, dict) else None
+                    if isinstance(entry_name, str) and entry_name.strip() == skill_name:
+                        continue
+                    rules.append(entry)
+                rules.append({"name": skill_name, "enabled": enabled})
+                skills_cfg["config"] = rules
+
+            await to_thread_cancel_safe(
+                lambda: skills_api_service._update_settings_json(apply_name, settings_file=settings_file)
+            )
+            selector_key, selector_value = "name", skill_name
+
+        self._invalidate_skills_cache()
+        effective_enabled = enabled
+        raw_cwd = params.get("cwd")
+        cwd_path = Path(raw_cwd).expanduser() if isinstance(raw_cwd, str) and raw_cwd.strip() else self.default_workspace
+        if cwd_path.exists():
+            try:
+                stack = await to_thread_cancel_safe(load_config_layer_stack, cwd=cwd_path)
+                loader = SkillLoader(cwd_path)
+                loader._config_stack = stack
+                if self.runtime_skill_roots is not None:
+                    mgr = SkillManager(loader, runtime_roots=self.runtime_skill_roots)
+                else:
+                    if self._extra_skill_roots:
+                        loader.set_extra_roots(tuple(Path(p) for p in self._extra_skill_roots))
+                    mgr = SkillManager(loader)
+                await to_thread_cancel_safe(mgr.discover)
+                for meta, skill_enabled in loader.list_settings_metas():
+                    if has_path and Path(str(meta.source_path)).expanduser().resolve() == requested:
+                        effective_enabled = bool(skill_enabled)
+                        break
+                    if has_name and meta.name == skill_name:
+                        effective_enabled = bool(skill_enabled)
+                        break
+            except Exception:
+                effective_enabled = enabled
+
+        return {
+            selector_key: selector_value,
+            "enabled": enabled,
+            "effectiveEnabled": effective_enabled,
+        }
+
+    async def _is_git_repo(self, cwd: Path) -> bool:
+        from backend.diff.git_integration import is_not_git_repository
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "rev-parse", "--is-inside-work-tree")
+        if res.returncode == 0 and res.stdout.strip() == "true":
+            return True
+        if is_not_git_repository(res.returncode, res.stderr):
+            return False
+        raise JsonRpcError(INVALID_PARAMS, res.stderr.strip() or "Unable to inspect Git repository")
+
+    async def handle_git_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        if not await self._is_git_repo(cwd):
+            return {"cwd": str(cwd), "isGitRepo": False, "branch": "", "clean": True, "files": []}
+
+        branch_res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "symbolic-ref", "--quiet", "--short", "HEAD")
+        branch = branch_res.stdout.strip() if branch_res.returncode == 0 else "HEAD"
+        status_res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "status", "--porcelain=v1", "-z")
+        if status_res.returncode != 0:
+            raise JsonRpcError(INVALID_PARAMS, status_res.stderr.strip() or "git status failed")
+
+        files: list[dict[str, str]] = []
+        tokens = status_res.stdout.split("\0")
+        idx = 0
+        while idx < len(tokens):
+            token = tokens[idx]
+            idx += 1
+            if not token or len(token) < 4:
+                continue
+            code = token[:2]
+            rel_path = token[3:]
+            files.append({"status": code, "path": rel_path})
+            if code[0] in {"R", "C"} and idx < len(tokens):
+                idx += 1
+
+        return {"cwd": str(cwd), "isGitRepo": True, "branch": branch, "clean": len(files) == 0, "files": files}
+
+    async def handle_git_branches(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        if not await self._is_git_repo(cwd):
+            return {"cwd": str(cwd), "isGitRepo": False, "current": "", "branches": []}
+
+        res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, "branch", "--format=%(refname:short)|%(HEAD)")
+        if res.returncode != 0:
+            raise JsonRpcError(INVALID_PARAMS, res.stderr.strip() or "git branch failed")
+
+        current = ""
+        branches: list[str] = []
+        for line in res.stdout.splitlines():
+            if not line.strip():
+                continue
+            name, _, marker = line.partition("|")
+            branches.append(name)
+            if marker.strip() == "*":
+                current = name
+        return {"cwd": str(cwd), "isGitRepo": True, "current": current, "branches": branches}
+
+    async def handle_git_diff(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.services.workspace_api_service import run_ui_git_metadata
+
+        cwd = _resolve_fs_path(params.get("cwd") or ".", self.default_workspace)
+        staged = params.get("staged", False)
+        if not isinstance(staged, bool):
+            raise JsonRpcError(INVALID_PARAMS, "staged must be a boolean")
+        raw_path = params.get("path")
+        filter_path = raw_path.strip() if isinstance(raw_path, str) and raw_path.strip() else ""
+        if not await self._is_git_repo(cwd):
+            return {"cwd": str(cwd), "isGitRepo": False, "staged": staged, "diff": ""}
+
+        args = ["diff", "--no-color"]
+        if staged:
+            args.append("--cached")
+        if filter_path:
+            args.extend(["--", filter_path])
+        res = await to_thread_cancel_safe(run_ui_git_metadata, cwd, *args)
+        if res.returncode != 0:
+            raise JsonRpcError(INVALID_PARAMS, res.stderr.strip() or "git diff failed")
+        return {"cwd": str(cwd), "isGitRepo": True, "staged": staged, "diff": res.stdout}
+
+    async def handle_thread_realtime_list_voices(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        from backend.realtime.protocol import voices
+
+        return voices()
+
+    async def handle_thread_realtime_start(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        voice = str(params.get("voice") or "alloy").strip()
+        if not voice:
+            raise JsonRpcError(INVALID_PARAMS, "voice must be a non-empty string")
+        version = str(params.get("version") or "v2").strip()
+        if version not in {"v1", "v2", "v3"}:
+            raise JsonRpcError(INVALID_PARAMS, "version must be v1, v2, or v3")
+        raw_instructions = params.get("instructions")
+        instructions = raw_instructions.strip() if isinstance(raw_instructions, str) else ""
+        entry = {
+            "sessionId": f"rt_{uuid.uuid4().hex[:12]}",
+            "threadId": tid,
+            "voice": voice,
+            "version": version,
+            "instructions": instructions,
+            "active": True,
+            "startedAtMs": int(time.time() * 1000),
+            "items": [],
+        }
+        self._realtime_sessions[tid] = entry
+        snapshot = copy.deepcopy(entry)
+        await session.notify("thread/realtime/started", {"threadId": tid, "session": snapshot})
+        return {"threadId": tid, "session": copy.deepcopy(snapshot)}
+
+    async def handle_thread_realtime_append_text(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        entry = self._realtime_sessions.get(tid)
+        if entry is None:
+            raise JsonRpcError(INVALID_PARAMS, f"No active realtime session for thread: {tid}")
+        text = params.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise JsonRpcError(INVALID_PARAMS, "text must be a non-empty string")
+        role = str(params.get("role") or "user").strip()
+        if role not in {"user", "assistant", "developer"}:
+            raise JsonRpcError(INVALID_PARAMS, "role must be user, assistant, or developer")
+        item = {
+            "id": f"rti_{uuid.uuid4().hex[:12]}",
+            "role": role,
+            "text": text,
+            "createdAtMs": int(time.time() * 1000),
+        }
+        entry["items"].append(item)
+        item_copy = copy.deepcopy(item)
+        await session.notify("thread/realtime/itemAdded", {"threadId": tid, "item": item_copy})
+        return {"threadId": tid, "item": copy.deepcopy(item_copy)}
+
+    async def handle_thread_realtime_stop(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        entry = self._realtime_sessions.pop(tid, None)
+        if entry is not None:
+            await session.notify("thread/realtime/stopped", {"threadId": tid, "sessionId": entry["sessionId"]})
+        return {"threadId": tid, "stopped": entry is not None}
+
+    async def handle_thread_realtime_status(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        tid = await self._require_existing_thread(params)
+        entry = self._realtime_sessions.get(tid)
+        return {"threadId": tid, "active": entry is not None, "session": copy.deepcopy(entry)}
+
+    def _find_live_session_entry(self, params: Mapping[str, Any]) -> tuple[str, dict[str, Any], str]:
+        sid = str(params.get("sessionId") or "").strip()
+        if not sid:
+            raise JsonRpcError(INVALID_PARAMS, "sessionId is required")
+        entry = self._spawned_processes.get(sid)
+        if entry is not None:
+            return sid, entry, "spawned"
+        entry = self._exec_processes.get(sid)
+        if entry is not None:
+            return sid, entry, "exec"
+        raise JsonRpcError(INVALID_PARAMS, f"Active live session not found: {sid}")
+
+    @staticmethod
+    def _serialize_live_session(sid: str, entry: Mapping[str, Any], kind: str) -> dict[str, Any]:
+        proc = entry.get("process")
+        pid = getattr(proc, "pid", None) if proc is not None else None
+        running = bool(proc is not None and getattr(proc, "returncode", None) is None and not entry.get("terminated"))
+        return {
+            "sessionId": sid,
+            "kind": kind,
+            "pid": pid,
+            "cwd": str(entry.get("cwd") or ""),
+            "running": running,
+            "tty": bool(entry.get("tty")),
+            "startedAtMs": entry.get("startedAtMs"),
+        }
+
+    async def handle_interactive_live_sessions_list(self, _params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sessions: list[dict[str, Any]] = []
+        for sid, entry in self._spawned_processes.items():
+            sessions.append(self._serialize_live_session(sid, entry, "spawned"))
+        for sid, entry in self._exec_processes.items():
+            sessions.append(self._serialize_live_session(sid, entry, "exec"))
+        return {"sessions": sessions}
+
+    async def handle_interactive_live_sessions_create(self, params: dict[str, Any], session: JsonRpcSession) -> dict[str, Any]:
+        sid = str(params.get("sessionId") or "").strip() or f"live_{uuid.uuid4().hex[:12]}"
+        raw_command = params.get("command")
+        if isinstance(raw_command, str):
+            command: Any = shlex.split(raw_command)
+        else:
+            command = raw_command
+
+        raw_cwd = params.get("cwd")
+        cwd_str = str(raw_cwd).strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else str(self.default_workspace)
+        tty = params.get("tty", True)
+        if not isinstance(tty, bool):
+            raise JsonRpcError(INVALID_PARAMS, "tty must be a boolean")
+
+        spawn_params: dict[str, Any] = {
+            "processHandle": sid,
+            "command": command,
+            "cwd": cwd_str,
+            "tty": tty,
+            "streamStdin": bool(params.get("streamStdin", True)),
+            "streamStdoutStderr": bool(params.get("streamStdoutStderr", True)),
+        }
+        if "size" in params and params["size"] is not None:
+            spawn_params["size"] = params["size"]
+        if "env" in params and params["env"] is not None:
+            spawn_params["env"] = params["env"]
+        if "timeoutMs" in params:
+            spawn_params["timeoutMs"] = params["timeoutMs"]
+        if "outputBytesCap" in params:
+            spawn_params["outputBytesCap"] = params["outputBytesCap"]
+
+        await self.handle_process_spawn(spawn_params, session)
+        entry = self._spawned_processes.get(sid)
+        started_at_ms = int(time.time() * 1000)
+        if entry is not None:
+            entry["cwd"] = str(Path(cwd_str).expanduser().resolve())
+            entry["startedAtMs"] = started_at_ms
+        proc = entry.get("process") if entry is not None else None
+        return {
+            "sessionId": sid,
+            "pid": getattr(proc, "pid", None) if proc is not None else None,
+            "running": True,
+        }
+
+    async def handle_interactive_live_sessions_write(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sid, entry, _ = self._find_live_session_entry(params)
+        delta_b64 = params.get("deltaBase64")
+        if delta_b64 is None and params.get("dataBase64") is not None:
+            delta_b64 = params.get("dataBase64")
+        if delta_b64 is None and "text" in params:
+            raw_text = params.get("text")
+            if not isinstance(raw_text, str):
+                raise JsonRpcError(INVALID_PARAMS, "text must be a string")
+            delta_b64 = base64.b64encode(raw_text.encode("utf-8")).decode("ascii")
+        forwarded = {
+            "deltaBase64": delta_b64,
+            "closeStdin": bool(params.get("closeStdin", False)),
+        }
+        return await self._write_process_stdin_entry(
+            entry,
+            missing_msg=f"Active live session not found: {sid}",
+            params=forwarded,
+        )
+
+    async def handle_interactive_live_sessions_resize(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sid, entry, _ = self._find_live_session_entry(params)
+        return self._resize_process_pty_entry(
+            entry,
+            missing_msg=f"Active live session not found: {sid}",
+            raw_size=params.get("size"),
+        )
+
+    async def handle_interactive_live_sessions_terminate(self, params: dict[str, Any], _session: JsonRpcSession) -> dict[str, Any]:
+        sid, entry, kind = self._find_live_session_entry(params)
+        self._terminate_exec_entry(entry)
+        if kind == "spawned":
+            if self._spawned_processes.get(sid) is entry:
+                self._spawned_processes.pop(sid, None)
+        else:
+            if self._exec_processes.get(sid) is entry:
+                self._exec_processes.pop(sid, None)
+        return {"sessionId": sid, "terminated": True}

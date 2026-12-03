@@ -12,6 +12,12 @@ from backend.workspace.executor_git import executor_git_environment, executor_gi
 from backend.workspace.executor_service import executor_registration_id
 from backend.sandbox.policy import SandboxEnforcement
 from backend.services.git_settings_service import get_git_preferences
+from backend.workspace.delivery import (
+    parse_stash_list_output,
+    validate_git_commit_ref,
+    validate_git_tag_name,
+    validate_stash_ref,
+)
 
 
 async def _git(service, *args, allow_failure=False):
@@ -26,12 +32,14 @@ async def executor_delivery_status(service, *, include_github=True, programs=Non
     if code:
         return {"is_git_repo": False, "error": error, "registration_id": executor_registration_id(service.context),
             "preferences": get_git_preferences().model_dump(), **service.identity()}
-    branch, remotes, upstream, log = await asyncio.gather(_git(service, "branch", "--show-current"),
+    branch, remotes, upstream, log, stashes = await asyncio.gather(_git(service, "branch", "--show-current"),
         _git(service, "remote"), _git(service, "rev-parse", "--abbrev-ref", "@{upstream}", allow_failure=True),
-        _git(service, "log", "-8", "--format=%h%x09%s", allow_failure=True))
+        _git(service, "log", "-8", "--format=%h%x09%s", allow_failure=True),
+        _git(service, "stash", "list", "--format=%gd%x09%gs", allow_failure=True))
     result = {"is_git_repo": True, "repo_root": root, "branch": branch[0], "remotes": remotes[0].splitlines(),
         "upstream": upstream[0] if upstream[1] == 0 else "", "detached": not branch[0],
         "commits": [{"hash": row.split("\t", 1)[0], "subject": row.split("\t", 1)[1]} for row in log[0].splitlines()],
+        "stashes": parse_stash_list_output(stashes[0]) if stashes[1] == 0 else [],
         "registration_id": executor_registration_id(service.context), "preferences": get_git_preferences().model_dump(), **service.identity()}
     if include_github:
         programs = await target_programs(service) if programs is None else programs
@@ -87,9 +95,48 @@ async def executor_delivery_action(service, request):
         await _git(service, "check-ref-format", "--branch", request.branch)
         argv = [programs["git"], "switch", "-c", request.branch]
     elif request.action == "commit":
-        if not request.message.strip():
-            raise HTTPException(422, "请填写提交说明。")
-        argv, input_text = [programs["git"], "commit", "--file"], request.message
+        if request.amend:
+            if request.message.strip():
+                argv, input_text = [programs["git"], "commit", "--amend", "--file"], request.message
+            else:
+                argv = [programs["git"], "commit", "--amend", "--no-edit"]
+        else:
+            if not request.message.strip():
+                raise HTTPException(422, "请填写提交说明。")
+            argv, input_text = [programs["git"], "commit", "--file"], request.message
+    elif request.action == "stash_push":
+        msg = request.message.strip()
+        argv = [
+            programs["git"],
+            "stash",
+            "push",
+            *(["-u"] if request.include_untracked else []),
+            *(["-m", msg] if msg else []),
+        ]
+    elif request.action == "stash_apply":
+        ref = validate_stash_ref(request.stash_ref)
+        argv = [programs["git"], "stash", "apply", ref]
+    elif request.action == "stash_pop":
+        ref = validate_stash_ref(request.stash_ref)
+        argv = [programs["git"], "stash", "pop", ref]
+    elif request.action == "stash_drop":
+        ref = validate_stash_ref(request.stash_ref)
+        argv = [programs["git"], "stash", "drop", ref]
+    elif request.action == "tag_create":
+        tag_name = validate_git_tag_name(request.tag_name)
+        await _git(service, "check-ref-format", f"refs/tags/{tag_name}")
+        target_commit = validate_git_commit_ref(request.commit_hash) if request.commit_hash.strip() else ""
+        msg = request.message.strip()
+        argv = [programs["git"], "tag", *(["-a", "-m", msg] if msg else []), "--", tag_name]
+        if target_commit:
+            argv.append(target_commit)
+    elif request.action == "cherry_pick":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        argv = [programs["git"], "cherry-pick", commit_hash]
+    elif request.action == "reset":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        mode = "mixed" if request.reset_mode == "mixed" else "soft"
+        argv = [programs["git"], "reset", f"--{mode}", commit_hash]
     elif request.action == "push":
         if not status["branch"] or request.remote not in status["remotes"]:
             raise HTTPException(422, "请选择当前仓库的远端，并切换到一个分支。")

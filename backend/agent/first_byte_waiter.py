@@ -17,6 +17,10 @@ class ProviderStreamFailure(RuntimeError):
         self.cause = cause
 
 
+class ProviderSteerWake(Exception):
+    """Raised when user steer input arrives while awaiting the next provider event."""
+
+
 async def wait_for_provider_event(
     stream_iter: Any,
     *,
@@ -24,20 +28,30 @@ async def wait_for_provider_event(
     cancel_event: asyncio.Event | None,
     owner: set[asyncio.Task[Any]],
     read_context: Context | None = None,
+    steer_event: asyncio.Event | None = None,
 ) -> Any:
-    """Wait for one provider event with bounded cancellation cleanup."""
+    """Wait for one provider event with bounded cancellation and steer wake."""
     event_task = asyncio.create_task(stream_iter.__anext__(), context=read_context)
     cancel_task = (
         asyncio.create_task(cancel_event.wait())
         if cancel_event is not None
         else None
     )
+    steer_task = (
+        asyncio.create_task(steer_event.wait())
+        if steer_event is not None
+        else None
+    )
     wait_set: set[asyncio.Task[Any]] = {event_task}
     if cancel_task is not None:
         wait_set.add(cancel_task)
+    if steer_task is not None:
+        wait_set.add(steer_task)
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError
+        if steer_event is not None and steer_event.is_set():
+            raise ProviderSteerWake
         if timeout_seconds is not None and timeout_seconds <= 0:
             raise asyncio.TimeoutError
         done_tasks, _ = await asyncio.wait(
@@ -51,14 +65,16 @@ async def wait_for_provider_event(
         )
         if cancel_task is not None and cancel_task in done_tasks:
             raise asyncio.CancelledError
-        if event_task not in done_tasks:
-            raise asyncio.TimeoutError
-        try:
-            return event_task.result()
-        except StopAsyncIteration:
-            raise
-        except Exception as exc:
-            raise ProviderStreamFailure(exc) from exc
+        if event_task in done_tasks:
+            try:
+                return event_task.result()
+            except StopAsyncIteration:
+                raise
+            except Exception as exc:
+                raise ProviderStreamFailure(exc) from exc
+        if steer_task is not None and steer_task in done_tasks:
+            raise ProviderSteerWake
+        raise asyncio.TimeoutError
     finally:
         # Task.cancel() can interrupt asyncio.wait itself. The read belongs to
         # this waiter on every exit, including cancellation by the host task.
@@ -68,9 +84,13 @@ async def wait_for_provider_event(
             label="provider stream read",
             owner=owner,
         )
-        if cancel_task is not None and not cancel_task.done():
+        watchers = [
+            task for task in (cancel_task, steer_task)
+            if task is not None and not task.done()
+        ]
+        if watchers:
             await cancel_and_drain(
-                [cancel_task],
+                watchers,
                 timeout=0.05,
                 label="provider stream cancel watcher",
             )

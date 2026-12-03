@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 import hashlib
 import html
 import inspect
@@ -620,6 +621,98 @@ def _has_leading_runtime_context(content: str) -> bool:
     return bool(_RUNTIME_BLOCK_RE.match(text))
 
 
+def _command_delta_signature(entry: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
+    return (
+        entry.get("status"),
+        entry.get("exit_code"),
+        entry.get("next_cursor"),
+        entry.get("output_path"),
+    )
+
+
+def compute_command_session_delta(
+    previous: Mapping[str, Mapping[str, Any]],
+    current: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Compute started, updated, and removed command session entries."""
+    current_by_id: dict[str, Mapping[str, Any]] = {}
+    for entry in current:
+        command_id = str(entry.get("command_id") or "").strip()
+        if command_id:
+            current_by_id[command_id] = entry
+
+    started: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+    for command_id in sorted(current_by_id):
+        cur = current_by_id[command_id]
+        prev = previous.get(command_id)
+        if prev is None:
+            started.append(dict(cur))
+        elif _command_delta_signature(prev) != _command_delta_signature(cur):
+            updated.append({**dict(cur), "previous_status": prev.get("status")})
+
+    removed = sorted(cid for cid in previous if cid not in current_by_id)
+    if not (started or updated or removed):
+        return None
+    return {"started": started, "updated": updated, "removed": removed}
+
+
+def format_command_session_delta(
+    delta: Mapping[str, Any] | None,
+    *,
+    max_chars: int = 2000,
+) -> str:
+    """Render a compact, char-bounded command session delta block."""
+    if not delta:
+        return ""
+    lines: list[str] = []
+    for entry in delta.get("started") or ():
+        cmd = str(entry.get("command") or "")[:120]
+        lines.append(
+            f"+ {entry.get('command_id')} status={entry.get('status')} cursor={entry.get('next_cursor', 0)} cmd={cmd}"
+        )
+    for entry in delta.get("updated") or ():
+        lines.append(
+            f"~ {entry.get('command_id')} status={entry.get('previous_status')}->{entry.get('status')} exit={entry.get('exit_code')} cursor={entry.get('next_cursor', 0)}"
+        )
+    for command_id in delta.get("removed") or ():
+        lines.append(f"- {command_id}")
+    if not lines:
+        return ""
+
+    header = "<command_sessions_delta>\n"
+    footer = "\n</command_sessions_delta>"
+    budget = max(0, int(max_chars))
+    if budget <= len(header) + len(footer):
+        return (header + footer)[:budget]
+
+    body_budget = budget - len(header) - len(footer)
+    kept: list[str] = []
+    used = 0
+    for idx, line in enumerate(lines):
+        omitted = len(lines) - idx
+        omit_line = f"... ({omitted} more command changes omitted)"
+        addition = ("\n" if kept else "") + line
+        if used + len(addition) <= body_budget:
+            kept.append(line)
+            used += len(addition)
+            continue
+        omit_add = ("\n" if kept else "") + omit_line
+        if used + len(omit_add) <= body_budget:
+            kept.append(omit_line)
+        elif kept:
+            while kept and used + len("\n" + omit_line) > body_budget:
+                popped = kept.pop()
+                used -= len(popped) + (1 if kept else 0)
+                omitted += 1
+                omit_line = f"... ({omitted} more command changes omitted)"
+            if used + (1 if kept else 0) + len(omit_line) <= body_budget:
+                kept.append(omit_line)
+        break
+    body = "\n".join(kept)
+    return f"{header}{body}{footer}"
+
+
 class ContextBuilder:
     """Builds the active prompt context while keeping history compact."""
 
@@ -694,10 +787,13 @@ class ContextBuilder:
         developer_instructions: str | None = None,
         include_skill_instructions: bool = True,
         personality: str | None = None,
+        base_instructions: str | None = None,
         skill_config: dict[str, Any] | None = None,
         skill_config_stack: Any | None = None,
         role_features: dict[str, bool] | None = None,
         source_agent_role: bool = False,
+        compact_prompt: str | None = None,
+        experimental_compact_prompt_file: str | None = None,
     ) -> None:
         self._budget = token_budget or TokenBudget()
         self._agent_settings = agent_settings or AgentSettings()
@@ -718,8 +814,11 @@ class ContextBuilder:
         self._developer_instructions = developer_instructions
         self._include_skill_instructions = include_skill_instructions
         self._role_personality = personality
+        self._base_instructions = base_instructions
         self._skill_role_config = skill_config or {}
         self._skill_config_stack = skill_config_stack
+        self._compact_prompt_inline = str(compact_prompt or "").strip() or None
+        self._compact_prompt_file = str(experimental_compact_prompt_file or "").strip() or None
         self._skill_role_features = role_features or {}
         self._source_agent_role = source_agent_role
         self._skill_snapshot_source: tuple[int, str, str | None] | None = None
@@ -819,6 +918,8 @@ class ContextBuilder:
         self._history_notes_backend = None
         self._history_notes_hint: dict[str, Any] = {}
         self._consecutive_autocompact_failures = 0
+        self._announced_skill_catalog: dict[str, Any] | None = None
+        self._command_world_state: dict[str, dict[str, Any]] = {}
         # Keep a stable timezone default; explicit host context takes precedence.
         # The runtime date is projected at request time for long-lived sessions.
         session_now = datetime.now().astimezone()
@@ -879,6 +980,27 @@ class ContextBuilder:
         if turn_id:
             self._skill_snapshot_turn_id = turn_id
         self._skill_executor = SkillExecutor(self._skill_manager)
+
+    def reset_skill_catalog_delta(self) -> None:
+        self._announced_skill_catalog = None
+
+    def consume_skill_catalog_delta(self, *, max_chars: int = 2000) -> str:
+        """Return bounded skill catalog changes since the previous sampling step."""
+        if self._skill_manager is None:
+            return ""
+        from backend.skills.catalog_delta import (
+            compute_skill_catalog_delta,
+            format_skill_catalog_delta,
+            snapshot_skill_catalog,
+        )
+
+        current = snapshot_skill_catalog(self._skill_manager)
+        if self._announced_skill_catalog is None:
+            self._announced_skill_catalog = current
+            return ""
+        delta = compute_skill_catalog_delta(self._announced_skill_catalog, current)
+        self._announced_skill_catalog = current
+        return format_skill_catalog_delta(delta, max_chars=max_chars)
 
     def configure_skill_stack(self, stack: Any) -> None:
         self._skill_config_stack = stack
@@ -1475,7 +1597,10 @@ class ContextBuilder:
             self._prepared_prompt_state = state
             return admitted_message
         app_turn_input = state.prompt_context.pop("app_turn_input", None)
-        if not user_message.strip() and not state.attachments and app_turn_input is None:
+        has_pending_skills = bool(
+            isinstance(state.prompt_context, dict) and state.prompt_context.get("skill_injections")
+        )
+        if not user_message.strip() and not state.attachments and app_turn_input is None and not has_pending_skills:
             return
         invoked_paths = []
         skill_injections = self._consume_skill_injections(state, invoked_paths=invoked_paths)
@@ -1488,6 +1613,7 @@ class ContextBuilder:
             conversation_id=str(getattr(state, "conversation_id", "") or ""),
             workspace_root=str(workspace_root or ""),
             retain_native_media=True,
+            emit_resize_notice=bool(getattr(self._agent_settings, "image_resize_notice", False)),
         )
         if attachment_plan.unavailable:
             raise AttachmentUnavailableError(attachment_plan.unavailable)
@@ -1500,21 +1626,29 @@ class ContextBuilder:
             )
         runtime_context = self._build_runtime_context_prefix(state).strip()
         user_turn_content = self._build_user_turn_content(user_turn_content, state)
-        if (
-            not user_turn_content.strip()
-            and not attachment_plan.images
-            and not attachment_plan.documents
-            and app_turn_input is None
-        ):
+        has_user_body = bool(
+            user_turn_content.strip()
+            or attachment_plan.images
+            or attachment_plan.documents
+            or app_turn_input is not None
+        )
+        if not has_user_body and not skill_injections:
             return
 
         self._withheld_media_timestamps.clear()
         self._compact_old_user_runtime_context_for_cache()
-        for skill_injection in skill_injections:
-            self._history_store.append(
-                LLMMessage(role="user", content=skill_injection),
-                raw_content=skill_injection,
+        last_skill_message: LLMMessage | None = None
+        for idx, skill_injection in enumerate(skill_injections):
+            is_last_skill_only = not has_user_body and idx == len(skill_injections) - 1
+            skill_msg = LLMMessage(
+                role="user",
+                content=skill_injection,
+                runtime_context=runtime_context if is_last_skill_only else "",
+                is_user_input=is_last_skill_only,
+                invoked_user_owned_skill_paths=tuple(invoked_paths) if is_last_skill_only else (),
             )
+            self._history_store.append(skill_msg, raw_content=skill_injection)
+            last_skill_message = skill_msg
         retrieved_context = self._consume_retrieved_context(state)
         if retrieved_context:
             rendered_retrieval = wrap_untrusted_content(retrieved_context, "retrieval")
@@ -1525,6 +1659,14 @@ class ContextBuilder:
                 ),
                 raw_content=rendered_retrieval,
             )
+        if not has_user_body:
+            self._record_reference_context_item(state)
+            self._compact_old_user_runtime_context_for_cache(
+                keep_recent_user_turns=RUNTIME_CONTEXT_STRIP_KEEP_RECENT_USER_TURNS,
+            )
+            self._prepared_prompt_parts = prompt_parts
+            self._prepared_prompt_state = state
+            return last_skill_message
         app_images = []
         app_input_items = []
         if app_turn_input is not None:
@@ -2386,6 +2528,7 @@ class ContextBuilder:
             persistent_context=self._build_persistent_context(),
             model_slug=self._llm.model_id() if isinstance(self._llm, LLMAdapter) else "",
             personality=self._role_personality,
+            base_instructions=self._base_instructions,
             captured_model_messages=model_messages,
             has_captured_model=has_model,
             include_host_context=environment_snapshot is None,
@@ -2889,9 +3032,15 @@ class ContextBuilder:
         )
 
     def _build_collaboration_mode_block(self, state: AgentState) -> str:
-        mode = "plan" if ContextBuilder._prompt_context(state).get("collaboration_mode") == "plan" else "default"
+        prompt_context = ContextBuilder._prompt_context(state)
+        mode = "plan" if prompt_context.get("collaboration_mode") == "plan" else "default"
+        custom_instructions = prompt_context.get("collaboration_mode_developer_instructions")
         model_messages, _ = self._captured_prompt_model_messages()
-        return codex_collaboration_mode(mode, model_messages)
+        return codex_collaboration_mode(
+            mode,
+            model_messages,
+            developer_instructions=custom_instructions if isinstance(custom_instructions, str) else None,
+        )
 
     @staticmethod
     def _build_agent_mode_block(state: AgentState) -> str:
@@ -2978,7 +3127,10 @@ class ContextBuilder:
         deferred_tools_prompt_block = str(
             prompt_context.get("deferred_tools_prompt_block") or ""
         ).strip()
-        if not tool_runtime_guidance and not deferred_tools_prompt_block:
+        runtime_deltas = str(
+            prompt_context.get("runtime_deltas") or ""
+        ).strip()
+        if not tool_runtime_guidance and not deferred_tools_prompt_block and not runtime_deltas:
             return ""
         parts = [
             "<tool_runtime_context>",
@@ -2988,6 +3140,8 @@ class ContextBuilder:
             parts.extend(["", tool_runtime_guidance])
         if deferred_tools_prompt_block:
             parts.extend(["", deferred_tools_prompt_block])
+        if runtime_deltas:
+            parts.extend(["", runtime_deltas])
         parts.append("</tool_runtime_context>")
         return "\n".join(parts)
 
@@ -4122,6 +4276,20 @@ class ContextBuilder:
             if command["status"] == "running" or command["command_id"] in observed
         ] or None
 
+    def reset_command_world_state(self) -> None:
+        self._command_world_state.clear()
+
+    def consume_command_session_delta(self, state: AgentState, *, max_chars: int = 2000) -> str:
+        """Return bounded per-step command session state changes since the prior step."""
+        current = self._post_compaction_commands(state) or []
+        delta = compute_command_session_delta(self._command_world_state, current)
+        self._command_world_state = {
+            str(item["command_id"]): dict(item)
+            for item in current
+            if item.get("command_id")
+        }
+        return format_command_session_delta(delta, max_chars=max_chars)
+
     @staticmethod
     def _latest_plan_snapshot(state: AgentState) -> dict[str, Any] | None:
         """Recover the turn's checklist from its own ``update_plan`` record.
@@ -4753,6 +4921,43 @@ class ContextBuilder:
         """Overflow recovery uses the same session compaction contract."""
         return await self.compact(restore_state=restore_state)
 
+    def _resolve_custom_compaction_prompt(self) -> str | None:
+        """Resolve Codex manual compaction custom prompt (`compact_prompt` > `experimental_compact_prompt_file`)."""
+        effective: dict[str, Any] = {}
+        for source in (
+            getattr(self._context_window_source_config, "config_layer_stack", None),
+            getattr(self, "_skill_config_stack", None),
+        ):
+            if source is not None and callable(getattr(source, "effective_config", None)):
+                raw = source.effective_config()
+                if isinstance(raw, dict) and raw:
+                    effective = raw
+                    break
+        inline_raw = (
+            self._compact_prompt_inline
+            if self._compact_prompt_inline is not None
+            else effective.get("compact_prompt")
+        )
+        if isinstance(inline_raw, str) and inline_raw.strip():
+            return inline_raw.strip()
+
+        file_raw = (
+            self._compact_prompt_file
+            if self._compact_prompt_file is not None
+            else effective.get("experimental_compact_prompt_file")
+        )
+        if isinstance(file_raw, str) and file_raw.strip():
+            candidate = Path(file_raw.strip()).expanduser()
+            if not candidate.is_absolute() and self._workspace_root is not None:
+                candidate = (self._workspace_root / candidate).resolve()
+            try:
+                content = candidate.read_text(encoding="utf-8")
+                if content.strip():
+                    return content.strip()
+            except OSError as exc:
+                logger.warning("Failed to read experimental_compact_prompt_file %s: %s", candidate, exc)
+        return None
+
     async def _summarize_early(self, early: list[LLMMessage], focus: str = "", *, max_tokens: int | None = None) -> str:
         previous_summary, current_messages = self._split_previous_compaction_summary(
             early
@@ -4766,6 +4971,7 @@ class ContextBuilder:
                     raw_text,
                     focus=focus,
                     previous_summary=previous_summary,
+                    custom_prompt=self._resolve_custom_compaction_prompt(),
                 )
 
                 cache_messages = [

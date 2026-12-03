@@ -1,0 +1,95 @@
+/* @vitest-environment jsdom */
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { ShortcutsTab } from "./ShortcutsTab";
+import { useAppStore } from "../stores";
+import { DEFAULT_SHORTCUT_BINDINGS } from "../lib/keyboard-shortcuts";
+import { LS } from "../stores/shared-helpers";
+
+vi.mock("../desktop/runtime", async (load) => ({
+  ...await load<typeof import("../desktop/runtime")>(),
+  isDesktop: () => false,
+  desktop: () => null,
+}));
+vi.mock("./ToastContainer", () => ({ pushToast: vi.fn() }));
+
+beforeEach(() => {
+  localStorage.clear();
+  act(() => {
+    useAppStore.setState({
+      shortcutKeymap: [],
+      shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS },
+      appMode: "cowork",
+    });
+    expect(useAppStore.getState().setShortcutBinding("newWindow", "F8").ok).toBe(true);
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  document.querySelectorAll("[data-shortcut-reset-toolbar]").forEach((host) => host.remove());
+  document.querySelectorAll(".mc-service-dialog-backdrop").forEach((el) => el.parentElement?.remove());
+  localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+const createToolbarHost = () => {
+  const host = document.createElement("div");
+  host.dataset.shortcutResetToolbar = "true";
+  document.body.append(host);
+  return host;
+};
+
+it("keeps the reset confirmation dialog open with inline error on storage failure, supports Escape/cancel, and closes on direct retry success", async () => {
+  const seededStorage = localStorage.getItem(LS.shortcutBindings);
+  expect(seededStorage).toContain("F8");
+
+  const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  const originalSetItem = Storage.prototype.setItem;
+  let failEmptyReset = true;
+  const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key: string, value: string) {
+    if (failEmptyReset && key === LS.shortcutBindings && value === "[]") {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    }
+    return originalSetItem.call(this, key, value);
+  });
+
+  const host = createToolbarHost();
+  try {
+    render(<ShortcutsTab active toolbarHost={host} />);
+
+    // Open reset dialog
+    fireEvent.click(await within(host).findByRole("button", { name: "全部恢复默认" }));
+    const dialog = await screen.findByRole("dialog", { name: "重置所有键盘快捷键？" });
+
+    // First confirm fails: same dialog stays open and shows the error inside the dialog
+    fireEvent.click(within(dialog).getByRole("button", { name: "重置全部" }));
+    const inlineError = await within(dialog).findByRole("alert");
+    expect(inlineError.textContent).toBe("无法保存快捷键更改，请检查存储空间后重试。");
+    expect(screen.getByRole("dialog", { name: "重置所有键盘快捷键？" })).toBe(dialog);
+    expect(useAppStore.getState().shortcutBindings.newWindow).toEqual(["F8"]);
+    expect(localStorage.getItem(LS.shortcutBindings)).toBe(seededStorage);
+
+    // Pressing Escape cancels and preserves F8
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重置所有键盘快捷键？" })).toBeNull());
+    expect(useAppStore.getState().shortcutBindings.newWindow).toEqual(["F8"]);
+    expect(localStorage.getItem(LS.shortcutBindings)).toBe(seededStorage);
+
+    // Reopen, fail once, then restore storage and retry directly in the SAME open dialog
+    fireEvent.click(within(host).getByRole("button", { name: "全部恢复默认" }));
+    const retryDialog = await screen.findByRole("dialog", { name: "重置所有键盘快捷键？" });
+    fireEvent.click(within(retryDialog).getByRole("button", { name: "重置全部" }));
+    await within(retryDialog).findByRole("alert");
+    expect(screen.getByRole("dialog", { name: "重置所有键盘快捷键？" })).toBe(retryDialog);
+
+    failEmptyReset = false;
+    fireEvent.click(within(retryDialog).getByRole("button", { name: "重置全部" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "重置所有键盘快捷键？" })).toBeNull());
+    expect(useAppStore.getState().shortcutBindings.newWindow).toEqual(DEFAULT_SHORTCUT_BINDINGS.newWindow);
+    expect(localStorage.getItem(LS.shortcutBindings)).toBe("[]");
+  } finally {
+    setItemSpy.mockRestore();
+    consoleErrorSpy.mockRestore();
+  }
+});

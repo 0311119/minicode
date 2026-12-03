@@ -53,13 +53,20 @@ async def plan_executor_patch(service: ExecutorWorkspaceService, patch: str) -> 
 def executor_changes_diff(service: ExecutorWorkspaceService, plans: list[ExecutorChange]) -> dict | None:
     files, additions, deletions = [], 0, 0
     for plan in plans:
+        source_display = service.display(plan.path)
         display = service.display(plan.destination)
-        status = "added" if plan.old is None else "deleted" if plan.new is None else "renamed" if plan.destination != plan.path else "modified"
-        patch = generate_unified_diff(display, plan.old or "", plan.new or "")
-        if plan.destination != plan.path and not patch.strip():
-            patch = f"--- a/{service.display(plan.path)}\n+++ b/{display}\n"
+        is_rename = plan.destination != plan.path
+        status = "added" if plan.old is None else "deleted" if plan.new is None else "renamed" if is_rename else "modified"
+        patch = generate_unified_diff(
+            display,
+            plan.old or "",
+            plan.new or "",
+            old_file_path=source_display if is_rename else None,
+        )
+        if is_rename and not patch.strip():
+            patch = f"--- a/{source_display}\n+++ b/{display}\n"
         payload = build_structured_diff_payload(display, patch, status=status,
-            old_path=service.display(plan.path) if plan.destination != plan.path else None,
+            old_path=source_display if is_rename else None,
             size_bytes=len((plan.new or "").encode("utf-8")))
         if payload["format"] == "structured":
             entry = payload["files"][0]

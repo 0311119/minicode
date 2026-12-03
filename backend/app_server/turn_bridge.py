@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
 import uuid
@@ -30,6 +32,7 @@ _FILE_CHANGE_TOOLS = frozenset({
     "filechange",
 })
 _WEB_SEARCH_TOOLS = frozenset({"web_search", "websearch"})
+_IMAGE_VIEW_TOOLS = frozenset({"view_image", "imageview"})
 _MCP_BRIDGE_TOOLS = frozenset({
     "list_mcp_resources",
     "read_mcp_resource",
@@ -59,6 +62,19 @@ class ActiveTurn:
     turn_input_queue: TurnInputQueue = field(default_factory=TurnInputQueue)
     accepting_steer: bool = True
     termination_reason: str = ""
+    cwd: Path | None = None
+
+
+_HIDDEN_VISIBILITIES = frozenset({"debug", "hidden", "internal", "redacted"})
+
+
+def _is_hidden_visibility(data: Mapping[str, Any] | None) -> bool:
+    if not isinstance(data, Mapping):
+        return False
+    if data.get("private_model_only") is True:
+        return True
+    visibility = str(data.get("visibility") or "").strip().lower()
+    return visibility in _HIDDEN_VISIBILITIES
 
 
 def normalize_sandbox_mode(raw: Any) -> str:
@@ -87,13 +103,51 @@ def normalize_approval_policy(raw: Any) -> str | dict[str, Any]:
     return ApprovalPolicy.parse(raw, label="approvalPolicy").to_wire()
 
 
+def resolve_thread_instruction_overrides(
+    params: dict[str, Any] | None = None,
+    *,
+    existing_record: Any | None = None,
+) -> dict[str, str]:
+    """Preserve or update stored baseInstructions, developerInstructions, and personality."""
+    data = params or {}
+    snapshot = getattr(existing_record, "context_snapshot", None) if existing_record is not None else None
+    stored = snapshot.get("app_server_policy") if isinstance(snapshot, dict) else None
+    stored = stored if isinstance(stored, dict) else {}
+
+    resolved: dict[str, str] = {}
+    for wire_key, stored_key in (
+        ("baseInstructions", "base_instructions"),
+        ("developerInstructions", "developer_instructions"),
+        ("personality", "personality"),
+    ):
+        if wire_key in data and data[wire_key] is not None:
+            raw_val = data[wire_key]
+            if not isinstance(raw_val, str):
+                raise ValueError(f"{wire_key} must be a string")
+            if wire_key == "personality":
+                cleaned = raw_val.strip()
+                if cleaned:
+                    resolved[stored_key] = cleaned
+            else:
+                resolved[stored_key] = raw_val
+        elif isinstance(stored.get(stored_key), str):
+            resolved[stored_key] = stored[stored_key]
+    return resolved
+
+
 def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[str, str]:
     """Validate and resolve camelCase/legacy model, provider, and effort overrides."""
     from backend.config import SettingsError, get_provider_profile_settings
     from backend.config_helpers import _normalize_provider
 
     data = params or {}
-    model = str(data.get("model") or "").strip()
+    raw_collab = data.get("collaborationMode")
+    collab_settings = (
+        raw_collab.get("settings")
+        if isinstance(raw_collab, dict) and isinstance(raw_collab.get("settings"), dict)
+        else {}
+    )
+    model = str(data.get("model") or collab_settings.get("model") or "").strip()
     raw_model_provider = str(data.get("modelProvider") or "").strip()
     raw_legacy_provider = str(data.get("provider") or "").strip()
     if raw_model_provider and raw_legacy_provider:
@@ -110,7 +164,14 @@ def resolve_model_override_params(params: dict[str, Any] | None = None) -> dict[
                 provider = profile["profile_id"]
             else:
                 raise ValueError(str(exc)) from exc
-    reasoning_effort = str(data.get("reasoningEffort") or "").strip()
+    raw_effort = str(data.get("effort") or "").strip()
+    raw_reasoning_effort = str(data.get("reasoningEffort") or "").strip()
+    if raw_effort and raw_reasoning_effort and raw_effort.lower() != raw_reasoning_effort.lower():
+        raise ValueError("Conflicting effort and reasoningEffort parameters")
+    collab_effort = str(
+        collab_settings.get("reasoning_effort") or collab_settings.get("reasoningEffort") or ""
+    ).strip()
+    reasoning_effort = raw_effort or raw_reasoning_effort or collab_effort
 
     resolved: dict[str, str] = {}
     if model:
@@ -218,11 +279,177 @@ def map_tool_name_to_v2_item_type(tool_name: str) -> str:
         return "commandExecution"
     if lowered in _FILE_CHANGE_TOOLS:
         return "fileChange"
+    if lowered in _IMAGE_VIEW_TOOLS:
+        return "imageView"
     if lowered in _WEB_SEARCH_TOOLS:
         return "webSearch"
     if normalized.startswith("mcp__") or lowered in _MCP_BRIDGE_TOOLS or normalized in _MCP_BRIDGE_TOOLS:
         return "mcpToolCall"
     return "dynamicToolCall"
+
+
+def _extract_image_view_path(
+    args: dict[str, Any] | None,
+    data: dict[str, Any] | None,
+    output_text: str,
+) -> str:
+    """Resolve the displayed image path from view_image result metadata or args."""
+    if isinstance(data, dict):
+        output_files = data.get("output_files") or data.get("outputFiles")
+        if isinstance(output_files, list):
+            for entry in output_files:
+                if isinstance(entry, dict):
+                    candidate = str(entry.get("path") or "").strip()
+                    if candidate:
+                        return candidate
+                elif isinstance(entry, str) and entry.strip():
+                    return entry.strip()
+    if isinstance(args, dict):
+        for key in ("path", "file_path", "filePath", "image_path", "imagePath"):
+            candidate = str(args.get(key) or "").strip()
+            if candidate:
+                return candidate
+    stripped = str(output_text or "").strip()
+    if stripped.startswith("Loaded image: "):
+        return stripped[len("Loaded image: "):].strip()
+    if isinstance(data, dict):
+        display_summary = str(data.get("display_summary") or data.get("displaySummary") or "").strip()
+        if display_summary and display_summary.lower() not in {"view image", "view_image"}:
+            return display_summary
+    return ""
+
+
+def _build_v2_agent_message_item(
+    msg_id: str,
+    text: str,
+    raw_item: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "id": msg_id,
+        "type": "agentMessage",
+        "text": text,
+    }
+    if isinstance(raw_item, Mapping):
+        if raw_item.get("phase") is not None:
+            item["phase"] = raw_item["phase"]
+        if raw_item.get("delivery") is not None:
+            item["delivery"] = raw_item["delivery"]
+        if raw_item.get("questions") is not None:
+            item["questions"] = copy.deepcopy(raw_item["questions"])
+    return item
+
+
+def _extract_patch_diff_lines(patch: str, prefix: str) -> str:
+    """Reconstruct added or deleted file body from a unified diff chunk."""
+    lines: list[str] = []
+    no_trailing_newline = False
+    for line in str(patch or "").splitlines():
+        if line.startswith("--- ") or line.startswith("+++ ") or line.startswith("@@"):
+            continue
+        if line == "\\ No newline at end of file":
+            no_trailing_newline = True
+            continue
+        if line.startswith(prefix):
+            lines.append(line[1:])
+    if not lines:
+        return ""
+    body = "\n".join(lines)
+    return body if no_trailing_newline else body + "\n"
+
+
+def _patch_text_to_v2_changes(patch_text: str) -> list[dict[str, Any]]:
+    """Build Codex v2 FileUpdateChange list from apply_patch input text."""
+    if not isinstance(patch_text, str) or not patch_text.strip():
+        return []
+    try:
+        import difflib
+        from backend.tools.apply_patch_parser import ChangeKind, parse_patch
+
+        parsed = parse_patch(patch_text)
+    except Exception:
+        return []
+    changes: list[dict[str, Any]] = []
+    for entry in parsed:
+        if entry.kind == ChangeKind.ADD:
+            changes.append({
+                "path": entry.path,
+                "kind": {"type": "add"},
+                "diff": str(entry.new_content or ""),
+            })
+        elif entry.kind == ChangeKind.DELETE:
+            changes.append({
+                "path": entry.path,
+                "kind": {"type": "delete"},
+                "diff": "",
+            })
+        elif entry.kind == ChangeKind.UPDATE:
+            hunk_parts: list[str] = []
+            for hunk in entry.hunks:
+                diff_lines = list(
+                    difflib.unified_diff(
+                        hunk.old_lines,
+                        hunk.new_lines,
+                        fromfile=f"a/{entry.path}",
+                        tofile=f"b/{entry.move_to or entry.path}",
+                        lineterm="",
+                    )
+                )
+                if diff_lines:
+                    hunk_parts.append("\n".join(diff_lines))
+            changes.append({
+                "path": entry.path,
+                "kind": {"type": "update", "move_path": entry.move_to},
+                "diff": "\n".join(hunk_parts),
+            })
+    changes.sort(key=lambda item: str(item.get("path") or ""))
+    return changes
+
+
+def _structured_diff_to_v2_changes(diff_payload: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """Convert committed structured diff (`tool_result.diff`) to Codex FileUpdateChange items."""
+    if not isinstance(diff_payload, Mapping):
+        return []
+    raw_files = diff_payload.get("files")
+    if not isinstance(raw_files, list):
+        return []
+    changes: list[dict[str, Any]] = []
+    for entry in raw_files:
+        if not isinstance(entry, Mapping):
+            continue
+        file_path = str(entry.get("path") or "").strip()
+        if not file_path:
+            continue
+        status = str(entry.get("status") or "modified").strip().lower()
+        patch = str(entry.get("patch") or "")
+        if status == "added":
+            changes.append({
+                "path": file_path,
+                "kind": {"type": "add"},
+                "diff": _extract_patch_diff_lines(patch, "+"),
+            })
+        elif status == "deleted":
+            changes.append({
+                "path": file_path,
+                "kind": {"type": "delete"},
+                "diff": _extract_patch_diff_lines(patch, "-"),
+            })
+        else:
+            raw_old_path = str(entry.get("old_path") or "").strip()
+            is_rename = bool(raw_old_path and raw_old_path != file_path) or (
+                status == "renamed" and bool(raw_old_path)
+            )
+            source_path = raw_old_path if is_rename else file_path
+            move_path = file_path if is_rename else None
+            changes.append({
+                "path": source_path,
+                "kind": {
+                    "type": "update",
+                    "move_path": move_path,
+                },
+                "diff": patch,
+            })
+    changes.sort(key=lambda item: str(item.get("path") or ""))
+    return changes
 
 
 def build_v2_tool_item(
@@ -234,6 +461,7 @@ def build_v2_tool_item(
     output: str = "",
     is_error: bool = False,
     exit_code: int | None = None,
+    process_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a valid Codex v2 ThreadItem payload for live events and thread history."""
     item_id = str(call_id or "").strip() or f"tool_{uuid.uuid4().hex[:8]}"
@@ -249,6 +477,14 @@ def build_v2_tool_item(
         else:
             command_str = str(raw_cmd or "")
         actions = arg_map.get("command_actions") or arg_map.get("commandActions") or []
+        resolved_process_id = str(
+            process_id
+            or arg_map.get("processId")
+            or arg_map.get("process_id")
+            or arg_map.get("commandId")
+            or arg_map.get("command_id")
+            or ""
+        ).strip() or None
         item: dict[str, Any] = {
             "id": item_id,
             "type": "commandExecution",
@@ -257,17 +493,25 @@ def build_v2_tool_item(
             "commandActions": list(actions) if isinstance(actions, list) else [],
             "status": status,
         }
+        if resolved_process_id is not None:
+            item["processId"] = resolved_process_id
         if is_terminal:
             item["aggregatedOutput"] = output
             if exit_code is not None:
                 item["exitCode"] = int(exit_code)
+        elif output:
+            item["aggregatedOutput"] = output
         return item
 
     if item_type == "fileChange":
         changes = arg_map.get("changes") or arg_map.get("files")
-        if not isinstance(changes, list):
-            path = str(arg_map.get("file_path") or arg_map.get("path") or "").strip()
-            changes = [{"path": path, "kind": "update"}] if path else []
+        if not isinstance(changes, list) or not changes:
+            patch_changes = _patch_text_to_v2_changes(str(arg_map.get("patch") or ""))
+            if patch_changes:
+                changes = patch_changes
+            else:
+                path = str(arg_map.get("file_path") or arg_map.get("path") or "").strip()
+                changes = [{"path": path, "kind": {"type": "update", "move_path": None}, "diff": ""}] if path else []
         item = {
             "id": item_id,
             "type": "fileChange",
@@ -314,6 +558,21 @@ def build_v2_tool_item(
             item["aggregatedOutput"] = output
         return item
 
+    if item_type == "imageView" and not is_error:
+        resolved_path = str(
+            arg_map.get("path")
+            or arg_map.get("file_path")
+            or arg_map.get("filePath")
+            or arg_map.get("image_path")
+            or arg_map.get("imagePath")
+            or ""
+        ).strip()
+        return {
+            "id": item_id,
+            "type": "imageView",
+            "path": resolved_path,
+        }
+
     item = {
         "id": item_id,
         "type": "dynamicToolCall",
@@ -334,9 +593,36 @@ def build_restored_context_builder(
     llm: Any,
     workspace_root: Path,
     config: Any,
+    skill_manager: Any | None = None,
 ) -> Any:
     """Create a ContextBuilder hydrated from persisted context_snapshot or transcript."""
     from backend.agent.context import ContextBuilder
+
+    effective_cfg: dict[str, Any] = {}
+    layer_stack = getattr(config, "config_layer_stack", None)
+    if layer_stack is not None and callable(getattr(layer_stack, "effective_config", None)):
+        raw_effective = layer_stack.effective_config()
+        if isinstance(raw_effective, dict):
+            effective_cfg = raw_effective
+    raw_snapshot = getattr(record, "context_snapshot", None)
+    stored_policy = raw_snapshot.get("app_server_policy") if isinstance(raw_snapshot, dict) else None
+    stored_policy = stored_policy if isinstance(stored_policy, dict) else {}
+    raw_personality = stored_policy.get("personality") if isinstance(stored_policy.get("personality"), str) else effective_cfg.get("personality")
+    personality = (
+        str(raw_personality).strip()
+        if isinstance(raw_personality, str) and raw_personality.strip()
+        else None
+    )
+    base_instructions = (
+        stored_policy["base_instructions"]
+        if isinstance(stored_policy.get("base_instructions"), str)
+        else config.base_instructions
+    )
+    developer_instructions = (
+        stored_policy["developer_instructions"]
+        if isinstance(stored_policy.get("developer_instructions"), str)
+        else config.developer_instructions
+    )
 
     builder = ContextBuilder(
         token_budget=config.token_budget,
@@ -344,9 +630,12 @@ def build_restored_context_builder(
         llm=llm,
         conversation_id=str(getattr(record, "id", "") or ""),
         workspace_root=workspace_root,
-        developer_instructions=config.developer_instructions,
+        developer_instructions=developer_instructions,
+        personality=personality,
+        base_instructions=base_instructions,
+        skill_manager=skill_manager,
+        skill_config_stack=layer_stack,
     )
-    raw_snapshot = getattr(record, "context_snapshot", None)
     snapshot = copy.deepcopy(dict(raw_snapshot)) if isinstance(raw_snapshot, dict) else {}
     existing_history = snapshot.get("history")
     if isinstance(existing_history, list) and existing_history:
@@ -361,14 +650,16 @@ def build_restored_context_builder(
         if role not in {"user", "assistant"}:
             continue
         content = str(msg.get("content") or "")
-        if role == "assistant" and not content.strip():
+        if role == "assistant":
             calls = msg.get("tool_calls") or []
             summaries = [
                 f"{c.get('name', 'tool')}: {c.get('summary') or c.get('output') or ''}"
                 for c in calls
                 if isinstance(c, dict)
             ]
-            content = "\n".join(part for part in summaries if part).strip()
+            summary_block = "\n".join(part for part in summaries if part).strip()
+            if summary_block:
+                content = f"{content}\n{summary_block}".strip() if content.strip() else summary_block
         if not content:
             continue
         synthesized.append({
@@ -385,14 +676,20 @@ def build_restored_context_builder(
     return builder
 
 
-def _format_turn_input(raw_input: Any) -> tuple[str, list[dict[str, Any]]]:
-    """Convert Codex v2 turn/start or turn/steer `input` items into MiniCode prompt text + attachments."""
+def _parse_turn_input(
+    raw_input: Any,
+    *,
+    cwd: Path | None = None,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, str]]]:
+    """Convert Codex v2 turn/start or turn/steer `input` items into prompt text, attachments, and selected skills."""
     if isinstance(raw_input, str):
-        return raw_input, []
+        return raw_input, [], []
     if not isinstance(raw_input, list):
         raise ValueError("turn input must be a list of input items")
     text_parts: list[str] = []
     attachments: list[dict[str, Any]] = []
+    skills: list[dict[str, str]] = []
+    seen_skill_paths: set[str] = set()
     for item in raw_input:
         if not isinstance(item, dict):
             raise ValueError("each turn input item must be an object")
@@ -403,9 +700,30 @@ def _format_turn_input(raw_input: Any) -> tuple[str, list[dict[str, Any]]]:
                 text_parts.append(text)
         elif kind in {"localImage", "image"}:
             attachments.append(dict(item))
+        elif kind == "skill":
+            raw_path = str(item.get("path") or "").strip()
+            if not raw_path:
+                raise ValueError("skill input item requires a non-empty path")
+            resolved = Path(raw_path).expanduser()
+            if not resolved.is_absolute() and cwd is not None:
+                resolved = cwd / resolved
+            normalized_path = str(resolved)
+            dedup_key = normalized_path.casefold()
+            if dedup_key in seen_skill_paths:
+                continue
+            seen_skill_paths.add(dedup_key)
+            raw_name = str(item.get("name") or "").strip()
+            skill_name = raw_name or resolved.parent.name or resolved.stem
+            skills.append({"name": skill_name, "path": normalized_path})
         elif item.get("text"):
             text_parts.append(str(item["text"]))
-    return "\n\n".join(text_parts), attachments
+    return "\n\n".join(text_parts), attachments, skills
+
+
+def _format_turn_input(raw_input: Any) -> tuple[str, list[dict[str, Any]]]:
+    """Convert Codex v2 turn/start or turn/steer `input` items into MiniCode prompt text + attachments."""
+    prompt, attachments, _skills = _parse_turn_input(raw_input)
+    return prompt, attachments
 
 
 def _approval_decision_to_minicode(method: str, response: Any) -> dict[str, Any]:
@@ -416,11 +734,20 @@ def _approval_decision_to_minicode(method: str, response: Any) -> dict[str, Any]
     if method == "item/permissions/requestApproval":
         perms = response.get("permissions")
         if isinstance(perms, dict) and perms:
-            return {
+            result: dict[str, Any] = {
                 "action": "approve",
                 "permissions": perms,
                 "scope": response.get("scope", "turn"),
             }
+            if "strictAutoReview" in response:
+                strict = response.get("strictAutoReview")
+            elif "strict_auto_review" in response:
+                strict = response.get("strict_auto_review")
+            else:
+                strict = None
+            if strict is not None:
+                result["strict_auto_review"] = strict
+            return result
         return {"action": "reject"}
     decision = str(response.get("decision") or "").strip()
     if decision in {"accept", "acceptForSession"}:
@@ -459,13 +786,21 @@ def _minicode_approval_to_codex_request(
             "changes": args.get("changes") or args.get("files") or [],
         }
     if tool_name == "request_permissions":
-        return "item/permissions/requestApproval", {
+        payload: dict[str, Any] = {
             "threadId": thread_id,
             "turnId": turn_id,
             "itemId": request_id,
             "reason": args.get("reason") or "",
             "permissions": args.get("permissions") or {},
         }
+        if args.get("cwd"):
+            payload["cwd"] = str(args["cwd"])
+        if args.get("environment_id"):
+            payload["environmentId"] = str(args["environment_id"])
+        started_at_ms = args.get("started_at_ms")
+        if started_at_ms is not None and not isinstance(started_at_ms, bool):
+            payload["startedAtMs"] = int(started_at_ms)
+        return "item/permissions/requestApproval", payload
     raw_command = args.get("display_command") if args.get("display_command") is not None else args.get("command")
     if isinstance(raw_command, list):
         command_str = " ".join(str(part) for part in raw_command)
@@ -494,6 +829,125 @@ def _pop_steer_mirror(queue: list[str], text: str) -> None:
             queue.pop(0)
 
 
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_POTENTIAL_FENCE_PREFIX_RE = re.compile(r"^[ \t]*(?:`+|~+)?$")
+_OPEN_PLAN_TAG = "<proposed_plan>"
+_CLOSE_PLAN_TAG = "</proposed_plan>"
+
+
+class ProposedPlanStreamParser:
+    """Line-aware streaming splitter for `<proposed_plan>...</proposed_plan>` blocks.
+
+    Code fences (` ``` ` or `~~~`) prevent XML examples from triggering plan items.
+    Ordinary text outside tags is emitted as `("normal", text)`, while interior
+    plan text is emitted via `("plan_start", "")`, `("plan_delta", text)`, and
+    `("plan_end", "")` with exact newlines preserved.
+    """
+
+    def __init__(self) -> None:
+        self._fence: tuple[str, int] | None = None
+        self._in_plan = False
+        self._plan_completed = False
+        self._pending = ""
+        self._at_line_start = True
+
+    def _could_be_special_prefix(self, buf: str) -> bool:
+        if not buf:
+            return False
+        if _POTENTIAL_FENCE_PREFIX_RE.match(buf):
+            return True
+        if _FENCE_RE.match(buf):
+            return True
+        if self._fence is None:
+            if not self._in_plan and not self._plan_completed:
+                if _OPEN_PLAN_TAG.startswith(buf):
+                    return True
+                if buf.startswith(_OPEN_PLAN_TAG) and buf[len(_OPEN_PLAN_TAG):].rstrip(" \t\r") == "":
+                    return True
+            elif self._in_plan:
+                if _CLOSE_PLAN_TAG.startswith(buf):
+                    return True
+                if buf.startswith(_CLOSE_PLAN_TAG) and buf[len(_CLOSE_PLAN_TAG):].rstrip(" \t\r") == "":
+                    return True
+        return False
+
+    def _handle_complete_line(self, line: str, out: list[tuple[str, str]]) -> None:
+        body = line[:-1].rstrip("\r")
+        fence_match = _FENCE_RE.match(body)
+        if fence_match:
+            marker = fence_match.group(1)
+            ch, length = marker[0], len(marker)
+            if self._fence is None:
+                self._fence = (ch, length)
+            elif ch == self._fence[0] and length >= self._fence[1] and body[fence_match.end():].strip() == "":
+                self._fence = None
+            out.append(("plan_delta" if self._in_plan else "normal", line))
+            return
+
+        if self._fence is None and not self._in_plan and not self._plan_completed and body.rstrip() == _OPEN_PLAN_TAG:
+            self._in_plan = True
+            out.append(("plan_start", ""))
+            return
+
+        if self._fence is None and self._in_plan and body.rstrip() == _CLOSE_PLAN_TAG:
+            self._in_plan = False
+            self._plan_completed = True
+            out.append(("plan_end", ""))
+            return
+
+        out.append(("plan_delta" if self._in_plan else "normal", line))
+
+    def feed(self, chunk: str) -> list[tuple[str, str]]:
+        if not chunk:
+            return []
+        out: list[tuple[str, str]] = []
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            nl = chunk.find("\n", pos)
+            if nl != -1:
+                piece = chunk[pos : nl + 1]
+                pos = nl + 1
+                if self._at_line_start:
+                    line = self._pending + piece
+                    self._pending = ""
+                    self._handle_complete_line(line, out)
+                else:
+                    out.append(("plan_delta" if self._in_plan else "normal", piece))
+                    self._at_line_start = True
+            else:
+                tail = chunk[pos:]
+                pos = n
+                if not self._at_line_start:
+                    out.append(("plan_delta" if self._in_plan else "normal", tail))
+                else:
+                    self._pending += tail
+                    if not self._could_be_special_prefix(self._pending):
+                        out.append(("plan_delta" if self._in_plan else "normal", self._pending))
+                        self._pending = ""
+                        self._at_line_start = False
+        return out
+
+    def finish(self) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        if self._pending:
+            buf = self._pending
+            self._pending = ""
+            stripped = buf.rstrip("\r")
+            if self._at_line_start and self._fence is None and self._in_plan and stripped.rstrip() == _CLOSE_PLAN_TAG:
+                self._in_plan = False
+                self._plan_completed = True
+                out.append(("plan_end", ""))
+            else:
+                out.append(("plan_delta" if self._in_plan else "normal", buf))
+            self._at_line_start = False
+        if self._in_plan:
+            self._in_plan = False
+            self._plan_completed = True
+            out.append(("plan_end", ""))
+        return out
+
+
 async def run_thread_turn(
     *,
     session: JsonRpcSession,
@@ -504,10 +958,15 @@ async def run_thread_turn(
     active_turn: ActiveTurn,
 ) -> None:
     """Execute one MiniCode SDK turn and emit Codex v2 notifications on `session`."""
+    from backend.agent.execution_journal import execution_journal_owner
+    from backend.agent.model_execution import ModelExecutionSnapshot
     from backend.agent.run_context import RunContext
+    from backend.agent.runtime import default_runtime
     from backend.artifact.store import ArtifactStore
     from backend.config import load_config
     from backend.llm.model_registry import create_session_llm
+    from backend.llm.model_runtime import ModelRuntime
+    from backend.llm.provider_contracts import ProviderRegistrationError
     from backend.permissions.checker import PermissionChecker
     from backend.sdk import create_session
     from backend.services.tool_registry_factory import build_tool_registry
@@ -516,24 +975,149 @@ async def run_thread_turn(
     sdk_session: Any | None = None
     artifact_store: ArtifactStore | None = None
     context_builder: Any | None = None
+    owned_model_runtime: ModelRuntime | None = None
+    run_context: Any | None = None
     record: Any | None = None
+    assistant_msg_id = f"ast_{uuid.uuid4().hex}"
     status = "completed"
+    done_status = ""
+    done_reason = ""
     error_payload: dict[str, Any] | None = None
+    recoverable_error_payload: dict[str, Any] | None = None
     completed_emitted = False
+    last_notified_goal_key: tuple[Any, ...] | None = None
 
     started_messages: set[str] = set()
     completed_messages: set[str] = set()
+    started_compactions: set[str] = set()
+    completed_compactions: set[str] = set()
     message_text_by_id: dict[str, list[str]] = {}
     final_chunks: list[str] = []
     reasoning_chunks: list[str] = []
     active_tool_items: dict[str, dict[str, Any]] = {}
     turn_tool_calls: list[dict[str, Any]] = []
+    turn_async_items: list[dict[str, Any]] = []
+    seen_async_item_ids: set[str] = set()
+    turn_plan_items: list[dict[str, Any]] = []
+    plan_parsers_by_msg_id: dict[str, ProposedPlanStreamParser] = {}
+    pending_agent_message_meta: dict[str, dict[str, Any]] = {}
+    active_plan_item_id: str | None = None
+    active_plan_chunks: list[str] = []
+    plan_item_counter = 0
+    is_plan_collaboration_mode = False
 
     async def _safe_notify(method: str, payload: dict[str, Any]) -> None:
         try:
             await session.notify(method, payload)
         except Exception:
             pass
+
+    async def _persist_turn_progress(
+        terminal_status: str,
+        error_obj: dict[str, Any] | None = None,
+        *,
+        persist_empty_assistant: bool = False,
+    ) -> None:
+        if record is None or active_turn.termination_reason == "deleted":
+            return
+        try:
+            exists = (await to_thread_cancel_safe(repo.get_conversation_summary, thread_id)) is not None
+        except Exception:
+            exists = False
+        if not exists:
+            return
+
+        assistant_text = "".join(final_chunks)
+        reasoning_text = "".join(reasoning_chunks)
+        if (
+            persist_empty_assistant
+            or assistant_text
+            or turn_tool_calls
+            or turn_async_items
+            or turn_plan_items
+            or reasoning_text
+            or terminal_status != "completed"
+            or bool(error_obj)
+        ):
+            blocks: list[dict[str, Any]] = []
+            if reasoning_text:
+                blocks.append({
+                    "type": "thinking",
+                    "content": reasoning_text,
+                    "source": "summary",
+                    "provider_reasoning_type": "reasoning_summary_text",
+                })
+            for call in turn_tool_calls:
+                blocks.append({"type": "tool_call", "record": call})
+            for async_item in turn_async_items:
+                text_block: dict[str, Any] = {
+                    "type": "text",
+                    "itemId": str(async_item.get("id") or ""),
+                    "content": str(async_item.get("text") or ""),
+                    "source": "async",
+                    "status": "completed",
+                    "delivery": "async",
+                }
+                if async_item.get("questions") is not None:
+                    text_block["questions"] = copy.deepcopy(async_item["questions"])
+                blocks.append(text_block)
+            for plan_item in turn_plan_items:
+                blocks.append({
+                    "type": "plan",
+                    "itemId": str(plan_item.get("id") or f"{turn_id}-plan"),
+                    "content": str(plan_item.get("text") or ""),
+                    "status": "completed" if plan_item.get("completed") else "in_progress",
+                })
+            if assistant_text:
+                blocks.append({
+                    "type": "text",
+                    "content": assistant_text,
+                    "source": "partial" if terminal_status in {"interrupted", "in_progress"} else "model_final",
+                    "status": "partial" if terminal_status in {"interrupted", "in_progress"} else "completed",
+                })
+            assistant_msg: dict[str, Any] = {
+                "id": assistant_msg_id,
+                "role": "assistant",
+                "content": assistant_text,
+                "turn_id": turn_id,
+                "timestamp": int(time.time() * 1000),
+                "terminal_status": terminal_status,
+            }
+            if terminal_status == "failed" and isinstance(error_obj, dict) and error_obj:
+                assistant_msg["turn_error"] = copy.deepcopy(error_obj)
+                err_message = str(error_obj.get("message") or "").strip()
+                if err_message:
+                    assistant_msg["failure_message"] = err_message
+            if reasoning_text:
+                assistant_msg["thinking"] = reasoning_text
+            if turn_tool_calls:
+                assistant_msg["tool_calls"] = copy.deepcopy(turn_tool_calls)
+            if blocks:
+                assistant_msg["blocks"] = blocks
+            try:
+                await to_thread_cancel_safe(
+                    repo.upsert_transcript_message,
+                    thread_id,
+                    assistant_msg,
+                )
+            except Exception:
+                pass
+
+        if sdk_session is not None:
+            live_cb = getattr(sdk_session, "context_builder", None)
+            if live_cb is not None and callable(getattr(live_cb, "export_snapshot", None)):
+                try:
+                    exported = live_cb.export_snapshot()
+                    if isinstance(exported, dict):
+                        latest_rec = await to_thread_cancel_safe(repo.get_conversation, thread_id)
+                        old_snap = getattr(latest_rec, "context_snapshot", None) if latest_rec is not None else getattr(record, "context_snapshot", None)
+                        if isinstance(old_snap, dict):
+                            for snap_key, snap_val in old_snap.items():
+                                if str(snap_key).startswith("app_server_") and snap_key not in exported:
+                                    exported[snap_key] = copy.deepcopy(snap_val)
+                        await to_thread_cancel_safe(repo.save_context_snapshot, thread_id, exported)
+                except Exception:
+                    pass
 
     try:
         record = await to_thread_cancel_safe(repo.get_conversation, thread_id)
@@ -561,8 +1145,9 @@ async def run_thread_turn(
             status = "interrupted"
             return
 
-        prompt, attachments = _format_turn_input(params.get("input"))
         cwd = Path(params.get("cwd") or record.execution_cwd or record.workspace_root or service.default_workspace)
+        active_turn.cwd = cwd
+        prompt, attachments, selected_skills = _parse_turn_input(params.get("input"), cwd=cwd)
         config = await to_thread_cancel_safe(load_config, cwd=cwd)
 
         selection = dict(getattr(record, "model_selection", None) or {})
@@ -580,9 +1165,67 @@ async def run_thread_turn(
                 llm_updates["reasoning_effort"] = selected_effort
             config = replace(config, llm=replace(config.llm, **llm_updates))
 
+        turn_model_runtime = getattr(service, "model_runtime", None)
         llm_adapter = service.llm_factory(config) if callable(service.llm_factory) else None
         if llm_adapter is None:
-            llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+            if turn_model_runtime is None:
+                settings_snapshot = (
+                    config.config_layer_stack.effective_config()
+                    if config.config_layer_stack is not None
+                    else None
+                )
+                network_policy = (
+                    config.application_network_policy
+                    if getattr(config, "application_network_policy", None) is not None
+                    and getattr(config.application_network_policy, "managed", False)
+                    else None
+                )
+                candidate_runtime = await to_thread_cancel_safe(
+                    lambda: ModelRuntime(
+                        settings_snapshot=settings_snapshot,
+                        cwd=cwd,
+                        network_policy=network_policy,
+                    )
+                )
+                if candidate_runtime.get_model(config.llm.provider, config.llm.model) is not None:
+                    turn_model_runtime = candidate_runtime
+                    owned_model_runtime = candidate_runtime
+                else:
+                    candidate_runtime.retire()
+            if (
+                turn_model_runtime is not None
+                and turn_model_runtime.get_model(config.llm.provider, config.llm.model) is not None
+            ):
+                try:
+                    refresh_oauth = getattr(turn_model_runtime, "refresh_oauth_credentials", None)
+                    if callable(refresh_oauth):
+                        await refresh_oauth(config.llm.provider)
+                    refresh_auth = getattr(turn_model_runtime, "refresh_provider_auth", None)
+                    if callable(refresh_auth):
+                        await refresh_auth(config.llm.provider, publish_snapshot=False)
+                    llm_adapter = await to_thread_cancel_safe(
+                        create_session_llm,
+                        config,
+                        provider_override=config.llm.provider,
+                        model_override=config.llm.model,
+                        model_runtime=turn_model_runtime,
+                    )
+                except (ProviderRegistrationError, ValueError):
+                    llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+            else:
+                llm_adapter = await to_thread_cancel_safe(create_session_llm, config)
+
+        model_execution = ModelExecutionSnapshot.capture(config, llm_adapter)
+        if model_execution.model_runtime is None and turn_model_runtime is not None:
+            resolved_info = model_execution.model_info or turn_model_runtime.get_model(
+                model_execution.provider,
+                model_execution.model,
+            )
+            model_execution = replace(
+                model_execution,
+                model_runtime=turn_model_runtime,
+                model_info=resolved_info,
+            )
 
         if active_turn.cancel_event.is_set():
             status = "interrupted"
@@ -604,6 +1247,78 @@ async def run_thread_turn(
             cwd=cwd,
             thread_id=thread_id,
         )
+        raw_collab = params.get("collaborationMode")
+        stored_snapshot = getattr(record, "context_snapshot", None)
+        stored_settings = (
+            stored_snapshot.get("app_server_settings")
+            if isinstance(stored_snapshot, dict) and isinstance(stored_snapshot.get("app_server_settings"), dict)
+            else {}
+        )
+        stored_collab = (
+            stored_settings.get("collaboration_mode")
+            if isinstance(stored_settings.get("collaboration_mode"), dict)
+            else None
+        )
+        if isinstance(raw_collab, dict):
+            collab_mode = "plan" if str(raw_collab.get("mode") or "").strip().lower() == "plan" else "default"
+            raw_collab_settings = raw_collab.get("settings") if isinstance(raw_collab.get("settings"), dict) else {}
+            raw_collab_dev_inst = raw_collab_settings.get("developer_instructions")
+            collab_dev_inst = raw_collab_dev_inst if isinstance(raw_collab_dev_inst, str) and raw_collab_dev_inst else None
+            # Persist explicit turn/start collaborationMode onto thread settings (Codex turn_processor parity).
+            updated_settings = copy.deepcopy(dict(stored_settings))
+            updated_settings["collaboration_mode"] = {
+                "mode": collab_mode,
+                "settings": {
+                    "model": str(raw_collab_settings.get("model") or selected_model or ""),
+                    "reasoning_effort": (
+                        raw_collab_settings.get("reasoning_effort")
+                        if "reasoning_effort" in raw_collab_settings
+                        else (
+                            raw_collab_settings.get("reasoningEffort")
+                            if "reasoningEffort" in raw_collab_settings
+                            else (selected_effort or None)
+                        )
+                    ),
+                    "developer_instructions": collab_dev_inst,
+                },
+            }
+            if not isinstance(record.context_snapshot, dict):
+                record.context_snapshot = {}
+            record.context_snapshot["app_server_settings"] = updated_settings
+            record.agent_mode = "plan" if collab_mode == "plan" else "build"
+            await to_thread_cancel_safe(repo.save_conversation, record)
+        elif stored_collab is not None:
+            collab_mode = "plan" if str(stored_collab.get("mode") or "").strip().lower() == "plan" else "default"
+            stored_collab_settings = (
+                stored_collab.get("settings") if isinstance(stored_collab.get("settings"), dict) else {}
+            )
+            raw_collab_dev_inst = stored_collab_settings.get("developer_instructions")
+            collab_dev_inst = raw_collab_dev_inst if isinstance(raw_collab_dev_inst, str) and raw_collab_dev_inst else None
+        else:
+            collab_mode = (
+                "plan"
+                if (
+                    str(getattr(record, "agent_mode", "") or "").strip().lower() == "plan"
+                    or str(getattr(permission_context, "permission_mode", "") or "").strip().lower() == "plan"
+                )
+                else "default"
+            )
+            collab_dev_inst = None
+        is_plan_collaboration_mode = collab_mode == "plan"
+
+        from backend.skills.loader import SkillLoader
+        from backend.skills.manager import SkillManager
+
+        skill_loader = SkillLoader(cwd)
+        skill_loader._config_stack = config.config_layer_stack
+        runtime_skill_roots = getattr(service, "runtime_skill_roots", None)
+        if runtime_skill_roots is not None:
+            turn_skill_manager = SkillManager(skill_loader, runtime_roots=runtime_skill_roots)
+        else:
+            extra_skill_roots = getattr(service, "_extra_skill_roots", None) or ()
+            if extra_skill_roots:
+                skill_loader.set_extra_roots(tuple(Path(p) for p in extra_skill_roots))
+            turn_skill_manager = SkillManager(skill_loader)
 
         # Hydrate prior context strictly before appending the new user turn to transcript.
         context_builder = build_restored_context_builder(
@@ -611,22 +1326,26 @@ async def run_thread_turn(
             llm=llm_adapter,
             workspace_root=cwd,
             config=config,
+            skill_manager=turn_skill_manager,
         )
 
         if active_turn.cancel_event.is_set():
             status = "interrupted"
             return
 
+        user_transcript_entry: dict[str, Any] = {
+            "id": f"usr_{uuid.uuid4().hex}",
+            "role": "user",
+            "content": prompt,
+            "attachments": attachments,
+            "turn_id": turn_id,
+        }
+        if selected_skills:
+            user_transcript_entry["skills"] = [dict(item) for item in selected_skills]
         await to_thread_cancel_safe(
             repo.append_transcript_message,
             thread_id,
-            {
-                "id": f"usr_{uuid.uuid4().hex}",
-                "role": "user",
-                "content": prompt,
-                "attachments": attachments,
-                "turn_id": turn_id,
-            },
+            user_transcript_entry,
         )
 
         if active_turn.cancel_event.is_set():
@@ -637,6 +1356,7 @@ async def run_thread_turn(
             "threadId": thread_id,
             "turn": {"id": turn_id, "status": "inProgress", "items": []},
         })
+        await _persist_turn_progress("in_progress", persist_empty_assistant=True)
 
         pending_approvals: dict[str, asyncio.Future[dict[str, Any]]] = {}
         approval_specs: dict[str, tuple[str, dict[str, Any]]] = {}
@@ -656,7 +1376,14 @@ async def run_thread_turn(
                 return decision
             spec = approval_specs.get(request_id) or ("run_command", {})
             method, req_params = _minicode_approval_to_codex_request(thread_id, turn_id, request_id, spec[0], spec[1])
-            req_task = asyncio.create_task(session.send_request(method, req_params))
+            next_req_id = getattr(session, "next_request_id", None)
+            if callable(next_req_id):
+                rpc_request_id = str(next_req_id())
+                req_coro = session.send_request(method, req_params, request_id=rpc_request_id)
+            else:
+                rpc_request_id = request_id
+                req_coro = session.send_request(method, req_params)
+            req_task = asyncio.create_task(req_coro)
             cancel_task = asyncio.create_task(active_turn.cancel_event.wait())
             try:
                 done, _ = await asyncio.wait(
@@ -683,14 +1410,20 @@ async def run_thread_turn(
                 if not cancel_task.done():
                     cancel_task.cancel()
                     await asyncio.gather(cancel_task, return_exceptions=True)
+                await _safe_notify("serverRequest/resolved", {"threadId": thread_id, "requestId": rpc_request_id})
             digest = spec[1].get("request_digest")
             if digest and "request_digest" not in decision:
                 decision["request_digest"] = str(digest)
-            await _safe_notify("serverRequest/resolved", {"threadId": thread_id, "turnId": turn_id, "itemId": request_id})
             if not fut.done():
                 fut.set_result(decision)
             return decision
 
+        runtime = default_runtime()
+        store_id = await to_thread_cancel_safe(repo.store_instance_id)
+        thread_runtime = service.thread_runtime(store_id, thread_id)
+        journal = runtime.execution_journal(
+            execution_journal_owner("conversation", store_id, thread_id)
+        )
         sdk_session = create_session(
             session_id=thread_id,
             llm=llm_adapter,
@@ -698,137 +1431,476 @@ async def run_thread_turn(
             artifact_store=artifact_store,
             permission_checker=permission_checker,
             permission_context=permission_context,
+            permission_grants=thread_runtime.permission_grants,
             approval_handler=approval_handler,
             context_builder=context_builder,
             workspace_root=cwd,
             config=config,
-            metadata={"conversation_id": thread_id, "run_id": turn_id},
+            background_manager=getattr(service, "_background_manager", None),
+            environment_manager=(
+                service.environment_manager()
+                if callable(getattr(service, "environment_manager", None))
+                else None
+            ),
+            metadata={
+                "conversation_id": thread_id,
+                "run_id": turn_id,
+                "assistant_message_id": assistant_msg_id,
+                "collaboration_mode": collab_mode,
+                **(
+                    {"collaboration_mode_developer_instructions": collab_dev_inst}
+                    if collab_dev_inst is not None
+                    else {}
+                ),
+            },
         )
 
         active_turn.turn_input_queue.begin_turn(turn_id)
 
-        async def _persist_steered_user(steer_content: str, steer_attachments: tuple[dict[str, Any], ...] | list[dict[str, Any]], user_msg_id: str) -> None:
+        async def _persist_steered_user(
+            steer_content: str,
+            steer_attachments: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+            user_msg_id: str,
+            steer_skills: tuple[dict[str, str], ...] | list[dict[str, str]] = (),
+        ) -> None:
             _pop_steer_mirror(active_turn.steer_queue, steer_content)
+            steer_entry: dict[str, Any] = {
+                "id": user_msg_id or f"usr_{uuid.uuid4().hex}",
+                "role": "user",
+                "content": steer_content,
+                "attachments": [dict(a) for a in steer_attachments],
+                "turn_id": turn_id,
+                "steered": True,
+            }
+            if steer_skills:
+                steer_entry["skills"] = [dict(s) for s in steer_skills]
             await to_thread_cancel_safe(
                 repo.append_transcript_message,
                 thread_id,
-                {
-                    "id": user_msg_id or f"usr_{uuid.uuid4().hex}",
-                    "role": "user",
-                    "content": steer_content,
-                    "attachments": [dict(a) for a in steer_attachments],
-                    "turn_id": turn_id,
-                    "steered": True,
-                },
+                steer_entry,
             )
 
         async def _on_steer_consumed(item: TurnInput) -> None:
-            await _persist_steered_user(item.content, item.attachments, item.user_message_id)
+            await _persist_steered_user(
+                item.content,
+                item.attachments,
+                item.user_message_id,
+                item.selected_skills,
+            )
+
+        goals_enabled = config.feature_flags.enabled("goals")
+        if not goals_enabled:
+            wall_clock = thread_runtime.goal_wall_clock
+            wall_clock.clear_active(wall_clock.goal_id)
+        if goals_enabled and not is_plan_collaboration_mode:
+            from backend.services.goal_runtime import GoalTurnAccounting
+
+            goal_accounting = await to_thread_cancel_safe(
+                lambda: GoalTurnAccounting(
+                    repo,
+                    thread_id,
+                    wall_clock=thread_runtime.goal_wall_clock,
+                )
+            )
+        else:
+            goal_accounting = None
+
+        def _goal_state_key(serialized_goal: Mapping[str, Any]) -> tuple[Any, ...]:
+            return (
+                serialized_goal.get("threadId"),
+                serialized_goal.get("objective"),
+                serialized_goal.get("status"),
+                serialized_goal.get("tokenBudget"),
+                serialized_goal.get("tokensUsed"),
+                serialized_goal.get("timeUsedSeconds"),
+            )
+
+        initial_serialized_goal = service._serialize_thread_goal(
+            getattr(record, "goal", None),
+            thread_id=thread_id,
+        )
+        if initial_serialized_goal is not None:
+            last_notified_goal_key = _goal_state_key(initial_serialized_goal)
+
+        async def _notify_goal_updated(
+            raw_goal: Mapping[str, Any] | None,
+            *,
+            target_thread_id: str = thread_id,
+            force: bool = False,
+        ) -> None:
+            nonlocal last_notified_goal_key
+            serialized = service._serialize_thread_goal(raw_goal, thread_id=target_thread_id)
+            if serialized is None:
+                return
+            state_key = _goal_state_key(serialized)
+            if not force and target_thread_id == thread_id and state_key == last_notified_goal_key:
+                return
+            if target_thread_id == thread_id:
+                last_notified_goal_key = state_key
+            try:
+                await service._broadcast_notification(
+                    "thread/goal/updated",
+                    {"threadId": target_thread_id, "goal": serialized},
+                    trigger_session=session,
+                )
+            except Exception:
+                pass
 
         run_context = RunContext(
             cancel_event=active_turn.cancel_event,
+            agent_runtime=runtime,
+            execution_journal=journal,
             turn_input_queue=active_turn.turn_input_queue,
             acknowledge_consumed_turn_input=_on_steer_consumed,
+            model_execution=model_execution,
+            conversation_repository=repo,
+            environment_thread_runtime=thread_runtime,
+            goal_accounting=goal_accounting,
+            skill_manager=turn_skill_manager,
         )
+
+        async def _persist_compaction_item(cid: str, source_label: str = "automatic") -> None:
+            if record is None or active_turn.termination_reason == "deleted":
+                return
+            now_ms = int(time.time() * 1000)
+            try:
+                await to_thread_cancel_safe(
+                    repo.upsert_transcript_message,
+                    thread_id,
+                    {
+                        "id": cid,
+                        "role": "system",
+                        "content": "",
+                        "turn_id": turn_id,
+                        "timestamp": now_ms,
+                        "blocks": [
+                            {
+                                "type": "process",
+                                "id": cid,
+                                "itemKind": "context_compaction",
+                                "content": "",
+                                "source": source_label,
+                                "status": "completed",
+                            }
+                        ],
+                    },
+                )
+            except Exception:
+                pass
+            await _persist_turn_progress("in_progress")
+
+        async def _emit_plan_stream_events(
+            msg_id: str,
+            events: list[tuple[str, str]],
+            *,
+            record_final: bool = True,
+        ) -> None:
+            nonlocal active_plan_item_id, active_plan_chunks, plan_item_counter
+            for kind, piece in events:
+                if kind == "normal" and piece:
+                    if msg_id not in started_messages:
+                        started_messages.add(msg_id)
+                        meta = pending_agent_message_meta.get(msg_id)
+                        started_item = (
+                            _build_v2_agent_message_item(msg_id, "", meta)
+                            if meta is not None
+                            else {"id": msg_id, "type": "agentMessage", "text": ""}
+                        )
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": started_item,
+                        })
+                    message_text_by_id.setdefault(msg_id, []).append(piece)
+                    if record_final:
+                        final_chunks.append(piece)
+                    await session.notify("item/agentMessage/delta", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": msg_id,
+                        "delta": piece,
+                    })
+                elif kind == "plan_start":
+                    plan_item_counter += 1
+                    pid = f"{turn_id}-plan" if plan_item_counter == 1 else f"{turn_id}-plan-{plan_item_counter}"
+                    active_plan_item_id = pid
+                    active_plan_chunks = []
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": {"id": pid, "type": "plan", "text": ""},
+                    })
+                elif kind == "plan_delta" and piece:
+                    if active_plan_item_id is None:
+                        plan_item_counter += 1
+                        pid = f"{turn_id}-plan" if plan_item_counter == 1 else f"{turn_id}-plan-{plan_item_counter}"
+                        active_plan_item_id = pid
+                        active_plan_chunks = []
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": pid, "type": "plan", "text": ""},
+                        })
+                    active_plan_chunks.append(piece)
+                    await session.notify("item/plan/delta", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "itemId": active_plan_item_id,
+                        "delta": piece,
+                    })
+                elif kind == "plan_end":
+                    if active_plan_item_id is not None:
+                        pid = active_plan_item_id
+                        plan_text = "".join(active_plan_chunks)
+                        active_plan_item_id = None
+                        active_plan_chunks = []
+                        turn_plan_items.append({"id": pid, "text": plan_text, "completed": True})
+                        await session.notify("item/completed", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": {"id": pid, "type": "plan", "text": plan_text},
+                        })
+                        await _persist_turn_progress("in_progress")
+
+        async def _handle_runtime_item_event(phase_event: str, event_data: Mapping[str, Any]) -> None:
+            raw_item = dict(event_data.get("item") or {})
+            fallback_id = str(event_data.get("item_id") or event_data.get("tool_call_id") or event_data.get("id") or f"msg_{turn_id}")
+            msg_id = str(raw_item.get("id") or fallback_id)
+            raw_type = str(raw_item.get("type") or "agentMessage")
+            norm_type = (
+                "agentMessage"
+                if raw_type in {"agent_message", "agentMessage"}
+                else "contextCompaction"
+                if raw_type in {"context_compaction", "contextCompaction"}
+                else raw_type
+            )
+
+            if norm_type == "contextCompaction":
+                src = str(raw_item.get("source") or "automatic")
+                if phase_event in {"agent_message.started", "item.started"}:
+                    if msg_id in started_compactions:
+                        return
+                    started_compactions.add(msg_id)
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": {"id": msg_id, "type": "contextCompaction", "completed": False},
+                    })
+                    return
+                if msg_id in completed_compactions:
+                    return
+                if msg_id not in started_compactions:
+                    started_compactions.add(msg_id)
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": {"id": msg_id, "type": "contextCompaction", "completed": False},
+                    })
+                completed_compactions.add(msg_id)
+                await session.notify("item/completed", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {"id": msg_id, "type": "contextCompaction"},
+                })
+                await _persist_compaction_item(msg_id, src)
+                return
+
+            if norm_type == "agentMessage":
+                is_async_delivery = (
+                    str(raw_item.get("delivery") or "").strip().lower() == "async"
+                    or raw_item.get("questions") is not None
+                )
+                if phase_event in {"agent_message.started", "item.started"}:
+                    if msg_id in started_messages:
+                        return
+                    if is_plan_collaboration_mode and not is_async_delivery and not str(raw_item.get("text") or ""):
+                        pending_agent_message_meta[msg_id] = dict(raw_item)
+                        return
+                    started_messages.add(msg_id)
+                    await session.notify("item/started", {
+                        "threadId": thread_id,
+                        "turnId": turn_id,
+                        "item": _build_v2_agent_message_item(msg_id, str(raw_item.get("text") or ""), raw_item),
+                    })
+                    return
+
+                if msg_id in completed_messages:
+                    return
+                text_val = str(raw_item.get("text") or "")
+                if is_plan_collaboration_mode and not is_async_delivery:
+                    source = str(raw_item.get("source") or "model_final")
+                    record_final = source in {"model_final", "reply", "partial"}
+                    parser = plan_parsers_by_msg_id.pop(msg_id, None)
+                    if parser is not None:
+                        await _emit_plan_stream_events(msg_id, parser.finish(), record_final=record_final)
+                    elif text_val and msg_id not in message_text_by_id:
+                        fresh = ProposedPlanStreamParser()
+                        await _emit_plan_stream_events(
+                            msg_id,
+                            fresh.feed(text_val) + fresh.finish(),
+                            record_final=record_final,
+                        )
+                    pending_agent_message_meta.pop(msg_id, None)
+                    streamed_chunks = message_text_by_id.pop(msg_id, None)
+                    final_item_text = "".join(streamed_chunks or [])
+                    was_started = msg_id in started_messages
+                    started_messages.discard(msg_id)
+                    completed_messages.add(msg_id)
+                    if was_started or final_item_text:
+                        v2_item = _build_v2_agent_message_item(msg_id, final_item_text, raw_item)
+                        await session.notify("item/completed", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": v2_item,
+                        })
+                    await _persist_turn_progress("in_progress")
+                    return
+
+                streamed_chunks = message_text_by_id.pop(msg_id, None)
+                if not is_async_delivery and text_val and streamed_chunks is None:
+                    source = str(raw_item.get("source") or "model_final")
+                    if source in {"model_final", "reply", "partial"}:
+                        final_chunks.append(text_val)
+                final_item_text = "".join(streamed_chunks or []) or text_val
+                started_messages.discard(msg_id)
+                completed_messages.add(msg_id)
+                v2_item = _build_v2_agent_message_item(msg_id, final_item_text, raw_item)
+                if is_async_delivery and msg_id not in seen_async_item_ids:
+                    seen_async_item_ids.add(msg_id)
+                    turn_async_items.append(copy.deepcopy(v2_item))
+                await session.notify("item/completed", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": v2_item,
+                })
+                await _persist_turn_progress("in_progress")
+                return
+
+            if phase_event in {"agent_message.started", "item.started"}:
+                await session.notify("item/started", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": {**raw_item, "id": msg_id, "type": norm_type},
+                })
+            else:
+                await session.notify("item/completed", {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": raw_item,
+                })
+
+        def _record_approval_spec(event_type: str, data: Mapping[str, Any], fallback_item_id: str = "") -> None:
+            req_id = str(data.get("tool_call_id") or data.get("request_id") or data.get("item_id") or data.get("id") or fallback_item_id)
+            if not req_id:
+                return
+            tname = "request_user_input" if event_type == "request_user_input" else str(data.get("tool_name") or data.get("name") or "run_command")
+            raw_args = data.get("args")
+            merged_spec = dict(raw_args) if isinstance(raw_args, dict) and raw_args else dict(data)
+            for key in (
+                "display_command",
+                "cwd",
+                "reason",
+                "request_digest",
+                "proposed_execpolicy_amendment",
+                "available_decisions",
+                "questions",
+                "changes",
+                "files",
+                "permissions",
+                "environment_id",
+                "started_at_ms",
+            ):
+                if key not in data or data[key] is None:
+                    continue
+                if key == "permissions":
+                    if isinstance(data[key], Mapping) and data[key]:
+                        merged_spec[key] = dict(data[key])
+                elif key == "started_at_ms":
+                    if not isinstance(data[key], bool):
+                        merged_spec[key] = data[key]
+                elif key in {"cwd", "environment_id"}:
+                    if data[key]:
+                        merged_spec[key] = data[key]
+                elif not merged_spec.get(key):
+                    merged_spec[key] = data[key]
+            if "command" in data and data["command"] is not None and "command" not in merged_spec:
+                merged_spec["command"] = data["command"]
+            approval_specs[req_id] = (tname, merged_spec)
+
+        async def _on_runtime_emit(event_type: str, event_data: Mapping[str, Any]) -> None:
+            if not isinstance(event_data, Mapping):
+                return
+            if event_type in {"approval_request", "request_user_input"}:
+                _record_approval_spec(event_type, event_data)
+                return
+            if event_type == "goal.updated":
+                raw_goal = event_data.get("goal")
+                if isinstance(raw_goal, Mapping):
+                    target_tid = str(event_data.get("conversation_id") or thread_id).strip() or thread_id
+                    src = str(event_data.get("source") or "").strip()
+                    await _notify_goal_updated(
+                        raw_goal,
+                        target_thread_id=target_tid,
+                        force=(src in {"create_goal", "update_goal"}),
+                    )
+                return
+            if event_type in {"item.started", "item.completed"}:
+                raw_item = event_data.get("item")
+                if isinstance(raw_item, Mapping):
+                    rtype = str(raw_item.get("type") or "")
+                    if rtype in {"agent_message", "agentMessage", "context_compaction", "contextCompaction"}:
+                        await _handle_runtime_item_event(event_type, event_data)
 
         current_prompt = prompt
         current_attachments = attachments
+        current_selected_skills = list(selected_skills)
         while True:
-            query_kwargs: dict[str, Any] = {"run_context": run_context}
+            query_kwargs: dict[str, Any] = {
+                "run_context": run_context,
+                "emit_event": _on_runtime_emit,
+            }
             if current_attachments:
                 query_kwargs["attachments"] = current_attachments
+            if current_selected_skills:
+                query_kwargs["metadata"] = {"selected_skills": current_selected_skills}
             async for event in sdk_session.query(current_prompt, **query_kwargs):
                 etype = event.type
                 data = event.data or {}
                 item_id = str(data.get("item_id") or data.get("tool_call_id") or data.get("id") or f"msg_{turn_id}")
 
                 if etype in {"approval_request", "request_user_input"}:
-                    req_id = str(data.get("tool_call_id") or data.get("request_id") or item_id)
-                    tname = "request_user_input" if etype == "request_user_input" else str(data.get("tool_name") or data.get("name") or "run_command")
-                    raw_args = data.get("args")
-                    merged_spec = dict(raw_args) if isinstance(raw_args, dict) and raw_args else dict(data)
-                    for key in (
-                        "display_command",
-                        "cwd",
-                        "reason",
-                        "request_digest",
-                        "proposed_execpolicy_amendment",
-                        "available_decisions",
-                        "questions",
-                        "changes",
-                        "files",
-                        "permissions",
-                    ):
-                        if key in data and data[key] is not None and not merged_spec.get(key):
-                            merged_spec[key] = data[key]
-                    if "command" in data and data["command"] is not None and "command" not in merged_spec:
-                        merged_spec["command"] = data["command"]
-                    approval_specs[req_id] = (tname, merged_spec)
-                elif etype in {"agent_message.started", "item.started"}:
-                    raw_item = dict(data.get("item") or {})
-                    msg_id = str(raw_item.get("id") or item_id)
-                    raw_type = str(raw_item.get("type") or "agentMessage")
-                    norm_type = "agentMessage" if raw_type in {"agent_message", "agentMessage"} else raw_type
-                    if norm_type == "agentMessage":
-                        started_messages.add(msg_id)
-                        await session.notify("item/started", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": {"id": msg_id, "type": "agentMessage", "text": str(raw_item.get("text") or "")},
-                        })
-                    else:
-                        await session.notify("item/started", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": {**raw_item, "id": msg_id, "type": norm_type},
-                        })
+                    _record_approval_spec(etype, data, fallback_item_id=item_id)
+                elif etype in {"agent_message.started", "item.started", "item.completed"}:
+                    await _handle_runtime_item_event(etype, data)
+                elif etype == "context_compacted":
+                    cid = str(data.get("compaction_item_id") or f"compact_{uuid.uuid4().hex[:8]}")
+                    src = str(data.get("source") or "automatic")
+                    await _handle_runtime_item_event(
+                        "item.completed",
+                        {"item": {"id": cid, "type": "context_compaction", "source": src}},
+                    )
                 elif etype in {"agent_message.delta", "text_chunk"}:
                     delta = str(data.get("delta") if data.get("delta") is not None else (data.get("content") or ""))
                     if delta:
-                        if item_id not in started_messages:
-                            started_messages.add(item_id)
-                            await session.notify("item/started", {
+                        if is_plan_collaboration_mode:
+                            parser = plan_parsers_by_msg_id.setdefault(item_id, ProposedPlanStreamParser())
+                            await _emit_plan_stream_events(item_id, parser.feed(delta), record_final=True)
+                        else:
+                            if item_id not in started_messages:
+                                started_messages.add(item_id)
+                                await session.notify("item/started", {
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "item": {"id": item_id, "type": "agentMessage", "text": ""},
+                                })
+                            message_text_by_id.setdefault(item_id, []).append(delta)
+                            final_chunks.append(delta)
+                            await session.notify("item/agentMessage/delta", {
                                 "threadId": thread_id,
                                 "turnId": turn_id,
-                                "item": {"id": item_id, "type": "agentMessage", "text": ""},
+                                "itemId": item_id,
+                                "delta": delta,
                             })
-                        message_text_by_id.setdefault(item_id, []).append(delta)
-                        final_chunks.append(delta)
-                        await session.notify("item/agentMessage/delta", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "itemId": item_id,
-                            "delta": delta,
-                        })
-                elif etype == "item.completed":
-                    raw_item = dict(data.get("item") or {})
-                    msg_id = str(raw_item.get("id") or item_id)
-                    raw_type = str(raw_item.get("type") or "")
-                    if raw_type in {"agent_message", "agentMessage"}:
-                        text_val = str(raw_item.get("text") or "")
-                        streamed_chunks = message_text_by_id.pop(msg_id, None)
-                        if text_val and streamed_chunks is None:
-                            source = str(raw_item.get("source") or "model_final")
-                            if source in {"model_final", "reply", "partial"}:
-                                final_chunks.append(text_val)
-                        final_item_text = "".join(streamed_chunks or []) or text_val
-                        started_messages.discard(msg_id)
-                        completed_messages.add(msg_id)
-                        await session.notify("item/completed", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": {
-                                "id": msg_id,
-                                "type": "agentMessage",
-                                "text": final_item_text,
-                            },
-                        })
-                    else:
-                        await session.notify("item/completed", {
-                            "threadId": thread_id,
-                            "turnId": turn_id,
-                            "item": raw_item,
-                        })
                 elif etype in {"thinking", "thinking_delta"}:
                     visibility = str(data.get("visibility") or "").strip().lower()
                     delta = str(data.get("content") if data.get("content") is not None else (data.get("delta") or ""))
@@ -844,33 +1916,89 @@ async def run_thread_turn(
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     tname = str(data.get("name") or data.get("tool_name") or "run_command")
                     targs = dict(data.get("args") if isinstance(data.get("args"), dict) else (data.get("arguments") or {}))
+                    tool_visibility = str(data.get("visibility") or "").strip().lower()
+                    tool_private_only = data.get("private_model_only") is True
+                    tool_hidden = _is_hidden_visibility(data)
+                    merged_command_id = ""
+                    if tname == "monitor":
+                        candidate_cmd_id = str(targs.get("command_id") or "").strip()
+                        tracked_getter = getattr(service, "get_tracked_command_execution", None)
+                        tracked_entry = (
+                            tracked_getter(thread_id, candidate_cmd_id)
+                            if candidate_cmd_id and callable(tracked_getter)
+                            else None
+                        )
+                        if tracked_entry is not None:
+                            merged_command_id = candidate_cmd_id
+                    prior_entry = active_tool_items.get(call_id) or {}
+                    interaction_already_sent = bool(prior_entry.get("interaction_notified"))
                     active_tool_items[call_id] = {
                         "id": call_id,
                         "name": tname,
                         "args": targs,
-                        "output_chunks": [],
+                        "output_chunks": list(prior_entry.get("output_chunks") or []),
+                        "visibility": tool_visibility,
+                        "private_model_only": tool_private_only,
+                        "hidden": tool_hidden,
+                        "merged_command_id": merged_command_id,
+                        "interaction_notified": interaction_already_sent,
                     }
-                    await session.notify("item/started", {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "item": build_v2_tool_item(call_id, tname, targs, status="inProgress"),
-                    })
+                    if merged_command_id:
+                        if (
+                            not interaction_already_sent
+                            and str(targs.get("action") or "").strip().lower() == "write_stdin"
+                        ):
+                            tracked_entry = service.get_tracked_command_execution(thread_id, merged_command_id)
+                            if tracked_entry is not None:
+                                active_tool_items[call_id]["interaction_notified"] = True
+                                await service._notify_thread_subscribers(
+                                    thread_id,
+                                    "item/commandExecution/terminalInteraction",
+                                    {
+                                        "threadId": thread_id,
+                                        "turnId": tracked_entry["turn_id"],
+                                        "itemId": tracked_entry["item_id"],
+                                        "processId": merged_command_id,
+                                        "stdin": str(targs.get("chars") or ""),
+                                    },
+                                    trigger_session=session,
+                                )
+                    elif not tool_hidden and map_tool_name_to_v2_item_type(tname) != "imageView":
+                        await session.notify("item/started", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": build_v2_tool_item(call_id, tname, targs, status="inProgress"),
+                        })
                 elif etype == "tool_output_delta":
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     delta = str(data.get("output") if data.get("output") is not None else (data.get("delta") or ""))
+                    prior = active_tool_items.get(call_id) or {}
                     if call_id in active_tool_items and delta:
                         active_tool_items[call_id]["output_chunks"].append(delta)
-                    await session.notify("item/commandExecution/outputDelta", {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "itemId": call_id,
-                        "delta": delta,
-                    })
+                    tool_hidden = bool(prior.get("hidden")) or _is_hidden_visibility(data)
+                    if not tool_hidden and not prior.get("merged_command_id"):
+                        await session.notify("item/commandExecution/outputDelta", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": call_id,
+                            "delta": delta,
+                        })
                 elif etype == "tool_result":
                     call_id = str(data.get("id") or data.get("tool_call_id") or item_id)
                     prior = active_tool_items.get(call_id) or {}
                     tname = str(prior.get("name") or data.get("tool_name") or data.get("name") or "run_command")
-                    targs = prior.get("args") if isinstance(prior.get("args"), dict) else {}
+                    targs = dict(prior.get("args") if isinstance(prior.get("args"), dict) else (data.get("args") if isinstance(data.get("args"), dict) else {}))
+                    merged_command_id = str(prior.get("merged_command_id") or "").strip()
+                    if merged_command_id:
+                        sync_fn = getattr(service, "sync_tracked_command_execution", None)
+                        if callable(sync_fn):
+                            await sync_fn(
+                                merged_command_id,
+                                thread_id=thread_id,
+                                tool_result_data=data,
+                                trigger_session=session,
+                            )
+                        continue
                     raw_summary = data.get("summary")
                     raw_content = data.get("content")
                     raw_output = data.get("output")
@@ -883,23 +2011,136 @@ async def run_thread_turn(
                         output_text = str(raw_output)
                     else:
                         output_text = streamed
-                    is_error = bool(data.get("is_error")) or str(data.get("status") or "").strip().lower() in {"failed", "error"}
-                    item_status = "failed" if is_error else "completed"
+                    is_error = (
+                        bool(data.get("is_error"))
+                        or str(data.get("status") or "").strip().lower() in {"failed", "error", "timeout", "cancelled"}
+                    )
                     exit_code = data.get("exit_code", data.get("exitCode"))
-                    await session.notify("item/completed", {
-                        "threadId": thread_id,
-                        "turnId": turn_id,
-                        "item": build_v2_tool_item(
-                            call_id,
-                            tname,
-                            targs,
-                            status=item_status,
-                            output=output_text,
-                            is_error=is_error,
-                            exit_code=exit_code if isinstance(exit_code, int) else None,
-                        ),
-                    })
-                    call_record: dict[str, Any] = {
+                    command_id = str(
+                        data.get("command_id")
+                        or data.get("process_id")
+                        or data.get("processId")
+                        or ""
+                    ).strip() or None
+                    process_status = str(data.get("process_status") or "").strip().lower()
+                    tool_visibility = str(data.get("visibility") or prior.get("visibility") or "").strip().lower()
+                    tool_private_only = bool(prior.get("private_model_only")) or (data.get("private_model_only") is True)
+                    tool_hidden = bool(prior.get("hidden")) or _is_hidden_visibility(data)
+                    v2_item_type = map_tool_name_to_v2_item_type(tname)
+                    if v2_item_type == "commandExecution":
+                        bg_mgr = getattr(service, "_background_manager", None)
+                        live_cmd = (
+                            bg_mgr.get_status(command_id, conversation_id=thread_id)
+                            if command_id and bg_mgr is not None and callable(getattr(bg_mgr, "get_status", None))
+                            else None
+                        )
+                        if live_cmd is not None and not str(targs.get("cwd") or targs.get("workdir") or "").strip():
+                            live_cwd = str(getattr(live_cmd, "cwd", "") or "").strip()
+                            if live_cwd:
+                                targs["cwd"] = live_cwd
+                        if command_id and process_status == "running":
+                            live_output = str(
+                                data.get("stdout_preview")
+                                if data.get("stdout_preview") is not None
+                                else streamed
+                            )
+                            call_record: dict[str, Any] = {
+                                "id": call_id,
+                                "name": tname,
+                                "args": targs,
+                                "status": "inProgress",
+                                "processId": command_id,
+                                "summary": live_output,
+                                "isError": False,
+                            }
+                            if tool_visibility:
+                                call_record["visibility"] = tool_visibility
+                            if tool_private_only:
+                                call_record["private_model_only"] = True
+                            turn_tool_calls.append(call_record)
+                            register_fn = getattr(service, "register_command_execution", None)
+                            if callable(register_fn):
+                                register_fn(
+                                    command_id=command_id,
+                                    thread_id=thread_id,
+                                    turn_id=turn_id,
+                                    assistant_msg_id=assistant_msg_id,
+                                    item_id=call_id,
+                                    tool_name=tname,
+                                    args=targs,
+                                    call_record=call_record,
+                                    last_output=live_output,
+                                    trigger_session=session,
+                                )
+                            await _persist_turn_progress("in_progress")
+                            if not tool_hidden:
+                                await session.notify("item/started", {
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "item": build_v2_tool_item(
+                                        call_id,
+                                        tname,
+                                        targs,
+                                        status="inProgress",
+                                        output=live_output,
+                                        is_error=False,
+                                        process_id=command_id,
+                                    ),
+                                })
+                            if live_cmd is not None and str(getattr(live_cmd, "status", "") or "").strip().lower() != "running":
+                                finalize_fn = getattr(service, "finalize_command_execution", None)
+                                if callable(finalize_fn):
+                                    await finalize_fn(command_id, live_cmd, trigger_session=session)
+                            continue
+                        cmd_failed = (
+                            is_error
+                            or process_status in {"failed", "cancelled", "timeout"}
+                            or (isinstance(exit_code, int) and exit_code != 0)
+                        )
+                        is_error = cmd_failed
+                        item_status = "failed" if cmd_failed else "completed"
+                        if command_id and data.get("stdout_preview") is not None:
+                            output_text = str(data.get("stdout_preview") or "")
+                    else:
+                        item_status = "failed" if is_error else "completed"
+                    if v2_item_type == "fileChange" and isinstance(data.get("diff"), Mapping):
+                        resolved_changes = _structured_diff_to_v2_changes(data.get("diff"))
+                        if resolved_changes:
+                            targs["changes"] = resolved_changes
+                    if not tool_hidden:
+                        is_image_view = v2_item_type == "imageView"
+                        if is_image_view:
+                            if not is_error:
+                                resolved_path = _extract_image_view_path(targs, data, output_text)
+                                if resolved_path:
+                                    targs["path"] = resolved_path
+                            started_item = build_v2_tool_item(
+                                call_id,
+                                tname,
+                                targs,
+                                status="inProgress",
+                                is_error=is_error,
+                            )
+                            await session.notify("item/started", {
+                                "threadId": thread_id,
+                                "turnId": turn_id,
+                                "item": started_item,
+                            })
+                        await session.notify("item/completed", {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "item": build_v2_tool_item(
+                                call_id,
+                                tname,
+                                targs,
+                                status=item_status,
+                                output=output_text,
+                                is_error=is_error,
+                                exit_code=exit_code if isinstance(exit_code, int) else None,
+                                process_id=command_id,
+                            ),
+                        })
+                    call_record = {
                         "id": call_id,
                         "name": tname,
                         "args": targs,
@@ -907,9 +2148,16 @@ async def run_thread_turn(
                         "summary": output_text,
                         "isError": is_error,
                     }
+                    if command_id:
+                        call_record["processId"] = command_id
+                    if tool_visibility:
+                        call_record["visibility"] = tool_visibility
+                    if tool_private_only:
+                        call_record["private_model_only"] = True
                     if isinstance(exit_code, int):
                         call_record["exitCode"] = exit_code
                     turn_tool_calls.append(call_record)
+                    await _persist_turn_progress("in_progress")
                 elif etype == "turn.diff.updated":
                     await session.notify("turn/diff/updated", {
                         "threadId": thread_id,
@@ -922,6 +2170,16 @@ async def run_thread_turn(
                         "turnId": turn_id,
                         **data,
                     })
+                elif etype == "goal.updated":
+                    raw_goal = data.get("goal")
+                    if isinstance(raw_goal, Mapping):
+                        target_tid = str(data.get("conversation_id") or thread_id).strip() or thread_id
+                        src = str(data.get("source") or "").strip()
+                        await _notify_goal_updated(
+                            raw_goal,
+                            target_thread_id=target_tid,
+                            force=(src in {"create_goal", "update_goal"}),
+                        )
                 elif etype == "done":
                     usage = data.get("usage")
                     if isinstance(usage, dict):
@@ -937,20 +2195,36 @@ async def run_thread_turn(
                             },
                         })
                     done_status = str(data.get("status") or "").strip().lower()
+                    done_reason = str(data.get("reason") or "").strip()
                     if done_status == "cancelled":
                         status = "interrupted"
+                        error_payload = None
                     elif done_status == "failed":
                         status = "failed"
                         if error_payload is None:
-                            error_payload = {"message": str(data.get("reason") or "Turn failed")}
+                            error_payload = recoverable_error_payload or {"message": str(data.get("reason") or "Turn failed")}
+                    elif done_status == "partial" and recoverable_error_payload is not None:
+                        # A retained partial reply after a provider error did
+                        # not recover successfully. Preserve the existing v2
+                        # failure projection and its original diagnostic.
+                        status = "failed"
+                        error_payload = error_payload or recoverable_error_payload
+                    recoverable_error_payload = None
                 elif etype == "error":
-                    status = "failed"
-                    error_payload = {"message": str(data.get("message") or data.get("error") or "Turn failed")}
+                    event_error = {"message": str(data.get("message") or data.get("error") or "Turn failed")}
+                    # Source StreamError notifies the client without failing
+                    # the turn. Keep its detail only if the SDK later seals
+                    # this operation as failed; terminal errors remain final.
+                    if bool(data.get("recoverable")):
+                        recoverable_error_payload = event_error
+                    else:
+                        status = "failed"
+                        error_payload = event_error
                     await session.notify("error", {
                         "threadId": thread_id,
                         "turnId": turn_id,
                         "willRetry": bool(data.get("recoverable")),
-                        "error": error_payload,
+                        "error": event_error,
                     })
 
             if active_turn.cancel_event.is_set() or status != "completed":
@@ -958,9 +2232,19 @@ async def run_thread_turn(
             next_steer = active_turn.turn_input_queue.pop_steer()
             if next_steer is None:
                 break
-            await _persist_steered_user(next_steer.content, next_steer.attachments, next_steer.user_message_id)
+            await _persist_steered_user(
+                next_steer.content,
+                next_steer.attachments,
+                next_steer.user_message_id,
+                next_steer.selected_skills,
+            )
             current_prompt = next_steer.content
             current_attachments = list(next_steer.attachments)
+            current_selected_skills = list(next_steer.selected_skills)
+
+        for pending_msg_id, pending_parser in list(plan_parsers_by_msg_id.items()):
+            plan_parsers_by_msg_id.pop(pending_msg_id, None)
+            await _emit_plan_stream_events(pending_msg_id, pending_parser.finish(), record_final=True)
 
         for msg_id in started_messages:
             if msg_id not in completed_messages:
@@ -989,86 +2273,81 @@ async def run_thread_turn(
         active_turn.turn_input_queue.seal_and_drain_commands()
         if active_turn.cancel_event.is_set() and status == "completed":
             status = "interrupted"
+        if status == "interrupted":
+            # Cancellation owns this outcome. Earlier provider errors are
+            # already notified and are not an error attached to the abort.
+            error_payload = None
         if sdk_session is not None:
             try:
                 await sdk_session.aclose()
             except Exception:
                 pass
+        if (
+            run_context is not None
+            and run_context.environment_thread_runtime is not None
+            and getattr(run_context.environment_thread_runtime.thread_environments, "closed", False)
+        ):
+            run_context.environment_thread_runtime.thread_environments = None
         if artifact_store is not None:
             try:
                 artifact_store.shutdown()
             except Exception:
                 pass
-
-        assistant_text = "".join(final_chunks)
-        reasoning_text = "".join(reasoning_chunks)
-        can_persist_turn = False
-        if record is not None and active_turn.termination_reason != "deleted":
+        if owned_model_runtime is not None:
             try:
-                can_persist_turn = (
-                    await to_thread_cancel_safe(repo.get_conversation_summary, thread_id)
-                ) is not None
-            except Exception:
-                can_persist_turn = False
-
-        if can_persist_turn and (assistant_text or turn_tool_calls or reasoning_text or status != "completed" or bool(error_payload)):
-            blocks: list[dict[str, Any]] = []
-            if reasoning_text:
-                blocks.append({
-                    "type": "thinking",
-                    "content": reasoning_text,
-                    "source": "summary",
-                    "provider_reasoning_type": "reasoning_summary_text",
-                })
-            for call in turn_tool_calls:
-                blocks.append({"type": "tool_call", "record": call})
-            if assistant_text:
-                blocks.append({
-                    "type": "text",
-                    "content": assistant_text,
-                    "source": "partial" if status == "interrupted" else "model_final",
-                    "status": "partial" if status == "interrupted" else "completed",
-                })
-            assistant_msg: dict[str, Any] = {
-                "id": f"ast_{uuid.uuid4().hex}",
-                "role": "assistant",
-                "content": assistant_text,
-                "turn_id": turn_id,
-                "timestamp": int(time.time() * 1000),
-                "terminal_status": status,
-            }
-            if status == "failed" and isinstance(error_payload, dict) and error_payload:
-                assistant_msg["turn_error"] = copy.deepcopy(error_payload)
-                err_message = str(error_payload.get("message") or "").strip()
-                if err_message:
-                    assistant_msg["failure_message"] = err_message
-            if reasoning_text:
-                assistant_msg["thinking"] = reasoning_text
-            if turn_tool_calls:
-                assistant_msg["tool_calls"] = turn_tool_calls
-            if blocks:
-                assistant_msg["blocks"] = blocks
-            try:
-                await to_thread_cancel_safe(
-                    repo.append_transcript_message,
-                    thread_id,
-                    assistant_msg,
-                )
+                owned_model_runtime.retire()
             except Exception:
                 pass
 
-        if can_persist_turn and sdk_session is not None:
-            live_cb = getattr(sdk_session, "context_builder", None)
-            if live_cb is not None and callable(getattr(live_cb, "export_snapshot", None)):
-                try:
-                    exported = live_cb.export_snapshot()
-                    if isinstance(exported, dict):
-                        old_snap = getattr(record, "context_snapshot", None)
-                        if isinstance(old_snap, dict) and "app_server_policy" in old_snap:
-                            exported["app_server_policy"] = copy.deepcopy(old_snap["app_server_policy"])
-                        await to_thread_cancel_safe(repo.save_context_snapshot, thread_id, exported)
-                except Exception:
-                    pass
+        if (
+            run_context is not None
+            and run_context.goal_accounting is not None
+            and not run_context.goal_accounting.finished
+            and active_turn.termination_reason != "deleted"
+        ):
+            finish_status = (
+                "cancelled"
+                if status == "interrupted"
+                else "failed"
+                if status == "failed"
+                else (done_status if done_status in {"completed", "partial"} else "completed")
+            )
+            try:
+                finished_goal = await to_thread_cancel_safe(
+                    lambda: run_context.goal_accounting.finish(
+                        status=finish_status,
+                        reason=done_reason,
+                    )
+                )
+            except Exception:
+                finished_goal = None
+            if isinstance(finished_goal, Mapping):
+                serialized_final = service._serialize_thread_goal(finished_goal, thread_id=thread_id)
+                if serialized_final is not None:
+                    final_key = (
+                        serialized_final.get("threadId"),
+                        serialized_final.get("objective"),
+                        serialized_final.get("status"),
+                        serialized_final.get("tokenBudget"),
+                        serialized_final.get("tokensUsed"),
+                        serialized_final.get("timeUsedSeconds"),
+                    )
+                    if final_key != last_notified_goal_key:
+                        last_notified_goal_key = final_key
+                        try:
+                            await service._broadcast_notification(
+                                "thread/goal/updated",
+                                {"threadId": thread_id, "goal": serialized_final},
+                                trigger_session=session,
+                            )
+                        except Exception:
+                            pass
+
+        await _persist_turn_progress(
+            status,
+            error_payload,
+            persist_empty_assistant=(record is not None),
+        )
 
         if not completed_emitted:
             completed_emitted = True

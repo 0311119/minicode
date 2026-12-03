@@ -205,6 +205,8 @@ class ConversationSummary:
     projectless_browser_root: str = ""
     visualization_directory_uri: str = ""
     git_branch: str = ""
+    git_sha: str = ""
+    git_origin_url: str = ""
     worktree_path: str = ""
     git_isolated: bool = False
     goal: dict[str, Any] = field(default_factory=dict)
@@ -274,6 +276,8 @@ class ConversationSummary:
             projectless_browser_root=str(payload.get("projectless_browser_root") or ""),
             visualization_directory_uri=str(payload.get("visualization_directory_uri") or ""),
             git_branch=str(payload.get("git_branch") or ""),
+            git_sha=str(payload.get("git_sha") or ""),
+            git_origin_url=str(payload.get("git_origin_url") or ""),
             worktree_path=str(payload.get("worktree_path") or ""),
             git_isolated=bool(payload.get("git_isolated") or False),
             goal=dict(payload.get("goal") or {}),
@@ -338,6 +342,8 @@ class ConversationRecord:
     projectless_browser_root: str = ""
     visualization_directory_uri: str = ""
     git_branch: str = ""
+    git_sha: str = ""
+    git_origin_url: str = ""
     worktree_path: str = ""
     git_isolated: bool = False
     goal: dict[str, Any] = field(default_factory=dict)
@@ -389,6 +395,8 @@ class ConversationRecord:
             projectless_browser_root=self.projectless_browser_root,
             visualization_directory_uri=self.visualization_directory_uri,
             git_branch=self.git_branch,
+            git_sha=self.git_sha,
+            git_origin_url=self.git_origin_url,
             worktree_path=self.worktree_path,
             git_isolated=self.git_isolated,
             goal=dict(self.goal or {}),
@@ -484,6 +492,8 @@ class ConversationRecord:
             projectless_browser_root=str(payload.get("projectless_browser_root") or ""),
             visualization_directory_uri=str(payload.get("visualization_directory_uri") or ""),
             git_branch=str(payload.get("git_branch") or ""),
+            git_sha=str(payload.get("git_sha") or ""),
+            git_origin_url=str(payload.get("git_origin_url") or ""),
             worktree_path=str(payload.get("worktree_path") or ""),
             git_isolated=bool(payload.get("git_isolated") or False),
             goal=dict(payload.get("goal") or {}),

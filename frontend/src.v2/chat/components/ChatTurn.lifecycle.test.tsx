@@ -4,6 +4,7 @@ import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatTurn } from "./ChatTurn";
 import { handleChatStreamEvent } from "../chatStreamEvents";
+import { handleRuntimeEvent } from "../runtimeEvents";
 import { projectMessagesToTurns } from "../chatSurfaceState";
 import { hydrateMessages } from "../transcriptHydration";
 import { releaseConversationReadingState } from "../transcriptReadingState";
@@ -457,7 +458,7 @@ describe("real item/terminal disclosure and child roles", () => {
     expect(screen.getByText("Searched tool details")).toBeTruthy();
   });
 
-  it.each(["failed","partial","cancelled"] as const)("reopens automatically folded evidence when terminal status becomes %s", (status) => {
+  it.each(["partial","cancelled"] as const)("reopens automatically folded evidence when terminal status becomes %s", (status) => {
     const {rerender}=render(<ChatTurn turn={turn()} />);
     complete();rerender(<ChatTurn turn={turn()} />);
     expect(screen.queryByText("我会先查询来源并核对日期。")).toBeNull();
@@ -467,7 +468,7 @@ describe("real item/terminal disclosure and child roles", () => {
     expect(screen.getByLabelText("Agent 处理进度").getAttribute("data-collapsed")).toBe("false");
   });
 
-  it.each(["failed","partial","cancelled"] as const)("preserves an explicit collapse after %s and still lets the reader reopen", (status) => {
+  it.each(["failed","partial"] as const)("preserves an explicit collapse after %s and still lets the reader reopen", (status) => {
     const {rerender}=render(<ChatTurn turn={turn()} />);
     complete();rerender(<ChatTurn turn={turn()} />);
     fireEvent.click(screen.getByRole("button",{name:"展开处理步骤"}));
@@ -477,6 +478,84 @@ describe("real item/terminal disclosure and child roles", () => {
     expect(screen.queryByText("我会先查询来源并核对日期。")).toBeNull();
     fireEvent.click(screen.getByRole("button",{name:"展开处理步骤"}));
     expect(screen.getByText("我会先查询来源并核对日期。")).toBeTruthy();
+    expect(useAppStore.getState().draft).toBe("保留的草稿");
+  });
+
+  it.each([false, true])("keeps a final answer folded when the real failed terminal event arrives, child=%s", (child) => {
+    const { rerender } = render(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    complete();
+    rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    expect(screen.queryByText("我会先查询来源并核对日期。")).toBeNull();
+    handle({ type: "error", conversation_id: "lifecycle", message_id: "assistant", turn_id: "actual-turn",
+      message: "HTTP 429: Provider failure after a final answer", error_type: "api", recoverable: true });
+    handle({ type: "done", conversation_id: "lifecycle", message_id: "assistant", turn_id: "actual-turn", status: "failed",
+      reason: "provider_error", duration_ms: 196, usage: {} });
+    rerender(<ChatTurn turn={turn()} conversationId="lifecycle" isTranscriptMode={child} />);
+    expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
+    expect(screen.queryByText("我会先查询来源并核对日期。")).toBeNull();
+    expect(screen.getByText("完成验证。")).toBeTruthy();
+    expect(screen.getByText("用时 0秒")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toContain("HTTP 429: Provider failure after a final answer");
+    expect(useAppStore.getState().draft).toBe("保留的草稿");
+  });
+
+  it.each([false, true])("forces cancelled work inline despite a prior collapse, final=%s", (hasFinal) => {
+    const { container, rerender } = render(<ChatTurn turn={turn()} conversationId="lifecycle" />);
+    if (hasFinal) {
+      complete();
+      rerender(<ChatTurn turn={turn()} conversationId="lifecycle" />);
+      fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+      fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+    }
+    handle({ type: "done", conversation_id: "lifecycle", message_id: "assistant", turn_id: "actual-turn", status: "cancelled",
+      reason: "user_interrupted", duration_ms: 196, usage: {} });
+    rerender(<ChatTurn turn={turn()} conversationId="lifecycle" />);
+    expect(turn().status).toBe("interrupted");
+    expect(screen.getByText("我会先查询来源并核对日期。")).toBeTruthy();
+    expect(screen.getByLabelText("Agent 处理进度").getAttribute("data-collapsed")).toBe("false");
+    expect(container.querySelector("button.agent-loop-process-summary")).toBeNull();
+    expect(screen.getByRole("status", { name: "你在 0秒 后停止了" })).toBeTruthy();
+    if (hasFinal) expect(screen.getByText("完成验证。")).toBeTruthy();
+    expect(useAppStore.getState().draft).toBe("保留的草稿");
+  });
+
+  it("retains explicit activity-view folding for a cancelled turn", () => {
+    const view = render(<ChatTurn turn={turn()} conversationId="lifecycle" allowCollapseBeforeFinal />);
+    fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+    handle({ type: "done", conversation_id: "lifecycle", message_id: "assistant", turn_id: "actual-turn", status: "cancelled",
+      reason: "user_interrupted", duration_ms: 1000, usage: {} });
+    view.rerender(<ChatTurn turn={turn()} conversationId="lifecycle" allowCollapseBeforeFinal />);
+    expect(screen.queryByText("我会先查询来源并核对日期。")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+    expect(screen.getByText("我会先查询来源并核对日期。")).toBeTruthy();
+    expect(screen.getByText("你在 1秒 后停止了")).toBeTruthy();
+  });
+
+  it.each(["runtime-first", "done-first"] as const)("keeps failed-final folding and its owned error across %s terminal delivery", (order) => {
+    const view = render(<ChatTurn turn={turn()} conversationId="lifecycle" />);
+    complete();
+    view.rerender(<ChatTurn turn={turn()} conversationId="lifecycle" />);
+    const failure = "HTTP 503: Later provider operation failed";
+    handle({ type: "error", conversation_id: "lifecycle", message_id: "assistant", turn_id: "actual-turn",
+      message: failure, error_type: "api", recoverable: true });
+    const runtime = () => handleRuntimeEvent({ type: "agent.run.completed", conversation_id: "lifecycle",
+      message_id: "assistant", turn_id: "actual-turn", run_id: "actual-turn", status: "failed",
+      terminal_reason: "provider_error", error: failure } as unknown as ServerEvent, "lifecycle");
+    const transport = () => handle({ type: "done", conversation_id: "lifecycle", message_id: "assistant", turn_id: "actual-turn",
+      status: "failed", reason: "provider_error", duration_ms: 196, usage: {} });
+    for (const settle of order === "runtime-first" ? [runtime, transport] : [transport, runtime]) {
+      settle();
+      view.rerender(<ChatTurn turn={turn()} conversationId="lifecycle" />);
+      expect(screen.getByRole("button", { name: "展开处理步骤" })).toBeTruthy();
+      expect(screen.queryByText("我会先查询来源并核对日期。")).toBeNull();
+      expect(screen.getByText("完成验证。")).toBeTruthy();
+      expect(screen.getAllByRole("alert")).toHaveLength(1);
+      expect(screen.getByRole("alert").textContent).toContain(failure);
+    }
+    expect(screen.getByText("用时 0秒")).toBeTruthy();
+    expect(useAppStore.getState().messages.find(message => message.id === "assistant")).toMatchObject({
+      terminalStatus: "failed", terminationReason: "provider_error", durationMs: 196, failureMessage: failure,
+    });
     expect(useAppStore.getState().draft).toBe("保留的草稿");
   });
 

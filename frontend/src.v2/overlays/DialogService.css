@@ -93,6 +93,15 @@
   border-color: var(--focus-ring);
 }
 
+.mc-service-dialog-error {
+  flex-shrink: 0;
+  margin-top: 12px;
+  color: var(--state-danger);
+  font-size: var(--text-sm, 13px);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .mc-service-dialog-actions {
   flex-shrink: 0;
   display: flex;

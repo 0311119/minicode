@@ -12,6 +12,8 @@ from backend.hooks.models import (
     CODEX_HOOK_EVENTS,
     HookDefinition,
     HookEvent,
+    HookLoadError,
+    HookLoadWarning,
     HookSnapshot,
     HookSource,
     HookTrustStatus,
@@ -41,7 +43,14 @@ def discover_hook_snapshot(
     snapshot is the only configuration object consumed for this turn.
     """
 
-    warnings: list[str] = list(getattr(config_stack, "startup_warnings", ()) or ())
+    startup_warnings = list(getattr(config_stack, "startup_warnings", ()) or ())
+    warnings: list[str] = list(startup_warnings)
+    errors: list[HookLoadError] = []
+    warning_records: list[HookLoadWarning] = [
+        HookLoadWarning(message=msg, source=HookSource.UNKNOWN)
+        for msg in startup_warnings
+    ]
+    resolved_workspace_root = str(Path(workspace_root).resolve()) if workspace_root is not None else ""
     effective = config_stack.effective_config()
     requirements = config_stack.requirements
     managed_disable_all = requirements.disable_all_hooks is True
@@ -76,10 +85,17 @@ def discover_hook_snapshot(
         disabled_reason = "Hooks are disabled by the effective disable_all_hooks policy."
     elif workspace_root is not None and not workspace_trusted:
         disabled_reason = (
-            f"{Path(workspace_root).resolve()} is not trusted; executable hooks are disabled "
+            f"{resolved_workspace_root} is not trusted; executable hooks are disabled "
             "for the interactive workspace."
         )
         warnings.append(disabled_reason)
+        warning_records.append(
+            HookLoadWarning(
+                message=disabled_reason,
+                source=HookSource.PROJECT,
+                cwd=resolved_workspace_root,
+            )
+        )
 
     states = _hook_states(config_stack)
     entries: list[HookDefinition] = []
@@ -92,6 +108,7 @@ def discover_hook_snapshot(
         display_order = _append_source(
             entries,
             warnings,
+            warning_records=warning_records,
             hook_map=managed_hooks,
             source_path=source_path,
             source=HookSource.MANAGED_REQUIREMENTS,
@@ -110,6 +127,11 @@ def discover_hook_snapshot(
         if plugin_only and source != HookSource.PLUGIN and not is_managed:
             continue
         source_path = _layer_source_path(layer.source)
+        layer_cwd = (
+            _project_root_for_path(source_path, workspace_root)
+            if source == HookSource.PROJECT
+            else ""
+        )
         layer_hooks = layer.config.get("hooks") if isinstance(layer.config, Mapping) else None
         duplicate_managed_projection = (
             is_managed
@@ -123,6 +145,7 @@ def discover_hook_snapshot(
             display_order = _append_source(
                 entries,
                 warnings,
+                warning_records=warning_records,
                 hook_map=layer_hooks,
                 source_path=source_path,
                 source=source,
@@ -130,6 +153,7 @@ def discover_hook_snapshot(
                 trust_unlisted=False,
                 states=states,
                 display_order=display_order,
+                cwd=layer_cwd,
             )
 
         folder = _layer_hook_folder(layer.source)
@@ -140,12 +164,25 @@ def discover_hook_snapshot(
             continue
         visited_hook_folders.add(folder_key)
         hook_file = folder / "hooks.json"
-        payload = _read_json_object(hook_file, warnings)
+        hook_file_cwd = (
+            _project_root_for_path(str(hook_file.resolve()), workspace_root)
+            if source == HookSource.PROJECT
+            else ""
+        )
+        payload = _read_json_object(
+            hook_file,
+            warnings,
+            errors=errors,
+            source=source,
+            is_managed=is_managed,
+            cwd=hook_file_cwd,
+        )
         hook_map = payload.get("hooks") if isinstance(payload, Mapping) else None
         if isinstance(hook_map, Mapping):
             display_order = _append_source(
                 entries,
                 warnings,
+                warning_records=warning_records,
                 hook_map=hook_map,
                 source_path=str(hook_file.resolve()),
                 source=source,
@@ -153,6 +190,7 @@ def discover_hook_snapshot(
                 trust_unlisted=False,
                 states=states,
                 display_order=display_order,
+                cwd=hook_file_cwd,
             )
 
     if plugin_sources is None:
@@ -163,7 +201,11 @@ def discover_hook_snapshot(
 
             plugin_sources = load_enabled_plugin_hook_sources(config_stack=config_stack)
         except Exception as exc:
-            warnings.append(f"Failed to discover plugin hooks: {exc}")
+            plugin_warning = f"Failed to discover plugin hooks: {exc}"
+            warnings.append(plugin_warning)
+            warning_records.append(
+                HookLoadWarning(message=plugin_warning, source=HookSource.PLUGIN)
+            )
             plugin_sources = ()
     for raw_source in plugin_sources:
         plugin_managed = bool(raw_source.get("managed"))
@@ -184,6 +226,7 @@ def discover_hook_snapshot(
         display_order = _append_source(
             entries,
             warnings,
+            warning_records=warning_records,
             hook_map=hook_map,
             source_path=str(raw_source.get("source_path") or "<plugin>/hooks.json"),
             source=HookSource.PLUGIN,
@@ -200,6 +243,8 @@ def discover_hook_snapshot(
     return HookSnapshot(
         entries=tuple(entries),
         warnings=tuple(dict.fromkeys(warnings)),
+        errors=tuple(dict.fromkeys(errors)),
+        warning_records=tuple(dict.fromkeys(warning_records)),
         config_fingerprint=str(getattr(config_stack, "fingerprint", "") or ""),
         workspace_trusted=workspace_trusted,
         disabled_reason=disabled_reason,
@@ -246,6 +291,7 @@ def _append_source(
     entries: list[HookDefinition],
     warnings: list[str],
     *,
+    warning_records: list[HookLoadWarning] | None = None,
     hook_map: Mapping[str, Any],
     source_path: str,
     source: HookSource,
@@ -257,6 +303,7 @@ def _append_source(
     plugin_root: str = "",
     plugin_data_root: str = "",
     env: Mapping[str, str] | None = None,
+    cwd: str = "",
 ) -> int:
     for raw_event_name, raw_groups in hook_map.items():
         event = _PASCAL_EVENT_KEYS.get(str(raw_event_name), str(raw_event_name))
@@ -272,6 +319,7 @@ def _append_source(
             for handler_index, raw_handler in enumerate(handlers):
                 if not isinstance(raw_handler, Mapping):
                     continue
+                before_warnings = len(warnings)
                 definition = _definition_from_handler(
                     raw_handler,
                     event=event,
@@ -290,6 +338,18 @@ def _append_source(
                     env=env or {},
                     warnings=warnings,
                 )
+                if warning_records is not None:
+                    for msg in warnings[before_warnings:]:
+                        warning_records.append(
+                            HookLoadWarning(
+                                message=msg,
+                                source=source,
+                                source_path=source_path,
+                                is_managed=is_managed,
+                                plugin_id=plugin_id,
+                                cwd=cwd,
+                            )
+                        )
                 if definition is not None:
                     entries.append(definition)
                     display_order += 1
@@ -512,21 +572,75 @@ def _layer_hook_folder(source: Any) -> Path | None:
     return None
 
 
-def _read_json_object(path: Path, warnings: list[str]) -> Mapping[str, Any]:
+def _project_root_for_path(source_path: str, workspace_root: Path | None) -> str:
+    if source_path and not source_path.startswith("<"):
+        candidate = Path(source_path)
+        parent = candidate.parent
+        if parent.name.casefold() in {".minicode", ".codex"}:
+            return str(parent.parent)
+        return str(parent)
+    if workspace_root is not None:
+        return str(Path(workspace_root).resolve())
+    return ""
+
+
+def _read_json_object(
+    path: Path,
+    warnings: list[str],
+    *,
+    errors: list[HookLoadError] | None = None,
+    source: HookSource = HookSource.UNKNOWN,
+    is_managed: bool = False,
+    plugin_id: str = "",
+    cwd: str = "",
+) -> Mapping[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
     except (OSError, UnicodeDecodeError) as exc:
         warnings.append(f"Failed to read hook settings {path}: {exc}")
+        if errors is not None:
+            errors.append(
+                HookLoadError(
+                    path=str(path.resolve()),
+                    message=f"Failed to read hook settings: {exc}",
+                    source=source,
+                    is_managed=is_managed,
+                    plugin_id=plugin_id,
+                    cwd=cwd,
+                )
+            )
         return {}
     try:
         value = json.loads(raw)
     except json.JSONDecodeError as exc:
         warnings.append(f"Failed to parse hook settings {path}: {exc}")
+        if errors is not None:
+            errors.append(
+                HookLoadError(
+                    path=str(path.resolve()),
+                    message=f"Failed to parse hook settings: {exc}",
+                    source=source,
+                    is_managed=is_managed,
+                    plugin_id=plugin_id,
+                    cwd=cwd,
+                )
+            )
         return {}
     if not isinstance(value, Mapping):
         warnings.append(f"Hook settings {path} must contain a JSON object")
+        if errors is not None:
+            errors.append(
+                HookLoadError(
+                    path=str(path.resolve()),
+                    message="Hook settings must contain a JSON object",
+                    source=source,
+                    is_managed=is_managed,
+                    plugin_id=plugin_id,
+                    cwd=cwd,
+                )
+            )
         return {}
     return value
 

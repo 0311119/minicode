@@ -156,7 +156,7 @@ it("hides platform controls outside macOS and hides Dock choices when host previ
   expect(screen.queryByRole("radiogroup", { name: "Dock 图标" })).toBeNull();
 });
 
-it("shows stored UI and code sizes and dynamically updates contrast slider track", () => {
+it("shows stored UI and code sizes and renders the fixed 32% contrast slider track", () => {
   act(() => {
     useAppStore.getState().setTextScale(15 / 14);
     useAppStore.getState().setCodeTextScale(15 / 12);
@@ -166,7 +166,7 @@ it("shows stored UI and code sizes and dynamically updates contrast slider track
   expect(screen.getByRole("spinbutton", { name: "界面字号" })).toHaveProperty("value", "15");
   expect(screen.getByRole("spinbutton", { name: "代码字体大小" })).toHaveProperty("value", "15");
   const slider = screen.getByRole("slider", { name: "深色对比度" }) as HTMLInputElement;
-  expect(slider.style.background).toContain("60%");
+  expect(slider.style.background).toContain("32%");
 });
 
 it.each([11, 14, 14.5, 14.555, 16])("commits %spx UI sizes without rounding the base or reviving legacy prose overrides", size => {
@@ -266,3 +266,22 @@ it("saves a theme when the browser has no View Transition API", () => {
     else Reflect.deleteProperty(document, "startViewTransition");
   }
 });
+
+it("keeps the contrast slider track gradient fixed at the 32% accent stop across all slider values", async () => {
+  act(() => {
+    useAppStore.getState().setThemeMode("light");
+    useAppStore.getState().setAppearanceColor("light", "accent", "#376ae0");
+    useAppStore.getState().setAppearanceColor("light", "surface", "#f2f3f7");
+  });
+  render(<AppearanceTab />);
+  fireEvent.click(screen.getByText("高级").closest("summary")!);
+  const slider = screen.getByRole("slider", { name: "浅色对比度" }) as HTMLInputElement;
+  const expected = "linear-gradient(90deg, color-mix(in srgb, rgb(55, 106, 224) 35%, rgb(242, 243, 247)) 0%, rgb(55, 106, 224) 32%, rgb(55, 106, 224) 100%)";
+
+  for (const value of [0, 25, 75, 100]) {
+    fireEvent.change(slider, { target: { value: String(value) } });
+    await waitFor(() => expect(slider.value).toBe(String(value)));
+    expect(slider.style.background).toBe(expected);
+  }
+});
+

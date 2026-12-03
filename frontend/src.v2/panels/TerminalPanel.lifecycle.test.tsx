@@ -380,7 +380,7 @@ describe("terminal lifecycle", () => {
     } finally { view.unmount(); geometry.restore(); }
   });
 
-  it.each((["problems", "git", "budget", "debug"] as const).flatMap(panel => [false, true].flatMap(hasEditor => [false, true].map(rightOpen => ({ panel, hasEditor, rightOpen })))))
+  it.each((["problems", "output", "git", "budget", "debug"] as const).flatMap(panel => [false, true].flatMap(hasEditor => [false, true].map(rightOpen => ({ panel, hasEditor, rightOpen })))))
     ("FE-BOTTOMDOCK-TAB-SHORTCUT-ESCAPES-FOCUS: routes $panel with editor=$hasEditor right=$rightOpen through the focused dock", async ({ panel, hasEditor, rightOpen }) => {
       const closeEditor = vi.fn(), closeWindow = vi.fn();
       const priorRuntime = window.__MINICODE_RUNTIME__;
@@ -407,7 +407,7 @@ describe("terminal lifecycle", () => {
         expect(useAppStore.getState().activeBottomTab).toBe("problems");
         const start = document.getElementById(`bottom-dock-tab-${panel}`)!;
         fireEvent.click(start); start.focus();
-        const nextId = { problems: "bottom-dock-tab-git", git: "bottom-dock-tab-budget", budget: "bottom-dock-tab-debug", debug: "bottom-terminal-tab-term-a" }[panel]!;
+        const nextId = { problems: "bottom-dock-tab-output", output: "bottom-dock-tab-git", git: "bottom-dock-tab-budget", budget: "bottom-dock-tab-debug", debug: "bottom-terminal-tab-term-a" }[panel]!;
         fireEvent(window, new Event("next-tab"));
         expect(document.activeElement?.id).toBe(nextId);
         fireEvent(window, new Event("previous-tab"));

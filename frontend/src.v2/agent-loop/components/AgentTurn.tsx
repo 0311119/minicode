@@ -88,10 +88,20 @@ export const AgentTurn = memo(function AgentTurn({
   const standaloneNotice = !turn.userCell && openingUserItems.length === 0 && turn.status === "completed"
     && turn.processCells.length > 0
     && turn.processCells.every((cell) => cell.kind === "status_notice" || cell.kind === "context_compaction");
+  const hasVisibleAnswer = Boolean(
+    turn.answerCell
+    && (
+      turn.answerCell.markdownSource.trim()
+      || turn.answerCell.artifacts?.length
+      || turn.answerCell.imageProgress?.length
+    ),
+  );
+  // Source SISf keeps cancelled turns inline even with a saved collapse.
+  // Its explicit activity view may opt into folding before a final answer.
+  const failedBeforeFinal = turn.status === "failed" && !finalBoundaryReached;
   const canShowProcessDisclosure = !standaloneNotice && (
-    turn.status !== "running"
-    || finalBoundaryReached
-    || Boolean(allowCollapseBeforeFinal)
+    allowCollapseBeforeFinal
+    || turn.status !== "stopped" && !failedBeforeFinal && (turn.status !== "running" || finalBoundaryReached)
   );
   const processExpanded = !canShowProcessDisclosure
     ? true
@@ -142,14 +152,6 @@ export const AgentTurn = memo(function AgentTurn({
   const trailingProcessCells = partitionedWorkItems
     ? (lastWorkItem?.kind === "process" ? lastWorkItem.visible : [])
     : timelineCells;
-  const hasVisibleAnswer = Boolean(
-    turn.answerCell
-    && (
-      turn.answerCell.markdownSource.trim()
-      || turn.answerCell.artifacts?.length
-      || turn.answerCell.imageProgress?.length
-    ),
-  );
   const showAwaitingThinking = turn.status === "running"
     && processExpanded
     && !hasVisibleAnswer
@@ -179,13 +181,13 @@ export const AgentTurn = memo(function AgentTurn({
     turn.hasProcessContent &&
     (timelineCells.length > 0 || hasMoreHistory);
   const firstProcessItemId = partitionedWorkItems?.find((entry) => entry.kind === "process")?.item.id;
-  const showProcessSummary = canShowProcessDisclosure
+  const showProcessSummary = (canShowProcessDisclosure || turn.status === "stopped")
     && (hasTimelineItems || (turn.status !== "running" && turn.hasProcessContent));
   const processSummary = showProcessSummary ? (
     <AgentProcessSummary
       status={turn.status}
       processExpanded={processExpanded}
-      hasTimelineItems={hasTimelineItems}
+      hasTimelineItems={canShowProcessDisclosure && hasTimelineItems}
       durationMs={turn.durationMs}
       startedAt={turn.startedAt}
       position="top"

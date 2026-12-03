@@ -31,6 +31,7 @@ from backend.feature_flags import feature_enabled
 from backend.llm.base import LLMAdapter, ToolCallEvent
 from backend.permissions.checker import PermissionChecker
 from backend.permissions.context import PermissionContext, ToolExecutionContext
+from backend.permissions.grants import PermissionGrantStore
 from backend.sandbox.policy import SandboxPolicy
 from backend.tools.base import BaseTool, PermissionLevel, ToolResult, ToolSchema
 from backend.tools.registry import ToolRegistry
@@ -153,7 +154,14 @@ class SDKSession:
         self.lifecycle_cleanup_tasks: set[asyncio.Task] = set()
         self._lifecycle_cleanup_waiters: set[asyncio.Task] = set()
         self._code_stores: dict[str, CodeExecutionStore] = {}
-        self._commands = BackgroundCommandManager(session_id=session_id)
+        self._permission_grants: dict[str, PermissionGrantStore] = {}
+        external_commands = self._query_kwargs.pop("background_manager", None)
+        self._owns_commands = external_commands is None
+        self._commands = (
+            external_commands
+            if external_commands is not None
+            else BackgroundCommandManager(session_id=session_id)
+        )
         self._environment_manager = self._query_kwargs.pop("environment_manager", None)
         self._environment_manager_lease: EnvironmentManagerLease | None = None
         self._thread_environments = None
@@ -179,7 +187,8 @@ class SDKSession:
         }:
             await asyncio.wait(pending)
         await asyncio.gather(*(store.aclose() for store in self._code_stores.values()))
-        await self._commands.shutdown()
+        if self._owns_commands:
+            await self._commands.shutdown()
         if self.node_repl_companions is not None:
             await self.node_repl_companions.aclose()
         if self.cua_repl_companions is not None:
@@ -192,6 +201,7 @@ class SDKSession:
         if self._environment_manager_lease is not None:
             await self._environment_manager_lease.aclose()
         self._code_stores.clear()
+        self._permission_grants.clear()
         self._active_query = False
         self._active_query_task = None
         self._active_query_stream = None
@@ -240,7 +250,11 @@ class SDKSession:
             self._environment_manager = manager
             run_context.environment_manager = manager
             run_context.environment_manager_lease = self._environment_manager_lease
-            run_context.thread_environments = self._thread_environments
+            external_thread_runtime = run_context.environment_thread_runtime
+            if external_thread_runtime is not None:
+                run_context.thread_environments = getattr(external_thread_runtime, "thread_environments", None)
+            else:
+                run_context.thread_environments = self._thread_environments
             run_context.inherited_turn_environments = self._inherited_turn_environments
             self._inherited_turn_environments = None
             run_context.retain_thread_environments = True
@@ -253,6 +267,13 @@ class SDKSession:
             code_owner = str(metadata.get("conversation_id") or session_id)
             if "code_store" not in run_kwargs:
                 run_kwargs["code_store"] = self._code_stores.setdefault(code_owner, CodeExecutionStore())
+            if "permission_grants" not in run_kwargs:
+                thread_grants = getattr(run_context.environment_thread_runtime, "permission_grants", None)
+                run_kwargs["permission_grants"] = (
+                    thread_grants
+                    if thread_grants is not None
+                    else self._permission_grants.setdefault(code_owner, PermissionGrantStore())
+                )
             stream = query(
                 message,
                 session_id=session_id,
@@ -266,7 +287,12 @@ class SDKSession:
                     yield event
         finally:
             if self._active_run_context is not None:
-                self._thread_environments = self._active_run_context.thread_environments
+                if self._active_run_context.environment_thread_runtime is not None:
+                    self._active_run_context.environment_thread_runtime.thread_environments = (
+                        self._active_run_context.thread_environments
+                    )
+                else:
+                    self._thread_environments = self._active_run_context.thread_environments
                 if self._active_run_context.user_shell is not None:
                     self._user_shell = dict(self._active_run_context.user_shell)
             self._active_query = False
@@ -390,6 +416,7 @@ async def query(
     artifact_store: ArtifactStore | None = None,
     permission_checker: PermissionChecker | None = None,
     permission_context: PermissionContext | None = None,
+    permission_grants: PermissionGrantStore | None = None,
     approval_handler: Callable[[str], Any] | None = None,
     tools: Iterable[BaseTool] | None = None,
     config: AppConfig | None = None,
@@ -406,6 +433,7 @@ async def query(
     lifecycle_cleanup_waiters: set[asyncio.Task] | None = None,
     workspace_root: str | Path | None = None,
     max_iterations: int | None = None,
+    emit_event: Callable[[str, dict[str, Any]], Any] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Run one SDK turn under MiniCode's process-wide conversation fence."""
@@ -470,6 +498,7 @@ async def query(
             artifact_store=artifact_store,
             permission_checker=permission_checker,
             permission_context=permission_context,
+            permission_grants=permission_grants,
             approval_handler=approval_handler,
             tools=tools,
             config=config,
@@ -483,6 +512,7 @@ async def query(
             run_context=run_context,
             workspace_root=workspace_root,
             max_iterations=max_iterations,
+            emit_event=emit_event,
             metadata=effective_metadata,
         )) as stream:
             async for event in stream:
@@ -508,6 +538,7 @@ async def _query_unclaimed(
     artifact_store: ArtifactStore | None = None,
     permission_checker: PermissionChecker | None = None,
     permission_context: PermissionContext | None = None,
+    permission_grants: PermissionGrantStore | None = None,
     approval_handler: Callable[[str], Any] | None = None,
     tools: Iterable[BaseTool] | None = None,
     config: AppConfig | None = None,
@@ -521,6 +552,7 @@ async def _query_unclaimed(
     run_context: RunContext,
     workspace_root: str | Path | None = None,
     max_iterations: int | None = None,
+    emit_event: Callable[[str, dict[str, Any]], Any] | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> AsyncIterator[AgentEvent]:
     """Run MiniCode programmatically and yield the same AgentEvent stream as WS.
@@ -607,6 +639,7 @@ async def _query_unclaimed(
         token_budget=token_budget,
         agent_settings=agent_settings,
         llm=llm,
+        base_instructions=config.base_instructions,
         developer_instructions=config.developer_instructions,
     )
 
@@ -618,6 +651,12 @@ async def _query_unclaimed(
         replace(selected_snapshot, config=issuing_config)
         if selected_snapshot is not None and selected_snapshot.llm is llm
         else ModelExecutionSnapshot.capture(issuing_config, llm)
+    )
+    effective_permission_grants = (
+        permission_grants
+        if permission_grants is not None
+        else getattr(run_context.environment_thread_runtime, "permission_grants", None)
+        or PermissionGrantStore()
     )
     submission = QuerySubmission(
         user_message=message,
@@ -633,15 +672,18 @@ async def _query_unclaimed(
             context_builder=context_builder,
             code_store=code_store or CodeExecutionStore(),
             owns_code_store=code_store is None,
+            permission_grants=effective_permission_grants,
             lifecycle_cleanup_tasks=run_context.lifecycle_cleanup_tasks,
         ),
         state=state,
         runtime=AgentLoopSessionContext(
             permission_context=permission_context,
+            permission_grants=effective_permission_grants,
             cancel_event=run_context.cancel_event,
             workspace_root=resolved_workspace_root,
             session_id=session_id,
             background_manager=background_manager,
+            emit_event=emit_event,
             metadata=effective_metadata,
             run_context=run_context,
         ),

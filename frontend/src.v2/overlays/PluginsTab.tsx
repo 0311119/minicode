@@ -240,9 +240,14 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
   const marketplaceRequestRef = useRef<AbortController | null>(null);
   const [detail, setDetail] = useState<{ id: string; installed?: PluginEntry; catalog?: CatalogPlugin; source?: PluginMarketplace } | null>(null);
   const [skillDetailPath, setSkillDetailPath] = useState<string | null>(null);
+  const [catalogSkillDetail, setCatalogSkillDetail] = useState<{
+    entry: CatalogPlugin;
+    source: PluginMarketplace;
+    skill: NonNullable<CatalogPlugin["skill_summaries"]>[number];
+  } | null>(null);
   const detailedPlugin = detail ? plugins.find(plugin => (plugin.id || plugin.name) === detail.id) : undefined;
   const { pluginSkills, loading: skillsLoading, error: skillsError, pendingPath: pendingSkillPath, reload: reloadSkills, toggle: toggleSkill } = useSkillSettings(active && Boolean(detailedPlugin));
-  useEffect(() => { setSkillDetailPath(null); }, [detail?.id, workingDirectory]);
+  useEffect(() => { setSkillDetailPath(null); setCatalogSkillDetail(null); }, [detail?.id, workingDirectory]);
   const tryPlugin = (plugin: PluginEntry, name: string, prompt = plugin.defaultPrompt?.map(value => value.trim()).find(Boolean) || "") => {
     const state = useAppStore.getState();
     state.addSelectedMention({ kind: "plugin", configName: plugin.id || plugin.name, name, path: `plugin://${plugin.id || plugin.name}` });
@@ -807,7 +812,18 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
               {Boolean(installed.hook_count) && <div><span>Hook · {installed.hook_count}{installed.runtime_support?.hooks === false ? t("（当前未执行）") : ""}</span></div>}
             </> : <>
               {entry?.mcp_server_names?.length ? <section className="plugin-detail-skills"><h3>{t("MCP 服务器 · {count}", { count: entry.mcp_server_names.length })}</h3>{entry.mcp_server_names.map(name => <p key={name}>{name}</p>)}</section> : entry?.mcpServers && <div><span>{t("MCP 服务器")}</span></div>}
-              {entry?.skill_summaries?.length ? <section className="plugin-detail-skills"><h3>{t("技能")} · {entry.skill_summaries.length}</h3>{entry.skill_summaries.map(skill => <div className="plugin-detail-skill" key={skill.name}><div className="plugin-detail-skill-copy"><strong>{skill.displayName || skill.name}</strong><span>{skill.description}</span></div></div>)}</section> : entry?.skills && <div><span>{t("技能")}</span></div>}
+              {entry?.skill_summaries?.length ? <section className="plugin-detail-skills"><h3>{t("技能")} · {entry.skill_summaries.length}</h3>{entry.skill_summaries.map(skill => {
+                const skillDisabled = Boolean(entry.load_error) || entry.installation?.available === false;
+                return <div className="plugin-detail-skill" key={skill.name}>
+                  <BrandIcon value={skill.displayName || skill.name} inferBrand={false} fallback="skill" size={24} />
+                  <button type="button" className="plugin-detail-skill-copy" disabled={skillDisabled}
+                    aria-label={`${t("查看技能详情")} ${skill.name}`}
+                    onClick={() => detail.source && setCatalogSkillDetail({ entry, source: detail.source, skill })}>
+                    <strong>{skill.displayName || skill.name}</strong>
+                    <span>{skill.description}</span>
+                  </button>
+                </div>;
+              })}</section> : entry?.skills && <div><span>{t("技能")}</span></div>}
               {entry?.apps && Object.keys(entry.apps).length > 0 && <div><span>App</span></div>}
               {entry?.hooks && Object.keys(entry.hooks).length > 0 && <div><span>Hook</span></div>}
             </>}
@@ -831,6 +847,32 @@ export const PluginsTab = ({ catalog = false, toolbarHost, active = true, loadIn
             return active && selected && <InstalledSkillDetailsDialog skill={selected} workspaceRoot={workingDirectory} pending={skillsLoading || Boolean(pendingSkillPath)}
               readOnly={!installed?.enabled} onToggle={() => void toggleSkill(selected)} onClose={() => setSkillDetailPath(null)} />;
           })()}
+          {!installed && active && catalogSkillDetail && <InstalledSkillDetailsDialog
+            skill={{
+              name: catalogSkillDetail.skill.name,
+              display_name: catalogSkillDetail.skill.displayName || catalogSkillDetail.skill.name,
+              description: catalogSkillDetail.skill.description || "",
+              source_level: "plugin",
+              path: `catalog://${catalogSkillDetail.source.name}/${catalogSkillDetail.entry.name}/${catalogSkillDetail.skill.name}`,
+              enabled: false,
+            }}
+            workspaceRoot={workingDirectory}
+            pending={busy}
+            readOnly
+            presentation="catalog"
+            catalogPluginSkill={{
+              marketplace: catalogSkillDetail.source.name,
+              pluginName: catalogSkillDetail.entry.name,
+              skillName: catalogSkillDetail.skill.name,
+              iconUrl: catalogSkillDetail.entry.iconUrl,
+              iconAsset: catalogSkillDetail.entry.iconAsset,
+              installed: installedPluginIds.has(catalogSkillDetail.entry.id),
+              installDisabled: Boolean(catalogSkillDetail.entry.load_error) || catalogSkillDetail.entry.installation?.available === false,
+              onInstall: () => void installPlugin(catalogSkillDetail.entry, catalogSkillDetail.source.name),
+            }}
+            onToggle={() => {}}
+            onClose={() => setCatalogSkillDetail(null)}
+          />}
         </section>;
       })()}
       <div className="plugin-list-page" hidden={Boolean(detail)}>

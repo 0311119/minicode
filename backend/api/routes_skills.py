@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.skills.marketplace import bundled_skill_detail, list_extensions_marketplace
 from backend.services.skills_api_service import (
+    catalog_plugin_skill_detail_payload,
     extensions_marketplace_payload,
     install_skill_from_marketplace,
     remove_skill,
@@ -273,6 +274,26 @@ def _plugin_scope(workspace_root: str | None):
     if not root.is_dir():
         raise HTTPException(status_code=409, detail="Workspace folder does not exist.")
     return load_config_layer_stack(cwd=root), root
+
+
+@router.get("/api/plugins/catalog/skill-detail")
+async def get_catalog_plugin_skill_detail_api(
+    response: Response,
+    marketplace: str = Query(..., min_length=1),
+    plugin_name: str = Query(..., min_length=1),
+    skill_name: str = Query(..., min_length=1),
+    workspace_root: str | None = None,
+) -> dict[str, Any]:
+    """Return skill body and optional included files for an uninstalled catalog plugin."""
+    response.headers["Cache-Control"] = "no-store"
+    stack, root = _plugin_scope(workspace_root)
+    return await catalog_plugin_skill_detail_payload(
+        marketplace=marketplace,
+        plugin_name=plugin_name,
+        skill_name=skill_name,
+        config_stack=stack,
+        workspace_root=root,
+    )
 
 
 @router.get("/api/plugins/marketplaces")

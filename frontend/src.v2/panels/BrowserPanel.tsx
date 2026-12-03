@@ -20,8 +20,10 @@ import {
   Scan,
   Search,
   Settings2,
+  SlidersHorizontal,
   Smartphone,
   ShieldCheck,
+  Star,
   Trash2,
   TerminalSquare,
   X,
@@ -70,11 +72,25 @@ import {
 import "./BrowserPanel.css";
 import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { BrowserDeviceToolbar, BrowserDeviceResizeHandles, browserDeviceLayout, BrowserFindBar, BrowserPageActions, BrowserSiteInfo, DEFAULT_DEVICE_VIEWPORT, type BrowserDeviceLayout, type BrowserDeviceViewport } from "./BrowserPageActions";
+import { BrowserDesignPanel } from "./BrowserDesignPanel";
 import { PreviewServerManager } from "./PreviewServerManager";
 import { captureBrowserAnnotationAttachments } from "./browser-annotation-capture";
 import { liveConversationWorkbenchState } from "../stores/ui-slice";
 import { formatShortcut, matchesShortcut } from "../lib/keyboard-shortcuts";
 import { browserOwnerId, browserWorkbenchLayout, currentBrowserOwnerId, readBrowserWorkbench, writeBrowserWorkbench } from "../stores/browser-workbench";
+import {
+  computeBrowserAutocompleteSuggestions,
+  isUrlBookmarked,
+  loadBookmarksBarMode,
+  loadBrowserBookmarks,
+  removeBrowserBookmark,
+  saveBookmarksBarMode,
+  saveBrowserBookmarks,
+  toggleBrowserBookmark,
+  type BookmarksBarMode,
+  type BrowserAutocompleteItem,
+  type BrowserBookmark,
+} from "./browserBookmarks";
 
 
 interface BrowserTab {
@@ -316,6 +332,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const { t, locale } = useI18n();
   const { preferences } = useDesktopPreferences();
   const [addressFocused, setAddressFocused] = useState(false);
+  const [addressEdited, setAddressEdited] = useState(false);
+  const [autocompleteIdx, setAutocompleteIdx] = useState(-1);
+  const [bookmarks, setBookmarks] = useState<BrowserBookmark[]>(() => loadBrowserBookmarks());
+  const [bookmarksBarMode, setBookmarksBarMode] = useState<BookmarksBarMode>(() => loadBookmarksBarMode());
   const serverConversationId = useAppStore((state) => state.conversationId) || "";
   const hasChangesContext = useAppStore((state) => Boolean(state.conversationId || state.workingDirectory));
   const conversationId = useAppStore(browserOwnerId);
@@ -368,6 +388,8 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   const [inspectorLoading, setInspectorLoading] = useState(false);
   const [inspectorError, setInspectorError] = useState("");
   const [settingsPage, setSettingsPage] = useState<string | null>(null);
+  const [designModePage, setDesignModePage] = useState<string | null>(null);
+  const [tabMenu, setTabMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const surfaceRef = useRef<HTMLDivElement>(null);
   const deviceResizeActive = useRef(false);
   const [deviceDimensionsRevision, setDeviceDimensionsRevision] = useState(0);
@@ -439,6 +461,56 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     () => summarizeSuggestedSites(historyVisits, dismissedSites),
     [historyVisits, dismissedSites],
   );
+  const activeBookmarked = useMemo(
+    () => isUrlBookmarked(bookmarks, activeTab.url),
+    [bookmarks, activeTab.url],
+  );
+  const autocompleteItems = useMemo(
+    () => (addressFocused && addressEdited
+      ? computeBrowserAutocompleteSuggestions(activeTab.draftUrl, {
+          bookmarks,
+          historyVisits,
+          openTabs: tabs,
+          activeTabId: activeTab.id,
+        })
+      : []),
+    [addressFocused, addressEdited, activeTab.draftUrl, activeTab.id, bookmarks, historyVisits, tabs],
+  );
+  const selectAutocompleteItem = (item: BrowserAutocompleteItem) => {
+    setAddressFocused(false);
+    setAddressEdited(false);
+    setAutocompleteIdx(-1);
+    if (document.activeElement === addressRef.current) addressRef.current?.blur();
+    if (item.tabId) {
+      activeIdRef.current = item.tabId;
+      setActiveId(item.tabId);
+      return;
+    }
+    void navigate(activeTab.id, item.url);
+  };
+  const handleToggleBookmark = () => {
+    if (!activeTab.url) return;
+    setBookmarks((current) => {
+      const next = toggleBrowserBookmark(current, { url: activeTab.url, title: activeTab.title });
+      saveBrowserBookmarks(next);
+      return next;
+    });
+  };
+  const handleRemoveBookmark = (id: string) => {
+    setBookmarks((current) => {
+      const next = removeBrowserBookmark(current, id);
+      saveBrowserBookmarks(next);
+      return next;
+    });
+  };
+  const cycleBookmarksBarMode = () => {
+    setBookmarksBarMode((current) => {
+      const next: BookmarksBarMode = current === "always" ? "newtab" : current === "newtab" ? "hide" : "always";
+      saveBookmarksBarMode(next);
+      return next;
+    });
+  };
+  const showBookmarksBar = bookmarks.length > 0 && (bookmarksBarMode === "always" || (bookmarksBarMode === "newtab" && !activeTab.url));
   useEffect(() => {
     if (!isDesktop() || !browserVisible || activeTab?.url) return;
     if (typeof desktop()?.browser?.history !== "function") return;
@@ -473,6 +545,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
   };
   const inspectorOpen = inspectorPage === pageKey;
   const settingsOpen = settingsPage === pageKey;
+  const designModeOpen = designModePage === pageKey;
 
   useLayoutEffect(() => {
     occlusion.current = null;
@@ -482,6 +555,7 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     setPickerMode(null);
     setMoreMenuPosition(null);
     setInspectorPage(null);
+    setDesignModePage(null);
     setInspectorLoading(false);
     setInspectorError("");
     setDiagnostics([]);
@@ -1458,13 +1532,14 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     setFeedbackStatus((statuses) => ({ ...statuses, [submittedPage]: admissionStatus }));
   };
 
-  const pickPageTarget = async (kind: "element" | "region") => {
+  const pickPageTarget = async (kind: "element" | "region", options?: { openAnnotation?: boolean }) => {
     if (!activeTab?.url || pickerMode) return;
     const owner = ownerRef.current;
     const generation = pageGenerationRef.current;
     const tabId = activeTab.id;
+    const openAnnotation = options?.openAnnotation ?? true;
     setPickerMode(kind);
-    updateAnnotationDraft({ open: true });
+    if (openAnnotation) updateAnnotationDraft({ open: true });
     setInspectorPage(null);
     setSettingsPage(null);
     try {
@@ -1489,9 +1564,11 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     } finally {
       if (pageGenerationRef.current === generation && activeIdRef.current === tabId) {
         setPickerMode(null);
-        requestAnimationFrame(() => {
-          if (pageGenerationRef.current === generation && activeIdRef.current === tabId) annotationNoteRef.current?.focus();
-        });
+        if (openAnnotation) {
+          requestAnimationFrame(() => {
+            if (pageGenerationRef.current === generation && activeIdRef.current === tabId) annotationNoteRef.current?.focus();
+          });
+        }
       }
     }
   };
@@ -1525,6 +1602,10 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     window.requestAnimationFrame(syncBounds);
     return () => { inspectorRequestRef.current += 1; };
   }, [inspectorOpen, inspectorKind, refreshInspector, syncBounds]);
+
+  useEffect(() => {
+    window.requestAnimationFrame(syncBounds);
+  }, [designModeOpen, syncBounds]);
 
   if (!isDesktop()) {
     return (
@@ -1575,11 +1656,71 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
     }}>
       {!externalTabs && <div className="mc-browser-tabs" role="tablist" aria-label="浏览器标签页" onKeyDown={navigateTabList}>
         <div className="mc-browser-tabs-scroll">
-          {tabs.map(tab => <BrowserTabFace key={tab.id} tab={{ ...tab, active: tab.id === activeId }} selected={tab.id === activeId}
-            onActivate={() => setActiveId(tab.id)} onClose={() => void closeTab(tab.id)} />)}
+          {tabs.map(tab => {
+            const canDetach = Boolean(tab.url && /^https?:\/\//i.test(tab.url) && desktop()?.windowControls?.detachTarget);
+            const detachTab = () => {
+              const detach = desktop()?.windowControls?.detachTarget;
+              if (!detach || !tab.url || !/^https?:\/\//i.test(tab.url)) return;
+              const workspaceRoot = useAppStore.getState().workingDirectory || "";
+              void detach({ kind: "browser", url: tab.url, workspaceRoot }).then(() => closeTab(tab.id));
+            };
+            return (
+              <BrowserTabFace
+                key={tab.id}
+                tab={{ ...tab, active: tab.id === activeId }}
+                selected={tab.id === activeId}
+                interactions={{
+                  draggable: canDetach,
+                  onDragEnd: (event) => {
+                    if (!canDetach) return;
+                    if (event.clientX === 0 && event.clientY === 0) return;
+                    const margin = 24;
+                    if (
+                      event.clientX < -margin
+                      || event.clientX > window.innerWidth + margin
+                      || event.clientY < -margin
+                      || event.clientY > window.innerHeight + margin
+                    ) {
+                      detachTab();
+                    }
+                  },
+                  onContextMenu: (event) => {
+                    event.preventDefault();
+                    setTabMenu({ id: tab.id, x: event.clientX, y: event.clientY });
+                  },
+                }}
+                onActivate={() => setActiveId(tab.id)}
+                onClose={() => void closeTab(tab.id)}
+              />
+            );
+          })}
         </div>
         <button type="button" className="mc-browser-new-tab" aria-label={t("新建标签页")} title={t("新建标签页")} onClick={() => openTab()}><Plus size={16} /></button>
       </div>}
+      {tabMenu && (() => {
+        const targetTab = tabs.find(item => item.id === tabMenu.id);
+        if (!targetTab) return null;
+        const canDetach = Boolean(targetTab.url && /^https?:\/\//i.test(targetTab.url) && desktop()?.windowControls?.detachTarget);
+        return (
+          <ContextMenu
+            position={tabMenu}
+            ariaLabel={t("标签页操作")}
+            onClose={() => setTabMenu(null)}
+            items={[
+              ...(canDetach ? [{
+                label: t("在新窗口中打开"),
+                onClick: () => {
+                  const detach = desktop()?.windowControls?.detachTarget;
+                  if (!detach || !targetTab.url) return;
+                  const workspaceRoot = useAppStore.getState().workingDirectory || "";
+                  void detach({ kind: "browser", url: targetTab.url, workspaceRoot }).then(() => closeTab(targetTab.id));
+                },
+              }] : []),
+              { label: t("关闭"), onClick: () => { void closeTab(targetTab.id); } },
+            ]}
+          />
+        );
+      })()}
 
       <div className="mc-browser-toolbar">
         <div className="mc-browser-navigation">
@@ -1622,7 +1763,13 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           className="mc-browser-address"
           onSubmit={(event) => {
             event.preventDefault();
+            if (autocompleteIdx >= 0 && autocompleteItems[autocompleteIdx]) {
+              selectAutocompleteItem(autocompleteItems[autocompleteIdx]);
+              return;
+            }
             setAddressFocused(false);
+            setAddressEdited(false);
+            setAutocompleteIdx(-1);
             if (document.activeElement === addressRef.current) addressRef.current?.blur();
             void navigate(activeTab.id, activeTab.draftUrl);
           }}
@@ -1635,10 +1782,12 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
             value={!addressFocused && preferences && !preferences.showFullUrl && activeTab.url && activeTab.draftUrl === activeTab.url ? formatUnfocusedBrowserAddress(activeTab.url) : activeTab.draftUrl}
             onChange={(event) => {
               const value = event.target.value;
+              setAddressEdited(true);
+              setAutocompleteIdx(-1);
               setTabs((current) => current.map((tab) => tab.id === activeTab.id ? { ...tab, draftUrl: value, pendingNavigationUrl: undefined } : tab));
             }}
-            onFocus={(event) => { setAddressFocused(true); event.currentTarget.value = activeTab.draftUrl; event.currentTarget.select(); }}
-            onBlur={() => setAddressFocused(false)}
+            onFocus={(event) => { setAddressFocused(true); setAddressEdited(false); setAutocompleteIdx(-1); event.currentTarget.value = activeTab.draftUrl; event.currentTarget.select(); }}
+            onBlur={() => { setAddressFocused(false); setAddressEdited(false); setAutocompleteIdx(-1); }}
             placeholder={t("搜索或输入网址")}
             aria-label={t("搜索或输入网址")}
             onKeyDown={(event) => {
@@ -1648,15 +1797,62 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
                 else if (event.key === "Escape") event.stopPropagation();
                 return;
               }
+              if (event.key === "ArrowDown" && autocompleteItems.length > 0) {
+                event.preventDefault();
+                setAutocompleteIdx((idx) => (idx + 1) % autocompleteItems.length);
+                return;
+              }
+              if (event.key === "ArrowUp" && autocompleteItems.length > 0) {
+                event.preventDefault();
+                setAutocompleteIdx((idx) => (idx <= 0 ? autocompleteItems.length - 1 : idx - 1));
+                return;
+              }
               if (event.key === "Escape") {
                 event.preventDefault();
                 event.stopPropagation();
+                setAddressEdited(false);
+                setAutocompleteIdx(-1);
                 cancelAddressEditing(activeTab.id);
               }
             }}
             spellCheck={false}
           />
+          {activeTab.url && (
+            <button
+              type="button"
+              className="mc-browser-bookmark-toggle"
+              aria-label={activeBookmarked ? t("取消收藏") : t("添加书签")}
+              title={activeBookmarked ? t("取消收藏") : t("添加书签")}
+              aria-pressed={activeBookmarked}
+              onClick={handleToggleBookmark}
+            >
+              <Star size={15} />
+            </button>
+          )}
           {activeTab.url && <button type="button" aria-label={t("在外部浏览器中打开")} onClick={() => void openExternal(activeTab.url)}><ExternalLink size={15} /></button>}
+          {autocompleteItems.length > 0 && (
+            <div className="mc-browser-autocomplete" role="listbox" aria-label={t("地址建议")}>
+              {autocompleteItems.map((item, idx) => (
+                <button
+                  key={`${item.kind}:${item.url}:${item.tabId ?? ""}`}
+                  type="button"
+                  role="option"
+                  aria-selected={idx === autocompleteIdx}
+                  className="mc-browser-autocomplete-item"
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    selectAutocompleteItem(item);
+                  }}
+                >
+                  <span className="mc-browser-autocomplete-kind">
+                    {item.kind === "bookmark" ? t("书签") : item.kind === "tab" ? t("标签页") : t("历史")}
+                  </span>
+                  <span className="mc-browser-autocomplete-title">{item.title}</span>
+                  <span className="mc-browser-autocomplete-url">{item.url}</span>
+                </button>
+              ))}
+            </div>
+          )}
         </form>
         <button
           type="button"
@@ -1669,12 +1865,69 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
         >
           <MessageSquarePlus size={16} />
         </button>
+        <button
+          type="button"
+          className="mc-browser-design-toggle"
+          aria-label={t("样式调优")}
+          title={t("切换页面样式调优")}
+          aria-pressed={designModeOpen}
+          disabled={!activeTab.url}
+          onClick={() => {
+            if (designModeOpen) {
+              setDesignModePage(null);
+              return;
+            }
+            setDesignModePage(pageKey);
+            if (!pickedElements[0]?.selector && !annotationSelector.trim()) {
+              void pickPageTarget("element", { openAnnotation: false });
+            }
+          }}
+        >
+          <SlidersHorizontal size={16} />
+        </button>
         <PreviewServerManager onOpenChange={() => window.requestAnimationFrame(syncBounds)} />
         <button ref={moreMenuButtonRef} type="button" aria-label={t("更多浏览器操作")} title={t("更多浏览器操作")} aria-haspopup="menu" aria-expanded={moreMenuPosition != null} onClick={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect();
           setMoreMenuPosition(moreMenuPosition ? null : { x: bounds.right - 190, y: bounds.bottom + 4 });
         }}><MoreHorizontal size={16} /></button>
       </div>
+
+      {showBookmarksBar && (
+        <div className="mc-browser-bookmarks-bar" role="toolbar" aria-label={t("书签栏")}>
+          <div className="mc-browser-bookmarks-list">
+            {bookmarks.map((bm) => (
+              <div key={bm.id} className="mc-browser-bookmark-chip">
+                <button
+                  type="button"
+                  className="mc-browser-bookmark-link"
+                  title={bm.url}
+                  onClick={() => void navigate(activeTab.id, bm.url)}
+                >
+                  <Star size={12} aria-hidden="true" />
+                  <span>{bm.title}</span>
+                </button>
+                <button
+                  type="button"
+                  className="mc-browser-bookmark-remove"
+                  aria-label={t("移除书签 {title}", { title: bm.title })}
+                  onClick={() => handleRemoveBookmark(bm.id)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            className="mc-browser-bookmarks-mode"
+            title={t("切换书签栏显示模式")}
+            aria-label={t("切换书签栏显示模式")}
+            onClick={cycleBookmarksBarMode}
+          >
+            {bookmarksBarMode === "always" ? t("始终显示") : t("仅新标签页")}
+          </button>
+        </div>
+      )}
 
       {moreMenuPosition && <BrowserPageActions position={moreMenuPosition} anchor={moreMenuButtonRef.current ?? undefined} onClose={() => setMoreMenuPosition(null)} conversationId={conversationId} tabId={activeTab.id} url={activeTab.url}
         viewportEnabled={Boolean(viewport)} onViewportChange={enabled => setViewport(enabled ? { ...DEFAULT_DEVICE_VIEWPORT } : null)} />}
@@ -1805,6 +2058,22 @@ export const BrowserPanel = forwardRef<BrowserPanelHandle, BrowserPanelProps>(fu
           </div>
           {feedbackStatus[pageKey] && <div className="mc-browser-feedback-status" role="status">{feedbackStatus[pageKey]}</div>}
         </div>
+      )}
+
+      {designModeOpen && activeTab.url && (
+        <BrowserDesignPanel
+          conversationId={conversationId}
+          tabId={activeTab.id}
+          selector={pickedElements[0]?.selector || annotationSelector}
+          onPickElement={() => void pickPageTarget("element", { openAnnotation: false })}
+          onAttachCssDiff={(snippet) => {
+            updateAnnotationDraft({
+              open: true,
+              note: annotationNote ? `${annotationNote.trimEnd()}\n\n${snippet}` : snippet,
+            });
+          }}
+          onClose={() => setDesignModePage(null)}
+        />
       )}
 
       {activeTab.error && (

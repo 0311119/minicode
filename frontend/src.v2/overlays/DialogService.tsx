@@ -27,6 +27,7 @@ interface ConfirmOptions {
   initialFocus?: "cancel" | "confirm" | "dismiss";
   subscribe?: (listener: () => void) => () => void;
   resolveOptions?: () => ConfirmOptions;
+  onConfirm?: () => Promise<string | null | void> | string | null | void;
 }
 
 interface PromptOptions {
@@ -125,9 +126,15 @@ const ConfirmDialog = ({
 }: ConfirmOptions & { onResult: (ok: boolean) => void; onDismiss?: () => void }) => {
   const { t: tr } = useI18n();
   const [liveOptions, setLiveOptions] = useState<ConfirmOptions>(initialOptions);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pendingRef = useRef(false);
+  const mountedRef = useRef(true);
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const dismissButtonRef = useRef<HTMLButtonElement>(null);
   const previousDangerRef = useRef(Boolean(liveOptions.danger));
+
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   useEffect(() => {
     if (!subscribe || !resolveOptions) return;
@@ -156,9 +163,22 @@ const ConfirmDialog = ({
     cancelDisabled,
     danger,
     initialFocus = danger ? "cancel" : "confirm",
+    onConfirm,
   } = liveOptions;
 
+  const handleDismiss = () => {
+    if (pendingRef.current) return;
+    if (onDismiss) onDismiss();
+    else onResult(false);
+  };
+
+  const handleCancel = () => {
+    if (pendingRef.current) return;
+    onResult(false);
+  };
+
   const handleConfirm = () => {
+    if (pendingRef.current) return;
     if (resolveOptions) {
       const latest = resolveOptions();
       if (!danger && latest.danger) {
@@ -166,21 +186,49 @@ const ConfirmDialog = ({
         return;
       }
     }
-    onResult(true);
+    if (!onConfirm) {
+      onResult(true);
+      return;
+    }
+    pendingRef.current = true;
+    setPending(true);
+    setError(null);
+    void Promise.resolve()
+      .then(() => onConfirm())
+      .then(
+        (failure) => {
+          pendingRef.current = false;
+          if (!mountedRef.current) return;
+          setPending(false);
+          if (typeof failure === "string" && failure.trim()) {
+            setError(failure);
+            return;
+          }
+          onResult(true);
+        },
+        (err) => {
+          pendingRef.current = false;
+          if (!mountedRef.current) return;
+          setPending(false);
+          setError(err instanceof Error && err.message ? err.message : String(err));
+        },
+      );
   };
 
   return (
-    <Backdrop label={title || tr("确认操作")} onDismiss={onDismiss ?? (() => onResult(false))}>
+    <Backdrop label={title || tr("确认操作")} onDismiss={handleDismiss}>
       {title && <div className="mc-service-dialog-title">{titleIcon}{titleContent ?? title}</div>}
       <div className="mc-service-dialog-message">{message}</div>
       {preview && <div className="mc-service-dialog-preview">{preview}</div>}
+      {error && <div className="mc-service-dialog-error" role="alert">{error}</div>}
       <div className="mc-service-dialog-actions">
         {onDismiss && dismissLabel && <button
           ref={dismissButtonRef}
           type="button"
           className="mc-dialog-btn"
           data-variant="ghost"
-          onClick={onDismiss}
+          disabled={pending}
+          onClick={handleDismiss}
           autoFocus={initialFocus === "dismiss"}
         >
           {dismissLabel}
@@ -190,8 +238,8 @@ const ConfirmDialog = ({
           type="button"
           className="mc-dialog-btn"
           data-variant="ghost"
-          disabled={cancelDisabled}
-          onClick={() => onResult(false)}
+          disabled={cancelDisabled || pending}
+          onClick={handleCancel}
           autoFocus={initialFocus === "cancel" && !cancelDisabled}
         >
           {cancelLabel ?? tr("取消")}
@@ -200,6 +248,7 @@ const ConfirmDialog = ({
           type="button"
           className="mc-dialog-btn"
           data-variant={danger ? "danger" : "primary"}
+          disabled={pending}
           onClick={handleConfirm}
           autoFocus={initialFocus === "confirm"}
         >

@@ -25,7 +25,14 @@ vi.mock("../lib/file-icons", () => ({ fileIcon: () => null, fileGlyphColor: () =
 vi.mock("../desktop/runtime", () => ({ isDesktop: () => false, desktop: () => null, fsReadFileInfo: vi.fn(), fsSearchFiles: vi.fn(), registeredSettingsEditorOwner: () => undefined, revealPath: vi.fn() }));
 vi.mock("../protocol/workspace", () => ({ compareWriteWorkspaceFile: seams.write, readWorkspaceFile: vi.fn(), searchWorkspaceFiles: vi.fn() }));
 vi.mock("monaco-editor/editor/editor.worker?worker", () => ({ default: class {} }));
-vi.mock("./monacoRuntime", () => ({}));
+vi.mock("./monacoRuntime", () => ({
+  languages: {
+    getLanguages: () => [],
+    register: vi.fn(),
+    setLanguageConfiguration: vi.fn(),
+    setMonarchTokensProvider: vi.fn(),
+  },
+}));
 vi.mock("@monaco-editor/react", () => ({ default: () => <div>Editor</div>, loader: { config: vi.fn() } }));
 // These ownership tests replace the editor surface. Keep its native language
 // bootstrap at that same boundary; native registrations have their own suite.

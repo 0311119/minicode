@@ -252,6 +252,10 @@ export type BrowserPageCommand = { id: string; conversationId: string } & (
   | { action: "find"; text: string; forward?: boolean; findNext?: boolean }
   | { action: "zoom"; zoomFactor?: number }
   | { action: "print" | "screenshot" | "site-info" }
+  | { action: "devtools"; open?: boolean; toggle?: boolean }
+  | { action: "design-inspect"; selector: string }
+  | { action: "design-apply"; selector: string; styles: Record<string, string> }
+  | { action: "design-reset"; selector?: string }
 );
 export type BrowserDataType = "cookies" | "siteData" | "cache" | "downloads" | "history" | "formData" | "siteSettings";
 export type BrowserDataTimeRange = "lastHour" | "lastDay" | "lastWeek" | "lastMonth" | "allTime";
@@ -407,6 +411,8 @@ export interface OpenPreferredPathOptions {
   workspaceRoot?: string;
   persistPreferredTargetPath?: string;
   column?: number;
+  fileViewer?: string;
+  conversationId?: string;
 }
 export type ManagedSettingsTarget = { kind: "config"; hostId?: string; workspaceRoot?: string | null; scopeId?: string;
     editorWorkspaceRoot?: string; sessionId?: string; conversationId?: string }
@@ -451,6 +457,8 @@ export interface DesktopPreferences extends DictationPreferences {
   systemLocale: string;
   fileOpenTarget: FileOpenTargetId;
   fileOpenTargetPerPath: Record<string, FileOpenTargetId>;
+  preferredViewers?: Record<string, string>;
+  preferredUrlViewers?: Record<string, string>;
   terminalShell: "powershell" | "pwsh" | "cmd" | "gitBash" | "wsl" | "system";
   confirmBeforeClose: "never" | "keyboardOnly" | "always";
   turnCompletionNotifications: "never" | "onlyWhenUnfocused" | "always";
@@ -582,7 +590,8 @@ export type DesktopVoiceClaim = { claimId: string; hostId: string; captureScreen
 export interface SettingsHost { id: string; displayName: string; kind: "local" | "ssh" | "wsl"; color?: RemoteConnectionColor | null }
 export type SettingsAction = "read-memory" | "update-memory" | "read-instructions" | "update-instructions" | "reset-memory"
   | "read-config" | "update-config"
-  | "read-code-navigation" | "update-code-navigation" | "stop-code-navigation-server";
+  | "read-code-navigation" | "update-code-navigation" | "stop-code-navigation-server"
+  | "read-viewer-catalog" | "open-plugin-viewer";
 export type DesktopVoiceRequest = { type: "cancel"; requestId: string } | {
   type: "capture" | "prepare" | "stop" | "start"; requestId: string; claimId: string; callId: string;
   threadId?: string; transferId?: string; context?: string; capability?: import("../protocol/realtime-types").RealtimeCapability;
@@ -704,6 +713,11 @@ export interface MiniCodeDesktop {
     listFonts(): Promise<string[]>;
     consumeInitialNavigation(): boolean;
     openConversation(conversationId: string): Promise<{ windowOwnerId: string; windowInstanceId: string }>;
+    detachTarget?(payload:
+      | { kind: "file"; path: string; workspaceRoot?: string }
+      | { kind: "browser"; url: string; workspaceRoot?: string; conversationId?: string }
+      | { kind: "conversation"; conversationId: string }
+    ): Promise<{ windowOwnerId: string; windowInstanceId: string }>;
     getState(): Promise<DesktopWindowState>;
     getAppearance(): Promise<WindowAppearanceState>;
     setAppearance(options: { themeMode: "system" | "light" | "dark"; opaqueWindows: boolean }): Promise<WindowAppearanceState>;
@@ -728,9 +742,12 @@ export interface MiniCodeDesktop {
     taskId?: string;
   }): Promise<void>;
   hideNotifications(selector: { conversationId: string; requestId?: string; onlyIfFocused?: boolean; turnId?: string; messageId?: string; taskId?: string }): Promise<number>;
+  getNotificationPermissionStatus?: () => Promise<"enabled" | "disabled" | "not-determined" | null>;
+  openNotificationSettings?: () => Promise<boolean>;
+  notificationPermissionsSupported?: boolean;
   onDeepLink(callback: (payload: {
     id: string;
-    target: { kind: "conversation"; conversationId: string } | { kind: "url"; url: string };
+    target: { kind: "conversation"; conversationId: string } | { kind: "url"; url: string } | { kind: "file"; path: string } | { kind: "browser"; url: string };
   }) => void): (() => void) | void;
   ackDeepLink(id: string): Promise<boolean>;
   updates: {
@@ -771,6 +788,7 @@ export interface MiniCodeDesktop {
     searchFilesByKind?(rootPath: string, query: string, limit?: number, kind?: "file" | "folder" | "all"): Promise<FsSearchResult[]>;
     readFile(path: string): Promise<FsFileResponse>;
     deletePath(path: string, recursive?: boolean, confirm?: boolean): Promise<FsDeletePathResult>;
+    startDrag?(filePath: string): void;
   };
   pty: {
     spawn(cwd: string | undefined, conversationId?: string): Promise<{ sessionId?: string; session_id?: string; conversationId?: string; conversation_id?: string; pid?: number; shell?: string; cwd?: string }>;
@@ -818,7 +836,14 @@ export interface MiniCodeDesktop {
     removeSiteDevice(request: { id: string }): Promise<BrowserSitePolicy>;
     listSitePermissions(): Promise<BrowserSitePermissions[]>;
     removeSitePermissions(request: { origin: string }): Promise<void>;
-    pageCommand(payload: BrowserPageCommand): Promise<{ requestId?: number; matches?: number; activeMatchOrdinal?: number; zoomFactor?: number; saved?: boolean; success?: boolean; origin?: string; hostname?: string; secure?: boolean; cookieCount?: number }>;
+    pageCommand(payload: BrowserPageCommand): Promise<{
+      requestId?: number; matches?: number; activeMatchOrdinal?: number; zoomFactor?: number;
+      saved?: boolean; success?: boolean; origin?: string; hostname?: string; secure?: boolean;
+      cookieCount?: number; devToolsOpened?: boolean;
+      found?: boolean; selector?: string; tagName?: string; className?: string;
+      computed?: Record<string, string>; inline?: Record<string, string>;
+      applied?: Record<string, string>; resetCount?: number;
+    }>;
     downloads(): Promise<BrowserDownload[]>;
     downloadAction(payload: { action: "open-folder" | "open" | "reveal" | "remove" | "pause" | "resume" | "cancel"; id?: string }): Promise<string>;
     onDownloadsChanged(callback: (records: BrowserDownload[]) => void): () => void;
@@ -1079,6 +1104,8 @@ const normalizeFsSearchResult = (payload: unknown): FsSearchResult[] => {
   if (typeof payloadObj?.empty_reason === "string") setWorkspaceSearchEmptyReason(normalized, payloadObj.empty_reason);
   return normalized;
 };
+
+export const fsStartDrag = (filePath: string) => desktop()?.fs?.startDrag?.(filePath);
 
 // --- PTY ---
 

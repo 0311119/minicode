@@ -12,6 +12,7 @@ import { addInspectorPayload } from "./inspectorEntries";
 import { stableTextHash } from "../lib/identity";
 import { incomingConversationMetaIsStale, normalizedConversationRevision } from "./activeConversation";
 import { applyThreadReadState } from "./threadReadState";
+import { appendOutputLog } from "../lib/output-channels";
 
 const noticeText = (event: SystemNoticeEvent): string => {
   const title = String(event.title || "").trim();
@@ -52,6 +53,10 @@ export const handleNoticeEvent = (e: ServerEvent, conversationId?: string): bool
       const owner = conversationIdFor(e, conversationId);
       const content = noticeText(ev);
       if (content) {
+        if (!isReplayedEvent(e)) {
+          const channel = /hook/i.test(content) ? "Hooks" : "Runtime";
+          appendOutputLog(channel, "info", content);
+        }
         if (isControlPlaneNotice(content)) {
           if (
             owner

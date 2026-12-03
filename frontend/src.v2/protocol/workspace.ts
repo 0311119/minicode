@@ -216,12 +216,13 @@ export interface WorkspacePathResponse {
   is_dir?: boolean;
 }
 
-export const renameWorkspacePath = async (
+const postWorkspacePathPair = async (
+  endpoint: "/rename" | "/copy",
   path: string,
   newPath: string,
   workspaceRoot: string,
 ): Promise<WorkspacePathResponse | void> => {
-  const r = await fetchWithTimeout(ws("/rename", workspaceRoot), {
+  const r = await fetchWithTimeout(ws(endpoint, workspaceRoot), {
     method: "POST",
     headers: authHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ path: workspaceRequestPath(path, workspaceRoot), new_path: workspaceRequestPath(newPath, workspaceRoot) }),
@@ -231,6 +232,20 @@ export const renameWorkspacePath = async (
   if (!raw.trim()) return undefined;
   return JSON.parse(raw) as WorkspacePathResponse;
 };
+
+export const renameWorkspacePath = async (
+  path: string,
+  newPath: string,
+  workspaceRoot: string,
+): Promise<WorkspacePathResponse | void> =>
+  postWorkspacePathPair("/rename", path, newPath, workspaceRoot);
+
+export const copyWorkspacePath = async (
+  path: string,
+  newPath: string,
+  workspaceRoot: string,
+): Promise<WorkspacePathResponse | void> =>
+  postWorkspacePathPair("/copy", path, newPath, workspaceRoot);
 
 export const deleteWorkspacePath = async (
   path: string,

@@ -10,6 +10,13 @@ from backend.conversations.sidebar_order import replace_visible_slots
 from backend.ids import new_uuid7
 from backend.workspace.recent_projects import RecentProjectStore
 
+BUILTIN_PINNED_SECTION_ID = "01984de2-8f74-7c91-a3b2-5c5e937cf318"
+BUILTIN_PINNED_SECTION_NAME = "Pinned"
+
+
+def is_builtin_pinned_section_id(section_id: str | None) -> bool:
+    return section_id in {BUILTIN_PINNED_SECTION_ID, "pinned"}
+
 
 class ThreadSectionStore:
     def __init__(self, repository):
@@ -39,6 +46,8 @@ class ThreadSectionStore:
         return section
 
     def update(self, section_id, name, **updates):
+        if is_builtin_pinned_section_id(section_id):
+            raise ValueError("Built-in Pinned section cannot be updated")
         name = name.strip()
         if not name:
             raise ValueError("Section name must not be empty")
@@ -52,6 +61,8 @@ class ThreadSectionStore:
             return deepcopy(section)
 
     def delete(self, section_id):
+        if is_builtin_pinned_section_id(section_id):
+            raise ValueError("Built-in Pinned section cannot be deleted")
         with file_mutation_locks([self.path]):
             sections = self._read()
             if not any(item["id"] == section_id for item in sections):
@@ -65,7 +76,7 @@ class ThreadSectionStore:
             by_id = {section["id"]: section for section in sections}
             self._write([by_id[identifier] for identifier in order])
 
-    def move(self, item_key, section_id, *, before_item_key=None, before_move=None):
+    def move(self, item_key, section_id, *, before_item_key=None, before_move=None, append=False):
         with file_mutation_locks([self.path]):
             sections = self._read()
             destination = next((section for section in sections if section["id"] == section_id), None)
@@ -80,22 +91,33 @@ class ThreadSectionStore:
             for section in sections:
                 section["item_keys"] = [key for key in section["item_keys"] if key != item_key]
             if destination is not None:
-                position = 0 if before_item_key is None else destination["item_keys"].index(before_item_key)
+                position = (
+                    (len(destination["item_keys"]) if append else 0)
+                    if before_item_key is None
+                    else destination["item_keys"].index(before_item_key)
+                )
                 destination["item_keys"].insert(position, item_key)
             self._write(sections)
 
-    def move_thread(self, conversation_id, section_id, *, before_item_key=None):
+    def move_thread(self, conversation_id, section_id, *, before_item_key=None, append=False):
         repository = self.repository
         with repository._store_lock(conversation_id):
             if repository.get_conversation_summary(conversation_id) is None:
                 raise ValueError("Conversation not found")
-            if section_id == "pinned":
-                repository.set_conversation_pinned(conversation_id, True)
-                if before_item_key is not None:
+            if is_builtin_pinned_section_id(section_id):
+                before_id = before_item_key.removeprefix("thread:") if before_item_key is not None else None
+                if before_id == conversation_id:
+                    return
+                if before_id is not None:
                     pinned = repository.get_pinned_order(repository.list_conversations())["pinned_conversation_ids"]
-                    repository.reorder_pinned_conversations(conversation_id, before_item_key.removeprefix("thread:"), pinned)
+                    if before_id not in pinned:
+                        raise ValueError("The destination item changed before this move")
+                repository.set_conversation_pinned(conversation_id, True, before_conversation_id=before_id)
+                pinned = repository.get_pinned_order(repository.list_conversations())["pinned_conversation_ids"]
+                if conversation_id in pinned:
+                    repository.reorder_pinned_conversations(conversation_id, before_id, pinned)
                 return
-            self.move("thread:" + conversation_id, section_id, before_item_key=before_item_key)
+            self.move("thread:" + conversation_id, section_id, before_item_key=before_item_key, append=append)
             repository.set_conversation_pinned(conversation_id, False)
 
     def move_project(self, path, section_id, *, before_item_key=None):

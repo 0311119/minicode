@@ -3,6 +3,7 @@ import { isComposerConversationDeleted } from "../stores/composer-drafts";
 import { subagentModelPatch } from "../lib/subagent-model";
 import { mcpProjectionMatches } from "./mcpProjectionScope";
 import { workspaceRootsEqual } from "../lib/workspace-path";
+import { appendOutputLog } from "../lib/output-channels";
 import type {
   AgentProgressEvent,
   AgentRunCompletedEvent,
@@ -858,6 +859,12 @@ export const handleRuntimeEvent = (e: ServerEvent, conversationId?: string): boo
           }
           s.appendAgentProgress(progress, conversationId);
         }
+        const stageLower = String(ev.stage || "").toLowerCase();
+        const toolLower = String(ev.tool_name || "").toLowerCase();
+        if (!isReplayedRuntimeEvent(e) && (stageLower.includes("hook") || toolLower.includes("hook"))) {
+          const level = ev.status === "failed" ? "error" : "info";
+          appendOutputLog("Hooks", level, `${ev.stage || "hook"}: ${message}`);
+        }
       }
       return true;
     }
@@ -1696,6 +1703,10 @@ export const handleRuntimeEvent = (e: ServerEvent, conversationId?: string): boo
       } else {
         s.setMcpServers([...servers, { name, status: "offline", ...patch }]);
       }
+      if (!isReplayedRuntimeEvent(e)) {
+        const detail = [ev.phase ?? ev.status ?? "update", ev.message].filter(Boolean).join(" — ");
+        appendOutputLog("MCP", errorish ? "error" : "info", `${name}: ${detail}`);
+      }
       sendClientCommand({ type: "runtime.capabilities.inspect", source: "mcp.lifecycle" });
       return true;
     }
@@ -1725,6 +1736,10 @@ export const handleRuntimeEvent = (e: ServerEvent, conversationId?: string): boo
         },
       };
       s.setMcpServers(next);
+      if (!isReplayedRuntimeEvent(e) && ev.message) {
+        const level = ev.status === "failed" ? "error" : "info";
+        appendOutputLog("MCP", level, `${name} (${ev.operation ?? "operation"}): ${ev.message}`);
+      }
       return true;
     }
     default:
@@ -1774,6 +1789,9 @@ export const handleRuntimeEvent = (e: ServerEvent, conversationId?: string): boo
         const isWorking = ev.state === "working";
         const targetConvId = maybeString(ev.conversation_id) || conversationId;
         if (!targetConvId) return true;
+        if (!isReplayedRuntimeEvent(e)) {
+          appendOutputLog("Runtime", "info", `session ${targetConvId}: ${String(ev.state || "")}`);
+        }
         // This signal owns conversation busy state, not the terminal status of
         // an individual assistant message. `done` remains authoritative for
         // completed/partial/failed message presentation.
@@ -1808,8 +1826,11 @@ export const handleRuntimeEvent = (e: ServerEvent, conversationId?: string): boo
         const hasTranscriptOwner = Boolean(typeof eventOwner === "string" && eventOwner.trim()
           && (messageId || eventTurnIdentity(e)));
         // Turn retries and terminal failures already have their transcript notice.
-        if (!isReplayedRuntimeEvent(e) && !hasTranscriptOwner) {
-          pushToast(rateLimitMessage(ev), "warning", 5000);
+        if (!isReplayedRuntimeEvent(e)) {
+          appendOutputLog("Runtime", ev.recoverable ? "warn" : "error", rateLimitMessage(ev));
+          if (!hasTranscriptOwner) {
+            pushToast(rateLimitMessage(ev), "warning", 5000);
+          }
         }
         return true;
       }

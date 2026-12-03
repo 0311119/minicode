@@ -162,6 +162,7 @@ class GuardianPermissionChecker(PermissionChecker):
 
 class GuardianCommandTool(RunCommandTool):
     permission = PermissionLevel.AUTO
+    requires_unified_exec = True
 
     def __init__(self, artifacts, sandbox_policy):
         super().__init__(artifacts)

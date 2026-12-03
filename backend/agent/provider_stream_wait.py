@@ -8,13 +8,13 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from backend.agent.first_byte_waiter import wait_for_provider_event
+from backend.agent.first_byte_waiter import ProviderSteerWake, wait_for_provider_event
 from backend.agent.loop_preflight import PhaseDeadlineExceeded
 
 
 @dataclass(frozen=True, slots=True)
 class ProviderWaitResult:
-    action: Literal["event", "finish"]
+    action: Literal["event", "finish", "steer"]
     event: Any | None = None
     finish_reason: str = ""
     response_phase: str = ""
@@ -31,6 +31,7 @@ async def wait_for_next_provider_event(
     pending_tool_calls: list[Any],
     awaiting_trailing_tool_done: bool,
     read_context: Context | None = None,
+    steer_event: asyncio.Event | None = None,
 ) -> AsyncIterator[ProviderWaitResult]:
     """Finish with one bounded provider-stream acquisition result."""
 
@@ -66,9 +67,13 @@ async def wait_for_next_provider_event(
             cancel_event=tool_context.cancel_event,
             owner=tool_context.pending_provider_tasks,
             read_context=read_context,
+            **({"steer_event": steer_event} if steer_event is not None else {}),
         )
     except PhaseDeadlineExceeded:
         raise
+    except ProviderSteerWake:
+        yield ProviderWaitResult(action="steer")
+        return
     except StopAsyncIteration:
         yield ProviderWaitResult(action="finish")
         return

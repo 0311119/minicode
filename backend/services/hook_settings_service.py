@@ -5,24 +5,128 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+from backend.atomic_io import canonical_file_path_key
 from backend.config import SETTINGS_FILE, _update_settings_json
+from backend.hooks.discovery import _project_root_for_path
 from backend.hooks.manager import load_hook_manager_for_workspace
 from backend.hooks.runtime import raise_if_config_change_blocked, run_config_change_hook
+
+
+def _source_bucket_spec(
+    *,
+    source: str,
+    is_managed: bool,
+    plugin_id: str,
+    cwd: str,
+) -> tuple[str, str, str, str]:
+    normalized = "admin" if is_managed else str(source or "unknown")
+    if normalized == "plugin":
+        pid = str(plugin_id or "").strip()
+        return f"plugin:{pid}", "plugin", "", pid
+    if normalized == "project":
+        project_cwd = str(cwd or "").strip()
+        cwd_key = canonical_file_path_key(Path(project_cwd)) if project_cwd else ""
+        return f"project:{cwd_key}", "project", project_cwd, ""
+    if normalized in {"user", "admin", "session_flags"}:
+        return normalized, normalized, "", ""
+    return "unknown", "unknown", "", ""
 
 
 def hook_settings(workspace_root: str = "") -> dict[str, Any]:
     from backend.workspace.recent_projects import RecentProjectStore
     roots = [workspace_root] if workspace_root else ["", *(str(project.path) for project in RecentProjectStore().list())]
-    entries: dict[str, dict[str, Any]] = {}
+    hooks_by_key: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
+    errors_by_key: dict[tuple[str, str], dict[str, str]] = {}
+    buckets: dict[str, dict[str, Any]] = {}
+
+    def _ensure_bucket(
+        *,
+        source: str,
+        is_managed: bool,
+        plugin_id: str,
+        cwd: str,
+    ) -> dict[str, Any]:
+        key, bucket_source, bucket_cwd, bucket_plugin_id = _source_bucket_spec(
+            source=source,
+            is_managed=is_managed,
+            plugin_id=plugin_id,
+            cwd=cwd,
+        )
+        bucket = buckets.get(key)
+        if bucket is None:
+            bucket = {
+                "source": bucket_source,
+                "cwd": bucket_cwd or None,
+                "plugin_id": bucket_plugin_id or None,
+                "hooks": {},
+                "warnings": [],
+                "errors": {},
+            }
+            buckets[key] = bucket
+        return bucket
+
     for root in roots:
-        manager = load_hook_manager_for_workspace(Path(root) if root else None)
+        root_path = Path(root) if root else None
+        manager = load_hook_manager_for_workspace(root_path)
         payload = manager.list_hooks()
-        definitions = {entry.key: entry for entry in manager.snapshot.entries}
+        snapshot = manager.snapshot
+        definitions = {entry.key: entry for entry in snapshot.entries}
         for entry in payload["hooks"]:
-            entries.setdefault(entry["key"], {**entry, "prompt": definitions[entry["key"]].prompt or None})
+            enriched = {**entry, "prompt": definitions[entry["key"]].prompt or None}
+            hooks_by_key.setdefault(entry["key"], enriched)
+            entry_cwd = (
+                _project_root_for_path(str(entry.get("source_path") or ""), root_path)
+                if entry.get("source") == "project"
+                else ""
+            )
+            bucket = _ensure_bucket(
+                source=str(entry.get("source") or "unknown"),
+                is_managed=bool(entry.get("is_managed")),
+                plugin_id=str(entry.get("plugin_id") or ""),
+                cwd=entry_cwd,
+            )
+            bucket["hooks"].setdefault(entry["key"], enriched)
+        for warning in snapshot.warning_records:
+            bucket = _ensure_bucket(
+                source=warning.source.value,
+                is_managed=warning.is_managed,
+                plugin_id=warning.plugin_id,
+                cwd=warning.cwd,
+            )
+            if warning.message not in bucket["warnings"]:
+                bucket["warnings"].append(warning.message)
+        for err in snapshot.errors:
+            err_payload = err.to_payload()
+            err_key = (err.path, err.message)
+            errors_by_key.setdefault(err_key, err_payload)
+            bucket = _ensure_bucket(
+                source=err.source.value,
+                is_managed=err.is_managed,
+                plugin_id=err.plugin_id,
+                cwd=err.cwd,
+            )
+            bucket["errors"].setdefault(err_key, err_payload)
         warnings.extend(payload["warnings"])
-    return {"hooks": list(entries.values()), "warnings": list(dict.fromkeys(warnings))}
+
+    source_entries = [
+        {
+            "source": bucket["source"],
+            "cwd": bucket["cwd"],
+            "plugin_id": bucket["plugin_id"],
+            "hooks": list(bucket["hooks"].values()),
+            "warnings": list(bucket["warnings"]),
+            "errors": list(bucket["errors"].values()),
+        }
+        for bucket in buckets.values()
+        if bucket["hooks"] or bucket["warnings"] or bucket["errors"]
+    ]
+    return {
+        "hooks": list(hooks_by_key.values()),
+        "warnings": list(dict.fromkeys(warnings)),
+        "errors": list(errors_by_key.values()),
+        "entries": source_entries,
+    }
 
 
 async def update_hook_settings(updates: list[dict[str, Any]], workspace_root: str = "") -> dict[str, Any]:

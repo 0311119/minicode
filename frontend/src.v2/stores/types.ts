@@ -35,7 +35,7 @@ export type ViewMode = "normal" | "verbose" | "summary";
 export type AppMode = "chat" | "code" | "cowork";
 export type SessionFilter = "all" | "running" | "waiting" | "idle" | "archived";
 export type SessionGroupBy = "none" | "project" | "branch";
-export type RightStackTab = "preview" | "browser" | "files" | "terminal" | "sidechat" | "tasks" | "diff" | "plan" | "goal" | "subagents" | "artifacts" | "inspector" | "diagnostics" | "newtab" | `sources:${string}` | `mcp-app:${string}` | `automation:${string}` | `file:${string}`;
+export type RightStackTab = "preview" | "browser" | "files" | "terminal" | "sidechat" | "tasks" | "diff" | "plan" | "goal" | "subagents" | "artifacts" | "inspector" | "diagnostics" | "newtab" | `sources:${string}` | `mcp-app:${string}` | `automation:${string}` | `file:${string}` | `plan:${string}`;
 export type EffortLevel =
   | "off"
   | "minimal"
@@ -445,6 +445,7 @@ export type SettingsTab =
   | "shortcuts"
   | "provider"
   | "plugins"
+  | "fileTypeHandlers"
   | "marketplace"
   | "skills"
   | "connectors"
@@ -502,6 +503,9 @@ export interface UISlice {
   remoteImagePolicy: RemoteImagePolicy;
   allowedRemoteImageDomains: string[];
   commandPaletteOpen: boolean;
+  taskRunnerOpen: boolean;
+  testExplorerOpen: boolean;
+  pullRequestsOpen: boolean;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   modelsOpen: boolean;
@@ -639,6 +643,9 @@ export interface UISlice {
   setPreviewVerification: (verification: PreviewVerificationInfo | null, conversationId?: string) => void;
   setQuickOpenResults: (results: QuickOpenResult[]) => void;
   setQuickOpenLoading: (loading: boolean) => void;
+  setTaskRunnerOpen: (open: boolean) => void;
+  setTestExplorerOpen: (open: boolean) => void;
+  setPullRequestsOpen: (open: boolean) => void;
   addFileChange: (change: { path: string; event: string; timestamp: number }) => void;
   bumpFileTreeVersion: () => void;
   requestFileTreeReveal: (path: string, kind?: FileTreeRevealRequest["kind"]) => void;
@@ -931,7 +938,7 @@ export interface WorkspaceSlice {
   gitReviewRequest: GitReviewRequest | null;
   dockHeight: number;
   dockCollapsed: boolean;
-  activeBottomTab: "terminal" | "git" | "tasks" | "timeline" | "debug" | "budget" | "problems";
+  activeBottomTab: "terminal" | "git" | "tasks" | "timeline" | "debug" | "output" | "budget" | "problems";
   panelSlots: PanelSlot[];
   sideChatOpen: boolean;
   activeSideChatId: string | null;
@@ -1094,7 +1101,15 @@ export interface DiffCommentContextRef {
   comment: import("../lib/diff-comments").DiffComment;
 }
 
-export type MessageContextRef = FileContextRef | SkillContextRef | PluginContextRef | BrowserAnnotationContextRef | DiffCommentContextRef;
+export interface WorkbenchContextRef {
+  kind: "workbench";
+  source: "problems" | "git" | "terminal" | "codebase";
+  name: string;
+  path: string;
+  snapshot?: string;
+}
+
+export type MessageContextRef = FileContextRef | SkillContextRef | PluginContextRef | BrowserAnnotationContextRef | DiffCommentContextRef | WorkbenchContextRef;
 
 export interface MessageAttachmentRef {
   id: string;
@@ -1935,7 +1950,7 @@ export interface ComposerSlice {
   prStatusIssue: { message: string; code: string } | null;
   actionChip: { label: string; description?: string } | null;
   mentionResults: { path: string; name: string; kind: "file" | "folder"; score?: number }[];
-  selectedMentions: Array<FileContextRef | PluginContextRef | BrowserAnnotationContextRef>;
+  selectedMentions: Array<FileContextRef | PluginContextRef | BrowserAnnotationContextRef | WorkbenchContextRef>;
   selectedSkills: SkillContextRef[];
   slashPanelOpen: boolean;
   mentionPanelOpen: boolean;

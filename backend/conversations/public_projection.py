@@ -381,6 +381,8 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
         ("stdoutPreview", 60_000),
         ("stderrPreview", 60_000),
         ("recipientId", 1_024),
+        ("processId", 1_024),
+        ("commandId", 1_024),
     ):
         raw = source.get(key)
         if raw is None:
@@ -413,7 +415,7 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
     if not isinstance(arguments, Mapping):
         arguments = source.get("arguments")
     projected["args"] = _public_json(arguments if isinstance(arguments, Mapping) else {})
-    for key in ("durationMs", "seq", "startedAt", "finishedAt", "artifactBytes", "executionStartedAt"):
+    for key in ("durationMs", "seq", "startedAt", "finishedAt", "startedAtMs", "completedAtMs", "artifactBytes", "executionStartedAt"):
         raw = source.get(key)
         if raw is None:
             snake_key = "".join(("_" + char.lower()) if char.isupper() else char for char in key)
@@ -421,7 +423,7 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
         count = _nonnegative_int(raw)
         if count is not None:
             projected[key] = count
-    for key in ("recoverable", "temporaryRemoved", "streamingAnnouncement"):
+    for key in ("recoverable", "temporaryRemoved", "streamingAnnouncement", "isError"):
         raw = source.get(key)
         if raw is None:
             snake_key = "".join(("_" + char.lower()) if char.isupper() else char for char in key)
@@ -565,6 +567,22 @@ def _project_block(value: Any) -> dict[str, Any] | None:
             block["delivery"] = "async"
             if isinstance(value.get("questions"), list):
                 block["questions"] = _public_json(value["questions"])
+        return block
+    if block_type == "plan":
+        raw_content = value.get("content") if value.get("content") is not None else value.get("text")
+        block = {
+            "type": "plan",
+            "content": public_text(raw_content, max_chars=4_194_304),
+        }
+        for source_key, target_key, maximum in (
+            ("itemId", "itemId", 1_024),
+            ("item_id", "itemId", 1_024),
+            ("id", "itemId", 1_024),
+            ("status", "status", 64),
+        ):
+            text = public_text(value.get(source_key), max_chars=maximum, single_line=True)
+            if text and target_key not in block:
+                block[target_key] = text
         return block
     if block_type == "thinking":
         visibility = public_text(value.get("visibility"), max_chars=64, single_line=True).lower()
@@ -1090,6 +1108,7 @@ def project_public_transcript_message(value: Any, *, defer_turn_diff: bool = Fal
         ("artifacts", "artifacts", True),
         ("attachments", "attachments", True),
         ("attachmentRefs", "attachmentRefs", True),
+        ("skills", "skills", False),
         ("context_refs", "context_refs", False),
         ("contextRefs", "context_refs", False),
         ("quoted_message", "quoted_message", False),
@@ -1283,6 +1302,8 @@ def project_public_conversation(
         ("projectless_output_dir", 4_096),
         ("projectless_browser_root", 4_096),
         ("git_branch", 1_024),
+        ("git_sha", 128),
+        ("git_origin_url", 4_096),
         ("worktree_path", 4_096),
         ("parent_conversation_id", 1_024),
         ("attached_to_thread_id", 1_024),

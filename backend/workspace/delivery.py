@@ -1,7 +1,8 @@
 from __future__ import annotations
 import asyncio
 from pathlib import Path
-from typing import Literal
+import re
+from typing import Any, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from backend.runtime_env import sanitized_git_env
@@ -12,8 +13,233 @@ from backend.services.github_service import (
 from backend.services.git_settings_service import get_git_preferences
 
 
+_STASH_REF_PATTERN = re.compile(r"^stash@\{\d+\}$")
+_COMMIT_HASH_PATTERN = re.compile(r"^[0-9a-fA-F]{4,40}$")
+_TAG_DISALLOWED_CHARS = re.compile(r"[\s~^:?*\[\\\x00-\x1f\x7f]")
+
+
+def validate_stash_ref(ref: str) -> str:
+    candidate = ref.strip()
+    if not _STASH_REF_PATTERN.match(candidate):
+        raise HTTPException(status_code=422, detail="无效的贮藏引用。")
+    return candidate
+
+
+def validate_git_commit_ref(ref: str) -> str:
+    candidate = ref.strip()
+    if not _COMMIT_HASH_PATTERN.match(candidate):
+        raise HTTPException(status_code=422, detail="无效的提交哈希。")
+    return candidate
+
+
+def validate_git_tag_name(name: str) -> str:
+    candidate = name.strip()
+    if (
+        not candidate
+        or candidate.startswith("-")
+        or candidate.startswith("/")
+        or candidate.endswith("/")
+        or candidate.endswith(".")
+        or candidate.endswith(".lock")
+        or ".." in candidate
+        or "//" in candidate
+        or "@{" in candidate
+        or _TAG_DISALLOWED_CHARS.search(candidate)
+    ):
+        raise HTTPException(status_code=422, detail="无效的标签名称。")
+    return candidate
+
+
+def validate_git_rebase_target(ref: str) -> str:
+    """Validate a target branch/commit ref for non-interactive `git rebase`."""
+    candidate = ref.strip()
+    if (
+        not candidate
+        or candidate.startswith("-")
+        or candidate.startswith("/")
+        or candidate.endswith("/")
+        or candidate.endswith(".lock")
+        or ".." in candidate
+        or "//" in candidate
+        or "@{" in candidate
+        or _TAG_DISALLOWED_CHARS.search(candidate)
+    ):
+        raise HTTPException(status_code=422, detail="无效的变基目标分支或提交引用。")
+    return candidate
+
+
+def parse_git_log_graph_output(output: str) -> list[dict[str, Any]]:
+    """Parse `--format=%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%D%x1f#end#%x1e` output."""
+    if not output:
+        return []
+    commits: list[dict[str, Any]] = []
+    for raw_record in output.split("\x1e"):
+        record = raw_record.lstrip("\r\n")
+        if not record.strip():
+            continue
+        parts = record.split("\x1f")
+        if len(parts) < 6:
+            continue
+        full_hash = parts[0].strip()
+        if not full_hash:
+            continue
+        refs_raw = parts[6] if len(parts) > 6 and parts[6] != "#end#" else ""
+        commits.append({
+            "hash": full_hash,
+            "short_hash": parts[1].strip(),
+            "parents": [p for p in parts[2].split() if p],
+            "author": parts[3],
+            "relative_date": parts[4],
+            "subject": parts[5],
+            "refs": [r.strip() for r in refs_raw.split(",") if r.strip()],
+        })
+    return commits
+
+
+async def workspace_git_log(
+    root: Path,
+    *,
+    limit: int = 25,
+    skip: int = 0,
+) -> dict[str, Any]:
+    _, status, _ = await run_delivery_command(
+        root, ["git", "rev-parse", "--show-toplevel"], allow_failure=True
+    )
+    if status != 0:
+        return {"is_git_repo": False, "commits": [], "has_more": False, "tags": []}
+
+    clamped_limit = max(1, min(100, int(limit)))
+    clamped_skip = max(0, int(skip))
+    fmt = "%H%x1f%h%x1f%P%x1f%an%x1f%ar%x1f%s%x1f%D%x1f#end#%x1e"
+    log_out, log_status, _ = await run_delivery_command(
+        root,
+        ["git", "log", "--date-order", f"--skip={clamped_skip}", f"-n{clamped_limit + 1}", f"--format={fmt}"],
+        allow_failure=True,
+    )
+    if log_status != 0:
+        return {"is_git_repo": True, "commits": [], "has_more": False, "tags": []}
+
+    parsed = parse_git_log_graph_output(log_out)
+    has_more = len(parsed) > clamped_limit
+    tag_out, tag_status, _ = await run_delivery_command(
+        root, ["git", "tag", "--sort=-creatordate"], allow_failure=True
+    )
+    tags = [line.strip() for line in tag_out.splitlines() if line.strip()][:50] if tag_status == 0 else []
+    return {
+        "is_git_repo": True,
+        "commits": parsed[:clamped_limit],
+        "has_more": has_more,
+        "tags": tags,
+    }
+
+
+def parse_stash_list_output(output: str) -> list[dict[str, str]]:
+    return [
+        {
+            "ref": line.split("\t", 1)[0],
+            "summary": line.split("\t", 1)[1] if "\t" in line else "",
+        }
+        for line in output.splitlines()
+        if line.strip()
+    ]
+
+
+_BLAME_HEADER_RE = re.compile(r"^([0-9a-f]{40})\s+\d+\s+(\d+)(?:\s+\d+)?$")
+
+
+def parse_git_blame_porcelain(output: str) -> list[dict[str, Any]]:
+    """Parse `git blame --line-porcelain` output into per-line blame metadata."""
+    if not output:
+        return []
+    commits: dict[str, dict[str, Any]] = {}
+    entries: list[dict[str, Any]] = []
+    current_sha = ""
+    current_line = 0
+
+    def _flush_current() -> None:
+        nonlocal current_sha, current_line
+        if not current_sha or current_line <= 0:
+            return
+        meta = commits.get(current_sha, {})
+        uncommitted = current_sha == ("0" * 40)
+        entries.append({
+            "line": current_line,
+            "sha": current_sha,
+            "short_sha": current_sha[:7],
+            "author": str(meta.get("author") or ("Not Committed Yet" if uncommitted else "")),
+            "author_time": int(meta.get("author_time") or 0),
+            "summary": str(meta.get("summary") or ("Not Committed Yet" if uncommitted else "")),
+            "uncommitted": uncommitted,
+        })
+        current_sha = ""
+        current_line = 0
+
+    for raw_line in output.splitlines():
+        if raw_line.startswith("\t"):
+            _flush_current()
+            continue
+        match = _BLAME_HEADER_RE.match(raw_line)
+        if match:
+            if current_sha and current_line > 0:
+                _flush_current()
+            current_sha = match.group(1)
+            current_line = int(match.group(2))
+            commits.setdefault(current_sha, {})
+            continue
+        if not current_sha:
+            continue
+        meta = commits[current_sha]
+        if raw_line.startswith("author "):
+            meta["author"] = raw_line[len("author "):].strip()
+        elif raw_line.startswith("author-time "):
+            try:
+                meta["author_time"] = int(raw_line[len("author-time "):].strip())
+            except ValueError:
+                meta["author_time"] = 0
+        elif raw_line.startswith("summary "):
+            meta["summary"] = raw_line[len("summary "):].strip()
+
+    _flush_current()
+    return entries
+
+
+async def workspace_git_blame(root: Path, file_path: str) -> dict[str, Any]:
+    """Return line-by-line Git blame metadata, or available=False if not tracked."""
+    _, repo_status, _ = await run_delivery_command(
+        root, ["git", "rev-parse", "--show-toplevel"], allow_failure=True
+    )
+    if repo_status != 0:
+        return {"available": False, "lines": []}
+    output, blame_status, _ = await run_delivery_command(
+        root,
+        ["git", "blame", "--line-porcelain", "--", file_path],
+        allow_failure=True,
+    )
+    if blame_status != 0:
+        return {"available": False, "lines": []}
+    return {"available": True, "lines": parse_git_blame_porcelain(output)}
+
+
 class GitDeliveryRequest(BaseModel):
-    action: Literal["commit", "push", "draft_pr", "create_pr", "branch", "init"]
+    action: Literal[
+        "commit",
+        "push",
+        "draft_pr",
+        "create_pr",
+        "branch",
+        "init",
+        "stash_push",
+        "stash_pop",
+        "stash_apply",
+        "stash_drop",
+        "tag_create",
+        "cherry_pick",
+        "reset",
+        "rebase_start",
+        "rebase_continue",
+        "rebase_abort",
+        "rebase_skip",
+    ]
     message: str = Field(default="", max_length=20000)
     remote: str = ""
     branch: str = ""
@@ -23,6 +249,13 @@ class GitDeliveryRequest(BaseModel):
     expected_branch: str = ""
     expected_registration_id: str = ""
     force_with_lease: bool = False
+    amend: bool = False
+    stash_ref: str = ""
+    include_untracked: bool = False
+    tag_name: str = ""
+    commit_hash: str = ""
+    reset_mode: Literal["soft", "mixed"] = "soft"
+    rebase_onto: str = ""
 
 
 async def run_delivery_command(
@@ -39,6 +272,7 @@ async def run_delivery_command(
             env={
                 **sanitized_git_env(root),
                 "GIT_TERMINAL_PROMPT": "0",
+                "GIT_EDITOR": "true",
                 "GH_PROMPT_DISABLED": "1",
             },
             stdin=asyncio.subprocess.PIPE if input_data is not None else asyncio.subprocess.DEVNULL,
@@ -55,13 +289,28 @@ async def run_delivery_command(
     return output, process.returncode, error
 
 
+async def _is_rebase_in_progress(root: Path) -> bool:
+    merge_path, apply_path = await asyncio.gather(
+        run_delivery_command(root, ["git", "rev-parse", "--git-path", "rebase-merge"], allow_failure=True),
+        run_delivery_command(root, ["git", "rev-parse", "--git-path", "rebase-apply"], allow_failure=True),
+    )
+    for raw_path, code, _ in (merge_path, apply_path):
+        if code != 0 or not raw_path.strip():
+            continue
+        candidate = Path(raw_path.strip())
+        resolved = candidate if candidate.is_absolute() else (root / candidate)
+        if resolved.exists():
+            return True
+    return False
+
+
 async def git_delivery_status(root: Path, *, include_github: bool = True):
     repo, status, error = await run_delivery_command(
         root, ["git", "rev-parse", "--show-toplevel"], allow_failure=True
     )
     if status:
         return {"is_git_repo": False, "error": error, "preferences": get_git_preferences().model_dump()}
-    branch, remotes, upstream, log = await asyncio.gather(
+    branch, remotes, upstream, log, stashes, rebase_in_progress = await asyncio.gather(
         run_delivery_command(root, ["git", "branch", "--show-current"]),
         run_delivery_command(root, ["git", "remote"]),
         run_delivery_command(
@@ -72,6 +321,10 @@ async def git_delivery_status(root: Path, *, include_github: bool = True):
         run_delivery_command(
             root, ["git", "log", "-8", "--format=%h%x09%s"], allow_failure=True
         ),
+        run_delivery_command(
+            root, ["git", "stash", "list", "--format=%gd%x09%gs"], allow_failure=True
+        ),
+        _is_rebase_in_progress(root),
     )
     result = {
         "is_git_repo": True,
@@ -83,7 +336,9 @@ async def git_delivery_status(root: Path, *, include_github: bool = True):
             {"hash": line.split("\t", 1)[0], "subject": line.split("\t", 1)[1]}
             for line in log[0].splitlines()
         ],
+        "stashes": parse_stash_list_output(stashes[0]) if stashes[1] == 0 else [],
         "detached": not branch[0],
+        "rebase_in_progress": rebase_in_progress,
         "preferences": get_git_preferences().model_dump(),
     }
     if include_github:
@@ -119,12 +374,80 @@ async def git_delivery_action(root: Path, request: GitDeliveryRequest):
             root, ["git", "switch", "-c", request.branch]
         )
     elif request.action == "commit":
-        if not request.message.strip():
-            raise HTTPException(status_code=422, detail="请填写提交说明。")
+        if request.amend:
+            if request.message.strip():
+                output, _, _ = await run_delivery_command(
+                    root,
+                    ["git", "commit", "--amend", "--file=-"],
+                    input_data=request.message.encode("utf-8"),
+                )
+            else:
+                output, _, _ = await run_delivery_command(
+                    root,
+                    ["git", "commit", "--amend", "--no-edit"],
+                )
+        else:
+            if not request.message.strip():
+                raise HTTPException(status_code=422, detail="请填写提交说明。")
+            output, _, _ = await run_delivery_command(
+                root,
+                ["git", "commit", "--file=-"],
+                input_data=request.message.encode("utf-8"),
+            )
+    elif request.action == "stash_push":
+        msg = request.message.strip()
         output, _, _ = await run_delivery_command(
             root,
-            ["git", "commit", "--file=-"],
-            input_data=request.message.encode("utf-8"),
+            [
+                "git",
+                "stash",
+                "push",
+                *(["-u"] if request.include_untracked else []),
+                *(["-m", msg] if msg else []),
+            ],
+        )
+    elif request.action == "stash_apply":
+        ref = validate_stash_ref(request.stash_ref)
+        output, _, _ = await run_delivery_command(root, ["git", "stash", "apply", ref])
+    elif request.action == "stash_pop":
+        ref = validate_stash_ref(request.stash_ref)
+        output, _, _ = await run_delivery_command(root, ["git", "stash", "pop", ref])
+    elif request.action == "stash_drop":
+        ref = validate_stash_ref(request.stash_ref)
+        output, _, _ = await run_delivery_command(root, ["git", "stash", "drop", ref])
+    elif request.action == "tag_create":
+        tag_name = validate_git_tag_name(request.tag_name)
+        await run_delivery_command(root, ["git", "check-ref-format", f"refs/tags/{tag_name}"])
+        target_commit = validate_git_commit_ref(request.commit_hash) if request.commit_hash.strip() else ""
+        msg = request.message.strip()
+        cmd = ["git", "tag", *(["-a", "-m", msg] if msg else []), "--", tag_name]
+        if target_commit:
+            cmd.append(target_commit)
+        output, _, _ = await run_delivery_command(root, cmd)
+    elif request.action == "cherry_pick":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        output, _, _ = await run_delivery_command(root, ["git", "cherry-pick", commit_hash])
+    elif request.action == "reset":
+        commit_hash = validate_git_commit_ref(request.commit_hash)
+        mode = "mixed" if request.reset_mode == "mixed" else "soft"
+        output, _, _ = await run_delivery_command(root, ["git", "reset", f"--{mode}", commit_hash])
+    elif request.action == "rebase_start":
+        if status.get("rebase_in_progress"):
+            raise HTTPException(status_code=409, detail="当前已有正在进行的变基操作。")
+        target = validate_git_rebase_target(request.rebase_onto or request.base)
+        output, _, _ = await run_delivery_command(
+            root, ["git", "-c", "core.editor=true", "rebase", "--", target]
+        )
+    elif request.action in {"rebase_continue", "rebase_abort", "rebase_skip"}:
+        if not status.get("rebase_in_progress"):
+            raise HTTPException(status_code=409, detail="当前没有正在进行的变基操作。")
+        flag = {
+            "rebase_continue": "--continue",
+            "rebase_abort": "--abort",
+            "rebase_skip": "--skip",
+        }[request.action]
+        output, _, _ = await run_delivery_command(
+            root, ["git", "-c", "core.editor=true", "rebase", flag]
         )
     elif request.action == "push":
         if not status["branch"] or request.remote not in status["remotes"]:

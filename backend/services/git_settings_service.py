@@ -60,6 +60,7 @@ class GitPreferences(BaseModel):
     commit_instructions: str = ""
     pull_request_instructions: str = ""
     review_delivery: Literal["inline", "detached"] = "inline"
+    git_based_review: bool = True
 
 
 def _read_preferences() -> GitPreferences:

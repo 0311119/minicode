@@ -40,9 +40,37 @@ export function EditorPreferencesSettings({ children, canReset = false, resettin
     <section className="settings-group">
       <h3 className="settings-group-title">{t("编辑器")}</h3>
       <div className="settings-card">
+        <label className="settings-row"><span className="settings-row-title">{t("自动保存")}</span><SelectMenu ariaLabel={t("自动保存")} className="settings-select" align="end" value={preferences.autoSave} onValueChange={(value) => save({ autoSave: value as WorkbenchPreferences["autoSave"] })}>
+          <option value="off">{t("已关闭")}</option>
+          <option value="afterDelay">{t("延迟自动保存")}</option>
+          <option value="onFocusChange">{t("失焦时自动保存")}</option>
+        </SelectMenu></label>
+        {preferences.autoSave === "afterDelay" && (
+          <label className="settings-row"><span className="settings-row-title">{t("自动保存延迟")}</span><SelectMenu ariaLabel={t("自动保存延迟")} className="settings-select" align="end" value={String(preferences.autoSaveDelay)} onValueChange={(value) => save({ autoSaveDelay: Number(value) })}>{[500, 1000, 2000, 5000].map((ms) => <option key={ms} value={ms}>{ms} ms</option>)}</SelectMenu></label>
+        )}
         <label className="settings-row"><span className="settings-row-title">{t("缩进宽度")}</span><SelectMenu ariaLabel={t("缩进宽度")} className="settings-select" align="end" value={String(preferences.tabSize)} onValueChange={(value) => save({ tabSize: Number(value) })}>{[2, 4, 8].map((size) => <option key={size} value={size}>{t("{count} 个字符", { count: size })}</option>)}</SelectMenu></label>
-        {([["insertSpaces", t("使用空格缩进")], ["formatOnSave", t("保存时格式化")], ["wordWrap", t("自动换行")], ["minimap", t("代码缩略图")],
-          ["lineNumbers", t("显示行号")], ["stickyScroll", t("固定作用域标题")], ["previewTabs", t("单击文件时使用预览标签")]] as const).map(([key, label]) =>
+        <label className="settings-row"><span className="settings-row-title">{t("参考标尺列")}</span><SelectMenu ariaLabel={t("参考标尺列")} className="settings-select" align="end" value={preferences.rulers.join(",")} onValueChange={(value) => save({ rulers: value ? value.split(",").map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0) : [] })}>
+          <option value="">{t("已关闭")}</option>
+          <option value="80">{t("80 列")}</option>
+          <option value="100">{t("100 列")}</option>
+          <option value="120">{t("120 列")}</option>
+          <option value="80,120">{t("80, 120 列")}</option>
+          {preferences.rulers.length > 0 && !["80", "100", "120", "80,120"].includes(preferences.rulers.join(",")) && (
+            <option value={preferences.rulers.join(",")}>{preferences.rulers.join(", ")}</option>
+          )}
+        </SelectMenu></label>
+        <label className="settings-row"><span className="settings-row-title">{t("行高比例")}</span><SelectMenu ariaLabel={t("行高比例")} className="settings-select" align="end" value={String(preferences.lineHeightRatio)} onValueChange={(value) => save({ lineHeightRatio: Number(value) })}>{[1.4, 1.6, 1.8, 2.0].map((ratio) => <option key={ratio} value={ratio}>{ratio}×</option>)}</SelectMenu></label>
+        <label className="settings-row"><span className="settings-row-title">{t("渲染空白字符")}</span><SelectMenu ariaLabel={t("渲染空白字符")} className="settings-select" align="end" value={preferences.renderWhitespace} onValueChange={(value) => save({ renderWhitespace: value as WorkbenchPreferences["renderWhitespace"] })}>
+          <option value="none">{t("无")}</option>
+          <option value="boundary">{t("边界")}</option>
+          <option value="selection">{t("选区")}</option>
+          <option value="trailing">{t("尾随")}</option>
+          <option value="all">{t("全部")}</option>
+        </SelectMenu></label>
+        {([["insertSpaces", t("使用空格缩进")], ["detectIndentation", t("自动检测文件缩进")], ["formatOnSave", t("保存时格式化")], ["wordWrap", t("自动换行")], ["minimap", t("代码缩略图")],
+          ["lineNumbers", t("显示行号")], ["stickyScroll", t("固定作用域标题")], ["previewTabs", t("单击文件时使用预览标签")],
+          ["inlayHints", t("行内类型与参数提示")], ["linkedEditing", t("HTML/JSX 联动标签编辑")], ["fontLigatures", t("字体连字")], ["scrollBeyondLastLine", t("允许滚动超过末行")],
+          ["columnSelection", t("列选择模式")], ["gitBlameInline", t("行内 Git Blame")], ["terminalCopyOnSelect", t("终端选中自动复制")]] as const).map(([key, label]) =>
           <div className="settings-row" key={key}><span className="settings-row-title">{label}</span><button type="button" className="settings-toggle" role="switch" aria-label={label}
             aria-checked={preferences[key]} data-active={preferences[key]} onClick={() => save({ [key]: !preferences[key] })}><span /></button></div>)}
       </div>
@@ -58,7 +86,7 @@ export function EditorPreferencesSettings({ children, canReset = false, resettin
         </form>
       </details>
       <div className="settings-preferences-actions"><button type="button" className="settings-action-button" onClick={() => {
-        const keys = ["wordWrap", "minimap", "tabSize", "insertSpaces", "formatOnSave", "lineNumbers", "stickyScroll", "previewTabs"] as const;
+        const keys = ["wordWrap", "minimap", "tabSize", "insertSpaces", "detectIndentation", "inlayHints", "linkedEditing", "fontLigatures", "lineHeightRatio", "renderWhitespace", "scrollBeyondLastLine", "autoSave", "autoSaveDelay", "formatOnSave", "lineNumbers", "stickyScroll", "previewTabs", "rulers", "columnSelection", "gitBlameInline", "terminalCopyOnSelect"] as const;
         save(Object.fromEntries(keys.map((key) => [key, defaultWorkbenchPreferences[key]])));
       }}><RotateCcw size={14} />{t("恢复编辑器默认设置")}</button></div>
     </section>

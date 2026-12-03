@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from backend.agent.async_compaction import AsyncCompaction
 from backend.async_cleanup import raise_collected_errors
+from backend.permissions.grants import PermissionGrantStore
 from backend.services.goal_runtime import GoalWallClockAccounting
 
 if TYPE_CHECKING:
@@ -121,6 +122,7 @@ class ConversationThreadRuntime:
     realtime_runtime: Any | None = None
     async_compaction: AsyncCompaction = field(default_factory=AsyncCompaction)
     goal_wall_clock: GoalWallClockAccounting = field(default_factory=GoalWallClockAccounting)
+    permission_grants: PermissionGrantStore = field(default_factory=PermissionGrantStore)
     last_injected_passive_context_key: str | None = None
     passive_context_compaction_count: int | None = None
     _turn_borrowers: dict[asyncio.Task[Any], set[asyncio.Task[Any]]] = field(default_factory=dict, repr=False)

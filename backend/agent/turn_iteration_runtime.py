@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from dataclasses import replace
 from typing import Any
@@ -136,6 +137,7 @@ class TurnIterationRuntime:
         from backend.agent.turn_trace import turn_trace_shared
 
         trace = turn_trace_shared(f"turn[{getattr(self.tool_context, 'conversation_id', '') or ''}]")
+        prepare_started_ms = max(0.0, (time.monotonic() - trace.started) * 1000.0)
         trace.mark("iteration.prepare.start")
         if run_context.refresh_model_auth is not None:
             while (snapshot := run_context.model_execution) is not None:
@@ -638,6 +640,19 @@ class TurnIterationRuntime:
         take_async_context = getattr(hook_manager, "take_async_context", None)
         if callable(take_async_context):
             self.context.append_hook_contexts(take_async_context())
+
+        skill_delta = self.context.consume_skill_catalog_delta()
+        cmd_delta = self.context.consume_command_session_delta(self.state)
+        self.state.prompt_context["runtime_deltas"] = "\n\n".join(
+            part for part in (skill_delta, cmd_delta) if part
+        )
+        trace.record_span(
+            f"iter_prepare:{id(self.state)}:{len(trace._spans)}",
+            kind="prepare",
+            name="iteration.prepare",
+            start_ms=prepare_started_ms,
+            end_ms=max(prepare_started_ms, (time.monotonic() - trace.started) * 1000.0),
+        )
 
         capability = require_tool_calling(self.llm, tool_count=len(tool_schemas))
         if capability.ok:

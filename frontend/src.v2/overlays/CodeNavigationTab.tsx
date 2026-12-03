@@ -146,8 +146,48 @@ export const CodeNavigationTab = ({ active = true }: { active?: boolean }) => {
     return /^v?\d+(?:[.+-]|$)/i.test(version) ? `${name}@${version}` : `${name} (${version})`;
   };
 
+    const openInstructionFile = (fileName: string) => {
+    const base = effectiveWorkspace.replace(/[\\/]+$/, "");
+    if (!base) return;
+    const sep = base.includes("\\") ? "\\" : "/";
+    useAppStore.getState().openEditorFile(`${base}${sep}${fileName}`, fileName, { exact: true });
+    useAppStore.setState({ settingsOpen: false });
+  };
+
   return (
     <div className="settings-general-groups">
+      <section className="settings-group">
+        <h3 className="settings-group-title">{t("审查指令")}</h3>
+        <div className="settings-card">
+          <div className="settings-row settings-row-compact">
+            <div className="settings-row-copy">
+              <div className="settings-row-title">{t("项目审查指引")}</div>
+              <div className="settings-row-description">
+                {t("通过工作区根目录下的 AGENTS.md 与 SECURITY.md 自定义代码审查规则与安全准则。")}
+              </div>
+            </div>
+            <div className="settings-row-control">
+              <button
+                type="button"
+                className="settings-action-button"
+                disabled={!active || !effectiveWorkspace}
+                onClick={() => openInstructionFile("AGENTS.md")}
+              >
+                {t("打开 AGENTS.md")}
+              </button>
+              <button
+                type="button"
+                className="settings-action-button"
+                disabled={!active || !effectiveWorkspace}
+                onClick={() => openInstructionFile("SECURITY.md")}
+              >
+                {t("打开 SECURITY.md")}
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {page.saveError && <p className="settings-inline-error" role="alert">{page.saveError}</p>}
       {snapshot && page.loadError && <section className="settings-group">
         <div className="settings-card">

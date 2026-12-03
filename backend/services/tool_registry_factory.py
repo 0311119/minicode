@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -114,6 +115,10 @@ def build_tool_registry(
         from backend.tools.multi_env_copy_file import MultiEnvCopyFileTool
 
         registry.register(MultiEnvCopyFileTool())
+    if config_snapshot.feature_flags.enabled("deferred_executor_wait_for_env"):
+        from backend.tools.wait_for_environment import WaitForEnvironmentTool
+
+        registry.register(WaitForEnvironmentTool())
 
     registry.register(GrepFilesTool())
     registry.register(GlobFilesTool())
@@ -138,7 +143,7 @@ def build_tool_registry(
         if utility_gates[name]:
             registry.register(GoalTool(name, config_snapshot))
     from backend.tools.agent_user_tools import RequestUserInputAsyncTool, SendMessageToUserAsyncTool
-    if utility_gates["curr_time"]:
+    if utility_gates["clock__curr_time"]:
         registry.register(CurrentTimeTool())
     if utility_gates["request_user_input_async"]:
         registry.register(RequestUserInputAsyncTool())
@@ -323,7 +328,13 @@ def build_tool_registry(
         registry.register_command(command_definition["name"], command_definition)
 
     if effective_mcp_manager is not None:
-        register_mcp_tools(registry, effective_mcp_manager, artifact_store)
+        non_prefixed_cfg = bool(getattr(config_snapshot, "mcp_non_prefixed_tool_names", False))
+        register_mcp_tools(
+            registry,
+            effective_mcp_manager,
+            artifact_store,
+            use_mcp_prefix=False if non_prefixed_cfg else None,
+        )
 
     return registry
 
@@ -334,6 +345,7 @@ def register_mcp_tools(
     artifact_store: ArtifactStore,
     *,
     prepare_call=None,
+    use_mcp_prefix: bool | None = None,
 ) -> None:
     """Register connected MCP servers' tools as MCPToolProxy instances."""
     from backend.mcp.registry import MCPToolRegistry
@@ -343,8 +355,22 @@ def register_mcp_tools(
     if not callable(get_all_tools) or not callable(get_client):
         return
 
-    mcp_registry = MCPToolRegistry(registry, artifact_store=artifact_store, mcp_manager=mcp_manager,
-        prepare_call=prepare_call)
+    resolved_use_prefix = use_mcp_prefix
+    if resolved_use_prefix is None:
+        manager_pref = getattr(mcp_manager, "use_mcp_prefix", None)
+        if isinstance(manager_pref, bool):
+            resolved_use_prefix = manager_pref
+        else:
+            env_non_prefixed = os.environ.get("MINICODE_MCP_NON_PREFIXED_TOOL_NAMES", "").strip().lower()
+            resolved_use_prefix = env_non_prefixed not in {"1", "true", "yes", "on"}
+
+    mcp_registry = MCPToolRegistry(
+        registry,
+        artifact_store=artifact_store,
+        mcp_manager=mcp_manager,
+        prepare_call=prepare_call,
+        use_mcp_prefix=resolved_use_prefix,
+    )
     for server_name, tools in (get_all_tools() or {}).items():
         client = get_client(server_name)
         if not tools:

@@ -125,11 +125,20 @@ it("resets numeric routing before bindings and the external modifier through the
   const stop = useAppStore.subscribe((state, previous) => {
     if (state.shortcutBindings !== previous.shortcutBindings) order.push("bindings");
   });
-  vi.mocked(showConfirm).mockResolvedValueOnce(true);
+  vi.mocked(showConfirm).mockImplementationOnce(async (options) => {
+    const failure = await options.onConfirm?.();
+    return !failure;
+  });
   const host = toolbarHost();
   render(<><Behavior /><ShortcutsTab toolbarHost={host} /></>);
   fireEvent.click(await within(host).findByRole("button", { name: "全部恢复默认" }));
-  expect(showConfirm).toHaveBeenCalledExactlyOnceWith({ title: "重置所有键盘快捷键？", message: "这将丢弃所有自定义快捷键并恢复默认设置。", confirmLabel: "重置全部", danger: true });
+  expect(showConfirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    title: "重置所有键盘快捷键？",
+    message: "这将丢弃所有自定义快捷键并恢复默认设置。",
+    confirmLabel: "重置全部",
+    danger: true,
+    onConfirm: expect.any(Function),
+  }));
   await waitFor(() => expect(native.set).toHaveBeenCalledTimes(2));
   expect(order).toEqual(["primaryNumberShortcutTarget", "bindings", "externalBrowserLinkShortcut"]);
   expect(native.set.mock.calls.map(([patch]) => patch)).toEqual([{ primaryNumberShortcutTarget: "tabs" }, { externalBrowserLinkShortcut: "primary" }]);
@@ -243,11 +252,15 @@ it("fails closed across capture, reassignment, remove, single reset, and reset-a
     expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seededCommandPalette);
     expect(within(cmdRow).getByRole("alert").textContent).toBe("无法保存快捷键更改，请检查存储空间后重试。");
 
-    // 5. Reset-all fails closed and surfaces alert + single toast
-    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    // 5. Reset-all fails closed and returns the error message to the open confirm dialog
+    let resetFailure: string | null | void = null;
+    vi.mocked(showConfirm).mockImplementationOnce(async (options) => {
+      resetFailure = await options.onConfirm?.();
+      return !resetFailure;
+    });
     fireEvent.click(within(host).getByRole("button", { name: "全部恢复默认" }));
     await waitFor(() => expect(pushToast).toHaveBeenCalledWith("无法保存快捷键更改，请检查存储空间后重试。", "error"));
-    expect(screen.getAllByRole("alert").some(el => el.textContent === "无法保存快捷键更改，请检查存储空间后重试。")).toBe(true);
+    expect(resetFailure).toBe("无法保存快捷键更改，请检查存储空间后重试。");
     expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seededCommandPalette);
     expect(localStorage.getItem(LS.shortcutBindings)).toBe(seededStorage);
     expect(localStorage.getItem("unrelated.shortcut.pref")).toBe("keep-me");
@@ -256,7 +269,10 @@ it("fails closed across capture, reassignment, remove, single reset, and reset-a
 
     // 6. Clearing failure and retrying succeeds and clears errors
     setItemSpy.mockRestore();
-    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    vi.mocked(showConfirm).mockImplementationOnce(async (options) => {
+      const failure = await options.onConfirm?.();
+      return !failure;
+    });
     fireEvent.click(within(host).getByRole("button", { name: "全部恢复默认" }));
     await waitFor(() => expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(DEFAULT_SHORTCUT_BINDINGS.commandPalette));
     expect(screen.queryByRole("alert")).toBeNull();
@@ -281,7 +297,11 @@ it("aborts reset-all before clearing bindings when primaryNumberShortcutTarget u
     expect(useAppStore.getState().setShortcutBinding("commandPalette", "Alt+Shift+Y").ok).toBe(true);
   });
   const seeded = [...useAppStore.getState().shortcutBindings.commandPalette];
-  vi.mocked(showConfirm).mockResolvedValueOnce(true);
+  let resetFailure: string | null | void = null;
+  vi.mocked(showConfirm).mockImplementationOnce(async (options) => {
+    resetFailure = await options.onConfirm?.();
+    return !resetFailure;
+  });
   const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   const host = toolbarHost();
   try {
@@ -290,7 +310,7 @@ it("aborts reset-all before clearing bindings when primaryNumberShortcutTarget u
     await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
     expect(pushToast).toHaveBeenCalledWith("未能重置数字快捷键偏好，所有快捷键未变更。请重试。", "error");
     expect(pushToast).not.toHaveBeenCalledWith("Actual primary IPC failure", "error");
-    expect(screen.getByRole("alert").textContent).toBe("未能重置数字快捷键偏好，所有快捷键未变更。请重试。");
+    expect(resetFailure).toBe("未能重置数字快捷键偏好，所有快捷键未变更。请重试。");
     expect(native.set).toHaveBeenCalledExactlyOnceWith({ primaryNumberShortcutTarget: "tabs" });
     expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(seeded);
     expect(within(host).getByRole("button", { name: "全部恢复默认" })).toBeTruthy();
@@ -315,7 +335,11 @@ it("surfaces partial failure and preserves retry when externalBrowserLinkShortcu
     useAppStore.setState({ shortcutKeymap: [], shortcutBindings: { ...DEFAULT_SHORTCUT_BINDINGS } });
     expect(useAppStore.getState().setShortcutBinding("commandPalette", "Alt+Shift+Y").ok).toBe(true);
   });
-  vi.mocked(showConfirm).mockResolvedValueOnce(true);
+  let resetFailure: string | null | void = null;
+  vi.mocked(showConfirm).mockImplementationOnce(async (options) => {
+    resetFailure = await options.onConfirm?.();
+    return !resetFailure;
+  });
   const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
   const host = toolbarHost();
   try {
@@ -324,7 +348,7 @@ it("surfaces partial failure and preserves retry when externalBrowserLinkShortcu
     await waitFor(() => expect(pushToast).toHaveBeenCalledTimes(1));
     expect(pushToast).toHaveBeenCalledWith("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。", "error");
     expect(pushToast).not.toHaveBeenCalledWith("Actual external IPC failure", "error");
-    expect(screen.getByRole("alert").textContent).toBe("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。");
+    expect(resetFailure).toBe("部分快捷键设置未能恢复（网页链接打开快捷键未保存），请重试。");
     expect(useAppStore.getState().shortcutBindings.commandPalette).toEqual(DEFAULT_SHORTCUT_BINDINGS.commandPalette);
     expect(preferences.primaryNumberShortcutTarget).toBe("tabs");
     expect(preferences.externalBrowserLinkShortcut).toBe("alt");
@@ -336,7 +360,7 @@ it("surfaces partial failure and preserves retry when externalBrowserLinkShortcu
       for (const listener of native.listeners) listener(preferences as never);
       return preferences;
     });
-    vi.mocked(showConfirm).mockResolvedValueOnce(true);
+    vi.mocked(showConfirm).mockImplementationOnce(async (options) => !(await options.onConfirm?.()));
     fireEvent.click(retryBtn);
     await waitFor(() => expect(within(host).queryByRole("button", { name: "全部恢复默认" })).toBeNull());
     expect(screen.queryByRole("alert")).toBeNull();

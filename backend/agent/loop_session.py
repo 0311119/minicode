@@ -242,8 +242,14 @@ def populate_prompt_context(
     prompt_context["agent_mode"] = (
         agent_mode if agent_mode in {"build", "plan", "review", "explore"} else "build"
     )
-    conversational_plan = prompt_context["agent_mode"] == "plan" or metadata.get("collaboration_mode") == "plan"
+    raw_collab_mode = str(metadata.get("collaboration_mode") or "").strip().lower()
+    conversational_plan = prompt_context["agent_mode"] == "plan" or raw_collab_mode == "plan"
     prompt_context["collaboration_mode"] = "plan" if conversational_plan else "default"
+    raw_collab_instructions = metadata.get("collaboration_mode_developer_instructions")
+    if isinstance(raw_collab_instructions, str) and raw_collab_instructions:
+        prompt_context["collaboration_mode_developer_instructions"] = raw_collab_instructions
+    else:
+        prompt_context.pop("collaboration_mode_developer_instructions", None)
     # Legacy permission planning owns a writable plan file. The composer mode
     # is Codex's conversational plan and never changes this permission profile.
     explicit_agent_mode = "agent_mode" in metadata or "collaboration_mode" in metadata

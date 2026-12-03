@@ -760,6 +760,8 @@ class LLMMessage:
     # Source ContextualUserFragment identity, independent of provider phase.
     content_kind: str = ""
     content_metadata: dict[str, Any] = field(default_factory=dict)
+    # Client-authored orphan named tool output marker for compaction retention.
+    client_authored: bool = False
 
     def image_input_count(self) -> int:
         """Count ordinary pixels and provider-native typed tool image blocks."""

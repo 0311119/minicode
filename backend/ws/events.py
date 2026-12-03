@@ -339,6 +339,8 @@ ClientCommandType = Literal[
     "terminal.mirror.created",
     "terminal.mirror.output",
     "terminal.mirror.exit",
+    "background.clean",
+    "thread/backgroundTerminals/clean",
     # Workspace
     "workspace.import",
     "workspace.switch",

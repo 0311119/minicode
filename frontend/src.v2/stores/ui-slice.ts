@@ -70,6 +70,9 @@ import { visitNavigationRoot } from "../lib/page-navigation";
 
 const CLOSED_OVERLAYS = {
   commandPaletteOpen: false,
+  taskRunnerOpen: false,
+  testExplorerOpen: false,
+  pullRequestsOpen: false,
   settingsOpen: false,
   settingsReturnPlugins: null,
   modelsOpen: false,
@@ -361,6 +364,9 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
   remoteImagePolicy: initialRemoteImagePolicy(),
   allowedRemoteImageDomains: [],
   commandPaletteOpen: false,
+  taskRunnerOpen: false,
+  testExplorerOpen: false,
+  pullRequestsOpen: false,
   pageNavigation: { activeRoot: "home", roots: {}, pending: null },
   settingsOpen: false,
   modelsOpen: false,
@@ -682,6 +688,9 @@ export const createUISlice: StateCreator<AppStore, [], [], UISlice> = (set, get)
       };
     }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),
+  setTaskRunnerOpen: (open) => set({ taskRunnerOpen: open }),
+  setTestExplorerOpen: (open) => set({ testExplorerOpen: open }),
+  setPullRequestsOpen: (open) => set({ pullRequestsOpen: open }),
   openModelsAccounts: (searchTarget) => {
     if (get().pendingConversationSwitchId) return;
     visitNavigationRoot("models");

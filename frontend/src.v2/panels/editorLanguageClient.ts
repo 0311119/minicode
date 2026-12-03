@@ -5,6 +5,7 @@ import { useAppStore } from "../stores";
 import { apiBase, authHeaders, fetchWithTimeout, errorMessageFromResponseText } from "../protocol/api";
 import { workspacePathsEqual, workspacePathWithin } from "../lib/workspace-path";
 import { pushToast } from "../overlays/ToastContainer";
+import { appendOutputLog } from "../lib/output-channels";
 import { EditorLanguageDisabledError, attachEditorLanguageDisabled, getEditorLanguageDisabled } from "./editorLanguageDisabled";
 import {
   CODE_NAVIGATION_SETTINGS_CHANGED_EVENT,
@@ -19,12 +20,53 @@ type TextEdit = { range: Range; newText: string };
 type Location = { uri: string; range: Range } | { targetUri: string; targetSelectionRange: Range };
 type DocumentSymbol = { name: string; detail?: string; kind: number; range: Range; selectionRange: Range; children?: DocumentSymbol[] };
 type SymbolInformation = { name: string; kind: number; containerName?: string; location: { uri: string; range: Range } };
+type WorkspaceSymbolItem = { name: string; kind?: number; containerName?: string; location?: { uri?: string; range?: Range } };
 type CompletionItem = { label: string; kind?: number; detail?: string; documentation?: string | { value: string }; insertText?: string; insertTextFormat?: number; textEdit?: TextEdit; additionalTextEdits?: TextEdit[]; filterText?: string; sortText?: string };
 type Diagnostic = { range: Range; message: string; severity?: number; code?: string | number; source?: string };
-type LspWorkspaceEdit = { changes?: Record<string, TextEdit[]>; documentChanges?: Array<{ textDocument?: { uri: string }; edits?: TextEdit[] }> };
+type LspTextDocumentEdit = { textDocument?: { uri?: string; version?: number | null }; edits?: TextEdit[] };
+type LspResourceOperation = { kind?: string };
+type LspWorkspaceEdit = { changes?: Record<string, TextEdit[]>; documentChanges?: Array<LspTextDocumentEdit | LspResourceOperation> };
+type WorkspaceEditPlanEntry = { uri: string; edits: TextEdit[]; lspVersion?: number | null };
 type LspCodeAction = { title?: string; kind?: string; diagnostics?: Diagnostic[]; isPreferred?: boolean; disabled?: { reason?: string } | string; edit?: LspWorkspaceEdit; command?: unknown };
-const serverLanguages = ["python", "yaml", "c", "cpp"];
+type LanguageDocumentVersion = { uri: string; document_id: string; lsp_version: number; model_version: number };
+const workspaceEditDocumentVersions = new WeakMap<object, Map<string, LanguageDocumentVersion>>();
+const workspaceEditTargetHashes = new WeakMap<object, Map<string, string>>();
+type TargetModelSnapshot = { model: Monaco.editor.ITextModel; version: number };
+type LspDocumentHighlight = { range: Range; kind?: number };
+type LspInlayHintLabelPart = { value: string; tooltip?: string | { value: string } };
+type LspInlayHint = { position: Position; label: string | LspInlayHintLabelPart[]; kind?: number; textEdits?: TextEdit[]; tooltip?: string | { value: string }; paddingLeft?: boolean; paddingRight?: boolean };
+type LspSemanticTokensResult = { data?: number[]; resultId?: string };
+const SEMANTIC_TOKEN_TYPES = [
+  "namespace", "type", "class", "enum", "interface", "struct",
+  "typeParameter", "parameter", "variable", "property", "enumMember",
+  "event", "function", "method", "macro", "keyword", "modifier",
+  "comment", "string", "number", "regexp", "operator", "decorator",
+] as const;
+const SEMANTIC_TOKEN_MODIFIERS = [
+  "declaration", "definition", "readonly", "static", "deprecated",
+  "abstract", "async", "modification", "documentation", "defaultLibrary",
+] as const;
+const serverLanguages = ["python", "yaml", "c", "cpp", "go", "rust"];
+const CUSTOM_LSP_LANGUAGE_RE = /^[a-z0-9][a-z0-9._+-]{0,31}$/;
+export type CustomEditorLanguageServer = {
+  language: string;
+  server_id?: string;
+  display_name?: string;
+};
+const registeredLanguagesByMonaco = new WeakMap<typeof Monaco, Set<string>>();
+const clientRegistrarsByMonaco = new WeakMap<typeof Monaco, (language: string, displayName?: string) => boolean>();
+const discoveredCustomWorkspacesByMonaco = new WeakMap<typeof Monaco, Set<string>>();
 const isCpp = (language: string) => language === "c" || language === "cpp";
+const isRichNavLanguage = (language: string) =>
+  language === "python" || isCpp(language) || language === "go" || language === "rust";
+const LSP_DISPLAY_NAMES: Record<string, string> = {
+  python: "Pyright",
+  yaml: "YAML",
+  c: "clangd",
+  cpp: "clangd",
+  go: "gopls",
+  rust: "rust-analyzer",
+};
 const SERVER_ID_LANGUAGES: Record<CodeNavigationServerId, readonly string[]> = {
   pyright: ["python"],
   "yaml-language-server": ["yaml"],
@@ -172,9 +214,14 @@ export const fromLspRange = (range: Range): Monaco.IRange => ({
   endLineNumber: range.end.line + 1, endColumn: range.end.character + 1,
 });
 
+function isWorkspaceLanguageModel(model: Monaco.editor.ITextModel, root: string): boolean {
+  return model.uri.scheme === "file" && Boolean(root) && workspacePathWithin(model.uri.fsPath, root);
+}
+
 export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Monaco.editor.ITextModel, method: string, position?: Monaco.IPosition, extra = {}, signal?: AbortSignal, reportDisabled = true): Promise<T> {
-  const owner = languageOwner(monaco);
   const root = useAppStore.getState().workingDirectory;
+  if (!isWorkspaceLanguageModel(model, root)) return null as T;
+  const owner = languageOwner(monaco);
   const requestOwner = workspaceRequestOwner();
   const documents = [model, ...monaco.editor.getModels().filter((candidate) => candidate !== model && (candidate.getLanguageId() === model.getLanguageId()
     || (isCpp(model.getLanguageId()) && isCpp(candidate.getLanguageId())))
@@ -210,11 +257,38 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
       if (response.status === 409 && JSON.parse(body).detail?.code === "editor.document_stale") throw new CancellationError();
       throw new Error(errorMessageFromResponseText(body, response.statusText));
     }
-    const payload = (await response.json()) as { result: T; disabled?: boolean; disabled_reason?: string };
+    const payload = (await response.json()) as {
+      result: T;
+      disabled?: boolean;
+      disabled_reason?: string;
+      document_versions?: LanguageDocumentVersion[];
+      target_file_hashes?: Record<string, string>;
+    };
     if (controller.signal.aborted || owner.released || !workspacePathsEqual(root, useAppStore.getState().workingDirectory)
       || requestOwner?.session_id !== workspaceRequestOwner()?.session_id || requestOwner?.conversation_id !== workspaceRequestOwner()?.conversation_id
       || records.some((record, index) => record.closed || record.model.getVersionId() !== snapshot[index].model_version)) throw new CancellationError();
-    if (payload.disabled === true && ["documentSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
+    if (["codeAction", "rename"].includes(method) && payload.result !== null && typeof payload.result === "object") {
+      const versions = new Map<string, LanguageDocumentVersion>();
+      for (const version of payload.document_versions ?? []) {
+        const index = snapshot.findIndex(doc => doc.document_id === version.document_id && doc.model_version === version.model_version);
+        if (index >= 0 && Number.isInteger(version.lsp_version)
+          && monaco.Uri.parse(version.uri).toString() === documents[index].uri.toString()) {
+          versions.set(documents[index].uri.toString(), version);
+        }
+      }
+      workspaceEditDocumentVersions.set(payload.result, versions);
+      const targetHashes = new Map<string, string>();
+      for (const [rawUri, hash] of Object.entries(payload.target_file_hashes ?? {})) {
+        if (typeof hash === "string" && hash) {
+          targetHashes.set(monaco.Uri.parse(rawUri).toString(), hash);
+        }
+      }
+      if (targetHashes.size > 0) {
+        workspaceEditTargetHashes.set(payload.result, targetHashes);
+      }
+    }
+    if (payload.disabled === true && ["documentSymbol", "workspaceSymbol", "formatting", "definition", "references", "rename"].includes(method)) {
+      appendOutputLog("LSP", "info", `${primaryLanguage} ${method}: ${payload.disabled_reason ?? "language_disabled"}`);
       const error = new EditorLanguageDisabledError(payload.disabled_reason ?? "language_disabled", primaryLanguage, root);
       if (reportDisabled) throw error;
       return attachEditorLanguageDisabled([], error) as T;
@@ -236,17 +310,82 @@ export async function requestEditorLanguage<T>(monaco: typeof Monaco, model: Mon
   }
 }
 
+export function isEditorLanguageServerSupported(monaco: typeof Monaco, language: string): boolean {
+  const registered = registeredLanguagesByMonaco.get(monaco);
+  return Boolean(registered?.has(language.trim().toLowerCase()));
+}
+
+export function editorLanguageServerFamily(language: string): string {
+  const normalized = language.trim().toLowerCase();
+  return isCpp(normalized) ? "clangd" : normalized;
+}
+
+export interface WorkspaceSymbolMatch {
+  name: string;
+  detail: string;
+  path: string;
+  line: number;
+  column: number;
+}
+
+export async function requestWorkspaceSymbols(
+  monaco: typeof Monaco,
+  model: Monaco.editor.ITextModel,
+  query: string,
+  token: Monaco.CancellationToken,
+): Promise<WorkspaceSymbolMatch[]> {
+  if (token.isCancellationRequested) throw new CancellationError();
+  const root = useAppStore.getState().workingDirectory;
+  if (!isWorkspaceLanguageModel(model, root)) return [];
+  const controller = new AbortController();
+  const subscription = token.onCancellationRequested(() => controller.abort(new CancellationError()));
+  try {
+    const result = await requestEditorLanguage<Array<SymbolInformation | WorkspaceSymbolItem> | null>(
+      monaco,
+      model,
+      "workspaceSymbol",
+      undefined,
+      { query },
+      controller.signal,
+      false,
+    );
+    const disabled = getEditorLanguageDisabled(result);
+    if (disabled) throw disabled;
+    const rows: WorkspaceSymbolMatch[] = [];
+    for (const item of result ?? []) {
+      const rawUri = item?.location?.uri;
+      if (typeof rawUri !== "string" || !rawUri || typeof item.name !== "string" || !item.name) continue;
+      const uri = monaco.Uri.parse(rawUri);
+      if (uri.scheme !== "file") continue;
+      const range = item.location?.range ? fromLspRange(item.location.range) : null;
+      rows.push({
+        name: item.name,
+        detail: typeof item.containerName === "string" ? item.containerName : "",
+        path: uri.fsPath,
+        line: range?.startLineNumber ?? 1,
+        column: range?.startColumn ?? 1,
+      });
+    }
+    return rows;
+  } finally {
+    subscription.dispose();
+  }
+}
+
 export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.IDisposable {
   const disposables: Monaco.IDisposable[] = [];
   const request = async <T>(model: Monaco.editor.ITextModel, method: string, token: Monaco.CancellationToken, position?: Monaco.IPosition, extra = {}) => {
     if (token.isCancellationRequested) throw new CancellationError();
     const controller = new AbortController();
     const subscription = token.onCancellationRequested(() => controller.abort(new CancellationError()));
-    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal, method !== "documentSymbol" && method !== "formatting" && method !== "codeAction"); }
+    try { return await requestEditorLanguage<T>(monaco, model, method, position, extra, controller.signal, !["documentSymbol", "formatting", "codeAction", "documentHighlight", "inlayHint", "semanticTokens"].includes(method)); }
     catch (error) {
       if (error instanceof EditorLanguageDisabledError) {
         pushToast(error.message, "info");
         throw new CancellationError();
+      }
+      if (!isCancellationError(error)) {
+        appendOutputLog("LSP", "error", `${model.getLanguageId()} ${method}: ${error instanceof Error ? error.message : String(error)}`);
       }
       throw error;
     }
@@ -279,19 +418,99 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     [monaco.MarkerSeverity.Error, monaco.MarkerSeverity.Warning, monaco.MarkerSeverity.Info, monaco.MarkerSeverity.Hint][(severity ?? 1) - 1]
     ?? monaco.MarkerSeverity.Info
   );
-  const extractEditEntries = (edit?: LspWorkspaceEdit): Array<readonly [string, TextEdit[]]> => {
+  const extractWorkspaceEditPlan = (edit?: LspWorkspaceEdit): WorkspaceEditPlanEntry[] | null => {
     if (!edit) return [];
-    const fromChanges = Object.entries(edit.changes ?? {});
-    const fromDocChanges = (edit.documentChanges ?? [])
-      .filter((doc): doc is { textDocument: { uri: string }; edits: TextEdit[] } => Boolean(doc?.textDocument?.uri && Array.isArray(doc?.edits)))
-      .map((doc) => [doc.textDocument.uri, doc.edits] as const);
-    return [...fromChanges, ...fromDocChanges];
+    // LSP gives documentChanges precedence. Unsupported members invalidate the
+    // entire operation: applying only its text part can leave a broken fix.
+    if (edit.documentChanges !== undefined) {
+      if (!Array.isArray(edit.documentChanges)) return null;
+      const entries: WorkspaceEditPlanEntry[] = [];
+      for (const doc of edit.documentChanges) {
+        if (!doc || "kind" in doc || !("textDocument" in doc)
+          || typeof doc.textDocument?.uri !== "string" || !doc.textDocument.uri
+          || !Array.isArray(doc.edits)) return null;
+        entries.push({ uri: doc.textDocument.uri, edits: doc.edits, lspVersion: doc.textDocument.version });
+      }
+      return entries;
+    }
+    const entries = Object.entries(edit.changes ?? {});
+    return entries.every(([, edits]) => Array.isArray(edits))
+      ? entries.map(([uri, edits]) => ({ uri, edits })) : null;
+  };
+  const captureWorkspaceEditContext = (model: Monaco.editor.ITextModel, token: Monaco.CancellationToken) => {
+    const root = useAppStore.getState().workingDirectory;
+    const owner = workspaceRequestOwner();
+    const snapshots = new Map<string, TargetModelSnapshot>(monaco.editor.getModels().map(target =>
+      [target.uri.toString(), { model: target, version: target.getVersionId() }]));
+    const isCurrent = () => !token.isCancellationRequested && !model.isDisposed()
+      && snapshots.get(model.uri.toString())?.version === model.getVersionId()
+      && workspacePathsEqual(root, useAppStore.getState().workingDirectory)
+      && owner?.session_id === workspaceRequestOwner()?.session_id
+      && owner?.conversation_id === workspaceRequestOwner()?.conversation_id;
+    const loadedHashes = new Map<string, string | undefined>();
+    const newlyLoaded = new Map<string, TargetModelSnapshot>();
+    const onDidLoadModel = (target: Monaco.editor.ITextModel, info?: { uri: string; contentHash?: string; newlyLoaded: boolean }) => {
+      const key = target.uri.toString();
+      // Only the loader may establish a snapshot for a previously closed
+      // document. A model concurrently opened by the user is not our target.
+      if (!snapshots.has(key)) {
+        const snapshot = { model: target, version: target.getVersionId() };
+        snapshots.set(key, snapshot);
+        if (info?.newlyLoaded !== false) {
+          newlyLoaded.set(key, snapshot);
+          loadedHashes.set(key, info?.contentHash);
+        }
+      }
+    };
+    return { root, snapshots, isCurrent, onDidLoadModel, loadedHashes, newlyLoaded };
+  };
+  const workspaceEditTargets = (
+    entries: readonly WorkspaceEditPlanEntry[], root: string,
+    snapshots: ReadonlyMap<string, TargetModelSnapshot>, versions?: ReadonlyMap<string, LanguageDocumentVersion>,
+  ): Monaco.Uri[] | null => {
+    const resources = new Map<string, Monaco.Uri>();
+    for (const entry of entries) {
+      const uri = monaco.Uri.parse(entry.uri), key = uri.toString();
+      if (uri.scheme !== "file" || !workspacePathWithin(uri.fsPath, root)) return null;
+      if (entry.lspVersion != null) {
+        const binding = versions?.get(key);
+        // An LSP connection can increment its own versions while refreshing a
+        // dependency. Its number must map to this exact Monaco snapshot.
+        if (!Number.isInteger(entry.lspVersion) || binding?.lsp_version !== entry.lspVersion
+          || binding.model_version !== snapshots.get(key)?.version) return null;
+      }
+      resources.set(key, uri);
+    }
+    return [...resources.values()];
+  };
+  const materializeWorkspaceTextEdits = (
+    entries: readonly WorkspaceEditPlanEntry[], snapshots: ReadonlyMap<string, TargetModelSnapshot>,
+  ): Monaco.languages.IWorkspaceTextEdit[] | null => {
+    const edits: Monaco.languages.IWorkspaceTextEdit[] = [];
+    for (const entry of entries) {
+      const resource = monaco.Uri.parse(entry.uri), key = resource.toString();
+      const target = monaco.editor.getModel(resource), snapshot = snapshots.get(key);
+      if (!target || target.isDisposed() || !snapshot
+        || target !== snapshot.model || target.getVersionId() !== snapshot.version) return null;
+      for (const edit of entry.edits) edits.push({ resource,
+        textEdit: { range: fromLspRange(edit.range), text: edit.newText }, versionId: target.getVersionId() });
+    }
+    return edits.length > 0 ? edits : null;
   };
   const kinds = monaco.languages.CompletionItemKind;
   const kindMap = [kinds.Text, kinds.Method, kinds.Function, kinds.Constructor, kinds.Field, kinds.Variable, kinds.Class,
     kinds.Interface, kinds.Module, kinds.Property, kinds.Unit, kinds.Value, kinds.Enum, kinds.Keyword, kinds.Snippet,
     kinds.Color, kinds.File, kinds.Reference, kinds.Folder, kinds.EnumMember, kinds.Constant, kinds.Struct, kinds.Event, kinds.Operator, kinds.TypeParameter];
-  for (const language of serverLanguages) {
+  const registeredLanguages = registeredLanguagesByMonaco.get(monaco) ?? new Set<string>();
+  registeredLanguagesByMonaco.set(monaco, registeredLanguages);
+  const registerLanguageProviders = (rawLanguage: string, displayName?: string): boolean => {
+    const language = rawLanguage.trim().toLowerCase();
+    if (!CUSTOM_LSP_LANGUAGE_RE.test(language)) return false;
+    if (displayName?.trim() && !LSP_DISPLAY_NAMES[language]) {
+      LSP_DISPLAY_NAMES[language] = displayName.trim();
+    }
+    if (registeredLanguages.has(language)) return false;
+    registeredLanguages.add(language);
     disposables.push(
       monaco.languages.registerCompletionItemProvider(language, {
         triggerCharacters: isCpp(language) ? [".", ":", " ", '"', "'", "#", "<", "/", ">"] : [".", ":", " ", '"', "'"],
@@ -316,7 +535,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         },
       }),
       monaco.languages.registerDocumentSymbolProvider(language, {
-        displayName: language === "python" ? "Pyright" : language === "yaml" ? "YAML" : "clangd",
+        displayName: LSP_DISPLAY_NAMES[language] ?? language,
         async provideDocumentSymbols(model, token) {
           const result = await request<Array<DocumentSymbol | SymbolInformation> | null>(model, "documentSymbol", token);
           const symbols = (result ?? []).map(documentSymbol);
@@ -336,92 +555,237 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
             : [{ range: model.getFullModelRange(), text: result.text }];
         },
       }),
-      monaco.languages.registerCodeActionProvider(language, {
-        async provideCodeActions(model, range, context, token) {
-          const diagnostics = context.markers.map((marker) => ({
-            range: toLspRange(marker),
-            message: marker.message,
-            severity: toLspSeverity(marker.severity),
-            ...(marker.source ? { source: marker.source } : {}),
-            ...(marker.code !== undefined
-              ? { code: typeof marker.code === "object" ? marker.code.value : marker.code }
-              : {}),
-          }));
-          const result = await request<LspCodeAction[] | null>(
-            model,
-            "codeAction",
-            token,
-            { lineNumber: range.startLineNumber, column: range.startColumn },
-            {
-              end_line: range.endLineNumber - 1,
-              end_character: range.endColumn - 1,
-              diagnostics,
-              ...(context.only ? { only: [context.only] } : {}),
-              trigger_kind: context.trigger,
-            },
-          );
-          if (token.isCancellationRequested || !Array.isArray(result) || result.length === 0) {
-            return { actions: [], dispose() {} };
-          }
-          const actionable = result.filter(
-            (item): item is LspCodeAction & { title: string; edit: LspWorkspaceEdit } => (
-              Boolean(item && typeof item.title === "string" && item.title.length > 0 && item.edit)
-            ),
-          );
-          if (actionable.length === 0) return { actions: [], dispose() {} };
-          const allUris = new Map<string, Monaco.Uri>();
-          for (const item of actionable) {
-            for (const [uriText] of extractEditEntries(item.edit)) {
-              const parsed = monaco.Uri.parse(uriText);
-              allUris.set(parsed.toString(), parsed);
-            }
-          }
-          if (allUris.size > 0) {
-            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-            await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, [...allUris.values()]);
-            if (token.isCancellationRequested) return { actions: [], dispose() {} };
-          }
-          const actions: Monaco.languages.CodeAction[] = actionable.map((item) => {
-            const entries = extractEditEntries(item.edit);
-            const edits: Monaco.languages.IWorkspaceTextEdit[] = entries.flatMap(([uriText, textEdits]) =>
-              textEdits.map((edit) => ({
-                resource: monaco.Uri.parse(uriText),
-                textEdit: { range: fromLspRange(edit.range), text: edit.newText },
-                versionId: undefined,
-              })),
+      monaco.languages.registerCodeActionProvider(language, (() => {
+        type DeferredCodeActionPlan = {
+          entries: WorkspaceEditPlanEntry[];
+          uris: Monaco.Uri[];
+          workspace: ReturnType<typeof captureWorkspaceEditContext>;
+        };
+        const deferredPlans = new WeakMap<Monaco.languages.CodeAction, DeferredCodeActionPlan>();
+        return {
+          async provideCodeActions(model, range, context, token) {
+            const workspace = captureWorkspaceEditContext(model, token);
+            const diagnostics = context.markers.map((marker) => ({
+              range: toLspRange(marker),
+              message: marker.message,
+              severity: toLspSeverity(marker.severity),
+              ...(marker.source ? { source: marker.source } : {}),
+              ...(marker.code !== undefined
+                ? { code: typeof marker.code === "object" ? marker.code.value : marker.code }
+                : {}),
+            }));
+            const result = await request<LspCodeAction[] | null>(
+              model,
+              "codeAction",
+              token,
+              { lineNumber: range.startLineNumber, column: range.startColumn },
+              {
+                end_line: range.endLineNumber - 1,
+                end_character: range.endColumn - 1,
+                diagnostics,
+                ...(context.only ? { only: [context.only] } : {}),
+                trigger_kind: context.trigger,
+              },
             );
-            return {
-              title: item.title,
-              kind: item.kind,
-              isPreferred: item.isPreferred,
-              disabled: typeof item.disabled === "string" ? item.disabled : item.disabled?.reason,
-              diagnostics: item.diagnostics?.map((diag) => ({
-                ...fromLspRange(diag.range),
-                message: diag.message,
-                severity: fromLspSeverity(diag.severity),
-                source: diag.source,
-                code: diag.code?.toString(),
-              })),
-              edit: { edits },
-            };
-          }).filter((action) => (action.edit?.edits.length ?? 0) > 0);
-          return { actions, dispose() {} };
+            if (!workspace.isCurrent() || !Array.isArray(result) || result.length === 0) {
+              return { actions: [], dispose() {} };
+            }
+            const versions = workspaceEditDocumentVersions.get(result);
+            const plans = result.flatMap(item => {
+              if (!item || typeof item.title !== "string" || !item.title || !item.edit || item.command != null) return [];
+              const entries = extractWorkspaceEditPlan(item.edit);
+              if (!entries?.length) return [];
+              const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots, versions);
+              return uris ? [{ item, entries, uris }] : [];
+            });
+            if (!plans.length || !workspace.isCurrent()) return { actions: [], dispose() {} };
+            const actions: Monaco.languages.CodeAction[] = [];
+            for (const { item, entries, uris } of plans) {
+              const hasUnloadedTargets = uris.some(
+                (uri) => uri.scheme === "file" && !monaco.editor.getModel(uri),
+              );
+              const baseAction: Monaco.languages.CodeAction = {
+                title: item.title!,
+                kind: item.kind,
+                isPreferred: item.isPreferred,
+                disabled: typeof item.disabled === "string" ? item.disabled : item.disabled?.reason,
+                diagnostics: item.diagnostics?.map((diag) => ({
+                  ...fromLspRange(diag.range), message: diag.message, severity: fromLspSeverity(diag.severity),
+                  source: diag.source, code: diag.code?.toString(),
+                })),
+              };
+              if (!hasUnloadedTargets) {
+                const edits = materializeWorkspaceTextEdits(entries, workspace.snapshots);
+                if (!edits) continue;
+                actions.push({ ...baseAction, edit: { edits } });
+              } else {
+                deferredPlans.set(baseAction, { entries, uris, workspace });
+                actions.push(baseAction);
+              }
+            }
+            return { actions, dispose() {} };
+          },
+          async resolveCodeAction(codeAction, token) {
+            const deferred = deferredPlans.get(codeAction);
+            if (!deferred) return codeAction;
+            if (token.isCancellationRequested || !deferred.workspace.isCurrent()) {
+              return codeAction;
+            }
+            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
+            if (token.isCancellationRequested || !deferred.workspace.isCurrent()) {
+              return codeAction;
+            }
+            await ensureWorkspaceEditModels(
+              monaco,
+              deferred.workspace.root,
+              deferred.uris,
+              deferred.workspace,
+            );
+            if (token.isCancellationRequested || !deferred.workspace.isCurrent()) {
+              return codeAction;
+            }
+            const edits = materializeWorkspaceTextEdits(
+              deferred.entries,
+              deferred.workspace.snapshots,
+            );
+            if (!edits) return codeAction;
+            return { ...codeAction, edit: { edits } };
+          },
+        };
+      })()),
+      monaco.languages.registerDocumentHighlightProvider(language, {
+        async provideDocumentHighlights(model, position, token) {
+          const result = await request<LspDocumentHighlight[] | null>(model, "documentHighlight", token, position);
+          if (!Array.isArray(result)) return [];
+          const highlightKinds = [
+            monaco.languages.DocumentHighlightKind.Text,
+            monaco.languages.DocumentHighlightKind.Read,
+            monaco.languages.DocumentHighlightKind.Write,
+          ];
+          return result.map((item) => ({
+            range: fromLspRange(item.range),
+            kind: highlightKinds[(item.kind ?? 1) - 1] ?? monaco.languages.DocumentHighlightKind.Text,
+          }));
         },
       }),
+      monaco.languages.registerInlayHintsProvider(language, {
+        async provideInlayHints(model, range, token) {
+          const result = await request<LspInlayHint[] | null>(
+            model,
+            "inlayHint",
+            token,
+            { lineNumber: range.startLineNumber, column: range.startColumn },
+            { end_line: range.endLineNumber - 1, end_character: range.endColumn - 1 },
+          );
+          if (!Array.isArray(result) || result.length === 0) return { hints: [], dispose() {} };
+          const hints: Monaco.languages.InlayHint[] = result.map((hint) => ({
+            position: { lineNumber: hint.position.line + 1, column: hint.position.character + 1 },
+            label: typeof hint.label === "string"
+              ? hint.label
+              : hint.label.map((part) => ({
+                label: part.value,
+                ...(part.tooltip ? { tooltip: markdown(part.tooltip) } : {}),
+              })),
+            ...(hint.kind !== undefined ? { kind: hint.kind } : {}),
+            ...(hint.tooltip ? { tooltip: markdown(hint.tooltip) } : {}),
+            ...(hint.paddingLeft !== undefined ? { paddingLeft: hint.paddingLeft } : {}),
+            ...(hint.paddingRight !== undefined ? { paddingRight: hint.paddingRight } : {}),
+            ...(hint.textEdits?.length
+              ? { textEdits: hint.textEdits.map((edit) => ({ range: fromLspRange(edit.range), text: edit.newText })) }
+              : {}),
+          }));
+          return { hints, dispose() {} };
+        },
+      }),
+      ...(typeof monaco.languages.registerDocumentSemanticTokensProvider === "function"
+        ? [monaco.languages.registerDocumentSemanticTokensProvider(language, {
+          getLegend: () => ({
+            tokenTypes: [...SEMANTIC_TOKEN_TYPES],
+            tokenModifiers: [...SEMANTIC_TOKEN_MODIFIERS],
+          }),
+          async provideDocumentSemanticTokens(model, _lastResultId, token) {
+            const result = await request<LspSemanticTokensResult | null>(model, "semanticTokens", token);
+            if (!result || !Array.isArray(result.data) || result.data.length === 0) return null;
+            return {
+              data: new Uint32Array(result.data),
+              ...(result.resultId ? { resultId: result.resultId } : {}),
+            };
+          },
+          releaseDocumentSemanticTokens() {},
+        })]
+        : []),
     );
-    if (language === "python" || isCpp(language)) disposables.push(
+    if (isRichNavLanguage(language) || !serverLanguages.includes(language)) disposables.push(
       monaco.languages.registerDefinitionProvider(language, { async provideDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "definition", token, position)); } }),
+      monaco.languages.registerTypeDefinitionProvider(language, { async provideTypeDefinition(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "typeDefinition", token, position)); } }),
+      monaco.languages.registerImplementationProvider(language, { async provideImplementation(model, position, token) { return asLocations(await request<Location[] | Location | null>(model, "implementation", token, position)); } }),
       monaco.languages.registerReferenceProvider(language, { async provideReferences(model, position, _context, token) { return asLocations(await request<Location[] | null>(model, "references", token, position)); } }),
       monaco.languages.registerRenameProvider(language, {
         async provideRenameEdits(model, position, newName, token) {
-          const result = await request<{ changes?: Record<string, TextEdit[]>; documentChanges?: Array<{ textDocument: { uri: string }; edits: TextEdit[] }> } | null>(model, "rename", token, position, { new_name: newName });
-          const changes = [...Object.entries(result?.changes ?? {}), ...(result?.documentChanges ?? []).map((doc) => [doc.textDocument.uri, doc.edits] as const)];
-          // A rename may touch documents that are not open; load them into
-          // tracked buffers so the bulk edit can apply and the user sees the result.
-          const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
-          await ensureWorkspaceEditModels(monaco, useAppStore.getState().workingDirectory, changes.map(([uri]) => monaco.Uri.parse(uri)));
-          if (token.isCancellationRequested) return { edits: [] };
-          return { edits: changes.flatMap(([uri, edits]) => edits.map((edit) => ({ resource: monaco.Uri.parse(uri), textEdit: { range: fromLspRange(edit.range), text: edit.newText }, versionId: undefined }))) };
+          const sessionLoaded = new Map<string, TargetModelSnapshot>();
+          const disposeSessionLoaded = (keepKeys?: ReadonlySet<string>) => {
+            for (const [key, snapshot] of sessionLoaded.entries()) {
+              if (keepKeys?.has(key)) continue;
+              if (!snapshot.model.isDisposed() && snapshot.model.getVersionId() === snapshot.version) {
+                snapshot.model.dispose();
+              }
+            }
+          };
+          const attemptRename = async (allowRetry: boolean): Promise<Monaco.languages.WorkspaceEdit> => {
+            const workspace = captureWorkspaceEditContext(model, token);
+            const result = await request<LspWorkspaceEdit | null>(model, "rename", token, position, { new_name: newName });
+            const entries = extractWorkspaceEditPlan(result ?? undefined);
+            if (!workspace.isCurrent() || !entries?.length) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            const uris = workspaceEditTargets(entries, workspace.root, workspace.snapshots,
+              result ? workspaceEditDocumentVersions.get(result) : undefined);
+            if (!uris) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            const targetHashes = result ? workspaceEditTargetHashes.get(result) : undefined;
+            // Closed documents become tracked buffers; open dirty documents keep
+            // their captured model identity and version throughout this await.
+            const { ensureWorkspaceEditModels } = await import("./applyWorkspaceBufferEdits");
+            if (!workspace.isCurrent()) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            await ensureWorkspaceEditModels(monaco, workspace.root, uris, workspace);
+            for (const [key, snapshot] of workspace.newlyLoaded.entries()) {
+              sessionLoaded.set(key, snapshot);
+            }
+            if (!workspace.isCurrent()) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            const staleClosedTarget = [...workspace.newlyLoaded.keys()].some((key) => {
+              const expectedHash = targetHashes?.get(key);
+              if (!expectedHash) return false;
+              const actualHash = workspace.loadedHashes.get(key);
+              return !actualHash || actualHash !== expectedHash;
+            });
+            if (staleClosedTarget) {
+              if (allowRetry) {
+                // Retain the freshly read up-to-date models so the retried rename
+                // request synchronizes them to the LSP server and recomputes coordinates.
+                return attemptRename(false);
+              }
+              disposeSessionLoaded();
+              pushToast("Target files changed on disk during rename; please retry.", "info");
+              return { edits: [] };
+            }
+            const edits = materializeWorkspaceTextEdits(entries, workspace.snapshots);
+            if (!edits) {
+              disposeSessionLoaded();
+              return { edits: [] };
+            }
+            disposeSessionLoaded(new Set(edits.map((edit) => edit.resource.toString())));
+            return { edits };
+          };
+          return attemptRename(true);
         },
       }),
       monaco.languages.registerSignatureHelpProvider(language, {
@@ -432,11 +796,28 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         },
       }),
     );
+    return true;
+  };
+  for (const language of serverLanguages) {
+    registerLanguageProviders(language);
   }
   const modelSubscriptions = new Map<Monaco.editor.ITextModel, () => void>();
   const modelControllers = new Map<Monaco.editor.ITextModel, { scan: () => void; stop: (clearMarkers?: boolean) => void }>();
   const observe = (model: Monaco.editor.ITextModel) => {
-    if (!serverLanguages.includes(model.getLanguageId()) || model.uri.scheme !== "file" || modelSubscriptions.has(model)) return;
+    const langId = model.getLanguageId();
+    if (!registeredLanguages.has(langId)) {
+      const root = useAppStore.getState().workingDirectory;
+      if (model.uri.scheme === "file" && root && langId && langId !== "plaintext") {
+        const seenRoots = discoveredCustomWorkspacesByMonaco.get(monaco) ?? new Set<string>();
+        if (!seenRoots.has(root)) {
+          seenRoots.add(root);
+          discoveredCustomWorkspacesByMonaco.set(monaco, seenRoots);
+          void discoverCustomEditorLanguageServers(monaco, root);
+        }
+      }
+      return;
+    }
+    if (model.uri.scheme !== "file" || modelSubscriptions.has(model)) return;
     let timer: ReturnType<typeof setTimeout>;
     let controller: AbortController | undefined;
     const stop = (clearMarkers = false) => {
@@ -455,8 +836,8 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         const current = controller = new AbortController();
         const version = model.getVersionId();
         try {
-          const diagnostics = await requestEditorLanguage<Diagnostic[]>(monaco, model, "diagnostics", undefined, {}, current.signal);
-          if (!model.isDisposed() && version === model.getVersionId() && !current.signal.aborted) monaco.editor.setModelMarkers(model, "minicode-language", diagnostics.map((item) => ({
+          const diagnostics = await requestEditorLanguage<Diagnostic[] | null>(monaco, model, "diagnostics", undefined, {}, current.signal);
+          if (!model.isDisposed() && version === model.getVersionId() && !current.signal.aborted) monaco.editor.setModelMarkers(model, "minicode-language", (diagnostics ?? []).map((item) => ({
             ...fromLspRange(item.range), message: item.message, code: item.code?.toString(), source: item.source ?? model.getLanguageId(),
             severity: [monaco.MarkerSeverity.Error, monaco.MarkerSeverity.Warning, monaco.MarkerSeverity.Info, monaco.MarkerSeverity.Hint][(item.severity ?? 1) - 1],
           })));
@@ -481,7 +862,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
     const detail = event instanceof CustomEvent ? (event.detail as CodeNavigationSettingsChangedDetail | null | undefined) : null;
     if (detail?.reason === "stop") {
       const targets = new Set(
-        detail.stopped_server_id ? SERVER_ID_LANGUAGES[detail.stopped_server_id] : serverLanguages,
+        detail.stopped_server_id ? SERVER_ID_LANGUAGES[detail.stopped_server_id] : [...registeredLanguages],
       );
       if (effectiveOwner) {
         targets.forEach((lang) => {
@@ -538,7 +919,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       if (changed?.enabled !== undefined) {
         if (!detailGlobalEnabled) {
           if (effectiveOwner) {
-            serverLanguages.forEach((lang) => {
+            registeredLanguages.forEach((lang) => {
               bumpLanguageStopGeneration(effectiveOwner, lang);
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
             });
@@ -547,7 +928,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
           return;
         }
         if (effectiveOwner) {
-          serverLanguages.forEach((lang) => {
+          registeredLanguages.forEach((lang) => {
             if (languageEnabled(lang)) {
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
               if (currentProjectEnabled) effectiveOwner.stoppedLanguages.delete(lang);
@@ -579,7 +960,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
         const effectiveProjectEnabled = currentProject ? currentProject.enabled : changed.project_enabled !== false;
         if (!detailGlobalEnabled || !effectiveProjectEnabled) {
           if (effectiveOwner) {
-            serverLanguages.forEach((lang) => {
+            registeredLanguages.forEach((lang) => {
               bumpLanguageStopGeneration(effectiveOwner, lang);
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
             });
@@ -590,7 +971,7 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
           return;
         }
         if (effectiveOwner) {
-          serverLanguages.forEach((lang) => {
+          registeredLanguages.forEach((lang) => {
             if (languageEnabled(lang)) {
               effectiveOwner.stoppedLanguages.delete(lang);
               effectiveOwner.pendingStatusRefreshLanguages.add(lang);
@@ -630,6 +1011,11 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
   if (typeof window !== "undefined") {
     window.addEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, onCodeNavigationChanged);
   }
+  clientRegistrarsByMonaco.set(monaco, (language, displayName) => {
+    if (!registerLanguageProviders(language, displayName)) return false;
+    monaco.editor.getModels().forEach(observe);
+    return true;
+  });
   monaco.editor.getModels().forEach(observe);
   disposables.push(monaco.editor.onDidCreateModel(observe), monaco.editor.onDidChangeModelLanguage(({ model }) => {
     const owner = languageOwners.get(monaco);
@@ -641,6 +1027,9 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
   }));
   return {
     dispose() {
+      clientRegistrarsByMonaco.delete(monaco);
+      registeredLanguagesByMonaco.delete(monaco);
+      discoveredCustomWorkspacesByMonaco.delete(monaco);
       if (typeof window !== "undefined") {
         window.removeEventListener(CODE_NAVIGATION_SETTINGS_CHANGED_EVENT, onCodeNavigationChanged);
       }
@@ -649,4 +1038,39 @@ export function registerEditorLanguageServices(monaco: typeof Monaco): Monaco.ID
       modelControllers.clear();
     },
   };
+}
+
+export function registerCustomEditorLanguages(
+  monaco: typeof Monaco,
+  servers: ReadonlyArray<CustomEditorLanguageServer>,
+): string[] {
+  const register = clientRegistrarsByMonaco.get(monaco);
+  if (!register) return [];
+  const added: string[] = [];
+  for (const spec of servers) {
+    const language = typeof spec?.language === "string" ? spec.language.trim().toLowerCase() : "";
+    if (!language || !CUSTOM_LSP_LANGUAGE_RE.test(language)) continue;
+    const displayName = spec.display_name || spec.server_id || language;
+    if (register(language, displayName)) added.push(language);
+  }
+  return added;
+}
+
+export async function discoverCustomEditorLanguageServers(
+  monaco: typeof Monaco,
+  workspaceRoot = useAppStore.getState().workingDirectory,
+): Promise<string[]> {
+  if (!workspaceRoot || !clientRegistrarsByMonaco.get(monaco)) return [];
+  try {
+    const url = new URL("/api/workspace/language/servers", apiBase());
+    url.searchParams.set("workspace_root", workspaceRoot);
+    appendWorkspaceOwner(url, workspaceRequestOwner());
+    const response = await fetchWithTimeout(url, { headers: authHeaders() });
+    if (!response.ok) return [];
+    const body = await response.json() as { custom?: unknown };
+    if (!Array.isArray(body?.custom)) return [];
+    return registerCustomEditorLanguages(monaco, body.custom as CustomEditorLanguageServer[]);
+  } catch {
+    return [];
+  }
 }

@@ -8,6 +8,22 @@ import { pushToast } from "../overlays/ToastContainer";
 import { useAppStore } from "../stores";
 import nativeFileExtensions from "../../../desktop/native-open-file-extensions.json";
 import { matchesExternalBrowserClick, resolveWebLinkClickDisposition, type LinkClickModifiers } from "./shortcut-navigation";
+import { currentSettingsHost } from "../protocol/settings-host";
+import {
+  BUILT_IN_VIEWER_SELECTION,
+  matchingFileViewers,
+  MCP_DEEP_LINK_SERVER_PREFIX,
+  pluginViewerIdentity,
+  resolvePreferredFileViewer,
+  resolvePreferredUrlViewer,
+  savedViewerExtensionsForHost,
+} from "./plugin-viewer-preferences";
+import {
+  openPluginFileViewerApp,
+  openPluginUrlViewerApp,
+  readPluginViewerPreferences,
+  resolveHostViewerCatalog,
+} from "./plugin-viewer-store";
 
 export function isNativeExternalFile(path: string) {
   const name = path.split(/[\\/]/).at(-1)!;
@@ -19,12 +35,59 @@ export function preferredFileTargetForWorkspace(preferences: DesktopPreferences,
   return Object.entries(preferences.fileOpenTargetPerPath).find(([path]) => workspaceRootsEqual(path, workspaceRoot))?.[1] ?? preferences.fileOpenTarget;
 }
 
+async function tryOpenWithPluginFileViewer(
+  absolutePath: string,
+  root: string,
+  options: OpenPreferredPathOptions,
+): Promise<boolean> {
+  if (
+    options.targetId != null ||
+    options.persistPreferredTargetPath != null ||
+    options.column != null ||
+    options.fileViewer === BUILT_IN_VIEWER_SELECTION
+  ) {
+    return false;
+  }
+  const hostId = currentSettingsHost().id;
+  const { preferredViewers } = await readPluginViewerPreferences();
+  const hasExplicitViewer = typeof options.fileViewer === "string" && options.fileViewer.length > 0;
+  if (!hasExplicitViewer && savedViewerExtensionsForHost(hostId, preferredViewers).length === 0) {
+    return false;
+  }
+  const catalog = await resolveHostViewerCatalog(hostId, root || null);
+  const matching = matchingFileViewers(absolutePath, catalog.fileViewers);
+  if (matching.length === 0) return false;
+  const selection = hasExplicitViewer
+    ? options.fileViewer
+    : resolvePreferredFileViewer(hostId, absolutePath, matching, preferredViewers);
+  if (!selection || selection === BUILT_IN_VIEWER_SELECTION) return false;
+  const viewer = matching.find((candidate) => pluginViewerIdentity(candidate) === selection);
+  if (!viewer) return false;
+  const conversationId =
+    options.conversationId || useAppStore.getState().conversationId || "viewer";
+  await openPluginFileViewerApp(viewer, {
+    path: absolutePath,
+    workspaceRoot: root || undefined,
+    conversationId,
+    hostId,
+  });
+  return true;
+}
+
 export async function openPreferredFile(path: string, workspaceRoot?: string, line?: number, onOpenInApp?: () => void, options: OpenPreferredPathOptions = {}) {
   if (workspaceRoot === "") return;
-  if (!isDesktop()) { openWorkspaceSourceFile(path, workspaceRoot, line); return; }
   const normalized = normalizeWorkspacePath(path);
   const root = workspaceRoot ?? useAppStore.getState().workingDirectory;
   const absolutePath = normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized) ? normalized : `${normalizeWorkspacePath(root)}/${normalized}`;
+  if (line == null) {
+    try {
+      if (await tryOpenWithPluginFileViewer(absolutePath, root, options)) return;
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+      return;
+    }
+  }
+  if (!isDesktop()) { openWorkspaceSourceFile(path, workspaceRoot, line); return; }
   try {
     const result = await desktop()!.openPreferredPath(absolutePath, line, { workspaceRoot: root, ...options });
     if (result.openInEditor) {
@@ -69,21 +132,75 @@ export function openWebLinkFromClick(url: string, event?: WebLinkClickEvent, con
   return opened;
 }
 
+async function tryOpenWithPluginUrlViewer(
+  url: string,
+  parsed: URL,
+  preferredUrlViewers: Record<string, string> | undefined,
+  conversationId: string,
+): Promise<boolean> {
+  if (!preferredUrlViewers) return false;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const originKey = `${MCP_DEEP_LINK_SERVER_PREFIX}${parsed.origin}`;
+  if (!preferredUrlViewers[originKey]) return false;
+  const hostId = currentSettingsHost().id;
+  const workspaceRoot = useAppStore.getState().workingDirectory || null;
+  const catalog = await resolveHostViewerCatalog(hostId, workspaceRoot);
+  const resolved = resolvePreferredUrlViewer(url, catalog.urlViewers, preferredUrlViewers);
+  if (!resolved) return false;
+  await openPluginUrlViewerApp(resolved.viewer, {
+    url,
+    conversationId,
+    hostId,
+  });
+  return true;
+}
+
 export async function openPreferredWebLink(url: string, conversationId?: string, click?: LinkClickModifiers, options?: WebLinkOpenOptions): Promise<boolean> {
-  if (!isDesktop()) { window.open(url, "_blank", "noopener,noreferrer"); return true; }
+  if (!isDesktop()) {
+    try {
+      const parsed = new URL(url);
+      if (options?.openTarget == null && options?.disposition == null) {
+        const { preferredUrlViewers } = await readPluginViewerPreferences();
+        const convId = conversationId || useAppStore.getState().conversationId || "viewer";
+        if (await tryOpenWithPluginUrlViewer(url, parsed, preferredUrlViewers, convId)) {
+          return true;
+        }
+      }
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+      return false;
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+    return true;
+  }
   const owner = conversationId ?? browserOwnerId(useAppStore.getState());
   try {
     const parsed = new URL(url);
     const preferences = await getDesktopPreferences();
-    const local = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
-    // er4: explicit targets and the exact external shortcut precede a new
-    // tab's native in-app destination; ordinary clicks retain URL preferences.
-    const target = options?.openTarget ?? (click && matchesExternalBrowserClick(click, preferences.externalBrowserLinkShortcut)
-      ? "external-browser" : options?.disposition ? "in-app-browser" : local ? preferences.localUrlOpenTarget : preferences.urlOpenTarget);
+    const externalShortcutPressed = Boolean(
+      click && matchesExternalBrowserClick(click, preferences.externalBrowserLinkShortcut),
+    );
     const state = useAppStore.getState();
     if ((owner && browserOwnerId(state) !== owner) || state.pendingConversationSwitchId) {
       throw new Error("会话已切换，请回到原请求后打开链接。");
     }
+    if (options?.openTarget == null && options?.disposition == null && !externalShortcutPressed) {
+      if (
+        await tryOpenWithPluginUrlViewer(
+          url,
+          parsed,
+          preferences.preferredUrlViewers,
+          owner || state.conversationId || "viewer",
+        )
+      ) {
+        return true;
+      }
+    }
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname);
+    // er4: explicit targets and the exact external shortcut precede a new
+    // tab's native in-app destination; ordinary clicks retain URL preferences.
+    const target = options?.openTarget ?? (externalShortcutPressed
+      ? "external-browser" : options?.disposition ? "in-app-browser" : local ? preferences.localUrlOpenTarget : preferences.urlOpenTarget);
     if (target === "external-browser") await openExternal(url);
     else if (!(options?.disposition ? openWebInBrowser(url, { conversationId: owner, disposition: options.disposition }) : openWebInBrowser(url))) {
       throw new Error("请先选择一个对话，再打开内置浏览器页面。");

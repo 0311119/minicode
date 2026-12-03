@@ -53,6 +53,21 @@
     "artifactName": "${productName}-${version}-${os}-${arch}.${ext}",
     "copyright": "Copyright (c) MiniCode",
     "asar": true,
+    "protocols": [
+      {
+        "name": "MiniCode",
+        "schemes": [
+          "minicode"
+        ]
+      }
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["md", "txt", "json", "yaml", "yml", "py", "ts", "tsx", "js", "jsx", "tex"],
+        "name": "MiniCode Text & Source File",
+        "role": "Editor"
+      }
+    ],
     "npmRebuild": false,
     "beforePack": "./scripts/verify-release-before-pack.js",
     "afterPack": "./scripts/verify-release-after-pack.js",

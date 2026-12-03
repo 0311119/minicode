@@ -124,6 +124,9 @@ def effective_toolset_policy(
     model_info = model_execution.model_info if model_execution is not None else model_info
     if config is not None:
         from backend.tools.catalog import tool_spec_from_instance
+        from backend.tools.source_tool_gates import source_execution_tool_denials
+
+        denied.update(source_execution_tool_denials(config, tool_registry, model=model_name, definition=model_info))
 
         registration_policy = (base_policy or ToolsetPolicy.default()).with_disabled_tools(disabled_tools)
 
@@ -185,7 +188,7 @@ def effective_toolset_policy(
         from backend.tools.sleep_tool import CurrentTimeTool, SleepTool
         from backend.tools.source_tool_gates import source_utility_tool_gates
         factories = {"request_user_input_async": RequestUserInputAsyncTool,
-            "send_message_to_user_async": SendMessageToUserAsyncTool, "curr_time": CurrentTimeTool,
+            "send_message_to_user_async": SendMessageToUserAsyncTool, "clock__curr_time": CurrentTimeTool,
             "sleep": SleepTool, "update_plan": UpdatePlanTool,
             **{name: (lambda name=name: GoalTool(name, config)) for name in ("create_goal", "get_goal", "update_goal")}}
         for name, available in source_utility_tool_gates(config, model=model_name, definition=model_info, is_subagent=is_subagent).items():
@@ -211,6 +214,7 @@ def effective_toolset_policy(
     policy = replace(
         (base_policy or ToolsetPolicy.default()).with_disabled_tools(denied),
         realtime_service=realtime_service if not is_subagent else None,
+        unified_exec_enabled=config.feature_flags.enabled("unified_exec", True) if config is not None else True,
     )
     mode = tool_mode if tool_registry.get_tool("tool_exec") is not None else "direct"
     code_mode_config = (config.config_layer_stack.effective_config().get("code_mode", {})

@@ -23,6 +23,45 @@ const isAbsolutePathQuery = (value: string): boolean => {
     || trimmed.startsWith("\\\\");
 };
 
+type QuickOpenParsed =
+  | { kind: "empty" }
+  | { kind: "command"; filter: string }
+  | { kind: "fileSymbol"; filter: string }
+  | { kind: "projectSymbol"; filter: string }
+  | { kind: "gotoLine"; line: number; column?: number }
+  | { kind: "files"; searchQuery: string; location?: { line: number; column?: number } };
+
+function parseQuickOpenQuery(rawQuery: string): QuickOpenParsed {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return { kind: "empty" };
+  if (trimmed.startsWith(">")) return { kind: "command", filter: trimmed.slice(1).trim() };
+  if (trimmed.startsWith("@")) return { kind: "fileSymbol", filter: trimmed.slice(1).trim() };
+  if (trimmed.startsWith("#")) return { kind: "projectSymbol", filter: trimmed.slice(1).trim() };
+  const lineOnly = /^:(\d+)(?::(\d+))?$/.exec(trimmed);
+  if (lineOnly) {
+    return {
+      kind: "gotoLine",
+      line: Math.max(1, Number(lineOnly[1])),
+      ...(lineOnly[2] ? { column: Math.max(1, Number(lineOnly[2])) } : {}),
+    };
+  }
+  const fileWithLine = /^(.+?):(\d+)(?::(\d+))?$/.exec(trimmed);
+  if (fileWithLine && !/^[A-Za-z]:$/.test(fileWithLine[1])) {
+    const searchQuery = fileWithLine[1].trim();
+    if (searchQuery) {
+      return {
+        kind: "files",
+        searchQuery,
+        location: {
+          line: Math.max(1, Number(fileWithLine[2])),
+          ...(fileWithLine[3] ? { column: Math.max(1, Number(fileWithLine[3])) } : {}),
+        },
+      };
+    }
+  }
+  return { kind: "files", searchQuery: trimmed };
+}
+
 export const QuickOpen = () => {
   const { t: tr } = useI18n();
   const visible = useAppStore((s) => s.quickOpenVisible);
@@ -70,7 +109,8 @@ export const QuickOpen = () => {
       && workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory);
     const immediate = immediateSearchRef.current;
     immediateSearchRef.current = false;
-    const requestedQuery = query.trim();
+    const parsed = parseQuickOpenQuery(query);
+    const requestedQuery = parsed.kind === "files" ? parsed.searchQuery : "";
     setSearchError("");
     setEmptyReason(null);
     setActiveIdx(0);
@@ -119,9 +159,32 @@ export const QuickOpen = () => {
     useAppStore.setState({ quickOpenVisible: false, quickOpenLoading: false });
   };
 
+  const parsed = parseQuickOpenQuery(query);
   const openFile = (file: { path: string; name: string }) => {
-    useAppStore.getState().openEditorFile(file.path, file.name, { exact: true });
+    const location = parsed.kind === "files" ? parsed.location : undefined;
+    useAppStore.getState().openEditorFile(file.path, file.name, { ...(location ?? {}), exact: true });
     close();
+  };
+
+  const runPrefixAction = () => {
+    if (parsed.kind === "command") {
+      close();
+      useAppStore.getState().toggleCommandPalette();
+      return;
+    }
+    if (parsed.kind === "fileSymbol" || parsed.kind === "projectSymbol") {
+      const mode = parsed.kind === "projectSymbol" ? "project" : "file";
+      const filter = parsed.filter;
+      close();
+      window.dispatchEvent(new CustomEvent("editor:open-symbols", { detail: { mode, query: filter } }));
+      return;
+    }
+    if (parsed.kind === "gotoLine") {
+      const activePath = useAppStore.getState().activeTabPath;
+      if (!activePath) return;
+      useAppStore.getState().openEditorFile(activePath, undefined, { line: parsed.line, column: parsed.column, exact: true });
+      close();
+    }
   };
 
   const mentionFile = (file: { path: string; name: string }) => {
@@ -135,11 +198,14 @@ export const QuickOpen = () => {
 
   // Empty query falls back to the files already open in the editor — a
   // "recents" section without new state, since tabs ARE the recents.
-  const showingOpenTabs = !query.trim();
+  const isPrefixCommand = parsed.kind === "command" || parsed.kind === "fileSymbol" || parsed.kind === "projectSymbol" || parsed.kind === "gotoLine";
+  const showingOpenTabs = parsed.kind === "empty";
   const results = showingOpenTabs
     ? [...editorTabs].sort((a, b) => (b.lastActivated ?? 0) - (a.lastActivated ?? 0)).map((tab) => ({ path: tab.path, name: fileNameOf(tab.path) }))
-    : storeResults;
-  const hasRetryOption = !storeLoading && !showingOpenTabs && results.length === 0 && Boolean(searchError);
+    : parsed.kind === "files"
+      ? storeResults
+      : [];
+  const hasRetryOption = !storeLoading && parsed.kind === "files" && results.length === 0 && Boolean(searchError);
   const emptyMessage = emptyReason === "outside_workspace"
     ? tr("路径超出当前工作区范围。")
     : emptyReason === "directory"
@@ -190,9 +256,9 @@ export const QuickOpen = () => {
           onChange={(e) => { keyboardNavigatingRef.current = false; setQuery(e.target.value); }}
           role="combobox"
           aria-label={tr("搜索文件")}
-          aria-expanded={results.length > 0 || hasRetryOption}
+          aria-expanded={results.length > 0 || hasRetryOption || isPrefixCommand}
           aria-controls="quick-open-results"
-          aria-activedescendant={results[activeIdx] ? `qo-${activeIdx}` : hasRetryOption ? "qo-retry" : undefined}
+          aria-activedescendant={isPrefixCommand ? "qo-0" : results[activeIdx] ? `qo-${activeIdx}` : hasRetryOption ? "qo-retry" : undefined}
           onKeyDown={(e) => {
             if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "ArrowDown") {
@@ -205,6 +271,10 @@ export const QuickOpen = () => {
               setActiveIdx((i) => Math.max(0, Math.min(i - 1, results.length - 1)));
             } else if (e.key === "Enter") {
               e.preventDefault();
+              if (isPrefixCommand) {
+                runPrefixAction();
+                return;
+              }
               if (hasRetryOption) {
                 retrySearch();
                 return;
@@ -223,6 +293,39 @@ export const QuickOpen = () => {
         </div>
         <div ref={resultsRef} id="quick-open-results" className="quick-open-results" role="listbox"
           onMouseMove={(event) => { handlePointerMoveOnList(event.clientX, event.clientY); }}>
+          {isPrefixCommand && (() => {
+            const activeTabPath = useAppStore.getState().activeTabPath;
+            const title = parsed.kind === "command"
+              ? tr("切换到命令面板")
+              : parsed.kind === "fileSymbol"
+                ? tr("跳转到当前文件符号")
+                : parsed.kind === "projectSymbol"
+                  ? tr("搜索项目符号")
+                  : parsed.column
+                    ? tr("跳转到第 {v0} 行，第 {v1} 列", { v0: parsed.line, v1: parsed.column })
+                    : tr("跳转到第 {v0} 行", { v0: parsed.line });
+            const detail = parsed.kind === "gotoLine"
+              ? (activeTabPath || tr("当前没有打开的文件"))
+              : (parsed.filter || tr("支持 > 命令、@ 文件符号、# 项目符号、:行号"));
+            const disabled = parsed.kind === "gotoLine" && !activeTabPath;
+            return (
+              <button
+                id="qo-0"
+                className="quick-open-option"
+                role="option"
+                type="button"
+                tabIndex={-1}
+                disabled={disabled}
+                aria-selected="true"
+                onClick={runPrefixAction}
+              >
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  <span className="quick-open-option-name">{title}</span>
+                  <span className="quick-open-option-path">{detail}</span>
+                </span>
+              </button>
+            );
+          })()}
           {storeLoading && (
             <div className="quick-open-state">
               {tr("正在搜索…")}</div>
@@ -235,7 +338,7 @@ export const QuickOpen = () => {
             <div className="quick-open-state">
               {tr("输入关键词搜索工作区文件。")}</div>
           )}
-          {!storeLoading && !showingOpenTabs && results.length === 0 && (
+          {!storeLoading && !showingOpenTabs && !isPrefixCommand && results.length === 0 && (
             searchError ? (
               <>
                 <div className="quick-open-state" role="alert">

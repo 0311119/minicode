@@ -1,6 +1,7 @@
 import { useI18n } from "../i18n";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, GitBranch, GitCommitHorizontal, GitPullRequest, Sparkles, Upload } from "../lib/icons";
+import { computeGitHistoryGraph, GIT_GRAPH_PALETTE } from "./gitHistoryGraph";
 import { apiBase, authHeaders, errorMessageFromResponseText, fetchWithTimeout } from "../protocol/api";
 import { appendWorkspaceOwner, workspaceFileOwner, workspaceRequestOwner, type WorkspaceRequestOwner } from "../protocol/workspace-owner";
 import { showConfirm } from "../overlays/DialogService";
@@ -10,14 +11,28 @@ import { readLS, writeLS } from "../stores/shared-helpers";
 import { safeJsonParse } from "../lib/safe-parse";
 import { SelectMenu } from "../components/SelectMenu";
 import { openSettings } from "../lib/settings-navigation";
+import { appendOutputLog } from "../lib/output-channels";
 import type { GitPreferences } from "../protocol/git-preferences";
 
 interface DeliveryStatus extends Partial<WorkspaceRequestOwner> {
   registration_id?: string;
   is_git_repo: boolean; branch: string; repo_root: string; remotes: string[]; upstream: string;
-  commits: Array<{ hash: string; subject: string }>; detached: boolean; error?: string;
+  commits: Array<{ hash: string; subject: string }>;
+  stashes?: Array<{ ref: string; summary: string }>;
+  detached: boolean; error?: string;
+  rebase_in_progress?: boolean;
   github?: { eligible: boolean; host: string; available: boolean; authenticated: boolean | null; message: string; remote?: boolean };
   preferences: GitPreferences;
+}
+
+interface GitHistoryCommit {
+  hash: string;
+  short_hash: string;
+  parents: string[];
+  author: string;
+  relative_date: string;
+  subject: string;
+  refs: string[];
 }
 type GitDeliveryProps = { workspaceRoot: string; stagedCount: number; onChanged: () => void; refreshKey?: number; active?: boolean };
 type LoadedDelivery = { value: DeliveryStatus; owner: WorkspaceRequestOwner | undefined; conversationId: string | null; root: string };
@@ -29,6 +44,17 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
   const [draft] = useState(() => safeJsonParse<Record<string, string>>(readLS("minicode.git.draft:" + workspaceRoot) ?? "{}", {}));
   const [status, setStatus] = useState<DeliveryStatus | null>(null);
   const [message, setMessage] = useState(draft.message ?? "");
+  const [amend, setAmend] = useState(false);
+  const [stashMessage, setStashMessage] = useState("");
+  const [stashIncludeUntracked, setStashIncludeUntracked] = useState(false);
+  const [tagName, setTagName] = useState("");
+  const [rebaseTarget, setRebaseTarget] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyCommits, setHistoryCommits] = useState<GitHistoryCommit[]>([]);
+  const [historyTags, setHistoryTags] = useState<string[]>([]);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyError, setHistoryError] = useState("");
   const [remote, setRemote] = useState(draft.remote ?? "");
   const [branch, setBranch] = useState(draft.branch ?? "");
   const [title, setTitle] = useState(draft.title ?? "");
@@ -44,6 +70,7 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
   const conversationId = useAppStore((state) => state.conversationId);
   const loaded = useRef<LoadedDelivery | null>(null);
   const operation = useRef<AbortController | null>(null);
+  const historyGraph = useMemo(() => computeGitHistoryGraph(historyCommits), [historyCommits]);
   const owns = (snapshot: LoadedDelivery) => Boolean(loaded.current
     && loaded.current.value.registration_id === snapshot.value.registration_id
     && loaded.current.value.environment_id === snapshot.value.environment_id
@@ -60,6 +87,9 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
     operation.current = null;
     controller?.abort();
     setStatus(null); setBusy(""); setError(""); setFeedback(""); setUrl("");
+    setAmend(false); setStashMessage(""); setStashIncludeUntracked(false);
+    setTagName(""); setHistoryOpen(false); setHistoryLoading(false);
+    setHistoryCommits([]); setHistoryTags([]); setHistoryHasMore(false); setHistoryError("");
     return () => {
       const current = operation.current;
       operation.current = null;
@@ -94,11 +124,52 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
       .finally(() => { if (!controller.signal.aborted) setStatusLoading(false); });
     return () => controller.abort();
   }, [workspaceRoot, conversationId, revision, refreshKey, active]);
-  const run = async (action: string) => {
+  const loadHistory = async (skipOffset = 0, append = false) => {
+    const owner = workspaceRequestOwner();
+    const targetRoot = workspaceRoot;
+    const targetConv = conversationId;
+    const url = new URL("/api/workspace/git/log", apiBase());
+    url.searchParams.set("workspace_root", targetRoot);
+    url.searchParams.set("limit", "20");
+    url.searchParams.set("skip", String(skipOffset));
+    appendWorkspaceOwner(url, owner);
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const response = await fetchWithTimeout(url, { headers: authHeaders() });
+      if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+      const payload = await response.json() as {
+        is_git_repo?: boolean;
+        commits?: GitHistoryCommit[];
+        has_more?: boolean;
+        tags?: string[];
+      };
+      if (useAppStore.getState().workingDirectory !== targetRoot || useAppStore.getState().conversationId !== targetConv) return;
+      const incoming = Array.isArray(payload.commits) ? payload.commits : [];
+      setHistoryCommits((prev) => (append ? [...prev, ...incoming] : incoming));
+      setHistoryHasMore(Boolean(payload.has_more));
+      setHistoryTags(Array.isArray(payload.tags) ? payload.tags : []);
+    } catch (reason) {
+      if (useAppStore.getState().workingDirectory === targetRoot && useAppStore.getState().conversationId === targetConv) {
+        setHistoryError(reason instanceof Error ? reason.message : String(reason));
+      }
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const run = async (
+    action: string,
+    extra?: { stashRef?: string; commitHash?: string; resetMode?: "soft" | "mixed" },
+  ) => {
     const snapshot = loaded.current;
     if (!snapshot) return;
     const branchAtClick = snapshot.value.branch ?? "";
     const forceWithLease = snapshot.value.preferences.always_force_push;
+    const isAmend = action === "commit" && amend;
+    const stashRef = extra?.stashRef ?? "";
+    const commitHash = extra?.commitHash ?? "";
+    const resetMode = extra?.resetMode ?? "soft";
     const isCreatePR = action === "draft_pr" || action === "create_pr";
     const actionLabel = action === "push" ? tr("推送") : action === "draft_pr" ? tr("创建草稿 PR") : tr("创建 PR");
     if (action === "push" || isCreatePR) {
@@ -107,6 +178,49 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
           : action === "draft_pr" ? tr("从 {branch} 向 {base} 创建草稿 PR：{title}", { branch: branchAtClick, base, title: "\n" + title }) : tr("从 {branch} 向 {base} 创建 PR：{title}", { branch: branchAtClick, base, title: "\n" + title }),
         confirmLabel: actionLabel });
       if (!confirmed || !owns(snapshot)) return;
+    } else if (isAmend && snapshot.value.upstream) {
+      const confirmed = await showConfirm({
+        title: tr("修订上次提交"),
+        message: tr("修改已推送的提交会改写历史，推送时可能需要强制推送。"),
+        confirmLabel: tr("修订上次提交"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "stash_drop") {
+      const confirmed = await showConfirm({
+        title: tr("删除贮藏"),
+        message: tr("确认永久删除贮藏 {ref}？", { ref: stashRef }),
+        confirmLabel: tr("删除"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "cherry_pick") {
+      const confirmed = await showConfirm({
+        title: tr("确认 Cherry-pick"),
+        message: commitHash,
+        confirmLabel: tr("挑选提交 (Cherry-pick)"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "reset") {
+      const confirmed = await showConfirm({
+        title: tr("确认软重置"),
+        message: commitHash,
+        confirmLabel: tr("软重置到此提交 (Reset --soft)"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "rebase_start") {
+      const targetRef = rebaseTarget.trim();
+      const confirmed = await showConfirm({
+        title: tr("确认开始变基"),
+        message: tr("将当前分支变基到 {target}（非交互模式）。", { target: targetRef }),
+        confirmLabel: tr("开始变基"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
+    } else if (action === "rebase_abort") {
+      const confirmed = await showConfirm({
+        title: tr("确认中止变基"),
+        message: tr("确认中止当前变基并恢复到变基前的分支状态？"),
+        confirmLabel: tr("中止变基"),
+      });
+      if (!confirmed || !owns(snapshot)) return;
     }
     if (!owns(snapshot)) return;
     const controller = operation.current = new AbortController();
@@ -114,15 +228,55 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
     try {
       const owner = snapshot.value.registration_id ? workspaceFileOwner(snapshot.value) : snapshot.owner;
       const response = await fetchWithTimeout(endpoint(owner), { method: "POST", headers: authHeaders({ "content-type": "application/json" }), signal: controller.signal,
-        body: JSON.stringify({ action, message, remote, branch, title, base, body, expected_branch: branchAtClick,
-          expected_registration_id: snapshot.value.registration_id ?? "", force_with_lease: action === "push" && forceWithLease }) }, { timeoutMs: 130000 });
+        body: JSON.stringify({
+          action,
+          message: action === "stash_push" ? stashMessage : message,
+          remote,
+          branch,
+          title,
+          base,
+          body,
+          expected_branch: branchAtClick,
+          expected_registration_id: snapshot.value.registration_id ?? "",
+          force_with_lease: action === "push" && forceWithLease,
+          amend: isAmend,
+          stash_ref: stashRef,
+          include_untracked: action === "stash_push" && stashIncludeUntracked,
+          tag_name: action === "tag_create" ? tagName.trim() : "",
+          commit_hash: commitHash,
+          reset_mode: resetMode,
+          rebase_onto: action === "rebase_start" ? rebaseTarget.trim() : "",
+        }) }, { timeoutMs: 130000 });
       if (!response.ok) throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
       const result = await response.json() as { message: string; url?: string };
       if (!owns(snapshot) || controller.signal.aborted) return;
       setFeedback(result.message || tr("操作完成")); setUrl(result.url ?? "");
-      if (action === "commit") setMessage("");
+      appendOutputLog("Git", "info", `${action}: ${result.message || "ok"}`);
+      if (action === "commit") {
+        setMessage("");
+        setAmend(false);
+      } else if (action === "stash_push") {
+        setStashMessage("");
+      } else if (action === "tag_create") {
+        setTagName("");
+      } else if (action === "rebase_start" || action === "rebase_abort") {
+        setRebaseTarget("");
+      }
+      if (historyOpen && (action === "commit" || action === "tag_create" || action === "cherry_pick" || action === "reset" || action.startsWith("rebase_"))) {
+        void loadHistory(0, false);
+      }
       setRevision((value) => value + 1); onChanged();
-    } catch (reason) { if (owns(snapshot) && !controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) {
+      if (owns(snapshot) && !controller.signal.aborted) {
+        const msg = reason instanceof Error ? reason.message : String(reason);
+        appendOutputLog("Git", "error", `${action}: ${msg}`);
+        setError(msg);
+        if (action.startsWith("rebase_")) {
+          setRevision((value) => value + 1);
+          onChanged();
+        }
+      }
+    }
     finally {
       if (operation.current === controller) {
         operation.current = null;
@@ -150,7 +304,13 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         setTitle((current) => current.trim() ? current : result.title);
         setBody((current) => current.trim() ? current : result.body);
       }
-    } catch (reason) { if (owns(snapshot) && !controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
+    } catch (reason) {
+      if (owns(snapshot) && !controller.signal.aborted) {
+        const msg = reason instanceof Error ? reason.message : String(reason);
+        appendOutputLog("Git", "error", `generate ${kind}: ${msg}`);
+        setError(msg);
+      }
+    }
     finally {
       if (operation.current === controller) {
         operation.current = null;
@@ -172,11 +332,76 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
     {status?.is_git_repo === false ? <button type="button" disabled={Boolean(busy)} onClick={() => void run("init")}><GitBranch size={14} />{tr("初始化 Git 仓库")}</button> : <>
       <textarea aria-label={tr("提交说明")} placeholder={tr("提交说明…")} rows={3} value={message} onChange={(event) => setMessage(event.target.value)} disabled={Boolean(busy) && busy !== "generate_commit"} />
       <button type="button" disabled={!status || !stagedCount || Boolean(busy)} onClick={() => void generate("commit")}><Sparkles size={13} />{busy === "generate_commit" ? tr("生成中…") : tr("生成提交说明")}</button>
-      <button type="button" disabled={!status || !message.trim() || !stagedCount || Boolean(busy)} onClick={() => void run("commit")}><GitCommitHorizontal size={14} />{busy === "commit" ? tr("提交中…") : tr("提交已暂存的 {count} 个文件", { count: stagedCount })}</button>
+      <label className="mc-git-delivery-toggle">
+        <input
+          type="checkbox"
+          checked={amend}
+          disabled={!status?.commits?.length || Boolean(busy)}
+          onChange={(event) => setAmend(event.target.checked)}
+        />
+        {tr("修订上次提交 (--amend)")}
+      </label>
+      <button
+        type="button"
+        disabled={
+          amend
+            ? !status || !status.commits.length || Boolean(busy)
+            : !status || !message.trim() || !stagedCount || Boolean(busy)
+        }
+        onClick={() => void run("commit")}
+      >
+        <GitCommitHorizontal size={14} />
+        {busy === "commit" ? tr("提交中…") : amend ? tr("修订上次提交") : tr("提交已暂存的 {count} 个文件", { count: stagedCount })}
+      </button>
       <details><summary>{tr("分支与推送")}</summary><small>{status?.repo_root}<br />{status?.upstream ? tr("跟踪 {branch}", { branch: status.upstream }) : tr("尚未设置跟踪分支")}</small>
         <div className="mc-git-delivery-row"><input aria-label={tr("新分支名称")} placeholder={tr("新分支名称")} value={branch} onChange={(event) => setBranch(event.target.value)} /><button type="button" disabled={!status || !branch.trim() || Boolean(busy)} onClick={() => void run("branch")}>{tr("创建")}</button></div>
         <div className="mc-git-delivery-row"><SelectMenu ariaLabel={tr("推送远端")} value={remote} onValueChange={setRemote} disabled={Boolean(busy) || !status?.remotes?.length} style={{ flex: 1, minWidth: 0 }}>{!status?.remotes?.length && <option value="">{tr("没有远端")}</option>}{status?.remotes?.map((item) => <option key={item} value={item}>{item}</option>)}</SelectMenu>
           <button type="button" disabled={!remote || Boolean(busy) || status?.detached} onClick={() => void run("push")}><Upload size={13} />{tr("推送")}</button></div>
+      </details>
+      <details open={Boolean(status?.rebase_in_progress)}>
+        <summary>{status?.rebase_in_progress ? tr("变基（进行中）") : tr("变基（Rebase）")}</summary>
+        {status?.rebase_in_progress ? (
+          <div className="mc-git-delivery-row">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("rebase_continue")}>{tr("继续变基")}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("rebase_skip")}>{tr("跳过当前提交")}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("rebase_abort")}>{tr("中止变基")}</button>
+          </div>
+        ) : (
+          <div className="mc-git-delivery-row">
+            <input
+              aria-label={tr("变基目标分支或提交")}
+              placeholder={tr("目标分支（例如 origin/main）")}
+              value={rebaseTarget}
+              disabled={!status || Boolean(busy)}
+              onChange={(event) => setRebaseTarget(event.target.value)}
+            />
+            <button type="button" disabled={!status || !rebaseTarget.trim() || Boolean(busy)} onClick={() => void run("rebase_start")}>{tr("开始变基")}</button>
+          </div>
+        )}
+      </details>
+      <details>
+        <summary>{status?.stashes?.length ? tr("贮藏（{count}）", { count: status.stashes.length }) : tr("贮藏")}</summary>
+        <input aria-label={tr("贮藏说明")} placeholder={tr("贮藏说明…")} value={stashMessage} disabled={!status || Boolean(busy)} onChange={(event) => setStashMessage(event.target.value)} />
+        <label className="mc-git-delivery-toggle">
+          <input
+            type="checkbox"
+            checked={stashIncludeUntracked}
+            disabled={!status || Boolean(busy)}
+            onChange={(event) => setStashIncludeUntracked(event.target.checked)}
+          />
+          {tr("包含未跟踪文件")}
+        </label>
+        <button type="button" disabled={!status || Boolean(busy)} onClick={() => void run("stash_push")}>{tr("贮藏更改")}</button>
+        {(status?.stashes ?? []).map((item) => (
+          <div key={item.ref} className="mc-git-delivery-row">
+            <span title={item.summary} style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <code>{item.ref}</code> {item.summary}
+            </span>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("stash_apply", { stashRef: item.ref })}>{tr("应用")}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("stash_pop", { stashRef: item.ref })}>{tr("弹出")}</button>
+            <button type="button" disabled={Boolean(busy)} onClick={() => void run("stash_drop", { stashRef: item.ref })}>{tr("删除")}</button>
+          </div>
+        ))}
       </details>
       {!githubReady && <div className="mc-git-pr-connection"><p role="status">{githubReason}</p>{!github?.remote && <button type="button" onClick={() => openSettings("workspaceGit")}>{tr("查看 GitHub 连接设置")}</button>}</div>}
       <details><summary>{createPRLabel}</summary><input aria-label={tr("PR 标题")} placeholder={tr("标题")} value={title} disabled={!githubReady || (Boolean(busy) && busy !== "generate_pull_request")} onChange={(event) => setTitle(event.target.value)} /><input aria-label={tr("PR 目标分支")} placeholder={tr("目标分支")} value={base} disabled={!githubReady || Boolean(busy)} onChange={(event) => setBase(event.target.value)} />
@@ -185,6 +410,123 @@ function GitDeliveryPanel({ workspaceRoot, stagedCount, onChanged, refreshKey = 
         <button type="button" disabled={!githubReady || !title.trim() || !base.trim() || Boolean(busy) || status?.detached} onClick={() => void run(draftPR ? "draft_pr" : "create_pr")}><GitPullRequest size={14} />{createPRLabel}</button>
       </details>
       {status?.commits?.length ? <details><summary>{tr("最近提交")}</summary>{status.commits.map((commit) => <p key={commit.hash}><code>{commit.hash}</code> {commit.subject}</p>)}</details> : null}
+      <details
+        open={historyOpen}
+        onToggle={(event) => {
+          const open = event.currentTarget.open;
+          setHistoryOpen(open);
+          if (open && historyCommits.length === 0 && !historyLoading) {
+            void loadHistory(0, false);
+          }
+        }}
+      >
+        <summary>{tr("提交历史与标签")}</summary>
+        <div className="mc-git-delivery-row">
+          <input
+            aria-label={tr("标签名称")}
+            placeholder={tr("新建标签")}
+            value={tagName}
+            disabled={!status || Boolean(busy)}
+            onChange={(event) => setTagName(event.target.value)}
+          />
+          <button
+            type="button"
+            disabled={!status || !tagName.trim() || Boolean(busy)}
+            onClick={() => void run("tag_create")}
+          >
+            {tr("创建标签")}
+          </button>
+        </div>
+        {historyTags.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+            {historyTags.map((tag) => <code key={tag}>{tag}</code>)}
+          </div>
+        )}
+        {historyLoading && historyCommits.length === 0 && (
+          <p role="status">{tr("正在加载提交历史...")}</p>
+        )}
+        {historyError && <p role="alert">{historyError}</p>}
+        {historyCommits.map((item) => {
+          const graphRow = historyGraph.get(item.hash);
+          const laneStep = 12;
+          const svgWidth = Math.max(16, (graphRow?.laneCount ?? 1) * laneStep + 4);
+          const svgHeight = 28;
+          const midY = svgHeight / 2;
+          const nodeX = (graphRow?.lane ?? 0) * laneStep + 8;
+          const nodeColor = GIT_GRAPH_PALETTE[(graphRow?.colorIndex ?? 0) % GIT_GRAPH_PALETTE.length];
+          return (
+          <div key={item.hash} className="mc-git-delivery-row" style={{ flexDirection: "row", alignItems: "stretch", gap: 6 }}>
+            {graphRow && (
+              <svg
+                width={svgWidth}
+                height={svgHeight}
+                viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+                aria-hidden="true"
+                style={{ flex: "0 0 auto", alignSelf: "center", overflow: "visible" }}
+              >
+                {graphRow.incomingLanes.map((inc) => {
+                  const x = inc.lane * laneStep + 8;
+                  const stroke = GIT_GRAPH_PALETTE[inc.colorIndex % GIT_GRAPH_PALETTE.length];
+                  return <line key={`in-${inc.lane}`} x1={x} y1={0} x2={x} y2={midY} stroke={stroke} strokeWidth={1.6} />;
+                })}
+                {graphRow.outgoingEdges.map((edge, idx) => {
+                  const x1 = edge.fromLane * laneStep + 8;
+                  const x2 = edge.toLane * laneStep + 8;
+                  const stroke = GIT_GRAPH_PALETTE[edge.colorIndex % GIT_GRAPH_PALETTE.length];
+                  if (x1 === x2) {
+                    return <line key={`out-${idx}`} x1={x1} y1={midY} x2={x2} y2={svgHeight} stroke={stroke} strokeWidth={1.6} />;
+                  }
+                  return (
+                    <path
+                      key={`out-${idx}`}
+                      d={`M ${x1} ${midY} C ${x1} ${svgHeight * 0.8}, ${x2} ${midY + 2}, ${x2} ${svgHeight}`}
+                      fill="none"
+                      stroke={stroke}
+                      strokeWidth={1.5}
+                    />
+                  );
+                })}
+                <circle cx={nodeX} cy={midY} r={3.5} fill={nodeColor} stroke="var(--surface-base)" strokeWidth={1.2} />
+              </svg>
+            )}
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, flex: 1, minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <code>{item.short_hash}</code>
+              {item.parents.length > 1 && <span>[{tr("合并提交")}]</span>}
+              {item.refs.map((ref) => <code key={ref}>{ref}</code>)}
+              <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {item.subject}
+              </span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <small>{item.author} · {item.relative_date}</small>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void run("cherry_pick", { commitHash: item.hash })}
+                >
+                  {tr("挑选提交 (Cherry-pick)")}
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => void run("reset", { commitHash: item.hash, resetMode: "soft" })}
+                >
+                  {tr("软重置到此提交 (Reset --soft)")}
+                </button>
+              </div>
+            </div>
+            </div>
+          </div>
+          );
+        })}
+        {historyHasMore && (
+          <button type="button" disabled={historyLoading} onClick={() => void loadHistory(historyCommits.length, true)}>
+            {tr("加载更多")}
+          </button>
+        )}
+      </details>
     </>}
     {error && <p role="alert">{error}</p>}{feedback && <p role="status"><Check size={13} />{feedback}</p>}
     {url && <button type="button" onClick={() => void openExternal(url)}>{tr("打开 PR")}</button>}

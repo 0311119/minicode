@@ -124,7 +124,7 @@ def main() -> None:
     parser.add_argument("--json-out")
     parser.add_argument("--min-used-pixels", type=int, default=50)
     parser.add_argument("--near-opaque-threshold", type=float, default=0.95)
-    parser.add_argument("--chroma-key", default="#00FF00")
+    parser.add_argument("--chroma-key", default=None)
     parser.add_argument("--chroma-leak-threshold", type=float, default=36.0)
     parser.add_argument("--max-chroma-leak-pixels", type=int, default=400)
     parser.add_argument("--chroma-fringe-threshold", type=float, default=96.0)
@@ -139,7 +139,7 @@ def main() -> None:
     args = parser.parse_args()
 
     atlas_path = Path(args.atlas).expanduser().resolve()
-    chroma_key = parse_hex_color(args.chroma_key)
+    chroma_key = parse_hex_color(args.chroma_key) if args.chroma_key else None
     errors: list[str] = []
     warnings: list[str] = []
     near_opaque_used_cells: dict[str, list[int]] = defaultdict(list)
@@ -149,6 +149,7 @@ def main() -> None:
         with Image.open(atlas_path) as opened:
             source_mode = opened.mode
             source_format = opened.format
+            has_encoded_alpha = "A" in opened.getbands() or "transparency" in opened.info
             image = opened.convert("RGBA")
     except Exception as exc:  # noqa: BLE001
         result = {"ok": False, "errors": [f"could not open atlas: {exc}"], "warnings": []}
@@ -174,8 +175,18 @@ def main() -> None:
     if source_format not in {"PNG", "WEBP"}:
         errors.append(f"expected PNG or WebP, got {source_format}")
 
-    if "A" not in source_mode and not args.allow_opaque:
-        errors.append("atlas does not have an alpha channel")
+    if not has_encoded_alpha and not args.allow_opaque:
+        errors.append("atlas does not have an encoded alpha channel")
+
+    corners = (
+        (0, 0),
+        (image.width - 1, 0),
+        (0, image.height - 1),
+        (image.width - 1, image.height - 1),
+    )
+    alpha = image.getchannel("A")
+    if any(alpha.getpixel(corner) for corner in corners) and not args.allow_opaque:
+        errors.append("atlas background must be transparent at all four corners")
 
     row_count = image.height // CELL_HEIGHT
     is_extended_atlas = image.height == EXTENDED_ATLAS_HEIGHT
@@ -196,26 +207,27 @@ def main() -> None:
                 "used": used,
                 "nontransparent_pixels": nontransparent,
             }
-            chroma_leak_pixels = opaque_chroma_key_count(
-                cell,
-                chroma_key,
-                args.chroma_leak_threshold,
-            )
-            cell_info["opaque_chroma_key_pixels"] = chroma_leak_pixels
-            chroma_fringe_pixels = chroma_fringe_count(
-                cell,
-                chroma_key=chroma_key,
-                distance_threshold=args.chroma_fringe_threshold,
-                edge_radius=args.chroma_fringe_edge_radius,
-                alpha_minimum=args.chroma_fringe_alpha_minimum,
-            )
-            cell_info["chroma_fringe_pixels"] = chroma_fringe_pixels
+            if chroma_key is not None:
+                chroma_leak_pixels = opaque_chroma_key_count(
+                    cell,
+                    chroma_key,
+                    args.chroma_leak_threshold,
+                )
+                cell_info["opaque_chroma_key_pixels"] = chroma_leak_pixels
+                chroma_fringe_pixels = chroma_fringe_count(
+                    cell,
+                    chroma_key=chroma_key,
+                    distance_threshold=args.chroma_fringe_threshold,
+                    edge_radius=args.chroma_fringe_edge_radius,
+                    alpha_minimum=args.chroma_fringe_alpha_minimum,
+                )
+                cell_info["chroma_fringe_pixels"] = chroma_fringe_pixels
             cells.append(cell_info)
             if used and nontransparent < args.min_used_pixels:
                 errors.append(
                     f"{state} row {row_index} column {column_index} is empty or too sparse ({nontransparent} pixels)"
                 )
-            if used and chroma_leak_pixels > args.max_chroma_leak_pixels:
+            if chroma_key is not None and used and chroma_leak_pixels > args.max_chroma_leak_pixels:
                 message = (
                     f"{state} row {row_index} column {column_index} has {chroma_leak_pixels} "
                     f"opaque pixels near chroma key {args.chroma_key}; this usually means "
@@ -225,7 +237,7 @@ def main() -> None:
                     warnings.append(message)
                 else:
                     errors.append(message)
-            if used and chroma_fringe_pixels > args.max_chroma_fringe_pixels:
+            if chroma_key is not None and used and chroma_fringe_pixels > args.max_chroma_fringe_pixels:
                 message = (
                     f"{state} row {row_index} column {column_index} has {chroma_fringe_pixels} "
                     f"visible edge pixels contaminated by chroma key {args.chroma_key}"
@@ -252,7 +264,7 @@ def main() -> None:
             errors.append(message)
 
     alpha_count = alpha_nonzero_count(image)
-    if alpha_count == ATLAS_WIDTH * ATLAS_HEIGHT:
+    if alpha_count == image.width * image.height:
         message = "atlas is fully opaque; custom pets require a transparent sprite background"
         if args.allow_opaque:
             warnings.append(message)

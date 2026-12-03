@@ -261,11 +261,30 @@ def _workspace_sandbox_policy(
     from backend.runtime_env import ShellEnvironmentPolicy
 
     snapshot = getattr(context, "sandbox_policy", None)
+    merged_env = (
+        {**snapshot.env_overrides, **dict(env_overrides or {})}
+        if isinstance(snapshot, SandboxPolicy)
+        else dict(env_overrides or {})
+    )
+    cfg = getattr(context, "config", None) or getattr(
+        getattr(context, "run_context", None), "config", None
+    )
+    if (
+        cfg is None
+        and os.environ.get("MINICODE_ENABLE_NETWORK_CREDENTIAL_MASKING", "").strip().lower()
+        in {"1", "true", "yes", "on"}
+    ):
+        from backend.config import load_config
+
+        cfg = load_config(cwd=workspace)
+    if cfg is not None and getattr(cfg, "enable_network_credential_masking", False):
+        merged_env = apply_optional_credential_masking(merged_env, cfg)
+
     if isinstance(snapshot, SandboxPolicy):
         return replace(
             snapshot,
             shell_environment_policy=worktree_shell_policy(snapshot.shell_environment_policy, workspace),
-            env_overrides={**snapshot.env_overrides, **dict(env_overrides or {})},
+            env_overrides=merged_env,
             timeout=timeout,
         )
     return SandboxPolicy(
@@ -273,7 +292,7 @@ def _workspace_sandbox_policy(
         shell_environment_policy=worktree_shell_policy(ShellEnvironmentPolicy(), workspace),
         writable_roots=_sandbox_writable_roots(workspace, context),
         allow_network=bool(getattr(context, "allow_network", False)),
-        env_overrides=dict(env_overrides or {}),
+        env_overrides=merged_env,
         timeout=timeout,
     )
 
@@ -354,6 +373,31 @@ def stdin_wait_ms(value: Any, *, chars: str, context: Any) -> int:
     return min(max(5000, wait_ms), maximum)
 
 
+def apply_optional_credential_masking(
+    env: dict[str, str],
+    config: Any,
+    *,
+    broker: Any = None,
+    proxy_url: str = "",
+) -> dict[str, str]:
+    """Mask configured credentials in child env when credential masking is enabled."""
+    if not getattr(config, "enable_network_credential_masking", False):
+        return env
+    from backend.network.credential_broker import (
+        CredentialBroker,
+        build_rules_from_config,
+        prepare_masked_process_env,
+    )
+
+    active_broker = broker
+    if active_broker is None:
+        rules = build_rules_from_config(config, env)
+        if not rules:
+            return env
+        active_broker = CredentialBroker(rules)
+    return prepare_masked_process_env(env, broker=active_broker, proxy_url=proxy_url)
+
+
 def current_terminal_policy(context: Any) -> SandboxPolicy:
     if context.turn_environment is not None:
         from backend.permissions.environment_command import EnvironmentCommandPolicy
@@ -383,6 +427,7 @@ def command_shell_argv(
     allow_login_shell: bool = True,
     native_windows_sandbox: bool = False,
     wrap_powershell: bool = True,
+    shell_snapshot_path: str | Path | None = None,
 ) -> list[str]:
     """Codex shell_detect + Shell::derive_exec_args, before sandbox wrapping.
 
@@ -425,6 +470,15 @@ def command_shell_argv(
         return [program, *([] if use_login else ["-NoProfile"]), "-Command", powershell_script(command) if wrap_powershell else command]
     if kind == "cmd":
         return [program, "/c", command]
+    if (
+        use_login
+        and kind in {"bash", "zsh"}
+        and shell_snapshot_path is not None
+        and Path(shell_snapshot_path).is_file()
+    ):
+        from backend.tools.shell_snapshot import wrap_command_with_shell_snapshot
+
+        return [program, "-c", wrap_command_with_shell_snapshot(command, shell_snapshot_path, shell_kind=kind)]
     return [program, "-lc" if use_login else "-c", command]
 
 

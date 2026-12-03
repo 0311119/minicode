@@ -10,7 +10,7 @@ import shlex
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
@@ -356,6 +356,7 @@ class AgentSettings:
     # Expose only the code orchestration entry points to the model while
     # retaining ordinary tools for nested tool_exec calls.
     code_mode_only: bool = True
+    image_resize_notice: bool = False
 
 @dataclass(frozen=True)
 class UISettings:
@@ -386,7 +387,42 @@ class AppConfig:
     context_window_config: "ContextWindowConfig | None" = None
     application_network_policy: ApplicationNetworkPolicy = field(default_factory=application_network_policy)
     mcp_optional_startup_grace_ms: int = 1000
+    mcp_non_prefixed_tool_names: bool = False
+    retain_client_developer_messages: bool = False
+    guardian_denial_reconsideration: bool = False
+    subagent_clear_inherited_context_window: bool = False
+    mcp_lazy_startup: bool = False
+    enable_shell_snapshot: bool = False
+    enable_network_credential_masking: bool = False
+    base_instructions: str | None = None
     developer_instructions: str | None = None
+
+
+def _configured_base_instructions(
+    settings_data: Mapping[str, Any],
+    *,
+    cwd: Path | None | object = _CONFIG_CWD_UNSET,
+) -> str | None:
+    raw_file = settings_data.get("model_instructions_file")
+    if raw_file is not None:
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise SettingsError("model_instructions_file must be a non-empty file path string")
+        candidate = Path(raw_file.strip()).expanduser()
+        if not candidate.is_absolute():
+            base_dir = cwd.expanduser().resolve() if isinstance(cwd, Path) else Path.cwd().resolve()
+            candidate = (base_dir / candidate).resolve()
+        try:
+            contents = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SettingsError(f"failed to read model instructions file {candidate}: {exc}") from exc
+        trimmed = contents.strip()
+        if not trimmed:
+            raise SettingsError(f"model instructions file is empty: {candidate}")
+        return trimmed
+    raw_legacy = settings_data.get("instructions")
+    if isinstance(raw_legacy, str) and raw_legacy.strip():
+        return raw_legacy
+    return None
 
 
 def _configured_developer_instructions(settings_data: dict[str, Any]) -> str | None:
@@ -868,6 +904,26 @@ def add_permission_content_rule(rule: str, *, deny: bool = False) -> list[str]:
     return rules
 
 
+def _resolve_bool_setting(
+    settings_data: Mapping[str, Any],
+    key: str,
+    env_name: str,
+    *,
+    default: bool = False,
+) -> bool:
+    value = settings_data.get(key, default)
+    if type(value) is not bool:
+        raise SettingsError(f"{key} must be a boolean")
+    raw_env = os.environ.get(env_name)
+    if raw_env is not None:
+        normalized = raw_env.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off"}:
+            return False
+    return value
+
+
 def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_credentials: bool = True) -> AppConfig:
     """Load effective config; metadata consumers leave credentials at execution."""
     network_policy = application_network_policy()
@@ -876,6 +932,37 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     mcp_grace = settings_data.get("mcp_optional_startup_grace_ms", 1000)
     if type(mcp_grace) is not int or not 0 <= mcp_grace <= (1 << 64) - 1:
         raise SettingsError("mcp_optional_startup_grace_ms must be a non-negative integer")
+    mcp_non_prefixed = _resolve_bool_setting(
+        settings_data, "mcp_non_prefixed_tool_names", "MINICODE_MCP_NON_PREFIXED_TOOL_NAMES"
+    )
+    retain_client_dev = _resolve_bool_setting(
+        settings_data, "retain_client_developer_messages", "MINICODE_RETAIN_CLIENT_DEVELOPER_MESSAGES"
+    )
+    enable_req_compression = _resolve_bool_setting(
+        settings_data, "enable_request_compression", "MINICODE_ENABLE_REQUEST_COMPRESSION"
+    )
+    guardian_denial_reconsideration = _resolve_bool_setting(
+        settings_data, "guardian_denial_reconsideration", "MINICODE_GUARDIAN_DENIAL_RECONSIDERATION"
+    )
+    image_resize_notice = _resolve_bool_setting(
+        settings_data, "image_resize_notice", "MINICODE_IMAGE_RESIZE_NOTICE"
+    )
+    subagent_clear_inherited_context_window = _resolve_bool_setting(
+        settings_data,
+        "subagent_clear_inherited_context_window",
+        "MINICODE_SUBAGENT_CLEAR_INHERITED_CONTEXT_WINDOW",
+    )
+    mcp_lazy_startup = _resolve_bool_setting(
+        settings_data, "mcp_lazy_startup", "MINICODE_MCP_LAZY_STARTUP"
+    )
+    enable_shell_snapshot = _resolve_bool_setting(
+        settings_data, "enable_shell_snapshot", "MINICODE_ENABLE_SHELL_SNAPSHOT"
+    )
+    enable_network_credential_masking = _resolve_bool_setting(
+        settings_data,
+        "enable_network_credential_masking",
+        "MINICODE_ENABLE_NETWORK_CREDENTIAL_MASKING",
+    )
     feature_flags = load_feature_flags(
         settings_data,
         managed_requirements=config_layer_stack.requirements.feature_requirements,
@@ -891,6 +978,8 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
     else:
         llm = (load_llm_settings(settings_data) if resolve_credentials
                else load_llm_settings(settings_data, resolve_credentials=False))
+    if llm.enable_request_compression != enable_req_compression:
+        llm = replace(llm, enable_request_compression=enable_req_compression)
 
     permissions = permission_settings_from_config(settings_data)
     if permissions.approval_policy is not None:
@@ -980,6 +1069,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
             if agent_data.get("approval_timeout_seconds") is not None
             else None
         ),
+        image_resize_notice=image_resize_notice,
     )
 
     # Token 预算
@@ -1024,6 +1114,14 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         config_layer_stack=config_layer_stack,
         application_network_policy=network_policy,
         mcp_optional_startup_grace_ms=mcp_grace,
+        mcp_non_prefixed_tool_names=mcp_non_prefixed,
+        retain_client_developer_messages=retain_client_dev,
+        guardian_denial_reconsideration=guardian_denial_reconsideration,
+        subagent_clear_inherited_context_window=subagent_clear_inherited_context_window,
+        mcp_lazy_startup=mcp_lazy_startup,
+        enable_shell_snapshot=enable_shell_snapshot,
+        enable_network_credential_masking=enable_network_credential_masking,
+        base_instructions=_configured_base_instructions(settings_data, cwd=cwd),
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 

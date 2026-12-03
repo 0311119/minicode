@@ -29,17 +29,25 @@ async def _run_websocket(listen_url: str, workspace: Path | None) -> None:
     parsed = urlsplit(listen_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or 8765
+    service = AppServerService(default_workspace=workspace)
 
     async def handle_client(connection: Any) -> None:
-        service = AppServerService(default_workspace=workspace)
         transport = WebSocketServerTransport(connection)
-        session = JsonRpcSession(transport, on_disconnect=service.shutdown)
+        session: JsonRpcSession
+
+        def _on_disconnect() -> None:
+            service.unbind(session)
+
+        session = JsonRpcSession(transport, on_disconnect=_on_disconnect)
         service.bind(session)
         await session.serve_forever()
 
-    async with serve(handle_client, host, port):
-        logger.info("MiniCode app-server listening on ws://%s:%s", host, port)
-        await asyncio.Future()
+    try:
+        async with serve(handle_client, host, port):
+            logger.info("MiniCode app-server listening on ws://%s:%s", host, port)
+            await asyncio.Future()
+    finally:
+        await service.shutdown()
 
 
 def main(argv: list[str] | None = None) -> None:

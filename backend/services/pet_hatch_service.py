@@ -61,20 +61,23 @@ def publish_hatched_pet(files: dict[str, bytes]) -> dict:
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", pet_id):
         raise ValueError("Pet id must use lowercase letters, digits and hyphens.")
     atlas_bytes = files["final/spritesheet-extended.webp"]
+    chroma_key = request.get("chroma_key")
     with TemporaryDirectory(prefix="minicode-pet-validate-") as temporary:
         atlas = Path(temporary) / "spritesheet.webp"
         atlas.write_bytes(atlas_bytes)
-        validated = subprocess.run([sys.executable, str(BUNDLED_HATCH_DIR / "scripts" / "validate_atlas.py"),
-            str(atlas), "--require-v2", "--chroma-key", request["chroma_key"]["hex"]],
-            capture_output=True, text=True, encoding="utf-8", env=sanitized_subprocess_env())
+        cmd = [sys.executable, str(BUNDLED_HATCH_DIR / "scripts" / "validate_atlas.py"), str(atlas), "--require-v2"]
+        if isinstance(chroma_key, dict) and chroma_key.get("hex"):
+            cmd.extend(["--chroma-key", str(chroma_key["hex"])])
+        validated = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", env=sanitized_subprocess_env())
     if validated.returncode:
         raise ValueError(validated.stdout or validated.stderr)
     review = json.loads(files["qa/review.json"])
     if review["errors"]:
         raise ValueError("Pet frame review still contains errors: " + "; ".join(review["errors"]))
-    chroma = json.loads(files["qa/chroma-despill-extended.json"])
-    if not chroma["ok"]:
-        raise ValueError("Pet chroma cleanup has not passed.")
+    if isinstance(chroma_key, dict) and chroma_key.get("hex"):
+        chroma = json.loads(files["qa/chroma-despill-extended.json"])
+        if not chroma["ok"]:
+            raise ValueError("Pet chroma cleanup has not passed.")
     semantics = json.loads(files["qa/direction-semantics.json"])
     directions = semantics["directions"]
     expected_labels = {"000", "022.5", "045", "067.5", "090", "112.5", "135", "157.5", "180", "202.5", "225", "247.5", "270", "292.5", "315", "337.5"}

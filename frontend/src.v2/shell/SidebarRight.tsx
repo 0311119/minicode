@@ -3,6 +3,7 @@ import { useI18n } from "../i18n";
 import {
   FileDiff,
   FileSearch,
+  FileText,
   Globe2,
   HeartPulse,
   Layers,
@@ -49,6 +50,8 @@ import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { allowDebugMenu } from "../lib/desktop-debug";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { closeThreadAutomationEditor, useThreadAutomationEditors } from "../lib/automations-navigation";
+import { markPlanSidePanelClosed, registerPlanSidePanelCloseHandler, usePlanSidePanels } from "../lib/plan-side-panel";
+import { ProposedPlanSidePanel } from "../panels/ProposedPlanSidePanel";
 import { clearSideChatComposerFocus, discardSideChatThread, findOwnedSideChatId, isSideChatUnsentDraftOnly, requestSideChatComposerFocus } from "../chat/openSideChat";
 import { projectAgentViews } from "../lib/agent-view-model";
 import { mcpServerNeedsAttention } from "../lib/mcp-status";
@@ -220,6 +223,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const pendingFileTabId = useAppStore(s => s.pendingWorkspaceFileTabId);
   const mcpAppEntries = useMcpAppSurfaces(s => s.entries);
   const automationEditors = useThreadAutomationEditors();
+  const planSidePanels = usePlanSidePanels();
   const mountedAutomationEditors = useRef(new Set<string>());
   for (const editor of automationEditors) if (editor.open && editor.owner.id === conversationId) mountedAutomationEditors.current.add(editor.id);
   const rightPanelOpen = useAppStore((s) => s.rightPanelOpen);
@@ -312,7 +316,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
   const ownerVisible = usePanelVisible() && visible && (embedded || rightPanelOpen);
   tabFocusOwnerVisibleRef.current = ownerVisible;
   const expanded = initialTab === undefined && rightPanelExpanded;
-  const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["newtab", "browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("sources:") || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:"));
+  const canExpand = initialTab === undefined && (activeTab !== "goal" || goalsEnabled) && (["newtab", "browser", "preview", "diff", "artifacts", "terminal", "sidechat", "files", "subagents", "goal"].includes(activeTab) || activeTab.startsWith("sources:") || activeTab.startsWith("mcp-app:") || activeTab.startsWith("automation:") || activeTab.startsWith("file:") || activeTab.startsWith("plan:"));
   const setActiveTab = initialTab === undefined ? setRightStackTab : setLocalTab;
   useEffect(() => {
     setOpenedPanelAnchor(null);
@@ -343,6 +347,9 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     })),
     ...mcpAppEntries.filter(entry => entry.scopeId === conversationId && entry.panelOpen).map(entry => ({
       id: mcpAppTabId(entry.app.id), label: entry.app.title, icon: <Layers {...sidebarIconProps} />,
+    })),
+    ...planSidePanels.filter(entry => entry.open && (!entry.conversationId || !conversationId || entry.conversationId === conversationId || rightStackTab === entry.tabId)).map(entry => ({
+      id: entry.tabId, label: entry.title || tr("方案"), icon: <FileText {...sidebarIconProps} />,
     })),
     { id: "tasks", label: tr("上下文"), icon: <PanelRightOpen {...sidebarIconProps} /> },
     { id: "diff", label: tr("变更"), badge: diffReview ? "1" : gitChangeCount ? String(gitChangeCount) : undefined, icon: <FileDiff {...sidebarIconProps} /> },
@@ -523,6 +530,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
     }
     if (tab.startsWith("mcp-app:")) closeMcpAppPanel(tab.slice("mcp-app:".length));
     if (tab.startsWith("automation:")) closeThreadAutomationEditor(tab.slice("automation:".length));
+    if (tab.startsWith("plan:")) markPlanSidePanelClosed(tab.slice("plan:".length));
     const requested = initialTab === undefined ? useAppStore.getState().rightStackTab : activeTab;
     const liveTabs = requested !== tab && !openTabIds.includes(requested) && useAppStore.getState().rightPanelOpen
       ? [...openTabIds, requested] : openTabIds;
@@ -566,6 +574,7 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
         if (tab.panel.id.startsWith("file:")) useAppStore.getState().closeWorkspaceFileTab(tab.panel.id.slice(5));
         if (tab.panel.id.startsWith("mcp-app:")) closeMcpAppPanel(tab.panel.id.slice(8));
         if (tab.panel.id.startsWith("automation:")) closeThreadAutomationEditor(tab.panel.id.slice(11));
+        if (tab.panel.id.startsWith("plan:")) markPlanSidePanelClosed(tab.panel.id.slice(5));
         if (tab.panel.id === "sidechat") {
           const closed = await discardActiveSideChat();
           if (!closed) continue;
@@ -761,6 +770,13 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
       closeOpenTab(activeTab);
     }
   }, [activeTab, closeOpenTab, conversationId, mcpAppEntries, openTabIds]);
+
+  useEffect(() => {
+    if (initialTab !== undefined) return;
+    return registerPlanSidePanelCloseHandler((tabId) => {
+      closeOpenTabRef.current(tabId);
+    });
+  }, [initialTab]);
 
   useLayoutEffect(() => {
     if (!embedded && !rightPanelOpen) {
@@ -1224,6 +1240,12 @@ export const SidebarRight = ({ embedded = false, visible = true, initialTab, clo
             <LazySourcesTab conversationId={panelTab.slice("sources:".length)} active={ownerVisible && activeTab === panelTab} />
           </Suspense>}
           {panelTab.startsWith("mcp-app:") && <McpAppPanelSlot id={panelTab.slice("mcp-app:".length)} />}
+          {panelTab.startsWith("plan:") && (
+            <ProposedPlanSidePanel
+              planKey={panelTab.slice("plan:".length)}
+              onClose={() => closeOpenTab(panelTab)}
+            />
+          )}
           {panelTab.startsWith("file:") && <Suspense fallback={<PanelSkeleton kind="preview" />}><LazyFileViewerPanel tabId={panelTab.slice(5)} active={ownerVisible && activeTab === panelTab} /></Suspense>}
           {panelTab === "sidechat" && <Suspense fallback={<PanelSkeleton kind="preview" />}>
             <LazySideChatPanel active={ownerVisible && activeTab === "sidechat"} />

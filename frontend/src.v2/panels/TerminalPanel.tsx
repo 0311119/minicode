@@ -4,20 +4,34 @@ import { createPortal } from "react-dom";
 import { TerminalTab, type TerminalTabSummary } from "./TerminalTab";
 export type { TerminalTabSummary } from "./TerminalTab";
 import { formatHex8 } from "culori";
-import { Plus, RotateCcw } from "../lib/icons";
+import { ChevronDown, ChevronUp, Columns2, Plus, RotateCcw, X } from "../lib/icons";
 import "@xterm/xterm/css/xterm.css";
 import { getWebSocket } from "../hooks/useWebSocket";
 import { useAppStore } from "../stores";
 import { useShallow } from "zustand/react/shallow";
-import { desktop, isDesktop, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, ptyRestart, ptySnapshot, ptySpawn, ptyWrite } from "../desktop/runtime";
+import { desktop, isDesktop, openExternal, ptyAckExit, ptyClear, ptyKill, ptyList, ptyResize, ptyRestart, ptySnapshot, ptySpawn, ptyWrite } from "../desktop/runtime";
 import type { TerminalSessionInfo } from "../stores/types";
 import { commandResultSucceeded, sendClientCommand, sendClientCommandAwaitResult } from "../protocol/ws-outbox";
 import { consumeTerminalLoginCommand, runTerminalLoginCommandEvent } from "../protocol/official-agents";
+import { consumeTerminalTaskCommand, RUN_TERMINAL_TASK_EVENT } from "../lib/workspace-tasks";
+import { extractDroppedFilePaths, formatDroppedPathsForShell, hasDroppedFilePayload } from "../lib/terminal-drop-paths";
+import { focusSplitPane, resolveVisibleSplitPanes } from "./terminal-split";
+import { TerminalCommandTracker, type TerminalShellProfileName } from "../lib/terminal-shell-integration";
+import { TerminalShellProfilePicker } from "./TerminalShellProfilePicker";
+import { registerTerminalSnapshotReader } from "../composer/workbenchContextSources";
 import { terminalFontFamily as themeTerminalFontFamily, prepareThemeFonts } from "../lib/theme-fonts";
 import { terminalSessionLabel } from "../lib/terminal-session-title";
 import { isTerminalClearShortcut } from "../lib/shortcut-context";
 import { fitTerminalPreservingSelection, type TerminalForSelectionFit } from "../lib/terminal-fit-selection";
 import "./TerminalPanel.css";
+
+type TerminalBufferMatch = { line: number; col: number; length: number };
+
+type TerminalLinkDescriptor = {
+  range: { start: { x: number; y: number }; end: { x: number; y: number } };
+  text: string;
+  activate: (event: MouseEvent, text: string) => void;
+};
 
 type XtermLike = TerminalForSelectionFit & {
   cols: number;
@@ -31,12 +45,31 @@ type XtermLike = TerminalForSelectionFit & {
   select: (column: number, row: number, length: number) => void;
   scrollToLine: (line: number) => void;
   scrollToBottom: () => void;
-  buffer: TerminalForSelectionFit["buffer"] & { active: { viewportY: number; baseY: number } };
+  buffer: TerminalForSelectionFit["buffer"] & {
+    active: {
+      viewportY: number;
+      baseY: number;
+      cursorY?: number;
+      length?: number;
+      getLine?: (line: number) => { translateToString: (trimRight?: boolean) => string } | undefined;
+    };
+  };
+  parser?: {
+    registerOscHandler?: (
+      ident: number,
+      callback: (data: string) => boolean | Promise<boolean>,
+    ) => { dispose: () => void } | void;
+  };
   hasSelection?: () => boolean;
   attachCustomKeyEventHandler?: (handler: (event: KeyboardEvent) => boolean) => void;
+  unicode?: { activeVersion: string };
   loadAddon: (addon: unknown) => void;
   onData: (handler: (input: string) => void) => void;
   onTitleChange: (handler: (title: string) => void) => void;
+  onSelectionChange?: (handler: () => void) => { dispose: () => void } | void;
+  registerLinkProvider?: (provider: {
+    provideLinks: (bufferLineNumber: number, callback: (links: TerminalLinkDescriptor[] | undefined) => void) => void;
+  }) => { dispose: () => void } | void;
   open: (element: HTMLElement) => void;
   paste: (data: string) => void;
   write: (data: string, onParsed?: () => void) => void;
@@ -65,6 +98,7 @@ type TerminalView = {
   output: string;
   cursor?: number;
   requestedSize?: { cols: number; rows: number; pid?: number };
+  commandTracker?: TerminalCommandTracker;
 };
 
 const DEV_SERVER_URL_RE = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):\d+(?:[/?#][^\s'"<>]*)?/gi;
@@ -158,12 +192,109 @@ const terminalTheme = (): Record<string, string> => {
   };
 };
 
+const MAX_TERMINAL_SEARCH_MATCHES = 2000;
+const TERMINAL_URL_PATTERN = /https?:\/\/[^\s<>"')\]}]+/g;
+const TERMINAL_FILE_LINK_PATTERN = /(?:[A-Za-z]:[\\/]|[/.]|\b[\w.-]+[\\/])[\w./\\-]+\.[A-Za-z0-9_-]+(?::(\d+)(?::(\d+))?)?/g;
+
+function findTerminalBufferMatches(term: XtermLike | null, query: string): TerminalBufferMatch[] {
+  const needle = query.trim().toLowerCase();
+  const active = term?.buffer?.active;
+  if (!needle || !active || typeof active.length !== "number" || typeof active.getLine !== "function") {
+    return [];
+  }
+  const matches: TerminalBufferMatch[] = [];
+  for (let line = 0; line < active.length; line++) {
+    const text = active.getLine(line)?.translateToString(true);
+    if (!text) continue;
+    const lower = text.toLowerCase();
+    let from = 0;
+    while (from <= lower.length - needle.length) {
+      const col = lower.indexOf(needle, from);
+      if (col < 0) break;
+      matches.push({ line, col, length: needle.length });
+      if (matches.length >= MAX_TERMINAL_SEARCH_MATCHES) return matches;
+      from = col + needle.length;
+    }
+  }
+  return matches;
+}
+
+function resolveTerminalTargetPath(rawPath: string, workingDirectory: string): string {
+  const cleaned = rawPath.trim();
+  const isAbsolute = cleaned.startsWith("/") || /^[A-Za-z]:[\\/]/.test(cleaned);
+  if (isAbsolute || !workingDirectory) return cleaned;
+  const base = workingDirectory.replace(/[\\/]+$/, "");
+  const rel = cleaned.replace(/^\.\//, "").replace(/^\.\\/, "");
+  return `${base}/${rel}`;
+}
+
+function extractTerminalLineLinks(
+  lineText: string,
+  bufferLineNumber: number,
+  workingDirectory: string,
+): TerminalLinkDescriptor[] {
+  if (!lineText) return [];
+  const links: TerminalLinkDescriptor[] = [];
+  const covered: Array<[number, number]> = [];
+
+  TERMINAL_URL_PATTERN.lastIndex = 0;
+  let urlMatch: RegExpExecArray | null;
+  while ((urlMatch = TERMINAL_URL_PATTERN.exec(lineText)) !== null) {
+    const raw = urlMatch[0].replace(/[.,;:!?]+$/, "");
+    if (!raw) continue;
+    const startIdx = urlMatch.index;
+    const endIdx = startIdx + raw.length;
+    covered.push([startIdx, endIdx]);
+    links.push({
+      range: {
+        start: { x: startIdx + 1, y: bufferLineNumber },
+        end: { x: endIdx, y: bufferLineNumber },
+      },
+      text: raw,
+      activate: () => { void openExternal(raw); },
+    });
+  }
+
+  TERMINAL_FILE_LINK_PATTERN.lastIndex = 0;
+  let fileMatch: RegExpExecArray | null;
+  while ((fileMatch = TERMINAL_FILE_LINK_PATTERN.exec(lineText)) !== null) {
+    const full = fileMatch[0];
+    const startIdx = fileMatch.index;
+    const endIdx = startIdx + full.length;
+    if (covered.some(([cStart, cEnd]) => startIdx < cEnd && endIdx > cStart)) continue;
+    const suffixMatch = /:(\d+)(?::(\d+))?$/.exec(full);
+    const rawPath = suffixMatch ? full.slice(0, full.length - suffixMatch[0].length) : full;
+    const line = suffixMatch ? Number(suffixMatch[1]) : undefined;
+    const column = suffixMatch?.[2] ? Number(suffixMatch[2]) : undefined;
+    links.push({
+      range: {
+        start: { x: startIdx + 1, y: bufferLineNumber },
+        end: { x: endIdx, y: bufferLineNumber },
+      },
+      text: full,
+      activate: () => {
+        const targetPath = resolveTerminalTargetPath(rawPath, workingDirectory);
+        const label = targetPath.split(/[/\\]/).filter(Boolean).pop() ?? targetPath;
+        useAppStore.getState().openEditorFile(targetPath, label, {
+          ...(line ? { line } : {}),
+          ...(column ? { column } : {}),
+          exact: true,
+        });
+      },
+    });
+  }
+  return links;
+}
+
 
 export interface TerminalPanelHandle {
-  create: () => Promise<void>;
+  create: (shellProfile?: TerminalShellProfileName) => Promise<void>;
   close: (id: string) => Promise<boolean>;
   refresh: () => Promise<void>;
   clear: () => Promise<void>;
+  split: () => Promise<void>;
+  closeSplit: () => void;
+  hasSplit: () => boolean;
 }
 
 export interface TerminalPanelProps {
@@ -173,6 +304,7 @@ export interface TerminalPanelProps {
   tabHosts?: Record<string, HTMLElement>;
   tabInteractions?: (id: string) => HTMLAttributes<HTMLDivElement>;
   onTabsChanged?: (tabs: TerminalTabSummary[]) => void;
+  onSplitChanged?: (isSplit: boolean) => void;
   onTabClosed?: (id: string, wasActive: boolean) => void;
   onLastTabClosed?: () => void;
   onActivateTab?: () => void;
@@ -181,7 +313,7 @@ export interface TerminalPanelProps {
 }
 
 export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>(function TerminalPanel({
-  visible = true, hostLocation, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onTabClosed, onLastTabClosed,
+  visible = true, hostLocation, externalTabs = false, tabHosts, tabInteractions, onTabsChanged, onSplitChanged, onTabClosed, onLastTabClosed,
   onActivateTab, tabIdPrefix = "terminal-tab", panelId = "terminal-panel",
 }, ref) {
   const { locale, t: tr } = useI18n();
@@ -198,8 +330,24 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
   const clearActiveTerminalRef = useRef<() => Promise<void>>(async () => {});
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const openTerminalSearchRef = useRef<() => void>(() => {});
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [splitSessionId, setSplitSessionId] = useState<string | null>(null);
+  const splitSessionRef = useRef<string | null>(null);
+  splitSessionRef.current = splitSessionId;
+  const splitActiveTerminalRef = useRef<() => Promise<void>>(async () => {});
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMatches, setSearchMatches] = useState<TerminalBufferMatch[]>([]);
+  const [searchIndex, setSearchIndex] = useState(0);
   const terminalViewsRef = useRef(new Map<string, TerminalView>());
-  const terminalModulesRef = useRef<{ Terminal: typeof import("@xterm/xterm").Terminal; FitAddon: typeof import("@xterm/addon-fit").FitAddon } | null>(null);
+  const terminalModulesRef = useRef<{
+    Terminal: typeof import("@xterm/xterm").Terminal;
+    FitAddon: typeof import("@xterm/addon-fit").FitAddon;
+    Unicode11Addon?: typeof import("@xterm/addon-unicode11").Unicode11Addon;
+    WebglAddon?: typeof import("@xterm/addon-webgl").WebglAddon;
+  } | null>(null);
   const outputBufferRef = useRef<Record<string, string>>({});
   const outputCursorRef = useRef<Record<string, number>>({});
   const refreshEpochRef = useRef(0);
@@ -219,6 +367,29 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   // xterm views. Subscribing to the full conversation objects makes every
   // streamed message re-render this panel, even while it is hidden.
   const conversationIdsKey = useAppStore((s) => s.conversations.map((conversation) => conversation.id).join("\0"));
+  const activeTerminalIdRef = useRef<string | null>(activeTerminalSessionId);
+  activeTerminalIdRef.current = activeTerminalSessionId;
+  const conversationIdSnapshotRef = useRef<string | null>(conversationId);
+  conversationIdSnapshotRef.current = conversationId;
+  useEffect(() => registerTerminalSnapshotReader(() => {
+    const activeId = activeTerminalIdRef.current;
+    const ownerId = conversationIdSnapshotRef.current || "";
+    const view = (activeId ? terminalViewsRef.current.get(activeId) : undefined)
+      ?? terminalViewsRef.current.get(`fallback:${ownerId}`);
+    if (!view) return "";
+    const buffer = view.term.buffer?.active;
+    if (buffer && typeof buffer.length === "number" && typeof buffer.getLine === "function" && buffer.length > 0) {
+      const start = Math.max(0, buffer.length - 120);
+      const lines: string[] = [];
+      for (let i = start; i < buffer.length; i += 1) {
+        lines.push(buffer.getLine(i)?.translateToString(true) ?? "");
+      }
+      while (lines.length > 0 && !lines[lines.length - 1].trim()) lines.pop();
+      const text = lines.join("\n").trim();
+      if (text) return text;
+    }
+    return (view.output || "").trim();
+  }), []);
   const [booting, setBooting] = useState(true);
   const [loadedConversationId, setLoadedConversationId] = useState<string | null>(null);
   const [autoCreating, setAutoCreating] = useState(false);
@@ -236,10 +407,18 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   const autoCreateAttemptedRef = useRef(false);
   const pendingLoginCommandRef = useRef<string | null>(null);
   const pendingLoginTimerRef = useRef<number | null>(null);
+  const pendingTaskCommandRef = useRef<string | null>(null);
+  const pendingTaskTimerRef = useRef<number | null>(null);
 
   const activeSession = terminalSessions.find((session) => (
     session.id === activeTerminalSessionId && session.conversationId === conversationId
   )) ?? null;
+  const visibleSplit = resolveVisibleSplitPanes(
+    activeTerminalSessionId,
+    splitSessionId,
+    terminalSessions.map((session) => session.id),
+  );
+  const hasSplit = Boolean(visibleSplit.secondaryId);
   const isCurrentConversation = (owner: string) => mountedRef.current
     && useAppStore.getState().conversationId === owner;
 
@@ -267,10 +446,20 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   useEffect(() => {
     mountedRef.current = true;
     let disposed = false;
-    Promise.all([import("@xterm/xterm"), import("@xterm/addon-fit")])
-      .then(async ([{ Terminal }, { FitAddon }]) => {
+    Promise.all([
+      import("@xterm/xterm"),
+      import("@xterm/addon-fit"),
+      import("@xterm/addon-unicode11").catch(() => null),
+      import("@xterm/addon-webgl").catch(() => null),
+    ])
+      .then(async ([{ Terminal }, { FitAddon }, unicodeMod, webglMod]) => {
         if (disposed || !containerRef.current) return;
-        terminalModulesRef.current = { Terminal, FitAddon };
+        terminalModulesRef.current = {
+          Terminal,
+          FitAddon,
+          Unicode11Addon: unicodeMod?.Unicode11Addon,
+          WebglAddon: webglMod?.WebglAddon,
+        };
         await redrawActiveSession();
         if (disposed || !containerRef.current) return;
         setTerminalReady(true);
@@ -394,6 +583,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     autoCreateAttemptedRef.current = false;
     webLineRef.current = "";
     fallbackIntroOnlyRef.current = false;
+    setSplitSessionId(null);
     delete outputBufferRef.current["web-fallback"];
     disposeTerminalView(`fallback:${conversationId || ""}`);
     // restoreWorkbenchState has already projected the target conversation's
@@ -401,6 +591,16 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     // authoritative list for this owner arrives and reconciles the cache.
     void refreshSessionsRef.current();
   }, [conversationId, workingDirectory]);
+
+  useEffect(() => {
+    onSplitChanged?.(hasSplit);
+  }, [hasSplit, onSplitChanged]);
+
+  useEffect(() => {
+    if (!creatingRef.current && !autoCreating && splitSessionId && !visibleSplit.secondaryId) {
+      setSplitSessionId(null);
+    }
+  }, [autoCreating, splitSessionId, visibleSplit.secondaryId]);
 
   useEffect(() => {
     if (!activeTerminalSessionId && terminalSessions.length > 0) {
@@ -414,7 +614,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       safeFit();
       if (visibleRef.current) termRef.current?.focus?.();
     });
-  }, [activeTerminalSessionId, activeSession?.terminalMode, workingDirectory, conversationId]);
+  }, [activeTerminalSessionId, splitSessionId, activeSession?.terminalMode, workingDirectory, conversationId]);
 
   useEffect(() => {
     if (activeSession && statusNotice?.kind === "key" && statusNotice.key === "terminal.status.startingBackendShell") {
@@ -481,7 +681,59 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     };
   }, []);
 
+  useEffect(() => {
+    const queueTask = () => {
+      const cmd = consumeTerminalTaskCommand();
+      if (cmd) pendingTaskCommandRef.current = cmd;
+      setTaskTrigger(value => value + 1);
+    };
+    const initialTask = consumeTerminalTaskCommand();
+    if (initialTask) pendingTaskCommandRef.current = initialTask;
+    window.addEventListener(RUN_TERMINAL_TASK_EVENT, queueTask);
+    return () => {
+      window.removeEventListener(RUN_TERMINAL_TASK_EVENT, queueTask);
+      if (pendingTaskTimerRef.current !== null) {
+        window.clearTimeout(pendingTaskTimerRef.current);
+        pendingTaskTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const [loginTrigger, setLoginTrigger] = useState(0);
+  const [taskTrigger, setTaskTrigger] = useState(0);
+
+  useEffect(() => {
+    const cmd = pendingTaskCommandRef.current;
+    if (!cmd) return;
+    const state = useAppStore.getState();
+    const owner = state.conversationId || "";
+    if (!owner || !state.workingDirectory) return;
+    if (!visible || !terminalReady || booting || loadedConversationId !== conversationId) return;
+    const runningSession = (state.activeTerminalSessionId
+      ? state.terminalSessions.find(s => s.id === state.activeTerminalSessionId && s.status === "running" && s.conversationId === owner)
+      : undefined)
+      ?? state.terminalSessions.find(s => s.status === "running" && s.conversationId === owner);
+    if (!runningSession) {
+      if (!creatingRef.current && termRef.current) {
+        autoCreateAttemptedRef.current = true;
+        void createSession();
+      }
+      return;
+    }
+    pendingTaskCommandRef.current = null;
+    if (state.activeTerminalSessionId !== runningSession.id) {
+      state.setActiveTerminalSession(runningSession.id);
+    }
+    if (pendingTaskTimerRef.current !== null) {
+      window.clearTimeout(pendingTaskTimerRef.current);
+    }
+    pendingTaskTimerRef.current = window.setTimeout(() => {
+      pendingTaskTimerRef.current = null;
+      if (!isCurrentConversation(owner)) return;
+      writeToSession(runningSession.id, `${cmd}\r`);
+      termRef.current?.focus?.();
+    }, 120);
+  }, [visible, terminalReady, booting, autoCreating, loadedConversationId, conversationId, terminalSessions, activeTerminalSessionId, taskTrigger]);
 
   useEffect(() => {
     const cmd = pendingLoginCommandRef.current;
@@ -614,7 +866,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   };
   refreshSessionsRef.current = refreshSessions;
 
-  const createSession = async () => {
+  const createSession = async (shellProfile?: TerminalShellProfileName) => {
     if (creatingRef.current) return;
     const ownerConversationId = useAppStore.getState().conversationId || "";
     if (!ownerConversationId) {
@@ -669,7 +921,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
           {
             type: "terminal.create",
             cwd,
-            shell: "system",
+            shell: shellProfile || "system",
             conversation_id: ownerConversationId,
             workspace_root: useAppStore.getState().workingDirectory || undefined,
           },
@@ -995,17 +1247,18 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     }
   };
 
-  const redrawActiveSession = async () => {
-    const modules = terminalModulesRef.current;
-    if (!modules || !containerRef.current) return;
-    const requested = useAppStore.getState();
-    const fonts = requested.appearanceThemes[requested.resolvedTheme]?.fonts;
-    await prepareThemeFonts(fonts);
-    if (!containerRef.current) return;
-    const state = useAppStore.getState();
-    if (fonts !== state.appearanceThemes[state.resolvedTheme]?.fonts) return;
-    const owner = state.conversationId || "";
-    const sessionId = activeRef.current;
+  const ensureSessionView = (
+    owner: string,
+    sessionId: string | null,
+    modules: {
+      Terminal: typeof import("@xterm/xterm").Terminal;
+      FitAddon: typeof import("@xterm/addon-fit").FitAddon;
+      Unicode11Addon?: typeof import("@xterm/addon-unicode11").Unicode11Addon;
+      WebglAddon?: typeof import("@xterm/addon-webgl").WebglAddon;
+    },
+    state: ReturnType<typeof useAppStore.getState>,
+    isPrimary: boolean,
+  ): TerminalView => {
     const key = sessionId || `fallback:${owner}`;
     const session = state.terminalSessions.find((item) => item.id === sessionId);
     let view = terminalViewsRef.current.get(key);
@@ -1013,9 +1266,18 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       const host = document.createElement("div");
       host.className = "mc-terminal-session-surface";
       host.dataset.terminalSession = key;
-      host.style.height = "100%";
-      host.style.width = "100%";
-      containerRef.current.appendChild(host);
+      containerRef.current!.appendChild(host);
+      if (sessionId) {
+        host.addEventListener("mousedown", () => {
+          const curState = useAppStore.getState();
+          const next = focusSplitPane(sessionId, curState.activeTerminalSessionId, splitSessionRef.current);
+          if (next.nextActiveId !== curState.activeTerminalSessionId) {
+            splitSessionRef.current = next.nextSplitId;
+            setSplitSessionId(next.nextSplitId);
+            curState.setActiveTerminalSession(next.nextActiveId);
+          }
+        });
+      }
       const term = new modules.Terminal({
         fontSize: terminalFontSize(), fontFamily: terminalFontFamily(), lineHeight: 1.2, cursorStyle: "bar",
         letterSpacing: 0, cursorBlink: true, convertEol: !sessionId || session?.terminalMode === "pipe",
@@ -1023,17 +1285,58 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       }) as unknown as XtermWithOptions;
       const fit = new modules.FitAddon() as FitAddonLike;
       term.loadAddon(fit);
+      if (modules.Unicode11Addon) {
+        try {
+          const unicode11 = new modules.Unicode11Addon();
+          term.loadAddon(unicode11);
+          if (term.unicode) term.unicode.activeVersion = "11";
+        } catch {
+          // Safe fallback to default unicode width tables.
+        }
+      }
       term.open(host);
+      if (modules.WebglAddon && typeof WebGL2RenderingContext !== "undefined") {
+        try {
+          const webgl = new modules.WebglAddon();
+          webgl.onContextLoss?.(() => {
+            try {
+              webgl.dispose();
+            } catch {
+              // Ignore teardown races on context loss.
+            }
+          });
+          term.loadAddon(webgl);
+        } catch {
+          // Safe fallback to default DOM/canvas renderer.
+        }
+      }
       const writeInput = (input: string) => {
         if (!isCurrentConversation(owner)) return;
         if (sessionId) writeToSession(sessionId, input);
         else if (outputBufferRef.current["web-fallback"] !== undefined) writeWebFallbackInput(input);
       };
+      const commandTracker = new TerminalCommandTracker();
+      term.parser?.registerOscHandler?.(633, (data: string) => {
+        const line = (term.buffer?.active?.baseY ?? 0) + (term.buffer?.active?.cursorY ?? 0);
+        return commandTracker.handleOsc633(data, line);
+      });
       const desktopPlatform = isDesktop() ? desktop()!.platformInfo.platform : null;
       const isMacOS = desktopPlatform !== null ? desktopPlatform === "darwin" : navigator.platform.startsWith("Mac");
       const pasteOnCtrlV = desktopPlatform !== null ? desktopPlatform === "win32" : navigator.platform.startsWith("Win");
       term.attachCustomKeyEventHandler?.((event: KeyboardEvent) => {
         if (event.type !== "keydown") return true;
+        const jumpPressed = (isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+          && event.shiftKey && !event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown");
+        if (jumpPressed) {
+          const base = term.buffer?.active?.baseY ?? 0;
+          const curLine = base + (term.buffer?.active?.cursorY ?? 0);
+          const targetLine = commandTracker.jumpTargetLine(curLine, event.key === "ArrowUp" ? "prev" : "next");
+          if (targetLine !== null) {
+            event.preventDefault(); event.stopPropagation();
+            term.scrollToLine?.(targetLine);
+            return false;
+          }
+        }
         if (isTerminalClearShortcut(event, isMacOS)) {
           if (visibleRef.current && panelRef.current?.contains(document.activeElement)) {
             event.preventDefault(); event.stopPropagation();
@@ -1045,6 +1348,20 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         const commandKey = event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey;
         if (commandKey && event.key === "t") {
           event.preventDefault(); event.stopPropagation(); void createSession(); return false;
+        }
+        const splitPressed = (isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+          && !event.altKey && !event.shiftKey && event.key === "\\";
+        if (splitPressed) {
+          event.preventDefault(); event.stopPropagation();
+          void splitActiveTerminalRef.current();
+          return false;
+        }
+        const findPressed = (isMacOS ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey)
+          && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f";
+        if (findPressed) {
+          event.preventDefault(); event.stopPropagation();
+          openTerminalSearchRef.current();
+          return false;
         }
         if (!isMacOS) {
           const key = event.key.toLowerCase();
@@ -1082,7 +1399,21 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         return true;
       });
       term.onData(writeInput);
-      view = { owner, term, fit, host, hydrated: false, output: "" };
+      term.onSelectionChange?.(() => {
+        if (useAppStore.getState().workbenchPreferences.terminalCopyOnSelect && term.hasSelection?.()) {
+          void copyTerminalSelection(term);
+        }
+      });
+      term.registerLinkProvider?.({
+        provideLinks(bufferLineNumber, callback) {
+          const line = term.buffer?.active?.getLine?.(bufferLineNumber - 1);
+          const lineText = line?.translateToString(true) ?? "";
+          const root = useAppStore.getState().workingDirectory;
+          const links = extractTerminalLineLinks(lineText, bufferLineNumber, root);
+          callback(links.length ? links : undefined);
+        },
+      });
+      view = { owner, term, fit, host, hydrated: false, output: "", commandTracker };
       terminalViewsRef.current.set(key, view);
       if (sessionId) term.onTitleChange((title) => {
         if (terminalViewsRef.current.get(key)?.term === term) {
@@ -1090,11 +1421,11 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         }
       });
     }
-    for (const [viewKey, existing] of terminalViewsRef.current) existing.host.hidden = viewKey !== key;
-    termRef.current = view.term;
-    fitRef.current = view.fit;
+    if (isPrimary) {
+      termRef.current = view.term;
+      fitRef.current = view.fit;
+    }
     view.term.options.convertEol = !sessionId || session?.terminalMode === "pipe";
-    safeFit();
     if (!sessionId) {
       const runnerOutput = outputBufferRef.current["web-fallback"];
       if (runnerOutput) {
@@ -1107,17 +1438,56 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         view.term.writeln(statusMessage || trRef.current(booting || autoCreating ? "terminal.placeholder.starting" : "terminal.placeholder.empty"));
       }
       view.hydrated = true;
-      return;
+      return view;
     }
     if (!view.hydrated) {
       writeViewOutput(view, outputBufferRef.current[sessionId] ?? "", outputCursorRef.current[sessionId]);
       view.hydrated = true;
     }
-    const queued = inputQueueRef.current[sessionId] ?? [];
-    if (queued.length > 0) {
-      inputQueueRef.current[sessionId] = [];
-      for (const chunk of queued) writeToSession(sessionId, chunk);
+    if (isPrimary) {
+      const queued = inputQueueRef.current[sessionId] ?? [];
+      if (queued.length > 0) {
+        inputQueueRef.current[sessionId] = [];
+        for (const chunk of queued) writeToSession(sessionId, chunk);
+      }
     }
+    return view;
+  };
+
+  const redrawActiveSession = async () => {
+    const modules = terminalModulesRef.current;
+    if (!modules || !containerRef.current) return;
+    const requested = useAppStore.getState();
+    const fonts = requested.appearanceThemes[requested.resolvedTheme]?.fonts;
+    await prepareThemeFonts(fonts);
+    if (!containerRef.current) return;
+    const state = useAppStore.getState();
+    if (fonts !== state.appearanceThemes[state.resolvedTheme]?.fonts) return;
+    const owner = state.conversationId || "";
+    const sessionId = activeRef.current;
+    const key = sessionId || `fallback:${owner}`;
+    const ownerSessionIds = state.terminalSessions.filter((item) => item.conversationId === owner).map((item) => item.id);
+    const { secondaryId } = resolveVisibleSplitPanes(sessionId, splitSessionRef.current, ownerSessionIds);
+
+    ensureSessionView(owner, sessionId, modules, state, true);
+    if (secondaryId) {
+      ensureSessionView(owner, secondaryId, modules, state, false);
+    }
+
+    for (const [viewKey, existing] of terminalViewsRef.current) {
+      if (viewKey === key) {
+        existing.host.hidden = false;
+        if (secondaryId) existing.host.dataset.splitPane = "primary";
+        else delete existing.host.dataset.splitPane;
+      } else if (secondaryId && viewKey === secondaryId) {
+        existing.host.hidden = false;
+        existing.host.dataset.splitPane = "secondary";
+      } else {
+        existing.host.hidden = true;
+        delete existing.host.dataset.splitPane;
+      }
+    }
+    safeFit();
   };
 
   useEffect(() => {
@@ -1195,12 +1565,19 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     const sessionId = activeRef.current;
     if (sessionId !== state.activeTerminalSessionId) return;
     const owner = state.conversationId || "";
-    const view = terminalViewsRef.current.get(sessionId || `fallback:${owner}`);
-    if (!view || view.owner !== owner || view.term !== termRef.current || view.fit !== fitRef.current || view.host.hidden) return;
-    const session = state.terminalSessions.find(item => item.id === sessionId && item.conversationId === owner);
-    if (sessionId && (!session || state.terminatingTerminalSessions[sessionId])) return;
-    fitTerminalPreservingSelection(view.term, view.fit);
-    if (session?.status === "running") resizeSession(session, view);
+    const fallbackKey = `fallback:${owner}`;
+    for (const [viewKey, view] of terminalViewsRef.current) {
+      if (view.owner !== owner || view.host.hidden) continue;
+      if (viewKey === fallbackKey) {
+        if (sessionId || view.term !== termRef.current || view.fit !== fitRef.current) continue;
+        fitTerminalPreservingSelection(view.term, view.fit);
+        continue;
+      }
+      const session = state.terminalSessions.find(item => item.id === viewKey && item.conversationId === owner);
+      if (!session || state.terminatingTerminalSessions[viewKey]) continue;
+      fitTerminalPreservingSelection(view.term, view.fit);
+      if (session.status === "running") resizeSession(session, view);
+    }
   };
 
   const resizeSession = (session: TerminalSessionInfo, view: TerminalView) => {
@@ -1325,6 +1702,7 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         view.term.reset();
         view.output = "";
         view.cursor = clearCursor;
+        view.commandTracker?.reset();
         writeViewOutput(view, merged.output, merged.endCursor);
       }
       state.upsertTerminalSnapshot({
@@ -1360,6 +1738,49 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
   };
   clearActiveTerminalRef.current = clearActiveTerminal;
 
+  const focusMatch = (matches: TerminalBufferMatch[], index: number) => {
+    if (!matches.length) {
+      setSearchIndex(0);
+      return;
+    }
+    const normalized = ((index % matches.length) + matches.length) % matches.length;
+    setSearchIndex(normalized);
+    const hit = matches[normalized];
+    termRef.current?.scrollToLine?.(Math.max(0, hit.line - 2));
+    termRef.current?.select?.(hit.col, hit.line, hit.length);
+  };
+
+  const openTerminalSearch = () => {
+    setSearchOpen(true);
+    requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    });
+  };
+  openTerminalSearchRef.current = openTerminalSearch;
+
+  const closeTerminalSearch = () => {
+    setSearchOpen(false);
+    termRef.current?.focus?.();
+  };
+
+  useEffect(() => {
+    setSearchOpen(false);
+  }, [visible, conversationId, activeTerminalSessionId]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const matches = findTerminalBufferMatches(termRef.current, searchQuery);
+    setSearchMatches(matches);
+    if (matches.length > 0) {
+      setSearchIndex(0);
+      termRef.current?.scrollToLine?.(Math.max(0, matches[0].line - 2));
+      termRef.current?.select?.(matches[0].col, matches[0].line, matches[0].length);
+    } else {
+      setSearchIndex(0);
+    }
+  }, [searchOpen, searchQuery, activeTerminalSessionId]);
+
   const closeSession = async (id: string): Promise<boolean> => {
     const state = useAppStore.getState();
     const owner = state.conversationId || "";
@@ -1372,7 +1793,37 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
     return true;
   };
 
-  useImperativeHandle(ref, () => ({ create: createSession, close: closeSession, refresh: () => refreshSessions(), clear: clearActiveTerminal }));
+  const closeSplitPane = () => {
+    splitSessionRef.current = null;
+    setSplitSessionId(null);
+  };
+
+  const splitActiveTerminal = async () => {
+    const state = useAppStore.getState();
+    const curActive = state.activeTerminalSessionId;
+    if (curActive) {
+      splitSessionRef.current = curActive;
+      setSplitSessionId(curActive);
+    }
+    await createSession();
+  };
+  splitActiveTerminalRef.current = splitActiveTerminal;
+
+  useImperativeHandle(ref, () => ({
+    create: createSession,
+    close: closeSession,
+    refresh: () => refreshSessions(),
+    clear: clearActiveTerminal,
+    split: splitActiveTerminal,
+    closeSplit: closeSplitPane,
+    hasSplit: () => Boolean(resolveVisibleSplitPanes(
+      useAppStore.getState().activeTerminalSessionId,
+      splitSessionRef.current,
+      useAppStore.getState().terminalSessions
+        .filter((item) => item.conversationId === useAppStore.getState().conversationId)
+        .map((item) => item.id),
+    ).secondaryId),
+  }));
 
   useEffect(() => {
     onTabsChanged?.(terminalSessions.map((session, index) => ({
@@ -1419,6 +1870,18 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
       : <div ref={tabListRef} className="mc-terminal-tabs" role="tablist" aria-label={tr("终端会话")} onKeyDown={navigateTabs}>
         {terminalSessions.map(renderTab)}
         <button type="button" className="mc-icon-button" title={tr("新建终端")} aria-label={tr("新建终端")} onClick={() => void createSession()}><Plus size={16} /></button>
+        <TerminalShellProfilePicker
+          platform={isDesktop() ? desktop()?.platformInfo.platform : undefined}
+          onSelectProfile={(shell) => { void createSession(shell); }}
+        />
+        <button
+          type="button"
+          className="mc-icon-button"
+          title={hasSplit ? tr("关闭分屏") : tr("分屏终端")}
+          aria-label={hasSplit ? tr("关闭分屏") : tr("分屏终端")}
+          aria-pressed={hasSplit}
+          onClick={() => { if (hasSplit) closeSplitPane(); else void splitActiveTerminal(); }}
+        ><Columns2 size={15} /></button>
       </div>}
     {(statusMessage || removalMessage || activeSession?.status === "exited") && <div className="mc-terminal-status" role="status">
       {removalMessage && <span>{removalMessage}</span>}{removalMessage && statusMessage ? " " : null}{statusMessage}
@@ -1438,6 +1901,86 @@ export const TerminalPanel = forwardRef<TerminalPanelHandle, TerminalPanelProps>
         }}>{tr("重新加载")}</button>}
       {activeSession?.status === "exited" && <button type="button" aria-label={tr("重新启动终端")} onClick={() => void restartSession(activeSession.id)}><RotateCcw size={14} />{tr("重新启动终端")}</button>}
     </div>}
-    <div className="mc-terminal-output"><div ref={containerRef} className="mc-terminal-canvas" /></div>
+    <div className="mc-terminal-output">
+      {searchOpen && (
+        <div className="mc-terminal-search" role="search" aria-label={tr("搜索终端输出")}>
+          <input
+            ref={searchInputRef}
+            type="search"
+            aria-label={tr("搜索终端输出")}
+            placeholder={tr("搜索终端输出…")}
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeTerminalSearch();
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                event.stopPropagation();
+                focusMatch(searchMatches, searchIndex + (event.shiftKey ? -1 : 1));
+              }
+            }}
+          />
+          <span className="mc-terminal-search-count">
+            {searchMatches.length ? `${searchIndex + 1}/${searchMatches.length}` : "0/0"}
+          </span>
+          <button
+            type="button"
+            className="mc-icon-button mc-icon-button-compact"
+            aria-label={tr("上一个匹配")}
+            title={tr("上一个匹配")}
+            disabled={searchMatches.length === 0}
+            onClick={() => focusMatch(searchMatches, searchIndex - 1)}
+          >
+            <ChevronUp size={14} />
+          </button>
+          <button
+            type="button"
+            className="mc-icon-button mc-icon-button-compact"
+            aria-label={tr("下一个匹配")}
+            title={tr("下一个匹配")}
+            disabled={searchMatches.length === 0}
+            onClick={() => focusMatch(searchMatches, searchIndex + 1)}
+          >
+            <ChevronDown size={14} />
+          </button>
+          <button
+            type="button"
+            className="mc-icon-button mc-icon-button-compact"
+            aria-label={tr("关闭搜索")}
+            title={tr("关闭搜索")}
+            onClick={closeTerminalSearch}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      )}
+      <div
+        ref={containerRef}
+        className={`mc-terminal-canvas${dragOver ? " is-drag-over" : ""}${hasSplit ? " is-split" : ""}`}
+        onDragOver={(event) => {
+          if (!hasDroppedFilePayload(event.dataTransfer)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "copy";
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(event) => {
+          setDragOver(false);
+          const dropped = extractDroppedFilePaths(event.dataTransfer);
+          if (!dropped.length) return;
+          const formatted = formatDroppedPathsForShell(dropped, workingDirectory);
+          if (!formatted) return;
+          event.preventDefault();
+          event.stopPropagation();
+          if (activeSession?.status === "running") {
+            writeToSession(activeSession.id, `${formatted} `);
+            termRef.current?.focus?.();
+          }
+        }}
+      />
+    </div>
   </div>;
 });

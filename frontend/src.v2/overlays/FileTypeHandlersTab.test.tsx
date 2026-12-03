@@ -1,0 +1,561 @@
+/* @vitest-environment jsdom */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { LanguageProvider } from "../i18n";
+import { useAppStore } from "../stores";
+import { FileTypeHandlersTab } from "./FileTypeHandlersTab";
+import { SettingsCenter } from "./SettingsCenter";
+import {
+  BUILT_IN_VIEWER_SELECTION,
+  enqueueSerializedPreferenceWrite,
+  matchDeepLinkPattern,
+  matchingFileViewers,
+  MCP_DEEP_LINK_SERVER_PREFIX,
+  pluginViewerIdentity,
+  preferredViewerStorageKey,
+  resolvePreferredFileViewer,
+  resolvePreferredUrlViewer,
+  type PluginFileViewer,
+  type PluginUrlViewerServer,
+  type PluginViewerCatalog,
+} from "../lib/plugin-viewer-preferences";
+import {
+  clearPluginViewerCatalogCache,
+  savePreferredFileViewer,
+} from "../lib/plugin-viewer-store";
+import { openPreferredFile, openPreferredWebLink } from "../lib/open-preferred-target";
+import { useMcpAppSurfaces } from "../chat/mcp-apps/app-surfaces";
+import { useSettingsHostStore } from "../hooks/useSettingsHost";
+
+const ALPHA_VIEWER: PluginFileViewer = {
+  hostId: "local",
+  server: "sheet-alpha",
+  serverTitle: "Sheet Alpha",
+  tool: { name: "open_sheet", title: "Sheet Alpha" },
+  resourceUri: "ui://sheet-alpha/viewer.html",
+  pluginId: "plugin.sheet-alpha",
+  title: "Sheet Alpha",
+  extensions: ["csv", "tsv"],
+};
+
+const BETA_VIEWER: PluginFileViewer = {
+  hostId: "local",
+  server: "sheet-beta",
+  serverTitle: "Sheet Beta",
+  tool: { name: "open_table", title: "Sheet Beta" },
+  resourceUri: "ui://sheet-beta/viewer.html",
+  pluginId: "plugin.sheet-beta",
+  title: "Sheet Beta",
+  extensions: ["csv"],
+};
+
+const REMOTE_VIEWER: PluginFileViewer = {
+  hostId: "ssh:box-1",
+  server: "remote-csv",
+  serverTitle: "Remote CSV",
+  tool: { name: "open_remote", title: "Remote CSV" },
+  resourceUri: "ui://remote-csv/viewer.html",
+  pluginId: "plugin.remote-csv",
+  title: "Remote CSV",
+  extensions: ["csv", "parquet"],
+};
+
+const URL_VIEWER_A: PluginUrlViewerServer = {
+  hostId: "local",
+  server: "owned-app",
+  serverKey: '["owned-app"]',
+  serverTitle: "Owned App",
+  tool: { name: "open_link", title: "Owned App" },
+  resourceUri: "ui://owned-app/index.html",
+  pluginId: "plugin.owned-app",
+  title: "Owned App",
+  patterns: ["https://owned.invalid/*"],
+};
+
+const URL_VIEWER_B: PluginUrlViewerServer = {
+  hostId: "local",
+  server: "owned-alt",
+  serverKey: '["owned-alt"]',
+  serverTitle: "Owned Alt",
+  tool: { name: "open_alt", title: "Owned Alt" },
+  resourceUri: "ui://owned-alt/index.html",
+  pluginId: "plugin.owned-alt",
+  title: "Owned Alt",
+  patterns: ["https://owned.invalid/*"],
+};
+
+function createDesktopStub(options?: {
+  hosts?: Array<{ id: string; displayName: string; kind: "local" | "ssh" | "wsl" }>;
+  catalogs?: Record<string, PluginViewerCatalog | (() => Promise<PluginViewerCatalog>)>;
+  initialPreferredViewers?: Record<string, string>;
+  initialPreferredUrlViewers?: Record<string, string>;
+  failSetOnce?: boolean;
+  openPreferredPath?: ReturnType<typeof vi.fn>;
+  openExternal?: ReturnType<typeof vi.fn>;
+  openViewerHandler?: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>;
+}) {
+  let prefs: Record<string, unknown> = {
+    fileOpenTarget: "minicode",
+    fileOpenTargetPerPath: {},
+    urlOpenTarget: "external-browser",
+    localUrlOpenTarget: "in-app-browser",
+    externalBrowserLinkShortcut: "primary",
+    preferredViewers: { ...(options?.initialPreferredViewers ?? {}) },
+    preferredUrlViewers: { ...(options?.initialPreferredUrlViewers ?? {}) },
+  };
+  let failSet = Boolean(options?.failSetOnce);
+  const listeners = new Set<(next: Record<string, unknown>) => void>();
+  const openPreferredPath =
+    options?.openPreferredPath ?? vi.fn(async (p: string) => ({ openInEditor: false, path: p }));
+  const openExternal = options?.openExternal ?? vi.fn(async () => undefined);
+  const settingsRequests: Array<{ hostId: string; action: string; payload: unknown }> = [];
+
+  const stub = {
+    platformInfo: { isDesktop: true, platform: "darwin", arch: "arm64" },
+    windowControls: {
+      listFontFamilies: vi.fn(async () => []),
+      listFonts: vi.fn(async () => []),
+      getAppearance: vi.fn(async () => ({ supportsTranslucency: false, opaque: true, theme: "dark" })),
+      onAppearanceChanged: vi.fn(() => () => {}),
+      onStateChanged: vi.fn(() => () => {}),
+    },
+    preferences: {
+      getTargets: vi.fn(async () => ({ fileOpenTargets: [], terminalShellTargets: [] })),
+      getOpenSourceLicenses: vi.fn(async () => ""),
+      getStartupStatus: vi.fn(async () => false),
+      getDockIconPreviews: vi.fn(async () => null),
+      get: vi.fn(async () => ({
+        ...prefs,
+        preferredViewers: { ...(prefs.preferredViewers as Record<string, string>) },
+        preferredUrlViewers: { ...(prefs.preferredUrlViewers as Record<string, string>) },
+      })),
+      set: vi.fn(async (patch: Record<string, unknown>) => {
+        if (failSet) {
+          failSet = false;
+          throw new Error("disk full");
+        }
+        prefs = { ...prefs, ...patch };
+        const snapshot = {
+          ...prefs,
+          preferredViewers: { ...(prefs.preferredViewers as Record<string, string>) },
+          preferredUrlViewers: { ...(prefs.preferredUrlViewers as Record<string, string>) },
+        };
+        for (const cb of listeners) cb(snapshot);
+        return snapshot;
+      }),
+      onChanged: vi.fn((cb: (next: Record<string, unknown>) => void) => {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      }),
+    },
+    settings: {
+      listHosts: vi.fn(async () =>
+        options?.hosts ?? [{ id: "local", displayName: "Local", kind: "local" as const }],
+      ),
+      request: vi.fn(async (hostId: string, action: string, payload?: unknown) => {
+        settingsRequests.push({ hostId, action, payload });
+        if (action === "read-viewer-catalog") {
+          const entry = options?.catalogs?.[hostId];
+          if (typeof entry === "function") return await entry();
+          return entry ?? { hostId, fileViewers: [], urlViewers: [] };
+        }
+        if (action === "open-plugin-viewer") {
+          if (options?.openViewerHandler) {
+            return await options.openViewerHandler((payload ?? {}) as Record<string, unknown>);
+          }
+          const req = (payload ?? {}) as Record<string, unknown>;
+          return {
+            id: `inv-${String(req.server)}-${String(req.tool)}`,
+            server: String(req.server),
+            tool: String(req.tool),
+            resourceUri: String(req.resource_uri),
+            displayMode: "inline",
+            title: String(req.tool),
+            readOnly: false,
+          };
+        }
+        return {};
+      }),
+    },
+    openPreferredPath,
+    openExternal,
+  };
+
+  (window as unknown as { __MINICODE_RUNTIME__?: { desktop?: unknown } }).__MINICODE_RUNTIME__ = {
+    desktop: stub,
+  };
+  return {
+    stub,
+    settingsRequests,
+    openPreferredPath,
+    openExternal,
+    getPrefs: () => prefs,
+  };
+}
+
+beforeEach(() => {
+  clearPluginViewerCatalogCache();
+  window.localStorage.clear();
+  useMcpAppSurfaces.setState({ entries: [] });
+  useSettingsHostStore.setState({
+    selectedHostId: "local",
+    hosts: [{ id: "local", displayName: "Local", kind: "local" }],
+    error: "",
+  });
+  useAppStore.setState({
+    conversationId: "conv-1",
+    workingDirectory: "/workspace",
+    settingsOpen: false,
+    settingsTab: "general",
+    pendingConversationSwitchId: null,
+  });
+});
+
+afterEach(() => {
+  cleanup();
+  delete (window as unknown as { __MINICODE_RUNTIME__?: unknown }).__MINICODE_RUNTIME__;
+  vi.restoreAllMocks();
+});
+
+describe("plugin viewer preferences core logic", () => {
+  it("matches longest compound extension before shorter suffix and validates installed identity", () => {
+    const gzViewer: PluginFileViewer = { ...ALPHA_VIEWER, server: "gz", extensions: ["gz"] };
+    const tarGzViewer: PluginFileViewer = { ...BETA_VIEWER, server: "targz", extensions: ["tar.gz"] };
+    const matched = matchingFileViewers("/tmp/archive.tar.gz", [gzViewer, tarGzViewer]);
+    expect(matched.map((v) => v.server)).toEqual(["targz", "gz"]);
+
+    const prefs = {
+      [preferredViewerStorageKey("local", "tar.gz")]: pluginViewerIdentity(tarGzViewer),
+      [preferredViewerStorageKey("local", "gz")]: BUILT_IN_VIEWER_SELECTION,
+    };
+    expect(resolvePreferredFileViewer("local", "/tmp/archive.tar.gz", matched, prefs)).toBe(
+      pluginViewerIdentity(tarGzViewer),
+    );
+    // If the compound viewer is uninstalled, falls through to the next matching suffix (.gz -> default).
+    expect(resolvePreferredFileViewer("local", "/tmp/archive.tar.gz", [gzViewer], prefs)).toBe(
+      BUILT_IN_VIEWER_SELECTION,
+    );
+  });
+
+  it("serializes concurrent preference writes so parallel updates merge cleanly", async () => {
+    let stored: Record<string, string> = {};
+    const owner = {};
+    const write = (key: string, value: string, delayMs: number) =>
+      enqueueSerializedPreferenceWrite(owner, async () => {
+        const snapshot = { ...stored };
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        stored = { ...snapshot, [key]: value };
+      });
+
+    await Promise.all([write("a", "1", 20), write("b", "2", 5), write("c", "3", 1)]);
+    expect(stored).toEqual({ a: "1", b: "2", c: "3" });
+  });
+
+  it("matches deep-link URL patterns in both url and origin modes", () => {
+    expect(matchDeepLinkPattern("https://owned.invalid/*", "https://owned.invalid", "origin")).toBe(true);
+    expect(matchDeepLinkPattern("https://owned.invalid/*", "https://other.invalid", "origin")).toBe(false);
+    expect(matchDeepLinkPattern("https://owned.invalid/docs/*", "https://owned.invalid/docs/123", "url")).toBe(true);
+    expect(matchDeepLinkPattern("https://owned.invalid/docs/*", "https://owned.invalid/home", "url")).toBe(false);
+
+    const urlPrefs = {
+      [`${MCP_DEEP_LINK_SERVER_PREFIX}https://owned.invalid`]: URL_VIEWER_A.serverKey,
+    };
+    expect(resolvePreferredUrlViewer("https://owned.invalid/item/1", [URL_VIEWER_A], urlPrefs)?.viewer.server).toBe(
+      "owned-app",
+    );
+    // Uninstalled server returns null instead of silently switching to another plugin.
+    expect(resolvePreferredUrlViewer("https://owned.invalid/item/1", [URL_VIEWER_B], urlPrefs)).toBeNull();
+  });
+});
+
+describe("FileTypeHandlersTab UI & persistence", () => {
+  it("supports choosing between two overlapping plugins and Built-in, persisting across remount", async () => {
+    const { getPrefs } = createDesktopStub({
+      catalogs: {
+        local: { hostId: "local", fileViewers: [ALPHA_VIEWER, BETA_VIEWER], urlViewers: [] },
+      },
+    });
+
+    const view = render(
+      <LanguageProvider locale="zh-CN">
+        <FileTypeHandlersTab active />
+      </LanguageProvider>,
+    );
+
+    const csvTrigger = await screen.findByRole("button", { name: /^选择 \.csv 文件的查看器/ });
+    expect(csvTrigger.textContent).toContain("未设置");
+
+    // Pick Sheet Alpha
+    fireEvent.click(csvTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Sheet Alpha" }));
+    await waitFor(() => expect(csvTrigger.textContent).toContain("Sheet Alpha"));
+    expect((getPrefs().preferredViewers as Record<string, string>)[preferredViewerStorageKey("local", "csv")]).toBe(
+      pluginViewerIdentity(ALPHA_VIEWER),
+    );
+
+    // Switch to Built-in
+    fireEvent.click(csvTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "内置" }));
+    await waitFor(() => expect(csvTrigger.textContent).toContain("内置"));
+
+    // Remount and verify Built-in persisted
+    view.unmount();
+    render(
+      <LanguageProvider locale="zh-CN">
+        <FileTypeHandlersTab active />
+      </LanguageProvider>,
+    );
+    const reloadedTrigger = await screen.findByRole("button", { name: /^选择 \.csv 文件的查看器/ });
+    expect(reloadedTrigger.textContent).toContain("内置");
+  });
+
+  it("isolates preferences per host when switching hosts", async () => {
+    createDesktopStub({
+      hosts: [
+        { id: "local", displayName: "Local", kind: "local" },
+        { id: "ssh:box-1", displayName: "Box 1", kind: "ssh" },
+      ],
+      catalogs: {
+        local: { hostId: "local", fileViewers: [ALPHA_VIEWER], urlViewers: [] },
+        "ssh:box-1": { hostId: "ssh:box-1", fileViewers: [REMOTE_VIEWER], urlViewers: [] },
+      },
+      initialPreferredViewers: {
+        [preferredViewerStorageKey("local", "csv")]: pluginViewerIdentity(ALPHA_VIEWER),
+        [preferredViewerStorageKey("ssh:box-1", "csv")]: pluginViewerIdentity(REMOTE_VIEWER),
+      },
+    });
+
+    render(
+      <LanguageProvider locale="zh-CN">
+        <FileTypeHandlersTab active />
+      </LanguageProvider>,
+    );
+
+    const localCsv = await screen.findByRole("button", { name: /^选择 \.csv 文件的查看器/ });
+    await waitFor(() => expect(localCsv.textContent).toContain("Sheet Alpha"));
+
+    const hostSelect = screen.getByRole("button", { name: /^选择查看器主机/ });
+    fireEvent.click(hostSelect);
+    fireEvent.click(await screen.findByRole("option", { name: "Box 1" }));
+
+    await waitFor(() => {
+      const remoteCsv = screen.getByRole("button", { name: /^选择 \.csv 文件的查看器/ });
+      expect(remoteCsv.textContent).toContain("Remote CSV");
+    });
+    expect(screen.getByText(".parquet")).toBeTruthy();
+  });
+
+  it("shows Not set / Unavailable when saved plugin is uninstalled, and handles catalog error + retry", async () => {
+    let attempts = 0;
+    createDesktopStub({
+      catalogs: {
+        local: async () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error("catalog offline");
+          return { hostId: "local", fileViewers: [BETA_VIEWER], urlViewers: [URL_VIEWER_B] };
+        },
+      },
+      initialPreferredViewers: {
+        [preferredViewerStorageKey("local", "csv")]: pluginViewerIdentity(ALPHA_VIEWER),
+      },
+      initialPreferredUrlViewers: {
+        [`${MCP_DEEP_LINK_SERVER_PREFIX}https://owned.invalid`]: URL_VIEWER_A.serverKey,
+      },
+    });
+
+    render(
+      <LanguageProvider locale="zh-CN">
+        <FileTypeHandlersTab active />
+      </LanguageProvider>,
+    );
+
+    // Catalog error banner appears with Retry
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("无法加载文件处理程序");
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+
+    await waitFor(() => expect(screen.queryByText("无法加载文件处理程序")).toBeNull());
+    // Saved Alpha plugin is not in reloaded catalog -> shows "未设置"
+    expect(screen.getByRole("button", { name: /^选择 \.csv 文件的查看器/ }).textContent).toContain("未设置");
+    // Saved Owned App server is not in reloaded catalog -> shows "不可用"
+    expect(
+      screen.getByRole("button", { name: /^选择 https:\/\/owned\.invalid 的 URL 查看器/ }).textContent,
+    ).toContain("不可用");
+  });
+
+  it("retains attempted selection on save failure and recovers on Retry", async () => {
+    const { getPrefs } = createDesktopStub({
+      catalogs: {
+        local: { hostId: "local", fileViewers: [ALPHA_VIEWER], urlViewers: [] },
+      },
+      failSetOnce: true,
+    });
+
+    render(
+      <LanguageProvider locale="zh-CN">
+        <FileTypeHandlersTab active />
+      </LanguageProvider>,
+    );
+
+    const csvTrigger = await screen.findByRole("button", { name: /^选择 \.csv 文件的查看器/ });
+    fireEvent.click(csvTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Sheet Alpha" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("无法保存你的文件处理程序偏好设置");
+    // Attempted selection stays visible while in error state
+    expect(csvTrigger.textContent).toContain("Sheet Alpha");
+
+    fireEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(screen.queryByText("无法保存你的文件处理程序偏好设置")).toBeNull());
+    expect((getPrefs().preferredViewers as Record<string, string>)[preferredViewerStorageKey("local", "csv")]).toBe(
+      pluginViewerIdentity(ALPHA_VIEWER),
+    );
+  });
+
+  it("supports switching and removing saved URL origin viewers", async () => {
+    const { getPrefs } = createDesktopStub({
+      catalogs: {
+        local: { hostId: "local", fileViewers: [], urlViewers: [URL_VIEWER_A, URL_VIEWER_B] },
+      },
+      initialPreferredUrlViewers: {
+        [`${MCP_DEEP_LINK_SERVER_PREFIX}https://owned.invalid`]: URL_VIEWER_A.serverKey,
+      },
+    });
+
+    render(
+      <LanguageProvider locale="zh-CN">
+        <FileTypeHandlersTab active />
+      </LanguageProvider>,
+    );
+
+    const urlTrigger = await screen.findByRole("button", {
+      name: /^选择 https:\/\/owned\.invalid 的 URL 查看器/,
+    });
+    await waitFor(() => expect(urlTrigger.textContent).toContain("Owned App"));
+
+    fireEvent.click(urlTrigger);
+    fireEvent.click(await screen.findByRole("option", { name: "Owned Alt" }));
+    await waitFor(() => expect(urlTrigger.textContent).toContain("Owned Alt"));
+    expect(
+      (getPrefs().preferredUrlViewers as Record<string, string>)[
+        `${MCP_DEEP_LINK_SERVER_PREFIX}https://owned.invalid`
+      ],
+    ).toBe(URL_VIEWER_B.serverKey);
+
+    fireEvent.click(screen.getByRole("button", { name: "移除 https://owned.invalid 的 URL 查看器" }));
+    await waitFor(() => expect(screen.queryByText("https://owned.invalid")).toBeNull());
+    expect(getPrefs().preferredUrlViewers).toEqual({});
+  });
+});
+
+describe("Open-chain consumption for plugin file and URL viewers", () => {
+  it("opens saved plugin file viewer without affecting Built-in, explicit editor target, or line jump", async () => {
+    const openPreferredPath = vi.fn(async (p: string) => ({ openInEditor: false, path: p }));
+    const { settingsRequests } = createDesktopStub({
+      catalogs: {
+        local: { hostId: "local", fileViewers: [ALPHA_VIEWER], urlViewers: [] },
+      },
+      initialPreferredViewers: {
+        [preferredViewerStorageKey("local", "csv")]: pluginViewerIdentity(ALPHA_VIEWER),
+        [preferredViewerStorageKey("local", "tsv")]: BUILT_IN_VIEWER_SELECTION,
+      },
+      openPreferredPath,
+    });
+
+    // 1. Saved plugin viewer intercepts .csv file open and mounts MCP App panel.
+    await openPreferredFile("/workspace/data.csv", "/workspace");
+    expect(openPreferredPath).not.toHaveBeenCalled();
+    expect(settingsRequests.some((r) => r.action === "open-plugin-viewer")).toBe(true);
+    expect(useMcpAppSurfaces.getState().entries.length).toBe(1);
+    expect(useAppStore.getState().rightStackTab).toBe("mcp-app:inv-sheet-alpha-open_sheet");
+
+    // 2. Built-in preference for .tsv falls through to desktop openPreferredPath.
+    await openPreferredFile("/workspace/data.tsv", "/workspace");
+    expect(openPreferredPath).toHaveBeenCalledWith("/workspace/data.tsv", undefined, {
+      workspaceRoot: "/workspace",
+    });
+
+    // 3. Explicit targetId or line jump bypasses plugin viewer.
+    openPreferredPath.mockClear();
+    await openPreferredFile("/workspace/data.csv", "/workspace", 12);
+    expect(openPreferredPath).toHaveBeenCalledWith("/workspace/data.csv", 12, {
+      workspaceRoot: "/workspace",
+    });
+
+    openPreferredPath.mockClear();
+    await openPreferredFile("/workspace/data.csv", "/workspace", undefined, undefined, {
+      targetId: "vscode",
+    });
+    expect(openPreferredPath).toHaveBeenCalledWith("/workspace/data.csv", undefined, {
+      workspaceRoot: "/workspace",
+      targetId: "vscode",
+    });
+  });
+
+  it("opens saved plugin URL viewer and falls back to browser when uninstalled or explicit external target", async () => {
+    const openExternal = vi.fn(async () => undefined);
+    const { settingsRequests } = createDesktopStub({
+      catalogs: {
+        local: { hostId: "local", fileViewers: [], urlViewers: [URL_VIEWER_A] },
+      },
+      initialPreferredUrlViewers: {
+        [`${MCP_DEEP_LINK_SERVER_PREFIX}https://owned.invalid`]: URL_VIEWER_A.serverKey,
+        [`${MCP_DEEP_LINK_SERVER_PREFIX}https://gone.invalid`]: '["missing-app"]',
+      },
+      openExternal,
+    });
+
+    const handled = await openPreferredWebLink("https://owned.invalid/docs/1", "conv-1");
+    expect(handled).toBe(true);
+    expect(openExternal).not.toHaveBeenCalled();
+    expect(settingsRequests.some((r) => r.action === "open-plugin-viewer")).toBe(true);
+
+    // Explicit external-browser override bypasses plugin URL viewer.
+    await openPreferredWebLink("https://owned.invalid/docs/1", "conv-1", undefined, {
+      openTarget: "external-browser",
+    });
+    expect(openExternal).toHaveBeenCalledWith("https://owned.invalid/docs/1");
+
+    // Uninstalled URL plugin server falls back cleanly to browser opener.
+    openExternal.mockClear();
+    await openPreferredWebLink("https://gone.invalid/page", "conv-1");
+    expect(openExternal).toHaveBeenCalledWith("https://gone.invalid/page");
+  });
+});
+
+describe("SettingsCenter conditional navigation for Viewers", () => {
+  it("shows Viewers tab in Integrations when plugin viewer preferences exist", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
+    createDesktopStub({
+      catalogs: {
+        local: { hostId: "local", fileViewers: [ALPHA_VIEWER], urlViewers: [] },
+      },
+      initialPreferredViewers: {
+        [preferredViewerStorageKey("local", "csv")]: pluginViewerIdentity(ALPHA_VIEWER),
+      },
+    });
+    useAppStore.setState({ settingsOpen: true, settingsTab: "general" });
+
+    render(
+      <LanguageProvider locale="zh-CN">
+        <SettingsCenter />
+      </LanguageProvider>,
+    );
+
+    const navButton = await screen.findByRole("button", { name: "查看器" });
+    expect(navButton.getAttribute("data-settings-panel")).toBe("fileTypeHandlers");
+
+    // Click Viewers nav item and verify the pane renders.
+    await act(async () => {
+      fireEvent.click(navButton);
+    });
+    expect(await screen.findByRole("button", { name: /^选择 \.csv 文件的查看器/ })).toBeTruthy();
+
+    // Verify helper still works in standalone preference write path.
+    await savePreferredFileViewer("local", "tsv", BUILT_IN_VIEWER_SELECTION);
+    vi.unstubAllGlobals();
+  });
+});

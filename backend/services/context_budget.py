@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from typing import Any
+from uuid import uuid4
 
 from backend.agent.context import CompactionNoopError, ContextBuilder
 from backend.agent.context_ledger import ContextLedger
@@ -104,6 +105,18 @@ async def _run_normal_compaction(
     if pre_compact_result is not None and pre_compact_result.prevent_continuation:
         stop_context_compaction(state)
         return
+    compaction_id = f"compact_{uuid4().hex[:8]}"
+    yield AgentEvent(
+        "item.started",
+        {
+            "item": {
+                "id": compaction_id,
+                "type": "context_compaction",
+                "source": "automatic",
+                "status": "in_progress",
+            }
+        },
+    )
     try:
         summary = await ctx.compact(
             focus=None,
@@ -129,7 +142,24 @@ async def _run_normal_compaction(
     # Successful compaction resets the breaker.
     ctx.reset_autocompact_failures()
     logger.info("Compaction done: %s", summary[:80] if summary else "(empty)")
-    yield build_context_compacted_event(summary, before_ledger, context_ledger_snapshot(ctx))
+    yield build_context_compacted_event(
+        summary,
+        before_ledger,
+        context_ledger_snapshot(ctx),
+        compaction_item_id=compaction_id,
+        source="automatic",
+    )
+    yield AgentEvent(
+        "item.completed",
+        {
+            "item": {
+                "id": compaction_id,
+                "type": "context_compaction",
+                "source": "automatic",
+                "status": "completed",
+            }
+        },
+    )
     post_compact_result = await run_context_compaction_hook(ctx, HookEvent.POST_COMPACT, trigger="auto")
     for event in context_compaction_hook_events(post_compact_result):
         yield event
@@ -157,6 +187,9 @@ def build_context_compacted_event(
     summary: str,
     before_ledger: ContextLedger,
     after_ledger: ContextLedger,
+    *,
+    compaction_item_id: str | None = None,
+    source: str | None = None,
 ) -> AgentEvent:
     def boundary_tokens(ledger: ContextLedger) -> int:
         """Use provider usage when known, otherwise the post-change estimate.
@@ -182,10 +215,15 @@ def build_context_compacted_event(
             for key in ("estimated_tokens", "item_count", "source_count")
         )
     ]
-    return AgentEvent.context_compacted(
+    event = AgentEvent.context_compacted(
         summary=summary,
         before_tokens=boundary_tokens(before_ledger),
         after_tokens=boundary_tokens(after_ledger),
         retained_categories=retained_categories,
         ledger=after_ledger,
     )
+    if compaction_item_id:
+        event.data["compaction_item_id"] = compaction_item_id
+    if source:
+        event.data["source"] = source
+    return event

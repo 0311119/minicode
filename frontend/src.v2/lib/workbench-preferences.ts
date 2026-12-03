@@ -15,10 +15,25 @@ export interface WorkbenchPreferences {
   minimap: boolean;
   tabSize: number;
   insertSpaces: boolean;
+  detectIndentation: boolean;
+  linkedEditing: boolean;
+  inlayHints: boolean;
+  fontLigatures: boolean;
+  lineHeightRatio: number;
+  renderWhitespace: "none" | "boundary" | "selection" | "trailing" | "all";
+  scrollBeyondLastLine: boolean;
+  autoSave: "off" | "afterDelay" | "onFocusChange";
+  autoSaveDelay: number;
   formatOnSave: boolean;
   lineNumbers: boolean;
   stickyScroll: boolean;
   previewTabs: boolean;
+  terminalCopyOnSelect: boolean;
+  rulers: number[];
+  columnSelection: boolean;
+  gitBlameInline: boolean;
+  fullWidthPages: boolean;
+  smartPunctuation: boolean;
   snippets: CodeSnippet[];
 }
 export type DictationPreferences = Pick<WorkbenchPreferences, "speechEnabled" | "speechProvider" | "speechModel" | "speechLanguage" | "microphoneId" | "dictationDictionary">;
@@ -38,17 +53,21 @@ export const defaultWorkbenchPreferences: WorkbenchPreferences = {
   aiEnabled: false, aiModel: "", aiProvider: "", aiMaxTokens: 256,
   proseSize: 14,
   wordWrap: true, minimap: true, tabSize: 4, insertSpaces: true,
-  formatOnSave: false, lineNumbers: true, stickyScroll: true, previewTabs: true, snippets: [],
+  detectIndentation: true, linkedEditing: false, inlayHints: true, fontLigatures: false, lineHeightRatio: 1.8,
+  renderWhitespace: "selection", scrollBeyondLastLine: false, autoSave: "off", autoSaveDelay: 1000,
+  formatOnSave: false, lineNumbers: true, stickyScroll: true, previewTabs: true, terminalCopyOnSelect: false, rulers: [], columnSelection: false, gitBlameInline: false, fullWidthPages: false, smartPunctuation: false, snippets: [],
 };
 export function migrateWorkbenchPreferences(stored: Partial<WorkbenchPreferences> & { speechVocabulary?: string }): WorkbenchPreferences {
   const { speechVocabulary, ...preferences } = stored;
   return { ...defaultWorkbenchPreferences, ...preferences,
     dictationDictionary: preferences.dictationDictionary ?? (speechVocabulary?.trim() ? [speechVocabulary.trim()] : []) };
 }
-export function applyWorkbenchPreferences(_preferences: WorkbenchPreferences) {
+export function applyWorkbenchPreferences(preferences: WorkbenchPreferences) {
   // Appearance now owns chat typography. Keep legacy proseSize data without repainting it.
   for (const element of [document.documentElement, document.body]) {
     element?.style.removeProperty("--mc-font-reading");
     element?.style.removeProperty("--prose-font-size");
   }
+  document.documentElement.setAttribute("data-full-width-pages", String(Boolean(preferences.fullWidthPages)));
+  document.documentElement.setAttribute("data-smart-punctuation", String(Boolean(preferences.smartPunctuation)));
 }

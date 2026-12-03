@@ -49,6 +49,189 @@ export const nodeMatchesQuery = (node: WorkspaceTreeNode, query: string): boolea
 export const filteredChildren = (node: WorkspaceTreeNode, query: string): WorkspaceTreeNode[] =>
   visibleChildren(node).filter((child) => nodeMatchesQuery(child, query));
 
+export const compactFolderChain = (
+  node: WorkspaceTreeNode,
+  query: string,
+): { displayName: string; leafNode: WorkspaceTreeNode; chainPaths: string[] } => {
+  if (!node.is_dir || query.trim().length > 0) {
+    return { displayName: node.name, leafNode: node, chainPaths: [node.path] };
+  }
+  const names = [node.name];
+  const chainPaths = [node.path];
+  let current = node;
+  while (current.is_dir && Array.isArray(current.children)) {
+    const kids = visibleChildren(current);
+    if (kids.length !== 1) break;
+    const only = kids[0];
+    if (!only.is_dir || !Array.isArray(only.children)) break;
+    names.push(only.name);
+    chainPaths.push(only.path);
+    current = only;
+  }
+  return { displayName: names.join("/"), leafNode: current, chainPaths };
+};
+
+export interface NestedFileEntry {
+  node: WorkspaceTreeNode;
+  nestedChildren: WorkspaceTreeNode[];
+}
+
+const ROOT_CONFIG_CHILD_PATTERNS: ReadonlyArray<{ parent: string; matches: (lowerName: string) => boolean }> = [
+  {
+    parent: "package.json",
+    matches: (name) => (
+      name === "package-lock.json"
+      || name === "pnpm-lock.yaml"
+      || name === "yarn.lock"
+      || name === "bun.lockb"
+      || name === "bun.lock"
+      || name === "npm-shrinkwrap.json"
+      || name === ".npmrc"
+      || name === ".nvmrc"
+      || name === "tsconfig.json"
+      || /^tsconfig\..+\.json$/.test(name)
+      || /^(?:vite|vitest|eslint|postcss|tailwind)\.config\.[^.]+$/.test(name)
+      || /^\.(?:eslintrc|prettierrc)(?:\..+)?$/.test(name)
+    ),
+  },
+  {
+    parent: "cargo.toml",
+    matches: (name) => name === "cargo.lock",
+  },
+  {
+    parent: "pyproject.toml",
+    matches: (name) => (
+      name === "poetry.lock"
+      || name === "uv.lock"
+      || name === "pytest.ini"
+      || name === ".python-version"
+    ),
+  },
+  {
+    parent: "go.mod",
+    matches: (name) => name === "go.sum",
+  },
+  {
+    parent: "readme.md",
+    matches: (name) => /^(?:license|changelog)(?:\..+)?$/.test(name),
+  },
+];
+
+const SOURCE_PRIMARY_RE = /^(.+)\.(?:ts|tsx|js|jsx|mts|cts|py|rs|go|vue|svelte)$/i;
+const SOURCE_DERIVED_EXCLUDE_RE = /\.(?:d\.(?:ts|mts|cts)|(?:test|spec|stories)\.[^.]+)$/i;
+
+function isSourceChildForStem(lowerName: string, lowerStem: string): boolean {
+  if (!lowerName.startsWith(`${lowerStem}.`)) return false;
+  const rest = lowerName.slice(lowerStem.length);
+  return (
+    rest === ".d.ts"
+    || rest === ".d.mts"
+    || rest === ".d.cts"
+    || rest === ".css"
+    || rest === ".module.css"
+    || rest === ".scss"
+    || rest === ".sass"
+    || rest === ".less"
+    || rest === ".map"
+    || /^\.(?:test|spec|stories)\.[^.]+$/.test(rest)
+  );
+}
+
+export const nestSiblingFiles = (nodes: WorkspaceTreeNode[]): NestedFileEntry[] => {
+  const files = nodes.filter((node) => !node.is_dir);
+  if (files.length <= 1) {
+    return nodes.map((node) => ({ node, nestedChildren: [] }));
+  }
+
+  const consumed = new Set<string>();
+  const childrenByParent = new Map<string, WorkspaceTreeNode[]>();
+
+  const claimMatches = (parent: WorkspaceTreeNode, predicate: (candidate: WorkspaceTreeNode) => boolean) => {
+    if (consumed.has(parent.path)) return;
+    const matched: WorkspaceTreeNode[] = [];
+    for (const candidate of files) {
+      if (candidate.path === parent.path || consumed.has(candidate.path)) continue;
+      if (predicate(candidate)) {
+        consumed.add(candidate.path);
+        matched.push(candidate);
+      }
+    }
+    if (matched.length > 0) {
+      childrenByParent.set(parent.path, sortNodes(matched));
+    }
+  };
+
+  for (const rule of ROOT_CONFIG_CHILD_PATTERNS) {
+    const parent = files.find((f) => f.name.toLowerCase() === rule.parent && !consumed.has(f.path));
+    if (parent) {
+      claimMatches(parent, (candidate) => rule.matches(candidate.name.toLowerCase()));
+    }
+  }
+
+  for (const file of files) {
+    if (consumed.has(file.path) || SOURCE_DERIVED_EXCLUDE_RE.test(file.name)) continue;
+    const match = SOURCE_PRIMARY_RE.exec(file.name);
+    if (!match) continue;
+    const lowerStem = match[1].toLowerCase();
+    claimMatches(file, (candidate) => isSourceChildForStem(candidate.name.toLowerCase(), lowerStem));
+  }
+
+  const entries: NestedFileEntry[] = [];
+  for (const node of nodes) {
+    if (node.is_dir) {
+      entries.push({ node, nestedChildren: [] });
+    } else if (!consumed.has(node.path)) {
+      entries.push({ node, nestedChildren: childrenByParent.get(node.path) ?? [] });
+    }
+  }
+  return entries;
+};
+
+export const collectVisibleTreeOrder = (
+  nodes: WorkspaceTreeNode[],
+  expandedPaths: ReadonlySet<string>,
+  query: string,
+  compactFolders = false,
+  fileNesting = false,
+): string[] => {
+  const hasQuery = query.trim().length > 0;
+  const entries: NestedFileEntry[] = fileNesting && !hasQuery
+    ? nestSiblingFiles(nodes)
+    : nodes.map((node) => ({ node, nestedChildren: [] }));
+  const order: string[] = [];
+  for (const { node, nestedChildren } of entries) {
+    const compacted = compactFolders && node.is_dir && !hasQuery
+      ? compactFolderChain(node, query)
+      : null;
+    const target = compacted ? compacted.leafNode : node;
+    order.push(target.path);
+    if (target.is_dir) {
+      const expanded = compacted
+        ? compacted.chainPaths.some((p) => expandedPaths.has(p))
+        : expandedPaths.has(target.path) || (hasQuery && nodeMatchesQuery(target, query));
+      if (expanded) {
+        order.push(...collectVisibleTreeOrder(filteredChildren(target, query), expandedPaths, query, compactFolders, fileNesting));
+      }
+    } else if (nestedChildren.length > 0 && expandedPaths.has(target.path)) {
+      for (const nestedChild of nestedChildren) {
+        order.push(nestedChild.path);
+      }
+    }
+  }
+  return order;
+};
+
+export const dedupePathsForBatchDelete = (paths: Iterable<string>): string[] => {
+  const unique = Array.from(new Set(Array.from(paths).filter(Boolean)));
+  unique.sort((a, b) => a.split(/[/\\]/).length - b.split(/[/\\]/).length);
+  const kept: string[] = [];
+  for (const candidate of unique) {
+    if (kept.some((ancestor) => isPathInsideTreeRoot(ancestor, candidate))) continue;
+    kept.push(candidate);
+  }
+  return kept;
+};
+
 export const expandedStorageKey = (workspace: string): string =>
   `minicode.files.expanded:${normalizeWorkspaceRoot(workspace) || "."}`;
 
@@ -182,6 +365,82 @@ export const parentTreePath = (path: string, workingDirectory: string): string =
 };
 
 export const normalizeTreePath = (path: string): string => path.replace(/\\/g, "/").replace(/\/+$/, "");
+
+export type InlineRenameValidation =
+  | { ok: true; name: string }
+  | { ok: false; reason: "empty" | "unchanged" | "invalid" };
+
+export const validateInlineTreeRename = (
+  rawValue: string,
+  currentName: string,
+): InlineRenameValidation => {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return { ok: false, reason: "empty" };
+  if (trimmed === currentName) return { ok: false, reason: "unchanged" };
+  if (
+    /[/\\]/.test(trimmed)
+    || trimmed === "."
+    || trimmed === ".."
+    || trimmed.startsWith("../")
+    || trimmed.startsWith("..\\")
+  ) {
+    return { ok: false, reason: "invalid" };
+  }
+  return { ok: true, name: trimmed };
+};
+
+export const renameSelectionEndIndex = (name: string, isDir: boolean): number => {
+  if (isDir) return name.length;
+  const lastDot = name.lastIndexOf(".");
+  return lastDot <= 0 ? name.length : lastDot;
+};
+
+export const buildRenamedTreePath = (
+  currentPath: string,
+  newName: string,
+  workingDirectory: string,
+): string | null => {
+  const normalizedCurrent = normalizeChangePath(currentPath);
+  const normalizedRoot = normalizeChangePath(workingDirectory || ".");
+  if (!normalizedCurrent || normalizedCurrent === "." || normalizedCurrent === normalizedRoot) {
+    return null;
+  }
+  const parent = parentTreePath(currentPath, workingDirectory);
+  return `${parent && parent !== "." ? `${parent}/` : ""}${newName}`;
+};
+
+export type InlineCreateKind = "file" | "folder";
+
+export type InlineCreateValidation =
+  | { ok: true; relativePath: string }
+  | { ok: false; reason: "empty" | "invalid" };
+
+export const validateInlineTreeCreate = (rawValue: string): InlineCreateValidation => {
+  const normalized = rawValue.trim().replace(/\\/g, "/");
+  if (!normalized) return { ok: false, reason: "empty" };
+  if (normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    return { ok: false, reason: "invalid" };
+  }
+  const parts = normalized.split("/");
+  if (parts.some((part) => !part || part === "." || part === "..")) {
+    return { ok: false, reason: "invalid" };
+  }
+  return { ok: true, relativePath: parts.join("/") };
+};
+
+export const resolveInlineCreateTargetPath = (
+  parentDir: string,
+  relativeName: string,
+  workingDirectory: string,
+  desktopMode: boolean,
+): string => {
+  const trimmedParent = parentDir.trim().replace(/[\\/]+$/, "");
+  const isRootParent = !trimmedParent
+    || trimmedParent === "."
+    || isSameTreePath(trimmedParent, workingDirectory, workingDirectory);
+  const combined = isRootParent ? relativeName : `${trimmedParent}/${relativeName}`;
+  return desktopMode ? joinWorkspacePath(workingDirectory, combined) : combined;
+};
 
 export const isSameTreePath = (
   left?: string | null,

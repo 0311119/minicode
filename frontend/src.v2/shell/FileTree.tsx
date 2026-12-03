@@ -1,17 +1,23 @@
 import { useI18n } from "../i18n";
 import { useEffect, useLayoutEffect, useMemo, useState, useCallback, useRef } from "react";
 import {
+  Check,
+  Crosshair,
   FilePlus2,
+  FoldVertical,
   FolderOpen,
   FolderPlus,
   MoreHorizontal,
   RefreshCw,
   Search,
+  Trash2,
+  X,
 } from "../lib/icons";
 import {
   listWorkspaceTree,
   writeWorkspaceFile,
   createWorkspaceDirectory,
+  deleteWorkspacePath,
   searchWorkspaceFiles,
   type WorkspaceTreeNode,
 } from "../protocol/workspace";
@@ -20,7 +26,7 @@ import { formatShortcutForDisplay } from "../lib/keyboard-shortcuts";
 import { capabilityFeatureEnabled } from "../protocol/capabilities";
 import { WorkspaceSearchPanel } from "../panels/WorkspaceSearchPanel";
 import type { FileTreeRevealRequest } from "../stores/types";
-import { isDesktop, fsListTree, fsSearchFiles, trustWorkspace } from "../desktop/runtime";
+import { desktop, isDesktop, fsListTree, fsSearchFiles, trustWorkspace } from "../desktop/runtime";
 import { workspaceHasConversation, workspaceRequestOwner } from "../protocol/workspace-owner";
 import { openWorkspaceFolder } from "../workspace/openWorkspaceFolder";
 import {
@@ -45,6 +51,10 @@ import {
   isHiddenSearchResult,
   visibleChildren,
   filteredChildren,
+  collectVisibleTreeOrder,
+  dedupePathsForBatchDelete,
+  findTreeNode,
+  nestSiblingFiles,
   readExpandedPaths,
   writeExpandedPaths,
   sortNodes,
@@ -58,11 +68,23 @@ import {
   normalizeDesktopExpandedPaths,
   normalizeChangePath,
   parentTreePath,
+  buildRenamedTreePath,
+  type InlineCreateKind,
+  validateInlineTreeCreate,
+  resolveInlineCreateTargetPath,
   countVisibleNodes,
   shouldOpenCreatedFileInEditor,
 } from "./fileTreeHelpers";
 import { TreeNode } from "./FileTreeNode";
 import { FileContextMenu } from "./FileTreeContextMenu";
+import {
+  clearActiveTreeDrag,
+  clearFileTreeClipboard,
+  moveWorkspaceTreePath,
+  readTreeDragPayload,
+  resolveDropOrPasteTarget,
+  useFileTreeClipboard,
+} from "./fileTreeClipboard";
 import { WorkspaceContextMenu } from "../workspace/WorkspaceContextMenu";
 import { pushToast } from "../overlays/ToastContainer";
 import { SearchResultRow } from "./FileTreeSearchResult";
@@ -71,6 +93,24 @@ import {
   workspaceFilePathComparisonKey,
   workspaceRootsEqual,
 } from "../lib/workspace-path";
+
+function readTreeBoolPreference(key: string): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(key) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function writeTreeBoolPreference(key: string, value: boolean): void {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(key, String(value));
+    }
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
 
 export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const { t: tr } = useI18n();
@@ -111,6 +151,36 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
   const fileTreeRevealRequests = useAppStore((s) => s.fileTreeRevealRequests);
   const consumeFileTreeRevealRequest = useAppStore((s) => s.consumeFileTreeRevealRequest);
   const activeEditorPath = useAppStore((s) => s.activeEditorPath);
+  const editorTabs = useAppStore((s) => s.editorTabs);
+  const [openEditorsExpanded, setOpenEditorsExpanded] = useState(false);
+  const [compactFolders, setCompactFolders] = useState<boolean>(() => readTreeBoolPreference("minicode.files.compactFolders"));
+  const [fileNesting, setFileNesting] = useState<boolean>(() => readTreeBoolPreference("minicode.files.fileNesting"));
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
+  const [inlineCreate, setInlineCreate] = useState<{ kind: InlineCreateKind; parentDir: string } | null>(null);
+  const [inlineCreateDraft, setInlineCreateDraft] = useState("");
+  const inlineCreateInputRef = useRef<HTMLInputElement | null>(null);
+  const submittingCreateRef = useRef(false);
+  const selectionAnchorRef = useRef<string | null>(null);
+  useEffect(() => {
+    setSelectedPaths(new Set());
+    setRenamingPath(null);
+    setInlineCreate(null);
+    selectionAnchorRef.current = null;
+  }, [workingDirectory, query]);
+  useEffect(() => {
+    if (!inlineCreate) return;
+    setInlineCreateDraft("");
+    submittingCreateRef.current = false;
+    const raf = window.requestAnimationFrame(() => {
+      inlineCreateInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [inlineCreate]);
+  const clipboard = useFileTreeClipboard();
+  const cutPath = clipboard && clipboard.mode === "cut" && workspaceRootsEqual(clipboard.workspaceRoot, workingDirectory)
+    ? clipboard.path
+    : null;
   const listRef = useRef<HTMLDivElement | null>(null);
   const focusedTreePathRef = useRef<string | null>(null);
   const restoredScrollKeyRef = useRef<string | null>(null);
@@ -399,11 +469,12 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
     row.focus({ preventScroll: true });
   }, [workingDirectory]);
 
-  const revealFolderRequest = useCallback(async (request: FileTreeRevealRequest): Promise<boolean> => {
-    if (!workspaceRootsEqual(request.workspaceRoot, workingDirectory)) return true;
-    const isCurrent = () => workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)
-      && useAppStore.getState().fileTreeRevealRequests.includes(request);
-    const target = normalizeRevealFolderPath(request.path);
+  const expandFolderChainAndScroll = useCallback(async (
+    rawFolderPath: string,
+    scrollTarget: string,
+    isCurrent: () => boolean,
+  ): Promise<boolean> => {
+    const target = normalizeRevealFolderPath(rawFolderPath);
     if (!target) return true;
     setQuery("");
     const chain = folderRevealChain(target);
@@ -426,10 +497,17 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
       });
     }
     window.setTimeout(() => {
-      if (workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)) scrollToTreePath(target);
+      if (workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)) scrollToTreePath(scrollTarget);
     }, 80);
     return true;
   }, [folderRevealChain, loadDirectory, normalizeRevealFolderPath, scrollToTreePath, workingDirectory]);
+
+  const revealFolderRequest = useCallback(async (request: FileTreeRevealRequest): Promise<boolean> => {
+    if (!workspaceRootsEqual(request.workspaceRoot, workingDirectory)) return true;
+    const isCurrent = () => workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)
+      && useAppStore.getState().fileTreeRevealRequests.includes(request);
+    return expandFolderChainAndScroll(request.path, request.path, isCurrent);
+  }, [expandFolderChainAndScroll, workingDirectory]);
 
   const treeReady = Boolean(tree);
 
@@ -607,7 +685,22 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
 
   const navigateTree = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+    if (event.target instanceof HTMLElement && (event.target.tagName === "INPUT" || event.target.tagName === "TEXTAREA")) return;
     const current = (event.target as HTMLElement).closest<HTMLElement>('[role="treeitem"]');
+    if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === "n" && query.trim().length === 0 && workingDirectory) {
+      event.preventDefault();
+      event.stopPropagation();
+      const rowPath = current?.dataset.treePath;
+      const targetNode = rowPath ? findTreeNode(tree, rowPath) : null;
+      const parentDir = !rowPath || !targetNode
+        ? "."
+        : targetNode.is_dir
+          ? targetNode.path
+          : parentTreePath(targetNode.path, workingDirectory);
+      setRenamingPath(null);
+      setInlineCreate({ kind: event.shiftKey ? "folder" : "file", parentDir });
+      return;
+    }
     if (!current) return;
     const rows = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('[role="treeitem"]'));
     const index = rows.indexOf(current);
@@ -669,7 +762,250 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
 
   const hasQuery = query.trim().length > 0;
   const children = hasQuery ? [] : filteredChildren(tree, query);
+  const topEntries = fileNesting && !hasQuery
+    ? nestSiblingFiles(children)
+    : children.map((node) => ({ node, nestedChildren: [] }));
   const visibleCount = hasQuery ? searchResults.length : countVisibleNodes(children, expandedPaths, query);
+
+  const collapseAllFolders = () => {
+    setExpandedPaths(new Set());
+    writeExpandedPaths(workingDirectory || ".", new Set());
+  };
+
+  const toggleCompactFolders = () => {
+    setCompactFolders((prev) => {
+      const next = !prev;
+      writeTreeBoolPreference("minicode.files.compactFolders", next);
+      return next;
+    });
+  };
+
+  const toggleFileNesting = () => {
+    setFileNesting((prev) => {
+      const next = !prev;
+      writeTreeBoolPreference("minicode.files.fileNesting", next);
+      return next;
+    });
+  };
+
+  const handleMultiSelect = (path: string, mods: { metaKey: boolean; ctrlKey: boolean; shiftKey: boolean }) => {
+    if (!mods.metaKey && !mods.ctrlKey && !mods.shiftKey) {
+      setSelectedPaths(new Set());
+      selectionAnchorRef.current = path;
+      return;
+    }
+    if (mods.shiftKey) {
+      const order = collectVisibleTreeOrder(children, expandedPaths, query, compactFolders, fileNesting);
+      const anchor = selectionAnchorRef.current ?? path;
+      const startIndex = order.indexOf(anchor);
+      const endIndex = order.indexOf(path);
+      if (startIndex >= 0 && endIndex >= 0) {
+        const low = Math.min(startIndex, endIndex);
+        const high = Math.max(startIndex, endIndex);
+        const next = new Set(order.slice(low, high + 1));
+        setSelectedPaths(next);
+        return;
+      }
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        next.add(path);
+        return next;
+      });
+      return;
+    }
+    selectionAnchorRef.current = path;
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const handleDeleteSelected = async () => {
+    const targets = dedupePathsForBatchDelete(selectedPaths);
+    if (!targets.length || !workingDirectory) return;
+    const targetRoot = workingDirectory;
+    const { showConfirm, showAlert } = await import("../overlays/DialogService");
+    const confirmed = await showConfirm({
+      title: tr("删除"),
+      message: tr("确认删除选中的 {count} 个项目？", { count: targets.length }),
+      confirmLabel: tr("删除"),
+      danger: true,
+    });
+    if (!confirmed) return;
+    if (!workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) return;
+    try {
+      for (const target of targets) {
+        const isDir = Boolean(findTreeNode(tree, target)?.is_dir);
+        if (isDesktop() && !workspaceHasConversation()) {
+          const fullTarget = joinWorkspacePath(targetRoot, target);
+          let result = await desktop()?.fs.deletePath(fullTarget, isDir, false);
+          if (result && "needsConfirmation" in result && result.needsConfirmation) {
+            const confirmLarge = await showConfirm({
+              title: tr("确认删除大型目录"),
+              message: tr("{v0} 包含 {v1}+ 个项目。将其移到回收站？", { v0: target, v1: result.entryCount }),
+              confirmLabel: tr("移到回收站"),
+              danger: true,
+            });
+            if (!confirmLarge) continue;
+            result = await desktop()?.fs.deletePath(fullTarget, isDir, true);
+          }
+          if (!result || !("deleted" in result) || !result.deleted) {
+            throw new Error(tr("无法删除：{v0}", { v0: target }));
+          }
+        } else {
+          await deleteWorkspacePath(target, targetRoot, isDir);
+        }
+      }
+      setSelectedPaths(new Set());
+      selectionAnchorRef.current = null;
+      void refresh();
+    } catch (err) {
+      await showAlert({
+        title: tr("删除失败"),
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleMovePath = (sourcePath: string, sourceIsDir: boolean, targetDirPath: string) => {
+    const targetRoot = workingDirectory;
+    if (!targetRoot) return;
+    const nextPath = resolveDropOrPasteTarget(sourcePath, sourceIsDir, targetDirPath, targetRoot, "move");
+    if (!nextPath) return;
+    void moveWorkspaceTreePath({
+      sourcePath,
+      newPath: nextPath,
+      workingDirectory: targetRoot,
+      shouldContinue: () => workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory),
+    })
+      .then((moved) => {
+        if (!moved) return;
+        if (clipboard && clipboard.mode === "cut" && isSameTreePath(clipboard.path, sourcePath, targetRoot)) {
+          clearFileTreeClipboard();
+        }
+        void refresh();
+      })
+      .catch((err) => {
+        pushToast(tr("移动失败：{v0}", { v0: err instanceof Error ? err.message : String(err) }), "error", 4000);
+      });
+  };
+
+  const handleCommitInlineRename = async (sourcePath: string, newName: string): Promise<boolean> => {
+    const targetRoot = workingDirectory;
+    if (!targetRoot) return false;
+    const newPath = buildRenamedTreePath(sourcePath, newName, targetRoot);
+    if (!newPath) return false;
+    try {
+      const moved = await moveWorkspaceTreePath({
+        sourcePath,
+        newPath,
+        workingDirectory: targetRoot,
+        shouldContinue: () => workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory),
+      });
+      if (!moved) return false;
+      setRenamingPath(null);
+      if (clipboard && clipboard.mode === "cut" && isSameTreePath(clipboard.path, sourcePath, targetRoot)) {
+        clearFileTreeClipboard();
+      }
+      await refresh();
+      window.setTimeout(() => {
+        if (workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) {
+          scrollToTreePath(newPath);
+        }
+      }, 80);
+      return true;
+    } catch (err) {
+      pushToast(tr("重命名失败：{v0}", { v0: err instanceof Error ? err.message : String(err) }), "error", 4000);
+      return false;
+    }
+  };
+
+  const handleCommitInlineCreate = async () => {
+    if (!inlineCreate || submittingCreateRef.current) return;
+    const validation = validateInlineTreeCreate(inlineCreateDraft);
+    if (!validation.ok) {
+      if (validation.reason === "invalid") {
+        pushToast(tr("文件名不能包含路径分隔符或遍历模式。"), "warning", 3000);
+        return;
+      }
+      setInlineCreate(null);
+      return;
+    }
+    const targetRoot = workingDirectory;
+    if (!workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) {
+      pushToast(
+        inlineCreate.kind === "file"
+          ? tr("工作区已切换，新建文件已取消；请在当前工作区重新选择。")
+          : tr("工作区已切换，新建文件夹已取消；请在当前工作区重新选择。"),
+        "warning",
+      );
+      setInlineCreate(null);
+      return;
+    }
+    const createConversationId = useAppStore.getState().conversationId;
+    const createOwner = workspaceRequestOwner();
+    const targetPath = resolveInlineCreateTargetPath(inlineCreate.parentDir, validation.relativePath, targetRoot, isDesktop());
+    submittingCreateRef.current = true;
+    try {
+      if (inlineCreate.kind === "file") {
+        await writeWorkspaceFile(targetPath, "", targetRoot);
+      } else {
+        await createWorkspaceDirectory(targetPath, targetRoot);
+      }
+      setInlineCreate(null);
+      await refresh();
+      const current = useAppStore.getState();
+      const currentOwner = workspaceRequestOwner();
+      if (
+        inlineCreate.kind === "file"
+        && shouldOpenCreatedFileInEditor(targetPath)
+        && workspaceRootsEqual(targetRoot, current.workingDirectory)
+        && current.conversationId === createConversationId
+        && currentOwner?.session_id === createOwner?.session_id
+        && currentOwner?.conversation_id === createOwner?.conversation_id
+      ) {
+        const label = targetPath.split(/[/\\]/).filter(Boolean).pop() ?? targetPath;
+        current.openEditorFile(targetPath, label, {
+          exact: true,
+          preview: false,
+          ...(createOwner ? { workspaceOwner: createOwner } : {}),
+        });
+        onNavigate?.();
+      } else {
+        window.setTimeout(() => {
+          if (workspaceRootsEqual(targetRoot, useAppStore.getState().workingDirectory)) {
+            scrollToTreePath(targetPath);
+          }
+        }, 80);
+      }
+    } catch (err) {
+      pushToast(`${tr("创建失败")}: ${err instanceof Error ? err.message : String(err)}`, "error", 4000);
+      inlineCreateInputRef.current?.focus();
+    } finally {
+      submittingCreateRef.current = false;
+    }
+  };
+
+  const revealActiveFileInTree = async () => {
+    const activePath = activeEditorPath;
+    if (!activePath) return;
+    const normalized = normalizeRevealFolderPath(activePath);
+    if (!normalized) return;
+    const parent = parentTreePath(normalized, workingDirectory);
+    if (!parent || parent === ".") {
+      setQuery("");
+      scrollToTreePath(activePath);
+      return;
+    }
+    await expandFolderChainAndScroll(
+      parent,
+      activePath,
+      () => workspaceRootsEqual(workingDirectory, useAppStore.getState().workingDirectory)
+        && useAppStore.getState().activeEditorPath === activePath,
+    );
+  };
 
   const renderToolbarMenu = () => (
     <div style={toolbarMenuWrapStyle}>
@@ -692,6 +1028,60 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
           </button>
           <button type="button" role="menuitem" className="btn-ghost" onClick={() => { setToolbarMenuOpen(false); void createFolder(); }} style={toolbarMenuItemStyle}>
             <FolderPlus size={14} /><span>{tr("新建文件夹")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="btn-ghost"
+            aria-disabled={!activeEditorPath || undefined}
+            onClick={() => {
+              if (!activeEditorPath) return;
+              setToolbarMenuOpen(false);
+              void revealActiveFileInTree();
+            }}
+            style={!activeEditorPath ? { ...toolbarMenuItemStyle, opacity: 0.45, cursor: "default" } : toolbarMenuItemStyle}
+          >
+            <Crosshair size={14} /><span>{tr("定位当前文件")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="btn-ghost"
+            aria-disabled={expandedPaths.size === 0 || undefined}
+            onClick={() => {
+              if (expandedPaths.size === 0) return;
+              setToolbarMenuOpen(false);
+              collapseAllFolders();
+            }}
+            style={expandedPaths.size === 0 ? { ...toolbarMenuItemStyle, opacity: 0.45, cursor: "default" } : toolbarMenuItemStyle}
+          >
+            <FoldVertical size={14} /><span>{tr("全部折叠")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={compactFolders}
+            className="btn-ghost"
+            onClick={() => {
+              setToolbarMenuOpen(false);
+              toggleCompactFolders();
+            }}
+            style={toolbarMenuItemStyle}
+          >
+            <Check size={14} style={{ opacity: compactFolders ? 1 : 0 }} /><span>{tr("折叠单子目录")}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitemcheckbox"
+            aria-checked={fileNesting}
+            className="btn-ghost"
+            onClick={() => {
+              setToolbarMenuOpen(false);
+              toggleFileNesting();
+            }}
+            style={toolbarMenuItemStyle}
+          >
+            <Check size={14} style={{ opacity: fileNesting ? 1 : 0 }} /><span>{tr("文件嵌套")}</span>
           </button>
         </div>
       )}
@@ -721,6 +1111,101 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
         </button>
         {renderToolbarMenu()}
       </div>
+      {!hasQuery && editorTabs.length > 0 && (
+        <details
+          className="file-tree-open-editors"
+          open={openEditorsExpanded}
+          onToggle={(event) => setOpenEditorsExpanded(event.currentTarget.open)}
+          style={{ padding: "4px 8px", borderBottom: "1px solid var(--border-subtle)", fontSize: "var(--text-xs)" }}
+        >
+          <summary style={{ cursor: "pointer", userSelect: "none", color: "var(--text-secondary)", fontWeight: 500 }}>
+            {tr("已打开的编辑器（{count}）", { count: editorTabs.length })}
+          </summary>
+          {openEditorsExpanded && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 2, marginTop: 4 }}>
+              {editorTabs.map((tab) => {
+                const isDirty = !tab.readOnly && !tab.loading && !tab.error && !tab.largeFile && tab.content !== tab.original;
+                const isActive = Boolean(activeEditorPath && isSameTreePath(tab.path, activeEditorPath, workingDirectory));
+                const label = tab.path.split(/[/\\]/).filter(Boolean).pop() || tab.path;
+                return (
+                  <div key={tab.path} style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      aria-current={isActive ? "page" : undefined}
+                      onClick={() => {
+                        useAppStore.getState().openEditorFile(tab.path, label, { exact: true });
+                        onNavigate?.();
+                      }}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        justifyContent: "flex-start",
+                        textAlign: "left",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontWeight: isActive ? 600 : 400,
+                        padding: "2px 4px",
+                        fontSize: "var(--text-xs)",
+                      }}
+                      title={tab.path}
+                    >
+                      {isDirty ? "● " : ""}{label}
+                    </button>
+                    <button
+                      type="button"
+                      className="mc-icon-button mc-icon-button-compact"
+                      aria-label={tr("从已打开列表关闭 {name}", { name: label })}
+                      title={tr("从已打开列表关闭 {name}", { name: label })}
+                      onClick={() => useAppStore.getState().closeEditorTab(tab.path)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </details>
+      )}
+      {!hasQuery && selectedPaths.size > 1 && (
+        <div
+          className="file-tree-batch-bar"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 6,
+            padding: "4px 8px",
+            borderBottom: "1px solid var(--border-subtle)",
+            background: "var(--surface-soft)",
+            fontSize: "var(--text-xs)",
+          }}
+        >
+          <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+            {tr("已选择 {count} 项", { count: selectedPaths.size })}
+          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => void handleDeleteSelected()}
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, padding: "2px 6px", fontSize: "var(--text-xs)", color: "var(--state-danger)" }}
+            >
+              <Trash2 size={12} /><span>{tr("删除所选")}</span>
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => { setSelectedPaths(new Set()); selectionAnchorRef.current = null; }}
+              style={{ padding: "2px 6px", fontSize: "var(--text-xs)" }}
+            >
+              {tr("取消选择")}
+            </button>
+          </div>
+        </div>
+      )}
       {error && (
         <div role="alert" style={{ padding: "8px 12px", fontSize: "var(--text-xs)", color: "var(--state-danger)", overflowWrap: "anywhere" }}>
           <div>{error}</div>
@@ -738,6 +1223,21 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
         aria-label={tr("文件资源管理器")}
         className={`file-tree-scroll${isListScrolling ? " is-scrolling" : ""}`}
         style={fileTreeListStyle}
+        onDragOver={(event) => {
+          const payload = readTreeDragPayload(event.dataTransfer);
+          if (!payload || !workspaceRootsEqual(payload.workspaceRoot, workingDirectory)) return;
+          if (!resolveDropOrPasteTarget(payload.path, payload.isDir, ".", workingDirectory, "move")) return;
+          event.preventDefault();
+          if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+        }}
+        onDrop={(event) => {
+          const payload = readTreeDragPayload(event.dataTransfer);
+          clearActiveTreeDrag();
+          if (!payload || !workspaceRootsEqual(payload.workspaceRoot, workingDirectory)) return;
+          if (!resolveDropOrPasteTarget(payload.path, payload.isDir, ".", workingDirectory, "move")) return;
+          event.preventDefault();
+          handleMovePath(payload.path, payload.isDir, ".");
+        }}
         onScroll={(event) => {
           setIsListScrolling(true);
           if (scrollFadeTimerRef.current !== null) window.clearTimeout(scrollFadeTimerRef.current);
@@ -756,6 +1256,58 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
           }
         }}
       >
+      {!hasQuery && inlineCreate && (
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "4px 10px",
+            margin: "2px 7px",
+            borderRadius: 6,
+            background: "var(--surface-soft)",
+            border: "1px solid var(--border-subtle)",
+          }}
+        >
+          {inlineCreate.kind === "file" ? <FilePlus2 size={14} /> : <FolderPlus size={14} />}
+          <input
+            ref={inlineCreateInputRef}
+            type="text"
+            value={inlineCreateDraft}
+            data-inline-create-input="true"
+            aria-label={inlineCreate.kind === "file" ? tr("新建文件") : tr("新建文件夹")}
+            placeholder={inlineCreate.kind === "file" ? "example.ts" : "new-folder"}
+            onChange={(e) => setInlineCreateDraft(e.target.value)}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setInlineCreate(null);
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                void handleCommitInlineCreate();
+              }
+            }}
+            onBlur={() => {
+              if (!submittingCreateRef.current) setInlineCreate(null);
+            }}
+            style={{
+              flex: 1,
+              minWidth: 0,
+              height: 22,
+              padding: "0 6px",
+              fontSize: "var(--text-sm)",
+              lineHeight: "20px",
+              fontFamily: "var(--font-ui)",
+              color: "var(--text-primary)",
+              background: "var(--surface-input)",
+              border: "1px solid var(--accent-primary)",
+              borderRadius: 4,
+              outline: "none",
+            }}
+          />
+        </div>
+      )}
       {hasQuery ? (
         searchLoading ? (
           <div style={fileTreeEmptyStyle}>{tr("正在搜索工作区…")}</div>
@@ -779,8 +1331,8 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
         ) : (
           <div style={fileTreeEmptyStyle}>{tr("没有与“")}{query.trim()}{tr("”匹配的文件。")}</div>
         )
-      ) : children.length > 0 ? (
-        children.map((node) => (
+      ) : topEntries.length > 0 ? (
+        topEntries.map(({ node, nestedChildren }) => (
           <TreeNode
             key={node.path}
             node={node}
@@ -795,6 +1347,17 @@ export const FileTree = ({ onNavigate }: { onNavigate?: () => void }) => {
             onToggleExpanded={toggleExpanded}
             onContextMenu={openContextMenu}
             onNavigate={onNavigate}
+            onMovePath={handleMovePath}
+            cutPath={cutPath}
+            compactFolders={compactFolders}
+            fileNesting={fileNesting}
+            nestedChildren={nestedChildren}
+            selectedPaths={selectedPaths}
+            onMultiSelect={handleMultiSelect}
+            renamingPath={renamingPath}
+            onStartInlineRename={setRenamingPath}
+            onCancelInlineRename={() => setRenamingPath(null)}
+            onCommitInlineRename={handleCommitInlineRename}
           />
         ))
       ) : !hasQuery ? (

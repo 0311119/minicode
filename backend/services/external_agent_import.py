@@ -690,7 +690,10 @@ class ExternalAgentImportService:
                     result["target_path"] = str(item.target)
                     results.append(result)
                     progress["completed"] = len(results)
+                had_connections = bool(ledger.get("connections"))
                 connections = ledger.setdefault("connections", {})
+                existing_sync = ledger.get("sync") if isinstance(ledger.get("sync"), dict) else {}
+                has_explicit_sync = bool(existing_sync.get("explicit_selection"))
                 sync = ledger.setdefault("sync", {"enabled": False, "item_types": []})
                 for result in results:
                     if result["status"] != "success":
@@ -703,7 +706,7 @@ class ExternalAgentImportService:
                         connection["include_home"] = True
                     if result["item_type"] not in connection["item_types"]:
                         connection["item_types"].append(result["item_type"])
-                    if not automatic and result["item_type"] not in sync["item_types"]:
+                    if not automatic and not has_explicit_sync and not had_connections and result["item_type"] not in sync["item_types"]:
                         sync["item_types"].append(result["item_type"])
                 history = {"id": progress["id"], "completed_at": datetime.now(timezone.utc).isoformat(), "automatic": automatic, "results": results,
                            **({"workspace_root": workspace_root} if workspace_root is not None else {})}
@@ -1011,8 +1014,12 @@ class ExternalAgentImportService:
                 raise ValueError("Automatic sync is available after the first successful import.")
             all_categories = (ledger.get("sync", {}).get("sync_all_categories", False)
                               if sync_all_categories is None else sync_all_categories)
-            ledger["sync"] = {"enabled": enabled, "item_types": list(dict.fromkeys(item_types)),
-                              "sync_all_categories": all_categories}
+            ledger["sync"] = {
+                "enabled": enabled,
+                "item_types": list(dict.fromkeys(item_types)),
+                "sync_all_categories": all_categories,
+                "explicit_selection": True,
+            }
             _write_json(self.ledger_path, ledger)
         return self.state()
 

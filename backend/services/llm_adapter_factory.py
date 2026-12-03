@@ -228,6 +228,7 @@ def build_provider_adapter(
         spec = model_runtime.resolve_adapter_spec(normalized, model_id)
         adapter = _build_registered_provider_adapter(spec, network_policy=network_policy)
         adapter.provider_adapter_spec = spec
+        adapter._model_runtime = model_runtime
         cost_models = [spec.model]
         if spec.small_fast_model and spec.small_fast_model != model_id:
             cost_models.append(model_runtime.get_model(normalized, spec.small_fast_model))
@@ -477,8 +478,20 @@ def _bind_config_model_request_policy(adapter: LLMAdapter, config: "AppConfig", 
             if settings.provider in {"openai", "gcp"} or settings.aws is not None or azure:
                 support = "v2"
         if support is not None:
-            adapter.configure_remote_compaction(support,
-                charge_images=config.feature_flags.enabled("compaction_image_budget"))
+            raw_stream_retries = provider.get("stream_max_retries")
+            stream_retries = (
+                int(raw_stream_retries)
+                if isinstance(raw_stream_retries, int) and not isinstance(raw_stream_retries, bool)
+                else None
+            )
+            adapter.configure_remote_compaction(
+                support,
+                charge_images=config.feature_flags.enabled("compaction_image_budget"),
+                retain_client_developer_messages=bool(
+                    getattr(config, "retain_client_developer_messages", False)
+                ),
+                stream_max_retries=stream_retries,
+            )
     definition = adapter.provider_adapter_spec.model if adapter.provider_adapter_spec is not None else None
     policy = config.model_request_policy or resolve_model_request_policy(config, model=model, definition=definition,
         root_service_tier=effective.get("service_tier"))

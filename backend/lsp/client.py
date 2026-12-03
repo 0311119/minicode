@@ -273,8 +273,29 @@ class LSPClient:
             "capabilities": {
                 "textDocument": {
                     "definition": {"dynamicRegistration": False},
+                    "typeDefinition": {"dynamicRegistration": False},
+                    "implementation": {"dynamicRegistration": False},
                     "references": {"dynamicRegistration": False},
+                    "documentHighlight": {"dynamicRegistration": False},
                     "hover": {"dynamicRegistration": False},
+                    "inlayHint": {"dynamicRegistration": False},
+                    "semanticTokens": {
+                        "dynamicRegistration": False,
+                        "requests": {"range": False, "full": {"delta": False}},
+                        "tokenTypes": [
+                            "namespace", "type", "class", "enum", "interface", "struct",
+                            "typeParameter", "parameter", "variable", "property", "enumMember",
+                            "event", "function", "method", "macro", "keyword", "modifier",
+                            "comment", "string", "number", "regexp", "operator", "decorator",
+                        ],
+                        "tokenModifiers": [
+                            "declaration", "definition", "readonly", "static", "deprecated",
+                            "abstract", "async", "modification", "documentation", "defaultLibrary",
+                        ],
+                        "formats": ["relative"],
+                        "overlappingTokenSupport": False,
+                        "multilineTokenSupport": False,
+                    },
                     "documentSymbol": {"dynamicRegistration": False, "hierarchicalDocumentSymbolSupport": True},
                     "codeAction": {
                         "dynamicRegistration": False,

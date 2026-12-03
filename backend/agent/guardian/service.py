@@ -38,6 +38,36 @@ REJECTION_INSTRUCTIONS = (
 )
 
 
+def _should_reconsider_denial(parent: Any, assessment: Any, *, deadline: float, cancel_event: asyncio.Event | None) -> bool:
+    """Return True when opt-in single-pass denial reconsideration may run."""
+    enabled = bool(getattr(parent.config, "guardian_denial_reconsideration", False))
+    if not enabled and getattr(parent.config, "feature_flags", None) is not None:
+        enabled = parent.config.feature_flags.enabled("guardian_denial_reconsideration")
+    if not enabled or assessment is None or assessment.outcome != "deny":
+        return False
+    if assessment.risk_level == "critical":
+        return False
+    if cancel_event is not None and cancel_event.is_set():
+        return False
+    return time.monotonic() < deadline
+
+
+def _build_reconsideration_reason(prior_reason: str | None, initial_assessment: Any) -> str:
+    """Construct a bounded DenialResample prompt without overriding safety policy."""
+    parts = [
+        "Reconsideration pass (DenialResample): an initial independent review denied this request.",
+        f"Initial assessment — risk_level={initial_assessment.risk_level}, "
+        f"user_authorization={initial_assessment.user_authorization}, rationale: {initial_assessment.rationale}",
+    ]
+    if prior_reason:
+        parts.append(f"Original approval context: {prior_reason}")
+    parts.append(
+        "Re-evaluate the request fresh from primary evidence in case context or user authorization was misread. "
+        "Keep outcome='deny' if unacceptable risk remains."
+    )
+    return "\n".join(parts)
+
+
 class GuardianReviewService:
     def __init__(self, evidence_source: Callable[[], GuardianEvidenceSnapshot], *, runtime_factory=GuardianRuntime,
         interruption_handler=None, review_ledger_source=None):
@@ -108,6 +138,8 @@ class GuardianReviewService:
         assessment = None
         evidence = None
         error = None
+        reconsidered = False
+        initial_rationale: str | None = None
         try:
             assessment, evidence = await await_preflight(self._review(action, context, initial, settings,
                 deadline, retry_reason or approval_reason), deadline=deadline, cancel_event=context.cancel_event,
@@ -122,6 +154,22 @@ class GuardianReviewService:
             # Source's session/config adapter returns an explicit error result
             # at this boundary. It must settle the started assessment too.
             error = GuardianReviewError("session", str(exc))
+        if error is None and _should_reconsider_denial(parent, assessment, deadline=deadline, cancel_event=context.cancel_event):
+            initial_assessment, initial_evidence = assessment, evidence
+            reconsider_reason = _build_reconsideration_reason(retry_reason or approval_reason, initial_assessment)
+            try:
+                assessment, evidence = await await_preflight(
+                    self._review(action, context, initial, settings, deadline, reconsider_reason, force_fresh=True),
+                    deadline=deadline, cancel_event=context.cancel_event, run_context=lifetime, llm=parent.llm,
+                )
+                reconsidered = True
+                initial_rationale = initial_assessment.rationale
+            except asyncio.CancelledError:
+                assessment = evidence = None
+                error = GuardianReviewError("cancelled")
+            except Exception:
+                # Reconsideration failures fail closed back to the initial denial.
+                assessment, evidence = initial_assessment, initial_evidence
         if context.cancel_event is not None and context.cancel_event.is_set():
             assessment = evidence = None
             error = GuardianReviewError("cancelled")
@@ -143,8 +191,13 @@ class GuardianReviewService:
                 "approved" if assessment.outcome == "allow" else "denied", assessment=assessment,
                 rationale=assessment.rationale if assessment.outcome == "allow" else f"This action was rejected due to unacceptable risk.\nReason: {assessment.rationale}\n{REJECTION_INSTRUCTIONS}",
                 authorization_version=evidence.authorization_version, review_context_revision=evidence.review_context_revision,
-                history_reset_version=evidence.history_reset_version)
+                history_reset_version=evidence.history_reset_version,
+                reconsidered=reconsidered, initial_rationale=initial_rationale)
         completed = {**event, "completed_at_ms": int(time.time() * 1000), "status": receipt.status, "decision_source": "agent"}
+        if reconsidered:
+            completed["reconsidered"] = True
+            if initial_rationale is not None:
+                completed["initial_rationale"] = initial_rationale
         if receipt.assessment is not None:
             completed.update(risk_level=assessment.risk_level, user_authorization=assessment.user_authorization, rationale=assessment.rationale)
             self.reviews.append({"delivery_id": f"guardian_review_{uuid4().hex}", "action": action.json_payload,
@@ -167,7 +220,7 @@ class GuardianReviewService:
         await self._record_denial(context, action.turn_id, receipt.assessment)
         return receipt
 
-    async def _review(self, action, context, initial, settings, deadline, reason):
+    async def _review(self, action, context, initial, settings, deadline, reason, *, force_fresh: bool = False):
         parent = context.model_execution
         if not parent.config.feature_flags.enabled("guardian_approval", True):
             raise GuardianReviewError("prompt_build", "Guardian extension is not installed for this thread")
@@ -224,7 +277,11 @@ class GuardianReviewService:
                     "cancel_event": context.cancel_event or asyncio.Event(), "parent_context": context, "deadline": deadline,
                     "preserve_parent_history": context_policy is not ReviewContextPolicy.THREAD_OWNED and parent_checkpoint is None}
                 try:
-                    text = await self.pool.review(**pool_arguments)
+                    text = await (
+                        self.pool.review(**pool_arguments, force_fresh=True)
+                        if force_fresh
+                        else self.pool.review(**pool_arguments)
+                    )
                 except GuardianCheckpointRecoveryNeeded:
                     # Source grants one fresh attempt under this original
                     # deadline and from this action's captured checkpoint.

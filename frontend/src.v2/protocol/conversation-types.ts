@@ -635,6 +635,7 @@ export interface ConversationDeleteCommand {
   force?: boolean;
   client_resource_cleanup?: boolean;
   storage_review?: Record<string, unknown>;
+  require_archived?: boolean;
 }
 
 export interface ConversationWorktreeCleanupCommand {

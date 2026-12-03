@@ -77,6 +77,7 @@ async def handle_provider_transport_failure(
     max_retries: int | None = None,
     close_stream: Callable[[], Awaitable[None]] | None = None,
     switch_transport: Callable[[], bool] | None = None,
+    connection_retries_enabled: bool | None = None,
 ) -> AsyncIterator[AgentEvent | ProviderTransportFailureResult]:
     """Retry a replay-safe transport failure or finish through typed recovery."""
 
@@ -110,7 +111,8 @@ async def handle_provider_transport_failure(
     connection_retry = bool(
         safe_to_replay
         and not is_timeout
-        and getattr(settings, "stream_connection_retries_enabled", True)
+        and (getattr(settings, "stream_connection_retries_enabled", True)
+             if connection_retries_enabled is None else connection_retries_enabled)
         and is_connection_not_established(cause)
     )
     if connection_retry:

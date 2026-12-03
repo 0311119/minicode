@@ -106,6 +106,11 @@ class WorkspacePathRenameRequest(BaseModel):
     new_path: str = Field(min_length=1)
 
 
+class WorkspacePathCopyRequest(BaseModel):
+    path: str = Field(min_length=1)
+    new_path: str = Field(min_length=1)
+
+
 class WorkspacePathResponse(WorkspaceExecutionIdentity):
     workspace_root: str
     path: str

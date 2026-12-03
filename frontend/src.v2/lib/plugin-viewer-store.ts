@@ -1,0 +1,280 @@
+import { useEffect, useState } from "react";
+import { desktop, getDesktopPreferences, isDesktop } from "../desktop/runtime";
+import { currentSettingsHost, settingsRequest } from "../protocol/settings-host";
+import type { McpAppReceipt } from "../protocol/mcp-app-types";
+import { mountAndOpenMcpAppPanel } from "../chat/mcp-apps/app-surfaces";
+import {
+  emptyPluginViewerCatalog,
+  enqueueSerializedPreferenceWrite,
+  MCP_DEEP_LINK_SERVER_PREFIX,
+  preferredViewerStorageKey,
+  type PluginFileViewer,
+  type PluginUrlViewerServer,
+  type PluginViewerCatalog,
+  type PreferredUrlViewersMap,
+  type PreferredViewersMap,
+} from "./plugin-viewer-preferences";
+
+const WEB_VIEWERS_KEY = "minicode:preferredViewers";
+const WEB_URL_VIEWERS_KEY = "minicode:preferredUrlViewers";
+
+interface ViewerPreferencesSnapshot {
+  preferredViewers: PreferredViewersMap;
+  preferredUrlViewers: PreferredUrlViewersMap;
+  loaded: boolean;
+}
+
+const queueOwner = {};
+const listeners = new Set<() => void>();
+const catalogCache = new Map<string, PluginViewerCatalog>();
+
+let webSnapshot: ViewerPreferencesSnapshot = {
+  preferredViewers: {},
+  preferredUrlViewers: {},
+  loaded: false,
+};
+
+function notifyListeners() {
+  for (const listener of listeners) listener();
+}
+
+function readWebStringMap(storageKey: string, prefixFilter?: string): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof k !== "string" || !k.trim() || typeof v !== "string" || !v.trim()) continue;
+      if (prefixFilter && (!k.startsWith(prefixFilter) || k.length <= prefixFilter.length)) continue;
+      out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function writeWebStringMap(storageKey: string, value: Record<string, string>) {
+  window.localStorage.setItem(storageKey, JSON.stringify(value));
+}
+
+function sanitizeMap(value: unknown, prefixFilter?: string): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof k !== "string" || !k.trim() || typeof v !== "string" || !v.trim()) continue;
+    if (prefixFilter && (!k.startsWith(prefixFilter) || k.length <= prefixFilter.length)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+export async function readPluginViewerPreferences(): Promise<{
+  preferredViewers: PreferredViewersMap;
+  preferredUrlViewers: PreferredUrlViewersMap;
+}> {
+  if (isDesktop()) {
+    const prefs = await getDesktopPreferences();
+    return {
+      preferredViewers: sanitizeMap(prefs.preferredViewers),
+      preferredUrlViewers: sanitizeMap(prefs.preferredUrlViewers, MCP_DEEP_LINK_SERVER_PREFIX),
+    };
+  }
+  const preferredViewers = readWebStringMap(WEB_VIEWERS_KEY);
+  const preferredUrlViewers = readWebStringMap(WEB_URL_VIEWERS_KEY, MCP_DEEP_LINK_SERVER_PREFIX);
+  webSnapshot = { preferredViewers, preferredUrlViewers, loaded: true };
+  return { preferredViewers, preferredUrlViewers };
+}
+
+export async function savePreferredFileViewer(
+  hostId: string,
+  extension: string,
+  selection: string,
+): Promise<PreferredViewersMap> {
+  const entryKey = preferredViewerStorageKey(hostId, extension);
+  return enqueueSerializedPreferenceWrite(queueOwner, async () => {
+    const current = await readPluginViewerPreferences();
+    const next: PreferredViewersMap = {
+      ...current.preferredViewers,
+      [entryKey]: selection,
+    };
+    if (isDesktop()) {
+      await desktop()!.preferences.set({ preferredViewers: next });
+      notifyListeners();
+      return next;
+    }
+    writeWebStringMap(WEB_VIEWERS_KEY, next);
+    webSnapshot = { ...webSnapshot, preferredViewers: next, loaded: true };
+    notifyListeners();
+    return next;
+  });
+}
+
+export async function savePreferredUrlViewer(
+  preferenceKey: string,
+  serverKey: string,
+): Promise<PreferredUrlViewersMap> {
+  return enqueueSerializedPreferenceWrite(queueOwner, async () => {
+    const current = await readPluginViewerPreferences();
+    const next: PreferredUrlViewersMap = {
+      ...current.preferredUrlViewers,
+      [preferenceKey]: serverKey,
+    };
+    if (isDesktop()) {
+      await desktop()!.preferences.set({ preferredUrlViewers: next });
+      notifyListeners();
+      return next;
+    }
+    writeWebStringMap(WEB_URL_VIEWERS_KEY, next);
+    webSnapshot = { ...webSnapshot, preferredUrlViewers: next, loaded: true };
+    notifyListeners();
+    return next;
+  });
+}
+
+export async function removePreferredUrlViewer(
+  preferenceKey: string,
+): Promise<PreferredUrlViewersMap> {
+  return enqueueSerializedPreferenceWrite(queueOwner, async () => {
+    const current = await readPluginViewerPreferences();
+    const next: PreferredUrlViewersMap = { ...current.preferredUrlViewers };
+    delete next[preferenceKey];
+    if (isDesktop()) {
+      await desktop()!.preferences.set({ preferredUrlViewers: next });
+      notifyListeners();
+      return next;
+    }
+    writeWebStringMap(WEB_URL_VIEWERS_KEY, next);
+    webSnapshot = { ...webSnapshot, preferredUrlViewers: next, loaded: true };
+    notifyListeners();
+    return next;
+  });
+}
+
+export function usePluginViewerPreferences(): ViewerPreferencesSnapshot {
+  const [snapshot, setSnapshot] = useState<ViewerPreferencesSnapshot>(() => {
+    if (isDesktop()) {
+      return { preferredViewers: {}, preferredUrlViewers: {}, loaded: false };
+    }
+    return {
+      preferredViewers: readWebStringMap(WEB_VIEWERS_KEY),
+      preferredUrlViewers: readWebStringMap(WEB_URL_VIEWERS_KEY, MCP_DEEP_LINK_SERVER_PREFIX),
+      loaded: true,
+    };
+  });
+
+  useEffect(() => {
+    let active = true;
+    const sync = () => {
+      void readPluginViewerPreferences()
+        .then((next) => {
+          if (!active) return;
+          setSnapshot({ ...next, loaded: true });
+        })
+        .catch(() => {
+          if (!active) return;
+          setSnapshot((prev) => ({ ...prev, loaded: true }));
+        });
+    };
+
+    sync();
+    listeners.add(sync);
+    const prefsApi = isDesktop() ? desktop()?.preferences : undefined;
+    const unsubDesktop =
+      typeof prefsApi?.onChanged === "function"
+        ? prefsApi.onChanged((prefs) => {
+            if (!active) return;
+            setSnapshot({
+              preferredViewers: sanitizeMap(prefs.preferredViewers),
+              preferredUrlViewers: sanitizeMap(prefs.preferredUrlViewers, MCP_DEEP_LINK_SERVER_PREFIX),
+              loaded: true,
+            });
+          })
+        : undefined;
+
+    return () => {
+      active = false;
+      listeners.delete(sync);
+      unsubDesktop?.();
+    };
+  }, []);
+
+  return snapshot;
+}
+
+export function getCachedPluginViewerCatalog(hostId = currentSettingsHost().id): PluginViewerCatalog | undefined {
+  return catalogCache.get(hostId);
+}
+
+export function clearPluginViewerCatalogCache(hostId?: string) {
+  if (hostId) catalogCache.delete(hostId);
+  else catalogCache.clear();
+}
+
+export async function fetchPluginViewerCatalog(
+  hostId = currentSettingsHost().id,
+  workspaceRoot?: string | null,
+  signal?: AbortSignal,
+): Promise<PluginViewerCatalog> {
+  const raw = await settingsRequest<Partial<PluginViewerCatalog>>(
+    hostId,
+    "read-viewer-catalog",
+    workspaceRoot ? { workspace_root: workspaceRoot } : undefined,
+    signal,
+  );
+  const catalog: PluginViewerCatalog = {
+    hostId: raw?.hostId || hostId,
+    fileViewers: Array.isArray(raw?.fileViewers) ? raw.fileViewers : [],
+    urlViewers: Array.isArray(raw?.urlViewers) ? raw.urlViewers : [],
+  };
+  catalogCache.set(hostId, catalog);
+  return catalog;
+}
+
+export async function resolveHostViewerCatalog(
+  hostId = currentSettingsHost().id,
+  workspaceRoot?: string | null,
+): Promise<PluginViewerCatalog> {
+  const cached = catalogCache.get(hostId);
+  if (cached) return cached;
+  try {
+    return await fetchPluginViewerCatalog(hostId, workspaceRoot);
+  } catch {
+    return emptyPluginViewerCatalog(hostId);
+  }
+}
+
+export async function openPluginFileViewerApp(
+  viewer: PluginFileViewer,
+  params: { path: string; workspaceRoot?: string; conversationId: string; hostId?: string },
+): Promise<McpAppReceipt> {
+  const hostId = params.hostId || viewer.hostId || currentSettingsHost().id;
+  const receipt = await settingsRequest<McpAppReceipt>(hostId, "open-plugin-viewer", {
+    conversation_id: params.conversationId,
+    server: viewer.server,
+    tool: viewer.tool.name,
+    resource_uri: viewer.resourceUri,
+    arguments: { path: params.path },
+    ...(params.workspaceRoot ? { workspace_root: params.workspaceRoot } : {}),
+  });
+  mountAndOpenMcpAppPanel(receipt, params.conversationId);
+  return receipt;
+}
+
+export async function openPluginUrlViewerApp(
+  viewer: PluginUrlViewerServer,
+  params: { url: string; conversationId: string; hostId?: string },
+): Promise<McpAppReceipt> {
+  const hostId = params.hostId || viewer.hostId || currentSettingsHost().id;
+  const receipt = await settingsRequest<McpAppReceipt>(hostId, "open-plugin-viewer", {
+    conversation_id: params.conversationId,
+    server: viewer.server,
+    tool: viewer.tool.name,
+    resource_uri: viewer.resourceUri,
+    arguments: { url: params.url },
+  });
+  mountAndOpenMcpAppPanel(receipt, params.conversationId);
+  return receipt;
+}

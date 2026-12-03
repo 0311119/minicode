@@ -137,6 +137,98 @@ export async function generateEditorCode(workspaceRoot: string, data: { path: st
   }
 }
 
+export interface NextEditPrediction {
+  startLine: number;
+  endLine: number;
+  replacement: string;
+  reason: string;
+}
+
+export async function requestNextEditPrediction(
+  workspaceRoot: string,
+  data: { path: string; content: string; cursorLine: number; cursorColumn: number; recentEdits?: string[] },
+  signal: AbortSignal,
+): Promise<{ prediction: NextEditPrediction | null; usage: { input_tokens: number; output_tokens: number }; model: string }> {
+  const state = useAppStore.getState();
+  const preferences = state.workbenchPreferences;
+  const url = new URL("/api/workspace/next-edit", apiBase());
+  url.searchParams.set("workspace_root", workspaceRoot);
+  appendWorkspaceOwner(url);
+  pendingRequestCount += 1;
+  useAppStore.setState((current) => ({
+    inlineCompletionUsage: {
+      ...current.inlineCompletionUsage,
+      requests: current.inlineCompletionUsage.requests + 1,
+      pending: true,
+      lastError: "",
+    },
+  }));
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      signal,
+      headers: authHeaders({ "content-type": "application/json" }),
+      body: JSON.stringify({
+        path: workspaceRequestPath(data.path, workspaceRoot),
+        content: data.content.slice(0, 32000),
+        cursor_line: Math.max(1, data.cursorLine),
+        cursor_column: Math.max(1, data.cursorColumn),
+        recent_edits: (data.recentEdits ?? []).slice(-6),
+        model: preferences.aiModel || state.currentModel,
+        provider: preferences.aiProvider || state.currentProviderId || state.currentProvider,
+      }),
+    });
+    if (!response.ok) {
+      throw new Error(errorMessageFromResponseText(await response.text(), response.statusText));
+    }
+    const result = (await response.json()) as {
+      prediction?: { start_line?: unknown; end_line?: unknown; replacement?: unknown; reason?: unknown } | null;
+      error?: unknown;
+      usage?: { input_tokens?: unknown; output_tokens?: unknown } | null;
+      model?: unknown;
+    } | null;
+    if (result && typeof result === "object" && "error" in result && result.error !== undefined && result.error !== null) {
+      const message = typeof result.error === "string" && result.error.trim() ? result.error.trim() : "Next-Edit 预测失败，请重试。";
+      throw new Error(message);
+    }
+    const rawUsage = result?.usage && typeof result.usage === "object" ? result.usage : null;
+    const inputTokens = typeof rawUsage?.input_tokens === "number" && Number.isFinite(rawUsage.input_tokens) ? rawUsage.input_tokens : 0;
+    const outputTokens = typeof rawUsage?.output_tokens === "number" && Number.isFinite(rawUsage.output_tokens) ? rawUsage.output_tokens : 0;
+    useAppStore.setState((current) => ({
+      inlineCompletionUsage: {
+        ...current.inlineCompletionUsage,
+        inputTokens: current.inlineCompletionUsage.inputTokens + inputTokens,
+        outputTokens: current.inlineCompletionUsage.outputTokens + outputTokens,
+        lastError: "",
+      },
+    }));
+    const rawPred = result?.prediction;
+    const prediction: NextEditPrediction | null = rawPred
+      && typeof rawPred === "object"
+      && typeof rawPred.start_line === "number"
+      && typeof rawPred.end_line === "number"
+      && typeof rawPred.replacement === "string"
+      ? {
+          startLine: rawPred.start_line,
+          endLine: rawPred.end_line,
+          replacement: rawPred.replacement,
+          reason: typeof rawPred.reason === "string" ? rawPred.reason : "",
+        }
+      : null;
+    return {
+      prediction,
+      usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+      model: typeof result?.model === "string" ? result.model : "",
+    };
+  } finally {
+    pendingRequestCount = Math.max(0, pendingRequestCount - 1);
+    const hasLiveRequest = pendingRequestCount > 0 && (activePredictions.size === 0 || hasPendingInlinePrediction());
+    if (!hasLiveRequest) {
+      useAppStore.setState((current) => ({ inlineCompletionUsage: { ...current.inlineCompletionUsage, pending: false } }));
+    }
+  }
+}
+
 export function triggerInlinePrediction(target: InlinePredictionTarget) {
   if (hasNonEmptyEditorSelection(target)) {
     cancelInlinePrediction(target);

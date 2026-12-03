@@ -16,8 +16,70 @@ NATIVE_IMAGE_LIMIT_BYTES = (5 * 1024 * 1024 * 3) // 4
 NATIVE_PDF_LIMIT_BYTES = 20 * 1024 * 1024
 NATIVE_PDF_PAGE_LIMIT = 100
 NATIVE_MEDIA_COUNT_LIMIT = 100
+NATIVE_MEDIA_UNIFIED_BUDGET_BYTES = 20 * 1024 * 1024
 
 PDF_MEDIA_TYPE = "application/pdf"
+
+
+def format_image_resize_notice(
+    file_name: str,
+    *,
+    original_width: int,
+    original_height: int,
+    resized_width: int,
+    resized_height: int,
+) -> str:
+    """Describe image downscaling and coordinate scale back to original pixels."""
+    scale_x = original_width / resized_width
+    scale_y = original_height / resized_height
+    return (
+        f"- {file_name}: image resized from {original_width}x{original_height} to "
+        f"{resized_width}x{resized_height}; multiply coordinates in this image by "
+        f"({scale_x:.2f}, {scale_y:.2f}) to map back to the original image."
+    )
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _extract_image_resize_dimensions(
+    source_metadata: dict[str, Any],
+    attachment: dict[str, Any],
+) -> tuple[int, int, int, int] | None:
+    def pick(*keys: str) -> int | None:
+        for container in (source_metadata, attachment):
+            for key in keys:
+                parsed = _positive_int(container.get(key))
+                if parsed is not None:
+                    return parsed
+        return None
+
+    orig_w = pick("original_width", "originalWidth")
+    orig_h = pick("original_height", "originalHeight")
+    resized_w = pick("resized_width", "resizedWidth", "width")
+    resized_h = pick("resized_height", "resizedHeight", "height")
+    if orig_w is None or orig_h is None or resized_w is None or resized_h is None:
+        return None
+    if orig_w == resized_w and orig_h == resized_h:
+        return None
+    return orig_w, orig_h, resized_w, resized_h
+
+
+def _fits_unified_media_budget(
+    total_media_bytes: int,
+    size_bytes: int,
+    max_total_media_bytes: int | None,
+) -> bool:
+    if max_total_media_bytes is None or max_total_media_bytes <= 0 or size_bytes <= 0:
+        return True
+    return total_media_bytes + size_bytes <= max_total_media_bytes
 
 @dataclass(frozen=True)
 class AttachmentInputPlan:
@@ -52,6 +114,8 @@ def build_attachment_input_plan(
     conversation_id: str = "",
     workspace_root: str = "",
     retain_native_media: bool = False,
+    emit_resize_notice: bool = False,
+    max_total_media_bytes: int | None = None,
 ) -> AttachmentInputPlan:
     """Choose native multimodal payloads and cheap artifact fallbacks.
 
@@ -68,6 +132,7 @@ def build_attachment_input_plan(
     hints: list[str] = []
     inlined_texts: list[dict[str, str]] = []
     unavailable: list[dict[str, str]] = []
+    total_media_bytes = 0
 
     for attachment in attachments:
         file_name = (
@@ -137,6 +202,9 @@ def build_attachment_input_plan(
             hints.append(f"- {file_name}: extracted text may be incomplete: {parse_warning}")
 
         used_native = False
+        within_unified_budget = _fits_unified_media_budget(
+            total_media_bytes, size_bytes, max_total_media_bytes
+        )
         if kind == "image" and data:
             metadata_hint = _attachment_source_hint(
                 artifact_id, fallback="the attachment metadata"
@@ -148,12 +216,30 @@ def build_attachment_input_plan(
                     f"- {file_name}: native media input skipped because the request already contains "
                     f"the provider maximum of {NATIVE_MEDIA_COUNT_LIMIT} media items (images/PDFs)."
                 )
+            elif not within_unified_budget:
+                hints.append(
+                    f"- {file_name}: native image input skipped because it would exceed the request's "
+                    f"unified media byte budget; use {metadata_hint} for stored metadata if needed."
+                )
             elif _fits_limit(size_bytes, NATIVE_IMAGE_LIMIT_BYTES):
                 images.append({
                     "media_type": media_type or "image/png", "data": data,
                     **({"artifact_id": artifact_id} if retain_native_media and payload is not None else {}),
                 })
+                total_media_bytes += max(0, size_bytes)
                 used_native = True
+                if emit_resize_notice:
+                    resized_dims = _extract_image_resize_dimensions(source_metadata, attachment)
+                    if resized_dims is not None:
+                        hints.append(
+                            format_image_resize_notice(
+                                file_name,
+                                original_width=resized_dims[0],
+                                original_height=resized_dims[1],
+                                resized_width=resized_dims[2],
+                                resized_height=resized_dims[3],
+                            )
+                        )
             else:
                 hints.append(
                     f"- {file_name}: native image input skipped because the file is too large; "
@@ -167,6 +253,7 @@ def build_attachment_input_plan(
             if (
                 data
                 and (retain_native_media or _supports_native_pdf(mode, capability_llm))
+                and within_unified_budget
                 and _fits_limit(size_bytes, NATIVE_PDF_LIMIT_BYTES)
                 and (page_count <= 0 or page_count <= NATIVE_PDF_PAGE_LIMIT)
                 and len(images) + len(documents) < NATIVE_MEDIA_COUNT_LIMIT
@@ -179,6 +266,7 @@ def build_attachment_input_plan(
                         **({"artifact_id": artifact_id} if retain_native_media and payload is not None else {}),
                     }
                 )
+                total_media_bytes += max(0, size_bytes)
                 used_native = True
             elif len(images) + len(documents) >= NATIVE_MEDIA_COUNT_LIMIT:
                 hints.append(
@@ -189,6 +277,11 @@ def build_attachment_input_plan(
                 hints.append(
                     f"- {file_name}: the active API format does not accept native PDF input; "
                     f"use {text_hint} for extracted text."
+                )
+            elif not within_unified_budget:
+                hints.append(
+                    f"- {file_name}: native PDF input skipped because it would exceed the request's "
+                    f"unified media byte budget; use {text_hint} for extracted text."
                 )
             elif page_count > NATIVE_PDF_PAGE_LIMIT:
                 hints.append(

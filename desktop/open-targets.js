@@ -410,9 +410,19 @@ const darwinTargets = [
       return ["-a", "TextMate", url.toString()];
     } },
 ];
-const platformTargets = process.platform === "win32" ? windowsTargets : process.platform === "darwin" ? darwinTargets : [];
+const linuxTargets = [
+  { id: "vscode", label: "VS Code", icon: "vscode.png", kind: "editor", detect: () => commandPath("code"), args: codeArgs },
+  { id: "vscodeInsiders", label: "VS Code Insiders", icon: "vscode-insiders.png", kind: "editor", detect: () => commandPath("code-insiders"), args: codeArgs },
+  { id: "cursor", label: "Cursor", icon: "cursor.png", kind: "editor", detect: () => commandPath("cursor"), args: codeArgs },
+  { id: "sublimeText", label: "Sublime Text", icon: "sublime-text.png", kind: "editor", detect: () => commandPath("subl"), args: locationArgs },
+  { id: "zed", label: "Zed", icon: "zed.png", kind: "editor", detect: () => commandPath("zed"), args: locationArgs },
+  { id: "windsurf", label: "Windsurf", icon: "vscode.png", kind: "editor", detect: () => commandPath("windsurf"), args: codeArgs },
+  { id: "antigravity", label: "Antigravity", icon: "antigravity.png", kind: "editor", detect: () => commandPath("antigravity"), args: codeArgs },
+  { id: "fileManager", label: "File Manager", icon: "file-explorer.png", kind: "fileManager", detect: () => commandPath("xdg-open"), args: file => [containingDirectory(file)] },
+];
+const platformTargets = process.platform === "win32" ? windowsTargets : process.platform === "darwin" ? darwinTargets : linuxTargets;
 
-const FILE_OPEN_TARGET_IDS = [...new Set(["minicode", "system", ...windowsTargets.map(target => target.id), ...darwinTargets.map(target => target.id)])];
+const FILE_OPEN_TARGET_IDS = [...new Set(["minicode", "system", ...windowsTargets.map(target => target.id), ...darwinTargets.map(target => target.id), ...linuxTargets.map(target => target.id)])];
 
 // On macOS getFileIcon(.app) may return a non-empty generic application icon.
 // Keep the bundled brand artwork (and terminal fallback) instead of replacing it.

@@ -1,7 +1,7 @@
 import { ProcessDisclosureChevron } from "../../components/ProcessDisclosureChevron";
 import type { AgentTurnStatus } from "../projection/project-turn";
 import { useSharedSecondTick } from "../../lib/shared-tick";
-import { useI18n, type Translate } from "../../i18n";
+import { useI18n, type Locale } from "../../i18n";
 
 type AgentProcessSummaryProps = {
   status: AgentTurnStatus;
@@ -23,12 +23,13 @@ export function AgentProcessSummary({
   position = "top",
   onToggle,
 }: AgentProcessSummaryProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const running = status === "running";
   const now = useSharedSecondTick(running && startedAt !== undefined);
   const durationLabel = formatElapsedSeconds(
     running && startedAt !== undefined ? Math.max(0, now - startedAt) : durationMs,
-    t,
+    locale,
+    !running && status !== "partial",
   );
   const displayLabel = running
     ? durationLabel
@@ -42,13 +43,9 @@ export function AgentProcessSummary({
         ? durationLabel
           ? t("处理未完成（用时 {duration}）", { duration: durationLabel })
           : t("处理未完成")
-        : status === "failed"
-          ? durationLabel
-            ? t("处理失败（用时 {duration}）", { duration: durationLabel })
-            : t("处理失败")
-          : durationLabel
-            ? t("用时 {duration}", { duration: durationLabel })
-            : t("本轮已完成");
+        : durationLabel
+          ? t("用时 {duration}", { duration: durationLabel })
+          : t("本轮已完成");
   const accessibleStatusLabel = displayLabel || t("处理完成");
   const content = (
     <span className="agent-loop-process-summary-body">
@@ -102,18 +99,19 @@ export function AgentProcessSummary({
   );
 }
 
-function formatElapsedSeconds(durationMs: number | null, t: Translate): string {
-  if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 1_000) return "";
+const durationUnits = ["day", "hour", "minute", "second"] as const;
+const durationFormatters = new Map<Locale, Intl.NumberFormat[]>();
+
+function formatElapsedSeconds(durationMs: number | null, locale: Locale, includeZero = false): string {
+  if (durationMs == null || !Number.isFinite(durationMs) || durationMs < 0 || (!includeZero && durationMs < 1_000)) return "";
   const seconds = Math.floor(durationMs / 1_000);
-  if (seconds >= 60) {
-    const minutes = Math.floor(seconds / 60);
-    const remainder = seconds % 60;
-    if (minutes >= 60) {
-      const hours = Math.floor(minutes / 60);
-      const remainingMinutes = minutes % 60;
-      return `${t("{hours}小时", { hours })}${remainingMinutes ? t("{minutes}分钟", { minutes: remainingMinutes }) : ""}${remainder ? t("{seconds}秒", { seconds: remainder }) : ""}`;
-    }
-    return `${t("{minutes}分钟", { minutes })}${remainder > 0 ? t("{seconds}秒", { seconds: remainder }) : ""}`;
+  let formatters = durationFormatters.get(locale);
+  if (!formatters) {
+    formatters = durationUnits.map(unit => new Intl.NumberFormat(locale, { style: "unit", unit, unitDisplay: "narrow" }));
+    durationFormatters.set(locale, formatters);
   }
-  return t("{seconds}秒", { seconds });
+  // Source F9dY, called by waM8, floors milliseconds and omits zero units.
+  if (seconds < 60) return formatters[3].format(seconds);
+  const values = [Math.floor(seconds / 86_400), Math.floor(seconds / 3_600) % 24, Math.floor(seconds % 3_600 / 60), seconds % 60];
+  return values.flatMap((value, index) => value ? [formatters[index].format(value)] : []).join(" ");
 }

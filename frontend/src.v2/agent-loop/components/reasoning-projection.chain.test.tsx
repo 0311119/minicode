@@ -36,10 +36,17 @@ it.each(["interrupted", "failed", "completed"] as const)("retains summary record
   expect(screen.getByText(/I will check the sources/)).toBeTruthy();
   expect(container.querySelector(".thinking-cell-summary")).toBeNull();
   expect(screen.queryByText("Checking source dates")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
-  fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
-  expect(container.querySelector(".thinking-cell-summary")).toBeNull();
-  expect(screen.getByText(/I will check the sources/)).toBeTruthy();
+  if (terminalStatus === "completed") {
+    fireEvent.click(screen.getByRole("button", { name: "收起处理步骤" }));
+    fireEvent.click(screen.getByRole("button", { name: "展开处理步骤" }));
+    expect(container.querySelector(".thinking-cell-summary")).toBeNull();
+    expect(screen.getByText(/I will check the sources/)).toBeTruthy();
+  } else {
+    expect(screen.queryByRole("button", { name: "收起处理步骤" })).toBeNull();
+    if (terminalStatus === "interrupted") {
+      expect(screen.getByRole("status", { name: "你已停止" })).toBeTruthy();
+    }
+  }
 });
 
 it("uses the latest summary once as a live status and removes it when interrupted", () => {

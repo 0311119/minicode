@@ -453,8 +453,8 @@ export const ConversationsTab = memo(function ConversationsTab({
     writeActivityViewOptions(options);
     setActivityOptions(options);
   }, []);
-  const activityGroups = useMemo(() => {
-    if (!activityView) return [];
+  const { activityGroups, activityPriority } = useMemo(() => {
+    if (!activityView) return { activityGroups: [], activityPriority: [] };
     const today = new Date();
     const yesterday = new Date(today);
     yesterday.setDate(yesterday.getDate() - 1);
@@ -464,12 +464,19 @@ export const ConversationsTab = memo(function ConversationsTab({
     const todayGroup: ActivityGroup = { key: "today", label: tr("今天"), items: [] };
     const yesterdayGroup: ActivityGroup = { key: "yesterday", label: tr("昨天"), items: [] };
     const earlierGroup: ActivityGroup = { key: "earlier", label: tr("更早"), items: [] };
-    // Codex priority: unread, running or waiting for a reply.
-    const priority = (conversation: { id: string; sessionStatus?: string; hasUnreadTurn?: boolean }) => activityOptions.priority
+    const pinnedInActivity = (conversation: { pinned?: boolean }) => activityOptions.pinned && Boolean(conversation.pinned);
+    // Codex priority: unread, running or waiting for a reply; pinned items move to the pinned section when enabled.
+    const priority = (conversation: { id: string; sessionStatus?: string; hasUnreadTurn?: boolean; pinned?: boolean }) =>
+      activityOptions.priority
+      && !pinnedInActivity(conversation)
       && (needsPriority(conversation) || retainedPriority.has(conversation.id));
     const ordered = filtered.filter(conversation => activityOptions.scheduled || conversation.threadSource !== "automation").sort((a, b) =>
       Number(priority(b)) - Number(priority(a))
+      || Number(pinnedInActivity(b)) - Number(pinnedInActivity(a))
       || new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+    const fullPriority = ordered
+      .filter(priority)
+      .map((conversation) => ({ ...conversation, treeDepth: 0 }));
     const weekday = new Intl.DateTimeFormat(locale, { weekday: "long" });
     const weekStart = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6).getTime();
     const days = new Map<string, ActivityGroup>();
@@ -477,8 +484,8 @@ export const ConversationsTab = memo(function ConversationsTab({
       const item = { ...conversation, treeDepth: 0 };
       const updated = new Date(conversation.updatedAt);
       const date = updated.toDateString();
-      if (priority(conversation)) priorityGroup.items.push(item);
-      else if (activityOptions.pinned && conversation.pinned) pinnedGroup.items.push(item);
+      if (pinnedInActivity(conversation)) pinnedGroup.items.push(item);
+      else if (priority(conversation)) priorityGroup.items.push(item);
       else if (date === today.toDateString()) todayGroup.items.push(item);
       else if (date === yesterday.toDateString()) yesterdayGroup.items.push(item);
       else if (updated.getTime() >= weekStart) {
@@ -486,10 +493,12 @@ export const ConversationsTab = memo(function ConversationsTab({
         days.get(date)!.items.push(item);
       } else earlierGroup.items.push(item);
     }
-    return [priorityGroup, pinnedGroup, todayGroup, yesterdayGroup, ...days.values(), earlierGroup].filter((group) => group.items.length > 0);
+    return {
+      activityGroups: [priorityGroup, pinnedGroup, todayGroup, yesterdayGroup, ...days.values(), earlierGroup].filter((group) => group.items.length > 0),
+      activityPriority: fullPriority,
+    };
   }, [activityView, filtered, recentLimit, tr, locale, activityOptions, retainedPriority]);
-  const activityUnread = activityGroups.flatMap(group => group.items).filter(conversation => conversation.hasUnreadTurn && conversation.readState);
-  const activityPriority = activityGroups.find(group => group.key === "priority")?.items ?? [];
+  const activityUnread = activityPriority.filter(conversation => conversation.hasUnreadTurn && conversation.readState);
   const hasReadPriority = activityPriority.some(conversation => !needsPriority(conversation));
   const archivePriorityChats = async () => {
     const targetIds = activityPriority.map(conversation => conversation.id);

@@ -178,7 +178,7 @@ export function AppearanceColors({ advanced = false, variant: requestedVariant, 
         <div className="settings-row-control"><div className="appearance-contrast-control">
           <input className="appearance-contrast-slider cursor-pointer" type="range" min={0} max={100} step={1} value={contrast}
             aria-label={t("{variant}对比度", { variant: variantLabel })}
-            style={{ background: `linear-gradient(90deg, color-mix(in srgb, ${effective.accent} 35%, ${effective.surface}) 0%, ${effective.accent} ${contrast}%, color-mix(in srgb, var(--text-primary) 12%, transparent) ${contrast}%, color-mix(in srgb, var(--text-primary) 12%, transparent) 100%)` }}
+            style={{ background: `linear-gradient(90deg, color-mix(in srgb, ${effective.accent} 35%, ${effective.surface}) 0%, ${effective.accent} 32%, ${effective.accent} 100%)` }}
             onChange={event => patchTheme({ contrast: Number(event.target.value) })} />
           <span className="appearance-contrast-value">{contrast}</span>
         </div></div>

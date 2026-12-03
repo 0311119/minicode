@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useRef, useState } from "react";
 import { ChevronRight, Pencil, Plus, Bug, FlaskConical, Play, Settings2, Trash2 } from "../lib/icons";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../stores";
@@ -8,6 +8,10 @@ import { environmentRequest, isEnvironmentConflictError, type EnvironmentDocumen
 import { openPreferredWebLink } from "../lib/open-preferred-target";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import "./SourceEnvironmentsTab.css";
+
+const LazyAdvancedTab = lazy(() =>
+  import("./AdvancedTab").then((m) => ({ default: m.AdvancedTab })),
+);
 
 type Project = { path: string; name: string; owner?: string | null };
 type ProjectEnvironmentEntry = EnvironmentDocument & {
@@ -227,6 +231,7 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
         : projectsStatus === "error" ? <div className="settings-card source-environment-project-state"><div role="alert"><span>{t("无法加载项目")}</span><p>{projectsError}</p></div><button type="button" className="settings-action-button" onClick={() => setProjectsRevision(value => value + 1)}>{t("重试")}</button></div>
         : projects.length === 0 ? <div className="settings-card source-environment-project-state source-environment-project-empty"><p>{t("尚无项目。添加项目以配置本地环境。")}</p><button type="button" className="settings-action-button" data-primary="true" onClick={() => useAppStore.setState({ projectEditTarget: "create" })}>{t("添加项目")}</button></div>
         : <div className="source-environment-projects" role="list" aria-label={t("可用项目")}>{projects.map(item => <ProjectEnvironmentGroup key={item.path} project={item} active={active} executionRoot={currentRoot} onOpen={(discovery, configPath, create) => navigate(item, discovery, configPath, create)} />)}</div>}
+      <EnvironmentAdvancedTools active={active} />
     </> : draft ? <div key={`${draft.config_path}:${editorInstanceKey}`}>
       <header className="settings-page-heading"><h2>{t("编辑本地环境")}</h2></header>
       <div className="settings-card source-environment-name"><label>{t("名称")}<input aria-label={t("环境名称")} value={draft.environment.name} disabled={busy} onChange={event => updateDraft({ ...draft.environment, name: event.target.value })} /></label></div>
@@ -250,6 +255,29 @@ export function SourceEnvironmentsTab({ active = true, hideIntroDescription = fa
 
     </> : !error && <p className="source-environment-loading" role="status">{t("正在读取本地环境…")}</p>}
   </section>;
+}
+
+function EnvironmentAdvancedTools({ active }: { active: boolean }) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <details
+      className="settings-import-history"
+      onToggle={(event) => {
+        if ((event.currentTarget as HTMLDetailsElement).open) setExpanded(true);
+      }}
+    >
+      <summary>
+        <span>{t("高级环境与诊断工具")}</span>
+        <span>{t("环境变量、诊断包、沙箱与连接工具")}</span>
+      </summary>
+      {expanded && (
+        <Suspense fallback={null}>
+          <LazyAdvancedTab active={active} />
+        </Suspense>
+      )}
+    </details>
+  );
 }
 
 function ProjectEnvironmentGroup({ project, active, executionRoot, onOpen }: { project: Project; active: boolean; executionRoot: string; onOpen: (info: ProjectEnvironmentsWithDiscovery, path: string, create?: boolean) => void }) {

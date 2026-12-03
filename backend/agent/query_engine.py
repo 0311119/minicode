@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from contextlib import AsyncExitStack, aclosing
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
@@ -855,7 +855,12 @@ class QueryEngine:
             raise TypeError("QuerySubmission session was not initialized")
         sc = submission.runtime
         if sc.permission_grants is None:
-            sc.permission_grants = session.permission_grants
+            thread_grants = getattr(
+                sc.run_context.environment_thread_runtime if sc.run_context is not None else None,
+                "permission_grants",
+                None,
+            )
+            sc.permission_grants = thread_grants if thread_grants is not None else session.permission_grants
 
         # Unpack session_context — the loop kernel no longer needs to do this.
         skill_manager = sc.skill_manager
@@ -947,6 +952,11 @@ class QueryEngine:
             token_budget=budget,
             agent_settings=settings,
             llm=session.llm,
+            base_instructions=(
+                run_context.model_execution.config.base_instructions
+                if run_context.model_execution is not None
+                else None
+            ),
             developer_instructions=(
                 run_context.model_execution.config.developer_instructions
                 if run_context.model_execution is not None
@@ -1000,6 +1010,12 @@ class QueryEngine:
                 user_message=submission.user_message,
                 max_iterations=max_iterations_limit,
             )
+            if isinstance(metadata, Mapping) and metadata.get("selected_skills"):
+                state.prompt_context["selected_skills"] = [
+                    dict(item)
+                    for item in metadata["selected_skills"]
+                    if isinstance(item, Mapping)
+                ]
         # Permission checker with workspace root.
         permission_checker = session.permission_checker
         if isinstance(permission_checker, PermissionChecker):

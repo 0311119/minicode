@@ -11,6 +11,61 @@ function chromeUserDataRoot(platform = process.platform, environment = process.e
   return path.join(home, ".config", "google-chrome");
 }
 
+function chromiumUserDataRoots(platform = process.platform, environment = process.env, home = os.homedir()) {
+  if (platform === "win32") {
+    const local = environment.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    return [
+      { source: "chrome", appName: "Google Chrome", rootPath: path.join(local, "Google", "Chrome", "User Data") },
+      { source: "edge", appName: "Microsoft Edge", rootPath: path.join(local, "Microsoft", "Edge", "User Data") },
+      { source: "brave", appName: "Brave", rootPath: path.join(local, "BraveSoftware", "Brave-Browser", "User Data") },
+      { source: "chromium", appName: "Chromium", rootPath: path.join(local, "Chromium", "User Data") },
+    ];
+  }
+  if (platform === "darwin") {
+    const support = path.join(home, "Library", "Application Support");
+    return [
+      { source: "chrome", appName: "Google Chrome", rootPath: path.join(support, "Google", "Chrome") },
+      { source: "edge", appName: "Microsoft Edge", rootPath: path.join(support, "Microsoft Edge") },
+      { source: "brave", appName: "Brave", rootPath: path.join(support, "BraveSoftware", "Brave-Browser") },
+      { source: "arc", appName: "Arc", rootPath: path.join(support, "Arc", "User Data") },
+      { source: "chromium", appName: "Chromium", rootPath: path.join(support, "Chromium") },
+    ];
+  }
+  return [
+    { source: "chrome", appName: "Google Chrome", rootPath: path.join(home, ".config", "google-chrome") },
+    { source: "edge", appName: "Microsoft Edge", rootPath: path.join(home, ".config", "microsoft-edge") },
+    { source: "brave", appName: "Brave", rootPath: path.join(home, ".config", "BraveSoftware", "Brave-Browser") },
+    { source: "chromium", appName: "Chromium", rootPath: path.join(home, ".config", "chromium") },
+  ];
+}
+
+function readChromiumBookmarks(profilePath) {
+  const file = path.join(profilePath, "Bookmarks");
+  if (!fs.existsSync(file)) return [];
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  const items = [];
+  const walk = (node, folder) => {
+    if (!node || typeof node !== "object") return;
+    if (node.type === "url" && typeof node.url === "string") {
+      try {
+        const parsedUrl = new URL(node.url);
+        if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+          items.push({ url: parsedUrl.href, title: String(node.name || parsedUrl.href), folder });
+        }
+      } catch {}
+      return;
+    }
+    if (Array.isArray(node.children)) {
+      const nextFolder = node.name ? (folder ? `${folder}/${node.name}` : String(node.name)) : folder;
+      for (const child of node.children) walk(child, nextFolder);
+    }
+  };
+  for (const rootNode of Object.values(parsed.roots || {})) {
+    walk(rootNode, "");
+  }
+  return items;
+}
+
 function createBrowserProfileImporter({ history, rootPath = chromeUserDataRoot(), temporaryRoot = os.tmpdir() }) {
   function listImportableBrowserProfiles() {
     const localStatePath = path.join(rootPath, "Local State");
@@ -66,4 +121,4 @@ function createBrowserProfileImporter({ history, rootPath = chromeUserDataRoot()
   return { listImportableBrowserProfiles, importBrowserProfile };
 }
 
-module.exports = { createBrowserProfileImporter, chromeUserDataRoot };
+module.exports = { createBrowserProfileImporter, chromeUserDataRoot, chromiumUserDataRoots, readChromiumBookmarks };

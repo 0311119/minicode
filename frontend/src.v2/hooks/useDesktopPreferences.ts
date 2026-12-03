@@ -143,6 +143,7 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
         if (hasNonOptimisticKey || optimisticEntries.length > 0) {
           publishCurrent("");
         }
+        return true;
       } catch (reason) {
         for (const entry of optimisticEntries) {
           entry.status = "failed";
@@ -164,6 +165,7 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
           pushToast(reason instanceof Error ? reason.message : String(reason), "error");
         }
         if (options?.rethrow) throw reason;
+        return false;
       } finally {
         for (const key of patchKeys) {
           const nextCount = (pendingCounts.get(key) ?? 1) - 1;
@@ -180,7 +182,7 @@ function createPreferencesOwner(api: MiniCodeDesktop) {
 
 const owners = new WeakMap<MiniCodeDesktop, ReturnType<typeof createPreferencesOwner>>();
 const webSnapshot: Snapshot = { preferences: null, error: "", loading: false, pendingKeys: EMPTY_PENDING_KEYS };
-const webOwner = { getSnapshot: () => webSnapshot, subscribe: () => () => {}, retry: async () => {}, update: async (_patch: DesktopPreferencesPatch, _options?: DesktopPreferenceUpdateOptions) => {} };
+const webOwner = { getSnapshot: () => webSnapshot, subscribe: () => () => {}, retry: async () => {}, update: async (_patch: DesktopPreferencesPatch, _options?: DesktopPreferenceUpdateOptions) => false };
 
 export function useDesktopPreferences() {
   const api = desktop();

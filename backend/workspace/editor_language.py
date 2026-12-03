@@ -17,7 +17,7 @@ class EditorDocument(BaseModel):
     model_version: int = Field(ge=1)
     path: str
     content: str
-    language: Literal["python", "yaml", "c", "cpp"] | None = None
+    language: str | None = None
 
 
 class EditorLanguageRequest(BaseModel):
@@ -29,13 +29,19 @@ class EditorLanguageRequest(BaseModel):
         "completion",
         "hover",
         "definition",
+        "typeDefinition",
+        "implementation",
         "references",
+        "documentHighlight",
         "rename",
         "signatureHelp",
         "documentSymbol",
+        "workspaceSymbol",
         "formatting",
         "diagnostics",
         "codeAction",
+        "inlayHint",
+        "semanticTokens",
     ]
     documents: list[EditorDocument] = Field(min_length=1, max_length=1000)
     line: int = Field(default=0, ge=0)
@@ -46,6 +52,7 @@ class EditorLanguageRequest(BaseModel):
     only: list[str] | None = None
     trigger_kind: int | None = None
     new_name: str = ""
+    query: str = ""
     tab_size: int = Field(default=4, ge=1, le=8)
     insert_spaces: bool = True
 
@@ -114,7 +121,19 @@ async def editor_language_lifecycle(request: EditorLanguageLifecycleOperation, *
 
 
 def _empty_language_result(method: str):
-    if method in {"diagnostics", "completion", "references", "documentSymbol", "formatting", "codeAction"}:
+    if method in {
+        "diagnostics",
+        "completion",
+        "references",
+        "documentHighlight",
+        "typeDefinition",
+        "implementation",
+        "documentSymbol",
+        "workspaceSymbol",
+        "formatting",
+        "codeAction",
+        "inlayHint",
+    }:
         return []
     if method == "rename":
         return {}
@@ -125,9 +144,11 @@ async def editor_language_request(
     service: WorkspaceService, request: EditorLanguageRequest, *, binding_token: str
 ):
     from backend.lsp.editor import (
+        CUSTOM_LSP_LANGUAGE_RE,
         EditorLanguageStateError,
         EditorLanguageStoppedError,
         editor_language_servers,
+        load_custom_editor_lsp_servers,
     )
     from backend.services.code_navigation_settings import check_code_navigation_enabled
     from backend.workspace.executor_editor import ExecutorEditorService
@@ -135,6 +156,14 @@ async def editor_language_request(
     await authenticate_editor_window(request, binding_token=binding_token)
     executor = isinstance(service, ExecutorEditorService)
     root = service.cwd.uri if executor else service.workspace_root_path()
+    custom_servers = {} if executor else load_custom_editor_lsp_servers(root)
+    allowed_languages = {"python", "yaml", "c", "cpp", "go", "rust"} | set(custom_servers.keys())
+    suffix_languages = {
+        ".py": "python", ".pyi": "python", ".yaml": "yaml", ".yml": "yaml",
+        ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
+        ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp",
+        ".go": "go", ".rs": "rust",
+    }
     documents = []
     for document in request.documents:
         if executor:
@@ -146,14 +175,12 @@ async def editor_language_request(
                 operation="read",
                 resolved_path=path,
             )
-        language = document.language or {
-            ".py": "python", ".pyi": "python", ".yaml": "yaml", ".yml": "yaml",
-            ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp",
-            ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp",
-        }.get(path.suffix.lower())
-        if language is None:
+        explicit_language = str(document.language or "").strip().lower() or None
+        language = explicit_language or suffix_languages.get(path.suffix.lower())
+        if language is None or not CUSTOM_LSP_LANGUAGE_RE.match(language) or language not in allowed_languages:
             raise HTTPException(
-                status_code=422, detail="语言服务只接受 Python、YAML、C 或 C++ 文档。"
+                status_code=422,
+                detail="语言服务只接受 Python、YAML、C、C++、Go、Rust 或已配置 lsp.servers 的文档。",
             )
         documents.append({"path": path.uri if executor else str(path), "content": document.content, "language": language,
                           "document_id": document.document_id, "model_version": document.model_version})
@@ -189,6 +216,20 @@ async def editor_language_request(
                 "end": {"line": end_line, "character": end_character},
             },
             "context": context_payload,
+        }
+    elif request.method == "semanticTokens":
+        params = {"textDocument": {"uri": path.uri if executor else path.as_uri()}}
+    elif request.method == "workspaceSymbol":
+        params = {"query": request.query}
+    elif request.method == "inlayHint":
+        end_line = request.line if request.end_line is None else request.end_line
+        end_character = request.character if request.end_character is None else request.end_character
+        params = {
+            "textDocument": {"uri": path.uri if executor else path.as_uri()},
+            "range": {
+                "start": {"line": request.line, "character": request.character},
+                "end": {"line": end_line, "character": end_character},
+            },
         }
     else:
         params = {

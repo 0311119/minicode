@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { SelectMenu } from "../components/SelectMenu";
 import { desktop, isDesktop, type NotificationSound } from "../desktop/runtime";
@@ -6,21 +6,103 @@ import { useDesktopPreferences } from "../hooks/useDesktopPreferences";
 import { notificationSoundWav } from "./notificationSoundImport";
 import { pushToast } from "./ToastContainer";
 
+type NotificationPermissionState = "enabled" | "disabled" | "not-determined" | null;
+
 export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
   const { t } = useI18n();
   const desktopRuntime = isDesktop();
+  const api = desktop();
+  const hostPlatform = api?.platformInfo?.platform
+    ?? (/Win/i.test(navigator.platform) ? "win32" : /Mac/i.test(navigator.platform) ? "darwin" : "linux");
+  const isWindows = hostPlatform === "win32";
+  const supportedPlatform = hostPlatform === "darwin" || hostPlatform === "win32";
+  const canQueryHostPermission = desktopRuntime
+    && api?.notificationPermissionsSupported !== false
+    && supportedPlatform
+    && typeof api?.getNotificationPermissionStatus === "function";
   const { preferences, error, loading, pendingKeys, update, retry } = useDesktopPreferences();
   const [soundSaving, setSoundSaving] = useState(false);
   const soundSavingRef = useRef(false);
   const previewControllerRef = useRef<AbortController | null>(null);
   const previewInFlightRef = useRef(false);
+  const [hostPermissionStatus, setHostPermissionStatus] = useState<NotificationPermissionState>(null);
+  const [permissionLoading, setPermissionLoading] = useState<boolean>(canQueryHostPermission);
+  const [openingSettings, setOpeningSettings] = useState(false);
+
+  const refreshPermissionStatus = useCallback(async () => {
+    const currentApi = desktop();
+    const fn = currentApi?.getNotificationPermissionStatus;
+    if (!canQueryHostPermission || typeof fn !== "function") {
+      setPermissionLoading(false);
+      return;
+    }
+    setPermissionLoading(true);
+    try {
+      const nextStatus = await fn();
+      setHostPermissionStatus(nextStatus ?? null);
+    } catch {
+      setHostPermissionStatus(null);
+    } finally {
+      setPermissionLoading(false);
+    }
+  }, [canQueryHostPermission]);
+
+  useEffect(() => {
+    if (!canQueryHostPermission) {
+      setPermissionLoading(false);
+      return;
+    }
+    void refreshPermissionStatus();
+    const onFocus = () => {
+      void refreshPermissionStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [canQueryHostPermission, refreshPermissionStatus]);
+
+  const effectivePermissionStatus: NotificationPermissionState = (() => {
+    if (!desktopRuntime || api?.notificationPermissionsSupported === false || !supportedPlatform) {
+      return null;
+    }
+    if (canQueryHostPermission) {
+      return hostPermissionStatus;
+    }
+    if (typeof Notification !== "undefined") {
+      if (Notification.permission === "denied") return "disabled";
+      if (Notification.permission === "granted") return "enabled";
+    }
+    return null;
+  })();
+
+  const permissionDeniedOrPending = effectivePermissionStatus === "disabled" || effectivePermissionStatus === "not-determined";
+  const permissionBlocked = Boolean(
+    (canQueryHostPermission && permissionLoading) || permissionDeniedOrPending,
+  );
+  const controlsDisabled = !active || permissionBlocked;
   const soundPending = soundSaving || Boolean(pendingKeys?.has("notificationSound"));
-  const soundDisabled = !active || soundPending;
+  const soundDisabled = controlsDisabled || soundPending;
 
   useEffect(() => () => {
     previewControllerRef.current?.abort();
     previewControllerRef.current = null;
   }, []);
+
+  const handleOpenSettings = async () => {
+    if (openingSettings) return;
+    setOpeningSettings(true);
+    try {
+      const openFn = desktop()?.openNotificationSettings;
+      if (typeof openFn !== "function") {
+        throw new Error("Notification settings unavailable");
+      }
+      await openFn();
+      await refreshPermissionStatus();
+    } catch {
+      pushToast(t(isWindows ? "无法打开 Windows 设置" : "无法打开系统设置"), "error");
+    } finally {
+      setOpeningSettings(false);
+    }
+  };
 
   const startSoundPreview = (sound: NotificationSound, controller: AbortController) => {
     const api = desktop();
@@ -67,7 +149,10 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
       } else {
         sound = value === "custom" ? sound : value as "default" | "classic" | "none";
         startSoundPreview(sound, controller);
-        await update({ notificationSound: sound });
+        const saved = await update({ notificationSound: sound });
+        if ((saved as unknown) === false) {
+          controller.abort();
+        }
       }
     } catch (reason) {
       controller.abort();
@@ -103,6 +188,30 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
 
   return (
     <div className="settings-general-groups">
+      {permissionDeniedOrPending && (
+        <section className="settings-group" role="status">
+          <div className="settings-card">
+            <div className="settings-row settings-row-compact">
+              <div className="settings-row-copy">
+                <div className="settings-row-title">{t("系统通知权限未开启")}</div>
+                <div className="settings-row-description">
+                  {t("当前系统或应用上下文未授予通知权限，请在系统设置中开启通知以接收完成和审批提醒。")}
+                </div>
+              </div>
+              <div className="settings-row-control">
+                <button
+                  type="button"
+                  className="settings-action-button"
+                  disabled={!active || openingSettings}
+                  onClick={() => void handleOpenSettings()}
+                >
+                  {t(isWindows ? "打开 Windows 设置" : "打开系统设置")}
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
       <section className="settings-group">
         <div className="settings-card">
           <div className="settings-row settings-row-compact">
@@ -115,9 +224,12 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
                 ariaLabel={t("轮次完成通知")}
                 className="settings-select settings-select-regular"
                 align="end"
-                disabled={!active}
+                disabled={controlsDisabled}
                 value={preferences.turnCompletionNotifications}
-                onValueChange={(value) => void update({ turnCompletionNotifications: value as typeof preferences.turnCompletionNotifications })}
+                onValueChange={(value) => {
+                  if (controlsDisabled) return;
+                  void update({ turnCompletionNotifications: value as typeof preferences.turnCompletionNotifications });
+                }}
               >
                 <option value="never">{t("从不")}</option>
                 <option value="onlyWhenUnfocused">{t("仅在应用未聚焦时")}</option>
@@ -142,8 +254,11 @@ export const NotificationsTab = ({ active = true }: { active?: boolean }) => {
                   aria-label={label}
                   aria-checked={preferences[key]}
                   data-active={preferences[key]}
-                  disabled={!active}
-                  onClick={() => void update({ [key]: !preferences[key] })}
+                  disabled={controlsDisabled}
+                  onClick={() => {
+                    if (controlsDisabled) return;
+                    void update({ [key]: !preferences[key] });
+                  }}
                 >
                   <span />
                 </button>

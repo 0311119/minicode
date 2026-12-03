@@ -1,0 +1,415 @@
+import { useMemo, useState } from "react";
+import { SelectMenu } from "../components/SelectMenu";
+import { usePluginViewerCatalog } from "../hooks/usePluginViewerCatalog";
+import { useSettingsHost } from "../hooks/useSettingsHost";
+import { useI18n } from "../i18n";
+import { LoaderCircle, Trash2 } from "../lib/icons";
+import {
+  BUILT_IN_VIEWER_SELECTION,
+  matchingFileViewers,
+  matchingUrlServersForOrigin,
+  pluginViewerIdentity,
+  resolvePreferredFileViewer,
+  savedUrlOrigins,
+  visibleViewerExtensionsForHost,
+  type PluginFileViewer,
+  type PluginUrlViewerServer,
+  type PreferredViewersMap,
+} from "../lib/plugin-viewer-preferences";
+import {
+  removePreferredUrlViewer,
+  savePreferredFileViewer,
+  savePreferredUrlViewer,
+  usePluginViewerPreferences,
+} from "../lib/plugin-viewer-store";
+import { SettingsHostIcon } from "./SettingsHostIcon";
+import "./FileTypeHandlersTab.css";
+
+interface FileExtensionRowProps {
+  hostId: string;
+  extension: string;
+  catalog: readonly PluginFileViewer[];
+  preferredViewers: PreferredViewersMap;
+}
+
+function FileExtensionRow({
+  hostId,
+  extension,
+  catalog,
+  preferredViewers,
+}: FileExtensionRowProps) {
+  const { t: tr } = useI18n();
+  const [pendingSelection, setPendingSelection] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
+
+  const probeFilename = `.${extension}`;
+  const matching = useMemo(
+    () =>
+      matchingFileViewers(probeFilename, catalog).sort((a, b) =>
+        a.title.localeCompare(b.title),
+      ),
+    [catalog, probeFilename],
+  );
+
+  const resolvedSelection = resolvePreferredFileViewer(
+    hostId,
+    probeFilename,
+    matching,
+    preferredViewers,
+  );
+
+  // Match Codex qV5Y: keep attempted selection visible while saving or after a failed write.
+  const displayedSelection =
+    saving || saveFailed ? pendingSelection ?? resolvedSelection : resolvedSelection;
+
+  const selectedViewer =
+    displayedSelection && displayedSelection !== BUILT_IN_VIEWER_SELECTION
+      ? matching.find((viewer) => pluginViewerIdentity(viewer) === displayedSelection)
+      : undefined;
+
+  const selectedLabel =
+    displayedSelection === BUILT_IN_VIEWER_SELECTION
+      ? tr("内置")
+      : selectedViewer?.title ?? tr("未设置");
+
+  const selectValue =
+    displayedSelection === BUILT_IN_VIEWER_SELECTION
+      ? BUILT_IN_VIEWER_SELECTION
+      : selectedViewer
+        ? displayedSelection!
+        : "";
+
+  const commitSelection = async (nextSelection: string) => {
+    setPendingSelection(nextSelection);
+    setSaving(true);
+    setSaveFailed(false);
+    try {
+      await savePreferredFileViewer(hostId, extension, nextSelection);
+      setPendingSelection(null);
+      setSaveFailed(false);
+    } catch {
+      setSaveFailed(true);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="file-type-handlers-row" data-file-viewer-extension={extension}>
+      <div className="file-type-handlers-row-main">
+        <span className="file-type-handlers-ext">.{extension}</span>
+        <div className="file-type-handlers-controls">
+          <SelectMenu
+            className="settings-select file-type-handlers-select"
+            ariaLabel={tr("选择 .{v0} 文件的查看器", { v0: extension })}
+            value={selectValue}
+            selectedLabel={selectedLabel}
+            align="end"
+            menuWidth={220}
+            sideOffset={6}
+            disabled={saving}
+            onValueChange={(nextValue) => {
+              if (!nextValue || nextValue === displayedSelection) return;
+              void commitSelection(nextValue);
+            }}
+          >
+            <option value={BUILT_IN_VIEWER_SELECTION}>{tr("内置")}</option>
+            {matching.map((viewer) => {
+              const identity = pluginViewerIdentity(viewer);
+              return (
+                <option key={identity} value={identity}>
+                  {viewer.title}
+                </option>
+              );
+            })}
+          </SelectMenu>
+        </div>
+      </div>
+      {saveFailed && (
+        <div className="file-type-handlers-alert" role="alert">
+          <span>{tr("无法保存你的文件处理程序偏好设置")}</span>
+          <button
+            type="button"
+            className="settings-action-button"
+            aria-busy={saving}
+            disabled={saving}
+            onClick={() => {
+              if (pendingSelection) void commitSelection(pendingSelection);
+            }}
+          >
+            {tr("重试")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface UrlOriginRowProps {
+  preferenceKey: string;
+  origin: string;
+  serverKey: string;
+  urlViewers: readonly PluginUrlViewerServer[];
+}
+
+function UrlOriginRow({
+  preferenceKey,
+  origin,
+  serverKey,
+  urlViewers,
+}: UrlOriginRowProps) {
+  const { t: tr } = useI18n();
+  const [busy, setBusy] = useState(false);
+  const [failedAction, setFailedAction] = useState<
+    { kind: "save"; serverKey: string } | { kind: "remove" } | null
+  >(null);
+
+  const matchingServers = useMemo(
+    () => matchingUrlServersForOrigin(origin, urlViewers),
+    [origin, urlViewers],
+  );
+
+  const displayedServerKey =
+    failedAction?.kind === "save" ? failedAction.serverKey : serverKey;
+  const matchedTitle = matchingServers.get(displayedServerKey);
+  const selectedLabel = matchedTitle ?? tr("不可用");
+
+  const runSave = async (nextServerKey: string) => {
+    setBusy(true);
+    setFailedAction(null);
+    try {
+      await savePreferredUrlViewer(preferenceKey, nextServerKey);
+    } catch {
+      setFailedAction({ kind: "save", serverKey: nextServerKey });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const runRemove = async () => {
+    setBusy(true);
+    setFailedAction(null);
+    try {
+      await removePreferredUrlViewer(preferenceKey);
+    } catch {
+      setFailedAction({ kind: "remove" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="file-type-handlers-row" data-url-viewer-origin={origin}>
+      <div className="file-type-handlers-row-main">
+        <span className="file-type-handlers-origin">{origin}</span>
+        <div className="file-type-handlers-controls">
+          <SelectMenu
+            className="settings-select file-type-handlers-select"
+            ariaLabel={tr("选择 {v0} 的 URL 查看器", { v0: origin })}
+            value={matchedTitle ? displayedServerKey : ""}
+            selectedLabel={selectedLabel}
+            align="end"
+            menuWidth={220}
+            sideOffset={6}
+            disabled={busy || matchingServers.size === 0}
+            onValueChange={(nextKey) => {
+              if (!nextKey || nextKey === serverKey) return;
+              void runSave(nextKey);
+            }}
+          >
+            {Array.from(matchingServers.entries()).map(([key, title]) => (
+              <option key={key} value={key}>
+                {title}
+              </option>
+            ))}
+          </SelectMenu>
+          <button
+            type="button"
+            className="file-type-handlers-remove"
+            aria-label={tr("移除 {v0} 的 URL 查看器", { v0: origin })}
+            title={tr("移除 {v0} 的 URL 查看器", { v0: origin })}
+            disabled={busy}
+            onClick={() => {
+              void runRemove();
+            }}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+      {failedAction && (
+        <div className="file-type-handlers-alert" role="alert">
+          <span>{tr("无法保存你的文件处理程序偏好设置")}</span>
+          <button
+            type="button"
+            className="settings-action-button"
+            aria-busy={busy}
+            disabled={busy}
+            onClick={() => {
+              if (failedAction.kind === "save") {
+                void runSave(failedAction.serverKey);
+              } else {
+                void runRemove();
+              }
+            }}
+          >
+            {tr("重试")}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export const FileTypeHandlersTab = ({ active = true }: { active?: boolean }) => {
+  const { t: tr } = useI18n();
+  const { hosts, hostId, error: hostError, loadHosts, selectHost } = useSettingsHost(active);
+  const { preferredViewers, preferredUrlViewers } = usePluginViewerPreferences();
+  const catalogState = usePluginViewerCatalog(hostId, active);
+
+  const extensions = useMemo(
+    () =>
+      visibleViewerExtensionsForHost(
+        hostId,
+        preferredViewers,
+        catalogState.catalog.fileViewers,
+      ),
+    [catalogState.catalog.fileViewers, hostId, preferredViewers],
+  );
+
+  const urlEntries = useMemo(
+    () => savedUrlOrigins(preferredUrlViewers),
+    [preferredUrlViewers],
+  );
+
+  const showCatalogLoading =
+    catalogState.isPending && catalogState.catalog.fileViewers.length === 0;
+  const showFilesSection =
+    extensions.length > 0 || catalogState.isError || showCatalogLoading;
+  const showUrlsSection = urlEntries.length > 0;
+
+  return (
+    <div className="file-type-handlers-tab" data-settings-file-type-handlers-host={hostId}>
+      {hosts.length > 1 && (
+        <div className="file-type-handlers-host-row">
+          <span className="file-type-handlers-host-label">{tr("主机")}</span>
+          <SelectMenu
+            className="settings-select"
+            ariaLabel={tr("选择查看器主机")}
+            value={hostId}
+            align="end"
+            menuWidth={240}
+            sideOffset={6}
+            menuTitle={tr("主机")}
+            optionListMaxHeight={160}
+            disabled={!active}
+            onOpen={() => {
+              void loadHosts();
+            }}
+            onValueChange={selectHost}
+            renderOptionIcon={(value) => {
+              const found = hosts.find((h) => h.id === value);
+              return found ? <SettingsHostIcon host={found} /> : null;
+            }}
+          >
+            {hosts.map((host) => (
+              <option key={host.id} value={host.id}>
+                {host.kind === "local" ? tr("本地主机") : host.displayName}
+              </option>
+            ))}
+          </SelectMenu>
+        </div>
+      )}
+
+      {hostError && (
+        <p role="alert" className="file-type-handlers-alert">
+          {hostError}
+        </p>
+      )}
+
+      {showFilesSection && (
+        <section
+          className="file-type-handlers-section"
+          data-settings-section="file-type-handlers-files"
+        >
+          <header className="settings-section-heading-row">
+            <div>
+              <div className="settings-section-title">{tr("文件")}</div>
+              <p className="settings-section-description">
+                {tr("选择用于打开特定扩展名文件的插件。")}
+              </p>
+            </div>
+          </header>
+          <div className="settings-card">
+            {extensions.map((extension) => (
+              <FileExtensionRow
+                key={`${hostId}\0${extension}`}
+                hostId={hostId}
+                extension={extension}
+                catalog={catalogState.catalog.fileViewers}
+                preferredViewers={preferredViewers}
+              />
+            ))}
+            {catalogState.isError ? (
+              <div className="file-type-handlers-status-row" role="alert">
+                <span>{tr("无法加载文件处理程序")}</span>
+                <button
+                  type="button"
+                  className="settings-action-button"
+                  aria-busy={catalogState.isFetching}
+                  disabled={catalogState.isFetching}
+                  onClick={catalogState.refetch}
+                >
+                  {tr("重试")}
+                </button>
+              </div>
+            ) : showCatalogLoading ? (
+              <div className="file-type-handlers-status-row" role="status">
+                <span className="file-type-handlers-loading">
+                  <LoaderCircle className="settings-spin" aria-hidden="true" />
+                  <span>{tr("正在加载文件处理程序")}</span>
+                </span>
+              </div>
+            ) : null}
+          </div>
+        </section>
+      )}
+
+      {showUrlsSection && (
+        <section
+          className="file-type-handlers-section"
+          data-settings-section="file-type-handlers-urls"
+        >
+          <header className="settings-section-heading-row">
+            <div>
+              <div className="settings-section-title">{tr("URL")}</div>
+              <p className="settings-section-description">
+                {tr("选择用于打开特定来源链接的插件。")}
+              </p>
+            </div>
+          </header>
+          <div className="settings-card">
+            {urlEntries.map((entry) => (
+              <UrlOriginRow
+                key={entry.preferenceKey}
+                preferenceKey={entry.preferenceKey}
+                origin={entry.origin}
+                serverKey={entry.serverKey}
+                urlViewers={catalogState.catalog.urlViewers}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {!showFilesSection && !showUrlsSection && (
+        <div className="settings-card">
+          <div className="file-type-handlers-empty">
+            {tr("当前主机尚未配置或安装文件与 URL 查看器插件。")}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

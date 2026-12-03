@@ -6,7 +6,7 @@ import os
 from copy import deepcopy
 from pathlib import PurePosixPath, PureWindowsPath
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from backend.mcp.policy import mcp_policy_from_requirements
 from backend.workspace.executor_paths import ExecutorPath
@@ -29,6 +29,37 @@ class MCPExecutionBinding:
     workspace_root_uris: tuple[str, ...]
     remote_env_policy: dict
     bearer_token_env_var: str | None
+
+
+def _resolve_mcp_startup_policy(
+    *,
+    is_subagent: bool,
+    feature_flags: Any,
+    config_stack: Any,
+) -> str:
+    """Resolve LazyWhenCached vs Eager MCP startup policy."""
+    if is_subagent:
+        return "LazyWhenCached"
+    raw_env = os.environ.get("MINICODE_MCP_LAZY_STARTUP")
+    if raw_env is not None:
+        normalized = raw_env.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return "LazyWhenCached"
+        if normalized in {"0", "false", "no", "off"}:
+            return "Eager"
+    if feature_flags is not None and (
+        feature_flags.enabled("mcp_lazy_startup")
+        or feature_flags.enabled("mcp_connection_sharing")
+    ):
+        return "LazyWhenCached"
+    if config_stack is not None:
+        try:
+            effective = config_stack.effective_config()
+            if isinstance(effective, dict) and effective.get("mcp_lazy_startup") is True:
+                return "LazyWhenCached"
+        except Exception:
+            pass
+    return "Eager"
 
 
 def remote_mcp_environment_policy(names: tuple[str, ...]) -> dict:
@@ -333,6 +364,22 @@ async def prepare_environment_capabilities(*, turn_environments, host_skill_mana
         skills.attach_executor_catalog(catalog)
         prepared.discoveries = discoveries
         source = host_mcp_manager
+        from backend.config import load_config_layer_stack
+
+        source_stack = (
+            config_stack
+            if config_stack is not None
+            else load_config_layer_stack(
+                cwd=source.workspace_root if source is not None else None,
+                requirements_path=source._requirements_path if source is not None else None,
+                managed_settings_dir=source._managed_settings_dir if source is not None else None,
+            )
+        )
+        startup_policy = _resolve_mcp_startup_policy(
+            is_subagent=is_subagent,
+            feature_flags=feature_flags,
+            config_stack=source_stack,
+        )
         manager = MCPServerManager(config_path=source._config_path if source is not None else None,
             workspace_root=source.workspace_root if source is not None else None,
             elicitation_handler=(client_interaction_handler if client_interaction_handler is not None
@@ -341,25 +388,13 @@ async def prepare_environment_capabilities(*, turn_environments, host_skill_mana
             managed_settings_dir=source._managed_settings_dir if source is not None else None,
             requirements_path=source._requirements_path if source is not None else None,
             environment_runtime=runtime, runtime_configs=(),
-            startup_policy="LazyWhenCached" if is_subagent else "Eager",
+            startup_policy=startup_policy,
             optional_startup_grace_ms=optional_startup_grace_ms, feature_flags=feature_flags,
             source_manager=source)
         prepared.mcp_manager = manager
         prepared.owns_mcp_manager = True
         # Dynamic kernels are admitted only after this step captures its
         # model/network scope and receiving owner; they are not host config.
-        from backend.config import load_config_layer_stack
-
-        config_owner = source if source is not None else manager
-        source_stack = (
-            config_stack
-            if config_stack is not None
-            else load_config_layer_stack(
-                cwd=config_owner.workspace_root,
-                requirements_path=config_owner._requirements_path,
-                managed_settings_dir=config_owner._managed_settings_dir,
-            )
-        )
         configs = {config.name: deepcopy(config) for config in source.load_config(config_stack=source_stack)
             if not config.source.startswith((NODE_COMPANION_SOURCE, CUA_COMPANION_SOURCE))} if source is not None else {}
         warnings = [*resolution_warnings, *catalog.warnings]

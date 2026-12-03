@@ -3,13 +3,15 @@ from __future__ import annotations
 from backend.async_cleanup import to_thread_cancel_safe
 
 import asyncio
+import base64
 from contextlib import aclosing, asynccontextmanager, suppress
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .models import (
@@ -25,6 +27,7 @@ from .models import (
     WorkspaceGitWorktreeRestoreRequest,
     WorkspaceGitWorktreeRestoreResponse,
     WorkspaceFileUpdateRequest,
+    WorkspacePathCopyRequest,
     WorkspacePathRenameRequest,
     WorkspacePathResponse,
     WorkspaceProjectIndexResponse,
@@ -54,10 +57,51 @@ from .text_search import WorkspaceTextSearchRequest, search_workspace_text
 from .file_content_search import WorkspaceFileContentSearchRequest, file_search_directory, resolve_file_search_roots, stream_file_content_search
 from .file_search_ripgrep import RemoteRipgrep
 from .editor_language import EditorLanguageRequest, EditorLanguageLifecycleOperation, editor_language_request, editor_language_lifecycle
-from .editor_ai import EditorCompletionRequest, editor_completion_response
+from .editor_ai import (
+    EditorCompletionRequest,
+    EditorNextEditRequest,
+    editor_completion_response,
+    editor_next_edit_response,
+)
 from .delivery import GitDeliveryRequest, git_delivery_action, git_delivery_status
 from .git_message_generation import GitMessageRequest, generate_git_message
 from .environment_setup import EnvironmentSetupRequest, environment_setup_response, environment_setup_status
+
+
+class WorkspaceTestRunRequest(BaseModel):
+    workspace_root: str = Field(..., min_length=1)
+    framework: Literal["pytest", "vitest"]
+    path: str = Field(..., min_length=1)
+    case_name: str | None = None
+    timeout_seconds: float = Field(default=60.0, ge=1.0, le=180.0)
+
+
+class WorkspaceDebugLaunchRequest(BaseModel):
+    workspace_root: str = Field(..., min_length=1)
+    program: str = Field(..., min_length=1)
+    args: list[str] = Field(default_factory=list)
+    breakpoints: dict[str, list[int]] = Field(default_factory=dict)
+    conditions: dict[str, dict[int, str]] = Field(default_factory=dict)
+    stop_on_entry: bool = False
+
+
+class WorkspaceDebugBreakpointsRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    lines: list[int] = Field(default_factory=list)
+    conditions: dict[int, str] = Field(default_factory=dict)
+
+
+class WorkspaceDebugActionRequest(BaseModel):
+    action: Literal["continue", "next", "stepIn", "stepOut", "terminate"]
+
+
+class WorkspaceDebugEvaluateRequest(BaseModel):
+    expression: str = Field(..., min_length=1, max_length=1000)
+    frame_id: int | None = None
+
+
+class WorkspaceLatexCompileRequest(BaseModel):
+    path: str = Field(..., min_length=1)
 
 
 def create_workspace_router() -> APIRouter:
@@ -189,7 +233,7 @@ def create_workspace_router() -> APIRouter:
                     if editor_root is None and browser and not conversation.workspace_root and not conversation.worktree_path and conversation.projectless_browser_root:
                         editor_root = ExecutorPath.parse(_browser_service(session_id, conversation_id, root).workspace_root_path().as_uri())
                 application_config = session.config
-                if request.url.path == "/api/workspace/inline-completion":
+                if request.url.path in {"/api/workspace/inline-completion", "/api/workspace/next-edit"}:
                     from backend.config import load_config
                     workspace_root = session.session_lifecycle.workspace_root_for_conversation(conversation)
                     application_config = await to_thread_cancel_safe(load_config, cwd=workspace_root)
@@ -406,6 +450,225 @@ def create_workspace_router() -> APIRouter:
         target = service if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote else _local_service(service)
         return await editor_language_http_request(http_request, target, request, binding_token=window_binding_token)
 
+    @router.get("/tests")
+    async def workspace_tests_api(
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace test discovery is unavailable.")
+        from .test_discovery import discover_workspace_tests
+
+        return await asyncio.to_thread(discover_workspace_tests, _local_service(service).workspace_root_path())
+
+    @router.post("/tests/run")
+    async def workspace_tests_run_api(
+        request: WorkspaceTestRunRequest,
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace test execution is unavailable.")
+        from .test_discovery import run_workspace_test
+
+        try:
+            return await asyncio.to_thread(
+                run_workspace_test,
+                _local_service(service).workspace_root_path(),
+                framework=request.framework,
+                relative_path=request.path,
+                case_name=request.case_name,
+                timeout_seconds=request.timeout_seconds,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/semantic-search")
+    async def workspace_semantic_search_api(
+        workspace_root: str = Query(..., min_length=1),
+        query: str = Query(default=""),
+        limit: int = Query(default=8, ge=1, le=20),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace semantic search is unavailable.")
+        from .semantic_index import search_workspace_semantic
+
+        return await asyncio.to_thread(
+            search_workspace_semantic,
+            _local_service(service).workspace_root_path(),
+            query,
+            limit=limit,
+        )
+
+    @router.post("/debug/launch")
+    async def workspace_debug_launch_api(
+        request: WorkspaceDebugLaunchRequest,
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            return await get_dap_session_manager().launch_session(
+                _local_service(service).workspace_root_path(),
+                program=request.program,
+                args=request.args,
+                breakpoints=request.breakpoints,
+                conditions=request.conditions,
+                stop_on_entry=request.stop_on_entry,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @router.get("/debug/sessions/{session_id}")
+    async def workspace_debug_session_api(
+        session_id: str,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            return get_dap_session_manager().get(session_id).snapshot()
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @router.post("/debug/sessions/{session_id}/breakpoints")
+    async def workspace_debug_breakpoints_api(
+        session_id: str,
+        request: WorkspaceDebugBreakpointsRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            session = get_dap_session_manager().get(session_id)
+            bps = await session.set_breakpoints(
+                request.path,
+                request.lines,
+                conditions=request.conditions,
+            )
+            return {"breakpoints": bps, "session": session.snapshot()}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/debug/sessions/{session_id}/action")
+    async def workspace_debug_action_api(
+        session_id: str,
+        request: WorkspaceDebugActionRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            session = get_dap_session_manager().get(session_id)
+            return await session.control(request.action)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/debug/sessions/{session_id}/evaluate")
+    async def workspace_debug_evaluate_api(
+        session_id: str,
+        request: WorkspaceDebugEvaluateRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            session = get_dap_session_manager().get(session_id)
+            return await session.evaluate(request.expression, frame_id=request.frame_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/debug/sessions/{session_id}/frames/{frame_id}/variables")
+    async def workspace_debug_frame_variables_api(
+        session_id: str,
+        frame_id: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            session = get_dap_session_manager().get(session_id)
+            return {"variables": await session.get_frame_variables(frame_id)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/debug/sessions/{session_id}/variables/{variables_reference}")
+    async def workspace_debug_child_variables_api(
+        session_id: str,
+        variables_reference: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote workspace DAP debugging is unavailable.")
+        _local_service(service)
+        from .dap_debugger import get_dap_session_manager
+
+        try:
+            session = get_dap_session_manager().get(session_id)
+            return {"variables": await session.get_variables(variables_reference)}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/language/servers")
+    async def workspace_language_servers_api(
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        from backend.lsp.editor import load_custom_editor_lsp_servers
+
+        resolved_root = (
+            service.workspace_root_path()
+            if hasattr(service, "workspace_root_path")
+            else workspace_root
+        )
+        custom = await asyncio.to_thread(load_custom_editor_lsp_servers, resolved_root)
+        return {
+            "builtin": ["python", "yaml", "c", "cpp", "go", "rust"],
+            "custom": [
+                {
+                    "language": lang,
+                    "server_id": spec["server_id"],
+                    "display_name": spec["server_id"],
+                }
+                for lang, spec in sorted(custom.items())
+            ],
+        }
+
     @router.post("/language/lifecycle")
     async def workspace_language_lifecycle_api(
         request: EditorLanguageLifecycleOperation,
@@ -424,6 +687,17 @@ def create_workspace_router() -> APIRouter:
             from .editor_ai import executor_editor_completion_response
             return await executor_editor_completion_response(service, request)
         return editor_completion_response(service, request)
+
+    @router.post("/next-edit")
+    async def workspace_next_edit_api(
+        request: EditorNextEditRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        if isinstance(service, ExecutorEditorService):
+            from .editor_ai import executor_editor_next_edit_response
+            return await executor_editor_next_edit_response(service, request)
+        return await editor_next_edit_response(service, request)
 
     @router.get("/git/delivery")
     async def workspace_git_delivery_status(workspace_root: str = Query(..., min_length=1), service=Depends(_request_service)):
@@ -485,6 +759,73 @@ def create_workspace_router() -> APIRouter:
     async def workspace_git_generate_message(request: GitMessageRequest, http_request: Request, workspace_root: str = Query(..., min_length=1), service=Depends(_request_service)):
         from .executor_commands import workbench_http_request
         return await workbench_http_request(http_request, generate_git_message(service, request))
+
+    @router.get("/github/prs")
+    async def workspace_github_prs_api(
+        workspace_root: str = Query(..., min_length=1),
+        state: str = Query(default="open"),
+        limit: int = Query(default=30, ge=1, le=100),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote Pull Requests lookup is unavailable.")
+        from backend.services.github_service import GitHubCommandError, list_pull_requests
+
+        try:
+            return await list_pull_requests(_local_service(service).workspace_root_path(), state=state, limit=limit)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubCommandError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.get("/github/prs/{number}")
+    async def workspace_github_pr_detail_api(
+        number: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote Pull Requests lookup is unavailable.")
+        from backend.services.github_service import GitHubCommandError, get_pull_request_detail
+
+        try:
+            return await get_pull_request_detail(_local_service(service).workspace_root_path(), number)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubCommandError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/github/prs/{number}/checkout")
+    async def workspace_github_pr_checkout_api(
+        number: int,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote Pull Requests checkout is unavailable.")
+        from backend.services.github_service import GitHubCommandError, checkout_pull_request
+
+        try:
+            return await checkout_pull_request(_local_service(service).workspace_root_path(), number)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except GitHubCommandError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @router.post("/latex/compile")
+    async def workspace_latex_compile_api(
+        request: WorkspaceLatexCompileRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> dict[str, Any]:
+        if isinstance(service, ExecutorEditorService) and service.context.turn_environment.is_remote:
+            raise HTTPException(status_code=501, detail="Remote LaTeX compilation is unavailable.")
+        from .latex_compiler import compile_latex_file
+
+        try:
+            return await compile_latex_file(_local_service(service).workspace_root_path(), request.path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @router.get("/project-index", response_model=WorkspaceProjectIndexResponse)
     async def workspace_project_index_api(
@@ -557,6 +898,42 @@ def create_workspace_router() -> APIRouter:
         """Return a bounded, parser-backed preview for a workspace deliverable."""
         return await _call(service, "preview_file", path)
 
+    @router.get("/hex")
+    async def workspace_hex_file_api(
+        path: str = Query(..., min_length=1),
+        workspace_root: str = Query(..., min_length=1),
+        offset: int = Query(0, ge=0),
+        limit: int = Query(4096, ge=1, le=16384),
+        service=Depends(_request_service),
+    ) -> dict[str, object]:
+        """Return a bounded paginated binary slice encoded as base64 for Hex viewer."""
+        if isinstance(service, ExecutorEditorService):
+            raise HTTPException(status_code=501, detail="远端执行环境暂不支持分页十六进制读取。")
+
+        def _read_page() -> dict[str, object]:
+            resolved = service.resolve_workspace_path(path, follow_final_symlink=False)
+            service.ensure_editor_file_allowed(
+                service.workspace_root_path() / service.normalize_workspace_relative(path),
+                operation="read",
+                resolved_path=resolved,
+            )
+            if not resolved.is_file():
+                raise HTTPException(status_code=404, detail=f"未找到文件：{path}")
+            size_bytes = resolved.stat().st_size
+            clamped_offset = min(max(0, offset), size_bytes)
+            with resolved.open("rb") as fh:
+                fh.seek(clamped_offset)
+                chunk = fh.read(limit)
+            return {
+                "path": path,
+                "size_bytes": size_bytes,
+                "offset": clamped_offset,
+                "limit": limit,
+                "bytes_b64": base64.b64encode(chunk).decode("ascii"),
+            }
+
+        return await to_thread_cancel_safe(_read_page)
+
     @router.put("/file", response_model=WorkspaceFileResponse)
     async def workspace_write_file_api(
         request: WorkspaceFileUpdateRequest,
@@ -600,6 +977,18 @@ def create_workspace_router() -> APIRouter:
     ) -> WorkspacePathResponse:
         return await _call(
             service, "rename_path",
+            path=request.path,
+            new_path=request.new_path,
+        )
+
+    @router.post("/copy", response_model=WorkspacePathResponse)
+    async def workspace_copy_path_api(
+        request: WorkspacePathCopyRequest,
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ) -> WorkspacePathResponse:
+        return await _call(
+            service, "copy_path",
             path=request.path,
             new_path=request.new_path,
         )
@@ -704,7 +1093,7 @@ def create_workspace_router() -> APIRouter:
     @router.get("/git/file")
     async def git_file_api(
         file: str = Query(..., min_length=1),
-        source: Literal["uncommitted", "unstaged", "staged", "branch", "commit"] = Query(...),
+        source: Literal["uncommitted", "unstaged", "staged", "branch", "commit", "head"] = Query(...),
         side: Literal["old", "new"] = Query("new"),
         format: Literal["preview", "raw"] = Query("preview"),
         path: str = Query(""),
@@ -736,6 +1125,90 @@ def create_workspace_router() -> APIRouter:
             return Response(contents, media_type=media_type_for_path(name), headers={"Cache-Control": "no-cache",
                 "Content-Disposition": "inline; filename*=UTF-8''" + quote(Path(name).name)})
         return {**await asyncio.to_thread(workspace_file_preview_payload, Path(name).name, file, contents), **identity}
+
+    @router.get("/git/blame")
+    async def git_blame_api(
+        file: str = Query(..., min_length=1),
+        path: str = Query(""),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .delivery import workspace_git_blame
+
+        if isinstance(service, ExecutorEditorService):
+            return {"available": False, "lines": []}
+        root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
+        local_service = _service(str(root))
+        resolved = local_service.resolve_workspace_path(str(root / file), follow_final_symlink=False)
+        local_service.ensure_not_sensitive_file(resolved)
+        try:
+            rel_path = str(resolved.resolve().relative_to(root.resolve())).replace("\\", "/")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Git file is outside workspace root.") from exc
+        return await workspace_git_blame(root, rel_path)
+
+    @router.get("/git/log")
+    async def git_log_api(
+        limit: int = Query(25, ge=1, le=100),
+        skip: int = Query(0, ge=0),
+        path: str = Query(""),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .delivery import workspace_git_log
+
+        if isinstance(service, ExecutorEditorService):
+            return {"is_git_repo": False, "commits": [], "has_more": False, "tags": []}
+        root, _ = await asyncio.to_thread(_resolve_git_root, path, workspace_root)
+        return await workspace_git_log(root, limit=limit, skip=skip)
+
+    @router.get("/timeline")
+    async def workspace_file_timeline_api(
+        path: str = Query(..., min_length=1),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .timeline import list_file_snapshots
+
+        if isinstance(service, ExecutorEditorService):
+            return {"available": False, "snapshots": []}
+        local = _local_service(service)
+        target = local.resolve_workspace_path(path)
+        local.ensure_editor_file_allowed(
+            local.workspace_root_path() / local.normalize_workspace_relative(path),
+            operation="read",
+            resolved_path=target,
+        )
+        rel_path = local.to_workspace_relative(target)
+        return {
+            "available": True,
+            "path": rel_path,
+            "snapshots": list_file_snapshots(local.workspace_root_path(), rel_path),
+        }
+
+    @router.get("/timeline/content")
+    async def workspace_file_timeline_content_api(
+        path: str = Query(..., min_length=1),
+        snapshot_id: str = Query(..., min_length=1),
+        workspace_root: str = Query(..., min_length=1),
+        service=Depends(_request_service),
+    ):
+        from .timeline import read_file_snapshot
+
+        if isinstance(service, ExecutorEditorService):
+            raise HTTPException(status_code=501, detail="Remote executor does not support local file timeline.")
+        local = _local_service(service)
+        target = local.resolve_workspace_path(path)
+        local.ensure_editor_file_allowed(
+            local.workspace_root_path() / local.normalize_workspace_relative(path),
+            operation="read",
+            resolved_path=target,
+        )
+        rel_path = local.to_workspace_relative(target)
+        snapshot = read_file_snapshot(local.workspace_root_path(), rel_path, snapshot_id)
+        if snapshot is None:
+            raise HTTPException(status_code=404, detail="Timeline snapshot not found.")
+        return snapshot
 
     @router.get("/git/worktree", response_model=WorkspaceGitWorktreeResponse)
     async def git_worktree_api(

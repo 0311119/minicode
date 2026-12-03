@@ -115,10 +115,25 @@ function FileContentCommandMenu({ target }: { target: WorkspaceFileSearchTarget 
 
 export const CommandPalette = () => {
   const target = useAppStore(state => state.workspaceSearchTarget);
-  return target ? <FileContentCommandMenu target={target} /> : <CommandPaletteActions />;
+  if (target) return <FileContentCommandMenu target={target} />;
+  return (
+    <CommandPaletteActions
+      onOpenTaskRunner={() => queueMicrotask(() => useAppStore.getState().setTaskRunnerOpen(true))}
+      onOpenTestExplorer={() => queueMicrotask(() => useAppStore.getState().setTestExplorerOpen(true))}
+      onOpenPullRequests={() => queueMicrotask(() => useAppStore.getState().setPullRequestsOpen(true))}
+    />
+  );
 };
 
-const CommandPaletteActions = () => {
+const CommandPaletteActions = ({
+  onOpenTaskRunner,
+  onOpenTestExplorer,
+  onOpenPullRequests,
+}: {
+  onOpenTaskRunner?: () => void;
+  onOpenTestExplorer?: () => void;
+  onOpenPullRequests?: () => void;
+}) => {
   const { t: tr } = useI18n();
   const commandPaletteOpen = useAppStore((s) => s.commandPaletteOpen);
   const appMode = useAppStore((s) => s.appMode);
@@ -503,6 +518,38 @@ const CommandPaletteActions = () => {
       hint: tr("终端与进程"),
       group: "工作区",
       run: openTerminal,
+    },
+    {
+      id: "workspace.run-task",
+      codeOnly: true,
+      label: tr("运行工作区任务"),
+      hint: "npm / tasks.json / make",
+      group: "工作区",
+      run: () => onOpenTaskRunner?.(),
+    },
+    {
+      id: "workspace.test-explorer",
+      codeOnly: true,
+      label: tr("测试资源管理器"),
+      hint: "pytest / vitest",
+      group: "工作区",
+      run: () => onOpenTestExplorer?.(),
+    },
+    {
+      id: "workspace.pull-requests",
+      codeOnly: true,
+      label: tr("Pull Requests"),
+      hint: "gh pr / github",
+      group: "工作区",
+      run: () => onOpenPullRequests?.(),
+    },
+    {
+      id: "workspace.dap-debugger",
+      codeOnly: true,
+      label: tr("打开调试器 (DAP)"),
+      hint: "breakpoints / step / stack",
+      group: "工作区",
+      run: () => openBottomTab("debug"),
     },
     ...(globalSearchEnabled ? [{
       id: "quick.open",

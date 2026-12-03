@@ -11,6 +11,8 @@ const reasoningEffortOptions = require("./reasoning-effort-options.json");
 const DEFAULT_PREFERENCES = Object.freeze({
   fileOpenTarget: "minicode",
   fileOpenTargetPerPath: {},
+  preferredViewers: {},
+  preferredUrlViewers: {},
   defaultTaskDirectory: path.join(os.homedir(), "Documents", "MiniCode"),
   defaultPermissionMode: "confirm",
   showFullAccess: true,
@@ -96,6 +98,15 @@ const OPTIONS = {
 };
 const DICTATION_SERVICE_KEYS = ["speechEnabled", "speechProvider", "speechModel", "speechLanguage", "microphoneId"];
 const DICTATION_KEYS = [...DICTATION_SERVICE_KEYS, "dictationDictionary"];
+const MCP_DEEP_LINK_SERVER_PREFIX = "mcp-deep-link-server:";
+const isPlainStringMap = (value, keyCheck = null) => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  for (const [k, v] of Object.entries(value)) {
+    if (typeof k !== "string" || !k.trim() || typeof v !== "string" || !v.trim()) return false;
+    if (keyCheck && !keyCheck(k)) return false;
+  }
+  return true;
+};
 const isDictationValue = (key, value) => ["speechModel", "speechLanguage", "microphoneId"].includes(key) ? typeof value === "string"
   : key === "dictationDictionary" ? Array.isArray(value) && value.every(entry => typeof entry === "string")
   : OPTIONS[key]?.includes(value);
@@ -106,13 +117,22 @@ let preferences = { ...DEFAULT_PREFERENCES, defaultTaskDirectory: null };
 function init(file, defaults = {}) {
   preferencesFile = file;
   defaultTaskDirectory = defaults.defaultTaskDirectory ?? DEFAULT_PREFERENCES.defaultTaskDirectory;
-  preferences = { ...DEFAULT_PREFERENCES, ...defaults, defaultTaskDirectory: null,
-    ...(fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {}) };
+  const loaded = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  preferences = { ...DEFAULT_PREFERENCES, ...defaults, defaultTaskDirectory: null, ...loaded };
+  if (!isPlainStringMap(preferences.preferredViewers)) preferences.preferredViewers = {};
+  if (!isPlainStringMap(preferences.preferredUrlViewers, key => key.startsWith(MCP_DEEP_LINK_SERVER_PREFIX) && key.length > MCP_DEEP_LINK_SERVER_PREFIX.length)) {
+    preferences.preferredUrlViewers = {};
+  }
 }
 
 function getPreferences() {
-  return { ...preferences, defaultTaskDirectory: preferences.defaultTaskDirectory ?? defaultTaskDirectory,
-    taskDirectoryOverride: preferences.defaultTaskDirectory };
+  return {
+    ...preferences,
+    preferredViewers: { ...preferences.preferredViewers },
+    preferredUrlViewers: { ...preferences.preferredUrlViewers },
+    defaultTaskDirectory: preferences.defaultTaskDirectory ?? defaultTaskDirectory,
+    taskDirectoryOverride: preferences.defaultTaskDirectory,
+  };
 }
 
 function initializeSidebarWidth(legacyWidth) {
@@ -134,12 +154,21 @@ function setPreferences(patch) {
     if (key === "popoutWindowShortcut" && (value === null || typeof value === "string" && value.trim())) continue;
     if (key === "defaultTaskDirectory" && (value === null || typeof value === "string" && path.isAbsolute(value))) continue;
     if (key === "notificationSound" && isNotificationSound(value)) continue;
+    if (key === "preferredViewers" && isPlainStringMap(value)) continue;
+    if (key === "preferredUrlViewers" && isPlainStringMap(value, k => k.startsWith(MCP_DEEP_LINK_SERVER_PREFIX) && k.length > MCP_DEEP_LINK_SERVER_PREFIX.length)) continue;
     if (key === "enabledReasoningEfforts" && Array.isArray(value)
       && value.every(level => typeof level === "string" && level.length > 0 && level === level.trim().toLowerCase())) continue;
     if (DICTATION_KEYS.includes(key) && isDictationValue(key, value)) continue;
     if (!OPTIONS[key]?.includes(value)) throw new Error(`Unsupported desktop preference: ${key}`);
   }
-  const next = { ...preferences, ...patch,
+  const normalizedPatch = { ...patch };
+  if (Object.hasOwn(normalizedPatch, "preferredViewers")) {
+    normalizedPatch.preferredViewers = { ...normalizedPatch.preferredViewers };
+  }
+  if (Object.hasOwn(normalizedPatch, "preferredUrlViewers")) {
+    normalizedPatch.preferredUrlViewers = { ...normalizedPatch.preferredUrlViewers };
+  }
+  const next = { ...preferences, ...normalizedPatch,
     dictationConfiguredFields: [...new Set([...preferences.dictationConfiguredFields, ...DICTATION_SERVICE_KEYS.filter(key => Object.hasOwn(patch, key))])] };
   atomicWriteTextSync(preferencesFile, `${JSON.stringify(next, null, 2)}\n`);
   preferences = next;

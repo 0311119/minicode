@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from backend.llm.base import LLMMessage, SideQueryOptions, estimate_responses_item_tokens
 from backend.llm.native_compaction import NATIVE_COMPACTION_TYPE, native_compaction_windows, validate_compaction_window
+from backend.llm.responses_input import _responses_function_call_output_item
 from backend.mcp.result_projection import _truncate_text
 
 if TYPE_CHECKING:
@@ -90,16 +91,73 @@ def _retained_agent_item(item: dict) -> bool:
     return estimate_responses_item_tokens(item) <= 10_000
 
 
-def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_000, charge_images: bool = True) -> list[dict]:
+def _is_retained_client_tool_output_item(item: dict) -> bool:
+    if item.get("type") != "function_call_output":
+        return False
+    call_id = item.get("call_id")
+    if call_id is not None and (not isinstance(call_id, str) or call_id.strip()):
+        return False
+    name = item.get("name")
+    return isinstance(name, str) and bool(name.strip())
+
+
+def _is_retained_client_developer_item(item: dict) -> bool:
+    return (
+        item.get("type") == "message"
+        and item.get("role") == "developer"
+        and bool(item.get("client_authored"))
+    )
+
+
+def retained_input(
+    adapter,
+    messages: list[LLMMessage],
+    *,
+    max_tokens: int = 64_000,
+    charge_images: bool = True,
+    retain_client_developer_messages: bool = False,
+) -> list[dict]:
     candidates = []
     for message in messages:
         windows = native_compaction_windows(message)
         if windows:
             candidates.extend(deepcopy(item) for window in windows for item in window["output"]
-                if item.get("role") == "user" or item.get("type") == "agent_message" and _retained_agent_item(item))
+                if item.get("role") == "user"
+                or item.get("type") == "agent_message" and _retained_agent_item(item)
+                or _is_retained_client_tool_output_item(item)
+                or (retain_client_developer_messages and _is_retained_client_developer_item(item)))
         elif message.input_origin == "agent":
             candidates.extend(deepcopy(item) for item in message.provider_items
                 if item.get("type") == "agent_message" and _retained_agent_item(item))
+        elif message.client_authored:
+            retained_items = [
+                deepcopy(item)
+                for item in message.provider_items
+                if isinstance(item, dict) and _is_retained_client_tool_output_item(item)
+            ]
+            if retained_items:
+                candidates.extend(retained_items)
+            elif (
+                message.role == "tool"
+                and not (message.tool_call_id or "").strip()
+                and bool((message.name or "").strip())
+            ):
+                candidates.append(_responses_function_call_output_item(message))
+            elif retain_client_developer_messages and message.role == "developer":
+                dev_items = [
+                    {**deepcopy(item), "client_authored": True}
+                    for item in message.provider_items
+                    if isinstance(item, dict) and item.get("role") == "developer"
+                ]
+                if dev_items:
+                    candidates.extend(dev_items)
+                elif (message.content or "").strip():
+                    candidates.append({
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": message.content}],
+                        "client_authored": True,
+                    })
         elif message.role == "user" and (message.is_user_input or message.input_origin == "hook"
                 or (message.accepted_input or {}).get("kind") in {"user.goal", "user.goal.omitted"}):
             accepted_id = (message.accepted_input or {}).get("model_item_id")
@@ -113,20 +171,21 @@ def retained_input(adapter, messages: list[LLMMessage], *, max_tokens: int = 64_
     for item in reversed(candidates):
         if remaining <= 0:
             break
+        item_type = item.get("type")
+        if item_type in {"agent_message", "function_call_output"}:
+            count = max(1, estimate_responses_item_tokens(item))
+            if count <= remaining:
+                retained.append(item)
+                remaining -= count
+            continue
         content = item["content"]
         if isinstance(content, str):
             content = [{"type": "input_text", "text": content}]
             item = {**item, "content": content}
         count = max(1, sum(_part_tokens(part, charge_images=charge_images) for part in content))
-        if item.get("type") == "agent_message":
-            count = max(1, estimate_responses_item_tokens(item))
         if count <= remaining:
             retained.append(item)
             remaining -= count
-            continue
-        if item.get("type") == "agent_message":
-            # Source only truncates Message content; attributed agent inputs
-            # stay whole, including encrypted input that cannot be rewritten.
             continue
         bounded_parts = _bounded_parts(content, remaining, charge_images=charge_images)
         positions = [index for index, _ in bounded_parts]
@@ -167,7 +226,14 @@ def prepare_request(adapter, messages, *, tools, metadata) -> PreparedCompaction
         if not payload["text"]:
             payload.pop("text")
     return PreparedCompaction(settings, payload,
-        retained_input(adapter, messages, charge_images=adapter._compaction_image_budget),
+        retained_input(
+            adapter,
+            messages,
+            charge_images=adapter._compaction_image_budget,
+            retain_client_developer_messages=bool(
+                getattr(adapter, "_retain_client_developer_messages", False)
+            ),
+        ),
         adapter.native_context_origin, adapter._responses_url(), adapter._responses_headers())
 
 
@@ -176,8 +242,14 @@ async def compact(adapter, messages, *, tools, metadata, turn_context, backgroun
 
     request = prepared if prepared is not None else prepare_request(adapter, messages, tools=tools, metadata=metadata)
     settings, payload = request.settings, request.payload
+    raw_stream_limit = getattr(adapter, "_compaction_stream_max_retries", None)
+    foreground_retries = (
+        2
+        if raw_stream_limit is None or isinstance(raw_stream_limit, bool)
+        else min(max(0, int(raw_stream_limit)), 2)
+    )
     options = SideQueryOptions(operation="compact", enable_prompt_cache=False,
-        max_retries=0 if background else 2, query_source="compact")
+        max_retries=0 if background else foreground_retries, query_source="compact")
 
     async def complete(_messages, *, context):
         adapter.annotate_side_call(context, provider=settings.provider, model_id=settings.model)

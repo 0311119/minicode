@@ -215,7 +215,7 @@ it("deletes the full confirmed project independently of text filtering and stops
   fireEvent.click(screen.getByRole("menuitem", { name: "删除项目中的全部聊天" }));
   await waitFor(() => expect(deleteCommand).toHaveBeenCalledTimes(1));
   expect(confirm).toHaveBeenCalledWith(expect.objectContaining({ message: "这会永久删除此项目中的 2 个本地已归档聊天。 同时会永久删除关联的侧边聊天。" }));
-  expect(deleteCommand).toHaveBeenCalledWith({ type: "conversation.delete", conversation_id: "archive-A", cleanup_worktree: false });
+  expect(deleteCommand).toHaveBeenCalledWith({ type: "conversation.delete", conversation_id: "archive-A", cleanup_worktree: false, require_archived: true });
   expect(useAppStore.getState().conversations).toHaveLength(4);
 });
 

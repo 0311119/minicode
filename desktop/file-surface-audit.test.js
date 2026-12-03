@@ -32,7 +32,7 @@ function fileIpcHarness() {
 }
 
 test("the desktop exposes file reads and trash while creation and editing use the backend", async () => {
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-desktop-surface-"));
+  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "minicode-desktop-surface-")));
   const file = path.join(workspace, "note.txt");
   fs.writeFileSync(file, "desktop file read\n", "utf8");
   security.init({ initialRoots: [workspace], readOnlyRoots: [], userOutputRoots: [] });
@@ -57,7 +57,7 @@ test("the desktop exposes file reads and trash while creation and editing use th
 });
 
 test("restored HTML and Markdown tabs read as project files before the file tree mounts", async () => {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "minicode-first-read-"));
+  const tempRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "minicode-first-read-")));
   const workspace = path.join(tempRoot, "workspace");
   const outside = path.join(tempRoot, "outside");
   fs.mkdirSync(workspace);

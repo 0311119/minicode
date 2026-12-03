@@ -49,7 +49,7 @@ def source_model_request_capabilities(model: str, definition: Any = None) -> dic
     if definition is not None:
         capabilities.update({key: value for key, value in definition.extra.items() if key in {
             "support_verbosity", "default_verbosity", "supports_reasoning_summary_parameter", "service_tiers", "multi_agent_version", "experimental_supported_tools",
-            "description", "show_in_picker", "visibility"}})
+            "description", "show_in_picker", "visibility", "shell_type", "apply_patch_tool_type"}})
     return capabilities
 
 

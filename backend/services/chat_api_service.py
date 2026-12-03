@@ -501,6 +501,7 @@ async def run_owned_rest_chat(
             agent_settings=agent_settings,
             llm=llm,
             workspace_root=workspace_root,
+            base_instructions=config.base_instructions,
             developer_instructions=config.developer_instructions,
         )
         context_builder.load_snapshot(conversation_snapshot)

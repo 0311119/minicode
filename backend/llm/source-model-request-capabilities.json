@@ -18,7 +18,9 @@
         "clock"
       ],
       "description": "Frontier intelligence for the most demanding work.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-6.1-sol": {
       "support_verbosity": true,
@@ -37,7 +39,9 @@
         "clock"
       ],
       "description": "Latest workhorse model for coding and everyday work.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-6-sol": {
       "support_verbosity": true,
@@ -56,7 +60,9 @@
         "clock"
       ],
       "description": "Previous generation workhorse model.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-6-luna": {
       "support_verbosity": true,
@@ -75,7 +81,9 @@
         "clock"
       ],
       "description": "Fast and affordable model for easier tasks.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-5.6-sol": {
       "support_verbosity": true,
@@ -91,7 +99,9 @@
       "multi_agent_version": "v2",
       "experimental_supported_tools": [],
       "description": "Older generation workhorse model.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-5.6-terra": {
       "support_verbosity": true,
@@ -107,7 +117,9 @@
       "multi_agent_version": "v2",
       "experimental_supported_tools": [],
       "description": "Older balanced model for straightforward work.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-5.6-luna": {
       "support_verbosity": true,
@@ -123,7 +135,9 @@
       "multi_agent_version": "v1",
       "experimental_supported_tools": [],
       "description": "Older fast and efficient model.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-daybreak-blue-latest": {
       "support_verbosity": true,
@@ -133,7 +147,9 @@
       "multi_agent_version": "v2",
       "experimental_supported_tools": [],
       "description": "Latest frontier agentic coding model for broad defensive cybersecurity work.",
-      "visibility": "hide"
+      "visibility": "hide",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-daybreak-red-latest": {
       "support_verbosity": true,
@@ -143,7 +159,9 @@
       "multi_agent_version": "v2",
       "experimental_supported_tools": [],
       "description": "Cyber-permissive variant of our latest frontier agentic coding model for advanced, authorized cybersecurity research.",
-      "visibility": "hide"
+      "visibility": "hide",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "gpt-5.5": {
       "support_verbosity": true,
@@ -159,7 +177,9 @@
       "multi_agent_version": null,
       "experimental_supported_tools": [],
       "description": "Legacy coding model.",
-      "visibility": "list"
+      "visibility": "list",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     },
     "codex-auto-review": {
       "support_verbosity": true,
@@ -175,7 +195,9 @@
       "multi_agent_version": "v1",
       "experimental_supported_tools": [],
       "description": "Automatic approval review model for Codex.",
-      "visibility": "hide"
+      "visibility": "hide",
+      "shell_type": "shell_command",
+      "apply_patch_tool_type": "freeform"
     }
   }
 }

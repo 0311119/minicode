@@ -45,7 +45,7 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
       // form with that response can undo another instruction field's newer save.
       setPreferences((current) => ({ ...current!, ...updates }));
       if ("branch_prefix" in updates) setPrefix((draft) => draft === updates.branch_prefix ? null : draft);
-      if ("branch_prefix" in updates || "always_force_push" in updates || "create_draft_pull_requests" in updates) window.dispatchEvent(new Event("minicode-git-preferences-changed"));
+      if ("branch_prefix" in updates || "always_force_push" in updates || "create_draft_pull_requests" in updates || "git_based_review" in updates) window.dispatchEvent(new Event("minicode-git-preferences-changed"));
       return true;
     } catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)); return false; }
     finally {
@@ -79,7 +79,7 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
         <div className="settings-row-control"><div role="group" aria-label={t("Pull Request 合并方式")} className="settings-git-segments">
           {([['merge', t("合并")], ['squash', t("压缩合并")]] as const).map(([method, label]) => <button type="button" key={method}
             aria-pressed={preferences?.pull_request_merge_method === method} disabled={!preferences || saving.has("pull_request_merge_method")}
-            onClick={() => void save({ pull_request_merge_method: method })}>{label}</button>)}
+            onClick={() => { if (preferences?.pull_request_merge_method !== method) void save({ pull_request_merge_method: method }); }}>{label}</button>)}
         </div></div></div>
       <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("始终强制推送")}</div>
         <div className="settings-row-description">{t("从 MiniCode 推送时使用 --force-with-lease")}</div></div>
@@ -94,8 +94,12 @@ export function GitPreferencesSettings({ active = true }: { active?: boolean }) 
         <div className="settings-row-control"><div role="group" aria-label={t("审查结果呈现方式")} className="settings-git-segments">
           {([['inline', t("内联")], ['detached', t("单独")]] as const).map(([delivery, label]) => <button type="button" key={delivery}
             aria-pressed={preferences?.review_delivery === delivery} disabled={!preferences || saving.has("review_delivery")}
-            onClick={() => void save({ review_delivery: delivery })}>{label}</button>)}
+            onClick={() => { if (preferences?.review_delivery !== delivery) void save({ review_delivery: delivery }); }}>{label}</button>)}
         </div></div></div>
+      <div className="settings-row settings-row-compact"><div className="settings-row-copy"><div className="settings-row-title">{t("基于 Git 的变更审查")}</div>
+        <div className="settings-row-description">{t("关闭后不在变更列表后台轮询 Git，仅展示当前或最近一轮修改")}</div></div>
+        <div className="settings-row-control"><button type="button" className="settings-toggle" role="switch" aria-label={t("基于 Git 的变更审查")} aria-checked={preferences?.git_based_review ?? true} data-active={preferences?.git_based_review ?? true} disabled={!preferences || saving.has("git_based_review")}
+          onClick={() => void save({ git_based_review: !(preferences?.git_based_review ?? true) })}><span /></button></div></div>
     </div>
     {activeError && <p className="settings-inline-error" role="alert">{activeError}</p>}
   </section>

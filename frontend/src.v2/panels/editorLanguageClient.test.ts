@@ -1,11 +1,14 @@
 /* @vitest-environment jsdom */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Monaco from "monaco-editor/editor/editor.api.js";
-import { registerEditorLanguageServices, requestEditorLanguage, releaseEditorLanguageClient } from "./editorLanguageClient";
+import { registerEditorLanguageServices, requestEditorLanguage, requestWorkspaceSymbols, releaseEditorLanguageClient } from "./editorLanguageClient";
 import { stopCodeNavigationServer, updateCodeNavigationSettings } from "../protocol/code-navigation-settings";
 import { useAppStore } from "../stores";
 import { editorModelUri } from "./monacoLanguageServices";
 import { isCancellationError } from "monaco-editor/base/common/errors.js";
+import { IBulkEditService, type BulkEditService } from "monaco-editor/editor/browser/services/bulkEditService.js";
+import { StandaloneServices } from "monaco-editor/editor/standalone/browser/standaloneServices.js";
+import { bindWorkspaceOwnerRuntime } from "../protocol/workspace-owner";
 
 vi.hoisted(() => {
   Object.defineProperty(document, "queryCommandSupported", { configurable: true, value: () => false });
@@ -16,6 +19,8 @@ vi.hoisted(() => {
 
 const captured = new Map<string, Monaco.languages.CompletionItemProvider>();
 const symbols = new Map<string, Monaco.languages.DocumentSymbolProvider>();
+const codeActions = new Map<string, Monaco.languages.CodeActionProvider>();
+const renames = new Map<string, Monaco.languages.RenameProvider>();
 let registration: Monaco.IDisposable;
 beforeEach(() => {
   window.__MINICODE_RUNTIME__ = { windowOwnerId: "secondary-1", windowInstanceId: "native-language-window", windowBindingToken: "native-language-proof" };
@@ -30,6 +35,16 @@ beforeEach(() => {
     if (typeof selector === "string") symbols.set(selector, provider);
     return realSymbols(selector, provider);
   });
+  const realCodeActions = Monaco.languages.registerCodeActionProvider;
+  vi.spyOn(Monaco.languages, "registerCodeActionProvider").mockImplementation((selector, provider) => {
+    if (typeof selector === "string") codeActions.set(selector, provider);
+    return realCodeActions(selector, provider);
+  });
+  const realRenames = Monaco.languages.registerRenameProvider;
+  vi.spyOn(Monaco.languages, "registerRenameProvider").mockImplementation((selector, provider) => {
+    if (typeof selector === "string") renames.set(selector, provider);
+    return realRenames(selector, provider);
+  });
   registration = registerEditorLanguageServices(Monaco);
 });
 afterEach(async () => {
@@ -39,6 +54,9 @@ afterEach(async () => {
   await releaseEditorLanguageClient(Monaco);
   captured.clear();
   symbols.clear();
+  codeActions.clear();
+  renames.clear();
+  bindWorkspaceOwnerRuntime(() => undefined);
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   delete window.__MINICODE_RUNTIME__;
@@ -532,6 +550,78 @@ describe("native C/C++ Monaco provider bridge", () => {
       vi.useRealTimers();
     }
   });
+
+  it("FE-EDITOR-DIFF-VIRTUAL-MODEL-LSP: skips /api/workspace/language and lifecycle calls for minicode-diff:// and outside-workspace models while keeping real workspace models working", async () => {
+    useAppStore.setState({ outputLogs: [] });
+    const diffOriginal = Monaco.editor.createModel(
+      "int main() { return 0; }\n",
+      "cpp",
+      Monaco.Uri.parse("minicode-diff://preview/1/src/main.cpp/original"),
+    );
+    const diffModified = Monaco.editor.createModel(
+      "int main() { return 1; }\n",
+      "cpp",
+      Monaco.Uri.parse("minicode-diff://preview/1/src/main.cpp/modified"),
+    );
+    const outsideModel = Monaco.editor.createModel(
+      "int external() { return 2; }\n",
+      "cpp",
+      Monaco.Uri.parse("file:///outside-workspace/other.cpp"),
+    );
+
+    const fetched: Array<{ pathname: string; body: Record<string, unknown> }> = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const pathname = new URL(String(input), "http://localhost").pathname;
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      fetched.push({ pathname, body });
+      return new Response(JSON.stringify({ result: [{ label: "main", kind: 3 }] }), { status: 200 });
+    }));
+
+    const token = new Monaco.CancellationTokenSource();
+    const pos = { lineNumber: 1, column: 5 };
+    const range = new Monaco.Range(1, 1, 1, 10);
+
+    for (const virtualModel of [diffOriginal, diffModified, outsideModel]) {
+      expect(await requestEditorLanguage(Monaco, virtualModel, "hover", pos)).toBeNull();
+      expect(await requestWorkspaceSymbols(Monaco, virtualModel, "main", token.token)).toEqual([]);
+      expect(await symbols.get("cpp")!.provideDocumentSymbols(virtualModel, token.token)).toEqual([]);
+      expect(await captured.get("cpp")!.provideCompletionItems(virtualModel, pos, { triggerKind: 0 }, token.token))
+        .toMatchObject({ suggestions: [] });
+      expect(await codeActions.get("cpp")!.provideCodeActions(virtualModel, range, { markers: [], trigger: 1 }, token.token))
+        .toMatchObject({ actions: [] });
+      expect(await renames.get("cpp")!.provideRenameEdits(virtualModel, pos, "renamed", token.token))
+        .toEqual({ edits: [] });
+    }
+
+    // Disposing virtual models must NOT enqueue /api/workspace/language/lifecycle close calls.
+    diffOriginal.dispose();
+    diffModified.dispose();
+    outsideModel.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(fetched).toHaveLength(0);
+    expect(useAppStore.getState().outputLogs.filter((entry) => entry.channel === "LSP" && entry.level === "error")).toHaveLength(0);
+
+    // Real workspace C++ file model still talks to /api/workspace/language and excludes virtual sibling models.
+    const liveDiff = Monaco.editor.createModel(
+      "int diffOnly() { return 0; }\n",
+      "cpp",
+      Monaco.Uri.parse("minicode-diff://preview/2/src/main.cpp/modified"),
+    );
+    const realCpp = Monaco.editor.createModel(
+      "int main() { return 0; }\n",
+      "cpp",
+      Monaco.Uri.parse(editorModelUri("src/main.cpp", "/cpp-editor-test")),
+    );
+    const completions = await captured.get("cpp")!.provideCompletionItems(realCpp, pos, { triggerKind: 0 }, token.token);
+    expect(completions?.suggestions.map((s) => s.label)).toEqual(["main"]);
+    expect(fetched).toHaveLength(1);
+    expect(fetched[0].pathname).toBe("/api/workspace/language");
+    const sentPaths = (fetched[0].body.documents as Array<{ path: string }>).map((doc) => doc.path);
+    expect(sentPaths).toEqual(["src/main.cpp"]);
+    liveDiff.dispose();
+    realCpp.dispose();
+  });
 });
 
 describe("inline prediction timeout error, retry cache clearing, and whitespace fidelity", () => {
@@ -627,5 +717,181 @@ describe("inline prediction timeout error, retry cache clearing, and whitespace 
     } finally {
       vi.stubGlobal("requestAnimationFrame", origRaf);
     }
+  });
+});
+
+describe("native Code Action workspace edits", () => {
+  const lspEdit = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, newText: "fixed" };
+  const token = { isCancellationRequested: false, onCancellationRequested: () => ({ dispose() {} }) };
+  const context = { markers: [], trigger: Monaco.languages.CodeActionTriggerType.Invoke };
+  const bulk = () => StandaloneServices.get<BulkEditService>(IBulkEditService);
+  const provide = (model: Monaco.editor.ITextModel) => codeActions.get("python")!.provideCodeActions(model,
+    new Monaco.Range(1, 1, 1, 6), context, token);
+  const reply = (result: unknown, document_versions?: Array<{ uri: string; lsp_version: number; model_version: number }>) => vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    return new Response(JSON.stringify({ result, document_versions: document_versions?.map(version => ({ ...version,
+      document_id: body.documents?.find((doc: { path: string }) => version.uri.endsWith('/' + doc.path))?.document_id,
+    })) }), { status: 200 });
+  }));
+  const fixtures = async () => {
+    await import("monaco-editor/languages/definitions/python/register.js");
+    const primary = Monaco.editor.createModel("value = 1", "python", Monaco.Uri.file("/cpp-editor-test/action.py"));
+    const other = Monaco.editor.createModel("value = 2", "python", Monaco.Uri.file("/cpp-editor-test/other.py"));
+    return { primary, other, edit: { changes: { [primary.uri.toString()]: [lspEdit], [other.uri.toString()]: [lspEdit] } } };
+  };
+
+  it("applies a real two-file action with native model versions and preserves prior dirty input", async () => {
+    const { primary, other, edit } = await fixtures();
+    other.applyEdits([{ range: new Monaco.Range(1, 10, 1, 10), text: " # unsaved" }]);
+    reply([{ title: "Fix both", kind: "quickfix", edit }]);
+    const result = await provide(primary);
+    expect(result!.actions).toHaveLength(1);
+    expect(result!.actions[0].edit!.edits.map(item => (item as Monaco.languages.IWorkspaceTextEdit).versionId))
+      .toEqual([primary.getVersionId(), other.getVersionId()]);
+    await bulk().apply(result!.actions[0].edit!);
+    expect(primary.getValue()).toBe("fixed = 1");
+    expect(other.getValue()).toBe("fixed = 2 # unsaved");
+    await other.undo();
+    expect(other.getValue()).toBe("value = 2 # unsaved");
+  });
+
+  it("rejects the entire action if another target is edited after the quick-fix list opens", async () => {
+    const { primary, other, edit } = await fixtures();
+    reply([{ title: "Fix both", edit }]);
+    const result = await provide(primary);
+    other.applyEdits([{ range: new Monaco.Range(1, 1, 1, 1), text: "user_" }]);
+    await expect(bulk().apply(result!.actions[0].edit!)).rejects.toThrow("model changed");
+    expect(primary.getValue()).toBe("value = 1");
+    expect(other.getValue()).toBe("user_value = 2");
+  });
+
+  it.each(["create", "rename", "delete", "command"])("does not offer a partially executable mixed %s action", async kind => {
+    const { primary, other } = await fixtures();
+    const documentChanges: unknown[] = [{ textDocument: { uri: primary.uri.toString(), version: null }, edits: [lspEdit] }];
+    if (kind !== "command") documentChanges.push({ kind, uri: other.uri.toString(), oldUri: other.uri.toString(), newUri: Monaco.Uri.file("/cpp-editor-test/new.py").toString() });
+    reply([{ title: "Complete operation", edit: { documentChanges },
+      ...(kind === "command" ? { command: { title: "Complete operation", command: "server.finishFix", arguments: [] } } : {}) }]);
+    expect((await provide(primary))!.actions).toEqual([]);
+    expect(primary.getValue()).toBe("value = 1");
+    expect(other.getValue()).toBe("value = 2");
+  });
+
+  it.each(["stale-server", "stale-model", "missing-map"])("rejects versioned document changes with %s ownership", async mismatch => {
+    const { primary, other } = await fixtures();
+    const versions = [{ uri: other.uri.toString(), lsp_version: 42, model_version: other.getVersionId() }];
+    reply([{ title: "Versioned edit", edit: { documentChanges: [{
+      textDocument: { uri: other.uri.toString(), version: mismatch === "stale-server" ? 41 : 42 }, edits: [lspEdit],
+    }] } }], mismatch === "missing-map" ? undefined : versions.map(item => mismatch === "stale-model" ? { ...item, model_version: item.model_version + 1 } : item));
+    expect((await provide(primary))!.actions).toEqual([]);
+    expect(other.getValue()).toBe("value = 2");
+  });
+
+  it("maps a current LSP version to the distinct Monaco version before native application", async () => {
+    const { primary, other } = await fixtures();
+    const version = other.getVersionId();
+    reply([{ title: "Versioned edit", edit: { documentChanges: [{
+      textDocument: { uri: other.uri.toString(), version: 42 }, edits: [lspEdit],
+    }] } }], [{ uri: other.uri.toString(), lsp_version: 42, model_version: version }]);
+    const result = await provide(primary);
+    expect(result!.actions[0].edit!.edits[0]).toMatchObject({ versionId: version });
+    await bulk().apply(result!.actions[0].edit!);
+    expect(other.getValue()).toBe("fixed = 2");
+  });
+
+  it("uses documentChanges when both workspace-edit representations are returned", async () => {
+    const { primary, edit } = await fixtures();
+    reply([{ title: "Fix", edit: { ...edit, documentChanges: [{ textDocument: { uri: primary.uri.toString(), version: null }, edits: [lspEdit] }] } }]);
+    const result = await provide(primary);
+    expect(result!.actions[0].edit!.edits).toHaveLength(1);
+    await bulk().apply(result!.actions[0].edit!);
+    expect(primary.getValue()).toBe("fixed = 1");
+  });
+
+  it("maps a versioned rename to its Monaco snapshot and rejects a later target edit atomically", async () => {
+    const { primary, other } = await fixtures();
+    const documentChanges = [primary, other].map((model, index) => ({
+      textDocument: { uri: model.uri.toString(), version: 42 + index }, edits: [lspEdit],
+    }));
+    reply({ documentChanges }, [primary, other].map((model, index) => ({
+      uri: model.uri.toString(), lsp_version: 42 + index, model_version: model.getVersionId(),
+    })));
+    const result = await renames.get("python")!.provideRenameEdits(primary, new Monaco.Position(1, 1), "fixed", token);
+    expect(result!.edits).toHaveLength(2);
+    expect(result!.edits.map(edit => (edit as Monaco.languages.IWorkspaceTextEdit).versionId))
+      .toEqual([primary.getVersionId(), other.getVersionId()]);
+    other.applyEdits([{ range: new Monaco.Range(1, 1, 1, 1), text: "user_" }]);
+    await expect(bulk().apply(result!)).rejects.toThrow("model changed");
+    expect(primary.getValue()).toBe("value = 1");
+    expect(other.getValue()).toBe("user_value = 2");
+  });
+
+  it.each(["codeAction", "rename"])("discards %s if an owner or existing target changes while a closed file loads", async method => {
+    await import("./applyWorkspaceBufferEdits");
+    for (const change of ["workspace", "conversation", "target-content", "target-replaced", "closed-opened"] as const) {
+      useAppStore.setState({ workingDirectory: "/cpp-editor-test" });
+      let conversation = "original";
+      bindWorkspaceOwnerRuntime(() => ({ session_id: "editor-session", conversation_id: conversation, workspace_root: "/cpp-editor-test" }));
+      const primary = Monaco.editor.createModel("value = 1", "python", Monaco.Uri.file(`/cpp-editor-test/${change}.py`));
+      // Different-language targets are not part of the primary LSP request;
+      // they still must retain the provider's original model identity/version.
+      const other = Monaco.editor.createModel("value = 2", "plaintext", Monaco.Uri.file(`/cpp-editor-test/${change}.txt`));
+      const closed = Monaco.Uri.file(`/cpp-editor-test/${change}-closed.txt`);
+      const edit = { changes: { [primary.uri.toString()]: [lspEdit], [other.uri.toString()]: [lspEdit], [closed.toString()]: [lspEdit] } };
+      let release!: (response: Response) => void;
+      vi.stubGlobal("fetch", vi.fn(async (url, init) => {
+        if (new URL(String(url)).pathname.endsWith("/file")) return await new Promise<Response>(resolve => { release = resolve; });
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(JSON.stringify({ result: body.method === method ? (method === "rename" ? edit : [{ title: "Fix all", edit }]) : [] }), { status: 200 });
+      }));
+      const pending = method === "rename"
+        ? renames.get("python")!.provideRenameEdits(primary, new Monaco.Position(1, 1), "fixed", token)
+        : provide(primary).then((listed) => codeActions.get("python")!.resolveCodeAction!(listed!.actions[0], token));
+      await vi.waitFor(() => expect(release).toBeDefined());
+      if (change === "workspace") useAppStore.setState({ workingDirectory: "/other-workspace" });
+      if (change === "conversation") conversation = "new-owner";
+      if (change === "target-content") other.applyEdits([{ range: new Monaco.Range(1, 1, 1, 1), text: "user_" }]);
+      if (change === "target-replaced") {
+        const uri = other.uri;
+        other.dispose();
+        Monaco.editor.createModel("other user content", "plaintext", uri);
+      }
+      if (change === "closed-opened") Monaco.editor.createModel("new user buffer", "plaintext", closed);
+      release(new Response(JSON.stringify({ content: "value = 3" }), { status: 200 }));
+      const result = await pending;
+      if (method === "rename") expect((result as Monaco.languages.WorkspaceEdit).edits).toEqual([]);
+      else expect((result as Monaco.languages.CodeAction).edit).toBeUndefined();
+      expect(primary.getValue()).toBe("value = 1");
+      expect(Monaco.editor.getModel(other.uri)!.getValue()).toBe(change === "target-replaced" ? "other user content" : change === "target-content" ? "user_value = 2" : "value = 2");
+      if (change === "workspace" || change === "conversation") expect(Monaco.editor.getModel(closed)).toBeNull();
+      if (change === "closed-opened") expect(Monaco.editor.getModel(closed)!.getValue()).toBe("new user buffer");
+      Monaco.editor.getModels().forEach(model => model.dispose());
+    }
+  });
+
+  it("rejects edits to a newly loaded file if the user types before the remaining file finishes loading", async () => {
+    const { primary } = await fixtures();
+    const first = Monaco.Uri.file("/cpp-editor-test/first-closed.txt");
+    const last = Monaco.Uri.file("/cpp-editor-test/last-closed.txt");
+    const edit = { changes: { [primary.uri.toString()]: [lspEdit], [first.toString()]: [lspEdit], [last.toString()]: [lspEdit] } };
+    let releaseLast!: (response: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith("/file")) {
+        if (url.searchParams.get("path") === "last-closed.txt") return await new Promise<Response>(resolve => { releaseLast = resolve; });
+        return new Response(JSON.stringify({ content: "value = 3" }), { status: 200 });
+      }
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(JSON.stringify({ result: body.method === "codeAction" ? [{ title: "Fix all", edit }] : [] }), { status: 200 });
+    }));
+    const listed = await provide(primary);
+    expect(listed!.actions).toHaveLength(1);
+    const pending = codeActions.get("python")!.resolveCodeAction!(listed!.actions[0], token);
+    await vi.waitFor(() => expect(Monaco.editor.getModel(first)).not.toBeNull());
+    const loaded = Monaco.editor.getModel(first)!;
+    loaded.applyEdits([{ range: new Monaco.Range(1, 1, 1, 1), text: "user_" }]);
+    releaseLast(new Response(JSON.stringify({ content: "value = 4" }), { status: 200 }));
+    expect((await pending).edit).toBeUndefined();
+    expect(loaded.getValue()).toBe("user_value = 3");
+    expect(primary.getValue()).toBe("value = 1");
   });
 });

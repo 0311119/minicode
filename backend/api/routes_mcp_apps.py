@@ -7,13 +7,14 @@ from pathlib import Path
 import re
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from mcp.shared.exceptions import McpError
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.api import _state
-from backend.mcp.app_ui import MCPAppError, resource_csp
+from backend.mcp.app_ui import MCPAppError, registered_app_declaration, resource_csp
+from backend.mcp.viewer_catalog import discover_plugin_viewers
 
 router = APIRouter()
 _LEGACY_BRIDGE = Path(__file__).parents[1] / "mcp/app_legacy_bridge.js"
@@ -33,10 +34,104 @@ class AppRequest(AppView):
     params: dict[str, Any]
 
 
+class OpenViewerAppRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: str
+    server: str
+    tool: str
+    resource_uri: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    workspace_root: str | None = None
+
+
 def _runtime():
     if _state.bootstrap is None:
         raise HTTPException(503, detail={"code": "app_unavailable", "message": "MCP App host is unavailable"})
     return _state.bootstrap.mcp_apps
+
+
+async def _resolve_mcp_manager(workspace_root: str | None = None):
+    if _state.bootstrap is None:
+        return None
+    if workspace_root:
+        resolver = getattr(_state.bootstrap, "get_mcp_manager_for_workspace", None)
+        if callable(resolver):
+            resolved = resolver(Path(workspace_root).expanduser())
+            if hasattr(resolved, "__await__"):
+                resolved = await resolved
+            if resolved is not None:
+                return resolved
+    return getattr(_state.bootstrap, "mcp_manager", None)
+
+
+@router.get("/api/settings/file-type-handlers/catalog")
+async def read_file_type_handlers_catalog(
+    response: Response,
+    host_id: str = Query(default="local"),
+    workspace_root: str | None = Query(default=None),
+):
+    response.headers["Cache-Control"] = "no-store"
+    manager = await _resolve_mcp_manager(workspace_root)
+    return discover_plugin_viewers(manager, host_id=host_id or "local")
+
+
+@router.post("/api/mcp/apps/viewer/open")
+async def open_viewer_app(body: OpenViewerAppRequest):
+    async with _app_operation():
+        manager = await _resolve_mcp_manager(body.workspace_root)
+        if manager is None:
+            raise MCPAppError("MCP manager is unavailable", code="source_unavailable", status=503)
+        get_config = getattr(manager, "get_server_config", None)
+        config = get_config(body.server) if callable(get_config) else None
+        if config is not None and not getattr(config, "enabled", True):
+            raise MCPAppError(
+                f"Viewer server '{body.server}' is disabled or unavailable",
+                code="source_unavailable",
+                status=410,
+            )
+        tools_by_server = manager.get_all_tools() or {}
+        tool_def = next(
+            (t for t in tools_by_server.get(body.server, ()) if getattr(t, "name", None) == body.tool),
+            None,
+        )
+        if tool_def is None:
+            raise MCPAppError(
+                f"Viewer tool '{body.server}/{body.tool}' is no longer installed",
+                code="viewer_unavailable",
+                status=404,
+            )
+        declaration = registered_app_declaration(getattr(tool_def, "meta", None))
+        if declaration is None or declaration.resource_uri != body.resource_uri:
+            raise MCPAppError(
+                f"Viewer tool '{body.server}/{body.tool}' does not declare resource '{body.resource_uri}'",
+                code="viewer_unavailable",
+                status=409,
+            )
+        client = manager.get_client(body.server)
+        if client is None:
+            prepare = getattr(manager, "prepare_server_call", None)
+            if callable(prepare):
+                await prepare(body.server)
+                client = manager.get_client(body.server)
+        if client is None:
+            raise MCPAppError(
+                f"Viewer server '{body.server}' is not connected",
+                code="source_unavailable",
+                status=502,
+            )
+        result = await client.call_tool(body.tool, body.arguments)
+        receipt = _runtime().capture_viewer_invocation(
+            conversation_id=body.conversation_id,
+            manager=manager,
+            server_name=body.server,
+            tool_def=tool_def,
+            declaration=declaration,
+            client=client,
+            arguments=body.arguments,
+            result=result,
+            workspace_root=body.workspace_root or "",
+        )
+        return receipt.public_fields()["mcp_app"]
 
 
 @asynccontextmanager

@@ -62,10 +62,19 @@ function createTaskPresence({ app, Tray, Menu, nativeImage, powerSaveBlocker, ge
     }
   }
 
+  function syncBadge() {
+    const unreadCount = uniqueThreads([...catalogs.values()].flatMap(catalog => catalog.unreadThreads)).length;
+    if (typeof app.setBadgeCount === "function") app.setBadgeCount(unreadCount);
+    if (platform === "darwin" && app.dock && typeof app.dock.setBadge === "function") {
+      app.dock.setBadge(unreadCount > 0 ? String(unreadCount) : "");
+    }
+  }
+
   function releaseOwner(id) {
     owners.delete(id);
     syncPower();
     refreshMenu();
+    syncBadge();
   }
 
   function update(contents, snapshot, remoteHostId = null) {
@@ -86,6 +95,24 @@ function createTaskPresence({ app, Tray, Menu, nativeImage, powerSaveBlocker, ge
     owners.set(contents.id, { runningThreads: catalog.runningThreads, hasRunningLocalTask: !remoteHostId && snapshot.hasRunningLocalTask });
     syncPower();
     refreshMenu();
+    syncBadge();
+  }
+
+  function updateThreadTitle(remoteHostId, conversationId, title) {
+    if (!conversationId || typeof title !== "string") return false;
+    const catalog = catalogs.get(remoteHostId ?? null);
+    if (!catalog) return false;
+    let updated = false;
+    for (const bucket of ["runningThreads", "unreadThreads", "pinnedThreads", "recentThreads"]) {
+      for (const thread of catalog[bucket]) {
+        if (thread.conversationId === conversationId && thread.title !== title) {
+          thread.title = title;
+          updated = true;
+        }
+      }
+    }
+    if (updated) refreshMenu();
+    return updated;
   }
 
   function syncPreferences() {
@@ -102,17 +129,19 @@ function createTaskPresence({ app, Tray, Menu, nativeImage, powerSaveBlocker, ge
       tray = null;
     }
     syncPower();
+    syncBadge();
   }
 
   function dispose() {
     owners.clear();
     catalogs.clear();
     syncPower();
+    syncBadge();
     tray?.destroy();
     tray = null;
   }
 
-  return { update, releaseOwner, syncPreferences, dispose };
+  return { update, updateThreadTitle, releaseOwner, syncPreferences, dispose };
 }
 
 module.exports = { createTaskPresence };

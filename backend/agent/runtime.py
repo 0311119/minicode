@@ -4329,6 +4329,9 @@ class AgentRuntime:
                         )
                 finally:
                     os.close(descriptor)
+            from backend.agent.otlp_exporter import schedule_otlp_metrics_export
+
+            schedule_otlp_metrics_export(metrics)
         except Exception as exc:
             # Metrics are observational and must not alter run authority, but
             # a failed append is still runtime evidence. Keep a bounded
@@ -4376,6 +4379,50 @@ class AgentRuntime:
                 batch.append(metric)
                 return
         self._append_metrics([metric])
+
+    def record_turn_critical_path(
+        self,
+        *,
+        conversation_id: str,
+        turn_id: str,
+        summary: Any,
+        spans: list[Any] | tuple[Any, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Record a turn's DAG critical-path timing attribution metric."""
+        extracted_spans = spans
+        if extracted_spans is None and hasattr(summary, "_spans"):
+            extracted_spans = list(getattr(summary, "_spans") or ())
+        if hasattr(summary, "critical_path_summary"):
+            summary_obj = summary.critical_path_summary()
+            summary_data = summary_obj.to_dict() if hasattr(summary_obj, "to_dict") else dict(summary_obj)
+        else:
+            summary_data = summary.to_dict() if hasattr(summary, "to_dict") else dict(summary)
+        now_ms = epoch_ms()
+        payload = {
+            "ts": now_ms,
+            "timestamp_ms": now_ms,
+            "event": "turn.critical_path",
+            "conversation_id": str(conversation_id),
+            "turn_id": str(turn_id),
+            **summary_data,
+        }
+        with self._metric_batch_guard:
+            batch = self._metric_batch
+            if batch is not None:
+                batch.append(payload)
+                return payload
+        self._append_metrics([payload])
+        if extracted_spans:
+            try:
+                from backend.agent.otlp_exporter import schedule_otlp_traces_export
+
+                schedule_otlp_traces_export(
+                    extracted_spans,
+                    attributes={"conversation_id": str(conversation_id), "turn_id": str(turn_id)},
+                )
+            except Exception:
+                pass
+        return payload
 
     def active_subagent_snapshot(self) -> list[dict[str, Any]]:
         """Expose durable global work and live terminal cleanup as upgrade blockers."""
