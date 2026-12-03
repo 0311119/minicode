@@ -1244,6 +1244,67 @@ class ConversationRepository:
             self._cache_record(record)
             return record
 
+    def update_transcript_tool_call(
+        self,
+        conversation_id: str,
+        *,
+        message_id: str | None = None,
+        tool_call_id: str | None = None,
+        process_id: str | None = None,
+        updates: Mapping[str, Any],
+    ) -> ConversationRecord | None:
+        """Atomically patch one persisted tool_call record in place."""
+        target_msg = str(message_id or "").strip()
+        target_call = str(tool_call_id or "").strip()
+        target_proc = str(process_id or "").strip()
+        if not target_call and not target_proc:
+            return None
+        with self._store_lock(conversation_id):
+            record = self._load_record_for_mutation(conversation_id)
+            if record is None:
+                return None
+            matched_index = -1
+            for index in range(len(record.transcript) - 1, -1, -1):
+                entry = record.transcript[index]
+                if not isinstance(entry, dict):
+                    continue
+                if target_msg and str(entry.get("id") or "").strip() != target_msg:
+                    continue
+                calls = entry.get("tool_calls")
+                if not isinstance(calls, list):
+                    continue
+                changed = False
+                updated_calls = []
+                for call in calls:
+                    if not isinstance(call, dict):
+                        updated_calls.append(call)
+                        continue
+                    cid = str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or "").strip()
+                    pid = str(call.get("processId") or call.get("process_id") or call.get("commandId") or call.get("command_id") or "").strip()
+                    if (target_call and cid == target_call) or (target_proc and pid == target_proc):
+                        merged = dict(call)
+                        for uk, uv in updates.items():
+                            if uv is None:
+                                merged.pop(uk, None)
+                            else:
+                                merged[uk] = uv
+                        updated_calls.append(merged)
+                        changed = True
+                    else:
+                        updated_calls.append(call)
+                if changed:
+                    patched_entry = dict(entry)
+                    patched_entry["tool_calls"] = updated_calls
+                    record.transcript[index] = project_public_transcript_message(patched_entry)
+                    matched_index = index
+                    break
+            if matched_index < 0:
+                return None
+            record.updated_at = utc_now_iso()
+            self._commit_record(record, normalized_prefix=matched_index)
+            self._cache_record(record)
+            return record
+
     def commit_turn_projection(
         self,
         conversation_id: str,

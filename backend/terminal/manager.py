@@ -178,9 +178,11 @@ class BackgroundCommand:
     def to_dict(self) -> dict[str, Any]:
         payload = {
             "command_id": self.command_id,
+            "item_id": self.original_tool_call_id or None,
             "command": self.command,
             "description": self.description,
             "cwd": self.cwd,
+            "pid": self.pid,
             "status": self.status,
             "exit_code": self.exit_code,
             "started_at": self.started_at,
@@ -232,10 +234,24 @@ class BackgroundCommandManager:
         self._completion_notified: set[str] = set()
         self._shutdown_requested = False
         self._on_completed = on_completed
+        self._completion_listeners: list[Callable[[BackgroundCommand], Coroutine[Any, Any, None]]] = []
         self._on_started = on_started
         self._on_stalled = None
         self._max_commands = max_commands
         self._session_id = session_id or ""
+
+    def add_completion_listener(
+        self,
+        callback: Callable[[BackgroundCommand], Coroutine[Any, Any, None]],
+    ) -> None:
+        if callback not in self._completion_listeners:
+            self._completion_listeners.append(callback)
+
+    def remove_completion_listener(
+        self,
+        callback: Callable[[BackgroundCommand], Coroutine[Any, Any, None]],
+    ) -> None:
+        self._completion_listeners = [cb for cb in self._completion_listeners if cb is not callback]
 
     def cleanup_orphaned_tasks_on_startup(self) -> list[PersistedTaskState]:
         """Reconcile persisted commands whose owning MiniCode process exited.
@@ -434,9 +450,13 @@ class BackgroundCommandManager:
         if bg_cmd.command_id in self._completion_notified:
             return
         self._completion_notified.add(bg_cmd.command_id)
+        callbacks: list[Callable[[BackgroundCommand], Coroutine[Any, Any, None]]] = []
         if self._on_completed:
+            callbacks.append(self._on_completed)
+        callbacks.extend(list(self._completion_listeners))
+        for callback in callbacks:
             try:
-                await self._on_completed(bg_cmd)
+                await callback(bg_cmd)
             except Exception as exc:
                 # This callback is the only emitter of background.completed. A
                 # debug-level swallow left the UI showing the task as running

@@ -381,6 +381,8 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
         ("stdoutPreview", 60_000),
         ("stderrPreview", 60_000),
         ("recipientId", 1_024),
+        ("processId", 1_024),
+        ("commandId", 1_024),
     ):
         raw = source.get(key)
         if raw is None:
@@ -413,7 +415,7 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
     if not isinstance(arguments, Mapping):
         arguments = source.get("arguments")
     projected["args"] = _public_json(arguments if isinstance(arguments, Mapping) else {})
-    for key in ("durationMs", "seq", "startedAt", "finishedAt", "artifactBytes", "executionStartedAt"):
+    for key in ("durationMs", "seq", "startedAt", "finishedAt", "startedAtMs", "completedAtMs", "artifactBytes", "executionStartedAt"):
         raw = source.get(key)
         if raw is None:
             snake_key = "".join(("_" + char.lower()) if char.isupper() else char for char in key)
@@ -421,7 +423,7 @@ def project_public_tool_call(value: Any) -> dict[str, Any]:
         count = _nonnegative_int(raw)
         if count is not None:
             projected[key] = count
-    for key in ("recoverable", "temporaryRemoved", "streamingAnnouncement"):
+    for key in ("recoverable", "temporaryRemoved", "streamingAnnouncement", "isError"):
         raw = source.get(key)
         if raw is None:
             snake_key = "".join(("_" + char.lower()) if char.isupper() else char for char in key)

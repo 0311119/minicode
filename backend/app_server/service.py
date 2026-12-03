@@ -49,11 +49,13 @@ from backend.async_cleanup import (
     to_thread_cancel_safe,
 )
 from backend.config import (
+    SettingsError,
     get_active_provider_id,
     get_provider_profile_settings,
     load_config,
     load_config_layer_stack,
 )
+from backend.terminal.manager import BackgroundCommandManager
 from backend.conversations.read_state import initial_read_state
 from backend.conversations.repository import ConversationRepository
 from backend.feature_flags import feature_flags_payload, load_feature_flags
@@ -915,7 +917,11 @@ def _extract_transcript_turns(
                 )
                 raw_status = str(call.get("status") or "").strip().lower()
                 is_error = bool(call.get("isError") or call.get("is_error")) or raw_status in {"failed", "error"}
-                v2_status = "failed" if is_error else ("inProgress" if raw_status in {"pending", "running", "in_progress"} else "completed")
+                v2_status = (
+                    "failed"
+                    if is_error
+                    else ("inProgress" if raw_status in {"pending", "running", "in_progress", "inprogress"} else "completed")
+                )
                 output = str(
                     call.get("summary")
                     or call.get("output")
@@ -925,6 +931,13 @@ def _extract_transcript_turns(
                     or ""
                 )
                 exit_code = call.get("exitCode", call.get("exit_code"))
+                process_id = str(
+                    call.get("processId")
+                    or call.get("process_id")
+                    or call.get("commandId")
+                    or call.get("command_id")
+                    or ""
+                ).strip() or None
                 tool_started_ms = _normalize_timestamp_ms(
                     call.get("startedAtMs") or call.get("startedAt") or call.get("started_at")
                 ) or msg_started_ms
@@ -953,6 +966,7 @@ def _extract_transcript_turns(
                         output=output,
                         is_error=is_error,
                         exit_code=exit_code if isinstance(exit_code, int) else None,
+                        process_id=process_id,
                     ),
                     started_at_ms=tool_started_ms,
                     completed_at_ms=tool_completed_ms,
@@ -1793,7 +1807,19 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._mcp_apps = mcp_apps
         self._on_plugin_changed = on_plugin_changed
         self._on_mcp_reload = on_mcp_reload
-        self._background_manager = background_manager
+        if background_manager is None:
+            self._background_manager = BackgroundCommandManager(
+                session_id=f"app-server-{uuid.uuid4().hex[:8]}",
+            )
+            self._owns_background_manager = True
+        else:
+            self._background_manager = background_manager
+            self._owns_background_manager = False
+        add_listener = getattr(self._background_manager, "add_completion_listener", None)
+        if callable(add_listener):
+            add_listener(self._on_background_command_completed)
+        self._command_executions: dict[str, dict[str, Any]] = {}
+        self._command_finalize_locks: dict[str, asyncio.Lock] = {}
         self._active_turns: dict[tuple[str, str], ActiveTurn] = {}
         self._loaded_threads: set[str] = set()
         self._extra_skill_roots: list[str] = []
@@ -1815,7 +1841,21 @@ class AppServerService(AppServerExtendedHandlersMixin):
         self._sample_tasks: dict[str, asyncio.Task[Any]] = {}
         self._skills_list_cache: dict[str, dict[str, Any]] = {}
         self._thread_runtimes: dict[tuple[str, str], Any] = {}
+        self._environment_manager: Any | None = None
+        self._environment_manager_lease: Any | None = None
         self._started_monotonic = time.monotonic()
+
+    def environment_manager(self) -> Any:
+        if self._environment_manager is None:
+            from backend.agent.environment_selection import EnvironmentManagerLease
+            from backend.config import STATE_ROOT
+            from backend.environments.manager import EnvironmentManager
+            from backend.workspace.executor_local import LocalExecutionEnvironmentBackend
+
+            manager = EnvironmentManager(STATE_ROOT, local_backend=LocalExecutionEnvironmentBackend())
+            self._environment_manager = manager
+            self._environment_manager_lease = EnvironmentManagerLease.own(manager)
+        return self._environment_manager
 
     def thread_runtime(self, store_id: str, thread_id: str) -> Any:
         key = (store_id, thread_id)
@@ -1846,6 +1886,383 @@ class AppServerService(AppServerExtendedHandlersMixin):
 
     def _invalidate_skills_cache(self) -> None:
         self._skills_list_cache.clear()
+
+    def register_command_execution(
+        self,
+        *,
+        command_id: str,
+        thread_id: str,
+        turn_id: str,
+        assistant_msg_id: str,
+        item_id: str,
+        tool_name: str,
+        args: Mapping[str, Any],
+        call_record: dict[str, Any],
+        last_output: str = "",
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        cid = str(command_id or "").strip()
+        if not cid:
+            return
+        self._command_executions[cid] = {
+            "command_id": cid,
+            "thread_id": str(thread_id or "").strip(),
+            "turn_id": str(turn_id or "").strip(),
+            "assistant_msg_id": str(assistant_msg_id or "").strip(),
+            "item_id": str(item_id or "").strip(),
+            "tool_name": str(tool_name or "run_command").strip() or "run_command",
+            "args": copy.deepcopy(dict(args)) if isinstance(args, Mapping) else {},
+            "call_record": call_record,
+            "last_output": str(last_output or ""),
+            "trigger_session": trigger_session,
+            "finalized": False,
+        }
+
+    def get_tracked_command_execution(self, thread_id: str, command_id: str) -> dict[str, Any] | None:
+        cid = str(command_id or "").strip()
+        tid = str(thread_id or "").strip()
+        if not cid or not tid:
+            return None
+        tracked = self._command_executions.get(cid)
+        if tracked is None or tracked.get("thread_id") != tid:
+            return None
+        return tracked
+
+    def _read_background_command_output(
+        self,
+        command_id: str,
+        *,
+        thread_id: str,
+        bg_cmd: Any | None = None,
+        fallback: str = "",
+    ) -> str:
+        mgr = self._background_manager
+        if mgr is not None and callable(getattr(mgr, "get_output_snapshot", None)):
+            try:
+                snap = mgr.get_output_snapshot(command_id, conversation_id=thread_id)
+                if snap is not None and isinstance(snap[0], str):
+                    return snap[0]
+            except Exception:
+                pass
+        if bg_cmd is not None and isinstance(getattr(bg_cmd, "output", None), str):
+            return str(bg_cmd.output)
+        return str(fallback or "")
+
+    async def sync_tracked_command_execution(
+        self,
+        command_id: str,
+        *,
+        thread_id: str,
+        tool_result_data: Mapping[str, Any] | None = None,
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        tracked = self.get_tracked_command_execution(thread_id, command_id)
+        if tracked is None:
+            return
+        if trigger_session is not None:
+            tracked["trigger_session"] = trigger_session
+        mgr = self._background_manager
+        live_cmd = (
+            mgr.get_status(command_id, conversation_id=thread_id)
+            if mgr is not None and callable(getattr(mgr, "get_status", None))
+            else None
+        )
+        data = tool_result_data if isinstance(tool_result_data, Mapping) else {}
+        latest_output = self._read_background_command_output(
+            command_id,
+            thread_id=thread_id,
+            bg_cmd=live_cmd,
+            fallback=str(
+                data.get("stdout_preview")
+                if data.get("stdout_preview") is not None
+                else tracked.get("last_output", "")
+            ),
+        )
+        prev_output = str(tracked.get("last_output") or "")
+        if latest_output and latest_output != prev_output:
+            delta = (
+                latest_output[len(prev_output):]
+                if latest_output.startswith(prev_output)
+                else latest_output
+            )
+            tracked["last_output"] = latest_output
+            if delta:
+                await self._notify_thread_subscribers(
+                    thread_id,
+                    "item/commandExecution/outputDelta",
+                    {
+                        "threadId": thread_id,
+                        "turnId": tracked["turn_id"],
+                        "itemId": tracked["item_id"],
+                        "delta": delta,
+                    },
+                    trigger_session=trigger_session or tracked.get("trigger_session"),
+                )
+        process_status = str(
+            getattr(live_cmd, "status", None)
+            or data.get("process_status")
+            or ""
+        ).strip().lower()
+        if process_status and process_status != "running":
+            await self.finalize_command_execution(
+                command_id,
+                live_cmd,
+                fallback_status=process_status,
+                fallback_exit_code=data.get("exit_code", data.get("exitCode")),
+                fallback_output=latest_output,
+                trigger_session=trigger_session,
+            )
+            return
+        call_record = tracked.get("call_record")
+        if isinstance(call_record, dict):
+            call_record["summary"] = latest_output
+            call_record["status"] = "inProgress"
+            call_record["processId"] = command_id
+        try:
+            await to_thread_cancel_safe(
+                self.repository.update_transcript_tool_call,
+                thread_id,
+                message_id=tracked["assistant_msg_id"],
+                tool_call_id=tracked["item_id"],
+                process_id=command_id,
+                updates={
+                    "status": "inProgress",
+                    "processId": command_id,
+                    "summary": latest_output,
+                    "isError": False,
+                },
+            )
+        except Exception:
+            logger.debug("Failed to persist running command output update for %s", command_id, exc_info=True)
+
+    async def finalize_command_execution(
+        self,
+        command_id: str,
+        bg_cmd: Any | None = None,
+        *,
+        fallback_status: str = "",
+        fallback_exit_code: Any = None,
+        fallback_output: str = "",
+        trigger_session: JsonRpcSession | None = None,
+    ) -> None:
+        cid = str(command_id or "").strip()
+        if not cid:
+            return
+        lock = self._command_finalize_locks.setdefault(cid, asyncio.Lock())
+        async with lock:
+            tracked = self._command_executions.get(cid)
+            if tracked is None or tracked.get("finalized"):
+                return
+            tracked["finalized"] = True
+            thread_id = tracked["thread_id"]
+            turn_id = tracked["turn_id"]
+            item_id = tracked["item_id"]
+            assistant_msg_id = tracked["assistant_msg_id"]
+            sess = trigger_session or tracked.get("trigger_session")
+
+            raw_status = str(
+                getattr(bg_cmd, "status", None) or fallback_status or "failed"
+            ).strip().lower()
+            raw_exit = getattr(bg_cmd, "exit_code", None) if bg_cmd is not None else fallback_exit_code
+            exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+            is_failed = (
+                raw_status in {"failed", "cancelled", "error", "timeout"}
+                or (exit_code is not None and exit_code != 0)
+            )
+            v2_status = "failed" if is_failed else "completed"
+
+            final_output = self._read_background_command_output(
+                cid,
+                thread_id=thread_id,
+                bg_cmd=bg_cmd,
+                fallback=fallback_output or str(tracked.get("last_output") or ""),
+            )
+            prev_output = str(tracked.get("last_output") or "")
+            if final_output and final_output != prev_output:
+                delta = (
+                    final_output[len(prev_output):]
+                    if final_output.startswith(prev_output)
+                    else final_output
+                )
+                tracked["last_output"] = final_output
+                if delta:
+                    await self._notify_thread_subscribers(
+                        thread_id,
+                        "item/commandExecution/outputDelta",
+                        {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "itemId": item_id,
+                            "delta": delta,
+                        },
+                        trigger_session=sess,
+                    )
+
+            completed_at_s = getattr(bg_cmd, "completed_at", None) if bg_cmd is not None else None
+            completed_at_ms = int((completed_at_s or time.time()) * 1000)
+
+            call_record = tracked.get("call_record")
+            if isinstance(call_record, dict):
+                call_record["status"] = v2_status
+                call_record["processId"] = cid
+                call_record["summary"] = final_output
+                call_record["isError"] = is_failed
+                call_record["completedAtMs"] = completed_at_ms
+                if exit_code is not None:
+                    call_record["exitCode"] = exit_code
+
+            updates: dict[str, Any] = {
+                "status": v2_status,
+                "processId": cid,
+                "summary": final_output,
+                "isError": is_failed,
+                "completedAtMs": completed_at_ms,
+            }
+            if exit_code is not None:
+                updates["exitCode"] = exit_code
+            try:
+                await to_thread_cancel_safe(
+                    self.repository.update_transcript_tool_call,
+                    thread_id,
+                    message_id=assistant_msg_id,
+                    tool_call_id=item_id,
+                    process_id=cid,
+                    updates=updates,
+                )
+            except Exception:
+                logger.debug("Failed to persist terminal commandExecution for %s", cid, exc_info=True)
+
+            completed_item = build_v2_tool_item(
+                item_id,
+                tracked["tool_name"],
+                tracked["args"],
+                status=v2_status,
+                output=final_output,
+                is_error=is_failed,
+                exit_code=exit_code,
+                process_id=cid,
+            )
+            await self._notify_thread_subscribers(
+                thread_id,
+                "item/completed",
+                {
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "item": completed_item,
+                },
+                trigger_session=sess,
+            )
+
+    async def _on_background_command_completed(self, bg_cmd: Any) -> None:
+        command_id = str(getattr(bg_cmd, "command_id", "") or "").strip()
+        if not command_id:
+            return
+        await self.finalize_command_execution(command_id, bg_cmd)
+
+    async def _reconcile_thread_command_executions(self, record: Any) -> Any:
+        """Ensure persisted inProgress background commands match live/orphan process truth."""
+        if record is None:
+            return None
+        tid = str(getattr(record, "id", "") or "").strip()
+        transcript = getattr(record, "transcript", None)
+        if not tid or not isinstance(transcript, list):
+            return record
+        active_turn_ids = set(self._active_turn_ids_for(tid))
+        mgr = self._background_manager
+        orphans_checked = False
+        reconciled_any = False
+
+        for msg in transcript:
+            if not isinstance(msg, dict) or str(msg.get("role") or "").strip().lower() != "assistant":
+                continue
+            msg_id = str(msg.get("id") or "").strip()
+            msg_turn_id = str(msg.get("turn_id") or "").strip()
+            calls = msg.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                raw_status = str(call.get("status") or "").strip().lower()
+                if raw_status not in {"pending", "running", "in_progress", "inprogress"}:
+                    continue
+                process_id = str(
+                    call.get("processId")
+                    or call.get("process_id")
+                    or call.get("commandId")
+                    or call.get("command_id")
+                    or ""
+                ).strip()
+                if not process_id:
+                    continue
+                call_id = str(call.get("id") or call.get("tool_call_id") or call.get("toolCallId") or "").strip()
+                live_cmd = (
+                    mgr.get_status(process_id, conversation_id=tid)
+                    if mgr is not None and callable(getattr(mgr, "get_status", None))
+                    else None
+                )
+                if live_cmd is not None:
+                    live_status = str(getattr(live_cmd, "status", "") or "").strip().lower()
+                    if live_status == "running":
+                        continue
+                    if process_id in self._command_executions and not self._command_executions[process_id].get("finalized"):
+                        await self.finalize_command_execution(process_id, live_cmd)
+                        reconciled_any = True
+                        continue
+                    raw_exit = getattr(live_cmd, "exit_code", None)
+                    exit_code = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+                    is_failed = live_status in {"failed", "cancelled", "error", "timeout"} or (exit_code is not None and exit_code != 0)
+                    updates: dict[str, Any] = {
+                        "status": "failed" if is_failed else "completed",
+                        "processId": process_id,
+                        "summary": self._read_background_command_output(process_id, thread_id=tid, bg_cmd=live_cmd, fallback=str(call.get("summary") or "")),
+                        "isError": is_failed,
+                        "completedAtMs": int((getattr(live_cmd, "completed_at", None) or time.time()) * 1000),
+                    }
+                    if exit_code is not None:
+                        updates["exitCode"] = exit_code
+                    await to_thread_cancel_safe(
+                        self.repository.update_transcript_tool_call,
+                        tid,
+                        message_id=msg_id,
+                        tool_call_id=call_id,
+                        process_id=process_id,
+                        updates=updates,
+                    )
+                    reconciled_any = True
+                    continue
+
+                if msg_turn_id and msg_turn_id in active_turn_ids:
+                    continue
+                if not orphans_checked and mgr is not None and callable(getattr(mgr, "cleanup_orphaned_tasks_for_conversation", None)):
+                    orphans_checked = True
+                    try:
+                        await to_thread_cancel_safe(mgr.cleanup_orphaned_tasks_for_conversation, tid)
+                    except Exception:
+                        logger.debug("Orphan cleanup check failed for thread %s", tid, exc_info=True)
+                # Not owned by this service's live manager and not part of an active turn:
+                # reconcile stale inProgress process record to terminal failed so cold reads
+                # never display an unreachable dead background command as still running.
+                await to_thread_cancel_safe(
+                    self.repository.update_transcript_tool_call,
+                    tid,
+                    message_id=msg_id,
+                    tool_call_id=call_id,
+                    process_id=process_id,
+                    updates={
+                        "status": "failed",
+                        "processId": process_id,
+                        "isError": True,
+                        "completedAtMs": int(time.time() * 1000),
+                    },
+                )
+                reconciled_any = True
+
+        if reconciled_any:
+            refreshed = await to_thread_cancel_safe(self.repository.get_conversation, tid)
+            if refreshed is not None:
+                return refreshed
+        return record
 
     def bind(self, session: JsonRpcSession) -> None:
         """Register all JSON-RPC 2.0 request and notification handlers onto a session."""
@@ -2109,6 +2526,33 @@ class AppServerService(AppServerExtendedHandlersMixin):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._active_turns.clear()
+        if self._background_manager is not None:
+            if self._owns_background_manager and callable(getattr(self._background_manager, "shutdown", None)):
+                try:
+                    await self._background_manager.shutdown()
+                except Exception:
+                    logger.debug("Ignoring error shutting down background manager during shutdown", exc_info=True)
+            remove_listener = getattr(self._background_manager, "remove_completion_listener", None)
+            if callable(remove_listener):
+                remove_listener(self._on_background_command_completed)
+        self._command_executions.clear()
+        self._command_finalize_locks.clear()
+        for rt in list(self._thread_runtimes.values()):
+            thread_envs = getattr(rt, "thread_environments", None)
+            if thread_envs is not None and callable(getattr(thread_envs, "aclose", None)):
+                try:
+                    await thread_envs.aclose()
+                except Exception:
+                    logger.debug("Ignoring error closing thread environments during shutdown", exc_info=True)
+                rt.thread_environments = None
+        self._thread_runtimes.clear()
+        if self._environment_manager_lease is not None:
+            try:
+                await self._environment_manager_lease.aclose()
+            except Exception:
+                logger.debug("Ignoring error closing environment manager during shutdown", exc_info=True)
+            self._environment_manager_lease = None
+            self._environment_manager = None
         if self._owns_skill_roots and self.runtime_skill_roots is not None:
             await self.runtime_skill_roots.aclose()
         for watcher, _, _ in list(self._fs_watches.values()):
@@ -2406,7 +2850,10 @@ class AppServerService(AppServerExtendedHandlersMixin):
 
         await to_thread_cancel_safe(backend_config._update_settings_json, _mutate, settings_file=target_path)
         if reload_user_config:
-            await to_thread_cancel_safe(reload_application_config, load_config)
+            try:
+                await to_thread_cancel_safe(reload_application_config, lambda: load_config(cwd=effective_cwd))
+            except SettingsError as exc:
+                raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         new_version = await to_thread_cancel_safe(_file_sha256, target_path)
         return {
             "version": new_version,
@@ -2482,6 +2929,10 @@ class AppServerService(AppServerExtendedHandlersMixin):
             instruction_overrides = resolve_thread_instruction_overrides(params)
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
+        try:
+            cfg = await to_thread_cancel_safe(load_config, cwd=Path(cwd))
+        except SettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         initial_snapshot: dict[str, Any] = {
             "app_server_policy": {
                 "approval_policy": approval_policy,
@@ -2512,7 +2963,6 @@ class AppServerService(AppServerExtendedHandlersMixin):
         )
         self._loaded_threads.add(record.id)
         self._subscribe_thread(record.id, session)
-        cfg = await to_thread_cancel_safe(load_config, cwd=Path(cwd))
         thread = _serialize_thread(record, include_turns=True)
         response = _build_thread_lifecycle_response(thread, config=cfg, record=record)
         await session.notify("thread/started", {"thread": thread})
@@ -2532,8 +2982,20 @@ class AppServerService(AppServerExtendedHandlersMixin):
         except ValueError as exc:
             raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         raw_cwd = str(params.get("cwd") or "").strip()
+        effective_cwd = Path(
+            raw_cwd or record.execution_cwd or record.workspace_root or self.default_workspace
+        )
+        try:
+            cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
+        except SettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
         has_policy_change = any(
-            key in params and params[key] is not None and params[key] != ""
+            key in params
+            and params[key] is not None
+            and (
+                key in {"baseInstructions", "developerInstructions", "personality"}
+                or params[key] != ""
+            )
             for key in (
                 "approvalPolicy",
                 "sandbox",
@@ -2564,12 +3026,9 @@ class AppServerService(AppServerExtendedHandlersMixin):
             )
             if updated is not None:
                 record = updated
+        record = await self._reconcile_thread_command_executions(record) or record
         self._loaded_threads.add(record.id)
         self._subscribe_thread(record.id, session)
-        effective_cwd = Path(
-            raw_cwd or record.execution_cwd or record.workspace_root or self.default_workspace
-        )
-        cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
         thread = _serialize_thread(
             record,
             include_turns=True,
@@ -2607,6 +3066,10 @@ class AppServerService(AppServerExtendedHandlersMixin):
         effective_cwd = Path(
             raw_cwd or source.execution_cwd or source.workspace_root or self.default_workspace
         )
+        try:
+            cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
+        except SettingsError as exc:
+            raise JsonRpcError(INVALID_PARAMS, str(exc)) from exc
 
         active_turn_ids = self._active_turn_ids_for(tid)
         transcript_override: list[dict[str, Any]] | None = None
@@ -2664,7 +3127,6 @@ class AppServerService(AppServerExtendedHandlersMixin):
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
         self._loaded_threads.add(cloned.id)
         self._subscribe_thread(cloned.id, session)
-        cfg = await to_thread_cancel_safe(load_config, cwd=effective_cwd)
         thread = _serialize_thread(cloned, include_turns=True)
         response = _build_thread_lifecycle_response(thread, config=cfg, record=cloned)
         await session.notify("thread/started", {"thread": thread})
@@ -3068,10 +3530,13 @@ class AppServerService(AppServerExtendedHandlersMixin):
         record = await to_thread_cancel_safe(self.repository.get_conversation, tid)
         if record is None:
             raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
+        include_turns = bool(params.get("includeTurns", False))
+        if include_turns:
+            record = await self._reconcile_thread_command_executions(record) or record
         response: dict[str, Any] = {
             "thread": _serialize_thread(
                 record,
-                include_turns=bool(params.get("includeTurns", False)),
+                include_turns=include_turns,
                 active_turn_ids=self._active_turn_ids_for(record.id),
             )
         }
@@ -3303,7 +3768,12 @@ class AppServerService(AppServerExtendedHandlersMixin):
         )
         entries = [
             {
-                "itemId": str(item.get("item_id") or item.get("command_id") or ""),
+                "itemId": str(
+                    (self._command_executions.get(str(item.get("command_id") or "").strip()) or {}).get("item_id")
+                    or item.get("item_id")
+                    or item.get("command_id")
+                    or ""
+                ),
                 "processId": str(item.get("command_id") or ""),
                 "command": str(item.get("command") or ""),
                 "cwd": str(item.get("cwd") or record.workspace_root or self.default_workspace),
@@ -3916,12 +4386,44 @@ class AppServerService(AppServerExtendedHandlersMixin):
                         f"MCP App invocations could not close before thread/{operation}: {exc}",
                     ) from exc
 
+            # 5b. Stop and drain any owned background shell commands for this thread.
+            if self._background_manager is not None and callable(
+                getattr(self._background_manager, "destroy_for_conversation", None)
+            ):
+                remaining = max(0.05, deadline - time.monotonic())
+                try:
+                    await await_with_deadline(
+                        self._background_manager.destroy_for_conversation(tid),
+                        timeout=remaining,
+                        label=f"background shell cleanup for thread/{operation} {tid}",
+                    )
+                except Exception as exc:
+                    raise JsonRpcError(
+                        INTERNAL_ERROR,
+                        f"Background commands could not be stopped before thread/{operation}: {exc}",
+                    ) from exc
+                for cid in [
+                    key
+                    for key, entry in list(self._command_executions.items())
+                    if entry.get("thread_id") == tid
+                ]:
+                    self._command_executions.pop(cid, None)
+                    self._command_finalize_locks.pop(cid, None)
+
             # 6. Commit the durable state transition only after all writers drained.
             if operation == "archive":
                 updated = await to_thread_cancel_safe(self.repository.set_archived, tid, True)
                 if updated is None:
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
-                self._thread_runtimes.pop((store_id, tid), None)
+                popped_rt = self._thread_runtimes.pop((store_id, tid), None)
+                if popped_rt is not None:
+                    thread_envs = getattr(popped_rt, "thread_environments", None)
+                    if thread_envs is not None and callable(getattr(thread_envs, "aclose", None)):
+                        try:
+                            await thread_envs.aclose()
+                        except Exception:
+                            logger.debug("Ignoring error closing thread environments on archive", exc_info=True)
+                        popped_rt.thread_environments = None
                 if ws_manager is not None:
                     ctx = ws_manager.execution_contexts.context_for(tid)
                     if ctx is not None and ctx.thread_runtime.store_identity == store_id:
@@ -3934,7 +4436,15 @@ class AppServerService(AppServerExtendedHandlersMixin):
                     raise JsonRpcError(INVALID_PARAMS, f"Thread not found: {tid}")
                 self._loaded_threads.discard(tid)
                 self._unsubscribe_thread(tid)
-                self._thread_runtimes.pop((store_id, tid), None)
+                popped_rt = self._thread_runtimes.pop((store_id, tid), None)
+                if popped_rt is not None:
+                    thread_envs = getattr(popped_rt, "thread_environments", None)
+                    if thread_envs is not None and callable(getattr(thread_envs, "aclose", None)):
+                        try:
+                            await thread_envs.aclose()
+                        except Exception:
+                            logger.debug("Ignoring error closing thread environments on delete", exc_info=True)
+                        popped_rt.thread_environments = None
                 if self._queued_messages.pop(tid, None) is not None:
                     self._save_persisted_queues()
                 self._elicitation_counts.pop(tid, None)

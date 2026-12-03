@@ -394,7 +394,35 @@ class AppConfig:
     mcp_lazy_startup: bool = False
     enable_shell_snapshot: bool = False
     enable_network_credential_masking: bool = False
+    base_instructions: str | None = None
     developer_instructions: str | None = None
+
+
+def _configured_base_instructions(
+    settings_data: Mapping[str, Any],
+    *,
+    cwd: Path | None | object = _CONFIG_CWD_UNSET,
+) -> str | None:
+    raw_file = settings_data.get("model_instructions_file")
+    if raw_file is not None:
+        if not isinstance(raw_file, str) or not raw_file.strip():
+            raise SettingsError("model_instructions_file must be a non-empty file path string")
+        candidate = Path(raw_file.strip()).expanduser()
+        if not candidate.is_absolute():
+            base_dir = cwd.expanduser().resolve() if isinstance(cwd, Path) else Path.cwd().resolve()
+            candidate = (base_dir / candidate).resolve()
+        try:
+            contents = candidate.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise SettingsError(f"failed to read model instructions file {candidate}: {exc}") from exc
+        trimmed = contents.strip()
+        if not trimmed:
+            raise SettingsError(f"model instructions file is empty: {candidate}")
+        return trimmed
+    raw_legacy = settings_data.get("instructions")
+    if isinstance(raw_legacy, str) and raw_legacy.strip():
+        return raw_legacy
+    return None
 
 
 def _configured_developer_instructions(settings_data: dict[str, Any]) -> str | None:
@@ -1093,6 +1121,7 @@ def load_config(*, cwd: Path | None | object = _CONFIG_CWD_UNSET, resolve_creden
         mcp_lazy_startup=mcp_lazy_startup,
         enable_shell_snapshot=enable_shell_snapshot,
         enable_network_credential_masking=enable_network_credential_masking,
+        base_instructions=_configured_base_instructions(settings_data, cwd=cwd),
         developer_instructions=_configured_developer_instructions(settings_data),
     )
 

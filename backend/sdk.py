@@ -155,7 +155,13 @@ class SDKSession:
         self._lifecycle_cleanup_waiters: set[asyncio.Task] = set()
         self._code_stores: dict[str, CodeExecutionStore] = {}
         self._permission_grants: dict[str, PermissionGrantStore] = {}
-        self._commands = BackgroundCommandManager(session_id=session_id)
+        external_commands = self._query_kwargs.pop("background_manager", None)
+        self._owns_commands = external_commands is None
+        self._commands = (
+            external_commands
+            if external_commands is not None
+            else BackgroundCommandManager(session_id=session_id)
+        )
         self._environment_manager = self._query_kwargs.pop("environment_manager", None)
         self._environment_manager_lease: EnvironmentManagerLease | None = None
         self._thread_environments = None
@@ -181,7 +187,8 @@ class SDKSession:
         }:
             await asyncio.wait(pending)
         await asyncio.gather(*(store.aclose() for store in self._code_stores.values()))
-        await self._commands.shutdown()
+        if self._owns_commands:
+            await self._commands.shutdown()
         if self.node_repl_companions is not None:
             await self.node_repl_companions.aclose()
         if self.cua_repl_companions is not None:
@@ -243,7 +250,11 @@ class SDKSession:
             self._environment_manager = manager
             run_context.environment_manager = manager
             run_context.environment_manager_lease = self._environment_manager_lease
-            run_context.thread_environments = self._thread_environments
+            external_thread_runtime = run_context.environment_thread_runtime
+            if external_thread_runtime is not None:
+                run_context.thread_environments = getattr(external_thread_runtime, "thread_environments", None)
+            else:
+                run_context.thread_environments = self._thread_environments
             run_context.inherited_turn_environments = self._inherited_turn_environments
             self._inherited_turn_environments = None
             run_context.retain_thread_environments = True
@@ -276,7 +287,12 @@ class SDKSession:
                     yield event
         finally:
             if self._active_run_context is not None:
-                self._thread_environments = self._active_run_context.thread_environments
+                if self._active_run_context.environment_thread_runtime is not None:
+                    self._active_run_context.environment_thread_runtime.thread_environments = (
+                        self._active_run_context.thread_environments
+                    )
+                else:
+                    self._thread_environments = self._active_run_context.thread_environments
                 if self._active_run_context.user_shell is not None:
                     self._user_shell = dict(self._active_run_context.user_shell)
             self._active_query = False
@@ -623,6 +639,7 @@ async def _query_unclaimed(
         token_budget=token_budget,
         agent_settings=agent_settings,
         llm=llm,
+        base_instructions=config.base_instructions,
         developer_instructions=config.developer_instructions,
     )
 

@@ -461,6 +461,7 @@ def build_v2_tool_item(
     output: str = "",
     is_error: bool = False,
     exit_code: int | None = None,
+    process_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a valid Codex v2 ThreadItem payload for live events and thread history."""
     item_id = str(call_id or "").strip() or f"tool_{uuid.uuid4().hex[:8]}"
@@ -476,6 +477,14 @@ def build_v2_tool_item(
         else:
             command_str = str(raw_cmd or "")
         actions = arg_map.get("command_actions") or arg_map.get("commandActions") or []
+        resolved_process_id = str(
+            process_id
+            or arg_map.get("processId")
+            or arg_map.get("process_id")
+            or arg_map.get("commandId")
+            or arg_map.get("command_id")
+            or ""
+        ).strip() or None
         item: dict[str, Any] = {
             "id": item_id,
             "type": "commandExecution",
@@ -484,10 +493,14 @@ def build_v2_tool_item(
             "commandActions": list(actions) if isinstance(actions, list) else [],
             "status": status,
         }
+        if resolved_process_id is not None:
+            item["processId"] = resolved_process_id
         if is_terminal:
             item["aggregatedOutput"] = output
             if exit_code is not None:
                 item["exitCode"] = int(exit_code)
+        elif output:
+            item["aggregatedOutput"] = output
         return item
 
     if item_type == "fileChange":
@@ -603,7 +616,7 @@ def build_restored_context_builder(
     base_instructions = (
         stored_policy["base_instructions"]
         if isinstance(stored_policy.get("base_instructions"), str)
-        else None
+        else config.base_instructions
     )
     developer_instructions = (
         stored_policy["developer_instructions"]
@@ -1423,6 +1436,12 @@ async def run_thread_turn(
             context_builder=context_builder,
             workspace_root=cwd,
             config=config,
+            background_manager=getattr(service, "_background_manager", None),
+            environment_manager=(
+                service.environment_manager()
+                if callable(getattr(service, "environment_manager", None))
+                else None
+            ),
             metadata={
                 "conversation_id": thread_id,
                 "run_id": turn_id,
@@ -1900,16 +1919,51 @@ async def run_thread_turn(
                     tool_visibility = str(data.get("visibility") or "").strip().lower()
                     tool_private_only = data.get("private_model_only") is True
                     tool_hidden = _is_hidden_visibility(data)
+                    merged_command_id = ""
+                    if tname == "monitor":
+                        candidate_cmd_id = str(targs.get("command_id") or "").strip()
+                        tracked_getter = getattr(service, "get_tracked_command_execution", None)
+                        tracked_entry = (
+                            tracked_getter(thread_id, candidate_cmd_id)
+                            if candidate_cmd_id and callable(tracked_getter)
+                            else None
+                        )
+                        if tracked_entry is not None:
+                            merged_command_id = candidate_cmd_id
+                    prior_entry = active_tool_items.get(call_id) or {}
+                    interaction_already_sent = bool(prior_entry.get("interaction_notified"))
                     active_tool_items[call_id] = {
                         "id": call_id,
                         "name": tname,
                         "args": targs,
-                        "output_chunks": [],
+                        "output_chunks": list(prior_entry.get("output_chunks") or []),
                         "visibility": tool_visibility,
                         "private_model_only": tool_private_only,
                         "hidden": tool_hidden,
+                        "merged_command_id": merged_command_id,
+                        "interaction_notified": interaction_already_sent,
                     }
-                    if not tool_hidden and map_tool_name_to_v2_item_type(tname) != "imageView":
+                    if merged_command_id:
+                        if (
+                            not interaction_already_sent
+                            and str(targs.get("action") or "").strip().lower() == "write_stdin"
+                        ):
+                            tracked_entry = service.get_tracked_command_execution(thread_id, merged_command_id)
+                            if tracked_entry is not None:
+                                active_tool_items[call_id]["interaction_notified"] = True
+                                await service._notify_thread_subscribers(
+                                    thread_id,
+                                    "item/commandExecution/terminalInteraction",
+                                    {
+                                        "threadId": thread_id,
+                                        "turnId": tracked_entry["turn_id"],
+                                        "itemId": tracked_entry["item_id"],
+                                        "processId": merged_command_id,
+                                        "stdin": str(targs.get("chars") or ""),
+                                    },
+                                    trigger_session=session,
+                                )
+                    elif not tool_hidden and map_tool_name_to_v2_item_type(tname) != "imageView":
                         await session.notify("item/started", {
                             "threadId": thread_id,
                             "turnId": turn_id,
@@ -1922,7 +1976,7 @@ async def run_thread_turn(
                     if call_id in active_tool_items and delta:
                         active_tool_items[call_id]["output_chunks"].append(delta)
                     tool_hidden = bool(prior.get("hidden")) or _is_hidden_visibility(data)
-                    if not tool_hidden:
+                    if not tool_hidden and not prior.get("merged_command_id"):
                         await session.notify("item/commandExecution/outputDelta", {
                             "threadId": thread_id,
                             "turnId": turn_id,
@@ -1934,6 +1988,17 @@ async def run_thread_turn(
                     prior = active_tool_items.get(call_id) or {}
                     tname = str(prior.get("name") or data.get("tool_name") or data.get("name") or "run_command")
                     targs = dict(prior.get("args") if isinstance(prior.get("args"), dict) else (data.get("args") if isinstance(data.get("args"), dict) else {}))
+                    merged_command_id = str(prior.get("merged_command_id") or "").strip()
+                    if merged_command_id:
+                        sync_fn = getattr(service, "sync_tracked_command_execution", None)
+                        if callable(sync_fn):
+                            await sync_fn(
+                                merged_command_id,
+                                thread_id=thread_id,
+                                tool_result_data=data,
+                                trigger_session=session,
+                            )
+                        continue
                     raw_summary = data.get("summary")
                     raw_content = data.get("content")
                     raw_output = data.get("output")
@@ -1946,13 +2011,98 @@ async def run_thread_turn(
                         output_text = str(raw_output)
                     else:
                         output_text = streamed
-                    is_error = bool(data.get("is_error")) or str(data.get("status") or "").strip().lower() in {"failed", "error"}
-                    item_status = "failed" if is_error else "completed"
+                    is_error = (
+                        bool(data.get("is_error"))
+                        or str(data.get("status") or "").strip().lower() in {"failed", "error", "timeout", "cancelled"}
+                    )
                     exit_code = data.get("exit_code", data.get("exitCode"))
+                    command_id = str(
+                        data.get("command_id")
+                        or data.get("process_id")
+                        or data.get("processId")
+                        or ""
+                    ).strip() or None
+                    process_status = str(data.get("process_status") or "").strip().lower()
                     tool_visibility = str(data.get("visibility") or prior.get("visibility") or "").strip().lower()
                     tool_private_only = bool(prior.get("private_model_only")) or (data.get("private_model_only") is True)
                     tool_hidden = bool(prior.get("hidden")) or _is_hidden_visibility(data)
                     v2_item_type = map_tool_name_to_v2_item_type(tname)
+                    if v2_item_type == "commandExecution":
+                        bg_mgr = getattr(service, "_background_manager", None)
+                        live_cmd = (
+                            bg_mgr.get_status(command_id, conversation_id=thread_id)
+                            if command_id and bg_mgr is not None and callable(getattr(bg_mgr, "get_status", None))
+                            else None
+                        )
+                        if live_cmd is not None and not str(targs.get("cwd") or targs.get("workdir") or "").strip():
+                            live_cwd = str(getattr(live_cmd, "cwd", "") or "").strip()
+                            if live_cwd:
+                                targs["cwd"] = live_cwd
+                        if command_id and process_status == "running":
+                            live_output = str(
+                                data.get("stdout_preview")
+                                if data.get("stdout_preview") is not None
+                                else streamed
+                            )
+                            call_record: dict[str, Any] = {
+                                "id": call_id,
+                                "name": tname,
+                                "args": targs,
+                                "status": "inProgress",
+                                "processId": command_id,
+                                "summary": live_output,
+                                "isError": False,
+                            }
+                            if tool_visibility:
+                                call_record["visibility"] = tool_visibility
+                            if tool_private_only:
+                                call_record["private_model_only"] = True
+                            turn_tool_calls.append(call_record)
+                            register_fn = getattr(service, "register_command_execution", None)
+                            if callable(register_fn):
+                                register_fn(
+                                    command_id=command_id,
+                                    thread_id=thread_id,
+                                    turn_id=turn_id,
+                                    assistant_msg_id=assistant_msg_id,
+                                    item_id=call_id,
+                                    tool_name=tname,
+                                    args=targs,
+                                    call_record=call_record,
+                                    last_output=live_output,
+                                    trigger_session=session,
+                                )
+                            await _persist_turn_progress("in_progress")
+                            if not tool_hidden:
+                                await session.notify("item/started", {
+                                    "threadId": thread_id,
+                                    "turnId": turn_id,
+                                    "item": build_v2_tool_item(
+                                        call_id,
+                                        tname,
+                                        targs,
+                                        status="inProgress",
+                                        output=live_output,
+                                        is_error=False,
+                                        process_id=command_id,
+                                    ),
+                                })
+                            if live_cmd is not None and str(getattr(live_cmd, "status", "") or "").strip().lower() != "running":
+                                finalize_fn = getattr(service, "finalize_command_execution", None)
+                                if callable(finalize_fn):
+                                    await finalize_fn(command_id, live_cmd, trigger_session=session)
+                            continue
+                        cmd_failed = (
+                            is_error
+                            or process_status in {"failed", "cancelled", "timeout"}
+                            or (isinstance(exit_code, int) and exit_code != 0)
+                        )
+                        is_error = cmd_failed
+                        item_status = "failed" if cmd_failed else "completed"
+                        if command_id and data.get("stdout_preview") is not None:
+                            output_text = str(data.get("stdout_preview") or "")
+                    else:
+                        item_status = "failed" if is_error else "completed"
                     if v2_item_type == "fileChange" and isinstance(data.get("diff"), Mapping):
                         resolved_changes = _structured_diff_to_v2_changes(data.get("diff"))
                         if resolved_changes:
@@ -1987,9 +2137,10 @@ async def run_thread_turn(
                                 output=output_text,
                                 is_error=is_error,
                                 exit_code=exit_code if isinstance(exit_code, int) else None,
+                                process_id=command_id,
                             ),
                         })
-                    call_record: dict[str, Any] = {
+                    call_record = {
                         "id": call_id,
                         "name": tname,
                         "args": targs,
@@ -1997,6 +2148,8 @@ async def run_thread_turn(
                         "summary": output_text,
                         "isError": is_error,
                     }
+                    if command_id:
+                        call_record["processId"] = command_id
                     if tool_visibility:
                         call_record["visibility"] = tool_visibility
                     if tool_private_only:

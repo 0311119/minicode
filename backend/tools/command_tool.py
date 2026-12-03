@@ -790,7 +790,7 @@ class RunCommandTool(BaseTool):
             ),
             display_summary=f"Started in background: {self.display_label}",
             status="success",
-            runtime_metadata={"command_id": bg_cmd.command_id, "next_cursor": 0, "stdout_preview": "", "stderr_preview": "",
+            runtime_metadata={"command_id": bg_cmd.command_id, "process_status": bg_cmd.status, "next_cursor": 0, "stdout_preview": "", "stderr_preview": "",
                               "terminal_hook": {"command_id": bg_cmd.command_id, "ready": False}},
         )
 
