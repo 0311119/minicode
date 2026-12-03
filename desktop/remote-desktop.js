@@ -194,6 +194,8 @@ class RemoteDesktop {
       "read-code-navigation": ["GET", "/api/settings/code-navigation"],
       "update-code-navigation": ["PUT", "/api/settings/code-navigation"],
       "stop-code-navigation-server": ["POST", "/api/settings/code-navigation/servers/stop"],
+      "read-viewer-catalog": ["GET", "/api/settings/file-type-handlers/catalog"],
+      "open-plugin-viewer": ["POST", "/api/mcp/apps/viewer/open"],
     };
     if (!Object.hasOwn(operations, action)) throw new Error("Unknown settings operation");
     const runtime = this.settingsRuntime(hostId, localRuntime);
@@ -204,6 +206,10 @@ class RemoteDesktop {
     }
     if (action === "read-code-navigation") {
       url.searchParams.set("host_id", "local");
+      if (payload?.workspace_root) url.searchParams.set("workspace_root", payload.workspace_root);
+    }
+    if (action === "read-viewer-catalog") {
+      url.searchParams.set("host_id", hostId);
       if (payload?.workspace_root) url.searchParams.set("workspace_root", payload.workspace_root);
     }
     const bodyPayload = (action === "update-code-navigation" || action === "stop-code-navigation-server")

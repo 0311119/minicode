@@ -445,6 +445,7 @@ export type SettingsTab =
   | "shortcuts"
   | "provider"
   | "plugins"
+  | "fileTypeHandlers"
   | "marketplace"
   | "skills"
   | "connectors"

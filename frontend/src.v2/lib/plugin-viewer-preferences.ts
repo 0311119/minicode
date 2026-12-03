@@ -1,0 +1,359 @@
+export const BUILT_IN_VIEWER_SELECTION = "default";
+export const MCP_DEEP_LINK_SERVER_PREFIX = "mcp-deep-link-server:";
+
+export interface PluginFileViewer {
+  hostId: string;
+  server: string;
+  serverTitle: string;
+  tool: {
+    name: string;
+    title?: string;
+    description?: string;
+  };
+  resourceUri: string;
+  pluginId: string | null;
+  title: string;
+  extensions: string[];
+  icon?: { src?: string } | null;
+}
+
+export interface PluginUrlViewerServer {
+  hostId: string;
+  server: string;
+  serverKey: string;
+  serverTitle: string;
+  tool: {
+    name: string;
+    title?: string;
+    description?: string;
+  };
+  resourceUri: string;
+  pluginId: string | null;
+  title: string;
+  patterns: string[];
+}
+
+export interface PluginViewerCatalog {
+  hostId: string;
+  fileViewers: PluginFileViewer[];
+  urlViewers: PluginUrlViewerServer[];
+}
+
+export type PreferredViewersMap = Record<string, string>;
+export type PreferredUrlViewersMap = Record<string, string>;
+
+export function emptyPluginViewerCatalog(hostId = "local"): PluginViewerCatalog {
+  return { hostId, fileViewers: [], urlViewers: [] };
+}
+
+export function normalizeViewerExtension(extension: string): string {
+  return extension.trim().replace(/^\.+/, "").toLowerCase();
+}
+
+export function fileViewerBasename(filePath: string): string {
+  const normalized = filePath.replace(/\\/g, "/");
+  const idx = normalized.lastIndexOf("/");
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+/** Longest normalized extension of `viewer` matching `filename`, or "" if none matches. */
+export function matchViewerExtension(
+  filename: string,
+  viewer: Pick<PluginFileViewer, "extensions">,
+): string {
+  const base = fileViewerBasename(filename).toLowerCase();
+  return (
+    viewer.extensions
+      .map(normalizeViewerExtension)
+      .filter((ext) => ext.length > 0 && base.endsWith(`.${ext}`))
+      .sort((a, b) => b.length - a.length)[0] ?? ""
+  );
+}
+
+/** Matching file viewers for `filename`, ordered by longest matched extension first. */
+export function matchingFileViewers(
+  filename: string,
+  catalog: readonly PluginFileViewer[],
+): PluginFileViewer[] {
+  return catalog
+    .map((fileViewer) => ({
+      fileViewer,
+      extension: matchViewerExtension(filename, fileViewer),
+    }))
+    .filter(({ extension }) => extension.length > 0)
+    .sort((a, b) => b.extension.length - a.extension.length)
+    .map(({ fileViewer }) => fileViewer);
+}
+
+/** Stable viewer identity string matching Codex's `nTsp.eX`. */
+export function pluginViewerIdentity(
+  viewer: Pick<PluginFileViewer, "server" | "tool" | "resourceUri" | "pluginId">,
+): string {
+  return JSON.stringify([
+    viewer.server,
+    viewer.tool.name,
+    viewer.resourceUri,
+    viewer.pluginId ?? null,
+  ]);
+}
+
+export function preferredViewerStorageKey(hostId: string, extension: string): string {
+  return JSON.stringify([hostId, normalizeViewerExtension(extension)]);
+}
+
+/**
+ * Resolve effective saved file viewer for `(hostId, filename)` walking dot-suffixes
+ * longest-first (matching Codex `nTsp.Bd`). Returns `"default"`, a matching installed
+ * viewer identity, or `undefined` when unset or when the saved plugin is unavailable.
+ */
+export function resolvePreferredFileViewer(
+  hostId: string,
+  filename: string,
+  matching: readonly PluginFileViewer[],
+  preferredViewers: PreferredViewersMap,
+): string | undefined {
+  const base = fileViewerBasename(filename).toLowerCase();
+  for (let dot = base.indexOf("."); dot !== -1; dot = base.indexOf(".", dot + 1)) {
+    const suffix = base.slice(dot + 1);
+    const saved = preferredViewers[JSON.stringify([hostId, suffix])];
+    if (
+      saved === BUILT_IN_VIEWER_SELECTION ||
+      (typeof saved === "string" && matching.some((viewer) => pluginViewerIdentity(viewer) === saved))
+    ) {
+      return saved;
+    }
+  }
+  return undefined;
+}
+
+/** Compute preference storage key for a file based on the longest matched extension. */
+export function preferredViewerKeyForFile(
+  hostId: string,
+  filename: string,
+  catalog: readonly PluginFileViewer[] = [],
+): string | null {
+  const best = matchingFileViewers(filename, catalog)[0];
+  let extension = best ? matchViewerExtension(filename, best) : "";
+  if (!extension) {
+    const base = fileViewerBasename(filename).toLowerCase();
+    const dot = base.lastIndexOf(".");
+    if (dot > 0 && dot < base.length - 1) extension = base.slice(dot + 1);
+  }
+  return extension ? JSON.stringify([hostId, extension]) : null;
+}
+
+/** Extensions saved for `hostId` in `preferredViewers` (sorted, deduplicated). */
+export function savedViewerExtensionsForHost(
+  hostId: string,
+  preferredViewers: PreferredViewersMap,
+): string[] {
+  const set = new Set<string>();
+  for (const key of Object.keys(preferredViewers)) {
+    try {
+      const parsed = JSON.parse(key);
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 2 &&
+        typeof parsed[0] === "string" &&
+        typeof parsed[1] === "string" &&
+        parsed[0] === hostId
+      ) {
+        const ext = normalizeViewerExtension(parsed[1]);
+        if (ext.length > 0) set.add(ext);
+      }
+    } catch {
+      // Ignore malformed keys.
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
+/** Union of saved extensions for `hostId` and installed plugin extensions on `hostId`. */
+export function visibleViewerExtensionsForHost(
+  hostId: string,
+  preferredViewers: PreferredViewersMap,
+  catalog: readonly PluginFileViewer[],
+): string[] {
+  const set = new Set<string>(savedViewerExtensionsForHost(hostId, preferredViewers));
+  for (const viewer of catalog) {
+    if (viewer.hostId && viewer.hostId !== hostId) continue;
+    for (const rawExt of viewer.extensions) {
+      const ext = normalizeViewerExtension(rawExt);
+      if (ext.length > 0) set.add(ext);
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function globToRegExp(pattern: string): RegExp {
+  const regexBody = pattern
+    .split("*")
+    .map(escapeRegExp)
+    .join(".*");
+  return new RegExp(`^${regexBody}$`, "i");
+}
+
+function fallbackMatchDeepLinkPattern(
+  pattern: string,
+  target: string,
+  mode: "url" | "origin",
+): boolean {
+  try {
+    const parsedTarget = new URL(target);
+    const trimmed = pattern.trim();
+    const schemeMatch = trimmed.match(/^(https?):\/\/([^/?#]+)(.*)$/i);
+    if (!schemeMatch) return false;
+    const [, patternProto, patternHostPort, patternRest] = schemeMatch;
+    if (`${patternProto.toLowerCase()}:` !== parsedTarget.protocol.toLowerCase()) {
+      return false;
+    }
+    const targetHostPort = parsedTarget.port
+      ? `${parsedTarget.hostname}:${parsedTarget.port}`
+      : parsedTarget.hostname;
+    const hostMatched =
+      globToRegExp(patternHostPort).test(targetHostPort) ||
+      globToRegExp(patternHostPort).test(parsedTarget.hostname);
+    if (!hostMatched) return false;
+    if (mode === "origin") return true;
+    const normalizedRest = patternRest || "/*";
+    const targetRest = `${parsedTarget.pathname}${parsedTarget.search}${parsedTarget.hash}`;
+    return globToRegExp(normalizedRest).test(targetRest);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Matches a deep-link URL pattern against a URL or origin (1:1 with Codex `UglC.F0`),
+ * using native `URLPattern` when available and a safe glob fallback otherwise.
+ */
+export function matchDeepLinkPattern(
+  pattern: string,
+  target: string,
+  mode: "url" | "origin" = "url",
+): boolean {
+  const URLPatternCtor = (globalThis as unknown as {
+    URLPattern?: new (input: string | { protocol?: string; hostname?: string; port?: string }) => {
+      protocol: string;
+      hostname: string;
+      port: string;
+      test(input: string): boolean;
+    };
+  }).URLPattern;
+
+  if (typeof URLPatternCtor === "function") {
+    try {
+      const compiled = new URLPatternCtor(pattern);
+      if (mode === "origin") {
+        const { protocol, hostname, port } = compiled;
+        return new URLPatternCtor({ protocol, hostname, port }).test(target);
+      }
+      return compiled.test(target);
+    } catch {
+      return false;
+    }
+  }
+  return fallbackMatchDeepLinkPattern(pattern, target, mode);
+}
+
+export interface SavedUrlOriginEntry {
+  preferenceKey: string;
+  origin: string;
+  serverKey: string;
+}
+
+/** Saved `mcp-deep-link-server:<origin>` preferences sorted by preference key. */
+export function savedUrlOrigins(
+  preferredUrlViewers: PreferredUrlViewersMap,
+): SavedUrlOriginEntry[] {
+  return Object.entries(preferredUrlViewers)
+    .filter(
+      ([key, value]) =>
+        key.startsWith(MCP_DEEP_LINK_SERVER_PREFIX) &&
+        key.length > MCP_DEEP_LINK_SERVER_PREFIX.length &&
+        typeof value === "string" &&
+        value.length > 0,
+    )
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([preferenceKey, serverKey]) => ({
+      preferenceKey,
+      origin: preferenceKey.slice(MCP_DEEP_LINK_SERVER_PREFIX.length),
+      serverKey,
+    }));
+}
+
+/** Matching URL viewer servers (map of serverKey -> serverTitle) for an origin. */
+export function matchingUrlServersForOrigin(
+  origin: string,
+  urlViewers: readonly PluginUrlViewerServer[],
+): Map<string, string> {
+  const servers = new Map<string, string>();
+  for (const viewer of urlViewers) {
+    if (viewer.patterns.some((pattern) => matchDeepLinkPattern(pattern, origin, "origin"))) {
+      if (!servers.has(viewer.serverKey)) {
+        servers.set(viewer.serverKey, viewer.serverTitle);
+      }
+    }
+  }
+  return servers;
+}
+
+/**
+ * Resolve an explicitly saved URL deep-link plugin viewer for `url`.
+ * Returns `null` if no preference is saved for the URL's origin, if the saved server
+ * is no longer installed, or if none of its deepLink patterns match `url`.
+ */
+export function resolvePreferredUrlViewer(
+  url: string,
+  urlViewers: readonly PluginUrlViewerServer[],
+  preferredUrlViewers: PreferredUrlViewersMap,
+): { viewer: PluginUrlViewerServer; preferenceKey: string } | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  const preferenceKey = `${MCP_DEEP_LINK_SERVER_PREFIX}${parsed.origin}`;
+  const savedServerKey = preferredUrlViewers[preferenceKey];
+  if (!savedServerKey) return null;
+
+  const matched = urlViewers.find(
+    (viewer) =>
+      viewer.serverKey === savedServerKey &&
+      viewer.patterns.some((pattern) => matchDeepLinkPattern(pattern, url, "url")),
+  );
+  return matched ? { viewer: matched, preferenceKey } : null;
+}
+
+const serializedQueues = new WeakMap<object, Promise<void>>();
+
+/**
+ * Serialized read-modify-write queue (matching Codex `GWdg.$`) so concurrent
+ * preference updates merge cleanly without lost updates.
+ */
+export function enqueueSerializedPreferenceWrite<T>(
+  queueOwner: object,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = serializedQueues.get(queueOwner) ?? Promise.resolve();
+  const next = previous.catch(() => undefined).then(operation);
+  const settled = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  serializedQueues.set(queueOwner, settled);
+  void settled.finally(() => {
+    if (serializedQueues.get(queueOwner) === settled) {
+      serializedQueues.delete(queueOwner);
+    }
+  });
+  return next;
+}

@@ -143,6 +143,10 @@ export const SETTINGS_OPTIONS: SettingsOption[] = [
     ["已安装插件", "查看能力包并管理启用状态。", "插件 安装 卸载"],
     ["插件来源", "添加或移除插件市场来源。", "github git 来源"],
   ]),
+  ...options("fileTypeHandlers", [
+    ["文件", "选择用于打开特定扩展名文件的插件。", "viewers file type handlers extensions plugin 查看器 文件类型 扩展名 插件 处理程序"],
+    ["URL", "选择用于打开特定来源链接的插件。", "viewers url origin deep link plugin 查看器 链接 来源 插件"],
+  ]),
   ...options("advanced", [
     ["本地环境", "本地环境用于配置项目工作树的设置脚本和操作。", "environment setup cleanup actions 平台 工作树 设置脚本 清理脚本 操作"],
   ]),

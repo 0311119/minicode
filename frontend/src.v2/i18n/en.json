@@ -3268,5 +3268,21 @@
   "还原此更改": "Revert change",
   "包含的文件": "Included files",
   "基于 Git 的差异已禁用。": "Git-based diffs are disabled.",
-  "保存快捷键设置失败，请重试。": "Failed to save shortcut preference. Please try again."
+  "保存快捷键设置失败，请重试。": "Failed to save shortcut preference. Please try again.",
+  "查看器": "Viewers",
+  "选择用于打开特定文件扩展名和 URL 来源的插件查看器。": "Choose plugin viewers for specific file extensions and URL origins.",
+  "选择用于打开特定扩展名文件的插件。": "Choose a plugin to open files with a particular extension.",
+  "选择用于打开特定来源链接的插件。": "Choose a plugin to open links from a particular origin.",
+  "内置": "Built-in",
+  "未设置": "Not set",
+  "不可用": "Unavailable",
+  "无法保存你的文件处理程序偏好设置": "Could not save your file handler preference",
+  "无法加载文件处理程序": "Couldn’t load file handlers",
+  "正在加载文件处理程序": "Loading file handlers",
+  "选择查看器主机": "Select viewers host",
+  "选择 .{v0} 文件的查看器": "Select viewer for .{v0} files",
+  "选择 {v0} 的 URL 查看器": "Select URL viewer for {v0}",
+  "移除 {v0} 的 URL 查看器": "Remove URL viewer for {v0}",
+  "当前主机尚未配置或安装文件与 URL 查看器插件。": "No file or URL viewer plugins are installed or configured on this host.",
+  "URL": "URL"
 }

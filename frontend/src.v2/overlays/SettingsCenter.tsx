@@ -38,10 +38,12 @@ import { ComputerUseSourceIcon } from "../lib/computer-use-icons";
 import { SettingsSourceIcon } from "./SettingsSourceIcon";
 import { AppshotsSourceIcon } from "../lib/appshot-source-icons";
 import { useAppshotsAvailability, useAppshotsState } from "../desktop/appshots";
+import { useFileTypeHandlersVisible } from "../hooks/usePluginViewerCatalog";
 
 const OpenSourceLicenses = lazy(() => import("./OpenSourceLicenses").then(m => ({ default: memo(m.OpenSourceLicenses) })));
 const NotificationsTab = lazy(() => import("./NotificationsTab").then(m => ({ default: memo(m.NotificationsTab) })));
 const CodeNavigationTab = lazy(() => import("./CodeNavigationTab").then(m => ({ default: memo(m.CodeNavigationTab) })));
+const FileTypeHandlersTab = lazy(() => import("./FileTypeHandlersTab").then(m => ({ default: memo(m.FileTypeHandlersTab) })));
 const VoiceSettings = lazy(() => import("./VoiceSettings").then(m => ({ default: memo(m.VoiceSettings) })));
 const AppearanceTab = lazy(() => import("./AppearanceTab").then(m => ({ default: memo(m.AppearanceTab) })));
 const PersonalizationTab = lazy(() => import("./PersonalizationTab").then(m => ({ default: memo(m.PersonalizationTab) })));
@@ -180,6 +182,13 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
   const appshotsAvailability = useAppshotsAvailability(settingsOpen);
   const appshotsVisible = appshots.state?.supported === true && appshotsAvailability.allowed === true;
   const mcpCount = useAppStore((s) => s.mcpServers.length);
+  const hasPluginMcpServer = useAppStore((s) =>
+    s.mcpServers.some((server) => Boolean(server.pluginId) || Boolean(server.source?.startsWith("plugin:"))),
+  );
+  const fileTypeHandlersVisible = useFileTypeHandlersVisible(
+    settingsOpen,
+    hasPluginMcpServer || activeTab === "fileTypeHandlers",
+  );
   const inventoryOwner = useMemo(() => ({}), [settingsOpen && integrationOpen, workingDirectory]);
   const currentInventoryOwner = useRef(inventoryOwner);
   currentInventoryOwner.current = inventoryOwner;
@@ -311,6 +320,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     { id: "archived" as const, group: tr("settings.nav.group.dataPrivacy"), label: tr("已归档的聊天"), description: tr("存放已归档任务及消息，并可恢复到任务列表。"), keywords: tr("会话 消息 恢复 隐藏"), icon: <SettingsSourceIcon icon="archived" /> },
     { id: "storage" as const, group: tr("settings.nav.group.dataPrivacy"), label: tr("存储"), description: tr("管理保存在这台电脑上的聊天和工作树。"), keywords: "disk storage cleanup", icon: <SettingsSourceIcon icon="storage" /> },
     { id: "plugins" as const, group: tr("集成"), label: tr("插件"), description: tr("管理插件、技能和 MCP"), keywords: tr("导入 Zip 验证 打包 Hook App MCP 技能 服务"), icon: <SettingsSourceIcon icon="plugins" /> },
+    { id: "fileTypeHandlers" as const, group: tr("集成"), label: tr("查看器"), description: tr("选择用于打开特定文件扩展名和 URL 来源的插件查看器。"), keywords: "viewers file type handlers extensions url origin plugin 查看器 文件类型 扩展名 插件 处理程序", icon: <SettingsSourceIcon icon="fileTypeHandlers" /> },
     { id: "marketplace" as const, group: tr("集成"), label: tr("插件市场"), description: tr("管理插件市场"), keywords: "marketplace git source upgrade", icon: <SettingsSourceIcon icon="plugins" /> },
     { id: "skills" as const, group: tr("集成"), label: tr("技能"), description: tr("查看任务工作流，并选择用于下一条消息。"), keywords: tr("SKILL.md 工作流 市场 安装"), icon: <SettingsSourceIcon icon="skills" /> },
     { id: "connectors" as const, group: tr("集成"), label: "MCP", description: tr("安装和管理外部工具服务、连接与认证状态。"), keywords: tr("stdio HTTP 服务 工具 市场"), icon: <SettingsSourceIcon icon="mcp" /> },
@@ -358,7 +368,8 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
     : activeTab === "advanced" ? "https://developers.openai.com/codex/app/local-environments" : null;
   const normalizedSettingsQuery = settingsQuery.trim().toLowerCase();
   const availableTabs = tabs.filter(tab => (tab.id !== "computerUse" || computerUse.data?.navigation_visible)
-    && (tab.id !== "appshots" || appshotsVisible));
+    && (tab.id !== "appshots" || appshotsVisible)
+    && (tab.id !== "fileTypeHandlers" || fileTypeHandlersVisible || activeTab === "fileTypeHandlers"));
   const navigationTabs = availableTabs.filter(tab => !["skills", "connectors", "marketplace", "provider", "features", "scheduler"].includes(tab.id));
   const visibleTabs = normalizedSettingsQuery ? [] : navigationTabs;
 
@@ -583,6 +594,7 @@ export const SettingsCenter = memo(function SettingsCenter({ withGlobalRail = fa
               {tab === "notifications" && <NotificationsTab active={settingsOpen && tab === activeTab} />}
               {tab === "import" && <ImportSettingsTab active={settingsOpen && tab === activeTab} />}
               {tab === "codeReview" && <CodeNavigationTab active={settingsOpen && tab === activeTab} />}
+              {tab === "fileTypeHandlers" && <FileTypeHandlersTab active={settingsOpen && tab === activeTab} />}
               {tab === "config" && <ConfigTab active={settingsOpen && tab === activeTab} />}
               {tab === "hooks" && <HooksTab active={settingsOpen && tab === activeTab} toolbarHost={toolbarHost} />}
               {tab === "storage" && <StorageTab active={settingsOpen && tab === activeTab} />}

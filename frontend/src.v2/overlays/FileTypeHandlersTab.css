@@ -1,0 +1,123 @@
+.file-type-handlers-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.file-type-handlers-host-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.file-type-handlers-host-label {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.file-type-handlers-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.file-type-handlers-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.file-type-handlers-row + .file-type-handlers-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.file-type-handlers-row-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.file-type-handlers-ext,
+.file-type-handlers-origin {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+  user-select: text;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.file-type-handlers-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.file-type-handlers-select {
+  min-width: 152px;
+}
+
+.file-type-handlers-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color var(--transition-fast), background-color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.file-type-handlers-remove:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+  border-color: var(--border-subtle);
+}
+
+.file-type-handlers-remove:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.file-type-handlers-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--text-xs);
+  color: var(--text-danger);
+}
+
+.file-type-handlers-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+
+.file-type-handlers-status-row + .file-type-handlers-status-row,
+.file-type-handlers-row + .file-type-handlers-status-row {
+  border-top: 1px solid var(--border-subtle);
+}
+
+.file-type-handlers-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.file-type-handlers-empty {
+  padding: 16px 14px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}

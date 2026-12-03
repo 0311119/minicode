@@ -45,6 +45,35 @@ export function openMcpAppPanel(id: string) {
   useAppStore.getState().setRightStackTab(mcpAppTabId(id));
 }
 
+export function mountAndOpenMcpAppPanel(app: McpAppReceipt, conversationId: string) {
+  const scopeId = useAppStore.getState().conversationId || conversationId;
+  useMcpAppSurfaces.setState(state => {
+    const existing = state.entries.find(entry => entry.app.id === app.id);
+    if (existing) {
+      return {
+        entries: state.entries.map(entry => entry.app.id === app.id
+          ? { ...entry, app, conversationId, scopeId, panelOpen: true }
+          : entry),
+      };
+    }
+    return {
+      entries: [
+        ...state.entries,
+        {
+          app,
+          conversationId,
+          scopeId,
+          readOnly: Boolean(app.readOnly),
+          inlineTarget: null,
+          panelTarget: null,
+          panelOpen: true,
+        },
+      ],
+    };
+  });
+  useAppStore.getState().setRightStackTab(mcpAppTabId(app.id));
+}
+
 export function McpAppInlineSlot({ app, conversationId, readOnly = false, fallback }: {
   app: McpAppReceipt; conversationId: string; readOnly?: boolean; fallback?: ReactNode;
 }) {

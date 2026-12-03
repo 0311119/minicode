@@ -411,6 +411,8 @@ export interface OpenPreferredPathOptions {
   workspaceRoot?: string;
   persistPreferredTargetPath?: string;
   column?: number;
+  fileViewer?: string;
+  conversationId?: string;
 }
 export type ManagedSettingsTarget = { kind: "config"; hostId?: string; workspaceRoot?: string | null; scopeId?: string;
     editorWorkspaceRoot?: string; sessionId?: string; conversationId?: string }
@@ -455,6 +457,8 @@ export interface DesktopPreferences extends DictationPreferences {
   systemLocale: string;
   fileOpenTarget: FileOpenTargetId;
   fileOpenTargetPerPath: Record<string, FileOpenTargetId>;
+  preferredViewers?: Record<string, string>;
+  preferredUrlViewers?: Record<string, string>;
   terminalShell: "powershell" | "pwsh" | "cmd" | "gitBash" | "wsl" | "system";
   confirmBeforeClose: "never" | "keyboardOnly" | "always";
   turnCompletionNotifications: "never" | "onlyWhenUnfocused" | "always";
@@ -586,7 +590,8 @@ export type DesktopVoiceClaim = { claimId: string; hostId: string; captureScreen
 export interface SettingsHost { id: string; displayName: string; kind: "local" | "ssh" | "wsl"; color?: RemoteConnectionColor | null }
 export type SettingsAction = "read-memory" | "update-memory" | "read-instructions" | "update-instructions" | "reset-memory"
   | "read-config" | "update-config"
-  | "read-code-navigation" | "update-code-navigation" | "stop-code-navigation-server";
+  | "read-code-navigation" | "update-code-navigation" | "stop-code-navigation-server"
+  | "read-viewer-catalog" | "open-plugin-viewer";
 export type DesktopVoiceRequest = { type: "cancel"; requestId: string } | {
   type: "capture" | "prepare" | "stop" | "start"; requestId: string; claimId: string; callId: string;
   threadId?: string; transferId?: string; context?: string; capability?: import("../protocol/realtime-types").RealtimeCapability;
